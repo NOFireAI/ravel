@@ -62,11 +62,36 @@ async fn start_test_server_with_store_metrics(
     heartbeat: Option<Heartbeat>,
     store_metrics: Arc<StoreMetrics>,
 ) -> ravel_server::Running {
+    let store = Arc::new(MemoryStore::new());
+    let config = test_server_config(mode, process_memory_budget_bytes, fold_enabled);
+    match heartbeat {
+        Some(heartbeat) => ravel_server::start_with_heartbeat(
+            config,
+            store.clone(),
+            store.clone(),
+            store_metrics,
+            None,
+            heartbeat,
+        )
+        .await
+        .expect("server starts"),
+        None => ravel_server::start(config, store.clone(), store.clone(), store_metrics, None)
+            .await
+            .expect("server starts"),
+    }
+}
+
+/// The configuration [`start_test_server_with_store_metrics`] starts: one
+/// shard, `TOKEN` resolving to tenant `acme`.
+fn test_server_config(
+    mode: Mode,
+    process_memory_budget_bytes: u64,
+    fold_enabled: bool,
+) -> ServerConfig {
     let mut tokens = HashMap::new();
     tokens.insert(TOKEN.to_string(), TenantId::new("acme"));
     let tenant_resolver = ravel_server::tenant::build_resolver(tokens, false);
-    let store = Arc::new(MemoryStore::new());
-    let config = ServerConfig {
+    ServerConfig {
         emit_declared_stat_aggregates: true,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
@@ -137,21 +162,6 @@ async fn start_test_server_with_store_metrics(
             1024,
         ),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
-    };
-    match heartbeat {
-        Some(heartbeat) => ravel_server::start_with_heartbeat(
-            config,
-            store.clone(),
-            store.clone(),
-            store_metrics,
-            None,
-            heartbeat,
-        )
-        .await
-        .expect("server starts"),
-        None => ravel_server::start(config, store.clone(), store.clone(), store_metrics, None)
-            .await
-            .expect("server starts"),
     }
 }
 
@@ -699,38 +709,350 @@ async fn the_catalog_hold_gauge_help_says_which_holds_pause_an_erasure() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
-/// ADR-3513, process-wide budget amendment: the record caches' hit, miss and
-/// eviction counter families render on the served `/metrics` body of a query
-/// process, one `counter` header each, one sample per cache and, for
-/// evictions, per reason, all at 0 before any query.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn metrics_render_the_record_cache_counter_families() {
-    let running = start_test_server(Mode::Query, u64::MAX, false).await;
-    let body = scrape(&running).await;
-    let mut expected: Vec<String> = Vec::new();
-    for family in [
-        "ravel_catalog_record_cache_hits_total",
-        "ravel_catalog_record_cache_misses_total",
-    ] {
-        for cache in ["commit", "compaction"] {
-            expected.push(format!("{family}{{mode=\"query\",cache=\"{cache}\"}} 0"));
-        }
+/// Declared-column statistics each record-cache fixture record carries, which
+/// puts its cache charge inside the band
+/// `metrics_render_the_record_cache_counter_families` asserts: the server's
+/// per-tenant ceiling and its process-budget floor are each at least
+/// 9,000,000 bytes per cache, so only records this large reach either bound
+/// in a handful.
+const FAT_RECORD_STATS: usize = 30_000;
+
+/// [`FAT_RECORD_STATS`] valid `I64` statistics, encoded for the wire.
+fn fat_declared_stats() -> Vec<ravel_proto::commit::v1::DeclaredColumnMinMax> {
+    use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, DeclaredStatValue};
+    let stats: Vec<DeclaredColumnStat> = (0..FAT_RECORD_STATS)
+        .map(|i| {
+            DeclaredColumnStat::new(
+                format!("c{i:05}"),
+                DeclaredStatType::I64,
+                Some(DeclaredStatValue::I64(0)),
+                Some(DeclaredStatValue::I64(1)),
+                0,
+            )
+            .expect("valid stat")
+        })
+        .collect();
+    ravel_commit::declared_stats::encode_all(&stats)
+}
+
+const NS_PER_HOUR: i64 = 3_600_000_000_000;
+
+/// Publish `l0s` metrics commit records for `tenant` in ingest hour `hour`,
+/// unfolded, each carrying `stats`, and an L1 compaction record over the first
+/// of them whose one part carries `stats` too. Every event time sits in the
+/// hour's first minute.
+async fn publish_fat_bucket(
+    store: &MemoryStore,
+    tenant: ravel_types::TenantHash,
+    hour: u32,
+    l0s: u64,
+    stats: &[ravel_proto::commit::v1::DeclaredColumnMinMax],
+) {
+    use prost::Message as _;
+    use ravel_commit::publish::{self, RetryPolicy};
+    use ravel_commit::record::{self, NewCommitRecord};
+    use ravel_object_store::{ObjectStoreBackend as _, PutOptions};
+    use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionPart, CompactionRecord};
+
+    let start = i64::from(hour) * NS_PER_HOUR;
+    let mut first = None;
+    for seq in 1..=l0s {
+        let created = start + 1_000 * i64::try_from(seq).expect("seq");
+        let writer_id = uuid::Uuid::new_v4();
+        let payload = format!("segment-{hour}-{seq}-{writer_id}").into_bytes();
+        let mut commit = record::build(NewCommitRecord {
+            tenant_hash: tenant,
+            signal: ravel_types::Signal::Metrics,
+            shard: 0,
+            writer_id,
+            writer_epoch: 1,
+            writer_seq: seq,
+            object_size: payload.len() as u64,
+            content_hash: *blake3::hash(&payload).as_bytes(),
+            sample_count: 1,
+            series_count: 1,
+            min_event_ts_ns: created - 500,
+            max_event_ts_ns: created,
+            min_ingest_ts_ns: created - 500,
+            max_ingest_ts_ns: created,
+            segment_format_version: 1,
+            created_unix_ns: created,
+            ingest_hour_bucket: hour,
+        })
+        .expect("valid commit record");
+        commit.declared_column_stats = stats.to_vec();
+        publish::publish(store, &commit, &RetryPolicy::default())
+            .await
+            .expect("publish commit record");
+        first.get_or_insert(commit);
     }
-    for cache in ["commit", "compaction"] {
-        for reason in ["tenant_ceiling", "process_budget"] {
-            expected.push(format!(
-                "ravel_catalog_record_cache_evictions_total{{mode=\"query\",cache=\"{cache}\",\
-                 reason=\"{reason}\"}} 0"
+    let input = first.expect("at least one commit record");
+    let compaction = CompactionRecord {
+        format_version: 1,
+        tenant_hash: tenant.0.to_vec(),
+        signal: ravel_commit::signal::to_proto(ravel_types::Signal::Metrics) as i32,
+        shard: 0,
+        ingest_hour_bucket: hour,
+        level: 1,
+        inputs: vec![CompactionInputIdentity {
+            writer_id: input.writer_id.clone(),
+            writer_epoch: input.writer_epoch,
+            writer_seq: input.writer_seq,
+        }],
+        input_set_hash: vec![0x3c; 32],
+        parts: vec![CompactionPart {
+            part_index: 0,
+            first_series_id: vec![0u8; 16],
+            last_series_id: vec![0xff; 16],
+            content_hash: vec![0x5d; 32],
+            object_size: 4096,
+            sample_count: 1,
+            series_count: 1,
+            run_count: 1,
+            min_event_ts_ns: input.min_event_ts_ns,
+            max_event_ts_ns: input.max_event_ts_ns,
+            segment_format_version: 1,
+            declared_column_stats: stats.to_vec(),
+        }],
+        created_unix_ns: start + 60_000_000_000,
+        superseded_record_key: String::new(),
+    };
+    let key =
+        ravel_commit::keys::compaction_record_key_for(&compaction).expect("compaction record key");
+    store
+        .put(
+            &key,
+            compaction.encode_to_vec().into(),
+            PutOptions::create_if_absent(),
+        )
+        .await
+        .expect("put compaction record");
+}
+
+/// An instant PromQL query for `fixture_metric` with `token` at minute 59 of
+/// ingest hour `hour`: its five-minute lookback lists the hour's bucket and
+/// overlaps none of [`publish_fat_bucket`]'s records, so it answers 200 with
+/// no series and fetches no data object.
+async fn query_fat_hour(running: &ravel_server::Running, token: &str, hour: u32) {
+    let time_s = i64::from(hour) * 3_600 + 59 * 60;
+    let response = reqwest::Client::new()
+        .get(format!("http://{}/api/v1/query", running.http_addr))
+        .header("authorization", format!("Bearer {token}"))
+        .query(&[
+            ("query", "fixture_metric"),
+            ("time", time_s.to_string().as_str()),
+        ])
+        .send()
+        .await
+        .expect("query request completes");
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.expect("JSON body");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["result"], serde_json::json!([]), "{body}");
+}
+
+/// The served `ravel_catalog_record_cache_{hits,misses,evictions}_total`
+/// sample lines, in the order the body carries them.
+fn record_cache_counter_lines(body: &str) -> Vec<String> {
+    body.lines()
+        .filter(|line| {
+            [
+                "ravel_catalog_record_cache_hits_total{",
+                "ravel_catalog_record_cache_misses_total{",
+                "ravel_catalog_record_cache_evictions_total{",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The sample lines [`record_cache_counter_lines`] should read, for each
+/// cache's `[hits, misses, tenant_ceiling evictions, process_budget
+/// evictions]`.
+fn expected_record_cache_counters(commit: [u64; 4], compaction: [u64; 4]) -> Vec<String> {
+    let caches = [("commit", commit), ("compaction", compaction)];
+    let mut lines = Vec::new();
+    for (family, at) in [("hits", 0), ("misses", 1)] {
+        for (cache, values) in caches {
+            lines.push(format!(
+                "ravel_catalog_record_cache_{family}_total{{mode=\"query\",cache=\"{cache}\"}} {}",
+                values[at]
             ));
         }
     }
-    for line in &expected {
-        assert_eq!(
-            body.lines().filter(|l| l == line).count(),
-            1,
-            "{line} exactly once:\n{body}"
+    for (cache, values) in caches {
+        for (reason, at) in [("tenant_ceiling", 2), ("process_budget", 3)] {
+            lines.push(format!(
+                "ravel_catalog_record_cache_evictions_total{{mode=\"query\",cache=\"{cache}\",\
+                 reason=\"{reason}\"}} {}",
+                values[at]
+            ));
+        }
+    }
+    lines
+}
+
+/// ADR-3513, process-wide budget amendment: a query process's served
+/// `/metrics` renders the record caches' hit, miss and eviction counters as
+/// PromQL queries drive them through the catalog the server builds. Within
+/// each cache the four samples differ, and each family's two caches differ,
+/// so a sample read off the wrong counter, the wrong cache or the wrong
+/// reason does not match.
+///
+/// The server runs with a 36,000,000-byte per-tenant ceiling (each cache of
+/// each tenant held to 18,000,000 bytes) and a process budget of 4.5 commit
+/// entries and 4 compaction entries; process-budget eviction never takes a
+/// cache below the server's 9,000,000-byte floor. Every fixture record is
+/// charged between 3,600,000 and 4,500,000 bytes, so a cache holds 4
+/// records, and a cache can give one up to the budget only while it holds 4.
+/// With no ingest lag a query lists no hour before its own, and each hour is
+/// published just before its first query, so each query lists one bucket of
+/// one tenant. It looks every listed commit record up once and every
+/// compaction record up twice; on a cold bucket the second lookup is a hit.
+///
+/// - Tenant `acme`, hour 1: 5 commit records and a compaction record. Commit:
+///   5 misses, 1 eviction to the ceiling. Compaction: 1 miss, 1 hit.
+/// - `acme`, hours 2 to 6: 1 commit record and a compaction record each hour.
+///   Commit: 1 miss and 1 ceiling eviction an hour. Compaction: 1 miss and 1
+///   hit an hour, and from hour 5 on a fifth record evicts the oldest to the
+///   ceiling.
+/// - `acme`, hour 6 again: 1 commit hit, 2 compaction hits.
+/// - Tenant `beta`: 4 commit records and a compaction record. Commit: 4
+///   misses; the admissions evict, to the budget, `acme`'s oldest commit
+///   record, then `acme`'s oldest compaction record (`acme`'s commit cache is
+///   down to 3), then `beta`'s own oldest commit record. Compaction: 1 miss
+///   and 1 hit, and its admission evicts nothing, since no cache holds 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_render_the_record_cache_counter_families() {
+    const PER_TENANT_CEILING: u64 = 36_000_000;
+    const BETA_TOKEN: &str = "betatoken";
+    let acme = TenantId::new("acme").hash();
+    let beta = TenantId::new("beta").hash();
+    let stats = fat_declared_stats();
+    let store = Arc::new(MemoryStore::new());
+    let now_hour = u32::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+            / 3_600,
+    )
+    .expect("hour fits u32");
+    let first = now_hour - 10;
+    let last = first + 5;
+
+    // What one fixture commit entry and one compaction entry are charged,
+    // read off a scratch catalog's totals after it caches one of each.
+    let scratch = TenantId::new("scratch").hash();
+    publish_fat_bucket(&store, scratch, now_hour - 12, 1, &stats).await;
+    let sizing = ravel_catalog::Catalog::new(
+        Arc::clone(&store) as _,
+        ravel_catalog::CatalogConfig {
+            shard_count: 1,
+            max_ingest_lag_ns: 0,
+            ..ravel_catalog::CatalogConfig::default()
+        },
+    )
+    .expect("sizing catalog");
+    let hour_ns = i64::from(now_hour - 12) * NS_PER_HOUR;
+    sizing
+        .resolve(
+            &scratch,
+            ravel_types::Signal::Metrics,
+            ravel_types::TimeRange {
+                start_ns: hour_ns,
+                end_ns: hour_ns + NS_PER_HOUR - 1,
+            },
+            &[],
+            hour_ns + 2 * NS_PER_HOUR,
+        )
+        .await
+        .expect("sizing resolve");
+    let commit_entry = sizing.commit_record_cache_totals();
+    let compaction_entry = sizing.compaction_record_cache_totals();
+    assert_eq!((commit_entry.entries, compaction_entry.entries), (1, 1));
+    let (c, x) = (commit_entry.charged_bytes, compaction_entry.charged_bytes);
+    let share = ravel_catalog::derive_cache_capacity_per_tenant_within(
+        1,
+        std::time::Duration::from_secs(2),
+        PER_TENANT_CEILING,
+    ) as u64
+        * ravel_catalog::RECORD_CACHE_ENTRY_BYTES;
+    let floor = ravel_catalog::RECORD_CACHE_FLOOR_BYTES_PER_CACHE;
+    assert_eq!((share, floor), (18_000_000, 9_000_000));
+    for charge in [c, x] {
+        assert!(
+            4 * charge <= share && 5 * charge > share,
+            "a cache holds 4 records: {charge}"
+        );
+        assert!(
+            3 * charge >= floor && 2 * charge < floor,
+            "a cache gives one up to the budget only at 4: {charge}"
         );
     }
+
+    let mut tokens = HashMap::new();
+    tokens.insert(TOKEN.to_string(), TenantId::new("acme"));
+    tokens.insert(BETA_TOKEN.to_string(), TenantId::new("beta"));
+    let mut config = test_server_config(Mode::Query, u64::MAX, false);
+    config.tenant_resolver = ravel_server::tenant::build_resolver(tokens, false);
+    config.max_ingest_lag = std::time::Duration::ZERO;
+    config.query_budgets.record_cache_max_bytes_per_tenant = Some(PER_TENANT_CEILING);
+    config.query_budgets.record_cache_max_bytes = Some(4 * c + 4 * x + c / 2);
+    let running = ravel_server::start(
+        config,
+        store.clone(),
+        store.clone(),
+        Arc::new(StoreMetrics::default()),
+        None,
+    )
+    .await
+    .expect("server starts");
+
+    let body = scrape(&running).await;
+    assert_eq!(
+        record_cache_counter_lines(&body),
+        expected_record_cache_counters([0; 4], [0; 4]),
+        "{body}"
+    );
+
+    publish_fat_bucket(&store, acme, first, 5, &stats).await;
+    query_fat_hour(&running, TOKEN, first).await;
+    for hour in first + 1..=last {
+        publish_fat_bucket(&store, acme, hour, 1, &stats).await;
+        query_fat_hour(&running, TOKEN, hour).await;
+    }
+    let body = scrape(&running).await;
+    assert_eq!(
+        record_cache_counter_lines(&body),
+        expected_record_cache_counters([0, 10, 6, 0], [6, 6, 2, 0]),
+        "{body}"
+    );
+    for (cache, held) in [("commit", 4 * c), ("compaction", 4 * x)] {
+        let line = format!(
+            "ravel_catalog_record_cache_held_bytes{{mode=\"query\",cache=\"{cache}\"}} {held}"
+        );
+        assert_eq!(body.lines().filter(|l| *l == line).count(), 1, "{line}");
+    }
+
+    query_fat_hour(&running, TOKEN, last).await;
+    let body = scrape(&running).await;
+    assert_eq!(
+        record_cache_counter_lines(&body),
+        expected_record_cache_counters([1, 10, 6, 0], [8, 6, 2, 0]),
+        "{body}"
+    );
+
+    publish_fat_bucket(&store, beta, last, 4, &stats).await;
+    query_fat_hour(&running, BETA_TOKEN, last).await;
+    let body = scrape(&running).await;
+    assert_eq!(
+        record_cache_counter_lines(&body),
+        expected_record_cache_counters([1, 14, 6, 2], [9, 7, 2, 1]),
+        "{body}"
+    );
     for family in [
         "ravel_catalog_record_cache_hits_total",
         "ravel_catalog_record_cache_misses_total",
@@ -741,17 +1063,6 @@ async fn metrics_render_the_record_cache_counter_families() {
             body.lines().filter(|l| *l == header).count(),
             1,
             "{header} exactly once"
-        );
-        assert_eq!(
-            body.lines()
-                .filter(|l| l.starts_with(&format!("{family}{{")))
-                .count(),
-            if family.ends_with("evictions_total") {
-                4
-            } else {
-                2
-            },
-            "{family} sample count"
         );
     }
     running.shutdown().await.expect("graceful shutdown");
