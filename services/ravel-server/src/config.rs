@@ -1273,7 +1273,10 @@ pub struct Cli {
     /// for a later maintain tick; one that fits at no k runs alone. It never
     /// refuses a unit. With this flag every unit starts at once with 1/m of
     /// the budget and cores, m being `--maintain-unit-concurrency`, as
-    /// before. The lifetime deadline checks stay on either way.
+    /// before, and the `--mode all` CPU share is off, since nothing then
+    /// prices a unit to widen it past the share; `--maintain-cpu-share`
+    /// below 1.0 with this flag is refused at startup. The lifetime deadline
+    /// checks stay on either way.
     #[arg(long = "no-maintain-unit-admission", action = clap::ArgAction::SetFalse)]
     pub maintain_unit_admission: bool,
 
@@ -1295,12 +1298,15 @@ pub struct Cli {
     /// #3853), rounded up to whole cores: the default 0.25 gives 2 of 8. A
     /// unit derives its spill, range, encode and level worker counts from its
     /// part of the share, and at most as many units as the share has cores
-    /// run at once. With unit admission on, a logs or audit unit whose
-    /// estimate fits its limit at no grant on the share runs alone on the
-    /// least core count
-    /// above the share at which it fits, or on the whole machine when it fits
-    /// at none. 1.0 gives the units the whole machine, as before. `--mode
-    /// maintain` ignores it and always uses the whole machine.
+    /// run at once. A logs or audit unit whose estimate fits its limit at no
+    /// grant on the share runs alone on the least core count above the share
+    /// at which it fits, or on the whole machine when it fits at none (no
+    /// ravel-server flag turns on the scatter route, which would keep such a
+    /// unit on the share). The share needs unit admission: with
+    /// `--no-maintain-unit-admission` it is off, and a value below 1.0 given
+    /// with that flag is refused at startup. 1.0 gives the units the whole
+    /// machine, as before. `--mode maintain` ignores it and always uses the
+    /// whole machine.
     #[arg(
         long,
         value_name = "FRACTION",
@@ -7976,6 +7982,25 @@ impl Cli {
                 ),
             ));
         }
+        // Issue #3853: the share holds units below the cores their lifetime
+        // may need, and only admission prices a unit and widens it past the
+        // share, so a share without admission is refused, not ignored.
+        if passed("maintain_cpu_share")
+            && cli.maintain_cpu_share < 1.0
+            && !cli.maintain_unit_admission
+        {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!(
+                    "--maintain-cpu-share {} needs unit admission, and \
+                     --no-maintain-unit-admission turns it off: without admission nothing \
+                     prices a compaction unit or widens one the share would hold past \
+                     max_compaction_lifetime. Drop --no-maintain-unit-admission, or drop \
+                     --maintain-cpu-share (the share is then off) or set it to 1.0.",
+                    cli.maintain_cpu_share
+                ),
+            ));
+        }
         if cli.store == StoreKind::Gcs && cli.object_store.gcs_bucket.is_none() {
             return Err(Self::command().error(
                 clap::error::ErrorKind::MissingRequiredArgument,
@@ -8683,9 +8708,12 @@ impl Cli {
     /// maintenance loop beside ingest, `--mode all`: `--maintain-cpu-share`
     /// of the cores while ingest is active, widened after
     /// `--maintain-ingest-idle-secs` without an ingest request. `None` in
-    /// every other mode; `--mode maintain` keeps the whole machine.
+    /// every other mode; `--mode maintain` keeps the whole machine. `None`
+    /// too with `--no-maintain-unit-admission`: only admission prices a unit
+    /// and widens one the share would hold past its lifetime, so the share
+    /// needs it ([`Self::maintain_cpu_share_off_without_admission`]).
     pub fn maintain_cpu_share_policy(&self) -> Option<ravel_maintain::cpu_share::CpuSharePolicy> {
-        if !matches!(self.mode, Mode::All) || !self.runs_maintenance() {
+        if !self.maintain_cpu_share_applies() || !self.maintain_unit_admission {
             return None;
         }
         Some(ravel_maintain::cpu_share::CpuSharePolicy::new(
@@ -8695,6 +8723,23 @@ impl Cli {
                 crate::maintain::WallClock,
             ))),
         ))
+    }
+
+    /// Whether this process would hold its compaction units to a CPU share:
+    /// it runs the maintenance loop beside ingest (`--mode all`).
+    fn maintain_cpu_share_applies(&self) -> bool {
+        matches!(self.mode, Mode::All) && self.runs_maintenance()
+    }
+
+    /// Whether the CPU share is off only because unit admission is: a
+    /// process the share applies to, with a share below the whole machine and
+    /// `--no-maintain-unit-admission`. An explicit `--maintain-cpu-share`
+    /// below 1.0 with that flag is refused by [`Self::parse_validated_from`],
+    /// so this holds for the default share.
+    pub fn maintain_cpu_share_off_without_admission(&self) -> bool {
+        self.maintain_cpu_share_applies()
+            && !self.maintain_unit_admission
+            && self.maintain_cpu_share < 1.0
     }
 
     /// Whether this process runs the maintenance loop (compaction, retention,
@@ -9841,6 +9886,14 @@ impl Cli {
             Some(policy) => pacing.with_cpu_share(policy),
             None => pacing,
         }));
+        if self.maintain_cpu_share_off_without_admission() {
+            tracing::warn!(
+                maintain_cpu_share = self.maintain_cpu_share,
+                "maintenance CPU share is off because unit admission is off \
+                 (--no-maintain-unit-admission): compaction units derive their \
+                 workers from the whole machine while this process ingests"
+            );
+        }
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -19326,6 +19379,78 @@ mod tests {
             crate::maintain::unit_fan_out(&ravel_maintain::CompactorConfig::default(), 4),
             4
         );
+    }
+
+    /// Issue #3853: the share needs unit admission. With
+    /// `--no-maintain-unit-admission` and the default share, an `all`
+    /// process installs no share policy and logs one warn line saying the
+    /// share is off because admission is; with admission on it installs the
+    /// quarter and logs no such line. An explicit `--maintain-cpu-share`
+    /// below 1.0 with `--no-maintain-unit-admission` is refused at startup,
+    /// naming both flags; 1.0 with it, and any share with admission on, start.
+    #[test]
+    fn maintain_cpu_share_is_off_without_unit_admission() {
+        const OFF_LINE: &str = "maintenance CPU share is off because unit admission is off";
+        let resolve = |args: &[&str]| {
+            let (captured, guard) = capture_events(tracing::Level::WARN);
+            let share = compactor(args)
+                .expect("compactor config resolves")
+                .unit_pacing
+                .expect("pacing installed")
+                .cpu_share()
+                .map(ravel_maintain::cpu_share::CpuSharePolicy::fraction);
+            drop(guard);
+            let off_lines = captured
+                .lock()
+                .iter()
+                .filter(|l| l.contains(OFF_LINE))
+                .count();
+            (share, off_lines)
+        };
+        assert_eq!(resolve(&["--no-maintain-unit-admission"]), (None, 1));
+        assert_eq!(resolve(&[]), (Some(0.25), 0));
+        assert_eq!(
+            resolve(&[
+                "--no-maintain-unit-admission",
+                "--maintain-cpu-share",
+                "1.0"
+            ]),
+            (None, 0)
+        );
+        assert_eq!(
+            resolve(&["--mode", "maintain", "--no-maintain-unit-admission"]),
+            (None, 0)
+        );
+
+        let start = |args: &[&str]| {
+            let mut argv = vec!["ravel-server"];
+            argv.extend_from_slice(args);
+            Cli::parse_validated_from(argv)
+        };
+        start(&["--no-maintain-unit-admission"]).expect("the default share starts");
+        start(&[
+            "--no-maintain-unit-admission",
+            "--maintain-cpu-share",
+            "1.0",
+        ])
+        .expect("a share of 1.0 starts");
+        start(&["--maintain-cpu-share", "0.5"]).expect("a share with admission starts");
+        for share in ["0.25", "0.5", "0.1"] {
+            let err = start(&[
+                "--no-maintain-unit-admission",
+                "--maintain-cpu-share",
+                share,
+            ])
+            .expect_err("a share without admission is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{share}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("--maintain-cpu-share"), "{text}");
+            assert!(text.contains("--no-maintain-unit-admission"), "{text}");
+        }
     }
 
     /// `--no-declared-stat-aggregates` (ADR-4628 decision 8): absent means

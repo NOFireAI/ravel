@@ -85,8 +85,14 @@ pub enum CpuShareReason {
     MaintainMode,
     /// Ingest was active, but a lone unit's estimate fits the admission limit
     /// at no grant on the share's cores: the least cores above the share at
-    /// which it fits, or the whole machine when it fits at none.
+    /// which it fits, or the whole machine when it fits at none and cannot
+    /// take the scatter route.
     DeadlineWidening,
+    /// Ingest was active, a lone unit's estimate fits the admission limit at
+    /// no core count up to the whole machine, and the unit can take the
+    /// scatter route: the share's cores, alone, where the route's own
+    /// lifetime check decides whether the route builds it.
+    ShareRoute,
 }
 
 impl CpuShareReason {
@@ -97,6 +103,7 @@ impl CpuShareReason {
             CpuShareReason::IdleWidening => "idle_widening",
             CpuShareReason::MaintainMode => "maintain_mode",
             CpuShareReason::DeadlineWidening => "deadline_widening",
+            CpuShareReason::ShareRoute => "share_route",
         }
     }
 }
@@ -130,6 +137,15 @@ impl UnitCpuPlan {
             usable_cores: self.usable_cores,
             cores: cores.clamp(1, self.usable_cores.max(1)),
             reason: CpuShareReason::DeadlineWidening,
+        }
+    }
+
+    /// This plan, on its own cores, for a unit held on the share for the
+    /// scatter route.
+    pub fn share_route(&self) -> Self {
+        UnitCpuPlan {
+            reason: CpuShareReason::ShareRoute,
+            ..*self
         }
     }
 

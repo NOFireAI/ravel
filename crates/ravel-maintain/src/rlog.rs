@@ -1942,6 +1942,16 @@ fn derive_level_workers(
     best
 }
 
+/// Whether a compaction unit bound for the two-level merge would try the
+/// scatter route under `config` (issue #3853): the switch the merge reads
+/// before it calls the route, and the configuration half of the route's
+/// first check, with range cutting on as compaction always runs it. Only an
+/// input with a sort descriptor, which needs the unit's catalogs, is left to
+/// the route itself.
+pub(crate) fn scatter_route_available(config: &CompactorConfig) -> bool {
+    config.rlog_scatter_route && scatter::config_check(config, RangeCut::On).is_ok()
+}
+
 /// A [`Level1Shape`] from what the bucket listing gives before any catalog is
 /// read, for compaction admission (issue #4927): the stored size of the
 /// largest input stands in for its decoded cost `P`, the inputs' stored bytes
