@@ -405,9 +405,10 @@ impl LogQuery {
     }
 
     /// Whether this query's block predicate is `has_word` arms only (ADR-5009
-    /// decision 1): the content list holds one or more [`Predicate::HasWord`]
-    /// arms on `body` or `severity_text`, And-flattened, and nothing else, and
-    /// there is no prune-only arm, no stream-attribute arm and no KEY_IDX arm.
+    /// decisions 1 and 3): the content list holds one or more
+    /// [`Predicate::HasWord`] or [`Predicate::AnyHasWord`] arms on `body` or
+    /// `severity_text`, And-flattened, and nothing else, and there is no
+    /// prune-only arm, no stream-attribute arm and no KEY_IDX arm.
     ///
     /// The reader prunes such a query by its skip step and the per-block
     /// BLOOM check alone, so a plan pass that places SKIP_IDX, PAGE_DIR and
@@ -422,6 +423,10 @@ impl LogQuery {
         fn has_word_only(p: &Predicate) -> bool {
             match p {
                 Predicate::HasWord {
+                    field: FieldSel::Body | FieldSel::SeverityText,
+                    ..
+                }
+                | Predicate::AnyHasWord {
                     field: FieldSel::Body | FieldSel::SeverityText,
                     ..
                 } => true,

@@ -99,29 +99,100 @@ fn failure<T: AsRef<[u8]>>(query: &[T], fail: &mut [usize]) {
 }
 
 fn stream_match<T: AsRef<[u8]>>(query: &[T], fail: &[usize], value: &[u8]) -> bool {
-    let n = query.len();
-    if n == 0 {
+    if query.is_empty() {
         return true;
     }
     // Query tokens matched by the most recent value tokens.
     let mut state = 0usize;
     try_for_each_token_bytes(value, |tok| {
-        loop {
-            if tok == query[state].as_ref() {
-                state += 1;
-                if state == n {
-                    return ControlFlow::Break(());
-                }
-                break;
-            }
-            if state == 0 {
-                break;
-            }
-            state = fail[state - 1];
+        if step(query, fail, &mut state, tok) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        ControlFlow::Continue(())
     })
     .is_break()
+}
+
+/// Advances the match state of a non-empty `query` by one value token and
+/// reports whether the whole query has now matched.
+fn step<T: AsRef<[u8]>>(query: &[T], fail: &[usize], state: &mut usize, tok: &[u8]) -> bool {
+    loop {
+        let Some(want) = query.get(*state) else {
+            return true;
+        };
+        if tok == want.as_ref() {
+            *state += 1;
+            return *state == query.len();
+        }
+        if *state == 0 {
+            return false;
+        }
+        *state = fail.get(*state - 1).copied().unwrap_or(0);
+    }
+}
+
+/// Words whose match states [`AnyPhraseMatcher::matches`] keeps on the stack.
+/// A matcher with more words allocates its states once per call.
+const STACK_WORDS: usize = 32;
+
+/// A disjunction of phrase queries, each tokenized once, matched against many
+/// values. A value matches when any word's phrase matches it, exactly as the
+/// OR of [`phrase_match`] over the words would say.
+///
+/// [`AnyPhraseMatcher::matches`] tokenizes the value once and advances every
+/// word's match state on each token, stopping at the first word that matches.
+#[derive(Clone, Debug)]
+pub struct AnyPhraseMatcher {
+    words: Vec<PhraseMatcher>,
+    /// Some word has no tokens, so every value matches.
+    any_empty: bool,
+}
+
+impl AnyPhraseMatcher {
+    /// Tokenizes each word and precomputes its failure function.
+    pub fn new<W: AsRef<str>>(words: &[W]) -> Self {
+        let words: Vec<PhraseMatcher> = words
+            .iter()
+            .map(|w| PhraseMatcher::new(w.as_ref()))
+            .collect();
+        let any_empty = words.iter().any(|m| m.query.is_empty());
+        Self { words, any_empty }
+    }
+
+    /// Whether any word's tokens appear in `value` as a contiguous run. A word
+    /// with no tokens matches every value, and no words match nothing;
+    /// otherwise a value that is not valid UTF-8 matches nothing. Allocates
+    /// nothing for up to 32 words.
+    pub fn matches(&self, value: &[u8]) -> bool {
+        if self.any_empty {
+            return true;
+        }
+        match self.words.len() {
+            0 => false,
+            1 => self
+                .words
+                .first()
+                .is_some_and(|m| stream_match(&m.query, &m.fail, value)),
+            n if n <= STACK_WORDS => {
+                let mut states = [0usize; STACK_WORDS];
+                self.run(value, &mut states[..n])
+            }
+            n => self.run(value, &mut vec![0usize; n]),
+        }
+    }
+
+    fn run(&self, value: &[u8], states: &mut [usize]) -> bool {
+        try_for_each_token_bytes(value, |tok| {
+            for (m, state) in self.words.iter().zip(states.iter_mut()) {
+                if step(&m.query, &m.fail, state, tok) {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .is_break()
+    }
 }
 
 /// The implementation before #5020, kept as the oracle for the differential
@@ -276,6 +347,69 @@ mod tests {
             let want = reference_phrase_match(&value, &word);
             prop_assert_eq!(phrase_match(&value, &word), want);
             prop_assert_eq!(PhraseMatcher::new(&word).matches(&value), want);
+        }
+
+        /// `AnyPhraseMatcher` matches a value exactly when some word's
+        /// `phrase_match` does, on ASCII, Unicode and invalid-UTF-8 values,
+        /// for zero words, words with no tokens, and more words than the
+        /// stack holds. Some words are windows of the body's own text so
+        /// matches are common.
+        #[test]
+        fn any_phrase_match_equals_or_of_phrase_match(
+            value in body(),
+            words in proptest::collection::vec(query(), 0..6),
+            from_body in proptest::collection::vec(
+                (any::<proptest::sample::Index>(), 0usize..20),
+                0..3,
+            ),
+            many in any::<bool>(),
+        ) {
+            let text = String::from_utf8_lossy(&value);
+            let chars: Vec<char> = text.chars().collect();
+            let mut words = words;
+            for (start, len) in from_body {
+                let s = start.index(chars.len() + 1);
+                words.push(chars[s..(s + len).min(chars.len())].iter().collect());
+            }
+            if many {
+                // Past the stack's word count: the states go on the heap.
+                let pad = STACK_WORDS + 1 - words.len().min(STACK_WORDS + 1);
+                words.extend(std::iter::repeat_n("absent".to_string(), pad));
+                words.rotate_right(pad);
+            }
+            let want = words.iter().any(|w| phrase_match(&value, w));
+            prop_assert_eq!(AnyPhraseMatcher::new(&words).matches(&value), want);
+            let reference = words.iter().any(|w| reference_phrase_match(&value, w));
+            prop_assert_eq!(want, reference);
+        }
+    }
+
+    #[test]
+    fn any_phrase_match_known_cases() {
+        let cases: &[(&[u8], &[&str], bool)] = &[
+            (b"disk failed to place pod", &["failed to place"], true),
+            (b"failed: could not place", &["failed to place"], false),
+            (b"failed to place", &["x", "y", "failed to place"], true),
+            (b"x y z", &["a", "b"], false),
+            (b"x y z", &[], false),
+            (b"\xff x", &[], false),
+            (b"\xff x", &["a", ""], true),
+            (b"\xff x", &["x"], false),
+            (b"a a a b", &["c", "a a b"], true),
+            (b"a b a b a c", &["a b a c", "z"], true),
+            ("İstanbul calling".as_bytes(), &["nope", "ISTANBUL"], true),
+        ];
+        for &(value, words, want) in cases {
+            assert_eq!(
+                AnyPhraseMatcher::new(words).matches(value),
+                want,
+                "{value:?} {words:?}"
+            );
+            assert_eq!(
+                words.iter().any(|w| phrase_match(value, w)),
+                want,
+                "{value:?} {words:?}"
+            );
         }
     }
 }

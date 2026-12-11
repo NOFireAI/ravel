@@ -4,3 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc 6b90535b570db12e8cfa1e5ee4394f0d4e51c9d1cdad27a2beb45db9068f99eb # shrinks to corpus = [LogRecord { stream_id: LogStreamId([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), stream_attrs: [1, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 2, 115, 51, 5, 115, 99, 111, 112, 101, 1, 49, 0], ts_ns: 0, observed_ts_ns: 0, severity_num: 0, severity_text: "INFO", body: "İstanbul", trace_id: None, span_id: None, flags: 0, attrs: [] }], words = ["error ok", "ISTANBUL"], block_target_records = 2

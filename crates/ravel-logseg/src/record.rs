@@ -514,6 +514,19 @@ pub enum Predicate {
         field: FieldSel,
         word: String,
     },
+    /// The OR of [`Predicate::HasWord`] on one field over `words` (ADR-5009
+    /// decision 3): a row matches when any word's phrase matches the field,
+    /// and an empty `words` matches no row. The field is tokenized once per
+    /// row for all the words.
+    ///
+    /// A block may hold a match only if, for at least one word, every token
+    /// of that word passes the block's bloom. A word with no tokens matches
+    /// every row whose field is present, as `HasWord` does, so it disables
+    /// bloom pruning for the arm.
+    AnyHasWord {
+        field: FieldSel,
+        words: Vec<String>,
+    },
     Equals {
         field: FieldSel,
         value: AttrValue,
