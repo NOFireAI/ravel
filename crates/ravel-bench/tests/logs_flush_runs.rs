@@ -197,3 +197,18 @@ fn bypass_shapes_form_no_runs_and_write_identical_bytes() {
         }
     }
 }
+
+/// The churn shape leaves no attribute of any kind constant over a stream,
+/// booleans included: the edge fixture's `flag` and the random flushes'
+/// booleans form no run once churned.
+#[test]
+fn churn_shape_churns_every_kind() {
+    let mut flushes = vec![edge_rows()];
+    flushes.extend((0..200).map(fuzz_rows));
+    for (i, rows) in flushes.iter().enumerate() {
+        let churned = churn_shape(rows);
+        byte_check(&churned, i as u64).unwrap_or_else(|e| panic!("flush {i}: {e:#}"));
+        let counts = Arm::RunB.run(&churned, i as u64).expect("RUN-B").counts;
+        assert_eq!(counts.runs, 0, "flush {i}");
+    }
+}
