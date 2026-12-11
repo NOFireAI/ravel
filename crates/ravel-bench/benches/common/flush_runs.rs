@@ -138,7 +138,7 @@ pub fn churn_shape(rows: &[NormalizedLogRecord]) -> Vec<NormalizedLogRecord> {
         .enumerate()
         .map(|(i, r)| {
             let k = seen.entry(r.stream_id).or_insert(0);
-            let parity = *k % 2 == 0;
+            let parity = k.is_multiple_of(2);
             *k += 1;
             let mut out = r.clone();
             for (_, v) in &mut out.attrs {
