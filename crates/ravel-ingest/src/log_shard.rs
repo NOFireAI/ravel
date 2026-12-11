@@ -7808,3 +7808,381 @@ mod inflight_guard_tests {
         );
     }
 }
+
+/// Issue #3853: thread CPU per record of the two separate size walks (the
+/// router's [`est_record_bytes`] and the shard's [`est_record_object_bytes`])
+/// against one fused walk returning both. Run in release:
+/// `cargo test --release -p ravel-ingest --lib -- --ignored --nocapture size_walk`.
+///
+/// The fused walk was measured as a candidate and not adopted: on the logs
+/// ingest CPU bench's cluster shape and on a nested shape it saved less than
+/// the 0.2 microseconds per line the change was registered to need.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)]
+mod size_walk_measurement {
+    use std::hint::black_box;
+
+    use ravel_logseg::stream_attrs_bytes;
+    use ravel_types::logstream::log_stream_id;
+
+    use super::*;
+
+    const ROUNDS: usize = 10;
+
+    /// A record's two size estimates: [`est_record_bytes`] (`memory`) and
+    /// [`est_record_object_bytes`] (`object`).
+    struct RecordSizes {
+        memory: usize,
+        object: usize,
+    }
+
+    /// The leaf bytes (`.0`, every key and leaf value byte) and the struct
+    /// header bytes (`.1`) of one attribute value, so one walk yields both
+    /// [`attr_value_len`] (`.0 + .1`) and [`attr_value_object_len`] (`.0`).
+    fn attr_value_leaf_and_header(value: &AttrValue) -> (usize, usize) {
+        match value {
+            AttrValue::Str(s) => (s.len(), 0),
+            AttrValue::Bytes(b) => (b.len(), 0),
+            AttrValue::I64(_) | AttrValue::F64(_) => (8, 0),
+            AttrValue::Bool(_) => (1, 0),
+            AttrValue::List(items) => items.iter().fold((0, 0), |(leaf, header), v| {
+                let (l, h) = attr_value_leaf_and_header(v);
+                (leaf + l, header + size_of::<AttrValue>() + h)
+            }),
+            AttrValue::Map(entries) => entries.iter().fold((0, 0), |(leaf, header), (k, v)| {
+                let (l, h) = attr_value_leaf_and_header(v);
+                (
+                    leaf + k.len() + l,
+                    header + size_of::<(String, AttrValue)>() + h,
+                )
+            }),
+        }
+    }
+
+    /// The fused candidate: [`est_record_bytes`] and
+    /// [`est_record_object_bytes`] of `rec` from one walk of its attributes.
+    fn est_record_sizes(rec: &NormalizedLogRecord) -> RecordSizes {
+        let mut leaf = 0usize;
+        let mut header = 0usize;
+        for (k, v) in &rec.attrs {
+            let (l, h) = attr_value_leaf_and_header(v);
+            leaf += k.len() + l;
+            header += size_of::<(String, AttrValue)>() + h;
+        }
+        let payload = rec.body.len() + rec.severity_text.len() + rec.stream_attrs.len() + leaf;
+        RecordSizes {
+            memory: payload + header + 32,
+            object: payload + LOG_RECORD_OBJECT_FIXED_BYTES,
+        }
+    }
+
+    /// Thread CPU of the calling thread, in ns, from the scheduler's own
+    /// runtime counter. It can trail by up to one scheduler tick, so every arm
+    /// below runs for at least about 100 ms.
+    fn thread_cpu_ns() -> u64 {
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").expect("schedstat");
+        s.split_whitespace()
+            .next()
+            .and_then(|f| f.parse().ok())
+            .expect("schedstat first field")
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn word(&mut self, min: u64, max: u64) -> String {
+            let len = min + self.below(max - min + 1);
+            (0..len)
+                .map(|_| char::from(b'a' + self.below(26) as u8))
+                .collect()
+        }
+
+        fn hex32(&mut self) -> String {
+            format!("{:016x}{:016x}", self.next(), self.next())
+        }
+    }
+
+    type Attrs = Vec<(String, AttrValue)>;
+    type Stream = (LogStreamId, Arc<[u8]>);
+
+    /// The logs ingest CPU bench's cluster shape (benchmarks/logs-ingest-cpu):
+    /// 125 hosts with 3 fields each, 40 apps with 22 to 32 fields each, of
+    /// which `(n + 5) / 10` are per-line enums and as many are per-line
+    /// high-cardinality values, the rest constant for the app; bodies of 100
+    /// to 200 bytes. With `nested`, every record also carries two `Map`
+    /// values (one holding a `List`) and one `List`.
+    fn cluster_records(seed: u64, n: usize, nested: bool) -> Vec<NormalizedLogRecord> {
+        let mut rng = Rng(seed);
+        let hosts: Vec<(String, Attrs)> = (0..125)
+            .map(|h| {
+                let fields = ["zone", "instance_type", "os_image"]
+                    .iter()
+                    .map(|k| (k.to_string(), AttrValue::Str(rng.word(6, 14))))
+                    .collect();
+                (format!("web{h:02}"), fields)
+            })
+            .collect();
+        let apps: Vec<(String, usize, Attrs)> = (0..40)
+            .map(|a| {
+                let fields = 22 + rng.below(11) as usize;
+                let per_line = (fields + 5) / 10;
+                let constant = fields - 2 * per_line;
+                let mut consts: Vec<(String, AttrValue)> = (0..constant - 1)
+                    .map(|i| (format!("app.field_{i:02}"), AttrValue::Str(rng.word(3, 10))))
+                    .collect();
+                consts.push(("replicas".to_string(), AttrValue::I64(3)));
+                (format!("checkout{a}"), per_line, consts)
+            })
+            .collect();
+        let mut blobs: HashMap<(usize, usize), Stream> = HashMap::new();
+        (0..n)
+            .map(|i| {
+                let h = rng.below(hosts.len() as u64) as usize;
+                let a = rng.below(apps.len() as u64) as usize;
+                let (host, host_fields) = &hosts[h];
+                let (app, per_line, consts) = &apps[a];
+                let (stream_id, stream_attrs) = blobs
+                    .entry((h, a))
+                    .or_insert_with(|| {
+                        let res = vec![
+                            ("host.name".to_string(), AttrValue::Str(host.clone())),
+                            ("service.name".to_string(), AttrValue::Str(app.clone())),
+                        ];
+                        (
+                            log_stream_id(&res, "", "", &[]),
+                            stream_attrs_bytes(&res, "", "", &[]).into(),
+                        )
+                    })
+                    .clone();
+                let mut attrs: Vec<(String, AttrValue)> = host_fields.clone();
+                attrs.extend(consts.iter().cloned());
+                for e in 0..*per_line {
+                    attrs.push((format!("enum_{e}"), AttrValue::Str(rng.word(4, 8))));
+                }
+                let high: [(&str, AttrValue); 6] = [
+                    ("request_id", AttrValue::Str(rng.hex32())),
+                    ("trace_id", AttrValue::Str(rng.hex32())),
+                    (
+                        "path",
+                        AttrValue::Str(format!("/api/v1/{}", rng.word(6, 14))),
+                    ),
+                    (
+                        "user_id",
+                        AttrValue::Str(format!("u{}", rng.below(1_000_000))),
+                    ),
+                    ("duration_ms", AttrValue::I64(rng.below(5_000) as i64)),
+                    ("response_bytes", AttrValue::I64(rng.below(100_000) as i64)),
+                ];
+                attrs.extend(
+                    high.into_iter()
+                        .take(*per_line)
+                        .map(|(k, v)| (k.to_string(), v)),
+                );
+                if nested {
+                    attrs.push((
+                        "http.request.headers".to_string(),
+                        AttrValue::Map(
+                            ["accept", "user-agent", "x-forwarded-for", "content-type"]
+                                .iter()
+                                .map(|k| (k.to_string(), AttrValue::Str(rng.word(8, 24))))
+                                .collect(),
+                        ),
+                    ));
+                    attrs.push((
+                        "k8s.labels".to_string(),
+                        AttrValue::Map(vec![
+                            ("app".to_string(), AttrValue::Str(app.clone())),
+                            ("tier".to_string(), AttrValue::Str(rng.word(3, 8))),
+                            (
+                                "ports".to_string(),
+                                AttrValue::List(vec![AttrValue::I64(80), AttrValue::I64(443)]),
+                            ),
+                        ]),
+                    ));
+                    attrs.push((
+                        "tags".to_string(),
+                        AttrValue::List((0..4).map(|_| AttrValue::Str(rng.word(3, 9))).collect()),
+                    ));
+                }
+                let mut body = String::new();
+                let body_len = 100 + rng.below(101) as usize;
+                while body.len() < body_len {
+                    body.push_str(&rng.word(2, 9));
+                    body.push(' ');
+                }
+                body.truncate(body_len);
+                NormalizedLogRecord {
+                    stream_id,
+                    stream_attrs,
+                    ts_ns: 1_700_000_000_000_000_000 + i as i64,
+                    observed_ts_ns: 0,
+                    severity_num: 9,
+                    severity_text: "INFO".to_string(),
+                    body,
+                    trace_id: None,
+                    span_id: None,
+                    flags: 0,
+                    attrs,
+                }
+            })
+            .collect()
+    }
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    }
+
+    /// One arm: `passes` walks over `records`, returning ns of thread CPU per
+    /// record and the summed figure(s).
+    fn arm(records: &[NormalizedLogRecord], passes: usize, which: u8) -> (f64, usize, usize) {
+        let mut mem = 0usize;
+        let mut obj = 0usize;
+        let start = thread_cpu_ns();
+        for _ in 0..passes {
+            for rec in black_box(records) {
+                match which {
+                    0 => mem += est_record_bytes(black_box(rec)),
+                    1 => obj += est_record_object_bytes(black_box(rec)),
+                    _ => {
+                        let s = est_record_sizes(black_box(rec));
+                        mem += s.memory;
+                        obj += s.object;
+                    }
+                }
+            }
+        }
+        let ns = thread_cpu_ns() - start;
+        (
+            ns as f64 / (passes * records.len()) as f64,
+            mem / passes,
+            obj / passes,
+        )
+    }
+
+    /// Runs the three arms interleaved over `records` and returns the median
+    /// thread CPU saved per record, in ns. Fails when the records' mean
+    /// attribute count is outside `attrs_band`, when any total differs between
+    /// the arms, or when any timing is not a positive finite figure.
+    fn measure(
+        label: &str,
+        records: &[NormalizedLogRecord],
+        passes: usize,
+        attrs_band: (f64, f64),
+    ) -> f64 {
+        let attrs: usize = records.iter().map(|r| r.attrs.len()).sum();
+        let attrs_per_record = attrs as f64 / records.len() as f64;
+        assert!(
+            (attrs_band.0..=attrs_band.1).contains(&attrs_per_record),
+            "{label}: {attrs_per_record:.1} attrs per record, outside {attrs_band:?}"
+        );
+        let expect_mem: usize = records.iter().map(est_record_bytes).sum();
+        let expect_obj: usize = records.iter().map(est_record_object_bytes).sum();
+        let mut sep_mem = Vec::new();
+        let mut sep_obj = Vec::new();
+        let mut fused = Vec::new();
+        let mut saved = Vec::new();
+        for round in 0..ROUNDS {
+            let mut t = [0f64; 3];
+            for k in 0..3 {
+                let which = ((round + k) % 3) as u8;
+                let (ns, mem, obj) = arm(records, passes, which);
+                match which {
+                    0 => assert_eq!(mem, expect_mem, "{label}: memory total differs"),
+                    1 => assert_eq!(obj, expect_obj, "{label}: object total differs"),
+                    _ => {
+                        assert_eq!(mem, expect_mem, "{label}: fused memory total differs");
+                        assert_eq!(obj, expect_obj, "{label}: fused object total differs");
+                    }
+                }
+                assert!(
+                    ns.is_finite() && ns > 0.0,
+                    "{label}: arm {which} measured {ns} ns"
+                );
+                t[which as usize] = ns;
+            }
+            eprintln!(
+                "{label} round {round}: memory {:.1} ns, object {:.1} ns, fused {:.1} ns, \
+                 saved {:.1} ns per record",
+                t[0],
+                t[1],
+                t[2],
+                t[0] + t[1] - t[2]
+            );
+            sep_mem.push(t[0]);
+            sep_obj.push(t[1]);
+            fused.push(t[2]);
+            saved.push(t[0] + t[1] - t[2]);
+        }
+        let min_saved = saved.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_saved = saved.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let med_saved = median(saved);
+        eprintln!(
+            "{label}: {} records, {:.1} attrs per record, {passes} passes per arm; median \
+             memory {:.1} ns, object {:.1} ns, fused {:.1} ns; saved per record median \
+             {med_saved:.1} ns (min {min_saved:.1}, max {max_saved:.1}); totals equal",
+            records.len(),
+            attrs_per_record,
+            median(sep_mem),
+            median(sep_obj),
+            median(fused),
+        );
+        med_saved
+    }
+
+    /// Registered (issue #3853): 0.25 to 0.55 microseconds saved per line.
+    /// Kill line: below 0.2 microseconds, or any difference in either total.
+    #[test]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    fn size_walk_measurement() {
+        let request = cluster_records(0x3853, 2_000, false);
+        let request_nested = cluster_records(0x3853, 2_000, true);
+        let large = cluster_records(0x3854, 200_000, false);
+        let cluster = measure("cluster, 2,000 records", &request, 2_000, (28.0, 31.0));
+        let nested = measure(
+            "nested, 2,000 records",
+            &request_nested,
+            1_000,
+            (31.0, 34.0),
+        );
+        let cold = measure("cluster, 200,000 records", &large, 10, (28.0, 31.0));
+        eprintln!(
+            "saved per line: cluster {:.3} us, nested {:.3} us, cluster beyond cache {:.3} us; \
+             kill line 0.2 us",
+            cluster / 1000.0,
+            nested / 1000.0,
+            cold / 1000.0,
+        );
+    }
+
+    /// The fused candidate the measurement times returns exactly
+    /// [`est_record_bytes`] and [`est_record_object_bytes`], record by record,
+    /// on both measured shapes.
+    #[test]
+    fn fused_candidate_equals_both_estimates() {
+        for nested in [false, true] {
+            for rec in cluster_records(0x3853, 200, nested) {
+                let sizes = est_record_sizes(&rec);
+                assert_eq!(sizes.memory, est_record_bytes(&rec));
+                assert_eq!(sizes.object, est_record_object_bytes(&rec));
+            }
+        }
+    }
+}
