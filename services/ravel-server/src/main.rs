@@ -437,6 +437,25 @@ async fn main() -> anyhow::Result<()> {
     if matches!(cli.mode, Mode::Maintain)
         && let Some((dir, source)) = cli.resolve_maintain_scratch_dir()
     {
+        match ravel_server::maintain_scratch::sweep_for_source(
+            source,
+            &std::env::temp_dir(),
+            std::process::id(),
+            ravel_server::maintain_scratch::pid_is_alive,
+        ) {
+            None => {}
+            Some(Ok(report)) => tracing::info!(
+                removed = report.removed.len(),
+                removed_bytes = report.removed_bytes,
+                skipped = report.skipped.len(),
+                skipped_dirs = ?report.skipped,
+                "maintenance: reclaimed stale default scratch directories"
+            ),
+            Some(Err(e)) => tracing::warn!(
+                error = %e,
+                "maintenance: could not list the temporary directory for stale default scratch directories"
+            ),
+        }
         ravel_server::config::prepare_maintain_scratch_dir(&dir)?;
         tracing::info!(
             dir = %dir.display(),
