@@ -2265,8 +2265,8 @@ either path; neither flag reaches the other cache. The column-statistics
 cache is the third hard carve: 2% of the budget
 (`--column-stats-cache-max-bytes` overrides it), and a flat 64 MiB when
 memory cannot be read. The catalog's process-wide record-cache budget is the
-fourth: 2% of the budget, never below 90,000,000 bytes
-(`--catalog-record-cache-max-bytes` overrides it), and none when memory
+fourth: 2% of the budget, never below 90,000,000 bytes, and 10% of a budget
+below 900,000,000 bytes (`--catalog-record-cache-max-bytes` overrides it), and none when memory
 cannot be read (ADR-3513). Whatever remains after the four carves
 (`memory_budget_bytes` minus the sum of the four resolved hard carves)
 sizes a single shared `ravel_memory::MemoryBudget`
