@@ -2265,8 +2265,8 @@ either path; neither flag reaches the other cache. The column-statistics
 cache is the third hard carve: 2% of the budget
 (`--column-stats-cache-max-bytes` overrides it), and a flat 64 MiB when
 memory cannot be read. The catalog's process-wide record-cache budget is the
-fourth: 2% of the budget, never below 90,000,000 bytes
-(`--catalog-record-cache-max-bytes` overrides it), and none when memory
+fourth: 2% of the budget, never below 90,000,000 bytes, and 10% of a budget
+below 900,000,000 bytes (`--catalog-record-cache-max-bytes` overrides it), and none when memory
 cannot be read (ADR-3513). Whatever remains after the four carves
 (`memory_budget_bytes` minus the sum of the four resolved hard carves)
 sizes a single shared `ravel_memory::MemoryBudget`
@@ -2279,9 +2279,9 @@ budget, not only strictly above it (see ADR-1170's 2026-09-07 amendment): a
 remainder of exactly `0` is exactly as unusable as a negative one, since it
 builds the same refuse-everything `MemoryBudget::new(0)`. A typed
 `MemoryBudgetExceeded` error names every figure so the fix is in the error
-message: lower `--cache-max-bytes`, `--catalog-cache-max-bytes` or
-`--column-stats-cache-max-bytes`, or raise
-the host's available memory. A `0`-byte `memory_budget_bytes` reaching this
+message: lower `--cache-max-bytes`, `--catalog-cache-max-bytes`,
+`--column-stats-cache-max-bytes` or `--catalog-record-cache-max-bytes`, or
+raise the host's available memory. A `0`-byte `memory_budget_bytes` reaching this
 check at all is only possible through an explicit `--memory-budget-bytes 0`
 today: a *derived* budget that small already refuses earlier, at startup,
 with the separate `MemoryBudgetBelowMinimum` error below the 256 MiB minimum
@@ -2340,13 +2340,17 @@ too, defined below).
 `ravel_memory_budget_bytes` is the ceiling of the shared accountant, which is
 the POST-carve remainder: the startup log's `memory_remainder_bytes`, not the
 `memory_budget_bytes` it is named after. Both figures appear in that log, and
-on the 30 GiB reference host they differ by 9.6 GB, so a dashboard comparing
-the gauge against the pre-carve line will find bytes it cannot account for.
+on the 30 GiB reference host they differ by the four hard carves,
+10,222,022,163 bytes (about 10.2 GB, the log's `memory_hard_caps_bytes`), so
+a dashboard comparing the gauge against the pre-carve line will find bytes it
+cannot account for.
 The gauge reads `u64::MAX` (unlimited) on the fallback path, which is any host
 where memory could not be read, whatever `--cache-max-bytes` was set to: that
 clamp keys off the budget's source alone, so an explicit cap on an unmeasured
 host still renders unlimited here while the real ceiling behind it is
-`u64::MAX` minus the three caps. It also reads `u64::MAX` on every
+`u64::MAX` minus the hard carves: the three cache caps, plus
+`--catalog-record-cache-max-bytes` when it is set, since that budget has no
+default when memory could not be read. It also reads `u64::MAX` on every
 `--mode gateway` process, which derives no budget, so a panel that takes the
 maximum across pods filters on `mode!="gateway"`.
 
