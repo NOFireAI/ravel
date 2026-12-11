@@ -3049,77 +3049,112 @@ mod tests {
         assert_eq!(after, kept, "the plan kept decoded directory entries");
     }
 
-    /// A fragment that reads back larger than the spill recorded is charged
-    /// what it holds. With every fragment's recorded cost set to 1 byte, far
-    /// below its [`fragment_cost`], a build under a window budget of 8
-    /// fragments counts every fragment in `fragments_past_recorded` and
-    /// charges each its [`fragment_cost`] as read back: its windows, carry,
-    /// window peak, largest and smallest charge and tracked peak equal those
-    /// of the same build without recorded costs, the tracked peak equals the
-    /// most a window held and is at most the budget plus the largest
-    /// fragment, and it publishes the same parts. The plan, replaying the
-    /// 1-byte costs, loads every stream in one window, fewer windows than
-    /// the build loads: the build follows its charges, not the plan, and
-    /// does not refuse.
+    /// What a fragment counts against its window when the spill recorded a
+    /// cost other than what it reads back as, under a window budget of 8
+    /// fragments, one range worker and a tracker.
+    #[derive(Clone, Copy, Debug)]
+    enum Recorded {
+        /// No recorded costs: each fragment charged its cost as read back.
+        None,
+        /// Every recorded cost 1 byte, below every fragment's
+        /// [`fragment_cost`] as read back.
+        Below,
+        /// Every recorded cost the largest fragment's [`fragment_cost`] as
+        /// read back, at or above every fragment's.
+        Largest,
+    }
+
+    /// One [`Recorded`] leg: its window budget, the largest fragment's
+    /// [`fragment_cost`] as read back, the plan over its recorded costs and
+    /// the build.
+    async fn charge_leg(
+        fx: &Fixture,
+        config: &CompactorConfig,
+        recorded: Recorded,
+    ) -> (u64, u64, Option<WindowPlan>, ScatterBuild) {
+        let unit = UnitDir::new();
+        let readers = spill(fx, &unit.0, 3);
+        let largest = largest_heap(&readers);
+        let budget = 8 * largest;
+        let cost = match recorded {
+            Recorded::None => None,
+            Recorded::Below => Some(1),
+            Recorded::Largest => Some(largest),
+        };
+        let costs = cost.map(|cost| {
+            let mut costs = FragmentCosts::new();
+            for r in readers.iter() {
+                for k in 0..r.ranges().len() {
+                    for e in r.peek_entries(k).expect("peek") {
+                        costs.insert((e.stream.ordinal, e.first), cost);
+                    }
+                }
+            }
+            Arc::new(costs)
+        });
+        let plan = ScatterBuildPlan {
+            costs,
+            ..plan(&Case {
+                w: 1,
+                workers: 1,
+                budget,
+                encode: 2,
+            })
+        };
+        let planned = match plan.costs {
+            Some(_) => Some(
+                plan_windows(Arc::clone(&readers), fx.stream_records(), &plan, None)
+                    .await
+                    .expect("plan"),
+            ),
+            None => None,
+        };
+        let built = scatter_path(
+            fx,
+            readers,
+            &unit.0,
+            &plan,
+            config,
+            &MemoryStore::new(),
+            true,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{recorded:?}: {e}"));
+        (budget, largest, planned, built)
+    }
+
+    /// Each fragment is charged the larger of its recorded cost and its
+    /// [`fragment_cost`] as read back ([`Held::charge`]), against its window
+    /// and to the tracker alike.
+    ///
+    /// With every recorded cost 1 byte, below what every fragment reads back
+    /// as, the build counts every fragment in `fragments_past_recorded` and
+    /// charges each its cost as read back: its windows, carry, window peak,
+    /// largest and smallest charge and tracked peak equal those of the build
+    /// without recorded costs, the tracked peak equals the most a window
+    /// held and is at most the budget plus the largest fragment, and it
+    /// publishes the same parts. The plan, replaying the 1-byte costs, loads
+    /// every stream in one window, fewer windows than the build loads: the
+    /// build follows its charges, not the plan, and does not refuse.
+    ///
+    /// With every recorded cost the largest fragment's, the build charges
+    /// every fragment that recorded figure (largest and smallest charge
+    /// equal), counts none past its recorded cost, and its windows and
+    /// carry are the plan's, over more windows than streams.
     #[tokio::test]
-    async fn a_fragment_past_its_recorded_cost_is_charged_what_it_holds() {
+    async fn each_fragment_is_charged_the_larger_of_recorded_and_read_back() {
         let fx = fixture(&Spec::cross(23));
         let config = config(fx.estimate() / 5, fx.total() / 4, true);
         let streams = fx.rows.len() as u64;
-        let mut builds = Vec::new();
-        for recorded in [None, Some(1u64)] {
-            let unit = UnitDir::new();
-            let readers = spill(&fx, &unit.0, 3);
-            let largest = largest_heap(&readers);
-            let budget = 8 * largest;
-            let costs = recorded.map(|cost| {
-                let mut costs = FragmentCosts::new();
-                for r in readers.iter() {
-                    for k in 0..r.ranges().len() {
-                        for e in r.peek_entries(k).expect("peek") {
-                            costs.insert((e.stream.ordinal, e.first), cost);
-                        }
-                    }
-                }
-                Arc::new(costs)
-            });
-            let plan = ScatterBuildPlan {
-                costs,
-                ..plan(&Case {
-                    w: 1,
-                    workers: 1,
-                    budget,
-                    encode: 2,
-                })
-            };
-            let planned = match plan.costs {
-                Some(_) => Some(
-                    plan_windows(Arc::clone(&readers), fx.stream_records(), &plan, None)
-                        .await
-                        .expect("plan"),
-                ),
-                None => None,
-            };
-            let built = scatter_path(
-                &fx,
-                readers,
-                &unit.0,
-                &plan,
-                &config,
-                &MemoryStore::new(),
-                true,
-            )
-            .await
-            .expect("build");
-            builds.push((budget, largest, planned, built));
-        }
-        let (_, _, _, unrecorded) = &builds[0];
-        let (budget, largest, planned, low) = &builds[1];
-        let (u, s) = (&unrecorded.stats, &low.stats);
-        assert_eq!(u.fragments_past_recorded, 0);
+        let (_, _, _, unrecorded) = charge_leg(&fx, &config, Recorded::None).await;
+        let u = &unrecorded.stats;
+        assert_eq!(u.fragments_past_recorded, 0, "{u:?}");
+
+        let (budget, largest, planned, below) = charge_leg(&fx, &config, Recorded::Below).await;
+        let s = &below.stats;
         assert!(s.fragments_loaded > streams, "{s:?}");
         assert_eq!(s.fragments_past_recorded, s.fragments_loaded, "{s:?}");
-        assert_eq!(s.largest_fragment_bytes, *largest, "{s:?}");
+        assert_eq!(s.largest_fragment_bytes, largest, "{s:?}");
         assert_eq!(
             (
                 s.windows,
@@ -3147,7 +3182,107 @@ mod tests {
         assert!(s.windows > streams, "{s:?}");
         let planned = planned.expect("planned");
         assert_eq!(planned.windows, streams, "{planned:?}");
-        assert_same(&unrecorded.parts, &low.parts, "recorded below read back");
+        assert_same(&unrecorded.parts, &below.parts, "recorded below read back");
+
+        let (budget, largest, planned, high) = charge_leg(&fx, &config, Recorded::Largest).await;
+        let s = &high.stats;
+        assert_eq!(s.fragments_past_recorded, 0, "{s:?}");
+        assert_eq!(
+            (s.largest_fragment_bytes, s.smallest_fragment_bytes),
+            (largest, largest),
+            "{s:?}"
+        );
+        assert!(u.smallest_fragment_bytes < largest, "{u:?}");
+        let planned = planned.expect("planned");
+        assert_eq!(
+            (planned.windows, planned.peak_carried_bytes),
+            (s.windows, s.peak_carried_bytes),
+            "the plan and the build disagree: {s:?}"
+        );
+        assert!(s.windows > streams, "{s:?}");
+        assert_eq!(s.peak_window_tracked_bytes, s.peak_held_bytes, "{s:?}");
+        assert!(
+            s.peak_window_tracked_bytes <= budget + s.largest_fragment_bytes,
+            "{s:?} over a budget of {budget}"
+        );
+        assert_same(&unrecorded.parts, &high.parts, "recorded at the largest");
+    }
+
+    /// The window plan refuses with an invariant error a width other than 1,
+    /// a plan without recorded costs, readers whose range lists differ, and
+    /// a stream with rows in the tally that no reader range holds; the same
+    /// readers, costs and tally pass.
+    #[tokio::test]
+    async fn the_window_plan_refuses_what_it_cannot_replay() {
+        let fx = fixture(&Spec::cross(41));
+        let unit = UnitDir::new();
+        let readers = spill(&fx, &unit.0, 3);
+        assert!(fx.reader_ranges().len() > 1);
+        let mut costs = FragmentCosts::new();
+        for r in readers.iter() {
+            for k in 0..r.ranges().len() {
+                for e in r.peek_entries(k).expect("peek") {
+                    costs.insert((e.stream.ordinal, e.first), 1);
+                }
+            }
+        }
+        let base = ScatterBuildPlan {
+            costs: Some(Arc::new(costs)),
+            ..plan(&Case {
+                w: 1,
+                workers: 1,
+                budget: u64::MAX,
+                encode: 1,
+            })
+        };
+        let refused = |got: Result<WindowPlan, ScatterBuildError>, want: &str| match got {
+            Err(ScatterBuildError::Maintain(MaintainError::Invariant(m))) if m.contains(want) => {}
+            other => panic!("want an invariant error with {want:?}, got {other:?}"),
+        };
+        plan_windows(Arc::clone(&readers), fx.stream_records(), &base, None)
+            .await
+            .expect("the plan as given");
+        let wide = ScatterBuildPlan {
+            width_ns: 2,
+            ..base.clone()
+        };
+        refused(
+            plan_windows(Arc::clone(&readers), fx.stream_records(), &wide, None).await,
+            "at width 2, not 1",
+        );
+        let costless = ScatterBuildPlan {
+            costs: None,
+            ..base.clone()
+        };
+        refused(
+            plan_windows(Arc::clone(&readers), fx.stream_records(), &costless, None).await,
+            "without recorded costs",
+        );
+        let mut records = fx.stream_records();
+        records.push(1);
+        refused(
+            plan_windows(Arc::clone(&readers), records, &base, None).await,
+            "is in no reader range",
+        );
+        let empty = |ranges: Vec<Range<u32>>| {
+            ExtentWriter::create(
+                &unit.0,
+                ranges,
+                extent_config(),
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .expect("writer")
+            .finish()
+            .expect("finish")
+        };
+        let mixed: Arc<[ExtentReader]> = Arc::from(vec![
+            empty(fx.reader_ranges()),
+            empty(vec![0..fx.rows.len() as u32]),
+        ]);
+        refused(
+            plan_windows(mixed, fx.stream_records(), &base, None).await,
+            "ranges differ",
+        );
     }
 
     /// Each reader range of each reader is released once, in range order for
