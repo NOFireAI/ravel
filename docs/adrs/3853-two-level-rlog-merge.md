@@ -2379,7 +2379,9 @@ spill change that first calls `gather_runs`.
 <!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4963 correction, the scatter route as built|Amendment (2026-12-09): the lz4 scratch amendment, scatter scratch factors with lz4 pieces (#4976)|Amendment (2026-12-10): the measurement knobs amendment, scatter route knobs for the profile binary (#4976)" pointer="scatter default amendment" -->
 <!-- amendment-supersedes: phrase="the fourth defaults to D2's 130" pointer="scatter default amendment" -->
 
-Three defaults change, so that a `ravel-server --mode maintain` process with
+Three defaults change, so that a `ravel-server` process that runs the
+maintenance loop (`--mode maintain`, and `--mode all` without
+`--disable-maintenance`, ADR-3130's default-mode maintenance amendment) with
 no scratch flag builds a many-input logs unit through the scatter route.
 
 **The route is on by default.** `CompactorConfig::rlog_scatter_route`
@@ -2453,14 +2455,23 @@ the differential tests fails when it does).
 
 **A maintenance process has a scratch directory by default, when it can
 have one safely.** Without `--maintain-scratch-dir` or
-`--no-maintain-scratch-dir`, a `--mode maintain` process resolves
+`--no-maintain-scratch-dir`, a process that runs the maintenance loop
+(`Cli::runs_maintenance`) resolves
 `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory
 (`std::env::temp_dir`, so `TMPDIR` or `/tmp`) as a first candidate
-(`Cli::resolve_maintain_scratch_dir` in
-`services/ravel-server/src/config.rs`), the suffix 64 random bits in 16
+(`Cli::resolve_maintain_scratch_dir_in` in
+`services/ravel-server/src/config.rs`, which `main` reaches through
+`establish_process_scratch`), the suffix 64 random bits in 16
 lowercase hex digits (`random_suffix` in
 `services/ravel-server/src/maintain_scratch.rs`). A configured directory
-wins, and the other modes resolve none. The suffix is in the name so that no
+wins. A process that runs no maintenance loop (`gateway`, `query`, `all`
+with `--disable-maintenance`) resolves none, so it creates no directory and
+sweeps no sibling (the server test
+`startup_establishes_the_default_directory_only_where_maintenance_runs`),
+and it refuses `--maintain-scratch-dir`, `--maintain-scratch-max-bytes`,
+`--no-maintain-scratch-dir`, `--maintain-rlog-scatter` and
+`--no-maintain-rlog-scatter` at startup as it refuses `--maintain-key-file`
+(`scratch_and_route_flags_are_refused_where_no_maintenance_loop_runs`). The suffix is in the name so that no
 other local user can create the path first and leave the process without
 scratch (the server test
 `a_directory_at_the_old_predictable_name_does_not_stop_the_process` fails
@@ -2576,7 +2587,10 @@ the six rules below; rule 6 also governs the directory after startup.
    refusal is not a failure of the pass, and the maintain memo does not hold
    it, so the next pass tries the bucket again. The refusal is recorded on
    the established root, and before each maintenance pass the server reads
-   it back (`DefaultScratch::recover`): it establishes a fresh directory by
+   it back (`DefaultScratch::recover`, which the loop awaits on tokio's
+   blocking pool through `recover_off_worker`, so its directory create,
+   lock and retry pauses never stall an async worker): it establishes a
+   fresh directory by
    rules 2 and 3 under the same temporary directory, makes it the
    established root, holds its owner lock in place of the old one and logs
    one warning naming the old directory, what was found and the new

@@ -1318,9 +1318,14 @@ many of its largest buckets at once.
 Startup refuses any of `--maintain-scratch-max-bytes`,
 `--maintain-level1-workers`, `--maintain-level2-workers` or
 `--maintain-run-block-records` set to `0`, and any of them, or
-`--maintain-rlog-scatter`, given with no directory to use: outside
-`--mode maintain` or with `--no-maintain-scratch-dir`, and without
-`--maintain-scratch-dir`.
+`--maintain-rlog-scatter`, given with no directory to use, that is with
+`--no-maintain-scratch-dir`. A process that runs no maintenance loop
+(`gateway`, `query`, and `all` with `--disable-maintenance`) has no
+directory either: it creates and sweeps no default directory, and refuses
+`--maintain-scratch-dir`, `--maintain-scratch-max-bytes`,
+`--no-maintain-scratch-dir`, `--maintain-rlog-scatter` and
+`--no-maintain-rlog-scatter` at startup, as it refuses
+`--maintain-key-file`.
 
 ## Withholding stamp sums
 

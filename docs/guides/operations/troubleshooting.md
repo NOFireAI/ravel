@@ -1069,9 +1069,10 @@ prints `outcome: GeometryUnsupported` with the same figures, and
 **Action.** No data is at risk. The server records the refusal in its
 in-memory maintain memo and does not plan the bucket again until the process
 restarts; retention still runs on it. Each restart refuses it once more and
-moves the counter by one. To compact these buckets, give the maintain process
-a local scratch directory with `--maintain-scratch-dir` and restart it; a
-release whose `--mode maintain` process has a scratch directory by default
+moves the counter by one. To compact these buckets, give the maintaining
+process a local scratch directory with `--maintain-scratch-dir` and restart
+it; a release whose maintaining processes (`--mode maintain`, and `--mode
+all` without `--disable-maintenance`) have a scratch directory by default
 needs no flag unless the default cannot be used, which the startup warning
 `maintenance: the default scratch directory cannot be used` reports with its
 reason, or `--no-maintain-scratch-dir` is set. It then builds them through the scatter route or in two

@@ -203,9 +203,7 @@ pub async fn recover_off_worker(
     let scratch = Arc::clone(scratch);
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&dispatch, || {
-            scratch.recover(&ScratchHost::system())
-        })
+        tracing::dispatcher::with_default(&dispatch, || scratch.recover(&ScratchHost::system()))
     })
     .await
 }

@@ -19521,7 +19521,11 @@ mod tests {
                 "--maintain-scratch-max-bytes has no effect without --maintain-scratch-dir",
             ),
             (
-                &["--no-maintain-scratch-dir", "--maintain-level1-workers", "2"][..],
+                &[
+                    "--no-maintain-scratch-dir",
+                    "--maintain-level1-workers",
+                    "2",
+                ][..],
                 "--maintain-level1-workers has no effect without --maintain-scratch-dir",
             ),
             (
@@ -19587,7 +19591,11 @@ mod tests {
     fn maintain_level2_flags_are_refused_at_zero_or_without_a_scratch_dir() {
         for (args, needle) in [
             (
-                &["--no-maintain-scratch-dir", "--maintain-level2-workers", "2"][..],
+                &[
+                    "--no-maintain-scratch-dir",
+                    "--maintain-level2-workers",
+                    "2",
+                ][..],
                 "--maintain-level2-workers has no effect without --maintain-scratch-dir",
             ),
             (
