@@ -234,10 +234,18 @@ least recently used rather than in insertion order. After each admission that
 puts the total above `B`, eviction takes the least recently used entry across
 every tenant and both caches, from a cache that keeps at least its floor after
 giving it up, until the total is inside `B` or no cache can give one up. The
-order is exact, not approximated: each eviction compares the oldest entry of
-every partition, so its cost is one comparison per (tenant, cache) partition,
-paid only while the total is above `B`. A lookup only refreshes recency and
-never evicts. When the floors of the tenants actively queried add up past
+order is exact, not approximated: the (tenant, cache) partitions that can give
+up their least recently used entry are kept in one index ordered by that
+entry's recency tick (`RecordCachesState::evictable`), brought up to date on
+every admission, lookup, derivation, prefix invalidation, eviction and tenant
+removal that changes the partition. Each eviction takes the index's first
+partition, and when the index is empty no partition is examined, so the cost
+of choosing victims does not grow with the number of tenants: an admission
+over tenants that are all at their floors examines none, at 4 tenants and at
+400 (`an_admission_over_tenants_at_their_floors_examines_no_partition`), and
+one that evicts six entries examines six partitions
+(`a_run_of_evictions_examines_one_partition_per_eviction`). A lookup only
+refreshes recency and never evicts. When the floors of the tenants actively queried add up past
 `B`, the floors win: `B` holds `B / 18,000,000` tenants' floors (33 at the
 30 GiB reference host's 601,295,421 bytes), and past that each tenant keeps
 up to 18,000,000 bytes, above `B`. Startup logs `B`, the floor per cache and
@@ -325,4 +333,9 @@ also asserts that the miss counter equals the commit-record GETs and that the
 eviction counters move by the stated reason. `crates/ravel-catalog/src/cache.rs`
 pins the two-tenant least-recently-used order, the floors-win total, the
 per-tenant ceiling under a larger `B`, the shared order across both caches,
-and the property test above.
+the property test above, the two victim-selection counts in D3, a property
+test that the index holds exactly the partitions a scan of every partition
+finds evictable and so picks the scan's victim
+(`the_evictable_index_agrees_with_a_scan_of_every_partition`), and that a
+`cache_capacity_per_tenant` of 0 admits nothing to either cache under `B`
+(`a_zero_capacity_admits_nothing_to_either_cache_under_a_budget`).

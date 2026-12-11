@@ -3672,7 +3672,7 @@ pub struct CacheArgs {
     #[arg(long, value_name = "BYTES")]
     pub column_stats_cache_max_bytes: Option<u64>,
 
-    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; default 2% of the memory budget, at least 90 MB (90000000).
+    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; default 2% of the memory budget and at least 90000000 bytes, or 10% of a memory budget below 900000000 bytes; none when the memory budget is unknown.
     ///
     /// One budget covers both caches of every tenant (ADR-3513, process-wide
     /// budget amendment). A tenant's caches grow as its queries need, charged
