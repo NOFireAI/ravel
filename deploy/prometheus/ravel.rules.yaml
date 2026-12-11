@@ -169,9 +169,10 @@ groups:
           runbook: docs/guides/observability.md#the-stamp-coverage-shortfall-alert
 
   - name: ravel-maintain-liveness
-    # These rules assume at least one maintain-mode process is scraped. A
-    # deployment that runs no maintain mode at all (retention, compaction, and
-    # GC disabled by design) has no maintenance loop to be alive, and must drop
+    # These rules assume at least one process that runs the maintenance loop
+    # is scraped: --mode maintain, or --mode all without --disable-maintenance.
+    # A deployment with no such process (retention, compaction, and GC
+    # disabled by design) has no maintenance loop to be alive, and must drop
     # or inhibit this group; the family is absent there and the absent() branch
     # would otherwise fire permanently.
     rules:
@@ -402,8 +403,9 @@ groups:
 
   - name: ravel-maintenance-health
     # Same scoping caveat as ravel-maintain-liveness: these families render
-    # only on a --mode maintain process, so a deployment that scrapes none
-    # must drop this group.
+    # only on a process that runs the maintenance loop (--mode maintain, or
+    # --mode all without --disable-maintenance), so a deployment that scrapes
+    # none must drop this group.
     rules:
       - alert: RavelMaintainOrphanBreakerTripped
         expr: |

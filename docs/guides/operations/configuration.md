@@ -452,8 +452,14 @@ a development or single-operator deployment.
 |---|---|---|
 | Gateway | `--mode gateway`, and the ingest half of `--mode all` | Writes L0 segments and their commit records, idempotency markers, a tenant's provisioning record on adopt, and on a keyed bucket each tenant's recovery manifest under `sys/t/`. Runs no catalog fold: the scheduled fold runs in `--mode maintain` and `--mode all`, though `gateway.json` still carries the fold's catalog grants. On a keyed bucket, reads the durable token map `sys/auth`. Reads each tenant's config record `t/<hash>/config` for its admission-limit overrides, and reads and writes its metric metadata record `t/<hash>/m/meta`. Deletes the admission snapshots of dead ingest processes under `t/<hash>/<signal>/admission/`, its one delete grant; it deletes no durable object. |
 | Query | `--mode query`, and the query half of `--mode all` | Lists and reads commit records, catalog objects and segment data. Runs the catalog fold only through the on-demand fold route, writing catalog snapshot parts, `HEAD` and index objects when it does, and appends query-audit records. On a keyed bucket, reads the durable token map `sys/auth`. Reads each tenant's config record `t/<hash>/config` for its declared typed-column overrides, and its metric metadata record `t/<hash>/m/meta`. Runs the alert evaluator, so it writes alert transitions under `t/<hash>/a/l0/` and `t/<hash>/a/c/` and reads and writes each tenant's alert lease `t/<hash>/a/alert-lease` and state memo `t/<hash>/a/state/latest`. For Parquet table queries, lists and reads the table manifests under `t/<hash>/pq/t/` and reads the location grants record `t/<hash>/pq/grants`. Runs `CREATE EXTERNAL TABLE` and `DROP TABLE` over `POST /api/v1/sql`, so it creates new table manifest versions under `t/<hash>/pq/t/` (create only: it cannot overwrite an existing version) and writes and deletes its own bucket-probe scratch objects under `sys/pq-probe/`. Deletes no data, catalog or control-plane object. |
-| Maintain | `--mode maintain` | Compaction, retention and the sweeper. Runs the scheduled catalog fold, so it also writes catalog snapshot parts, `HEAD`, and index objects (name postings and column stats). The only role that deletes durable data: L0 and L1 segments, commit records, idempotency markers, the query-audit shard, erasure requests (`del/*.dreq`) and superseded Parquet table manifests under `t/<hash>/pq/t/`. It also deletes superseded catalog snapshot parts and index objects, quarantined copies and dead worker records. `ravel-cli parquet sweep`, `ravel-cli parquet repair --delete` and `--delete-version`, `ravel-cli maintain compact-bucket` and `ravel-cli maintain compact-tenant` run under this credential. Reads each tenant's config record `t/<hash>/config` to resolve the retention window, and the alert state memo `t/<hash>/a/state/latest` for alert retention. |
+| Maintain | `--mode maintain`, and the maintenance loop of `--mode all` unless `--disable-maintenance` is set | Compaction, retention and the sweeper. Runs the scheduled catalog fold, so it also writes catalog snapshot parts, `HEAD`, and index objects (name postings and column stats). The only role that deletes durable data: L0 and L1 segments, commit records, idempotency markers, the query-audit shard, erasure requests (`del/*.dreq`) and superseded Parquet table manifests under `t/<hash>/pq/t/`. It also deletes superseded catalog snapshot parts and index objects, quarantined copies and dead worker records. `ravel-cli parquet sweep`, `ravel-cli parquet repair --delete` and `--delete-version`, `ravel-cli maintain compact-bucket` and `ravel-cli maintain compact-tenant` run under this credential. Reads each tenant's config record `t/<hash>/config` to resolve the retention window, and the alert state memo `t/<hash>/a/state/latest` for alert retention. |
 | Admin | `ravel-cli` | One-off bootstrap and mutation commands. Invoked by an operator or a CI job, never by a long-running server. The broadest of the four. Writes each tenant's config record `t/<hash>/config` (`typed-attr-column`, `clustering-key` and `bloom-scope` set commands) and Parquet location grants record `t/<hash>/pq/grants` (`tenant parquet-grant add` and `remove`; `add` also writes and deletes a probe object under `sys/pq-probe/`). See [the Admin credential](deployment.md#the-admin-credential). |
+
+A `--mode all` process therefore needs the Gateway, Query and Maintain grants
+together. Started with `--disable-maintenance`, it runs no maintenance loop
+and needs the Gateway and Query grants only. Under a credential without the
+Maintain grants, the store refuses the writes and deletes of a maintaining
+`all` process's compaction, retention and sweeps.
 
 Under `--tenant-kms-config`, Gateway, Query and Maintain also read and write
 the key-epoch record `t/<hash>/enc` of each configured tenant at startup.
@@ -1321,7 +1327,7 @@ The same flag exists on every process that writes stamps:
 | Surface | Writes |
 |---|---|
 | `ravel-server` in `--mode all` or `gateway` (ingest role) | The commit records of each logs flush. |
-| `ravel-server --mode maintain` (maintain role) | The parts of each logs compaction, migrate and re-encode that the maintenance loop and the background migrate write. |
+| `ravel-server --mode maintain`, and `--mode all` without `--disable-maintenance` (maintain role) | The parts of each logs compaction, migrate and re-encode that the maintenance loop and the background migrate write. |
 | `ravel-cli load` | The commit records of a logs load. |
 | `ravel-cli maintain compact-bucket`, `compact-tenant` and `migrate` | The parts of the logs compactions, migrations and re-encodes the run writes. |
 
@@ -1463,8 +1469,9 @@ and defaults to its shipped value.
     erasure request complete while a flush that can still publish into that
     bucket is in flight.
   - With the late-commit fence on (`--late-commit-fence on`, the default), a
-    `--mode maintain` process also refuses to start with any value other than
-    the default. The fence derives each hour's late-commit cutoff from this
+    process that runs the maintenance loop (`--mode maintain`, and `--mode
+    all` without `--disable-maintenance`) also refuses to start with any value
+    other than the default. The fence derives each hour's late-commit cutoff from this
     value, and every maintainer of a store must share it. See
     [commit records that land after the seal](maintenance.md#commit-records-that-land-after-the-seal)
     for how to run another value.

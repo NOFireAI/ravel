@@ -127,11 +127,17 @@ one key and the store lets exactly one PUT land. The loser gets
 input set and that every part it names is present, and reports that it
 converged; it publishes nothing of its own. Parts it wrote that the winning
 record does not name are collected by the unreferenced-part sweep. The bucket
-claim (`--maintain-claims on`, the default) is keyed by bucket and process
-id, not by the maintain key, so it still works between the two: the process
-that takes the claim builds the bucket, and the other skips it and counts
+claim (`--maintain-claims on`, the default) still works between the two,
+because its key is the bucket and nothing else:
+`sys/maintain/claims/compaction/<work_id>`, where the work id is a hash of
+the tenant, signal, shard and ingest hour. The claiming process's id is a
+field inside the claim, not part of its key, and the claim carries no MAC, so
+the maintain key plays no part in it. Both processes therefore contend for
+the same claim object: the process that takes it builds the bucket, and the
+other finds a live claim held by another process, skips the bucket and counts
 `ravel_maintain_claims_skipped_total`, having paid one bucket listing and one
-GET per input commit record. The same claim keeps fencing a compaction
+GET per input commit record. A key that included the process id would give
+each process its own uncontended claim, and both would build. The same claim keeps fencing a compaction
 against an erasure rewrite of the bucket. Retention tombstones are also
 create-if-absent, the sweeps are idempotent and horizon-gated, the scrubber
 only reads, and the fold publishes its HEAD by compare-and-swap. This is the
@@ -2037,8 +2043,10 @@ LIST requests per tick on the default window, and 2000 under
   pinned.
 
 Both are `ravel-server` flags, `--gc-grace` and `--gc-protection-horizon`, and
-the compactor uses them. **In maintain mode each one must equal the value
-stored in the durable `sys/gc` object or the process refuses to start.** The
+the compactor uses them. **In a process that runs the maintenance loop
+(`--mode maintain`, and `--mode all` without `--disable-maintenance`) each
+one must equal the value stored in the durable `sys/gc` object or the process
+refuses to start.** The
 query deadline must also be less than or equal to the stored maximum query
 duration. A horizon change is therefore a two-step operation and not a rolling
 configuration change. See
@@ -2275,8 +2283,9 @@ Enabling the scrubber requires no storage-policy change:
 
 `sys/compat` records which format version each family is written at.
 `ravel-maintain` reads it through a compat policy,
-`CompactorConfig::compat_policy`. `ravel-server --mode maintain` installs
-one on a keyed bucket (one started with `--tenant-hash-key-file`) and
+`CompactorConfig::compat_policy`. A `ravel-server` that runs the maintenance
+loop (`--mode maintain`, and `--mode all` without `--disable-maintenance`)
+installs one on a keyed bucket (one started with `--tenant-hash-key-file`) and
 renders the counters below on `/metrics`. `ravel-cli maintain migrate` and
 the other `ravel-cli` maintenance commands install none. With no policy,
 every maintenance writer writes exactly the bytes it wrote before the policy
@@ -2883,7 +2892,8 @@ Two things run the procedure. Five `ravel-cli compat` subcommands make the
 operator's steps: `init` adopts the store, `activate` raises a family's
 version, `certify` writes the certificate a reader-retiring release needs,
 `verify` runs the late-write pass on demand, and `status` prints
-`sys/compat`. A `ravel-server --mode maintain` process does the rest: the
+`sys/compat`. A maintaining `ravel-server` process (`--mode maintain`, or
+`--mode all` without `--disable-maintenance`) does the rest: the
 background migration, the daily late-write pass and certify finalization
 (see [Compat maintenance units](#compat-maintenance-units)). No `compat`
 subcommand migrates anything.
@@ -3106,8 +3116,9 @@ The procedure, for family F from version N to N+1:
    ```
 
    The flag is off by default, has no environment variable, and the
-   process refuses to start with it outside `--mode maintain` or without
-   `--tenant-hash-key-file`. Each hourly tick of the compat maintenance
+   process refuses to start with it unless it runs the maintenance loop
+   (`--mode maintain`, or `--mode all` without `--disable-maintenance`), and
+   refuses it without `--tenant-hash-key-file`. Each hourly tick of the compat maintenance
    task, the first as soon as the process joins the maintain live set,
    walks every owned tenant's provisioned metrics, logs and spans signals
    toward the active version under the policy, 10,000 L0 records per
@@ -3203,7 +3214,8 @@ The procedure, for family F from version N to N+1:
      tenant or that certify cannot address (remove it). Rerun; units examined since the last
      saved cursor are examined again, so a large store is cheaper to
      certify in `--budget-records` steps.
-9. **Verify late writes.** A `--mode maintain` process started with
+9. **Verify late writes.** A maintaining process (`--mode maintain`, or
+   `--mode all` without `--disable-maintenance`) started with
    `--tenant-hash-key-file` runs the late-write pass for every certified
    family under the maintain credential: on its first tick after the
    certificate, and then once a day. It needs no `--background-migrate`.

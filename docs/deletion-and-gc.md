@@ -6,9 +6,10 @@ stated in [the consistency model](consistency-model.md#deletion-and-gc), which
 is normative for it. This page is how that guarantee is achieved, plus the
 timing and preconditions of every sweep rule.
 
-Only a `maintain` mode process runs compaction, retention, the sweep, and the
-scrubber; `all` mode does not. A deployment with no `maintain` process never
-deletes an object: its L0 segments accumulate unmerged, retention windows have
+Only a process that runs the maintenance loop runs compaction, retention, the
+sweep, and the scrubber: a `maintain` mode process, and an `all` mode process
+not started with `--disable-maintenance`. A deployment with no such process
+never deletes an object: its L0 segments accumulate unmerged, retention windows have
 no effect, and nothing reclaims storage. See
 docs/guides/operations/maintenance.md.
 
@@ -79,7 +80,7 @@ catalog runs on `<= head_cache_ttl`; a Flight SQL ticket-TTL ceiling must be
 same way and sweeps on its protection horizon, grace and maximum flush
 lifetime, and gates its superseded-input deletes on its `max_query_duration`
 and `head_cache_ttl` through the pinned-query window (ADR-1133, below), as the
-server's maintain mode gates both its retention and superseded-input deletes. A process that can
+server's maintenance loop gates both its retention and superseded-input deletes. A process that can
 read a bootstrapped `sys/gc` and finds a real violation does not start; there is
 no "assume defaults" path, because assumed defaults are precisely the
 cross-process drift this object exists to prevent.

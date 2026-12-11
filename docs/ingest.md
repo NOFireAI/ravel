@@ -1378,7 +1378,8 @@ sets it on the logs pipeline of the ingest role (`--mode all` and
 `gateway`), and `ravel-cli load --no-declared-stat-aggregates` sets it on
 the loader. The compactor's `CompactorConfig::emit_declared_stat_aggregates`
 is set by the same flag on the maintain role (`ravel-server --mode
-maintain`) and on `ravel-cli maintain compact-bucket`, `compact-tenant`
+maintain`, and the maintenance loop of `--mode all` without
+`--disable-maintenance`) and on `ravel-cli maintain compact-bucket`, `compact-tenant`
 and `migrate`. `--mode query` runs no producer and refuses the flag. These
 figures are subject values
 for erasure (docs/deletion-and-gc.md, "Three index object kinds hold no

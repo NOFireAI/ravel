@@ -413,10 +413,18 @@ the MAC, the reject reasons and the reader's check order are unchanged.
    same input set and that every part it names is present, and reports
    `Converged` without publishing; parts it wrote that the record does not
    name are collected by the unreferenced-part sweep. The ADR-1029 bucket
-   claim is keyed by bucket and process id, not by the maintain key, so with
-   claims on (the default) it still keeps the second process from building a
-   bucket the first holds and still fences a compaction against an erasure
-   rewrite. What is lost is work: every listing, scrub read, sweep pass and
+   claim is keyed by the bucket alone
+   (`sys/maintain/claims/compaction/<work_id_hex>`, the work id a keyed
+   blake3 over tenant hash, signal, shard and ingest hour;
+   `crates/ravel-fleet/src/claim.rs`, `compaction_claim_key`). The process id
+   is a field inside the claim record, not part of the key, and the claim
+   carries no MAC, so the maintain key plays no part in it. Both processes
+   contend for the one claim object, and with claims on (the default) the
+   one that does not hold it finds a live claim held by another process id
+   and skips the bucket: the claim still keeps the second process from
+   building a bucket the first holds and still fences a compaction against
+   an erasure rewrite. A key that included the process id would give each
+   process its own uncontended claim, and both would build. What is lost is work: every listing, scrub read, sweep pass and
    fold runs in both, a claim-refused contender still pays the bucket listing
    and one GET per input commit record each pass, and with `--maintain-claims
    off` both merge every bucket in full. The operator's remedy is a shared

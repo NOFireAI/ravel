@@ -627,10 +627,12 @@ expiration, SSE/KMS headers.
 
 | Capability | Flag | Required by |
 |---|---|---|
-| Multipart upload | multipart | `--mode maintain` (forward-looking, see below) |
+| Multipart upload | multipart | A process that runs the maintenance loop: `--mode maintain`, and `--mode all` without `--disable-maintenance` (forward-looking, see below) |
 
 `multipart` is not in `Capabilities::mandatory()`;
-`required_capabilities(Mode::Maintain)` adds it, and no other mode requires it.
+`required_capabilities_for(runs_maintenance)` adds it when the process runs
+the maintenance loop (`Cli::runs_maintenance`), and no other process
+requires it.
 Today `ravel-maintain` writes its compaction outputs as single-PUT
 content-addressed objects (`crates/ravel-maintain/src/build.rs`, a module of
 the crate and not a cargo build script, is where that `put` is issued). The
@@ -640,10 +642,10 @@ permit like any other op
 (`scheduling::tests::a_multipart_part_waits_for_a_permit_of_its_class`), and
 `s3::tests::multipart_parts_carry_checksums_under_integrity` proves every
 part carries a server-verified checksum, not only the first, under
-`upload_integrity`. The maintain-mode requirement stands so that compaction
+`upload_integrity`. The requirement stands so that compaction
 can stream large L1/L2 segments as multipart uploads once it is written to
 use them; `MemoryStore`, `S3Store` and `GcsStore` all report `multipart: true`
-and implement the sequence, so `--mode maintain` starts against the memory
+and implement the sequence, so a maintaining process starts against the memory
 oracle, against any S3-compatible endpoint and against a GCS bucket
 regardless of whether a caller exercises the path. `AzureStore` reports
 `multipart: true` and implements the sequence too (ADR-4158 D1); no shipped

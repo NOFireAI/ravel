@@ -220,8 +220,10 @@ record of each record-less L0 data object from the footer of that object. It
 reads the live L0 prefix only, so you must first copy back anything already
 quarantined (step 2).
 
-1. **Stop maintenance for the tenant.** Stop the `--mode maintain` process
-   completely. If maintenance runs, the sweeper's orphan rule quarantines the
+1. **Stop maintenance for the tenant.** Stop every process that runs the
+   maintenance loop: stop each `--mode maintain` process completely, and
+   restart each `--mode all` process with `--disable-maintenance`. If
+   maintenance runs anywhere, the sweeper's orphan rule quarantines the
    objects while you reattach them.
 
    - This is the one method that protects a tenant under repair whatever its
@@ -280,7 +282,8 @@ quarantined (step 2).
    so run it once for each signal that the tenant writes. Both commands must
    exit zero before you trust the repair.
 
-5. **Resume maintenance.** Restart the `--mode maintain` process. The sweeper
+5. **Resume maintenance.** Start the `--mode maintain` processes again, and
+   restart the `--mode all` processes without `--disable-maintenance`. The sweeper
    now sees the reconstructed records and treats their data objects as
    referenced. Then delete the quarantine copies that you restored from in
    step 2. If you do not, the reaper leaves them until their own horizon.
@@ -924,14 +927,18 @@ into it.
 **Symptom.** Storage keeps growing, retention deletes nothing, and object
 counts per hour stay in the thousands.
 
-**Cause.** No `--mode maintain` process runs. Ingest, query and alert
-evaluation all run without one. The scheduled catalog fold does not, so
-queries also pay listing cost for the whole unsealed span.
+**Cause.** No process runs the maintenance loop: no `--mode maintain`
+process runs, and every `--mode all` process, if any, was started with
+`--disable-maintenance`. Ingest, query and alert evaluation all run without
+one. The scheduled catalog fold runs only in `maintain` and `all` processes,
+so a deployment of `gateway` and `query` processes alone also pays listing
+cost for the whole unsealed span.
 
-**Confirm.** With no process in `--mode maintain`, no `ravel_maintain_*`
-series is present at all. Alert on `absent(ravel_maintain_workers_live)`.
+**Confirm.** With no process running the maintenance loop, no
+`ravel_maintain_*` series is present at all. Alert on
+`absent(ravel_maintain_workers_live)`.
 
-If a maintain process runs but falls behind, four series show which part is
+If a maintaining process runs but falls behind, four series show which part is
 behind. Each has its own entry below.
 
 | Series | Behind |
@@ -945,7 +952,8 @@ behind. Each has its own entry below.
 then narrows it to one bucket: a sealed, uncompacted bucket with a high L0
 record count.
 
-**Action.** Deploy a maintain process. See [Maintenance](maintenance.md).
+**Action.** Deploy a maintain process, or drop `--disable-maintenance` from
+an `all` process. See [Maintenance](maintenance.md).
 
 ### No live maintain worker
 
@@ -1309,7 +1317,7 @@ eligible yet" from "sweep is not running."
 another symptom in this section is present:
 
 - a stalled unit
-- no maintain process at all
+- no process that runs the maintenance loop at all
 - storage growth that persists well past the protection horizon while
   compaction is otherwise healthy
 

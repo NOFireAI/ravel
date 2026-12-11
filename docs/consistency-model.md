@@ -646,10 +646,12 @@ query sees. Guarantees:
   a `missing` entry (`SealDivergenceReport::missing`, exported as the
   `ravel_scrub_seal_divergence_total` counter). It runs on the scrub tick,
   one hour by default (a `--scrub-period` under one hour shortens it), not
-  on the fold cadence. It runs only in a process started with
-  `--mode maintain`, on the replica that owns shard 0 of a signal, and covers
-  the maintained signals (metrics, logs, spans). A single-process `--mode all`
-  deployment runs no scrub task, so nothing detects this case there.
+  on the fold cadence. It runs only in a process that runs the maintenance
+  loop (`--mode maintain`, and `--mode all` without `--disable-maintenance`),
+  on the process that owns shard 0 of a signal, and covers the maintained
+  signals (metrics, logs, spans). A deployment with no such process, such as
+  one made only of `gateway`, `query` and `all --disable-maintenance`
+  processes, runs no scrub task, so nothing detects this case there.
 - The operator-asserted seal sits beside that exception. `ravel-cli catalog
   fold --writers-stopped` and `ravel-cli load --fold-after-load` seal through
   the current hour (the fold's hour, or the latest ingest hour the load
@@ -835,9 +837,11 @@ retention tombstone, a compaction record, or a rewrite record), then logical
 exclusion from newly resolved snapshots, then physical removal by a sweep.
 The one deletion with no record is orphan collection, which removes data
 objects no commit record ever published; it is gated by age and by a fresh
-re-listing of the commit records instead. Only a `maintain` mode
-process runs compaction, retention, the sweep, and the scrubber; a deployment
-with no `maintain` process deletes no durable data. Its one delete is the
+re-listing of the commit records instead. Only a process that runs the
+maintenance loop runs compaction, retention, the sweep, and the scrubber: a
+`maintain` mode process, and an `all` mode process not started with
+`--disable-maintenance`. A deployment with no such process deletes no
+durable data. Its one delete is the
 admission reconcile's reap of dead ingest processes' admission snapshots,
 which are mutable per-process state, not published data.
 
