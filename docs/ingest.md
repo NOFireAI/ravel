@@ -655,11 +655,18 @@ Single task per shard. No locks on the hot path; all state actor-local:
   span object estimate counts, for every span, the name, the status message
   and every attribute's key and value bytes, plus 64 fixed bytes. Both are
   upper bounds on the stored object, because the writers dictionary-encode or
-  intern repeated keys and compress their blocks. On a measured log shape of
-  about 30 attributes per record the estimate was about 12 times the stored
-  bytes, so size-triggered objects came out at 0.7 to 0.8 MB against the
-  8 MiB default `target_bytes`. The span estimate has not been measured
-  against stored bytes.
+  intern repeated keys and compress their blocks. Measured on 2026-12-08 for
+  logs: one server in the default mode and configuration (4 shards, 8 MiB
+  `target_bytes`, 2 s flush delay) on an 8-vCPU host writing to GCS, under
+  120,000 lines per second of OTLP/HTTP logs with 1,221 streams and 29.13
+  attributes per record. Thirty consecutive L0 objects of one shard held
+  337,100 records in 23,509,875 bytes: 783,662 bytes and 11,237 records per
+  object, 69.7 stored bytes per record. They were written about 0.4 s apart,
+  inside the flush delay, so the size trigger cut them: the estimate reached
+  8,388,608 bytes at 11,237 records, about 746 estimated bytes per record,
+  10.7 times the stored bytes. That ratio belongs to this record shape; a
+  shape with fewer or shorter attributes sits closer to 1. The span estimate
+  has not been measured against stored bytes.
 - `oldest_ns`: ingest-arrival time of the oldest buffered point
 - `waiters: Vec<oneshot::Sender<...>>` for strict-mode acks in this flush window
 - writer identity: (writer_id uuid, epoch, next_seq) owned by the process
