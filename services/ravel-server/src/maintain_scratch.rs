@@ -509,3 +509,544 @@ fn file_bytes(dir: &Path) -> u64 {
     }
     total
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn nobody_alive(_: u32) -> bool {
+        false
+    }
+
+    fn own_uid() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    fn sibling(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("create sibling");
+        dir
+    }
+
+    /// A sibling as a dead process left it: its owner lock file, released.
+    fn stale_sibling(root: &Path, name: &str) -> PathBuf {
+        let dir = sibling(root, name);
+        std::fs::write(dir.join(OWNER_LOCK_FILE), b"").expect("owner lock file");
+        dir
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).expect("stat").mode() & 0o7777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// Whether another open file description can take `path`'s lock now.
+    fn lock_is_free(path: &Path) -> bool {
+        let file = std::fs::File::open(path).expect("open lock");
+        file.try_lock().is_ok()
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn lines(&self, level: &str) -> Vec<String> {
+            let bytes = self.0.lock().expect("log lock").clone();
+            String::from_utf8(bytes)
+                .expect("utf-8 log")
+                .lines()
+                .filter(|line| line.contains(level))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// Run `f` with every event at INFO and above written to the returned
+    /// log.
+    fn capture<R>(f: impl FnOnce() -> R) -> (R, CapturedLog) {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        (out, log)
+    }
+
+    fn host(available: u64) -> impl Fn(&Path) -> std::io::Result<u64> {
+        move |_| Ok(available)
+    }
+
+    fn establish(
+        resolved: Option<(PathBuf, MaintainScratchDirSource)>,
+        max_bytes: Option<u64>,
+        available: &dyn Fn(&Path) -> std::io::Result<u64>,
+    ) -> (
+        anyhow::Result<Option<DefaultScratchDir>>,
+        ravel_maintain::CompactorConfig,
+        CapturedLog,
+    ) {
+        let mut compactor = ravel_maintain::CompactorConfig {
+            scratch_dir: resolved.as_ref().map(|(dir, _)| dir.clone()),
+            scratch_max_bytes: max_bytes,
+            ..ravel_maintain::CompactorConfig::default()
+        };
+        let host = ScratchHost {
+            pid: 1,
+            uid: own_uid(),
+            pid_alive: &nobody_alive,
+            available_bytes: available,
+        };
+        let (out, log) = capture(|| establish_maintain_scratch(&mut compactor, resolved, &host));
+        (out, compactor, log)
+    }
+
+    fn default_in(root: &Path) -> Option<(PathBuf, MaintainScratchDirSource)> {
+        Some((
+            crate::config::default_maintain_scratch_dir(root, 4_000_000_100),
+            MaintainScratchDirSource::Default,
+        ))
+    }
+
+    /// The name filter matches only what the default naming writes.
+    #[test]
+    fn only_exact_default_names_carry_a_pid() {
+        assert_eq!(default_scratch_dir_pid("ravel-maintain-scratch-7"), Some(7));
+        assert_eq!(
+            default_scratch_dir_pid("ravel-maintain-scratch-4294967295"),
+            Some(u32::MAX)
+        );
+        for name in [
+            "ravel-maintain-scratch-",
+            "ravel-maintain-scratch-abc",
+            "ravel-maintain-scratch-12-old",
+            "ravel-maintain-scratch-12old",
+            "ravel-maintain-scratch-012",
+            "ravel-maintain-scratch-+12",
+            "ravel-maintain-scratch-4294967296",
+            "xravel-maintain-scratch-12",
+            "ravel-maintain-scratch12",
+        ] {
+            assert_eq!(default_scratch_dir_pid(name), None, "{name}");
+        }
+    }
+
+    /// The default directory is created owner-only and its owner lock is
+    /// held while the returned value lives, and released when it drops.
+    ///
+    /// Distinguishing: a create without `mode(0o700)` leaves the directory at
+    /// 0755 under the usual umask.
+    #[test]
+    fn the_default_directory_is_created_owner_only_and_locked() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("ravel-maintain-scratch-4000000101");
+        let held = secure_default_scratch_dir(&path, own_uid()).expect("secured");
+        assert_eq!(held.path(), path);
+        assert_eq!(mode(&path), 0o700);
+        assert!(!lock_is_free(&path.join(OWNER_LOCK_FILE)));
+        drop(held);
+        assert!(lock_is_free(&path.join(OWNER_LOCK_FILE)));
+
+        let again = secure_default_scratch_dir(&path, own_uid())
+            .expect("an existing private directory of this user is used");
+        assert_eq!(again.path(), path);
+    }
+
+    /// A symlink at the default path is neither followed nor used, whether
+    /// its target is a private directory of this user or not, and nothing is
+    /// created in the target.
+    ///
+    /// Distinguishing: a create that accepts an existing path through
+    /// `create_dir_all` and opens it following symlinks secures the target.
+    #[test]
+    fn a_symlink_at_the_default_path_is_not_followed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = sibling(root.path(), "target");
+        set_mode(&target, 0o700);
+        let path = root.path().join("ravel-maintain-scratch-4000000102");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+
+        let err = secure_default_scratch_dir(&path, own_uid()).expect_err("refused");
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&target).expect("list target").count(),
+            0,
+            "nothing created in the symlink's target"
+        );
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("lstat")
+                .is_symlink()
+        );
+    }
+
+    /// An existing directory with any group or other permission bit, or one
+    /// another user owns, is not used; a regular file at the path is not
+    /// either.
+    ///
+    /// Distinguishing: dropping the mode check secures the 0750 and 0701
+    /// directories; dropping the owner check secures the one checked against
+    /// another uid.
+    #[test]
+    fn an_existing_path_that_is_not_private_is_not_used() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for (name, dir_mode) in [
+            ("ravel-maintain-scratch-4000000103", 0o750),
+            ("ravel-maintain-scratch-4000000104", 0o701),
+            ("ravel-maintain-scratch-4000000105", 0o720),
+        ] {
+            let path = sibling(root.path(), name);
+            set_mode(&path, dir_mode);
+            let err = secure_default_scratch_dir(&path, own_uid()).expect_err("refused");
+            assert!(err.contains("group or other permissions"), "{err}");
+            assert!(!path.join(OWNER_LOCK_FILE).exists());
+        }
+
+        let foreign = sibling(root.path(), "ravel-maintain-scratch-4000000106");
+        set_mode(&foreign, 0o700);
+        let other_uid = own_uid().wrapping_add(1);
+        let err = secure_default_scratch_dir(&foreign, other_uid).expect_err("refused");
+        assert!(err.contains("is owned by uid"), "{err}");
+        assert!(!foreign.join(OWNER_LOCK_FILE).exists());
+
+        let file = root.path().join("ravel-maintain-scratch-4000000107");
+        std::fs::write(&file, b"x").expect("write");
+        let err = secure_default_scratch_dir(&file, own_uid()).expect_err("refused");
+        assert!(err.contains("is not a directory"), "{err}");
+    }
+
+    /// A temporary directory others may write to without the sticky bit is
+    /// refused, since another user could rename the default directory away.
+    #[test]
+    fn a_shared_temp_dir_without_the_sticky_bit_is_refused() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let shared = sibling(root.path(), "shared");
+        set_mode(&shared, 0o777);
+        let path = shared.join("ravel-maintain-scratch-4000000108");
+        let err = secure_default_scratch_dir(&path, own_uid()).expect_err("refused");
+        assert!(err.contains("without the sticky bit"), "{err}");
+        assert!(!path.exists());
+
+        set_mode(&shared, 0o1777);
+        secure_default_scratch_dir(&path, own_uid()).expect("a sticky shared directory serves");
+    }
+
+    /// A directory whose owner lock another process holds (two processes
+    /// with one id, in two pid namespaces over one temporary directory) is
+    /// not used.
+    #[test]
+    fn a_directory_whose_owner_lock_is_held_is_not_used() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("ravel-maintain-scratch-4000000109");
+        let first = secure_default_scratch_dir(&path, own_uid()).expect("secured");
+        let err = secure_default_scratch_dir(&path, own_uid()).expect_err("refused");
+        assert!(err.contains("held its owner lock"), "{err}");
+        drop(first);
+    }
+
+    /// A temporary directory that is missing, is a file or (unless this runs
+    /// as root, which writes anywhere) is read-only: the process starts with
+    /// no scratch directory and logs exactly one warning, naming the
+    /// directory and the reason. The cap is left unset.
+    ///
+    /// Distinguishing: the strict create the configured directory gets
+    /// returns an error here; a warning per step logs two for the missing
+    /// directory (the create and the sweep's listing).
+    #[test]
+    fn an_unusable_temp_dir_starts_without_scratch_and_warns_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("a-file");
+        std::fs::write(&file, b"x").expect("write");
+        let read_only = sibling(root.path(), "read-only");
+        set_mode(&read_only, 0o500);
+        let mut temp_dirs = vec![
+            (root.path().join("missing"), "No such file"),
+            (file, "is not a directory"),
+        ];
+        if own_uid() != 0 {
+            temp_dirs.push((read_only.clone(), "Permission denied"));
+        }
+        for (temp_dir, reason) in temp_dirs {
+            let resolved = default_in(&temp_dir);
+            let dir = resolved.as_ref().expect("resolved").0.clone();
+            let (out, compactor, log) = establish(resolved, None, &host(1 << 30));
+            assert!(out.expect("startup goes on").is_none());
+            assert_eq!(compactor.scratch_dir, None, "{}", temp_dir.display());
+            assert_eq!(compactor.scratch_max_bytes, None);
+            let warnings = log.lines("WARN");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains(&dir.display().to_string()),
+                "{warnings:?}"
+            );
+            assert!(warnings[0].contains(reason), "{warnings:?}");
+        }
+        set_mode(&read_only, 0o700);
+    }
+
+    /// A configured directory that cannot be created still stops startup.
+    #[test]
+    fn a_configured_directory_that_cannot_be_created_is_an_error() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let file = root.path().join("a-file");
+        std::fs::write(&file, b"x").expect("write");
+        let resolved = Some((file.join("scratch"), MaintainScratchDirSource::Configured));
+        let (out, _, _) = establish(resolved, None, &host(1 << 30));
+        let err = out.expect_err("a configured directory is strict");
+        assert!(
+            err.to_string().contains("maintain scratch directory"),
+            "{err:#}"
+        );
+    }
+
+    /// The default directory's cap is half the bytes available on its
+    /// filesystem, rounded down, and the resolved line logs it with the
+    /// directory. A configured cap is kept. Half of one byte is no room, and
+    /// the process runs without scratch.
+    ///
+    /// Distinguishing: leaving the cap unset for the default directory fails
+    /// the first assertion; a cap of the whole figure fails it too.
+    #[test]
+    fn the_default_cap_is_half_the_available_bytes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let resolved = default_in(root.path());
+        let dir = resolved.as_ref().expect("resolved").0.clone();
+        let (out, compactor, log) = establish(resolved.clone(), None, &host(10_000_001));
+        let held = out.expect("established").expect("secured");
+        assert_eq!(compactor.scratch_max_bytes, Some(5_000_000));
+        assert_eq!(compactor.scratch_dir.as_deref(), Some(dir.as_path()));
+        let resolved_lines: Vec<_> = log
+            .lines("INFO")
+            .into_iter()
+            .filter(|line| line.contains("scratch directory resolved"))
+            .collect();
+        assert_eq!(resolved_lines.len(), 1, "{resolved_lines:?}");
+        assert!(
+            resolved_lines[0].contains("max_bytes=5000000")
+                && resolved_lines[0].contains(&dir.display().to_string()),
+            "{resolved_lines:?}"
+        );
+        assert!(log.lines("WARN").is_empty());
+        drop(held);
+
+        let (out, compactor, _) = establish(resolved.clone(), Some(4096), &host(10_000_001));
+        assert!(out.expect("established").is_some());
+        assert_eq!(compactor.scratch_max_bytes, Some(4096));
+
+        let (out, compactor, log) = establish(resolved, None, &host(1));
+        assert!(out.expect("startup goes on").is_none());
+        assert_eq!(
+            (compactor.scratch_dir, compactor.scratch_max_bytes),
+            (None, None)
+        );
+        assert_eq!(log.lines("WARN").len(), 1);
+        assert_eq!(default_scratch_cap(u64::MAX), u64::MAX / 2);
+    }
+
+    /// A configured `--maintain-scratch-dir` runs no sweep and gets no
+    /// default cap: a stale default sibling in its parent stays.
+    #[test]
+    fn a_configured_directory_triggers_no_sweep_and_no_cap() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let stale = stale_sibling(root.path(), "ravel-maintain-scratch-4000000007");
+        let resolved = Some((
+            root.path().join("configured"),
+            MaintainScratchDirSource::Configured,
+        ));
+        let (out, compactor, _) = establish(resolved, None, &host(1 << 30));
+        assert!(out.expect("established").is_none());
+        assert!(stale.is_dir());
+        assert_eq!(compactor.scratch_max_bytes, None);
+        assert!(root.path().join("configured").is_dir());
+
+        let (out, _, _) = establish(default_in(root.path()), None, &host(1 << 30));
+        assert!(out.expect("established").is_some());
+        assert!(!stale.exists(), "the default directory sweeps");
+    }
+
+    /// A stale sibling with scratch in it is removed, and the report counts
+    /// it and the exact bytes of its files, the lock files included.
+    #[test]
+    fn a_stale_sibling_with_files_is_removed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let stale = stale_sibling(root.path(), "ravel-maintain-scratch-4000000001");
+        std::fs::create_dir_all(stale.join("rlog-merge-1")).expect("unit dir");
+        std::fs::write(stale.join("rlog-merge-1").join("run"), vec![0u8; 1000]).expect("write");
+        std::fs::write(stale.join("ravel-scratch.lock"), b"").expect("lock file");
+        std::fs::write(stale.join("extent"), vec![0u8; 24]).expect("write");
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
+            .expect("sweep");
+        assert!(!stale.exists());
+        assert_eq!(report.removed, vec![stale]);
+        assert_eq!(report.removed_bytes, 1024);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    }
+
+    /// A sibling whose owner lock is held survives and is reported as
+    /// skipped. flock locks conflict between open file descriptions, so the
+    /// lock this test holds stands for another process's.
+    ///
+    /// Distinguishing: removing a sibling without taking its lock removes
+    /// this one.
+    #[test]
+    fn a_sibling_whose_owner_lock_is_held_survives() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let live = root.path().join("ravel-maintain-scratch-4000000002");
+        let held = secure_default_scratch_dir(&live, own_uid()).expect("secured");
+        std::fs::write(live.join("extent"), b"live scratch").expect("write");
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
+            .expect("sweep");
+        assert!(live.join("extent").is_file());
+        assert!(report.removed.is_empty(), "{:?}", report.removed);
+        assert_eq!(report.removed_bytes, 0);
+        assert_eq!(report.skipped, vec![(live, SkipReason::Locked)]);
+        drop(held);
+    }
+
+    /// A sibling named for a running process survives without its lock being
+    /// touched. This process's own directory survives too.
+    #[test]
+    fn a_sibling_of_a_running_process_and_our_own_survive() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let running = stale_sibling(root.path(), "ravel-maintain-scratch-4000000003");
+        let own = stale_sibling(root.path(), "ravel-maintain-scratch-4000000004");
+
+        let report =
+            sweep_stale_default_scratch_dirs(root.path(), 4_000_000_004, own_uid(), |pid| {
+                pid == 4_000_000_003
+            })
+            .expect("sweep");
+        assert!(running.is_dir());
+        assert!(own.is_dir());
+        assert!(report.removed.is_empty(), "{:?}", report.removed);
+        assert_eq!(report.skipped, vec![(running, SkipReason::ProcessAlive)]);
+    }
+
+    /// A sibling with no owner lock file is left, and the sweep creates no
+    /// lock file in it.
+    ///
+    /// Distinguishing: an open with `create(true)`, as the sweep had, creates
+    /// the file and removes the sibling.
+    #[test]
+    fn a_sibling_without_an_owner_lock_is_left_and_gets_none() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bare = sibling(root.path(), "ravel-maintain-scratch-4000000008");
+        std::fs::write(bare.join("extent"), b"x").expect("write");
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
+            .expect("sweep");
+        assert!(bare.join("extent").is_file());
+        assert!(!bare.join(OWNER_LOCK_FILE).exists());
+        assert!(!bare.join("ravel-scratch.lock").exists());
+        assert_eq!(report.skipped, vec![(bare, SkipReason::NoOwnerLock)]);
+    }
+
+    /// A sibling another user owns is left without its lock being opened,
+    /// simulated by sweeping as another uid.
+    ///
+    /// Distinguishing: dropping the owner check removes the sibling.
+    #[test]
+    fn a_sibling_another_user_owns_is_left() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let foreign = stale_sibling(root.path(), "ravel-maintain-scratch-4000000009");
+        let other_uid = own_uid().wrapping_add(1);
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), 1, other_uid, nobody_alive)
+            .expect("sweep");
+        assert!(foreign.join(OWNER_LOCK_FILE).is_file());
+        assert_eq!(
+            report.skipped,
+            vec![(foreign, SkipReason::NotOwned(own_uid()))]
+        );
+        assert!(report.removed.is_empty());
+    }
+
+    /// An owner lock that is a symlink is not followed: the sweep neither
+    /// opens nor locks its target, and the sibling is left.
+    ///
+    /// Distinguishing: an open without `O_NOFOLLOW` locks the target file
+    /// and removes the sibling.
+    #[test]
+    fn a_symlinked_owner_lock_is_not_followed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = root.path().join("victim");
+        std::fs::write(&target, b"keep").expect("write");
+        let dir = sibling(root.path(), "ravel-maintain-scratch-4000000010");
+        std::os::unix::fs::symlink(&target, dir.join(OWNER_LOCK_FILE)).expect("symlink");
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
+            .expect("sweep");
+        assert!(dir.is_dir());
+        assert_eq!(std::fs::read(&target).expect("read"), b"keep");
+        assert!(lock_is_free(&target));
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert!(
+            matches!(&report.skipped[0].1, SkipReason::Error(e) if e.starts_with("open owner lock")),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    /// Near-miss names, a matching name that is a file, and a matching name
+    /// that is a symlink to a directory are all untouched, and none is
+    /// reported. Nothing is created in the symlink's target.
+    ///
+    /// Distinguishing: a filter that matches the prefix only removes the
+    /// `-abc` and `-12-old` directories; a sweep that follows the symlink
+    /// removes the target's contents.
+    #[test]
+    fn near_miss_names_files_and_symlinks_are_untouched() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut kept = Vec::new();
+        for name in [
+            "ravel-maintain-scratch-abc",
+            "ravel-maintain-scratch-12-old",
+            "ravel-maintain-scratch-012",
+            "other-dir",
+        ] {
+            let dir = stale_sibling(root.path(), name);
+            std::fs::write(dir.join("data"), b"keep").expect("write");
+            kept.push(dir.join("data"));
+        }
+        let file = root.path().join("ravel-maintain-scratch-4000000005");
+        std::fs::write(&file, b"a file").expect("write");
+        let target = sibling(root.path(), "target");
+        std::fs::write(target.join("data"), b"keep").expect("write");
+        let link = root.path().join("ravel-maintain-scratch-4000000006");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let report = sweep_stale_default_scratch_dirs(root.path(), 1, own_uid(), nobody_alive)
+            .expect("sweep");
+        for path in &kept {
+            assert!(path.is_file(), "{}", path.display());
+        }
+        assert!(file.is_file());
+        assert!(link.exists());
+        assert!(target.join("data").is_file());
+        assert!(!target.join(OWNER_LOCK_FILE).exists());
+        assert!(!target.join("ravel-scratch.lock").exists());
+        assert_eq!(report, ScratchSweepReport::default());
+    }
+}
