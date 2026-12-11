@@ -47,9 +47,9 @@ use ravel_commit::record::{self, NewCommitRecord};
 use ravel_commit::rng::RngSource;
 #[cfg(test)]
 use ravel_logseg::LogRecord;
-use ravel_logseg::footer::WriteVersion;
+use ravel_logseg::footer::{SortDescriptor, WriteVersion};
 use ravel_logseg::{
-    ColumnarLogBatch, DynCells, LogSegError, ObjectIdentity, RlogConfig, RlogWriter,
+    ColumnarLogBatch, DynCells, LogRowRef, LogSegError, ObjectIdentity, RlogConfig, RlogWriter,
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_otlp::logs_normalize::NormalizedLogRecord;
@@ -463,13 +463,99 @@ fn rows_to_batch(records: Vec<NormalizedLogRecord>) -> Result<ColumnarLogBatch, 
 /// A row buffer's flush input as one columnar batch (ADR-3492 decision 2).
 /// The writer produces the same bytes from it as from the records pushed one
 /// by one, but the batch keeps only the first `stream_attrs` blob per stream
-/// id, so the row writer's directory check runs first and its refusal is
-/// reported where the row writer reports it, from `finish`.
+/// id, so the row writer's directory check runs first, over the records in
+/// arrival order, and its refusal is reported where the row writer reports
+/// it, from `finish`. `order` decides only the order of the batch's rows.
 fn flush_rows_batch(
     records: Vec<NormalizedLogRecord>,
+    order: FlushRowOrder,
 ) -> Result<ColumnarLogBatch, RlogEncodeError> {
     check_stream_attrs(&records).map_err(RlogEncodeError::Finish)?;
-    ColumnarLogBatch::try_from_rows(&records).map_err(RlogEncodeError::Push)
+    match order {
+        FlushRowOrder::Arrival => ColumnarLogBatch::try_from_rows(&records),
+        FlushRowOrder::Writer => ColumnarLogBatch::try_from_rows(&in_writer_order(&records)),
+    }
+    .map_err(RlogEncodeError::Push)
+}
+
+/// The order a row flush hands its records to the writer in (#3853).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushRowOrder {
+    /// As buffered.
+    Arrival,
+    /// The order the writer sorts an object without a clustering key into:
+    /// by stream id, then timestamp, ties in arrival order. The writer's
+    /// stable sort then keeps every row where it is, so its column build,
+    /// page encode and bloom read the rows in sequence, and the object is
+    /// the one the arrival order writes.
+    Writer,
+}
+
+impl FlushRowOrder {
+    /// `Writer` when the object has no clustering key. The writer then sorts
+    /// rows stably by `(stream_ref, ts)`, and a stream ref is the stream's
+    /// position in the stream directory, which is in stream-id order.
+    /// `Arrival` under a clustering key, whose order the flush does not
+    /// reproduce.
+    fn for_descriptor(descriptor: Option<&SortDescriptor>) -> Self {
+        match descriptor {
+            None => FlushRowOrder::Writer,
+            Some(_) => FlushRowOrder::Arrival,
+        }
+    }
+}
+
+/// One buffered record, borrowed, so a batch can be built over the records
+/// in another order than the buffer holds them.
+struct RecordRef<'a>(&'a NormalizedLogRecord);
+
+impl LogRowRef for RecordRef<'_> {
+    fn stream_id(&self) -> LogStreamId {
+        self.0.stream_id()
+    }
+    fn stream_attrs(&self) -> &[u8] {
+        self.0.stream_attrs()
+    }
+    fn ts_ns(&self) -> i64 {
+        self.0.ts_ns()
+    }
+    fn observed_ts_ns(&self) -> i64 {
+        self.0.observed_ts_ns()
+    }
+    fn severity_num(&self) -> u8 {
+        self.0.severity_num()
+    }
+    fn flags(&self) -> u32 {
+        self.0.flags()
+    }
+    fn severity_text(&self) -> &str {
+        self.0.severity_text()
+    }
+    fn body(&self) -> &str {
+        self.0.body()
+    }
+    fn trace_id(&self) -> Option<&[u8; 16]> {
+        self.0.trace_id()
+    }
+    fn span_id(&self) -> Option<&[u8; 8]> {
+        self.0.span_id()
+    }
+    fn attrs(&self) -> &[(String, AttrValue)] {
+        self.0.attrs()
+    }
+}
+
+/// `records` in [`FlushRowOrder::Writer`] order. The arrival position is the
+/// last sort key, so the unstable sort keeps ties in arrival order; the
+/// big-endian `u128` of a stream id orders as the id's bytes do.
+fn in_writer_order(records: &[NormalizedLogRecord]) -> Vec<RecordRef<'_>> {
+    let mut keyed: Vec<(u128, i64, usize, &NormalizedLogRecord)> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (u128::from_be_bytes(r.stream_id.0), r.ts_ns, i, r))
+        .collect();
+    keyed.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    keyed.into_iter().map(|(.., r)| RecordRef(r)).collect()
 }
 
 /// The row writer's stream-directory check, with its message: the first
@@ -769,10 +855,19 @@ struct LogFlushCtx {
     /// can advance its clock within a phase that makes no store call.
     #[cfg(test)]
     phase_hook: std::sync::OnceLock<PhaseHook>,
+    /// Replaces the row order the flush picks for a row payload.
+    #[cfg(test)]
+    row_order_override: std::sync::OnceLock<FlushRowOrder>,
+    /// Sees every batch the encode pushes into the writer, before the push.
+    #[cfg(test)]
+    pushed_batch_hook: std::sync::OnceLock<PushedBatchHook>,
 }
 
 #[cfg(test)]
 type PhaseHook = Arc<dyn Fn(FlushPhase) + Send + Sync>;
+
+#[cfg(test)]
+type PushedBatchHook = Arc<dyn Fn(&ColumnarLogBatch) + Send + Sync>;
 
 /// What a log flush's encode job hands back to the flush task: the RLOG bytes
 /// with their writer stats and blake3 hash, and the byte charges the job held
@@ -992,6 +1087,11 @@ impl LogFlushCtx {
         // fold at all.
         let mut declared_stats = DeclaredStatAccum::for_declared(&declared_columns);
         let rlog_config = flush_rlog_config(&self.config);
+        let row_order = FlushRowOrder::for_descriptor(writer_layout.descriptor.as_ref());
+        #[cfg(test)]
+        let row_order = self.row_order_override.get().copied().unwrap_or(row_order);
+        #[cfg(test)]
+        let pushed_batch_hook = self.pushed_batch_hook.get().cloned();
         // The encode runs on the write gate when one is attached (ADR-1702).
         // The job takes the byte charges with the payload and returns them with
         // the object, so they stay held through the permit wait and the encode
@@ -1032,6 +1132,10 @@ impl LogFlushCtx {
                     .with_sort_descriptor(writer_layout.descriptor, writer_layout.generation)
                     .with_bloom_scope(writer_layout.bloom_scope);
                 let mut push = |batch: ColumnarLogBatch| {
+                    #[cfg(test)]
+                    if let Some(hook) = &pushed_batch_hook {
+                        hook(&batch);
+                    }
                     if let Some(fold) = declared_stats.as_mut() {
                         #[cfg(feature = "stage-timing")]
                         encode_timer.fold(|| fold.observe_batch(&batch));
@@ -1041,7 +1145,7 @@ impl LogFlushCtx {
                     writer.push_columnar(batch)
                 };
                 let push_result = match payload {
-                    FlushPayload::Rows(records) => flush_rows_batch(records)
+                    FlushPayload::Rows(records) => flush_rows_batch(records, row_order)
                         .and_then(|batch| push(batch).map_err(RlogEncodeError::Push)),
                     FlushPayload::Columnar(batches) => batches
                         .into_iter()
@@ -1703,6 +1807,10 @@ impl LogShardActor {
             write_gate,
             #[cfg(test)]
             phase_hook: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            row_order_override: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            pushed_batch_hook: std::sync::OnceLock::new(),
         });
         LogShardActor {
             shard,
@@ -3863,8 +3971,9 @@ mod tests {
         sort: Option<ravel_logseg::footer::SortDescriptor>,
         records: Vec<NormalizedLogRecord>,
     ) -> Vec<u8> {
+        let order = FlushRowOrder::for_descriptor(sort.as_ref());
         let mut writer = RlogWriter::new(cfg, flush_identity()).with_sort_descriptor(sort, 4);
-        let Ok(batch) = flush_rows_batch(records) else {
+        let Ok(batch) = flush_rows_batch(records, order) else {
             panic!("the flush batch builds");
         };
         writer.push_columnar(batch).expect("columnar push");
@@ -3991,7 +4100,7 @@ mod tests {
             }
             let rows = take_rows(&mut buf);
             let n = rows.len() as u64;
-            let Ok(batch) = flush_rows_batch(rows) else {
+            let Ok(batch) = flush_rows_batch(rows, FlushRowOrder::Arrival) else {
                 panic!("the records build a batch");
             };
             let stamps = fold.build_stamps(declared, n, true);
@@ -4008,7 +4117,7 @@ mod tests {
             let rows = take_rows(&mut buf);
             let n = rows.len() as u64;
             let mut fold = DeclaredStatAccum::for_declared(declared);
-            let Ok(batch) = flush_rows_batch(rows) else {
+            let Ok(batch) = flush_rows_batch(rows, FlushRowOrder::Arrival) else {
                 panic!("the records build a batch");
             };
             if let Some(fold) = fold.as_mut() {
@@ -4158,23 +4267,34 @@ mod tests {
     /// The flush batch refuses a stream id carrying two blobs with the row
     /// writer's error and message, reported from `finish` as the row writer
     /// reports it, so the flush still answers with a stream-id collision.
+    /// Under either row order: the check reads the records in arrival order,
+    /// also when the diverging record is the first of its stream in writer
+    /// order (timestamp 0), where a check over the sorted rows would name
+    /// its blob first and swap the two byte counts in the message.
     #[test]
     fn the_flush_batch_refuses_diverging_stream_attrs_as_the_row_writer_does() {
-        let mut records = interleaved_tie_records();
-        records[5].stream_attrs = b"different".as_slice().into();
-        let mut writer = RlogWriter::new(RlogConfig::default(), flush_identity());
-        for rec in records.clone() {
-            writer.push(to_logseg_record(rec)).expect("row push");
+        for diverging_ts in [None, Some(0)] {
+            let mut records = interleaved_tie_records();
+            records[5].stream_attrs = b"different".as_slice().into();
+            if let Some(ts) = diverging_ts {
+                records[5].ts_ns = ts;
+            }
+            let mut writer = RlogWriter::new(RlogConfig::default(), flush_identity());
+            for rec in records.clone() {
+                writer.push(to_logseg_record(rec)).expect("row push");
+            }
+            let Err(LogSegError::InconsistentStreamAttrs(row_msg)) = writer.finish() else {
+                panic!("the row writer refuses the object");
+            };
+            for order in [FlushRowOrder::Arrival, FlushRowOrder::Writer] {
+                let Err(RlogEncodeError::Finish(LogSegError::InconsistentStreamAttrs(flush_msg))) =
+                    flush_rows_batch(records.clone(), order)
+                else {
+                    panic!("the flush batch refuses the records from finish");
+                };
+                assert_eq!(flush_msg, row_msg, "{order:?}, diverging ts {diverging_ts:?}");
+            }
         }
-        let Err(LogSegError::InconsistentStreamAttrs(row_msg)) = writer.finish() else {
-            panic!("the row writer refuses the object");
-        };
-        let Err(RlogEncodeError::Finish(LogSegError::InconsistentStreamAttrs(flush_msg))) =
-            flush_rows_batch(records)
-        else {
-            panic!("the flush batch refuses the records from finish");
-        };
-        assert_eq!(flush_msg, row_msg);
     }
 
     /// ADR-3217 decision 5: `rlog_group_target_blocks` reaches the flush's
