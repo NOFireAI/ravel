@@ -125,7 +125,12 @@ bucket's objects in object storage on a later pass.
   without following a symlink and checks that it is still that directory,
   owned by this user with no group or other permission bits, creates its own
   subdirectory through that descriptor, and checks the path again once the
-  subdirectory is open. When the path is missing (an
+  subdirectory is open. One race remains: a directory removed between the
+  unit creating its subdirectory and the scratch store opening it is created
+  again, empty and with the process umask, by the store; the last check
+  refuses that unit and removes its subdirectory, and the empty directory
+  stays (no sweep removes it, since it has no owner lock file) until you
+  remove it. When the path is missing (an
   age-based temporary-file cleaner such as `systemd-tmpfiles` removing an
   idle directory is the ordinary cause), names another directory, is a
   symlink, or has been opened to other users, the unit is refused under
