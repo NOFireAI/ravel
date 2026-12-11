@@ -1898,7 +1898,8 @@ struct LoopContext {
 /// reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PassPacing {
-    /// Buckets the pass compacted ([`MaintainReport::compacted`]).
+    /// Buckets the pass compacted: [`MaintainReport::compacted`] less the
+    /// buckets admission deferred, which that figure also counts.
     pub(crate) compacted: usize,
     /// Units compaction admission deferred to a later pass during this one.
     pub(crate) deferred: u64,
@@ -2390,9 +2391,15 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         scope,
                     )
                     .await;
+                    let deferred = admission_deferred_total().saturating_sub(deferred_before);
                     let pass = PassPacing {
-                        compacted: report.compacted,
-                        deferred: admission_deferred_total().saturating_sub(deferred_before),
+                        // `MaintainReport::compacted` counts a bucket admission
+                        // deferred as compacted (its outcome is `Compacted`
+                        // with an abandoned publish), once per deferral.
+                        compacted: report
+                            .compacted
+                            .saturating_sub(usize::try_from(deferred).unwrap_or(usize::MAX)),
+                        deferred,
                         failed: MAINTAINED_SIGNALS
                             .iter()
                             .map(|signal| safety.units_scan_failed(*signal))
@@ -15992,6 +15999,238 @@ mod tests {
             (0, 0, 0),
             "the next full pass recomputes them"
         );
+    }
+
+    /// One pass of a real-pacing loop test: when it started, and the
+    /// [`PassPacing`] the loop built from it.
+    #[derive(Debug, Clone, Copy)]
+    struct ObservedPass {
+        started: tokio::time::Instant,
+        pacing: PassPacing,
+    }
+
+    /// The tenant whose bucket the real-pacing tests compact or defer.
+    const PACED_TENANT: &str = "paced";
+
+    /// The sealed ingest hour of the real-pacing tests' logs buckets.
+    const PACED_LOG_HOUR: u32 = 1;
+
+    /// Publish two logs L0 inputs into [`PACED_LOG_HOUR`] of `tenant`'s shard
+    /// 0: a bucket a pass compacts, and one compaction admission prices, which
+    /// it does for logs and not for metrics.
+    async fn publish_compactable_logs(store: &dyn ObjectStoreBackend, tenant: &TenantId) {
+        let tenant = tenant.hash();
+        for n in 0..2u8 {
+            let ts_ns = i64::from(PACED_LOG_HOUR) * TEST_NS_PER_HOUR + 1_000 + i64::from(n);
+            publish_log_l0(
+                store,
+                &tenant,
+                Uuid::from_u128(0x3853_0000 + u128::from(n)),
+                PACED_LOG_HOUR,
+                &[subject_log_record(0, ts_ns, "s")],
+                false,
+            )
+            .await;
+        }
+    }
+
+    /// Runs `run_loop` over the liveness context with a [`PACING_INTERVAL`]
+    /// interval, `compactor` as its compaction config, its store faulted by
+    /// `plan` and holding a compactable bucket of [`PACED_TENANT`], until
+    /// `passes` have completed. The pass hook observes the pacing the loop
+    /// built and returns it unchanged, so the loop paces on its own
+    /// construction. Returns each pass's start and pacing, and the store.
+    async fn observed_passes(
+        compactor: CompactorConfig,
+        plan: FaultPlan,
+        passes: usize,
+    ) -> (Vec<ObservedPass>, Arc<FaultStore<MemoryStore>>) {
+        let clock = ravel_maintain::FixedClock::new(1_700_000_000_000_000_000);
+        let starts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record_start = Arc::clone(&starts);
+        let (mut ctx, _ownership, _metrics, store) = liveness_loop_context_on(
+            clock,
+            Arc::new(move || record_start.lock().push(tokio::time::Instant::now())),
+            plan,
+        )
+        .await;
+        publish_compactable_logs(store.inner(), &TenantId::new(PACED_TENANT)).await;
+        ctx.interval = PACING_INTERVAL;
+        ctx.compactor = Arc::new(compactor);
+        let pacings = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record_pacing = Arc::clone(&pacings);
+        ctx.pass_hook = Arc::new(move |real, _scope| {
+            record_pacing.lock().push(real);
+            real
+        });
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(run_loop(ctx, shutdown_rx));
+        let done = advance_until(4_000, Duration::from_millis(100), || {
+            pacings.lock().len() >= passes
+        })
+        .await;
+        shutdown_tx.send(()).expect("send shutdown");
+        let _ = handle.await;
+        let pacings = pacings.lock().clone();
+        assert!(done, "{passes} passes must complete, saw {}", pacings.len());
+        let observed = starts
+            .lock()
+            .iter()
+            .zip(pacings)
+            .map(|(&started, pacing)| ObservedPass { started, pacing })
+            .collect();
+        (observed, store)
+    }
+
+    /// The time from each pass's start to the next one's.
+    fn start_gaps(passes: &[ObservedPass]) -> Vec<Duration> {
+        passes
+            .windows(2)
+            .map(|w| w[1].started - w[0].started)
+            .collect()
+    }
+
+    /// A compaction config whose admission has one unit slot, and a unit of
+    /// another tenant, on a store of its own, holding that slot until the
+    /// returned task is aborted: every unit the loop reaches admission with is
+    /// deferred for want of a slot.
+    async fn slot_held_by_another_unit() -> (CompactorConfig, tokio::task::JoinHandle<()>) {
+        let clock = ravel_maintain::FixedClock::new(1_700_000_000_000_000_000);
+        let pacing = Arc::new(
+            ravel_maintain::compact::UnitPacing::new(Arc::new(clock.clone())).with_admission(
+                ravel_maintain::compact::DEFAULT_ADMISSION_SAFETY_FRACTION,
+                Some(1),
+            ),
+        );
+        let compactor = CompactorConfig {
+            unit_concurrency: 1,
+            unit_pacing: Some(Arc::clone(&pacing)),
+            ..CompactorConfig::default()
+        };
+        let occupant = TenantId::new("occupant");
+        let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        publish_compactable_logs(store.as_ref(), &occupant).await;
+        let gate = store.hold(
+            Op::Put,
+            Some("/l1/".to_string()),
+            ravel_object_store::fault::Occurrence::Always,
+        );
+        let config = compactor.clone();
+        let task = tokio::spawn(async move {
+            let bucket =
+                ravel_maintain::Bucket::new(occupant.hash(), Signal::Logs, 0, PACED_LOG_HOUR);
+            let _ = ravel_maintain::compact_bucket(store.as_ref(), &clock, &config, &bucket).await;
+        });
+        assert!(
+            advance_until(400, Duration::from_millis(10), || gate.held_count() >= 1).await,
+            "the occupying unit must reach its first part PUT"
+        );
+        assert_eq!(
+            pacing.admitted_units(),
+            1,
+            "the occupying unit holds the slot"
+        );
+        (compactor, task)
+    }
+
+    /// The loop paces on the pacing it builds from a real pass: a pass that
+    /// compacted a bucket is followed at the floor, and the next one, which
+    /// finds the bucket compacted, waits the interval.
+    ///
+    /// Non-vacuity: in `run_loop`, build `PassPacing` with `compacted: 0` and
+    /// the first gap reads the interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_compacted_is_followed_at_the_floor() {
+        let (passes, _store) =
+            observed_passes(CompactorConfig::default(), FaultPlan::empty(), 3).await;
+        let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
+        assert_eq!(
+            pacings,
+            vec![
+                PassPacing {
+                    compacted: 1,
+                    deferred: 0,
+                    failed: 0
+                },
+                IDLE,
+                IDLE
+            ],
+            "{passes:?}"
+        );
+        let gaps = start_gaps(&passes);
+        assert!(at_once(gaps[0]), "after the compaction: {gaps:?}");
+        assert!(gaps[1] >= PACING_INTERVAL, "after nothing: {gaps:?}");
+    }
+
+    /// A pass whose only work was deferred by admission is followed at the
+    /// floor once; the next such pass waits the interval.
+    ///
+    /// Non-vacuity: in `run_loop`, compute the deferral delta the wrong way
+    /// round (`deferred_before.saturating_sub(admission_deferred_total())`)
+    /// and the first gap reads the interval.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_only_deferred_is_followed_at_the_floor_once() {
+        let (compactor, occupant) = slot_held_by_another_unit().await;
+        let (passes, _store) = observed_passes(compactor, FaultPlan::empty(), 3).await;
+        occupant.abort();
+        let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
+        assert_eq!(pacings, vec![DEFERRED; 3], "{passes:?}");
+        let gaps = start_gaps(&passes);
+        assert!(at_once(gaps[0]), "after the first deferral: {gaps:?}");
+        assert!(
+            gaps[1] >= PACING_INTERVAL,
+            "after a second deferral in a row: {gaps:?}"
+        );
+    }
+
+    /// A pass in which an owned unit's scan failed and nothing compacted
+    /// waits the interval, also when it deferred a unit of another tenant,
+    /// so a unit whose shard listing fails on every pass never paces the
+    /// loop at the floor. The listing that fails is the logs unit's, so the
+    /// failed count must sum every maintained signal.
+    ///
+    /// Non-vacuity: in `run_loop`, read `failed` from
+    /// `safety.units_scan_failed(Signal::Metrics)` alone, or compute it
+    /// before `run_discovery_cycle_scoped` publishes the pass's gauge, and
+    /// the first gap reads the floor.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_with_a_failed_unit_scan_waits_the_interval() {
+        let (compactor, occupant) = slot_held_by_another_unit().await;
+        let logs_prefix = keys::commit_shard_prefix(&TenantId::new("acme").hash(), Signal::Logs, 0)
+            .expect("valid logs shard prefix");
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(
+                Op::List,
+                ScriptedFault::Transient("logs shard listing unavailable".into()),
+            )
+            .with_key_contains(logs_prefix),
+        );
+        let (passes, store) = observed_passes(compactor, plan, 3).await;
+        occupant.abort();
+        assert!(
+            store.fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient) >= 3,
+            "the logs shard listing must fail on every pass"
+        );
+        let pacings: Vec<PassPacing> = passes.iter().map(|pass| pass.pacing).collect();
+        assert_eq!(
+            pacings,
+            vec![
+                PassPacing {
+                    compacted: 0,
+                    deferred: 1,
+                    failed: 1
+                };
+                3
+            ],
+            "{passes:?}"
+        );
+        let gaps = start_gaps(&passes);
+        for (index, gap) in gaps.iter().enumerate() {
+            assert!(
+                *gap >= PACING_INTERVAL,
+                "gap {index} after a failed pass must be the interval: {gaps:?}"
+            );
+        }
     }
 
     /// Deliverable 1+2: a completed cycle stamps
