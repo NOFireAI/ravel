@@ -2022,7 +2022,10 @@ mod tests {
     use proptest::prelude::*;
     use ravel_logseg::footer::WriteVersion;
     use ravel_logseg::ranged::RunGatherConfig;
-    use ravel_logseg::{AttrValue, BloomScope, LogRecord, PageChoice, stream_attrs_bytes};
+    use ravel_logseg::record::canonical_value_bytes;
+    use ravel_logseg::{
+        AttrValue, BloomScope, FieldType, LogRecord, PageChoice, stream_attrs_bytes,
+    };
     use ravel_object_store::memory::MemoryStore;
     use ravel_types::declared_stats::DeclaredStatType;
     use ravel_types::{Signal, TenantHash};
@@ -3409,10 +3412,29 @@ mod tests {
 
     /// Row `i` of `count` of stream `j`, from input `input`: run-shaped
     /// attributes. `region`, `env` and, on even streams, `mixed` are
-    /// constant over the stream; typed `code` changes once, at the
-    /// stream's middle row; typed `ok` and untyped `tenant` are constant over
-    /// the stream and absent on odd inputs under `absent`; `req`, `n` and, on
-    /// odd streams, `mixed` differ on every row.
+    /// constant over the stream; `ratio` (F64: -0.0 then 0.0, two NaN
+    /// payloads, or 1.5), `raw` (Bytes) and the [`run_nested`] values change
+    /// once, at the stream's middle row, so the run tier carries every kind;
+    /// `req`, `n` and, on odd streams, `mixed` differ on every row.
+    ///
+    /// A `List` or `Map` stored in a FIELD_DIR column reads back as the
+    /// `Bytes` of its canonical encoding, so the rows hold [`run_nested`]
+    /// values in that form: it is what an object hands the row path, and
+    /// the run gather only lifts FIELD_DIR columns into the run tier. A run
+    /// column holding the nested originals is built in
+    /// [`with_nested_originals`].
+    ///
+    /// The declared names occur at two type bytes in one record, the higher
+    /// byte last as an object rebuilds the record (FIELD_DIR order), so the
+    /// higher one is the occurrence the record layer resolves to. `code` is
+    /// Str then I64 on even streams, I64 then Bool on odd ones, the I64
+    /// changing once at the middle row: both join the run tier in a stream
+    /// run of at least the gather's minimum length on one side of that row,
+    /// and the I64 stays in the cell tier in a run across it. `ok`, absent on
+    /// odd inputs under `absent_on_odd_inputs` as untyped `tenant` is, has
+    /// one occurrence per tier: on even streams a per-row I64 in the cell
+    /// tier and a constant Bool in the run tier, on odd streams a constant
+    /// I64 in the run tier and a per-row Bool in the cell tier.
     fn run_attrs(
         shape: &RunShape,
         j: usize,
@@ -3420,20 +3442,51 @@ mod tests {
         i: u64,
         count: u64,
     ) -> Vec<(String, AttrValue)> {
+        let first_half = i < count / 2;
+        let odd = !j.is_multiple_of(2);
+        let code = AttrValue::I64(j as i64 + if first_half { 0 } else { 50 });
         let mut out = vec![
             (
                 "region".to_string(),
                 AttrValue::Str(["eu", "us", "ap"][j % 3].to_string()),
             ),
             ("env".to_string(), AttrValue::Str(format!("env-{}", j % 2))),
-            (
-                "code".to_string(),
-                AttrValue::I64(j as i64 + if i < count / 2 { 0 } else { 50 }),
-            ),
         ];
+        if odd {
+            out.push(("code".to_string(), code));
+            out.push(("code".to_string(), AttrValue::Bool(true)));
+        } else {
+            out.push(("code".to_string(), AttrValue::Str(format!("c{j}"))));
+            out.push(("code".to_string(), code));
+        }
         if !shape.absent_on_odd_inputs || input.is_multiple_of(2) {
-            out.push(("ok".to_string(), AttrValue::Bool(j.is_multiple_of(2))));
+            if odd {
+                out.push(("ok".to_string(), AttrValue::I64(j as i64)));
+                out.push(("ok".to_string(), AttrValue::Bool(i.is_multiple_of(3))));
+            } else {
+                out.push(("ok".to_string(), AttrValue::I64((i % 3) as i64)));
+                out.push(("ok".to_string(), AttrValue::Bool(j.is_multiple_of(4))));
+            }
             out.push(("tenant".to_string(), AttrValue::Str(format!("t{}", j % 4))));
+        }
+        let nan = |payload: u64| f64::from_bits(0x7FF8_0000_0000_0000 | payload);
+        let ratio = match (j % 3, first_half) {
+            (0, true) => -0.0,
+            (0, false) => 0.0,
+            (1, true) => nan(0xBEEF),
+            (1, false) => nan(0x1234),
+            _ => 1.5,
+        };
+        out.push(("ratio".to_string(), AttrValue::F64(ratio)));
+        out.push((
+            "raw".to_string(),
+            AttrValue::Bytes(vec![j as u8; 3 + usize::from(first_half)]),
+        ));
+        for (name, value) in run_nested(j, first_half) {
+            out.push((
+                name.to_string(),
+                AttrValue::Bytes(canonical_value_bytes(&value)),
+            ));
         }
         out.push(("req".to_string(), AttrValue::Str(format!("r{i}"))));
         out.push(("n".to_string(), AttrValue::I64((i * 7 % 13) as i64)));
@@ -3449,6 +3502,90 @@ mod tests {
             out.push(("bucket".to_string(), AttrValue::I64(bucket as i64)));
         }
         out
+    }
+
+    /// The nested attributes of stream `j`'s rows in either half: `tags`, a
+    /// `List`, and `labels`, a `Map`.
+    fn run_nested(j: usize, first_half: bool) -> [(&'static str, AttrValue); 2] {
+        [
+            (
+                "tags",
+                AttrValue::List(vec![
+                    AttrValue::I64(j as i64),
+                    AttrValue::Str(format!("t{}", u8::from(first_half))),
+                ]),
+            ),
+            (
+                "labels",
+                AttrValue::Map(vec![
+                    ("az".to_string(), AttrValue::Str(format!("z{j}"))),
+                    ("rack".to_string(), AttrValue::I64(i64::from(first_half))),
+                ]),
+            ),
+        ]
+    }
+
+    /// `batch` with every run column entry that is the canonical encoding of
+    /// a [`run_nested`] value of one of `streams` streams carrying that value
+    /// as its nested original, or `None` when no entry is one.
+    fn with_nested_originals(batch: &RunLogBatch, streams: usize) -> Option<RunLogBatch> {
+        use ravel_logseg::{DynCells, RunColumn};
+
+        let originals: HashMap<Vec<u8>, AttrValue> = (0..streams)
+            .flat_map(|j| [true, false].map(|half| run_nested(j, half)))
+            .flatten()
+            .map(|(_, v)| (canonical_value_bytes(&v), v))
+            .collect();
+        let mut nested = 0;
+        let run_columns: Vec<RunColumn> = batch
+            .run_columns()
+            .iter()
+            .map(|column| {
+                let DynCells::Bytes(b) = column.values() else {
+                    return column.clone();
+                };
+                let values: Vec<AttrValue> = (0..b.values.len())
+                    .map(|slot| {
+                        let bytes = b.values.get(slot);
+                        match originals.get(bytes) {
+                            Some(v) => {
+                                nested += 1;
+                                v.clone()
+                            }
+                            None => AttrValue::Bytes(bytes.to_vec()),
+                        }
+                    })
+                    .collect();
+                let cells = DynCells::from_values(FieldType::Bytes, &values).expect("cells");
+                RunColumn::new(column.name().to_string(), cells)
+            })
+            .collect();
+        if nested == 0 {
+            return None;
+        }
+        let mut set_pairs = Vec::new();
+        let mut set_ends = Vec::with_capacity(batch.num_sets());
+        for s in 0..batch.num_sets() {
+            set_pairs.extend_from_slice(batch.set(s));
+            set_ends.push(set_pairs.len() as u32);
+        }
+        let (mut run_sets, mut run_ends) = (Vec::new(), Vec::new());
+        for k in 0..batch.num_runs() {
+            let (rows, s) = batch.run(k).expect("run");
+            run_sets.push(s);
+            run_ends.push(rows.end as u32);
+        }
+        Some(
+            RunLogBatch::new(
+                batch.cells().clone(),
+                run_columns,
+                set_pairs,
+                set_ends,
+                run_sets,
+                run_ends,
+            )
+            .expect("nested run batch"),
+        )
     }
 
     /// A fixture drawn from `shape` whose source rows are each input
@@ -3830,11 +3967,110 @@ mod tests {
             .collect()
     }
 
+    /// What one run-form batch holds that the folds and estimates treat
+    /// apart, so a fixture is checked to reach each path.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct RunCoverage {
+        /// A set holding one declared name at two type bytes.
+        set_dual_kind: bool,
+        /// A row holding a declared name in the cell tier at a higher type
+        /// byte than its set holds the name at.
+        cell_over_set: bool,
+        /// The same with the set's type byte the higher.
+        set_over_cell: bool,
+        run_bytes: bool,
+        run_list: bool,
+        run_map: bool,
+        run_negative_zero: bool,
+        run_nan_payload: bool,
+    }
+
+    impl RunCoverage {
+        fn merge(&mut self, o: RunCoverage) {
+            self.set_dual_kind |= o.set_dual_kind;
+            self.cell_over_set |= o.cell_over_set;
+            self.set_over_cell |= o.set_over_cell;
+            self.run_bytes |= o.run_bytes;
+            self.run_list |= o.run_list;
+            self.run_map |= o.run_map;
+            self.run_negative_zero |= o.run_negative_zero;
+            self.run_nan_payload |= o.run_nan_payload;
+        }
+
+        fn of(batch: &RunLogBatch, schema: &DeclaredSchema) -> RunCoverage {
+            use ravel_logseg::DynCells;
+
+            let mut cov = RunCoverage::default();
+            for column in batch.run_columns() {
+                match column.values() {
+                    DynCells::Bytes(b) => {
+                        for slot in 0..b.values.len() {
+                            match b.nested_at(slot) {
+                                Some(AttrValue::List(_)) => cov.run_list = true,
+                                Some(AttrValue::Map(_)) => cov.run_map = true,
+                                Some(_) => {}
+                                None => cov.run_bytes = true,
+                            }
+                        }
+                    }
+                    DynCells::F64(v) => {
+                        for x in v {
+                            cov.run_negative_zero |= x.to_bits() == (-0.0f64).to_bits();
+                            cov.run_nan_payload |= x.is_nan() && x.to_bits() != f64::NAN.to_bits();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Per set, each declared name's type bytes.
+            let set_kinds: Vec<Vec<(&str, u8)>> = (0..batch.num_sets())
+                .map(|s| {
+                    batch
+                        .set(s)
+                        .iter()
+                        .map(|&(c, _)| &batch.run_columns()[c as usize])
+                        .filter(|c| schema.index.contains_key(c.name()))
+                        .map(|c| (c.name(), c.field_type().to_u8()))
+                        .collect()
+                })
+                .collect();
+            for kinds in &set_kinds {
+                cov.set_dual_kind |= kinds
+                    .iter()
+                    .any(|a| kinds.iter().any(|b| a.0 == b.0 && a.1 != b.1));
+            }
+            for k in 0..batch.num_runs() {
+                let (rows, s) = batch.run(k).expect("run");
+                for row in rows {
+                    for col in &batch.cells().dyn_columns {
+                        if !schema.index.contains_key(col.name.as_str()) || !col.validity.get(row) {
+                            continue;
+                        }
+                        let cell = col.field_type.to_u8();
+                        for &(name, set) in &set_kinds[s as usize] {
+                            if name == col.name {
+                                cov.cell_over_set |= cell > set;
+                                cov.set_over_cell |= set > cell;
+                            }
+                        }
+                    }
+                }
+            }
+            cov
+        }
+    }
+
     /// Every run-form fragment of every run fixture, and the batches its
     /// rows build: [`run_row_estimates`] equals [`row_estimates`] of the
     /// expansion row by row, and [`DeclaredRuns`] folding the rows in
     /// segments, a new accumulator at each cut, leaves each accumulator as
     /// [`DeclaredCells`] folding the same rows of the expansion one by one.
+    /// The batches hold a set with one declared name at two type bytes, rows
+    /// whose cell tier holds a declared name at a type byte above and below
+    /// the one their set holds it at, and run columns of Bytes, -0.0 and
+    /// NaN-payload F64 values ([`RunCoverage`]); each batch is checked again
+    /// with its run columns' List and Map entries carrying their nested
+    /// originals ([`with_nested_originals`]).
     ///
     /// [`row_estimates`]: super::super::scatter_emit::row_estimates
     /// [`DeclaredCells`]: super::super::scatter_emit::DeclaredCells
@@ -3844,6 +4080,7 @@ mod tests {
 
         let gather = RunGatherConfig::default();
         let mut batches = 0;
+        let mut coverage = RunCoverage::default();
         for shape in [
             RunShape::long_runs(),
             RunShape::absent_in_some_inputs(),
@@ -3870,8 +4107,15 @@ mod tests {
                 }
                 joined.push(builder.finish().expect("joined"));
             }
-            for batch in frags.iter().map(|f| &f.batch).chain(&joined) {
+            let nested: Vec<RunLogBatch> = frags
+                .iter()
+                .map(|f| &f.batch)
+                .chain(&joined)
+                .filter_map(|b| with_nested_originals(b, fx.ids.len()))
+                .collect();
+            for batch in frags.iter().map(|f| &f.batch).chain(&joined).chain(&nested) {
                 batches += 1;
+                coverage.merge(RunCoverage::of(batch, &schema));
                 let flat = batch.to_columnar().expect("expand");
                 let lens: Vec<usize> = flat.stream_attrs.iter().map(Vec::len).collect();
                 assert_eq!(
@@ -3905,5 +4149,26 @@ mod tests {
             }
         }
         assert!(batches > 20, "{batches} batches");
+        let RunCoverage {
+            set_dual_kind,
+            cell_over_set,
+            set_over_cell,
+            run_bytes,
+            run_list,
+            run_map,
+            run_negative_zero,
+            run_nan_payload,
+        } = coverage;
+        assert!(
+            set_dual_kind
+                && cell_over_set
+                && set_over_cell
+                && run_bytes
+                && run_list
+                && run_map
+                && run_negative_zero
+                && run_nan_payload,
+            "{coverage:?}"
+        );
     }
 }

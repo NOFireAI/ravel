@@ -34,8 +34,13 @@
 //!   The record layer resolves the name to its last occurrence, and the
 //!   gathered row no longer records where the moved one stood.
 //!
-//! The scatter build calls [`run_row_estimates`] and [`DeclaredRuns`];
-//! [`ColumnarPartBuilder`] and [`ScatterRows`] have no production caller.
+//! The scatter build calls [`run_row_estimates`] and [`DeclaredRuns`], and
+//! returns [`ScatterError`]. [`ColumnarPartBuilder`], [`ScatterRows`] and
+//! [`DeclaredStatAccum::observe_batch`] have no production caller, and
+//! neither have [`row_estimates`] and [`DeclaredCells`]: those two are the
+//! oracles the run-form tests check [`run_row_estimates`] and
+//! [`DeclaredRuns`] against over the expansion of each run batch, row by
+//! row and cut by cut.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
