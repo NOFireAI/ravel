@@ -127,7 +127,7 @@ const SEAL_PADDING_NS: i64 = 3 * NS_PER_HOUR;
 const OBJECT_SPAN_NS: i64 = 700 * NS_PER_MS;
 /// The scatter route's scratch need, in percent of its inputs' stored bytes,
 /// when --scatter-scratch-need-percent is not given: the two-level merge's
-/// 130, which every run recorded before the compactor's default moved.
+/// 130, the compactor's default before ADR-3853's scatter default amendment.
 const SCATTER_SCRATCH_NEED_PERCENT: u32 = 130;
 
 /// The attribute fields every record may carry, in name order.
