@@ -810,8 +810,13 @@ any key under that prefix, so each record carries a MAC, and a process admits
 a sibling to its live set only when that MAC verifies. Without it, a principal holding the maintain role's S3 write could add a
 member that owns units and never does their work.
 
-`--mode maintain` requires `--maintain-key-file`, and every other mode,
-`--mode all` included, refuses it. The file has the same shape as
+`--mode maintain` requires `--maintain-key-file`. `--mode all` accepts it
+and does not require it: without it an `all` process generates one key at
+startup and keeps it in memory, so it sees itself as the only maintainer
+(see [two maintaining processes without a shared
+key](maintenance.md#two-maintaining-processes-without-a-shared-key)).
+`--mode gateway`, `--mode query` and `--mode all --disable-maintenance`
+refuse the flag, because they run no maintenance. The file has the same shape as
 `--fragment-key-file`:
 
 - One key per non-empty line, each line 64 hexadecimal characters.
