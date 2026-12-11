@@ -4654,7 +4654,8 @@ mod tests {
     /// object; asserted below), the uncached arm's store GETs per phase are:
     ///
     /// - plan: two per object, the probe and then `plan_segment`'s
-    ///   whole-object fallback, since `has_word` is not skip-decidable.
+    ///   whole-object fallback, since the statement's block predicate is
+    ///   neither skip-decidable nor `has_word` arms only (asserted below).
     /// - probe and scan: one each per segment the carry budget does not cover
     ///   (issue #835). The first [`CARRY_BUDGET`] segments to finish planning
     ///   hand their plan bytes to the scan; each of the `SURPLUS_SEGMENTS`
@@ -4681,12 +4682,23 @@ mod tests {
     /// so no scan re-open is left (`get_on=7 get_off=10`): the uncached phase
     /// split fails first, and of the three totals checks only the exact
     /// difference would, since the cache still cuts GETs and adds hits.
+    /// Dropping the `attrs` arm from the statement sends it down the
+    /// bloom-guided plan (uncached `[3, 0, 3]`, `get_on=7 get_off=10`), and
+    /// the uncached phase split fails first.
     ///
-    /// The `has_word` predicate keeps the query off `LogsScanExec`'s
+    /// The predicate is `has_word(body, 'timeout') AND attrs['service.name'] =
+    /// 'api'`. The `has_word` arm keeps the query off `LogsScanExec`'s
     /// predicate-free whole-segment fast path (issue #739), which reads each
-    /// segment exactly once. Every object holds the same
-    /// `request 0 timeout after 30s` body, so the predicate matches all of them
-    /// and every segment reaches the scan.
+    /// segment exactly once. A `has_word`-only statement takes neither that
+    /// path nor the one derived above: above the bound it plans each segment
+    /// from its directories and BLOOM and reads no whole object (ADR-5009
+    /// decision 1, `LogQuery::plan_has_word_only`). The `attrs` equality
+    /// pushes as a prune arm, which keeps the statement on the whole-object
+    /// plan fallback (docs/query-engine.md lists the shapes that still take
+    /// it), the route this derivation is for. Every object
+    /// holds the same `request 0 timeout after 30s` body under the resource
+    /// `service.name = api`, so both arms match every row and every segment
+    /// reaches the scan.
     #[tokio::test]
     async fn cache_flag_cuts_store_gets_within_a_run() {
         use ravel_types::accounting::AccountedOp;
@@ -4726,7 +4738,9 @@ mod tests {
              the scan plans it; got {object_len} bytes"
         );
         let req = SqlRequest {
-            sql: "SELECT body FROM logs WHERE has_word(body, 'timeout')".to_string(),
+            sql: "SELECT body FROM logs WHERE has_word(body, 'timeout') \
+                  AND attrs['service.name'] = 'api'"
+                .to_string(),
             window: TimeRange {
                 start_ns: 0,
                 end_ns: NOW_NS,
@@ -4738,6 +4752,7 @@ mod tests {
             max_rows: None,
             budgets: None,
         };
+        assert_has_word_and_attrs_takes_the_whole_object_plan_fallback();
 
         // Fetcher cache ON: a fresh executor (cold catalog byte cache, cold
         // fetcher cache), one run.
@@ -5192,12 +5207,62 @@ mod tests {
     }
 
     /// The `has_word` statement the probe-miss tests measure. It is deliberately
-    /// not skip-decidable: `plan_segment` falls back to a whole-object plan read
-    /// and hands no footer forward, so a scan open that is not served by the
-    /// plan phase's carried whole object (issue #835) probes the object a second
-    /// time on its own. That is what makes both phases counted, which is the
-    /// split the two `probe_misses_*` fields exist to show.
-    const PROBE_MISS_SQL: &str = "SELECT body FROM logs WHERE has_word(body, 'timeout')";
+    /// neither skip-decidable nor `has_word` arms only: the `attrs` equality
+    /// pushes as a prune arm, so `plan_segment` falls back to a whole-object
+    /// plan read and hands no footer forward, and a scan open that is not
+    /// served by the plan phase's carried whole object (issue #835) probes the
+    /// object a second time on its own. That is what makes both phases
+    /// counted, which is the split the two `probe_misses_*` fields exist to
+    /// show. A `has_word`-only statement would instead plan from the
+    /// directories and BLOOM above the bound (ADR-5009 decision 1;
+    /// `probe_miss_sql_takes_the_whole_object_plan_fallback`). Every fixture
+    /// object carries the resource `service.name = api`, so the arm matches
+    /// every row.
+    const PROBE_MISS_SQL: &str = "SELECT body FROM logs WHERE has_word(body, 'timeout') \
+                                  AND attrs['service.name'] = 'api'";
+
+    /// `has_word(body, 'timeout') AND attrs['service.name'] = 'api'`, the
+    /// predicate of [`PROBE_MISS_SQL`] and of
+    /// `cache_flag_cuts_store_gets_within_a_run`, run through the logs
+    /// pushdown and the plan's route decision (`LogQuery::plan_has_word_only`):
+    /// the `attrs` prune arm keeps it on the whole-object plan fallback, where
+    /// the `has_word` arm alone takes the bloom-guided plan.
+    fn assert_has_word_and_attrs_takes_the_whole_object_plan_fallback() {
+        use datafusion::prelude::{Expr, col, lit};
+        let fetch_query = |filters: &[Expr]| {
+            let pushdown = ravel_sql::extract_logs(filters, &[]);
+            let mut query = ravel_query::LogQuery::new(0, NOW_NS);
+            for c in pushdown.content {
+                query = query.with_content(c);
+            }
+            for p in pushdown.prune {
+                query = query.with_prune(p);
+            }
+            query
+        };
+        let has_word_arm = ravel_sql::has_word_udf().call(vec![col("body"), lit("timeout")]);
+        let attrs_arm =
+            datafusion::functions::core::expr_fn::get_field(col("attrs"), "service.name")
+                .eq(lit("api"));
+        assert!(
+            fetch_query(std::slice::from_ref(&has_word_arm)).plan_has_word_only(),
+            "has_word alone takes the bloom-guided plan, not the whole-object fallback"
+        );
+        assert!(
+            !fetch_query(&[has_word_arm, attrs_arm]).plan_has_word_only(),
+            "the attrs prune arm must keep the statement on the whole-object plan fallback"
+        );
+    }
+
+    #[test]
+    fn probe_miss_sql_takes_the_whole_object_plan_fallback() {
+        assert!(
+            PROBE_MISS_SQL.contains("has_word(body, 'timeout')")
+                && PROBE_MISS_SQL.contains("AND attrs['service.name'] = 'api'"),
+            "the route check below is stated for this predicate"
+        );
+        assert_has_word_and_attrs_takes_the_whole_object_plan_fallback();
+    }
 
     /// The segment count the probe-miss and phase-split fixtures write: one more
     /// than the carry budget, so exactly one segment's scan open is served from
@@ -6068,8 +6133,8 @@ mod tests {
     /// disables the whole-object crossover, so the reads go through the ranged
     /// path; `logs_suffix_len: Some(suffix)` pins the probe window to start
     /// exactly at SKIP_IDX's end, so every probe misses SKIP_IDX and chases it;
-    /// and `PROBE_MISS_SQL` is not skip-decidable, so `plan_segment` gives up
-    /// and reads the whole object, handing no footer forward, which is why a
+    /// and `PROBE_MISS_SQL` is neither skip-decidable nor `has_word` arms
+    /// only, so `plan_segment` gives up and reads the whole object, handing no footer forward, which is why a
     /// data read that is not served by the plan phase's carried bytes probes
     /// the object again on its own account.
     ///
