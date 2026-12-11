@@ -20,8 +20,8 @@ mod logs_ingest_cpu;
 mod flush_runs;
 
 use flush_runs::{
-    Arm, ArmOutput, RunCounts, Sections, byte_check, churn_shape, edge_rows, fuzz_rows, heap_bytes,
-    literal_push_columnar, shard_flushes, sparse_shape,
+    Arm, ArmOutput, RunCounts, Sections, SetSharing, byte_check, churn_shape, edge_rows, fuzz_rows,
+    heap_bytes, literal_push_columnar, set_sharing, shard_flushes, sparse_shape,
 };
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, loadavg, now_ns};
 use ravel_logseg::SetCap;
@@ -226,21 +226,76 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             let h = heap_bytes(first)?;
             eprintln!(
                 "heap at push, cluster flush 0 ({} rows): R cell batch {} B, RUN-B run batch {} B, \
-                 RUN-B classification scratch {} B",
+                 RUN-B classification scratch {} B, RUN-B-CAP run batch {} B",
                 first.len(),
                 h.r_batch,
                 h.run_b_batch,
-                h.run_b_scratch
+                h.run_b_scratch,
+                h.run_b_cap_batch
             );
             json!({
                 "rows": first.len(),
                 "r_batch": h.r_batch,
                 "run_b_batch": h.run_b_batch,
                 "run_b_scratch": h.run_b_scratch,
+                "run_b_cap_batch": h.run_b_cap_batch,
             })
         }
         None => Value::Null,
     };
+    let mut sharing_json = Vec::with_capacity(cluster.len());
+    let mut sharing_sum = SetSharing::default();
+    let mut cap_sum = 0u64;
+    for f in &cluster {
+        let s = set_sharing(f)?;
+        let cap = SetCap::DEFAULT.sets_for(f.len()) as u64;
+        sharing_sum.add(&s);
+        cap_sum += cap;
+        sharing_json.push(json!({
+            "rows": f.len(),
+            "set_cap": cap,
+            "runs": s.runs,
+            "distinct_sets": s.sets,
+            "shared_sets": s.shared_sets,
+            "runs_in_shared_sets": s.runs_in_shared_sets,
+            "pairs_per_run": s.pairs_per_run,
+            "pairs_per_set": s.pairs_per_set,
+            "run_columns": s.run_columns,
+            "table_entries": s.table_entries,
+            "one_value_columns": s.one_value_columns,
+            "flush_constant_columns": s.flush_constant_columns,
+        }));
+    }
+    if !cluster.is_empty() {
+        let k = cluster.len() as f64;
+        let per = |x: u64| x as f64 / k;
+        eprintln!(
+            "set sharing, cluster, per flush (mean of {}): {:.1} runs, {:.1} distinct sets \
+             (cap {:.1}), {:.1} sets carried by more than one run holding {:.1} runs; \
+             {:.1} set pairs over runs, {:.1} over distinct sets; {:.1} run columns, \
+             {:.1} table entries, {:.1} columns with one value, {:.1} of them listed by every run",
+            cluster.len(),
+            per(sharing_sum.runs),
+            per(sharing_sum.sets),
+            per(cap_sum),
+            per(sharing_sum.shared_sets),
+            per(sharing_sum.runs_in_shared_sets),
+            per(sharing_sum.pairs_per_run),
+            per(sharing_sum.pairs_per_set),
+            per(sharing_sum.run_columns),
+            per(sharing_sum.table_entries),
+            per(sharing_sum.one_value_columns),
+            per(sharing_sum.flush_constant_columns),
+        );
+    }
+    if cluster.len() < args.bypass_flushes {
+        anyhow::bail!(
+            "the fixture cut {} cluster flushes, fewer than --bypass-flushes {}; \
+             lower --bypass-flushes or --rows-per-flush",
+            cluster.len(),
+            args.bypass_flushes
+        );
+    }
     let sparse: Vec<_> = cluster[..args.bypass_flushes]
         .iter()
         .map(|f| sparse_shape(f))
@@ -351,6 +406,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
             "{:<8} {:>10} {:>10} {:>10} {:>10} {:>11} {:>8} {:>8}",
             "arm", "classify", "build", "encode", "total", "run share", "runs/fl", "sets/fl"
         );
+        eprintln!("(runs/fl: runs formed per flush; sets/fl: distinct set contents per flush)");
         let mut arms_json = Vec::new();
         let totals_of = |a: Arm| -> Vec<f64> {
             sums[si][a.index()]
@@ -420,7 +476,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                 "encode_sections": if cfg!(feature = "stage-timing") { Value::from(sections) } else { Value::Null },
                 "run_cell_share": counts.run_share(),
                 "runs_per_flush": counts.runs as f64 / flushes,
-                "sets_per_flush": counts.sets as f64 / flushes,
+                "distinct_sets_per_flush": counts.sets as f64 / flushes,
                 "attr_cells_per_flush": counts.attr_cells as f64 / flushes,
                 "object_bytes_per_flush": rounds[0].object_bytes as f64 / flushes,
             }));
@@ -500,6 +556,22 @@ fn run(args: &Args) -> anyhow::Result<bool> {
                 shape.name
             ));
         }
+        let capped = sums[si][Arm::RunBCapped.index()][0].counts;
+        if capped.runs < capped.sets {
+            failures.push(format!(
+                "{}: RUN-B-CAP formed {} runs over {} distinct sets",
+                shape.name, capped.runs, capped.sets
+            ));
+        }
+        if shape.name == "cluster" {
+            let full = sums[si][Arm::RunB.index()][0].counts;
+            if (full.runs, full.sets) != (sharing_sum.runs, sharing_sum.sets) {
+                failures.push(format!(
+                    "cluster: RUN-B formed {} runs over {} sets, the sharing count {} over {}",
+                    full.runs, full.sets, sharing_sum.runs, sharing_sum.sets
+                ));
+            }
+        }
     }
 
     let byte_ok = !failures.iter().any(|f| f.contains("BYTE DIFFERENCE"));
@@ -547,6 +619,7 @@ fn run(args: &Args) -> anyhow::Result<bool> {
         "kill_reasons": kill_reasons,
         "check_failures": failures,
         "heap_bytes_cluster_flush_0": heap,
+        "set_sharing_cluster_by_flush": sharing_json,
     });
     println!("{report}");
     Ok(failures.is_empty())

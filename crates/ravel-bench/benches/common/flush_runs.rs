@@ -125,14 +125,21 @@ pub fn sparse_shape(rows: &[NormalizedLogRecord]) -> Vec<NormalizedLogRecord> {
         .collect()
 }
 
-/// `rows` with every attribute value made distinct per row, so no attribute
-/// is constant over two rows of a stream: strings get the row number
-/// appended, integers have it added above bit 32, booleans follow its
-/// parity, floats are replaced by it.
+/// `rows` with every attribute value changed per row, so no attribute is
+/// constant over two rows of a stream: strings get the row number appended,
+/// integers have it added above bit 32, floats are replaced by it, bytes get
+/// it appended. A boolean has two values and cannot differ on every row, so
+/// it alternates over its stream's rows in arrival order: any stream of two
+/// or more rows holds both values. Nested values are left as they are; no
+/// run carries one.
 pub fn churn_shape(rows: &[NormalizedLogRecord]) -> Vec<NormalizedLogRecord> {
+    let mut seen: HashMap<LogStreamId, usize> = HashMap::new();
     rows.iter()
         .enumerate()
         .map(|(i, r)| {
+            let k = seen.entry(r.stream_id).or_insert(0);
+            let parity = *k % 2 == 0;
+            *k += 1;
             let mut out = r.clone();
             for (_, v) in &mut out.attrs {
                 match v {
@@ -141,7 +148,7 @@ pub fn churn_shape(rows: &[NormalizedLogRecord]) -> Vec<NormalizedLogRecord> {
                         s.push_str(&i.to_string());
                     }
                     AttrValue::I64(x) => *x = x.wrapping_add(((i as i64) + 1) << 32),
-                    AttrValue::Bool(b) => *b = i % 2 == 0,
+                    AttrValue::Bool(b) => *b = parity,
                     AttrValue::F64(f) => *f = i as f64,
                     AttrValue::Bytes(b) => b.extend_from_slice(&(i as u64).to_le_bytes()),
                     AttrValue::List(_) | AttrValue::Map(_) => {}
@@ -333,7 +340,9 @@ pub struct RunCounts {
     pub run_cells: u64,
     /// Runs whose set is not empty.
     pub runs: u64,
-    /// Non-empty constant sets.
+    /// Distinct non-empty constant sets: runs whose constant columns and
+    /// values are the same share one set, as `plan_runs` in ravel-logseg
+    /// interns them.
     pub sets: u64,
 }
 
@@ -442,7 +451,8 @@ pub enum Arm {
     RunA,
     RunB,
     /// RUN-B under ADR-3853 R6's per-batch distinct-set cap at its starting
-    /// value: runs past the cap stay cell-form.
+    /// value: a run whose set would be a new distinct one past the cap stays
+    /// cell-form; a run whose set content is already held shares it.
     RunBCapped,
 }
 
@@ -564,6 +574,40 @@ fn is_nested(cells: &DynCells, slot: usize) -> bool {
     }
 }
 
+/// A run value as a hash key within one column, so equal keys mean
+/// `cells_equal` and `run_equal` values: bytes for strings and bytes, bit
+/// patterns for floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RunKey<'a> {
+    Bytes(&'a [u8]),
+    I64(i64),
+    Bits(u64),
+    Bool(bool),
+}
+
+fn cell_key(cells: &DynCells, slot: usize) -> RunKey<'_> {
+    match cells {
+        DynCells::Str(p) => RunKey::Bytes(p.get(slot)),
+        DynCells::Bytes(p) => RunKey::Bytes(p.values.get(slot)),
+        DynCells::I64(p) => RunKey::I64(p[slot]),
+        DynCells::F64(p) => RunKey::Bits(p[slot].to_bits()),
+        DynCells::Bool(p) => RunKey::Bool(p[slot]),
+    }
+}
+
+/// The key of a run-eligible value; `None` for a nested value, which no run
+/// carries.
+fn value_key(v: &AttrValue) -> Option<RunKey<'_>> {
+    match v {
+        AttrValue::Str(s) => Some(RunKey::Bytes(s.as_bytes())),
+        AttrValue::Bytes(b) => Some(RunKey::Bytes(b)),
+        AttrValue::I64(x) => Some(RunKey::I64(*x)),
+        AttrValue::F64(f) => Some(RunKey::Bits(f.to_bits())),
+        AttrValue::Bool(b) => Some(RunKey::Bool(*b)),
+        AttrValue::List(_) | AttrValue::Map(_) => None,
+    }
+}
+
 /// RUN-A: the cell batch built in writer order, as today, then classified on
 /// its columns.
 fn arm_run_a(rows: &[NormalizedLogRecord], seq: u64) -> anyhow::Result<ArmOutput> {
@@ -669,48 +713,79 @@ fn classify_batch(
         }
     }
 
-    // Run columns: every cell column some group moves, in the cell tier's
-    // (name, type) order; table entry k of a column is its k-th moved group.
-    let mut run_index: Vec<u32> = vec![u32::MAX; cells.dyn_columns.len()];
     let mut tier = RunTier::new();
-    for (ci, col) in cells.dyn_columns.iter().enumerate() {
-        if moved[ci].is_empty() {
-            continue;
-        }
-        run_index[ci] = tier.run_columns.len() as u32;
-        let mut values = DynCells::with_capacity(col.field_type, moved[ci].len(), 0);
-        for &g in &moved[ci] {
-            let slot = constant[g as usize]
-                .iter()
-                .find(|(c, _)| *c == ci as u32)
-                .map(|(_, slot)| *slot as usize)
-                .ok_or_else(|| anyhow!("moved group without its slot"))?;
-            values.push_from(&col.cells, slot)?;
-        }
-        tier.run_columns
-            .push(RunColumn::new(col.name.clone(), values));
-    }
-    let mut next_entry: Vec<u32> = vec![0; cells.dyn_columns.len()];
     let mut counts = RunCounts {
         rows: n as u64,
         ..RunCounts::default()
     };
-    for (g, &(_, e)) in groups.iter().enumerate() {
-        if constant[g].is_empty() {
-            tier.push_run(e as u32, 0);
-            continue;
+    {
+        let cols = &cells.dyn_columns;
+        // Distinct set contents, interned as `plan_runs` interns them: a
+        // group whose (column, value) list is already held shares its set.
+        // `constant[g]` is in column order, so equal contents give equal keys.
+        let mut set_of: HashMap<Vec<(u32, RunKey<'_>)>, u32> = HashMap::new();
+        let mut distinct: Vec<usize> = Vec::new();
+        let mut group_set: Vec<u32> = vec![0; groups.len()];
+        for (g, members) in constant.iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let key: Vec<(u32, RunKey<'_>)> = members
+                .iter()
+                .map(|&(ci, slot)| (ci, cell_key(&cols[ci as usize].cells, slot as usize)))
+                .collect();
+            let next = distinct.len() as u32 + 1;
+            let set = *set_of.entry(key).or_insert(next);
+            if set == next {
+                distinct.push(g);
+            }
+            group_set[g] = set;
         }
-        for &(ci, _) in &constant[g] {
-            let entry = next_entry[ci as usize];
-            next_entry[ci as usize] += 1;
-            tier.set_pairs.push((run_index[ci as usize], entry));
+
+        // Run columns: every cell column some set lists, in the cell tier's
+        // (name, type) order, each holding its distinct values once.
+        let mut run_index: Vec<u32> = vec![NONE; cols.len()];
+        let mut tables: Vec<(DynCells, HashMap<RunKey<'_>, u32>)> = Vec::new();
+        for (ci, col) in cols.iter().enumerate() {
+            if !moved[ci].is_empty() {
+                run_index[ci] = tables.len() as u32;
+                tables.push((DynCells::new(col.field_type), HashMap::new()));
+            }
         }
-        let set = tier.close_set();
-        tier.push_run(e as u32, set);
-        let (s, e) = groups[g];
-        counts.runs += 1;
-        counts.sets += 1;
-        counts.run_cells += (constant[g].len() * (e - s)) as u64;
+        for &g in &distinct {
+            for &(ci, slot) in &constant[g] {
+                let col = &cols[ci as usize];
+                let rc = run_index[ci as usize];
+                let (values, entry_of) = &mut tables[rc as usize];
+                let key = cell_key(&col.cells, slot as usize);
+                let entry = match entry_of.get(&key) {
+                    Some(&entry) => entry,
+                    None => {
+                        let entry = values.len() as u32;
+                        values.push_from(&col.cells, slot as usize)?;
+                        entry_of.insert(key, entry);
+                        entry
+                    }
+                };
+                tier.set_pairs.push((rc, entry));
+            }
+            tier.close_set();
+        }
+        tier.run_columns = cols
+            .iter()
+            .zip(&run_index)
+            .filter(|(_, rc)| **rc != NONE)
+            .zip(tables)
+            .map(|((col, _), (values, _))| RunColumn::new(col.name.clone(), values))
+            .collect();
+        for (g, &(s, e)) in groups.iter().enumerate() {
+            tier.push_run(e as u32, group_set[g]);
+            if group_set[g] != 0 {
+                counts.runs += 1;
+                counts.run_cells += (constant[g].len() * (e - s)) as u64;
+            }
+        }
+        counts.sets = distinct.len() as u64;
     }
 
     // The cell tier without the moved cells.
@@ -828,23 +903,27 @@ struct RowPlan<'a> {
     /// Per attribute of each sorted row: its column, its column with
     /// [`RUN_FORM`] set, or [`NONE`] for a residual.
     attr_col: Vec<u32>,
-    /// Stream groups `(end, set members)`: each column the group's set
-    /// carries with its value, empty for a group with no set.
-    groups: Vec<(u32, Vec<(u32, &'a AttrValue)>)>,
+    /// Stream groups `(end, set)`, set 0 for a group with no set.
+    groups: Vec<(u32, u32)>,
+    /// Distinct set contents: each column a set carries with its value, in
+    /// column order. Entry 0 is the empty set.
+    sets: Vec<Vec<(u32, &'a AttrValue)>>,
 }
 
 /// One pass over the rows in writer order: the stream-attribute check, each
 /// attribute resolved to its column (per stream position hints checked by
 /// name and type, then a map by name, as `try_from_rows` resolves them), and
 /// for each stream of at least [`MIN_RUN_ROWS`] rows the columns whose first
-/// occurrence carries one value on every row. Past `set_cap` non-empty sets,
-/// in writer order, a stream's rows stay cell-form.
+/// occurrence carries one value on every row. Set contents are interned, as
+/// `plan_runs` in ravel-logseg interns them: a stream whose content is
+/// already held shares that set, and only a new content spends `set_cap`.
+/// Past the cap, a stream whose content would be a new set stays cell-form.
 fn classify_rows<'a>(
     rows: &'a [NormalizedLogRecord],
     order: &[u32],
     set_cap: Option<usize>,
 ) -> anyhow::Result<RowPlan<'a>> {
-    let mut sets_left = set_cap.unwrap_or(usize::MAX);
+    let limit = set_cap.unwrap_or(usize::MAX);
     let n = order.len();
     let total_attrs: usize = rows.iter().map(|r| r.attrs.len()).sum();
     let mut plan = RowPlan {
@@ -852,9 +931,12 @@ fn classify_rows<'a>(
         attr_start: Vec::with_capacity(n + 1),
         attr_col: Vec::with_capacity(total_attrs),
         groups: Vec::new(),
+        sets: vec![Vec::new()],
     };
     plan.attr_start.push(0);
     let mut col_index: HashMap<&'a str, [u32; 5]> = HashMap::new();
+    let mut set_of: HashMap<Vec<(u32, RunKey<'a>)>, u32> = HashMap::new();
+    let mut content: Vec<(u32, &'a AttrValue)> = Vec::new();
     let mut hints: Vec<u32> = Vec::new();
     let mut touched: Vec<u32> = Vec::new();
     let mut s = 0usize;
@@ -865,7 +947,7 @@ fn classify_rows<'a>(
             e += 1;
         }
         let g = plan.groups.len() as u32;
-        let classify = e - s >= MIN_RUN_ROWS && sets_left > 0;
+        let classify = e - s >= MIN_RUN_ROWS;
         hints.clear();
         touched.clear();
         for (i, &ri) in order[s..e].iter().enumerate() {
@@ -937,20 +1019,40 @@ fn classify_rows<'a>(
             }
             plan.attr_start.push(plan.attr_col.len() as u32);
         }
-        let mut members = Vec::new();
+        let mut set = 0u32;
         if classify {
             let len = (e - s) as u32;
+            content.clear();
             for &c in &touched {
-                let col = &mut plan.cols[c as usize];
+                let col = &plan.cols[c as usize];
                 if col.matched == len
                     && let Some(v) = col.value
                 {
-                    col.in_set = g;
-                    members.push((c, v));
+                    content.push((c, v));
                 }
             }
-            if !members.is_empty() {
-                sets_left -= 1;
+            if !content.is_empty() {
+                content.sort_unstable_by_key(|&(c, _)| c);
+                let key = content
+                    .iter()
+                    .map(|&(c, v)| {
+                        value_key(v)
+                            .map(|k| (c, k))
+                            .ok_or_else(|| anyhow!("a nested value in a constant set"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                if let Some(&id) = set_of.get(&key) {
+                    set = id;
+                } else if set_of.len() < limit {
+                    set = plan.sets.len() as u32;
+                    plan.sets.push(content.clone());
+                    set_of.insert(key, set);
+                }
+            }
+            if set != 0 {
+                for &(c, _) in &content {
+                    plan.cols[c as usize].in_set = g;
+                }
                 let lo = plan.attr_start[s] as usize;
                 let hi = plan.attr_start[e] as usize;
                 for a in &mut plan.attr_col[lo..hi] {
@@ -960,40 +1062,47 @@ fn classify_rows<'a>(
                 }
             }
         }
-        plan.groups.push((e as u32, members));
+        plan.groups.push((e as u32, set));
         s = e;
     }
     Ok(plan)
 }
 
 /// Heap bytes at the push of one flush: R's cell batch, RUN-B's run batch,
-/// and RUN-B's classification scratch (row order, per-attribute columns and
-/// row offsets) that lives until its batch is built.
+/// RUN-B's classification scratch (row order, per-attribute columns, row
+/// offsets, group sets and set members) that lives until its batch is built,
+/// and RUN-B-CAP's run batch. The interning maps are dropped before the push
+/// and are not counted.
 #[derive(Clone, Copy, Debug)]
 pub struct HeapBytes {
     pub r_batch: usize,
     pub run_b_batch: usize,
     pub run_b_scratch: usize,
+    pub run_b_cap_batch: usize,
 }
 
 pub fn heap_bytes(rows: &[NormalizedLogRecord]) -> anyhow::Result<HeapBytes> {
     let r_batch = ColumnarLogBatch::try_from_rows(rows)?.heap_bytes();
     let order = writer_order(rows);
+    let capped = classify_rows(rows, &order, Some(SetCap::DEFAULT.sets_for(rows.len())))?;
+    let run_b_cap_batch = build_run_batch(rows, &order, capped)?.0.heap_bytes();
     let plan = classify_rows(rows, &order, None)?;
     let run_b_scratch = order.capacity() * 4
         + plan.attr_col.capacity() * 4
         + plan.attr_start.capacity() * 4
-        + plan.groups.capacity() * std::mem::size_of::<(u32, Vec<(u32, &AttrValue)>)>()
+        + plan.groups.capacity() * std::mem::size_of::<(u32, u32)>()
+        + plan.sets.capacity() * std::mem::size_of::<Vec<(u32, &AttrValue)>>()
         + plan
-            .groups
+            .sets
             .iter()
-            .map(|(_, m)| m.capacity() * std::mem::size_of::<(u32, &AttrValue)>())
+            .map(|m| m.capacity() * std::mem::size_of::<(u32, &AttrValue)>())
             .sum::<usize>();
     let (batch, _) = build_run_batch(rows, &order, plan)?;
     Ok(HeapBytes {
         r_batch,
         run_b_batch: batch.heap_bytes(),
         run_b_scratch,
+        run_b_cap_batch,
     })
 }
 
@@ -1105,57 +1214,157 @@ fn build_run_batch(
         });
     }
 
-    // Run columns: every column some set lists, in (name, type) order; table
-    // entry k of a column is the k-th set that lists it.
+    // Run columns: every column some set lists, in (name, type) order, each
+    // holding its distinct values once, as `plan_runs` interns them.
     let mut in_any = vec![false; plan.cols.len()];
-    for (_, members) in &plan.groups {
+    for members in &plan.sets {
         for &(c, _) in members {
             in_any[c as usize] = true;
         }
     }
     let mut run_index = vec![NONE; plan.cols.len()];
-    let mut tables: Vec<DynCells> = Vec::new();
+    let mut tables: Vec<(DynCells, HashMap<RunKey<'_>, u32>)> = Vec::new();
     let mut names: Vec<&str> = Vec::new();
     for &c in &sorted {
         if in_any[c as usize] {
             run_index[c as usize] = tables.len() as u32;
             let col = &plan.cols[c as usize];
-            tables.push(DynCells::new(col.field_type));
+            tables.push((DynCells::new(col.field_type), HashMap::new()));
             names.push(col.name);
         }
     }
+    // Set ids are the plan's; each set's pairs in run column order.
     let mut tier = RunTier::new();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for members in plan.sets.iter().skip(1) {
+        pairs.clear();
+        for &(c, value) in members {
+            let rc = run_index[c as usize];
+            let (values, entry_of) = &mut tables[rc as usize];
+            let key = value_key(value).ok_or_else(|| anyhow!("a nested value in a set"))?;
+            let entry = match entry_of.get(&key) {
+                Some(&entry) => entry,
+                None => {
+                    let entry = values.len() as u32;
+                    values.push_value(value)?;
+                    entry_of.insert(key, entry);
+                    entry
+                }
+            };
+            pairs.push((rc, entry));
+        }
+        pairs.sort_unstable();
+        tier.set_pairs.extend_from_slice(&pairs);
+        tier.close_set();
+    }
     let mut counts = RunCounts {
         rows: n as u64,
         attr_cells: plan.attr_col.len() as u64,
+        sets: (plan.sets.len() - 1) as u64,
         ..RunCounts::default()
     };
     let mut start = 0u32;
-    for (end, members) in &plan.groups {
-        if members.is_empty() {
-            tier.push_run(*end, 0);
-            start = *end;
-            continue;
+    for &(end, set) in &plan.groups {
+        tier.push_run(end, set);
+        if set != 0 {
+            counts.runs += 1;
+            counts.run_cells += plan.sets[set as usize].len() as u64 * u64::from(end - start);
         }
-        for &(c, value) in members {
-            let rc = run_index[c as usize];
-            let entry = tables[rc as usize].len() as u32;
-            tables[rc as usize].push_value(value)?;
-            tier.set_pairs.push((rc, entry));
-        }
-        let set = tier.close_set();
-        tier.push_run(*end, set);
-        counts.runs += 1;
-        counts.sets += 1;
-        counts.run_cells += members.len() as u64 * u64::from(*end - start);
-        start = *end;
+        start = end;
     }
     tier.run_columns = names
         .into_iter()
         .zip(tables)
-        .map(|(name, values)| RunColumn::new(name.to_owned(), values))
+        .map(|(name, (values, _))| RunColumn::new(name.to_owned(), values))
         .collect();
     Ok((tier.into_batch(batch)?, counts))
+}
+
+/// How a flush's runs share set contents and table values, from RUN-B's
+/// classification with no cap. Untimed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetSharing {
+    /// Runs whose set is not empty.
+    pub runs: u64,
+    /// Distinct non-empty set contents.
+    pub sets: u64,
+    /// Distinct sets that more than one run carries.
+    pub shared_sets: u64,
+    /// Runs that carry a set another run of the flush also carries.
+    pub runs_in_shared_sets: u64,
+    /// (column, value) pairs over all runs' sets, one set per run.
+    pub pairs_per_run: u64,
+    /// (column, value) pairs over the distinct sets.
+    pub pairs_per_set: u64,
+    /// Columns some set lists.
+    pub run_columns: u64,
+    /// Distinct values over all run columns' tables.
+    pub table_entries: u64,
+    /// Run columns whose table holds one value: the same value on every run
+    /// that lists the column.
+    pub one_value_columns: u64,
+    /// Run columns every run lists with one value: a constant of the whole
+    /// flush's runs.
+    pub flush_constant_columns: u64,
+}
+
+impl SetSharing {
+    pub fn add(&mut self, o: &SetSharing) {
+        self.runs += o.runs;
+        self.sets += o.sets;
+        self.shared_sets += o.shared_sets;
+        self.runs_in_shared_sets += o.runs_in_shared_sets;
+        self.pairs_per_run += o.pairs_per_run;
+        self.pairs_per_set += o.pairs_per_set;
+        self.run_columns += o.run_columns;
+        self.table_entries += o.table_entries;
+        self.one_value_columns += o.one_value_columns;
+        self.flush_constant_columns += o.flush_constant_columns;
+    }
+}
+
+pub fn set_sharing(rows: &[NormalizedLogRecord]) -> anyhow::Result<SetSharing> {
+    let order = writer_order(rows);
+    let plan = classify_rows(rows, &order, None)?;
+    let mut uses = vec![0u64; plan.sets.len()];
+    for &(_, set) in &plan.groups {
+        uses[set as usize] += 1;
+    }
+    let mut out = SetSharing::default();
+    // Per column: runs listing it, and its distinct values.
+    let mut listed = vec![0u64; plan.cols.len()];
+    let mut values: Vec<std::collections::HashSet<RunKey<'_>>> =
+        vec![std::collections::HashSet::new(); plan.cols.len()];
+    for (set, members) in plan.sets.iter().enumerate().skip(1) {
+        let u = uses[set];
+        out.runs += u;
+        out.sets += 1;
+        if u > 1 {
+            out.shared_sets += 1;
+            out.runs_in_shared_sets += u;
+        }
+        out.pairs_per_set += members.len() as u64;
+        out.pairs_per_run += members.len() as u64 * u;
+        for &(c, v) in members {
+            listed[c as usize] += u;
+            let key = value_key(v).ok_or_else(|| anyhow!("a nested value in a set"))?;
+            values[c as usize].insert(key);
+        }
+    }
+    for (c, vals) in values.iter().enumerate() {
+        if vals.is_empty() {
+            continue;
+        }
+        out.run_columns += 1;
+        out.table_entries += vals.len() as u64;
+        if vals.len() == 1 {
+            out.one_value_columns += 1;
+            if listed[c] == out.runs {
+                out.flush_constant_columns += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The object hash of every arm, and of `push_columnar` itself, over one
@@ -1334,6 +1543,41 @@ pub fn many_stream_rows(streams: usize, rows_per_stream: usize) -> Vec<Normalize
                 vec![
                     ("host".to_string(), AttrValue::Str(format!("h{st}"))),
                     ("replicas".to_string(), AttrValue::I64(st as i64 % 7)),
+                    ("seq".to_string(), AttrValue::I64(i as i64)),
+                ],
+            ));
+        }
+    }
+    out
+}
+
+/// `streams` streams of `rows_per_stream` rows each, rows arriving round
+/// robin, where stream `st` carries constant set content `st % contents`:
+/// `host` is `h{st % contents}` and `zone` is `z{st % contents % 3}`, and
+/// `seq` varies. Different streams share a set content, and different
+/// contents share a `zone` value.
+pub fn shared_content_rows(
+    streams: usize,
+    rows_per_stream: usize,
+    contents: usize,
+) -> Vec<NormalizedLogRecord> {
+    let ids: Vec<_> = (0..streams)
+        .map(|st| stream_identity(&format!("shared{st}")))
+        .collect();
+    let mut out = Vec::with_capacity(streams * rows_per_stream);
+    for i in 0..rows_per_stream {
+        for (st, id) in ids.iter().enumerate() {
+            let content = st % contents.max(1);
+            out.push(record(
+                id,
+                i as i64,
+                format!("{st}-{i}"),
+                vec![
+                    ("host".to_string(), AttrValue::Str(format!("h{content}"))),
+                    (
+                        "zone".to_string(),
+                        AttrValue::Str(format!("z{}", content % 3)),
+                    ),
                     ("seq".to_string(), AttrValue::I64(i as i64)),
                 ],
             ));

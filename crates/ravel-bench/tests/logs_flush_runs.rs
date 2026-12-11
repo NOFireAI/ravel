@@ -13,8 +13,8 @@ mod logs_ingest_cpu;
 mod flush_runs;
 
 use flush_runs::{
-    Arm, RunCounts, byte_check, churn_shape, edge_rows, fuzz_rows, many_stream_rows, shard_flushes,
-    sparse_shape,
+    Arm, RunCounts, SetSharing, byte_check, churn_shape, edge_rows, fuzz_rows, many_stream_rows,
+    set_sharing, shard_flushes, shared_content_rows, sparse_shape,
 };
 use logs_ingest_cpu::{Fixture, FixtureBuilds, FixtureConfig, now_ns};
 
@@ -109,6 +109,62 @@ fn set_cap_leaves_runs_past_it_cell_form_with_identical_bytes() {
     assert_eq!(
         (capped.runs, capped.sets, capped.run_cells),
         (256, 256, 256 * 4 * 2)
+    );
+}
+
+/// 300 streams of 4 rows over 10 set contents: 300 runs share 10 distinct
+/// sets, as `plan_runs` interns them, so the cap (256) admits every run, and
+/// the tables hold 10 `host` values and 3 `zone` values.
+#[test]
+fn runs_with_one_set_content_share_one_set_and_spend_the_cap_once() {
+    let rows = shared_content_rows(300, 4, 10);
+    byte_check(&rows, 4).expect("every arm writes push_columnar's object");
+    let expected = RunCounts {
+        rows: 1_200,
+        attr_cells: 3_600,
+        run_cells: 300 * 4 * 2,
+        runs: 300,
+        sets: 10,
+    };
+    for arm in [Arm::RunA, Arm::RunB, Arm::RunBCapped] {
+        let counts = arm.run(&rows, 4).expect("arm runs").counts;
+        assert_eq!(counts, expected, "{}", arm.name());
+    }
+    assert_eq!(
+        set_sharing(&rows).expect("sharing"),
+        SetSharing {
+            runs: 300,
+            sets: 10,
+            shared_sets: 10,
+            runs_in_shared_sets: 300,
+            pairs_per_run: 600,
+            pairs_per_set: 20,
+            run_columns: 2,
+            table_entries: 13,
+            one_value_columns: 0,
+            flush_constant_columns: 0,
+        }
+    );
+}
+
+/// 600 streams of 4 rows over 300 set contents, each content on two
+/// streams. The cap, max(256, ceil(256 x 2,400 / 8,192)) = 256, admits the
+/// first 256 contents in writer order; a content's second stream reuses its
+/// set whether it comes before or after the cap is reached, so 512 runs
+/// form and 88 stay cell-form.
+#[test]
+fn set_cap_counts_distinct_contents_and_admits_repeats_past_it() {
+    let rows = shared_content_rows(600, 4, 300);
+    byte_check(&rows, 5).expect("every arm writes push_columnar's object");
+    let full = Arm::RunB.run(&rows, 5).expect("RUN-B").counts;
+    let capped = Arm::RunBCapped.run(&rows, 5).expect("RUN-B-CAP").counts;
+    assert_eq!(
+        (full.runs, full.sets, full.run_cells),
+        (600, 300, 600 * 4 * 2)
+    );
+    assert_eq!(
+        (capped.runs, capped.sets, capped.run_cells),
+        (512, 256, 512 * 4 * 2)
     );
 }
 
