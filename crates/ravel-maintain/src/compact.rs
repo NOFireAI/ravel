@@ -5575,11 +5575,17 @@ mod pacing_tests {
         assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
         close(estimate_unit_levels_secs(108_000_000, 2, 2, 2), 3_480.0);
         close(estimate_unit_levels_secs(117_000_000, 2, 2, 2), 3_770.0);
-        assert_eq!(unit_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2), None);
+        assert_eq!(
+            unit_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
+            None
+        );
         let past = unit_estimate_past_lifetime(&run, 117_000_000, 2, 2, 2).expect("refused");
         assert_eq!(past.lifetime_ms, 3_600_000);
         assert!(past.finish_ms.abs_diff(3_770_000) <= 1, "{past:?}");
-        assert_eq!(unit_estimate_past_lifetime(&run, 111_724_137, 2, 2, 2), None);
+        assert_eq!(
+            unit_estimate_past_lifetime(&run, 111_724_137, 2, 2, 2),
+            None
+        );
         assert!(unit_estimate_past_lifetime(&run, 111_724_138, 2, 2, 2).is_some());
     }
 

@@ -19410,7 +19410,11 @@ mod tests {
         assert_eq!(resolve(&["--no-maintain-unit-admission"]), (None, 1));
         assert_eq!(resolve(&[]), (Some(0.25), 0));
         assert_eq!(
-            resolve(&["--no-maintain-unit-admission", "--maintain-cpu-share", "1.0"]),
+            resolve(&[
+                "--no-maintain-unit-admission",
+                "--maintain-cpu-share",
+                "1.0"
+            ]),
             (None, 0)
         );
         assert_eq!(
@@ -19424,13 +19428,25 @@ mod tests {
             Cli::parse_validated_from(argv)
         };
         start(&["--no-maintain-unit-admission"]).expect("the default share starts");
-        start(&["--no-maintain-unit-admission", "--maintain-cpu-share", "1.0"])
-            .expect("a share of 1.0 starts");
+        start(&[
+            "--no-maintain-unit-admission",
+            "--maintain-cpu-share",
+            "1.0",
+        ])
+        .expect("a share of 1.0 starts");
         start(&["--maintain-cpu-share", "0.5"]).expect("a share with admission starts");
         for share in ["0.25", "0.5", "0.1"] {
-            let err = start(&["--no-maintain-unit-admission", "--maintain-cpu-share", share])
-                .expect_err("a share without admission is refused");
-            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{share}");
+            let err = start(&[
+                "--no-maintain-unit-admission",
+                "--maintain-cpu-share",
+                share,
+            ])
+            .expect_err("a share without admission is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{share}"
+            );
             let text = err.to_string();
             assert!(text.contains("--maintain-cpu-share"), "{text}");
             assert!(text.contains("--no-maintain-unit-admission"), "{text}");
