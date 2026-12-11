@@ -862,6 +862,13 @@ async fn a_removed_default_scratch_dir_costs_one_refused_unit() {
         1
     );
     assert_eq!(refused(&body), expected);
+    assert!(
+        body.contains(
+            "ravel_maintain_compaction_refused_total{mode=\"maintain\",\
+             reason=\"scratch_root_changed\"} "
+        ),
+        "{body}"
+    );
     assert!(!old.exists(), "the removed directory was created again");
     let fresh = held.path().expect("a fresh directory");
     assert_ne!(fresh, old);
