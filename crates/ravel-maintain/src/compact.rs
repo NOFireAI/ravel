@@ -5075,8 +5075,8 @@ mod pacing_tests {
     /// The default share's plan on 8 cores while ingest is active: 2 cores.
     fn share_plan() -> crate::cpu_share::UnitCpuPlan {
         let clock = FixedClock::new(0);
-        let plan = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE)
-            .plan_unit_cpu();
+        let plan =
+            share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE).plan_unit_cpu();
         assert_eq!(
             (plan.usable_cores, plan.cores, plan.reason),
             (8, 2, crate::cpu_share::CpuShareReason::Share)
@@ -5126,7 +5126,10 @@ mod pacing_tests {
         assert_eq!((widened.share_cores, widened.fits), (2, true));
         close(widened.share_secs, 3_870.6);
         assert_eq!(grant, grant_for(BUDGET, 4, 1));
-        assert_eq!((grant.units, grant.core_share, grant.ceiling), (1, 4, BUDGET));
+        assert_eq!(
+            (grant.units, grant.core_share, grant.ceiling),
+            (1, 4, BUDGET)
+        );
         assert_eq!((unit.level1_workers, unit.level2_workers), (4, 4));
         close(unit.secs, 1_985.6);
 
@@ -5207,7 +5210,10 @@ mod pacing_tests {
         assert!(!wide.limited());
         let mut old = four_units();
         apply_grant(&mut old, &grant);
-        assert_eq!(planned_run(&four_units(), wide, &grant).unit_core_share(8), 8);
+        assert_eq!(
+            planned_run(&four_units(), wide, &grant).unit_core_share(8),
+            8
+        );
         assert_eq!(old.unit_core_share(8), 8);
     }
 
@@ -5283,8 +5289,7 @@ mod pacing_tests {
         });
         let plan = pacing.plan_unit_cpu();
         let before = compaction_deadline_widened_total();
-        let Ok(Some((ticket, admitted))) =
-            admit_unit(&config, &big, &[1], &[117_000_000], &plan)
+        let Ok(Some((ticket, admitted))) = admit_unit(&config, &big, &[1], &[117_000_000], &plan)
         else {
             panic!("the unit is admitted");
         };
@@ -5343,7 +5348,8 @@ mod pacing_tests {
 
         drop(ticket);
         assert_eq!(pacing.admitted_units(), 0);
-        let (running, decision, ..) = decide_unit(&config, admission, &logs_bucket(2), &small, &plan);
+        let (running, decision, ..) =
+            decide_unit(&config, admission, &logs_bucket(2), &small, &plan);
         drop(running);
         assert!(
             matches!(decision, AdmissionDecision::Admit { widened: None, .. }),
