@@ -1176,8 +1176,10 @@ impl MaintenanceSafetyMetrics {
     /// [`begin_scan_cycle`](Self::begin_scan_cycle) for a pass at `scope`. At
     /// [`PassScope::Scan`] it clears only the accumulators the retention and
     /// compaction scan feeds (L0 pending, retention lag, units whose scan
-    /// failed); the erasure and catalog-hold accumulators, which only the
-    /// interval work feeds, are left for the next full pass.
+    /// failed). The erasure and catalog-hold accumulators, which only the
+    /// interval work feeds, keep the last full pass's totals, so the
+    /// [`publish_scan_cycle`](Self::publish_scan_cycle) closing a scan pass
+    /// republishes those totals instead of zeroing the gauges.
     pub fn begin_scan_cycle_scoped(&self, scope: PassScope) {
         for accum in &self.l0_records_pending_accum {
             accum.store(0, Ordering::Relaxed);
@@ -1219,15 +1221,6 @@ impl MaintenanceSafetyMetrics {
     /// value for one signal with the previous value for another, which is the
     /// ordinary cross-series skew of any multi-series scrape, not a partial sum.
     pub fn publish_scan_cycle(&self) {
-        self.publish_scan_cycle_scoped(PassScope::Full);
-    }
-
-    /// [`publish_scan_cycle`](Self::publish_scan_cycle) for a pass at `scope`,
-    /// pairing with [`begin_scan_cycle_scoped`](Self::begin_scan_cycle_scoped).
-    /// At [`PassScope::Scan`] the erasure and catalog-hold gauges keep the last
-    /// full pass's values, since that pass ran no erasure pass or catalog sweep
-    /// to recompute them.
-    pub fn publish_scan_cycle_scoped(&self, scope: PassScope) {
         for (published, accum) in self
             .l0_records_pending
             .iter()
@@ -1248,9 +1241,6 @@ impl MaintenanceSafetyMetrics {
             .zip(self.units_scan_failed_accum.iter())
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        if !scope.runs_interval_work() {
-            return;
         }
         for (published, accum) in self
             .erasure_oldest_pending_age_ns
@@ -2577,7 +2567,7 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
 /// it skips the query-worker reap, runs each tenant tick at that scope
 /// ([`run_tick_scoped`]), and leaves the gauges only the interval work feeds
 /// at their last full pass's values
-/// ([`MaintenanceSafetyMetrics::publish_scan_cycle_scoped`]).
+/// ([`MaintenanceSafetyMetrics::begin_scan_cycle_scoped`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
     store: &dyn ObjectStoreBackend,
@@ -2680,7 +2670,7 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
     // so this prunes only genuinely-unowned units, never a still-owned one
     // whose tick a transient fault skipped.
     ownership.end_cycle();
-    safety.publish_scan_cycle_scoped(scope);
+    safety.publish_scan_cycle();
     total
 }
 
@@ -15943,7 +15933,7 @@ mod tests {
     /// recomputes, at the last full pass's values instead of zeroing them.
     ///
     /// Non-vacuity: delete the `if !scope.runs_interval_work() { return; }`
-    /// in `publish_scan_cycle_scoped` and the erasure gauges read 0 after the
+    /// in `begin_scan_cycle_scoped` and the interval gauges read 0 after the
     /// scan pass.
     #[test]
     fn a_scan_pass_keeps_the_interval_work_gauges() {
@@ -15958,7 +15948,7 @@ mod tests {
             },
         );
         safety.record_scan_failed(Signal::Logs);
-        safety.publish_scan_cycle_scoped(PassScope::Full);
+        safety.publish_scan_cycle();
         let interval_gauges = |safety: &MaintenanceSafetyMetrics| {
             (
                 safety.erasure_oldest_pending_age_ns(Signal::Logs),
@@ -15970,7 +15960,7 @@ mod tests {
         assert_eq!(safety.units_scan_failed(Signal::Logs), 1);
 
         safety.begin_scan_cycle_scoped(PassScope::Scan);
-        safety.publish_scan_cycle_scoped(PassScope::Scan);
+        safety.publish_scan_cycle();
         assert_eq!(
             interval_gauges(&safety),
             (7_000, 2, 4),
@@ -15983,7 +15973,7 @@ mod tests {
         );
 
         safety.begin_scan_cycle_scoped(PassScope::Full);
-        safety.publish_scan_cycle_scoped(PassScope::Full);
+        safety.publish_scan_cycle();
         assert_eq!(
             interval_gauges(&safety),
             (0, 0, 0),
