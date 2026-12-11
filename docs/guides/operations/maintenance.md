@@ -85,8 +85,8 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 | Flag | Default | What to change it for |
 |---|---|---|
 | `--maintain-interval-secs` | `300` | How often each tenant's tick runs. `0` is refused at startup. |
-| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
-| `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. |
+| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. With unit admission on, a logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
@@ -218,7 +218,8 @@ The share applies where a unit derives work from cores:
   shard)` units at once, sweeps and metrics and spans units included, never
   more than `--maintain-unit-concurrency`. The fan-out takes its bound when
   it starts and keeps it until it ends. With the defaults on 8 cores, two
-  units run at once on one core each, or one alone on two.
+  units run at once on one core each, or one alone on two, or one alone on
+  more under [deadline widening](#deadline-widening).
 
 **Ingesting and idle.** Every ingest request that asks the process-wide
 in-flight ingest limit for a permit records the time it asked, whether the
@@ -231,7 +232,9 @@ it starts: if idle is then at least `--maintain-ingest-idle-secs` (default
 gets the share. A unit keeps the plan it started with for its whole run: a
 unit started while idle keeps the whole machine after ingest resumes, and
 units planned after that wait under the share for a slot. A wall clock that
-steps back never moves the latest request earlier. `0` widens every unit.
+steps back never moves the latest request earlier. `0` is refused at
+startup, since every unit would then be planned on the whole machine while
+ingest runs; `--maintain-cpu-share 1.0` is the way to turn the share off.
 
 `--maintain-cpu-share 1.0` restores the whole-machine derivation. Values
 outside 0.1 to 1 are refused at startup. `--mode maintain` ignores both
@@ -239,11 +242,53 @@ flags, since it ingests nothing, and so does an `all` process with
 `--disable-maintenance`.
 
 Each unit that runs logs `compaction unit planned under a CPU share` with
-`cpu_share_reason` (`share`, `idle_widening` or `maintain_mode`),
-`cpu_share_cores` (the cores the process's units share), `usable_cores`,
-`unit_concurrency` (the units its core share was divided among) and its
-own `unit_core_share`. The two-level merge and scatter route plan lines carry
-`cpu_share_reason` and `cpu_share_cores` too.
+`cpu_share_reason` (`share`, `idle_widening`, `maintain_mode` or
+`deadline_widening`), `cpu_share_cores` (the cores the process's units
+share), `usable_cores`, `unit_concurrency` (the units its core share was
+divided among) and its own `unit_core_share`. The two-level merge and
+scatter route plan lines carry `cpu_share_reason` and `cpu_share_cores` too.
+
+#### Deadline widening
+
+The share is a ceiling that a unit's deadline can raise, by the least amount
+that meets it. With unit admission on (the default; `--no-maintain-unit-admission`
+turns widening off with it), admission prices each logs or audit unit with
+the model
+in [Compaction lifetime: deadline checks and unit
+admission](#compaction-lifetime-deadline-checks-and-unit-admission). When a
+unit planned under the share fits the admission limit (2,160 s by default)
+at no grant on the share's cores, and no other admitted unit is running,
+admission adds one core at a time, from one above the share up to the usable
+cores, and plans the unit alone, with the whole merge budget, on the first
+count at which its estimate fits. When it fits at none, it is admitted alone
+on the whole machine, as it was before the share. A unit planned on the
+whole machine (idle widening, `--mode maintain`, `--maintain-cpu-share 1.0`)
+and a unit that fits at some grant on the share are admitted as before.
+
+While a widened unit runs, admission admits no other logs or audit unit: it
+is admitted only when none is running, it holds the whole merge budget, and
+every unit that asks while it runs is deferred with `reason="no_slots"`.
+Units admission does not cover (metrics and spans compaction, sweeps) keep
+running beside it within the fan-out's bound.
+
+On an 8-core node at the default share of 2 while ingest is active, a unit
+of run D's shape (117,000,000 rows) whose stream estimate a previous attempt
+measured is predicted at 3,871 s alone on the share's 2 cores (run D's own
+row in the calibration table below), 2,614 s on 3 and 1,986 s on 4, so it
+runs alone on 4. On a first attempt no stream estimate is known, level 2 is
+priced at one worker, and the same unit fits at no core count (4,433 s on
+all 8): it runs alone on the whole machine, as before the share, and ingest
+on that node competes with it for CPU while it runs.
+
+`ravel_maintain_compaction_deadline_widened_total` counts the widened units.
+Each one's plan line, `compaction unit planned under a CPU share`, carries
+`cpu_share_reason` `deadline_widening`, `cpu_share_cores` (the cores
+chosen), `share_cores` (the share's), `share_estimate_secs` and
+`widened_estimate_secs` (the estimates at each), and `deadline_fits`, which
+is `false` for a unit that fit at no count and took the whole machine; that
+unit also logs the warn line `compaction admitted a unit whose estimate
+passes the admission limit even with the whole merge budget, because no
+other unit is running`.
 
 What the share does not bound:
 
@@ -1277,15 +1322,19 @@ at or under `--maintain-unit-admission-fraction` of the lifetime (0.6 of
   units leave: it starts. A running unit keeps the grant it started with,
   so the granted ceilings never sum past the budget.
 - The unit fits at that `k` but the running units already number `m`, or
-  leave less of the budget than `budget / k`: it is deferred with
-  `reason="no_slots"`.
+  leave less of the budget than `budget / k`, or a deadline-widened unit is
+  running: it is deferred with `reason="no_slots"`.
 - The unit fits at no `k`, even with the whole budget: it starts alone at
   `k = 1` once nothing else runs, with a warn line, and is deferred with
   `reason="estimate"` until then.
 
 Units that fit at `k = m` all start at once with `budget / m` and
 `cores / m`, as without admission. With admission off every unit runs that
-way.
+way. Under [the maintenance CPU share](#the-maintenance-cpu-share), `cores`
+is the share's cores and `m` is at most that many, and a unit that fits at
+no `k` there starts alone on the least cores above the share at which it
+fits ([deadline widening](#deadline-widening)), or on the whole machine
+when it fits at none.
 
 The estimate is
 
@@ -1345,6 +1394,19 @@ run one at a time with the whole budget, 1,205 s each (predicted), and the
 last ends about 5,705 s after the first started: no unit is abandoned, but
 four such units take longer than an hour.
 
+That conclusion holds where units are planned on the whole machine: in
+`--mode maintain`, and in an `all` process whose ingest has been idle for
+`--maintain-ingest-idle-secs`. On the same 8-core node in the default `all`
+mode while ingest is active, the units share 2 cores (predicted, stream
+estimate known): `k = 2` gives each unit 1 core and 7,641 s, and a lone unit
+on the share's 2 cores is run D's own row, 3,871 s, both past the limit.
+[Deadline widening](#deadline-widening) then plans each unit alone on 4
+cores, 1,986 s each, one at a time, so four such units take at least
+7,942 s (4 x 1,985.6 s) end to end, against about 5,705 s on the whole
+machine. A first attempt, with no stream estimate known, fits at no core
+count and runs alone on all 8 with the whole budget, as on a node without
+the share.
+
 Admission is visible in three gauges:
 `ravel_maintain_compaction_admission_granted_units` (the last `k`
 granted), `ravel_maintain_compaction_admission_granted_ceiling_bytes` (that
@@ -1359,7 +1421,7 @@ query-audit units; metrics and spans compaction and the `maintain`
 commands keep `budget / m`. A large unit that fits at no `k` waits until no
 other unit runs, so a stream of small units can hold it back; the deadline
 checks still bound what that costs. A unit the model says cannot finish
-even alone is admitted and, when it merges in two levels, stopped after its plan on every tick until
+even alone on the whole machine is admitted and, when it merges in two levels, stopped after its plan on every tick until
 the lifetime or the unit changes. Every shape outside runs A to F is
 predicted, not measured. Turn admission off with
 `--no-maintain-unit-admission` to compare against the old behavior.

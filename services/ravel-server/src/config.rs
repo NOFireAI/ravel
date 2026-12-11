@@ -556,6 +556,22 @@ fn parse_maintain_cpu_share(value: &str) -> Result<f64, String> {
     }
 }
 
+/// Parses `--maintain-ingest-idle-secs` (issue #3853): at least 1 second,
+/// since an idle period of 0 is reached before every unit is planned and
+/// would widen every unit to the whole machine while ingest runs.
+fn parse_maintain_ingest_idle_secs(value: &str) -> Result<u64, String> {
+    let secs: u64 = value.parse().map_err(|err| format!("{err}"))?;
+    if secs == 0 {
+        return Err(
+            "must be at least 1: 0 would widen every compaction unit to the whole \
+             machine while ingest runs; --maintain-cpu-share 1.0 is the way to turn the \
+             share off"
+                .to_string(),
+        );
+    }
+    Ok(secs)
+}
+
 /// Parses `--ingest-hold-queued-flushes` (ADR-3718, flush-backlog hold
 /// amendment): a flush count of at least 1, since a bound of 0 would read any
 /// one queued flush as congestion.
@@ -1279,7 +1295,11 @@ pub struct Cli {
     /// #3853), rounded up to whole cores: the default 0.25 gives 2 of 8. A
     /// unit derives its spill, range, encode and level worker counts from its
     /// part of the share, and at most as many units as the share has cores
-    /// run at once. 1.0 gives the units the whole machine, as before. `--mode
+    /// run at once. With unit admission on, a logs or audit unit whose
+    /// estimate fits its limit at no grant on the share runs alone on the
+    /// least core count
+    /// above the share at which it fits, or on the whole machine when it fits
+    /// at none. 1.0 gives the units the whole machine, as before. `--mode
     /// maintain` ignores it and always uses the whole machine.
     #[arg(
         long,
@@ -1293,8 +1313,14 @@ pub struct Cli {
     /// started later may use the whole machine (`--mode all`; issue #3853).
     /// Every request that asks the in-flight ingest limit for a permit
     /// counts, admitted or shed. A unit already running keeps the share it
-    /// started with.
-    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+    /// started with. 0 is refused at startup, since it would widen every
+    /// unit; `--maintain-cpu-share 1.0` turns the share off.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 60,
+        value_parser = parse_maintain_ingest_idle_secs
+    )]
     pub maintain_ingest_idle_secs: u64,
 
     /// Consecutive failed ticks an owned `(tenant, signal, shard)` unit must
@@ -19243,6 +19269,19 @@ mod tests {
 
         let parsed = cli(&[]);
         assert_eq!(parsed.maintain_ingest_idle_secs, 60);
+        assert_eq!(
+            cli(&["--maintain-ingest-idle-secs", "1"]).maintain_ingest_idle_secs,
+            1
+        );
+        let err = Cli::try_parse_from(["ravel-server", "--maintain-ingest-idle-secs", "0"])
+            .expect_err("0 is refused");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        let text = err.to_string();
+        assert!(
+            text.contains("0 would widen every compaction unit"),
+            "{text}"
+        );
+        assert!(text.contains("--maintain-cpu-share 1.0"), "{text}");
         for bad in ["0.05", "1.5", "0", "NaN", "x"] {
             let err = Cli::try_parse_from(["ravel-server", "--maintain-cpu-share", bad])
                 .expect_err("out of range is refused");
