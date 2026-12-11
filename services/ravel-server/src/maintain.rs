@@ -1510,7 +1510,10 @@ impl MaintenanceOwnershipMetrics {
 #[derive(Debug, Clone)]
 pub struct MaintenanceTaskConfig {
     pub enabled: bool,
-    /// Pause between maintenance passes (`--maintain-interval-secs`). A zero
+    /// Pause after a maintenance pass that compacted nothing, and the least
+    /// time between two passes that run the per-interval work
+    /// (`--maintain-interval-secs`; the loop's `PassPacer` and
+    /// `IntervalCadence` decide). A zero
     /// interval is refused at startup with [`SpawnError::ZeroMaintainInterval`],
     /// whether or not the loop is enabled: `validate_loop_intervals` checks it
     /// regardless of `enabled`, matching `Cli::validate`.
@@ -15645,6 +15648,17 @@ mod tests {
         assert!(at_once(gaps[0]), "after the compaction: {gaps:?}");
         assert!(gaps[1] >= PACING_INTERVAL, "after nothing: {gaps:?}");
         assert!(gaps[2] >= PACING_INTERVAL, "after nothing again: {gaps:?}");
+        let scopes: Vec<PassScope> = passes.iter().map(|pass| pass.scope).collect();
+        assert_eq!(
+            scopes,
+            vec![
+                PassScope::Full,
+                PassScope::Scan,
+                PassScope::Full,
+                PassScope::Full
+            ],
+            "the rerun skips the interval work; every pass after an interval wait runs it"
+        );
     }
 
     /// A pass with a failed unit and nothing compacted waits the interval,
