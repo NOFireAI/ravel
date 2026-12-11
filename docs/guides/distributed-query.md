@@ -517,10 +517,11 @@ a kill or a node failure.
   prefix and the number of keys left, instead of one warning per key. It stops
   deleting until the next cycle.
 
-A deployment that runs no maintain-mode process deletes nothing, and the
-prefix grows by one key for every query node that ever ran. That includes a
-deployment that runs every role in one `--mode all` process with distributed
-query on, because `--mode all` runs no maintenance loop.
+A deployment that runs no maintenance loop deletes nothing, and the prefix
+grows by one key for every query node that ever ran. That includes a
+deployment whose `--mode all` processes all run with `--disable-maintenance`
+and distributed query on. An `all` process that runs the maintenance loop
+reaps the prefix like a maintain process.
 
 The admission family has the same gap, and it is still open. Its reconciler
 deletes stale snapshots under a role to which the shipped templates give no

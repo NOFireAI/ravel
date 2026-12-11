@@ -936,10 +936,11 @@ that state, and neither is in the exposition:
   recent hours were just compacted reports what those parts contributed as
   carriers. A pass that folds compaction output and counts no carriers for it
   is the signal that a fleet-wide sum hides.
-- **Rollout order.** Compaction runs only in `maintain`, a `maintain` process
-  renders neither fold counter, and no counter on any process reports which
-  shape a compactor writes. Upgrade every `maintain` process before you read
-  the pair as an answer about the whole fleet.
+- **Rollout order.** Compaction runs only where the maintenance loop runs
+  (`maintain`, and `all` without `--disable-maintenance`), a `maintain`
+  process renders neither fold counter, and no counter on any process reports
+  which shape a compactor writes. Upgrade every process that compacts before
+  you read the pair as an answer about the whole fleet.
 
 ### Key-index leaf build
 

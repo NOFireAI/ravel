@@ -5773,8 +5773,15 @@ impl CompatSnapshot {
 }
 
 /// The `sys/compat` families (ADR-4233 decision 3). Rendered only by a process
-/// that installed a write policy, which needs a deployment key.
-pub(crate) fn render_compat_family(out: &mut String, mode: Mode, snapshot: &CompatSnapshot) {
+/// that installed a write policy, which needs a deployment key. The late-write
+/// and finalization families render only where `runs_maintenance`, the
+/// processes that run those units.
+pub(crate) fn render_compat_family(
+    out: &mut String,
+    mode: Mode,
+    runs_maintenance: bool,
+    snapshot: &CompatSnapshot,
+) {
     write_header(
         out,
         "ravel_compat_publish_refused_total",
@@ -5855,8 +5862,9 @@ pub(crate) fn render_compat_family(out: &mut String, mode: Mode, snapshot: &Comp
         );
     }
 
-    // The late-write and finalization units run only in `--mode maintain`.
-    if mode != Mode::Maintain {
+    // The late-write and finalization units run only beside the maintenance
+    // loop: `--mode maintain`, and `--mode all` unless the loop is off.
+    if !runs_maintenance {
         return;
     }
     write_header(
@@ -8109,8 +8117,8 @@ pub struct ScrubSignalSnapshot {
 }
 
 /// One scrape's at-rest scrubber counters (ADR-0059 decisions 1, 3), per
-/// signal. `Some` only in [`Mode::Maintain`], the one mode that runs
-/// the scrubber.
+/// signal. `Some` only where the maintenance loop, and so the scrubber, runs
+/// ([`crate::ServerConfig::runs_maintenance`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScrubSnapshot {
     pub signals: Vec<ScrubSignalSnapshot>,
@@ -10902,22 +10910,23 @@ pub struct MetricsState {
     pub log_ingest_router: Option<Arc<LogIngestRouter>>,
     pub span_ingest_router: Option<Arc<SpanIngestRouter>>,
     pub catalog: Arc<Catalog>,
-    /// `Some` only in [`Mode::Maintain`], the one mode that spawns
-    /// [`crate::maintain::spawn`] and therefore has tenant discovery counters
-    /// to render (ADR-0048 decision 3).
+    /// `Some` only where [`crate::maintain::spawn`] runs
+    /// ([`crate::ServerConfig::runs_maintenance`]), the processes that have
+    /// tenant discovery counters to render (ADR-0048 decision 3).
     pub tenant_discovery: Option<Arc<crate::tenant_discovery::TenantDiscoveryMetrics>>,
-    /// `Some` only in [`Mode::Maintain`], alongside `tenant_discovery` above
-    /// (ADR-0048 decisions 1, 4, 6).
+    /// `Some` exactly where `tenant_discovery` above is (ADR-0048 decisions 1,
+    /// 4, 6).
     pub maintenance_safety: Option<Arc<crate::maintain::MaintenanceSafetyMetrics>>,
-    /// `Some` only in [`Mode::Maintain`], alongside `maintenance_safety` above:
-    /// ADR-0065's stuck-owner mitigation counters.
+    /// `Some` exactly where `maintenance_safety` above is: ADR-0065's
+    /// stuck-owner mitigation counters.
     pub maintenance_ownership: Option<Arc<crate::maintain::MaintenanceOwnershipMetrics>>,
-    /// `Some` only in [`Mode::Maintain`]: the ADR-0065 decision 4 RLOG k-way
+    /// `Some` exactly where `maintenance_safety` above is: the ADR-0065
+    /// decision 4 RLOG k-way
     /// merge peak-bytes tracker, the same handle `ravel_maintain::rlog`'s real
     /// merge call sites record into.
     pub merge_memory: Option<ravel_maintain::MergeMemoryTracker>,
-    /// `Some` only in [`Mode::Maintain`], alongside `maintenance_safety` above,
-    /// the one mode that spawns the at-rest scrubber (ADR-0059).
+    /// `Some` exactly where `maintenance_safety` above is, the processes that
+    /// spawn the at-rest scrubber (ADR-0059).
     pub scrub: Option<Arc<crate::scrub::ScrubMetrics>>,
     /// The ADR-0046 fetcher cache's RAM-tier counters handle, or
     /// `None` when `--disable-cache` leaves no fetcher cache constructed at all.
@@ -11502,7 +11511,14 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
                 );
             }
         }
-        render_compat_family(&mut body, state.mode, &snapshot);
+        // `maintenance_ownership` is `Some` exactly where `start` runs the
+        // maintenance loop (`ServerConfig::runs_maintenance`).
+        render_compat_family(
+            &mut body,
+            state.mode,
+            state.maintenance_ownership.is_some(),
+            &snapshot,
+        );
     }
     if let Some(cache) = &state.decoded_cache {
         render_decoded_cache_family(&mut body, state.mode, &DecodedCacheMetrics::of(cache));
@@ -11599,7 +11615,10 @@ pub(crate) mod scrape_test_support {
             catalog,
             tenant_discovery: None,
             maintenance_safety: None,
-            maintenance_ownership: None,
+            // `Some` where `start` runs the maintenance loop, as a maintain
+            // process does.
+            maintenance_ownership: (mode == Mode::Maintain)
+                .then(|| Arc::new(crate::maintain::MaintenanceOwnershipMetrics::new(3))),
             merge_memory: None,
             scrub: None,
             cache_metrics: None,

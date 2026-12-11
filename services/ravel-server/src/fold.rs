@@ -525,9 +525,10 @@ pub struct FoldTickReport {
 /// `worker` and `live_set` are the process's one maintain [`WorkerSet`] and the
 /// live-set `watch` the maintenance heartbeat task publishes on (ADR-1693
 /// decision 1). Every tick reads the latest published set and folds only the
-/// pairs this process owns. In `Mode::All` nothing ever publishes on that
-/// channel, so the receiver holds the solo live set (`{self}`) for the life of
-/// the process and every pair is owned (decision 3).
+/// pairs this process owns. In a `Mode::All` process that runs no maintenance
+/// loop nothing ever publishes on that channel, and in one that maintains on an
+/// ephemeral key no sibling verifies, so the receiver holds the solo live set
+/// (`{self}`) for the life of the process and every pair is owned (decision 3).
 ///
 /// `clock` is the maintain context's injected clock (decision 6), so a test
 /// that drives membership and folding advances one clock.
@@ -540,9 +541,10 @@ pub struct FoldTickReport {
 /// `refold` is the process's one [`RefoldQueue`], fed by the maintain loop's
 /// sweeps and erasure pass ([`crate::maintain::spawn`]). Each signal's tick
 /// folds each maintained tenant with at most the catalog's per-fold cap of
-/// that pair's oldest pending hours ([`run_tick`]). In `Mode::All` no
-/// maintain loop runs, nothing feeds the queue, and every request is empty; a
-/// maintain process whose fold is disabled spawns nothing here and hands its
+/// that pair's oldest pending hours ([`run_tick`]). In a `Mode::All` process
+/// started with `--disable-maintenance` no maintain loop runs, nothing feeds
+/// the queue, and every request is empty; a maintaining process whose fold is
+/// disabled spawns nothing here and hands its
 /// sweeps and erasure pass no queue ([`refold_queue_for_maintain`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(

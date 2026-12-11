@@ -32,22 +32,27 @@ lacks the work of that mode, and nothing reports the gap.
 
 | Mode | Runs |
 |---|---|
-| `all` | Ingest (OTLP and Remote Write), the query API, the catalog fold over every tenant, alert evaluation. No maintenance. |
+| `all` | Ingest (OTLP and Remote Write), the query API, the catalog fold, alert evaluation, and the maintenance loop: compaction, retention, the sweeper and the at-rest scrubber. `--disable-maintenance` turns the maintenance loop off. While it runs, the process needs a backend that reports the `multipart` capability. |
 | `gateway` | Ingest. No scheduled catalog fold. |
 | `query` | The query API, alert evaluation, and the on-demand fold route. No scheduled catalog fold. |
 | `maintain` | Compaction, retention, the sweeper, the at-rest scrubber, and the catalog fold over the tenants it owns. No ingest, no query API. It still binds `--listen-http` for liveness, and it needs a backend that reports the `multipart` capability. |
 
 - The scheduled catalog fold runs in `maintain` and `all`. A `maintain` fleet
   divides it across replicas by ownership.
-- Every maintenance loop runs only in `maintain`.
-- A deployment of `all` processes alone folds its catalog. It never compacts,
-  never applies retention and deletes no durable data. Its one delete is the
-  admission reconcile's reap of dead ingest processes' admission snapshots.
+- The maintenance loop runs in `maintain`, and in `all` unless
+  `--disable-maintenance` is set. `--maintain-key-file` is required in
+  `maintain` and optional in `all`; without it an `all` process maintains
+  every unit itself under a key it generates at startup (see
+  [Maintenance](maintenance.md#running-the-maintenance-loop)).
+- A deployment of `all --disable-maintenance` processes alone folds its
+  catalog. It never compacts, never applies retention and deletes no durable
+  data. Its one delete is the admission reconcile's reap of dead ingest
+  processes' admission snapshots.
 - A deployment of `gateway` and `query` processes alone folds nothing on a
   timer.
 
 Read [Maintenance](maintenance.md) before you decide that you do not need a
-`maintain` process.
+process that runs maintenance.
 
 ## Storage backend and credentials
 
@@ -1240,7 +1245,8 @@ over any of these:
 
 ## Compaction scratch
 
-A `--mode maintain` process compacts a log bucket in two levels when its
+A process that runs the maintenance loop (`--mode maintain`, and `--mode all`
+without `--disable-maintenance`) compacts a log bucket in two levels when its
 single-level merge would be a cursor merge that decodes more than 16 rows per
 input record and more than 10 million rows in all. Every other bucket merges
 in one level as before. Level 1
@@ -1519,7 +1525,8 @@ nothing is age-deleted.
   `max_ingest_lag + max_flush_lifetime + clock_skew_allowance` plus one
   bucket span. So a bucket can never be tombstoned before it is sealed.
 - A window below the floor fails startup. It is not clamped up to the floor.
-- Both flags are read only in `--mode maintain`. On a process that runs no
+- Both flags are read only by the maintenance loop (`--mode maintain`, and
+  `--mode all` without `--disable-maintenance`). On a process that runs no
   maintenance loop, they configure nothing.
 
 Query-audit records have their own window, independent of tenant data
@@ -1537,8 +1544,8 @@ retention obligation.
   shorter than the horizon behaves as the horizon.
 - A legal hold that covers the query-audit shard blocks the delete, whatever
   the window.
-- The flag takes effect only in `--mode maintain`, as the tenant retention
-  flags do. An unparseable value fails startup in every mode.
+- The flag takes effect only in a process that runs the maintenance loop,
+  as the tenant retention flags do. An unparseable value fails startup in every mode.
 
 ## Tenancy setup
 
