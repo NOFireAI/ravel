@@ -80,6 +80,8 @@ tracing-subscriber = { workspace = true }
 ravel-otlp = { workspace = true }
 criterion = { workspace = true }
 rand = { workspace = true }
+# Private directories for the established scratch root checks.
+tempfile = { workspace = true }
 # The workspace forbids `unsafe_code`, so the allocation bench counts through
 # this crate's instrumented global allocator instead of a hand-rolled one
 # (the same pin six other workspace crates use).

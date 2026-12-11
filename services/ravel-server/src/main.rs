@@ -433,7 +433,19 @@ async fn main() -> anyhow::Result<()> {
     let gc_runtime = cli
         .resolve_gc_runtime(performance.query_deadline)
         .context("failed to parse the --gc-* GC-config flags")?;
-    let compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
+    let mut compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
+    // Held until main returns, and by the maintenance loop, which recovers it
+    // before each pass: the default scratch directory's owner lock is what
+    // keeps another process's startup sweep from removing it.
+    let default_scratch = if matches!(cli.mode, Mode::Maintain) {
+        ravel_server::maintain_scratch::establish_maintain_scratch(
+            &mut compactor,
+            cli.resolve_maintain_scratch_dir(),
+            &ravel_server::maintain_scratch::ScratchHost::system(),
+        )?
+    } else {
+        None
+    };
     let claim_lease_duration = compactor.claim_lease_duration;
     // ADR-1029 decision 3: a lease shorter than twice the time to encode and
     // PUT the largest L1 part at a conservative rate can expire, and be
@@ -646,6 +658,7 @@ async fn main() -> anyhow::Result<()> {
             shard_count: cli.shards,
             compactor,
             retention,
+            default_scratch: default_scratch.clone(),
             unit_concurrency: cli.maintain_unit_concurrency,
             stalled_after_intervals: cli.maintain_stalled_after_intervals,
             heartbeat_interval: ravel_maintain::worker_set::DEFAULT_HEARTBEAT_INTERVAL,
@@ -1447,9 +1460,10 @@ mod tests {
     /// `--no-declared-stat-aggregates` reaches `ServerConfig`, which `start`
     /// forwards to the logs pipeline's `IngestConfig`, from the parsed flag
     /// and nowhere else; and the maintain tasks' compactor is the one
-    /// `resolve_compactor_config` built, which carries the same flag. The
-    /// field's type accepts a literal `true` just as well, so this is
-    /// asserted over the source, as above. Whitespace is stripped so the
+    /// `resolve_compactor_config` built, which carries the same flag (startup
+    /// changes only its scratch fields, through
+    /// `establish_maintain_scratch`). The field's type accepts a literal
+    /// `true` just as well, so this is asserted over the source, as above. Whitespace is stripped so the
     /// needles survive rustfmt's line breaks.
     #[test]
     fn server_config_takes_the_declared_stat_aggregates_flag() {
@@ -1470,7 +1484,7 @@ mod tests {
             1
         );
         let resolved = concat!(
-            "letcompactor=cli.resolve_",
+            "letmutcompactor=cli.resolve_",
             "compactor_config(&gc_runtime,&performance)?;"
         );
         assert_eq!(main_src.matches(resolved).count(), 1);

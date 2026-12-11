@@ -1761,10 +1761,11 @@ pub enum AdmissionMode {
 /// the logs-benchmark hour level 3 cut merge wall time 24% against level 9 for
 /// 1.8% more L1 bytes; readers are indifferent to the level.
 pub const DEFAULT_RLOG_ZSTD_LEVEL: i32 = 3;
-/// Default `rlog_scatter_scratch_need_percent`: 130, the two-level merge's
-/// scratch need over its inputs' stored bytes (ADR-3853 D2), not a figure
-/// measured for the scatter route.
-pub const DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT: u32 = 130;
+/// Default `rlog_scatter_scratch_need_percent`: 300 (ADR-3853, scatter default
+/// amendment). It admits the measured real shard-hour shape with margin and
+/// still refuses the synthetic worst case, which then takes the two-level
+/// merge. The two-level merge keeps its own 130 (ADR-3853 D2).
+pub const DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT: u32 = 300;
 /// Lowest accepted `rlog_zstd_level`. zstd's negative "fast" levels are refused.
 pub const MIN_RLOG_ZSTD_LEVEL: i32 = 1;
 /// Highest accepted `rlog_zstd_level`: zstd's maximum level.
@@ -2356,6 +2357,21 @@ pub struct CompactorConfig {
     /// cap less the bytes already under the directory as its free figure.
     /// `None` (the default) admits against the filesystem's free bytes alone.
     pub scratch_max_bytes: Option<u64>,
+    /// A scratch root the embedding process established rather than
+    /// configured (ADR-3853, scatter default amendment): ravel-server's
+    /// default directory under the system temporary directory. When set it
+    /// names the root in place of [`Self::scratch_dir`], and `None` inside it
+    /// means no scratch directory. A unit does not create an established
+    /// root, and writes under it only once
+    /// [`crate::scratch_root::verify_established_root`] has found the
+    /// recorded directory at its path, before the unit's subdirectory is
+    /// created and again once it is open; otherwise the unit is refused with
+    /// [`crate::error::MaintainError::ScratchRootChanged`] and the refusal is
+    /// recorded on the handle for the embedding process to act on. `None`
+    /// (the default) leaves [`Self::scratch_dir`] a configured root, created
+    /// on demand.
+    pub established_scratch_root:
+        Option<std::sync::Arc<crate::scratch_root::EstablishedScratchRoot>>,
     /// The memory split target a level-1 run part closes at (ADR-3853 D2 and
     /// D4). Fixed rather than derived from host memory; it cuts the runs
     /// between the levels. Its effect on published parts, the keyed
@@ -2396,13 +2412,15 @@ pub struct CompactorConfig {
     /// in `rlog::scatter` and the maintenance guide's `reason` table name
     /// each case's label. Every refusal comes before the first part PUT. A
     /// spilled row total that differs from the inputs' footers is not a
-    /// refusal: the run fails with an invariant error. Default `false`. No
-    /// command-line flag sets it yet.
+    /// refusal: the run fails with an invariant error. Default `true`.
+    /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
+    /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
     /// Scratch the scatter route reserves before it spills, as a percentage of
-    /// its inputs' stored bytes. The default is the two-level merge's figure,
-    /// not a measurement of the spill. A measurement knob (issue #4976); no
-    /// command-line flag sets it.
+    /// its inputs' stored bytes. Default
+    /// [`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT`], 300; the two-level
+    /// merge's own need stays 130 and does not read this field. A
+    /// measurement knob (issue #4976); no command-line flag sets it.
     pub rlog_scatter_scratch_need_percent: u32,
     /// The scatter route's spill group share in bytes: the inputs' summed
     /// decode ceilings one group may hold. `None` derives it as
@@ -2754,10 +2772,11 @@ impl Default for CompactorConfig {
             merge_resident_ceiling_bytes: None,
             scratch_dir: None,
             scratch_max_bytes: None,
+            established_scratch_root: None,
             rlog_run_memory_target_bytes: RLOG_RUN_MEMORY_TARGET_BYTES,
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
-            rlog_scatter_route: false,
+            rlog_scatter_route: true,
             rlog_scatter_scratch_need_percent: DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT,
             rlog_scatter_group_memory_bytes: None,
             rlog_scatter_spill_workers: None,
@@ -2803,6 +2822,21 @@ impl Default for CompactorConfig {
 }
 
 impl CompactorConfig {
+    /// The scratch root a unit starting now writes under:
+    /// [`Self::established_scratch_root`]'s current root when that is set,
+    /// otherwise [`Self::scratch_dir`] as a configured root.
+    pub(crate) fn scratch_root(&self) -> Option<crate::scratch_root::ScratchRoot> {
+        match &self.established_scratch_root {
+            Some(handle) => handle
+                .current()
+                .map(crate::scratch_root::ScratchRoot::Established),
+            None => self
+                .scratch_dir
+                .clone()
+                .map(crate::scratch_root::ScratchRoot::Configured),
+        }
+    }
+
     /// This configuration taking bucket claims as `participant`: the one way a
     /// background caller (the maintenance tick, background migrate) joins the
     /// claim protocol, so every compaction, migration and erasure rewrite it
@@ -3078,6 +3112,16 @@ mod tests {
     fn the_default_rlog_zstd_level_is_3() {
         assert_eq!(DEFAULT_RLOG_ZSTD_LEVEL, 3);
         assert_eq!(CompactorConfig::default().rlog_zstd_level, 3);
+    }
+
+    /// Issue #3853: the scatter route is on by default and reserves 300
+    /// percent of its inputs' stored bytes.
+    #[test]
+    fn the_scatter_route_is_on_by_default_at_a_300_percent_need() {
+        let defaults = CompactorConfig::default();
+        assert!(defaults.rlog_scatter_route);
+        assert_eq!(DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT, 300);
+        assert_eq!(defaults.rlog_scatter_scratch_need_percent, 300);
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
