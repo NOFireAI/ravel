@@ -5352,6 +5352,42 @@ mod process_budget_tests {
         }
     }
 
+    /// Under a process budget that never binds, an admission makes 2
+    /// partition inspections ([`Partition::lru`] calls, counted on this
+    /// thread) re-keying the admitting partition, and 4 when the per-tenant
+    /// ceiling is set and evicts an entry, since the ceiling's eviction
+    /// re-keys that partition once more, at 4 tenants and at 400. Rebuilding
+    /// the index from every partition after the ceiling's eviction would add
+    /// one inspection per tenant.
+    #[test]
+    fn the_per_tenant_ceiling_re_keys_only_the_admitting_partition() {
+        let e = entry_bytes();
+        for (ceiling, inspections, evicted) in [(false, 2, 0), (true, 4, 1)] {
+            for tenants in [4u128, 400] {
+                let (cache, _) = RecordCaches::split(Some(RecordCacheBudget {
+                    per_tenant_ceiling: ceiling,
+                    ..budget(1_000 * tenants as u64 * e, 0)
+                }));
+                for t in 0..tenants {
+                    let tenant = TenantHash(t.to_le_bytes());
+                    cache.insert(tenant, key('k', 0), record(tenant), 1, 1, u64::MAX);
+                }
+                cache.shared().take_partition_inspections();
+
+                let first = TenantHash(0u128.to_le_bytes());
+                cache.insert(first, key('k', 1), record(first), 1, 1, u64::MAX);
+                assert_eq!(
+                    cache.shared().take_partition_inspections(),
+                    inspections,
+                    "ceiling={ceiling}, {tenants} tenants"
+                );
+                let counters = cache.counters();
+                assert_eq!(counters.evictions_tenant_ceiling, evicted);
+                assert_eq!(counters.evictions_process_budget, 0);
+            }
+        }
+    }
+
     #[derive(Debug, Clone)]
     enum Op {
         Commit { tenant: u8, key: u8, columns: u8 },

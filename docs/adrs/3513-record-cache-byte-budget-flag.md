@@ -244,7 +244,9 @@ index's first partition and reads no other, so the partitions an admission
 inspects (reads the least recently used entry of) are bounded per admission,
 independent of the number of tenants: each re-keying inspects the one
 partition it re-keys at most twice, and an admission re-keys only the
-admitting partition (once more when the per-tenant ceiling applies) and each
+admitting partition (once more when the per-tenant ceiling applies, 2
+inspections without it and 4 with it, at 4 tenants and at 400:
+`the_per_tenant_ceiling_re_keys_only_the_admitting_partition`) and each
 victim it evicts.
 With every tenant at its floor and the total above `B`, an admission that
 leaves every partition at or below its floor makes 1 inspection and one that
