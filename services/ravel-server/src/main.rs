@@ -433,37 +433,18 @@ async fn main() -> anyhow::Result<()> {
     let gc_runtime = cli
         .resolve_gc_runtime(performance.query_deadline)
         .context("failed to parse the --gc-* GC-config flags")?;
-    let compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
-    if matches!(cli.mode, Mode::Maintain)
-        && let Some((dir, source)) = cli.resolve_maintain_scratch_dir()
-    {
-        match ravel_server::maintain_scratch::sweep_for_source(
-            source,
-            &std::env::temp_dir(),
-            std::process::id(),
-            ravel_server::maintain_scratch::pid_is_alive,
-        ) {
-            None => {}
-            Some(Ok(report)) => tracing::info!(
-                removed = report.removed.len(),
-                removed_bytes = report.removed_bytes,
-                skipped = report.skipped.len(),
-                skipped_dirs = ?report.skipped,
-                "maintenance: reclaimed stale default scratch directories"
-            ),
-            Some(Err(e)) => tracing::warn!(
-                error = %e,
-                "maintenance: could not list the temporary directory for stale default scratch directories"
-            ),
-        }
-        ravel_server::config::prepare_maintain_scratch_dir(&dir)?;
-        tracing::info!(
-            dir = %dir.display(),
-            source = source.name(),
-            scatter_route = compactor.rlog_scatter_route,
-            "maintenance: scratch directory resolved"
-        );
-    }
+    let mut compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
+    // Held until main returns: the default scratch directory's owner lock is
+    // what keeps another process's startup sweep from removing it.
+    let _default_scratch_dir = if matches!(cli.mode, Mode::Maintain) {
+        ravel_server::maintain_scratch::establish_maintain_scratch(
+            &mut compactor,
+            cli.resolve_maintain_scratch_dir(),
+            &ravel_server::maintain_scratch::ScratchHost::system(),
+        )?
+    } else {
+        None
+    };
     let claim_lease_duration = compactor.claim_lease_duration;
     // ADR-1029 decision 3: a lease shorter than twice the time to encode and
     // PUT the largest L1 part at a conservative rate can expire, and be

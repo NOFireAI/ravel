@@ -195,8 +195,10 @@ ravel-sql = { path = "../../crates/ravel-sql", version = "0.37.0", optional = tr
 # The SQL spill default under the working directory (issue #3899) reads the
 # directory's filesystem type to refuse tmpfs and ramfs: `rustix::fs::statfs`
 # is the safe wrapper the workspace already pins for ravel-sql's free-space
-# measurement.
-rustix = { workspace = true, optional = true }
+# measurement. The open-file limit raise (`src/nofile.rs`) and the default
+# maintain scratch directory (`src/maintain_scratch.rs`: `O_NOFOLLOW` opens,
+# the effective uid and `statvfs`) use it in every build.
+rustix = { workspace = true }
 
 # The ES|QL lexer and parser, for the `esql` feature: the handler's structural
 # guard and parse before admission, and the audit redactor's lexing.
@@ -262,7 +264,7 @@ otap = ["dep:ravel-otap"]
 # `POST /api/v1/sql`. Off by default: enabling it links datafusion into the
 # server binary, and the SQL surface is opt-in per deployment
 # (ADR-0013 structural isolation).
-sql = ["dep:ravel-sql", "dep:rustix"]
+sql = ["dep:ravel-sql"]
 
 # Flight SQL on the gRPC listener. Implies `sql`: both surfaces execute through
 # ravel-sql, so there is no deployment that wants Flight without it

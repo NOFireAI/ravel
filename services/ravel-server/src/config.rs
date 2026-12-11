@@ -2027,13 +2027,31 @@ pub struct MaintenanceArgs {
     /// for the life of the process, so each process needs its own directory.
     /// Size it at about 3 times the stored input bytes of the largest bucket
     /// it merges: the scatter route admits a unit only when 300 percent of
-    /// them is free, the two-level merge when 130 percent is. Omitted in
-    /// `--mode maintain`, the process creates
-    /// `ravel-maintain-scratch-<pid>` under the system temporary directory
-    /// at startup; the startup log names the directory and its source.
-    /// Omitted in another mode, there is none.
+    /// them is free, the two-level merge when 130 percent is. A directory
+    /// given here that cannot be created stops startup. Omitted in
+    /// `--mode maintain`, the process uses `ravel-maintain-scratch-<pid>`
+    /// under the system temporary directory, best effort: it is created
+    /// owner-only (0700) and an existing path is used only when it is a real
+    /// directory this user owns with no group or other permissions. When it
+    /// cannot be created or secured (a read-only root filesystem, for one),
+    /// the process logs one warning and runs without a scratch directory.
+    /// The startup log names the directory and its source. Omitted in
+    /// another mode, or with `--no-maintain-scratch-dir`, there is none.
     #[arg(long = "maintain-scratch-dir", value_name = "PATH")]
     pub maintain_scratch_dir: Option<std::path::PathBuf>,
+
+    /// Run `--mode maintain` with no scratch directory, as releases before
+    /// the default directory did: no default directory is created or swept,
+    /// and a unit that needs scratch is refused under its existing reason
+    /// (`ravel_maintain_compaction_refused_total{reason="geometry"}` for a
+    /// bucket only the two-level merge could build). With
+    /// `--no-maintain-rlog-scatter` it restores the previous release's
+    /// maintenance behaviour in full. Conflicts with `--maintain-scratch-dir`.
+    #[arg(
+        long = "no-maintain-scratch-dir",
+        conflicts_with = "maintain_scratch_dir"
+    )]
+    pub no_maintain_scratch_dir: bool,
 
     /// A cap on the bytes `--maintain-scratch-dir` may hold, for a directory on
     /// a volume larger than its share (an `emptyDir` with a size limit on the
@@ -2043,9 +2061,14 @@ pub struct MaintenanceArgs {
     /// directory past the cap stops before that write and is refused under
     /// `ravel_maintain_compaction_refused_total{reason="scratch_headroom"}`.
     /// The scatter route is admitted the same way, and refuses the unit to
-    /// the two-level merge instead of counting it. Omitted, the volume's free
-    /// bytes alone decide. Zero, or a value outside `--mode maintain` without
-    /// `--maintain-scratch-dir`, is refused at startup.
+    /// the two-level merge instead of counting it. Omitted with a configured
+    /// directory, the volume's free bytes alone decide. Omitted with the
+    /// default directory, the cap is half the bytes available to this user
+    /// on the directory's filesystem at startup (statvfs `f_bavail` times
+    /// `f_frsize`, divided by 2, rounded down), logged with the directory.
+    /// Zero, or a value with no directory to cap (outside `--mode maintain`
+    /// or with `--no-maintain-scratch-dir`, and without
+    /// `--maintain-scratch-dir`), is refused at startup.
     #[arg(long = "maintain-scratch-max-bytes", value_name = "BYTES")]
     pub maintain_scratch_max_bytes: Option<u64>,
 
@@ -2053,8 +2076,8 @@ pub struct MaintenanceArgs {
     /// many level-1 groups of one bucket merge at once, each under its share
     /// of the unit's memory ceiling. Omitted, it is derived per bucket from the
     /// unit's share of the usable cores and the largest count whose groups
-    /// still fit. Zero, or a value outside `--mode maintain` without
-    /// `--maintain-scratch-dir`, is refused at startup.
+    /// still fit. Zero, or a value with no directory to use (see
+    /// `--maintain-scratch-max-bytes`), is refused at startup.
     #[arg(long = "maintain-level1-workers", value_name = "N")]
     pub maintain_level1_workers: Option<usize>,
 
@@ -2063,16 +2086,16 @@ pub struct MaintenanceArgs {
     /// of the unit's memory ceiling. Omitted, it is derived jointly with the
     /// level-1 count from the unit's share of the usable cores. No more
     /// workers run than the bucket has ranges, and a count whose level-2 read
-    /// side does not fit the ceiling is refused. Zero, or a value outside
-    /// `--mode maintain` without `--maintain-scratch-dir`, is refused at
+    /// side does not fit the ceiling is refused. Zero, or a value with no
+    /// directory to use (see `--maintain-scratch-max-bytes`), is refused at
     /// startup.
     #[arg(long = "maintain-level2-workers", value_name = "N")]
     pub maintain_level2_workers: Option<usize>,
 
     /// The records per block a level-1 run is written at (ADR-3853 D2), 1,024
     /// by default. It changes the runs' blocks, and so what level 2 reads and
-    /// holds per run. Zero, or a value outside `--mode maintain` without
-    /// `--maintain-scratch-dir`, is refused at startup.
+    /// holds per run. Zero, or a value with no directory to use (see
+    /// `--maintain-scratch-max-bytes`), is refused at startup.
     #[arg(long = "maintain-run-block-records", value_name = "N")]
     pub maintain_run_block_records: Option<usize>,
 
@@ -9754,14 +9777,19 @@ impl Cli {
 
     /// The maintain scratch directory and where it came from:
     /// `--maintain-scratch-dir` when given; otherwise, in `--mode maintain`,
-    /// the one mode that runs the maintenance loop,
-    /// [`default_maintain_scratch_dir`] under the system temporary directory
-    /// for this process; otherwise none.
+    /// the one mode that runs the maintenance loop, and without
+    /// `--no-maintain-scratch-dir`, [`default_maintain_scratch_dir`] under the
+    /// system temporary directory for this process; otherwise none. The
+    /// default is only a candidate:
+    /// [`crate::maintain_scratch::establish_maintain_scratch`] decides at
+    /// startup whether it can be used.
     pub fn resolve_maintain_scratch_dir(&self) -> Option<(PathBuf, MaintainScratchDirSource)> {
         if let Some(dir) = &self.maintenance.maintain_scratch_dir {
             return Some((dir.clone(), MaintainScratchDirSource::Configured));
         }
-        matches!(self.mode, Mode::Maintain).then(|| {
+        let default =
+            matches!(self.mode, Mode::Maintain) && !self.maintenance.no_maintain_scratch_dir;
+        default.then(|| {
             (
                 default_maintain_scratch_dir(&std::env::temp_dir(), std::process::id()),
                 MaintainScratchDirSource::Default,
@@ -11959,7 +11987,8 @@ pub mod limits {
 pub enum MaintainScratchDirSource {
     /// `--maintain-scratch-dir`.
     Configured,
-    /// [`default_maintain_scratch_dir`], `--mode maintain` without the flag.
+    /// [`default_maintain_scratch_dir`], `--mode maintain` without either
+    /// scratch directory flag.
     Default,
 }
 
@@ -11985,9 +12014,10 @@ pub fn default_maintain_scratch_dir(temp_dir: &Path, pid: u32) -> PathBuf {
     ))
 }
 
-/// Create the maintain scratch directory at startup, so a path that cannot
-/// be a directory stops the process before its first merge rather than
-/// failing every unit that would use it.
+/// Create a configured maintain scratch directory at startup, so a path that
+/// cannot be a directory stops the process before its first merge rather than
+/// failing every unit that would use it. The default directory goes through
+/// [`crate::maintain_scratch::secure_default_scratch_dir`] instead.
 pub fn prepare_maintain_scratch_dir(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|e| anyhow::anyhow!("maintain scratch directory {}: {e}", dir.display()))
