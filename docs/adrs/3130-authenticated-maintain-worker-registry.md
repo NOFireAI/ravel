@@ -68,6 +68,9 @@ Two constraints differ from ADR-1918:
    (`services/ravel-server/src/lib.rs`, the `Mode::All` branch) and spawns
    neither the maintain heartbeat task nor scrub, so it never writes or reads
    a registry record. Every maintain process in a cluster reads the same file.
+   (For `--mode all` this is superseded by the default-mode maintenance
+   amendment below: `all` now runs the maintenance loop, accepts the flag,
+   and without it signs under a key it generates at startup.)
 
    Rotation takes three steps. A one-step swap to a file holding only the new key
    splits the live set for the length of the rollout: old-key pods reject
@@ -232,7 +235,8 @@ flowchart LR
   then drop it and take over its units. The evicted process still counts
   itself as a member, so it keeps working its own units too. The result is
   duplicated, idempotent work (ADR-0065's stated failure mode), not lost work.
-- Every maintain deployment must provision a key file. Under the operator,
+- Every maintain deployment must provision a key file (a `--mode all`
+  process need not; see the default-mode maintenance amendment below). Under the operator,
   that means creating a Secret and naming it in `spec.maintain.keySecretRef`;
   a cluster with the maintain tier enabled and no ref keeps its existing
   maintain pods unchanged and reports `Degraded` until the Secret exists
@@ -353,3 +357,91 @@ writer's snapshot, which is not in the live set, past the budget. Its units
 then start cold, a rescan of their buckets and never wrong maintenance,
 because the memo is advisory. Reading only live and recently departed writers
 was considered and not done: the worker registry keeps no departed set.
+
+## Amendment (2026-12-11): the default-mode maintenance amendment (issue #3853)
+
+<!-- amendment-applies: sections="Decision|Consequences" pointer="default-mode maintenance amendment" -->
+
+`ravel-server` started in its default mode, `--mode all`, ingested and
+folded but never compacted, applied retention, swept or scrubbed: the
+maintenance task was enabled only for `--mode maintain`, although the mode's
+own documentation said the default mode included compaction. A deployment
+run the default way never reclaimed a byte. This amendment changes which
+processes run the loop, and so which hold a maintain key; the record format,
+the MAC, the reject reasons and the reader's check order are unchanged.
+
+1. **The default mode runs the maintenance loop.** `Cli::runs_maintenance`
+   decides it: always in `maintain`, in `all` unless the new
+   `--disable-maintenance` flag is set, never in `gateway` or `query`. `main`
+   writes it into `MaintenanceTaskConfig::enabled`, and the maintain-only
+   startup checks and defaults read it: the `sys/gc` maintain validation, the
+   `multipart` capability check, the fenced `--gc-max-flush-lifetime`
+   refusal, the fallback memory-target warning and `--background-migrate`.
+   `ServerConfig::runs_maintenance` gates, in `start`, the maintenance
+   membership, metrics, merge tracker, compat write policy, scrubber and the
+   compat late-write and finalization metrics. An `all` process that runs
+   the loop runs the same loop a `maintain` process does.
+2. **`--maintain-key-file` is accepted in `all`.** `--mode maintain` still
+   requires it. It is refused in `gateway`, `query` and `all
+   --disable-maintenance`, which never write or read the registry. With the
+   file, an `all` process signs and verifies exactly as decision 1 describes
+   for a maintain process, and divides the units with every process holding
+   the same file.
+3. **Without the file, an ephemeral key.** `start` generates one 32-byte key
+   from the system random source, once per process, keeps it in memory and
+   never writes it anywhere, and logs one `WARN` line
+   (`EPHEMERAL_MAINTAIN_KEY_WARNING`) saying the key is ephemeral and that
+   two processes maintaining one bucket need a shared `--maintain-key-file`.
+   The key signs only this process's registry record and memo snapshots.
+   Decision 3 still holds: no production path publishes or admits an
+   unsigned record. No other process can verify the key's MACs, so other
+   processes reject this one's record as `bad_mac`, this process rejects
+   theirs the same way, its live set is itself, and it owns every unit. A
+   restart generates a new key, and the previous process's record is
+   rejected until it leaves the liveness window and reaped past the reap
+   horizon, as a dead worker's record is.
+4. **Two processes on ephemeral keys over one bucket.** Each counts itself
+   as the only live worker and owns every unit, so both run retention,
+   compaction, the sweeps, the scrubber and the fold over everything. This is
+   ADR-0065's membership-transition overlap held for the life of the two
+   processes, and ADR-0065's argument for why correctness survives that
+   overlap applies unchanged. For compaction the atomic step is the
+   compaction record's `CreateIfAbsent` PUT: its key
+   (`l1.<input_set_hash16>.cmt` in the bucket's prefix) is derived from the
+   sealed bucket's input set, so both runs race for one key and exactly one
+   PUT lands. The loser reads the winner's record, verifies that it names the
+   same input set and that every part it names is present, and reports
+   `Converged` without publishing; parts it wrote that the record does not
+   name are collected by the unreferenced-part sweep. The ADR-1029 bucket
+   claim is keyed by bucket and process id, not by the maintain key, so with
+   claims on (the default) it still keeps the second process from building a
+   bucket the first holds and still fences a compaction against an erasure
+   rewrite. What is lost is work: every listing, scrub read, sweep pass and
+   fold runs in both, a claim-refused contender still pays the bucket listing
+   and one GET per input commit record each pass, and with `--maintain-claims
+   off` both merge every bucket in full. The operator's remedy is a shared
+   `--maintain-key-file` on every maintaining process of the bucket, or
+   `--disable-maintenance` on all but one.
+   `services/ravel-server/tests/maintain_mode_all_two_processes_e2e.rs` pins
+   it: two such processes with claims off both issue the record PUT for one
+   sealed bucket under one key, one lands and the other converges, and the
+   one record's parts hold every input sample; with claims on, the process
+   without the claim skips the bucket and one record results.
+5. **`--disable-maintenance`** turns the loop off in `--mode all` and is
+   refused at parse time in every other mode. It is the flag for an `all`
+   process beside a separate `--mode maintain` tier, and the way to keep the
+   behaviour of earlier releases.
+
+Consequences. A server started with no `--mode` now spends CPU, memory and
+object-store requests on maintenance, needs the `multipart` capability, and
+under per-role storage credentials needs the Maintain grants for the writes
+and deletes the loop makes. `deploy/docker-compose`'s one `--mode all`
+process maintains under an ephemeral key, which is correct for one process.
+The operator renders no `all` process, so decision 5 is unchanged.
+
+Rejected: requiring `--maintain-key-file` in `all` would make the default
+mode refuse to start until an operator provisioned a file a single process
+does not need. Deriving the key from a value every process already shares,
+such as the deployment key, was not done: it would make processes admit
+each other without the operator choosing to, and decision 1 keeps the
+maintain key a separate, deliberately provisioned secret.

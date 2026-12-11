@@ -110,16 +110,16 @@
 //!    rotation over the shard within `min(P, retention window / 2)` whenever the
 //!    shard's commit rate stays inside the catch-up ceiling.
 //!
-//! # Why Maintain-mode only
+//! # Why only beside the maintenance loop
 //!
 //! Scrubbing is at-rest verification: it depends on neither ingest nor query
 //! traffic and it is the same class of background housekeeping compaction,
 //! retention, and the GC sweep already are (`crate::maintain`, gated on
-//! [`Mode::Maintain`](crate::config::Mode::Maintain)). Running it in an
-//! ingest- or query-serving process would burn `O(corpus bytes / P)` sustained
-//! read bandwidth on a process whose job is the hot path. So this task is
-//! spawned in exactly the same mode the maintenance loop is, and nowhere
-//! else.
+//! [`crate::ServerConfig::runs_maintenance`]). Running it in a gateway or
+//! query process would burn `O(corpus bytes / P)` sustained read bandwidth on
+//! a process whose job is the hot path. So this task is spawned in exactly the
+//! processes the maintenance loop is (`--mode maintain`, and `--mode all`
+//! without `--disable-maintenance`), and nowhere else.
 //!
 //! ADR-0065 makes the Maintain role N-replica, so the persisted per-shard
 //! cursor ([`persist_cursor`], written `PutOptions::default()` = Overwrite, no

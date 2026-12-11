@@ -471,7 +471,7 @@ async fn main() -> anyhow::Result<()> {
     // (ADR-0050 section 4, EC4). Only a present object this mode really
     // violates refuses here. The Flight SQL ceiling is sourced and validated
     // in `ravel_server::start` (it is `flight-sql`-feature-gated).
-    if matches!(cli.mode, Mode::Maintain) {
+    if cli.runs_maintenance() {
         ravel_server::gc_config::validate_maintain(&gc, &compactor).map_err(|e| {
             anyhow::anyhow!("maintain GC-config validation failed against sys/gc: {e}")
         })?;
@@ -641,7 +641,7 @@ async fn main() -> anyhow::Result<()> {
         fold_tenants,
         fold: cli.fold_task_config(),
         maintain: MaintenanceTaskConfig {
-            enabled: matches!(cli.mode, Mode::Maintain),
+            enabled: cli.runs_maintenance(),
             interval: Duration::from_secs(cli.maintain_interval_secs),
             shard_count: cli.shards,
             compactor,
@@ -1332,6 +1332,41 @@ mod tests {
         let assigned = concat!("worker_record_", "keys: cli.parse_maintain_record_keys()?,");
         assert_eq!(SRC.matches(assigned).count(), 1);
         assert_eq!(SRC.matches(concat!("worker_record_", "keys:")).count(), 1);
+    }
+
+    /// The maintenance loop runs wherever `Cli::runs_maintenance` says
+    /// (`maintain`, and `all` unless `--disable-maintenance`), and so does the
+    /// maintain `sys/gc` validation beside it:
+    /// `main`'s `enabled` is that call, and no maintain-only gate on the mode
+    /// is left in `main`. `runs_maintenance_follows_the_mode_and_the_disable_flag`
+    /// pins the predicate; this pins that `main` reads it. Needles built with
+    /// `concat!` so this test's own source cannot match itself.
+    ///
+    /// Distinguishing: `enabled: matches!(cli.mode, Mode::Maintain)` reads 0
+    /// for the first count and 1 for the last.
+    #[test]
+    fn mode_all_enables_the_maintenance_task_through_runs_maintenance() {
+        const SRC: &str = include_str!("main.rs");
+        let main_src = &SRC[..SRC.find("\n#[cfg(test)]").expect("test module present")];
+        assert_eq!(
+            main_src
+                .matches(concat!("enabled: cli.", "runs_maintenance(),"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            main_src
+                .matches(concat!("if cli.", "runs_maintenance()"))
+                .count(),
+            1,
+            "the maintain sys/gc validation"
+        );
+        assert_eq!(
+            main_src
+                .matches(concat!("matches!(cli.mode, ", "Mode::Maintain)"))
+                .count(),
+            0
+        );
     }
 
     /// ADR-4233 decision 7: the retired-reader gate runs on this build's

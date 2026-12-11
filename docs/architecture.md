@@ -59,9 +59,20 @@ Each mode enables a subset:
 | `gateway` | Ingest. |
 | `query` | The read path, both engines, and alert-rule evaluation. |
 | `maintain` | Maintenance and the scheduled catalog fold, partitioned across its replicas by the same ownership rule maintenance units use (ADR-1693). |
-| `all` | `gateway` plus `query` in one process, plus the fold over everything. It does not run maintenance. |
+| `all` | `gateway` plus `query` in one process, plus the fold and maintenance. Started with `--disable-maintenance`, it runs no maintenance. |
 
-A deployment with no `maintain` process never compacts or deletes anything.
+A deployment with neither a `maintain` process nor an `all` process that runs
+maintenance never compacts or deletes anything.
+
+An `all` process that runs maintenance takes part in the maintain worker
+registry like a `maintain` process. With `--maintain-key-file` it divides the
+units with every process holding the same file. Without it, it signs its
+registry record with a random key generated at startup and kept in memory, so
+no other process admits it and it admits no other: it owns every unit. Two
+such processes on one bucket both maintain everything. The create-if-absent
+on the compaction record keeps that correct, and the cost is duplicated work;
+the [maintenance guide](guides/operations/maintenance.md#two-maintaining-processes-without-a-shared-key)
+states what is duplicated and what to configure instead.
 A deployment with neither a `maintain` nor an `all` process never folds on a
 timer. `query` and `all` keep the on-demand fold route.
 
@@ -470,7 +481,8 @@ requirements:
   possible.
 - Paginated prefix listing, used by discovery and by garbage collection.
 
-`--mode maintain` additionally requires multipart upload. Batch delete,
+A process that runs maintenance (`--mode maintain`, and `--mode all` without
+`--disable-maintenance`) additionally requires multipart upload. Batch delete,
 lifecycle expiration, and server-side encryption headers are optional, and no
 mode requires them.
 

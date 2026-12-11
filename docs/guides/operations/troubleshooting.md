@@ -9,9 +9,11 @@ In those three cases the obvious first action makes the situation worse.
 
 Two facts apply to every entry:
 
-- Only a `--mode maintain` process compacts, applies retention, sweeps or
-  scrubs. If storage grows or retention deletes nothing, first make sure that
-  a maintain process exists. See [Maintenance](maintenance.md).
+- Only a process that runs the maintenance loop compacts, applies
+  retention, sweeps or scrubs: `--mode maintain`, and `--mode all` unless it
+  was started with `--disable-maintenance`. If storage grows or retention
+  deletes nothing, first make sure that such a process exists. See
+  [Maintenance](maintenance.md).
 - You can delete a catalog HEAD object as a supported repair. Deleting any
   other object by hand is not a supported repair. The sweeper's orphan rule
   treats a data object whose commit record you removed as garbage to reclaim.
