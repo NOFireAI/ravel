@@ -380,7 +380,7 @@ and an Azure one in
 | `spec.maintain.fold.disabled` | boolean | `false` | `--disable-fold` on the maintain pods, the only Deployment the operator renders that runs the scheduled fold. Disabling it changes no query result, only its cost. It does stop the maintain pods from completing an erasure request that has a rewrite outside a bucket holding a retention tombstone: the request stays pending, its `.dreq` kept, until the catalog HEAD both names no input its rewrites superseded and is a version other than the one the maintain pods first read after they listed the rewrite. While HEAD still names such an input, a WARN line containing `no refold route` in the maintain pod logs names the hours, and the route is `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` over them. While HEAD names none but is still that first-read version, any operator fold that writes a HEAD ends the wait. Or set `disabled` back to `false`: the maintain pods' own fold then takes the hours the erasure pass queues and writes later HEADs. |
 | `spec.maintain.fold.intervalSecs` | integer | none | `--fold-interval-secs` on the maintain pods. While the maintain Deployment renders (`spec.maintain.enabled` true) and its fold runs (`spec.maintain.fold.disabled` false), the operator also passes it to the query pods as `--fold-lag-interval-secs`, so their request-budget refusals classify fold lag against the interval the maintain pods really fold on rather than the 300 s default; otherwise the query pods get no such flag. That flag requires a server image that has `--fold-lag-interval-secs`, and while that fold runs, editing this field rolls the query pods too. See "The fold-lag interval on the query pods" below. Minimum `1`: `0` is refused at admission, since the server refuses a zero interval at startup. |
 | `spec.maintain.resources` | object | `requests: {cpu: 100m, memory: 256Mi}`, no limits | An explicit block replaces the default entirely rather than merging with it. |
-| `spec.maintain.scratch.sizeGi` | integer | none | Size in GiB of the maintain pods' `scratch` `emptyDir` and of their `ephemeral-storage` request. Setting `spec.maintain.scratch` also mounts the volume and passes `--maintain-scratch-dir` and `--maintain-scratch-max-bytes` (`sizeGi` GiB in bytes). Those flags require a `ravel-server` image from a release that includes the two-level merge flags; an older image refuses the unknown flag at startup. Minimum `1`. An `ephemeral-storage` limit in `spec.maintain.resources.limits` below `sizeGi` is refused. About 1.3 times the largest merge unit's input bytes. See "Maintain scratch volume" below. |
+| `spec.maintain.scratch.sizeGi` | integer | none | Size in GiB of the maintain pods' `scratch` `emptyDir` and of their `ephemeral-storage` request. Setting `spec.maintain.scratch` also mounts the volume and passes `--maintain-scratch-dir` and `--maintain-scratch-max-bytes` (`sizeGi` GiB in bytes). Those flags require a `ravel-server` image from a release that includes the two-level merge flags; an older image refuses the unknown flag at startup. Minimum `1`. An `ephemeral-storage` limit in `spec.maintain.resources.limits` below `sizeGi` is refused. About 3 times the largest merge unit's stored input bytes for the scatter route, which is on by default; the two-level merge it falls back to needs 1.3 times. See "Maintain scratch volume" below. |
 | `spec.maintain.scratch.mountPath` | string | `/var/lib/ravel/scratch` | Where the volume is mounted, and the value of `--maintain-scratch-dir`. |
 | `spec.gc.protectionHorizon` | string | none | `--gc-protection-horizon` on the maintain pods, a duration such as `25h5m`. It must equal the protection horizon stored in the bucket's `sys/gc`, read with `ravel-cli gc-config show`, or the maintain pods refuse to start. Unset renders no flag and the server's default applies. |
 | `spec.gc.grace` | string | none | `--gc-grace` on the maintain pods, a duration such as `24h`. It must equal the grace stored in the bucket's `sys/gc`, read with `ravel-cli gc-config show`, or the maintain pods refuse to start. Unset renders no flag and the server's default applies. |
@@ -558,8 +558,9 @@ maintenance work runs twice until it completes.
 
 ### Maintain scratch volume
 
-The two-level RLOG merge writes intermediate runs to a local scratch
-directory. `spec.maintain.scratch` gives the maintain pods one:
+The scatter route, on by default, writes scratch extents and the two-level
+RLOG merge writes intermediate runs to a local scratch directory.
+`spec.maintain.scratch` gives the maintain pods one:
 
 ```yaml
 spec:
@@ -600,13 +601,29 @@ naming both values. A limit at or above `sizeGi` is kept.
 The directory is a cache only. The server wipes each merge unit's
 subdirectory when the unit ends, never publishes a run from it, and a pod
 that loses it restarts the unit from object storage. Unit subdirectories a
-dead process left are removed when the first two-level merge takes the
-directory's lock; other files there are kept, and they count against the
+dead process left are removed when the first merge, by either path, takes
+the directory's lock; other files there are kept, and they count against the
 `sizeGi` limit the operator passes as `--maintain-scratch-max-bytes`. An `emptyDir` on node disk is
-therefore the whole contract, and no PersistentVolumeClaim is needed. Size
-it to about 1.3 times the input bytes of the largest merge unit: before a
-merge reads its first block it computes that need and refuses the unit,
-naming the need and the free space, when the directory cannot hold it.
+therefore the whole contract, and no PersistentVolumeClaim is needed.
+
+Size it to about 3 times the stored input bytes of the largest merge unit.
+Each path computes its need before it reads its first block and refuses the
+unit, naming the need and the free space, when the directory cannot hold
+it:
+
+- The scatter route needs 300 percent of the unit's stored input bytes. A
+  real logs shard-hour spilled 1.62 times its stored bytes with zstd pieces
+  and is predicted, not measured, at 2.3 to 2.6 times with lz4 pieces. A
+  unit the route refuses, at admission or by writing past that need, falls
+  back to the two-level merge.
+- The two-level merge needs 130 percent. A unit it cannot admit either is
+  refused under `reason="scratch_headroom"` and stays uncompacted and
+  queryable until a later pass.
+
+A volume sized at about 1.3 times is still safe but under-sized for the
+route: the route refuses each unit at admission and the two-level merge
+builds it, so no unit is built by the scatter route, which costs less than
+half the CPU per row on a real shard-hour.
 
 The free space the server compares against is the smaller of the filesystem's
 free space and `--maintain-scratch-max-bytes` less what the scratch directory
@@ -615,6 +632,11 @@ already holds. The filesystem figure alone is not enough on Kubernetes: for an
 by evicting the pod. With the max-bytes bound, the server refuses a unit whose
 need exceeds the volume size instead of filling the volume and being evicted
 mid-merge.
+
+Without `spec.maintain.scratch`, a maintain pod scratches under
+`ravel-maintain-scratch-<pid>` in the container's `/tmp`, which counts
+against the pod's `ephemeral-storage`; see
+[The default scratch directory](operations/maintenance.md#the-default-scratch-directory).
 
 ### Distributed query
 

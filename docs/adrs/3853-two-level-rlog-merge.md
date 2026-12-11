@@ -1688,7 +1688,7 @@ stays off by default until both of these pass:
 
 Until then no production caller changes behaviour, and D0 to D6 describe
 what runs. (The scatter default amendment below turns the route on by
-default in `ravel-server`.)
+default in `ravel-server` and records where each of these gates stands.)
 
 ## Correction (2026-12-07): the #4963 correction, the scatter route as built
 
@@ -2326,13 +2326,48 @@ shard-hour of the logs benchmark the two-level merge cost 46.25
 microseconds of CPU per row and the route 20.52 (issue #3853), and the
 route's output is byte-identical to the two-level merge's (the differential
 tests in `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
-and `benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). S6
-named a second gate, the four-cycle co-located run; its result is not
-recorded in this ADR, and this default does not wait for it. S2's fallback
-is unchanged: every refusal (`ScatterRefusal::label` in
+and `benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). S2's
+fallback is unchanged: every refusal (`ScatterRefusal::label` in
 `crates/ravel-maintain/src/rlog/scatter.rs` names each one) comes before the
 route's first segment PUT, gives back the route's scratch, and lets the
 two-level merge build the whole unit.
+
+**S6's gates.** S6 set two gates for this default; neither has passed as
+written, and this amendment decides to turn the route on without the
+second.
+
+- The offline differential is met in part. The route and the merge it
+  replaces publish identical bytes on every differential fixture, on the
+  600-input synthetic bucket (scatter against two-level) and on 30 real L0
+  objects of a logs benchmark (scatter against the single-level merge the
+  default ceiling plans for them)
+  (`benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). A
+  differential over a whole real shard-hour has not been run.
+- The four-cycle co-located run has not passed. Co-located runs with the
+  route on were made: 13 units, every one built by the route, over about
+  five hours at 110,000 lines per second with no dropped lines (#3853
+  comment 7485945794); a run at 120,000 lines per second in which every
+  unit was built by the route and compaction fell behind by about 15
+  minutes per hour (#3853 comments 7498018752 and 7500250238); and a ramp
+  with the route on by default in which every unit was built by the route
+  (#3853 comment 7536003188). Those runs used images built from side
+  branches of this work, not from `main`. Compaction keeping up at 120,000
+  lines per second has not been achieved.
+
+The decision: the keep-up score no longer gates this default. It measures
+whether the node has enough CPU for ingest and compaction together, which
+the route improves and does not decide. The route is on by default because
+on a real shard-hour it costs less than half the CPU of the merge it
+replaces (20.52 against 46.25 microseconds per row, issue #3853) and
+publishes the same bytes on every input it has been compared on, and
+because every refusal falls back to the two-level merge and the
+record-count conservation gate at publish (`publish_record` in
+`crates/ravel-maintain/src/publish.rs`) aborts before the compaction record
+is written, so a fault fails toward the two-level merge or toward
+publishing nothing. The whole-hour differential remains owed: it is to be
+run with the first deployment image that carries this default, and its
+result recorded in this ADR. Until then an operator who wants the old path
+passes `--no-maintain-rlog-scatter`.
 
 **The route's need is 300 percent.** `rlog_scatter_scratch_need_percent`
 defaults to 300 (`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT` in
@@ -2361,9 +2396,19 @@ lock refuses a second process in one directory as `scratch_locked`; two
 processes on one host get two directories (the server e2e test
 `a_maintain_server_without_scratch_flags_compacts_through_the_scatter_route`
 holds another process's lock throughout and fails with a default that
-leaves the id out). A process restarted under a new id does not reclaim the
-old directory; only a process that locks the same path removes the unit
-directories left in it.
+leaves the id out). A process restarted under a new id resolves a new
+directory, so at startup, and only when the default directory is in use, it
+removes every sibling under the temporary directory named exactly
+`ravel-maintain-scratch-<pid>` (decimal digits, nothing after them) whose
+owner is gone: no running process has that id, where `/proc` is mounted,
+and the sweep can take the sibling's `ravel-scratch.lock` without blocking.
+It removes the sibling while holding that lock, skips a sibling whose lock
+is held or whose id is running, leaves a configured directory and any
+other name alone, and logs one line with the count and bytes reclaimed
+(`sweep_stale_default_scratch_dirs` in
+`services/ravel-server/src/maintain_scratch.rs`; its tests cover each
+case). The id check is there because a process takes the lock only at its
+first merge, so a live process that has not merged yet holds no lock.
 
 **Invariant check: no durability and no recovery path depends on the
 scratch directory.**
