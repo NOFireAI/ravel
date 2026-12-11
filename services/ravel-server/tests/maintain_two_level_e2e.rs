@@ -549,7 +549,9 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
 
     // The ledger is reset when the next pass opens a run on the bucket, and
     // a pass that compacted is followed by the next one at once, so a thread
-    // samples it throughout and keeps the last report that had level 2 ranges.
+    // samples it throughout and keeps the last report that had all three
+    // figures set. The reset zeroes them one store at a time, so a report
+    // read during it can hold some figures and not others.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sampler = {
         let ledger = ledger.clone();
@@ -558,14 +560,17 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
             let mut last = None;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 let report = ledger.report();
-                if report.level2_ranges > 0 {
+                if report.level1_workers > 0
+                    && report.level2_workers > 0
+                    && report.level2_ranges > 0
+                {
                     last = Some((
                         report.level1_workers,
                         report.level2_workers,
                         report.level2_ranges,
                     ));
                 }
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(1));
             }
             last
         })

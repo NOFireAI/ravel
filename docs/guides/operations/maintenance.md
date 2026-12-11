@@ -74,10 +74,11 @@ covers running more than one:
 What the last pass did decides when the next one starts:
 
 - A pass that compacted a bucket is followed at once, since more sealed work
-  may be waiting.
+  may be waiting. A bucket compaction admission deferred does not count as
+  compacted.
 - A pass that compacted nothing pauses `--maintain-interval-secs` (plus up to
-  10% jitter) when any owned unit's scan failed, so a failing pass cannot
-  spin, and when it found nothing to do.
+  10% jitter) when any owned unit's scan failed, so a pass that fails and
+  compacts nothing cannot spin, and when it found nothing to do.
 - A pass that compacted nothing, failed nowhere and left units deferred by
   compaction admission is followed at once, but not twice in a row: the second
   such pass in a row pauses the interval.
@@ -87,6 +88,19 @@ What the last pass did decides when the next one starts:
 On a node that ingests continuously, compaction of a backlog of sealed hours is
 therefore no longer held to one pass per interval. The price is more
 object-store requests while the backlog drains.
+
+A pass that compacted is followed at once even when another unit's scan failed
+in it. So during a partial store degradation, while some unit keeps
+compacting, a unit whose scan keeps failing is retried on every pass, at most
+once a second, instead of once per interval; so is a tenant whose legal-hold
+refresh keeps failing, which skips that tenant's tick without counting as a
+failed scan. The back-to-back retries stop once a pass compacts nothing, apart
+from the one extra pass a pass that only deferred units buys when the only
+failure was a legal-hold refresh. To spot it, look
+for `ravel_maintain_units_scan_failed` above zero, or
+`ravel_maintain_legal_hold_refresh_failures_total` rising, while
+`ravel_maintain_last_cycle_completed_timestamp_seconds` advances about once a
+second.
 
 Not everything runs on a pass that starts at once. A pass runs everything
 when no pass has yet run everything since the process (or the loop, after a
