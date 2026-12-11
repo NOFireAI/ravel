@@ -28,6 +28,11 @@
 //!   state in miniature, where the unfolded tail (about 179k data objects,
 //!   one L0 commit record each) is larger than the 25,000-entry bound;
 //! - N = 1,000 and 5,000 folded before the first query.
+//!
+//! Issue #3853 adds the poll as a sequence on one process, with commits
+//! published between polls as ingest publishes them: a tail that fits the
+//! cache (N = 100 and 1,000, then 10 new commits), a tail past the bound that
+//! grows between polls, and a `ts`-bounded count.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -273,12 +278,18 @@ fn hour_of(seq: u64, n: u64) -> u32 {
     BASE_HOUR + u32::try_from((seq - 1) * INGEST_HOURS / n).expect("small hour offset")
 }
 
+/// Event timestamp of the first of data object `seq`'s rows; its others follow
+/// at 1 ns steps. Inside the object's ingest hour, strictly increasing with
+/// `seq` while `seq` stays below 3,000.
+fn first_ts_of(seq: u64, n: u64) -> i64 {
+    i64::from(hour_of(seq, n)) * NS_PER_HOUR + (seq as i64 % 3_000) * NS_PER_SEC
+}
+
 /// Write data object `seq` and publish its commit record through the real
 /// commit API, as an ingest flush does.
 async fn publish_object(store: &dyn ObjectStoreBackend, tenant: &TenantId, seq: u64, n: u64) {
     let hour = hour_of(seq, n);
-    // Inside the hour, strictly increasing with `seq`.
-    let ts0 = i64::from(hour) * NS_PER_HOUR + (seq as i64 % 3_000) * NS_PER_SEC;
+    let ts0 = first_ts_of(seq, n);
     let records: Vec<LogRecord> = (0..ROWS_PER_OBJECT)
         .map(|i| log_record(ts0 + i as i64))
         .collect();
@@ -343,9 +354,13 @@ fn now_ns() -> i64 {
 }
 
 fn request() -> SqlRequest {
+    request_for(SQL)
+}
+
+fn request_for(sql: &str) -> SqlRequest {
     let now = now_ns();
     SqlRequest {
-        sql: SQL.to_string(),
+        sql: sql.to_string(),
         window: TimeRange {
             start_ns: now - 7 * NS_PER_DAY,
             end_ns: now,
@@ -441,6 +456,56 @@ fn count_of(outcome: &SqlOutcome) -> i64 {
         .value(0)
 }
 
+/// A query executor over `store` whose catalog holds `cache_entries` commit
+/// records per tenant and ages its HEAD cache on [`FrozenMono`].
+fn executor_over(store: &Arc<dyn ObjectStoreBackend>, cache_entries: usize) -> SqlExecutor {
+    let catalog = Arc::new(frozen_catalog(store, catalog_config(cache_entries)));
+    SqlExecutor::new(
+        catalog,
+        SegmentFetcher::new(Arc::clone(store)),
+        LogSegmentFetcher::new(Arc::clone(store)),
+        SpanSegmentFetcher::new(Arc::clone(store)),
+        sql_config(),
+        1 << 30,
+    )
+}
+
+/// Run `req` once and return its GETs, after checking that it counted
+/// `expected_rows` and that the phase accounting explains every GET the store
+/// saw (otherwise the phase split attributes only part of the traffic).
+async fn measure(
+    counting: &PrefixCountingStore,
+    executor: &SqlExecutor,
+    tid: &TenantId,
+    req: &SqlRequest,
+    expected_rows: i64,
+    label: &str,
+) -> RunGets {
+    let before = counting.counts();
+    let outcome = executor
+        .execute(tid.hash(), req)
+        .await
+        .expect("count(*) executes");
+    let store_delta = counting.counts().minus(&before);
+    assert_eq!(count_of(&outcome), expected_rows, "{label}: count");
+    let pa = &outcome.phase_accounting;
+    let run = RunGets {
+        resolve: pa.resolve.s3_requests(AccountedOp::Get),
+        plan: pa.plan.s3_requests(AccountedOp::Get),
+        probe: pa.probe.s3_requests(AccountedOp::Get),
+        scan: pa.scan.s3_requests(AccountedOp::Get),
+        key_index: pa.key_index.s3_requests(AccountedOp::Get),
+        commit_record_cache_hits: outcome.accounting.commit_record_cache_hits,
+        store: store_delta,
+    };
+    assert_eq!(
+        run.accounted_total(),
+        run.store.total_gets(),
+        "{label}: accounted GETs equal store GETs: {run:?}"
+    );
+    run
+}
+
 async fn run_arm(arm: &Arm) -> [RunGets; 2] {
     let tid = tenant();
     let counting = PrefixCountingStore::new(Arc::new(MemoryStore::new()));
@@ -472,46 +537,12 @@ async fn run_arm(arm: &Arm) -> [RunGets; 2] {
         assert_eq!(report.entry_count, arm.n, "{}: folded entries", arm.label);
     }
 
-    let catalog = Arc::new(frozen_catalog(&store, catalog_config(arm.cache_entries)));
-    let executor = SqlExecutor::new(
-        catalog,
-        SegmentFetcher::new(Arc::clone(&store)),
-        LogSegmentFetcher::new(Arc::clone(&store)),
-        SpanSegmentFetcher::new(Arc::clone(&store)),
-        sql_config(),
-        1 << 30,
-    );
-
+    let executor = executor_over(&store, arm.cache_entries);
     let req = request();
+    let expected_rows = i64::try_from(arm.n).unwrap() * ROWS_PER_OBJECT as i64;
     let mut runs = Vec::with_capacity(2);
     for _ in 0..2 {
-        let before = counting.counts();
-        let outcome = executor
-            .execute(tid.hash(), &req)
-            .await
-            .expect("count(*) executes");
-        let store_delta = counting.counts().minus(&before);
-        let expected_rows = i64::try_from(arm.n).unwrap() * ROWS_PER_OBJECT as i64;
-        assert_eq!(count_of(&outcome), expected_rows, "{}: count", arm.label);
-        let pa = &outcome.phase_accounting;
-        let run = RunGets {
-            resolve: pa.resolve.s3_requests(AccountedOp::Get),
-            plan: pa.plan.s3_requests(AccountedOp::Get),
-            probe: pa.probe.s3_requests(AccountedOp::Get),
-            scan: pa.scan.s3_requests(AccountedOp::Get),
-            key_index: pa.key_index.s3_requests(AccountedOp::Get),
-            commit_record_cache_hits: outcome.accounting.commit_record_cache_hits,
-            store: store_delta,
-        };
-        // The accounting must explain every GET the store saw, or the phase
-        // split below is attributing only part of the traffic.
-        assert_eq!(
-            run.accounted_total(),
-            run.store.total_gets(),
-            "{}: accounted GETs equal store GETs: {run:?}",
-            arm.label
-        );
-        runs.push(run);
+        runs.push(measure(&counting, &executor, &tid, &req, expected_rows, arm.label).await);
     }
     let runs: [RunGets; 2] = runs.try_into().expect("two runs");
     for (i, r) in runs.iter().enumerate() {
@@ -633,4 +664,253 @@ async fn folded_count_reads_the_snapshot_not_the_commit_records() {
         assert_eq!(first, resolve_only(0, 2, 2, 0), "N={n}: first query");
         assert_eq!(second, resolve_only(0, 0, 2, 0), "N={n}: repeat query");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #3853: the poll as a sequence, with ingest running between polls
+// ---------------------------------------------------------------------------
+
+/// One process polling one never-folded logs tenant while ingest keeps
+/// publishing: the shape of the #3853 benchmark, where commits land between
+/// every two polls.
+struct Poller {
+    counting: Arc<PrefixCountingStore>,
+    store: Arc<dyn ObjectStoreBackend>,
+    executor: SqlExecutor,
+    tid: TenantId,
+    published: u64,
+    /// The commit count the fixture's hour and timestamp layout is computed
+    /// over ([`hour_of`]), fixed up front so a commit's hour does not move as
+    /// more are published.
+    planned: u64,
+}
+
+impl Poller {
+    fn new(planned: u64, cache_entries: usize) -> Self {
+        let counting = PrefixCountingStore::new(Arc::new(MemoryStore::new()));
+        let store: Arc<dyn ObjectStoreBackend> = counting.clone();
+        let executor = executor_over(&store, cache_entries);
+        Poller {
+            counting,
+            store,
+            executor,
+            tid: tenant(),
+            published: 0,
+            planned,
+        }
+    }
+
+    /// Publish commits until `upto` have been published in total.
+    async fn publish_to(&mut self, upto: u64) {
+        assert!(upto <= self.planned, "publish within the planned layout");
+        for seq in self.published + 1..=upto {
+            publish_object(self.store.as_ref(), &self.tid, seq, self.planned).await;
+        }
+        self.published = upto;
+    }
+
+    async fn poll(&self, sql: &str, expected_rows: i64, label: &str) -> RunGets {
+        measure(
+            &self.counting,
+            &self.executor,
+            &self.tid,
+            &request_for(sql),
+            expected_rows,
+            label,
+        )
+        .await
+    }
+
+    async fn poll_count(&self, label: &str) -> RunGets {
+        let rows = i64::try_from(self.published).unwrap() * ROWS_PER_OBJECT as i64;
+        self.poll(SQL, rows, label).await
+    }
+}
+
+fn print_run(label: &str, r: &RunGets) {
+    let by_kind: Vec<String> = KINDS
+        .iter()
+        .map(|k| format!("{}={}", k.name(), r.store.get(*k)))
+        .collect();
+    println!(
+        "3853 {label} gets: resolve={} plan={} probe={} scan={} key_index={} | by key: {} | \
+         lists={} heads={} commit_record_cache_hits={}",
+        r.resolve,
+        r.plan,
+        r.probe,
+        r.scan,
+        r.key_index,
+        by_kind.join(" "),
+        r.store.lists,
+        r.store.heads,
+        r.commit_record_cache_hits,
+    );
+}
+
+/// GETs of one run by key class, in [`KINDS`] order.
+fn gets_by_kind(r: &RunGets) -> [u64; KINDS.len()] {
+    r.store.gets
+}
+
+/// `[commit_record, data, catalog_snapshot, index, other]`.
+fn kinds(commit_record: u64, data: u64, catalog_snapshot: u64) -> [u64; KINDS.len()] {
+    let mut gets = [0u64; KINDS.len()];
+    gets[KeyKind::CommitRecord.index()] = commit_record;
+    gets[KeyKind::Data.index()] = data;
+    gets[KeyKind::CatalogSnapshot.index()] = catalog_snapshot;
+    gets
+}
+
+/// While the unfolded tail fits the commit-record cache, the poll costs what a
+/// correct cache costs: the first poll on a process GETs every unfolded commit
+/// record and the catalog HEAD, a repeat poll GETs nothing, and a poll after
+/// ingest published `NEW` more commits GETs exactly those `NEW` records. No
+/// poll reads a data object, index object or anything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfolded_poll_gets_only_new_commit_records_while_the_tail_fits() {
+    const NEW: u64 = 10;
+    for n in [100u64, 1_000] {
+        let mut p = Poller::new(n + NEW, shipped_cache_entries());
+        p.publish_to(n).await;
+        let first = p.poll_count("fits first").await;
+        let repeat = p.poll_count("fits repeat").await;
+        p.publish_to(n + NEW).await;
+        let after_new = p.poll_count("fits after-new").await;
+        for (label, r) in [
+            ("first", &first),
+            ("repeat", &repeat),
+            ("after-new", &after_new),
+        ] {
+            print_run(&format!("fits n={n} {label}"), r);
+        }
+        assert_eq!(gets_by_kind(&first), kinds(n, 0, 1), "N={n}: first poll");
+        assert_eq!(first.commit_record_cache_hits, 0, "N={n}: first poll");
+        assert_eq!(gets_by_kind(&repeat), kinds(0, 0, 0), "N={n}: repeat poll");
+        assert_eq!(repeat.commit_record_cache_hits, n, "N={n}: repeat poll");
+        assert_eq!(
+            gets_by_kind(&after_new),
+            kinds(NEW, 0, 0),
+            "N={n}: a poll after {NEW} new commits GETs exactly those"
+        );
+        assert_eq!(
+            after_new.commit_record_cache_hits, n,
+            "N={n}: after-new poll"
+        );
+    }
+}
+
+/// DOCUMENTS CURRENT BEHAVIOUR (issue #3853), not the behaviour a fix wants.
+///
+/// Once the unfolded tail is larger than the commit-record cache's entry bound,
+/// every poll re-GETs `tail - bound` records, and the tail grows by what ingest
+/// published since the last poll, so GETs per poll climb by that much on every
+/// poll until a fold seals hours. That is the benchmark's curve: 25,000 entries
+/// at the shipped 45 MB per-tenant budget against a tail that reaches about
+/// 130,000. A cache that held the tail would GET only the new commits: 0 on the
+/// repeat poll and `STEP` on each later one. Here the bound is 200 and the
+/// tail runs 300, 300, 350, 400, 450.
+///
+/// The `tail - bound` floor is what any cache of `bound` entries pays when one
+/// resolve reads all `tail` records, because the resolve looks every key up
+/// before it issues a GET (`a_bound_below_the_hot_region_loses_the_saving` in
+/// ravel-catalog's tests/hot_record_cache.rs). No eviction order removes it;
+/// only capacity does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfolded_poll_past_the_cache_bound_climbs_with_the_tail() {
+    const BOUND: usize = 200;
+    const START: u64 = 300;
+    const STEP: u64 = 50;
+    const STEPS: u64 = 3;
+    let mut p = Poller::new(START + STEP * STEPS, BOUND);
+    p.publish_to(START).await;
+    let mut runs = vec![
+        p.poll_count("climb first").await,
+        p.poll_count("climb repeat").await,
+    ];
+    for step in 1..=STEPS {
+        p.publish_to(START + STEP * step).await;
+        runs.push(p.poll_count("climb after-step").await);
+    }
+    for (i, r) in runs.iter().enumerate() {
+        print_run(&format!("climb bound={BOUND} poll={}", i + 1), r);
+    }
+    let commit_gets: Vec<u64> = runs
+        .iter()
+        .map(|r| r.store.get(KeyKind::CommitRecord))
+        .collect();
+    assert_eq!(
+        commit_gets,
+        vec![300, 100, 150, 200, 250],
+        "commit-record GETs per poll: the cold tail, then tail - bound on every poll"
+    );
+    let hits: Vec<u64> = runs.iter().map(|r| r.commit_record_cache_hits).collect();
+    assert_eq!(
+        hits,
+        vec![0, 200, 200, 200, 200],
+        "the cache serves exactly its bound on every warm poll"
+    );
+    for (i, r) in runs.iter().enumerate() {
+        let snapshot = u64::from(i == 0);
+        assert_eq!(
+            gets_by_kind(r),
+            kinds(commit_gets[i], 0, snapshot),
+            "poll {}: commit records and the cold HEAD only",
+            i + 1
+        );
+    }
+}
+
+/// A `ts` bound does not shrink the unfolded records a poll resolves, and a
+/// bound that cuts through one data object turns the count into a scan.
+///
+/// The resolve lists every ingest hour from `max_ingest_lag` (2 h) before the
+/// bound, so a bound inside the newest of the three written hours still
+/// resolves the whole unfolded tail: the cold poll GETs all `N` commit records
+/// either way. A bound that contains every object it touches is still
+/// answered from the records' `sample_count`, with no data GET. A bound that
+/// starts inside one object makes the committed counts inexact
+/// (`LogsScanExec::stats_are_exact`), so the statement scans, one whole-object
+/// GET per data object the bound overlaps: the second cost a recent-window
+/// count pays on top of the resolve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_bounded_count_resolves_the_whole_tail_and_scans_when_the_bound_cuts_an_object() {
+    const N: u64 = 300;
+    // The newest hour holds commits 201..=300; the bound starts at commit 251.
+    const FROM_SEQ: u64 = 251;
+    let tail_objects = N - FROM_SEQ + 1;
+    let mut p = Poller::new(N, shipped_cache_entries());
+    p.publish_to(N).await;
+
+    let aligned_ns = first_ts_of(FROM_SEQ, N);
+    let aligned_sql =
+        format!("SELECT count(*) AS n FROM logs WHERE ts >= to_timestamp_nanos({aligned_ns})");
+    let cutting_sql = format!(
+        "SELECT count(*) AS n FROM logs WHERE ts >= to_timestamp_nanos({})",
+        aligned_ns + 1
+    );
+    let rows_per_object = ROWS_PER_OBJECT as i64;
+    let aligned_rows = i64::try_from(tail_objects).unwrap() * rows_per_object;
+
+    let aligned_cold = p.poll(&aligned_sql, aligned_rows, "aligned cold").await;
+    let aligned_warm = p.poll(&aligned_sql, aligned_rows, "aligned warm").await;
+    let cutting = p.poll(&cutting_sql, aligned_rows - 1, "cutting warm").await;
+    for (label, r) in [
+        ("aligned cold", &aligned_cold),
+        ("aligned warm", &aligned_warm),
+        ("cutting warm", &cutting),
+    ] {
+        print_run(&format!("bounded n={N} {label}"), r);
+    }
+    assert_eq!(
+        gets_by_kind(&aligned_cold),
+        kinds(N, 0, 1),
+        "a contained bound: every unfolded record, the HEAD, no data object"
+    );
+    assert_eq!(gets_by_kind(&aligned_warm), kinds(0, 0, 0), "repeat");
+    assert_eq!(
+        gets_by_kind(&cutting),
+        kinds(0, tail_objects, 0),
+        "a cutting bound scans every overlapped object, one GET each"
+    );
+    assert_eq!(cutting.scan, tail_objects, "the data GETs are scan-phase");
 }
