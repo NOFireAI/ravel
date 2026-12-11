@@ -5072,6 +5072,7 @@ dependencies = [
  "ravel-types",
  "rustix",
  "stats_alloc",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
