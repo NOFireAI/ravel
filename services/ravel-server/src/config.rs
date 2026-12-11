@@ -11976,8 +11976,13 @@ impl MaintainScratchDirSource {
 /// The scratch directory a maintain process with no `--maintain-scratch-dir`
 /// uses: `ravel-maintain-scratch-<pid>` under `temp_dir`. The process id keeps
 /// two processes on one host out of each other's scratch lock.
+/// [`crate::maintain_scratch::sweep_stale_default_scratch_dirs`] reclaims the
+/// ones dead processes left.
 pub fn default_maintain_scratch_dir(temp_dir: &Path, pid: u32) -> PathBuf {
-    temp_dir.join(format!("ravel-maintain-scratch-{pid}"))
+    temp_dir.join(format!(
+        "{}{pid}",
+        crate::maintain_scratch::DEFAULT_SCRATCH_DIR_PREFIX
+    ))
 }
 
 /// Create the maintain scratch directory at startup, so a path that cannot

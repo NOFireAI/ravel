@@ -106,10 +106,21 @@ pass.
   times. A unit the two-level merge cannot admit either is refused under
   `ravel_maintain_compaction_refused_total{reason="scratch_headroom"}`, and
   its bucket stays uncompacted and queryable.
-- **A restarted process** with a new process id gets a new directory. Only
-  a process that locks the same directory removes the unit directories a
-  dead process left in it, so on a host that restarts the process in place
-  without clearing `/tmp`, set `--maintain-scratch-dir` to a fixed path.
+- **A restarted process** with a new process id gets a new directory, and
+  at startup it removes the directories earlier processes left. It looks
+  only at entries in the temporary directory named exactly
+  `ravel-maintain-scratch-<pid>`, with decimal digits and nothing after
+  them, and removes one only when no running process has that id (checked
+  where `/proc` is mounted) and it can take the directory's
+  `ravel-scratch.lock` without waiting; it holds that lock while it
+  removes the directory. A directory whose lock is held, or whose id is a
+  running process, is skipped. The startup line `maintenance: reclaimed
+  stale default scratch directories` gives the count removed
+  (`removed`), the bytes their files held (`removed_bytes`) and the
+  directories skipped (`skipped`, `skipped_dirs`). The sweep runs only
+  when the default directory is in use: with `--maintain-scratch-dir` set
+  the process sweeps nothing, and leftover unit directories in a
+  configured directory are removed when the first merge takes its lock.
 
 ## Catalog fold and verify
 
