@@ -12,8 +12,9 @@
 //! 1. fetches each input's row groups with one ranged GET each, decodes each
 //!    block once and gathers all its rows in run form with the ranged
 //!    gatherer's `gather_runs` under [`SpillParams::runs`], so no `LogRecord`
-//!    is built and a cell constant over a stream's run of rows is held once
-//!    for the run (ADR-3853, run-space input amendment, R3);
+//!    is built and a cell constant over a stream's run of rows, when the
+//!    gather admits the run, is held once for the run (ADR-3853, run-space
+//!    input amendment, R3);
 //! 2. for each stream present in the group, in the unit's stream order,
 //!    appends that stream's rows from every input of the group (inputs in
 //!    canonical order, each input's rows in stored order) into one
@@ -46,7 +47,8 @@
 //! gathered, and a group's gathered batches plus each built stream batch as
 //! pass rows until the group is pushed. A gathered or built batch is charged
 //! at [`RunLogBatch::heap_bytes`]: its cell tier plus its run tier, so a
-//! run-form cell counts once per run, not once per row it stands for. The
+//! run-form value counts in its run column's table, not once per row it
+//! stands for. The
 //! partition's run index, the
 //! append sources and the builder's lookup tables are not charged.
 //! [`Spilled::peak_tracked_bytes`] is the high-water mark of those charges
@@ -281,7 +283,8 @@ impl RunTally {
 /// the fragment holds, not its expansion. That is [`fragment_cost`] of its
 /// cell tier (the cell tier's heap plus a source row ordinal and an order
 /// key per row) plus its run tier's heap: run column tables, set pairs and
-/// the run list, so a run-form cell counts once per run.
+/// the run list, so a run-form value counts in its table, not once per row
+/// it stands for.
 fn run_fragment_cost(batch: &RunLogBatch) -> u64 {
     let run_tier = batch
         .heap_bytes()
