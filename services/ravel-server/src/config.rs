@@ -19642,8 +19642,9 @@ mod tests {
             let err = compactor(&["--mode", "maintain", "--no-maintain-scratch-dir", flag, "2"])
                 .expect_err("refused");
             assert!(
-                err.to_string()
-                    .contains(&format!("{flag} has no effect without --maintain-scratch-dir")),
+                err.to_string().contains(&format!(
+                    "{flag} has no effect without --maintain-scratch-dir"
+                )),
                 "{flag}: {err:#}"
             );
         }

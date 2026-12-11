@@ -29,7 +29,10 @@ use ravel_logseg::{AttrValue, LogRecord, ObjectIdentity, RlogConfig, RlogWriter}
 use ravel_maintain::CompactionRefusedReason;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
-use ravel_server::config::{Cli, HostProfile};
+use ravel_server::config::{Cli, HostProfile, MaintainScratchDirSource};
+use ravel_server::maintain_scratch::{
+    DefaultScratchDir, OWNER_LOCK_FILE, ScratchHost, establish_maintain_scratch,
+};
 use ravel_server::{Mode, ServerConfig};
 use ravel_types::{Signal, TenantId};
 use uuid::Uuid;
@@ -323,13 +326,39 @@ fn refused_now_plus(plus: &[CompactionRefusedReason]) -> Vec<(CompactionRefusedR
         .collect()
 }
 
-/// Everything under `dir` but the scratch lock file.
+/// Everything under `dir` but the scratch and owner lock files.
 fn scratch_entries(dir: &Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir)
         .expect("read scratch dir")
         .map(|e| e.expect("entry").path())
-        .filter(|p| !p.ends_with(SCRATCH_LOCK_FILE))
+        .filter(|p| !p.ends_with(SCRATCH_LOCK_FILE) && !p.ends_with(OWNER_LOCK_FILE))
         .collect()
+}
+
+/// `compactor(flags)` with its default scratch directory moved under `root`
+/// and set up the way `main` sets it up, with `available_bytes` standing in
+/// for the filesystem's free figure. Returns the config and the directory's
+/// held owner lock, which the caller keeps until the server has stopped.
+fn compactor_with_default_scratch_under(
+    root: &Path,
+    flags: &[&str],
+    available_bytes: &dyn Fn(&Path) -> std::io::Result<u64>,
+) -> (ravel_maintain::CompactorConfig, Option<DefaultScratchDir>) {
+    let mut config = compactor(flags);
+    let system = ScratchHost::system();
+    let dir = ravel_server::config::default_maintain_scratch_dir(root, system.pid);
+    config.scratch_dir = Some(dir.clone());
+    let host = ScratchHost {
+        available_bytes,
+        ..system
+    };
+    let held = establish_maintain_scratch(
+        &mut config,
+        Some((dir, MaintainScratchDirSource::Default)),
+        &host,
+    )
+    .expect("the default directory is best effort");
+    (config, held)
 }
 
 /// Starts a maintain server over `store` with `compactor`, polls until
@@ -446,10 +475,12 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
     assert_eq!(refused(&body), expected);
 }
 
-/// Without a scratch directory the same bucket is refused under ADR-3853 D0:
-/// `reason="geometry"` moves by one, no other reason moves, and nothing is
-/// published. A `--mode maintain` server always resolves a directory, so the
-/// test clears it on the resolved config.
+/// With `--no-maintain-scratch-dir` the same bucket is refused under ADR-3853
+/// D0, as it was before the default directory existed: `reason="geometry"`
+/// moves by one, no other reason moves, and nothing is published.
+///
+/// Distinguishing: a server that resolves the default directory despite the
+/// flag compacts the bucket through the scatter route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
     let _serial = SERIAL.lock().await;
@@ -457,10 +488,8 @@ async fn a_maintain_server_without_scratch_refuses_with_the_geometry_reason() {
     let store = Arc::new(MemoryStore::new());
     let hour = sealed_hour();
     publish_inputs(store.as_ref(), &tenant, hour).await;
-    let config = ravel_maintain::CompactorConfig {
-        scratch_dir: None,
-        ..compactor(&[])
-    };
+    let config = compactor(&["--no-maintain-scratch-dir"]);
+    assert_eq!(config.scratch_dir, None);
     let before = refused_now_plus(&[]);
     let expected = refused_now_plus(&[CompactionRefusedReason::Geometry]);
 
@@ -621,27 +650,35 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
 
 /// Issue #3853: a `--mode maintain` server given no maintain flag at all
 /// compacts the bucket through the scatter route in its default scratch
-/// directory, `ravel-maintain-scratch-<pid>` under the system temporary
-/// directory: one compaction record, every row counted as a scatter row, no
-/// level-1 group, no refusal, and the directory holds only the lock
-/// afterwards. Another process's default directory is locked throughout
-/// (the test holds the lock of the directory a process with id `u32::MAX`,
-/// above any Linux pid, would use), and the run does not meet it.
+/// directory, `ravel-maintain-scratch-<pid>` (here under a temporary root in
+/// place of the system temporary directory, so a panic leaves nothing
+/// behind): one compaction record, every row counted as a scatter row, no
+/// level-1 group, no refusal, and the directory holds only the locks
+/// afterwards. The startup sweep removes a stale sibling a dead process left.
+/// A running process's default directory, secured and locked throughout (the
+/// test holds the locks of the directory a process with id `u32::MAX`, above
+/// any Linux pid, would use), survives the sweep, and the run does not meet
+/// it.
 ///
 /// Distinguishing: with a default directory that leaves the process id out,
 /// both processes resolve the locked directory, and the bucket is refused
-/// under `reason="scratch_locked"`.
+/// under `reason="scratch_locked"`; a sweep that ignores the owner lock
+/// removes the running process's directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_route() {
     let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().expect("temporary root");
     let tenant = TenantId::new("maintain-scatter-default-e2e");
     let store = Arc::new(MemoryStore::new());
     let hour = sealed_hour();
     publish_inputs(store.as_ref(), &tenant, hour).await;
 
-    let sibling =
-        ravel_server::config::default_maintain_scratch_dir(&std::env::temp_dir(), u32::MAX);
-    std::fs::create_dir_all(&sibling).expect("sibling scratch dir");
+    let sibling = ravel_server::config::default_maintain_scratch_dir(root.path(), u32::MAX);
+    let sibling_owner = ravel_server::maintain_scratch::secure_default_scratch_dir(
+        &sibling,
+        rustix::process::geteuid().as_raw(),
+    )
+    .expect("secure the sibling");
     let sibling_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -649,12 +686,24 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
         .open(sibling.join(SCRATCH_LOCK_FILE))
         .expect("open the sibling's lock");
     sibling_lock.try_lock().expect("hold the sibling's lock");
+    let stale = ravel_server::config::default_maintain_scratch_dir(root.path(), u32::MAX - 1);
+    std::fs::create_dir(&stale).expect("stale sibling");
+    std::fs::write(stale.join(OWNER_LOCK_FILE), b"").expect("stale owner lock file");
+    std::fs::write(stale.join("leftover"), b"scratch").expect("stale scratch");
 
     let ledger = ravel_maintain::RequestLedger::new();
-    let resolved = compactor(&[]);
+    let (resolved, held) = compactor_with_default_scratch_under(
+        root.path(),
+        &[],
+        &ravel_server::maintain_scratch::available_bytes,
+    );
+    let held = held.expect("the default directory is secured");
     let dir = resolved.scratch_dir.clone().expect("a default scratch dir");
-    assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+    assert_eq!(dir, held.path());
     assert!(resolved.rlog_scatter_route);
+    assert!(resolved.scratch_max_bytes.is_some_and(|cap| cap > 0));
+    assert!(!stale.exists(), "the sweep removed the stale sibling");
+    assert!(sibling.is_dir(), "the sweep left the locked sibling");
     let config = ravel_maintain::CompactorConfig {
         request_ledger: Some(ledger.clone()),
         ..resolved
@@ -677,7 +726,7 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     )
     .await;
     drop(sibling_lock);
-    std::fs::remove_dir_all(&sibling).expect("remove the sibling dir");
+    drop(sibling_owner);
 
     assert_eq!(
         compaction_records(store.as_ref(), &tenant, hour)
@@ -704,5 +753,50 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     );
     assert_eq!(scratch_entries(&dir), Vec::<std::path::PathBuf>::new());
     assert_eq!(refused(&body), expected);
-    std::fs::remove_dir_all(&dir).expect("remove the default scratch dir");
+    drop(held);
+}
+
+/// The default directory's cap without `--maintain-scratch-max-bytes` is half
+/// the bytes available on its filesystem: with 2048 bytes available the cap
+/// is 1024, the scatter route and the two-level merge are both refused at the
+/// headroom admission, the two-level merge's refusal is counted under
+/// `reason="scratch_headroom"`, and nothing is published or left in the
+/// directory.
+///
+/// Distinguishing: a default directory with no cap compacts the bucket
+/// through the scatter route and publishes one record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_scratch_dir_is_capped_at_half_the_available_bytes() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().expect("temporary root");
+    let tenant = TenantId::new("maintain-scatter-default-cap-e2e");
+    let store = Arc::new(MemoryStore::new());
+    let hour = sealed_hour();
+    publish_inputs(store.as_ref(), &tenant, hour).await;
+    let (config, held) = compactor_with_default_scratch_under(root.path(), &[], &|_| Ok(2048));
+    let held = held.expect("the default directory is secured");
+    assert_eq!(config.scratch_max_bytes, Some(1024));
+    let before = refused_now_plus(&[]);
+    let expected = refused_now_plus(&[CompactionRefusedReason::ScratchHeadroom]);
+
+    let body = run_until(
+        &store,
+        &tenant,
+        config,
+        "a compaction record or a refusal counter to move",
+        async |store, body| {
+            !compaction_records(store, &tenant, hour).await.is_empty() || refused(body) != before
+        },
+    )
+    .await;
+
+    assert_eq!(
+        compaction_records(store.as_ref(), &tenant, hour).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(refused(&body), expected);
+    assert_eq!(
+        scratch_entries(held.path()),
+        Vec::<std::path::PathBuf>::new()
+    );
 }
