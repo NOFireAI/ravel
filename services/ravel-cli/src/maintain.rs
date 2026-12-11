@@ -996,6 +996,13 @@ async fn compact_bucket_report(
              refused before any block was read, ADR-3853 D2)",
             path.display()
         )?,
+        CompactionOutcome::ScratchRootChanged { path, found } => writeln!(
+            out,
+            "outcome: ScratchRootChanged (the established scratch directory {} is no \
+             longer the directory that was created, found {found}; refused before any \
+             block was read)",
+            path.display()
+        )?,
         CompactionOutcome::Compacted { parts, publish } => {
             let verb = if dry_run { "would write" } else { "wrote" };
             writeln!(out, "outcome: Compacted")?;
@@ -1784,6 +1791,14 @@ fn emit_bucket_outcome(
             writeln!(
                 out,
                 "shard={shard} hour={hour} outcome=ScratchLocked path={}",
+                path.display()
+            )?;
+        }
+        Ok(CompactionOutcome::ScratchRootChanged { path, found }) => {
+            report.geometry_unsupported += 1;
+            writeln!(
+                out,
+                "shard={shard} hour={hour} outcome=ScratchRootChanged path={} found={found}",
                 path.display()
             )?;
         }

@@ -2139,7 +2139,12 @@ mod tests {
             let reservation = ScratchReservation::admit(&scratch, None, 0)
                 .await
                 .expect("admit");
-            let unit = ScratchUnit::open(&scratch, &[0x5A; 32], reservation)
+            let unit = ScratchUnit::open(
+                &CompactorConfig::default(),
+                &crate::scratch_root::ScratchRoot::Configured(scratch.clone()),
+                &[0x5A; 32],
+                reservation,
+            )
                 .await
                 .expect("unit");
             let root = unit.store.root().to_path_buf();

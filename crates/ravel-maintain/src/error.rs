@@ -546,6 +546,21 @@ pub enum MaintainError {
         /// The lock file inside the configured scratch directory.
         path: std::path::PathBuf,
     },
+    /// The established scratch root
+    /// ([`crate::CompactorConfig::established_scratch_root`]) is no longer
+    /// the directory its establish step created: removed, replaced, a
+    /// symlink, or opened to other users (ADR-3853, scatter default
+    /// amendment). Raised before the unit creates anything under it and
+    /// before the first block GET.
+    #[error(
+        "RLOG compaction refused: the established scratch directory {path:?} is no longer the directory this process created (found {found}); nothing created under it or published, the L0 inputs stay live"
+    )]
+    ScratchRootChanged {
+        /// The established root's path.
+        path: std::path::PathBuf,
+        /// What the path named instead.
+        found: crate::scratch_root::ScratchRootMismatch,
+    },
     /// `statvfs` of the scratch directory failed, or, under a
     /// `scratch_max_bytes` cap, the walk measuring the bytes under it did, so
     /// its free bytes are unknown (ADR-3853 D2). Never read as zero free: the

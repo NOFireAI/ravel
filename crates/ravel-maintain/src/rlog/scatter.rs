@@ -73,11 +73,13 @@ use super::scatter_spill::{
 };
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
-    ScratchUnit, TwoLevelTarget, level2_ranges, lock_scratch_dir, scratch_blocking, usable_cores,
+    ScratchUnit, TwoLevelTarget, level2_ranges, prepare_and_lock_scratch_root, scratch_blocking,
+    usable_cores,
 };
 use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
 use crate::config::CompactorConfig;
+use crate::scratch_root::ScratchRoot;
 use crate::error::{MaintainError, Result};
 use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
 
@@ -615,7 +617,7 @@ fn precheck(
     config: &CompactorConfig,
     keyed_input: Option<usize>,
     range_cut: RangeCut,
-) -> std::result::Result<&Path, ScatterRefusal> {
+) -> std::result::Result<ScratchRoot, ScatterRefusal> {
     if let Some(input) = keyed_input {
         return Err(ScatterRefusal::SortDescriptor { input });
     }
@@ -630,10 +632,7 @@ fn precheck(
     if range_cut != RangeCut::On {
         return Err(ScatterRefusal::RangeCutOff);
     }
-    config
-        .scratch_dir
-        .as_deref()
-        .ok_or(ScatterRefusal::NoScratchDir)
+    config.scratch_root().ok_or(ScatterRefusal::NoScratchDir)
 }
 
 /// Check 7 of the module docs, over what the spill reports, with `pair_cap`
@@ -780,8 +779,8 @@ pub(super) async fn scatter_merge(
         .catalogs
         .iter()
         .position(|c| c.sort_descriptor.is_some());
-    let scratch_dir = match precheck(config, keyed_input, unit.range_cut) {
-        Ok(dir) => dir,
+    let scratch_root = match precheck(config, keyed_input, unit.range_cut) {
+        Ok(root) => root,
         Err(refusal) => return Ok(fall_back(unit, refusal, unit_rows, Some(0))),
     };
     let largest_input = unit
@@ -818,17 +817,10 @@ pub(super) async fn scatter_merge(
     let need = stored
         .saturating_mul(route_need_percent(config))
         .div_ceil(100);
-    let dir = scratch_dir.to_path_buf();
-    scratch_blocking(move || {
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            MaintainError::Store(StoreError::Permanent(format!(
-                "scratch directory {}: {e}",
-                dir.display()
-            )))
-        })?;
-        lock_scratch_dir(&dir)
-    })
-    .await?;
+    // A changed established root is not a refusal of the route: the unit is
+    // refused whole, as the two-level merge would refuse it.
+    prepare_and_lock_scratch_root(config, &scratch_root).await?;
+    let scratch_dir = scratch_root.path();
     let reservation =
         match ScratchReservation::admit(scratch_dir, config.scratch_max_bytes, need).await {
             Ok(reservation) => reservation,
@@ -851,7 +843,8 @@ pub(super) async fn scatter_merge(
         need,
         reservation.cap(config.scratch_max_bytes),
     ));
-    let scratch = ScratchUnit::open(scratch_dir, unit.input_set_hash, reservation).await?;
+    let scratch =
+        ScratchUnit::open(config, &scratch_root, unit.input_set_hash, reservation).await?;
     let ran = run_in_unit(
         unit,
         output,
@@ -1428,8 +1421,8 @@ mod tests {
     fn precheck_refuses_in_order_before_any_read() {
         let base = config();
         assert_eq!(
-            precheck(&base, None, RangeCut::On),
-            Ok(Path::new("/scratch"))
+            precheck(&base, None, RangeCut::On).map(|root| root.path().to_path_buf()),
+            Ok(std::path::PathBuf::from("/scratch"))
         );
         assert_eq!(
             precheck(&base, Some(3), RangeCut::Off),

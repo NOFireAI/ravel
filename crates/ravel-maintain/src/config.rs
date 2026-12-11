@@ -2357,6 +2357,20 @@ pub struct CompactorConfig {
     /// cap less the bytes already under the directory as its free figure.
     /// `None` (the default) admits against the filesystem's free bytes alone.
     pub scratch_max_bytes: Option<u64>,
+    /// A scratch root the embedding process established rather than
+    /// configured (ADR-3853, scatter default amendment): ravel-server's
+    /// default directory under the system temporary directory. When set it
+    /// names the root in place of [`Self::scratch_dir`], and `None` inside it
+    /// means no scratch directory. A unit never creates an established root,
+    /// and writes under it only once
+    /// [`crate::scratch_root::verify_established_root`] has found the
+    /// recorded directory at its path; otherwise the unit is refused with
+    /// [`crate::error::MaintainError::ScratchRootChanged`] and the refusal is
+    /// recorded on the handle for the embedding process to act on. `None`
+    /// (the default) leaves [`Self::scratch_dir`] a configured root, created
+    /// on demand.
+    pub established_scratch_root:
+        Option<std::sync::Arc<crate::scratch_root::EstablishedScratchRoot>>,
     /// The memory split target a level-1 run part closes at (ADR-3853 D2 and
     /// D4). Fixed rather than derived from host memory; it cuts the runs
     /// between the levels. Its effect on published parts, the keyed
@@ -2757,6 +2771,7 @@ impl Default for CompactorConfig {
             merge_resident_ceiling_bytes: None,
             scratch_dir: None,
             scratch_max_bytes: None,
+            established_scratch_root: None,
             rlog_run_memory_target_bytes: RLOG_RUN_MEMORY_TARGET_BYTES,
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
@@ -2806,6 +2821,21 @@ impl Default for CompactorConfig {
 }
 
 impl CompactorConfig {
+    /// The scratch root a unit starting now writes under:
+    /// [`Self::established_scratch_root`]'s current root when that is set,
+    /// otherwise [`Self::scratch_dir`] as a configured root.
+    pub(crate) fn scratch_root(&self) -> Option<crate::scratch_root::ScratchRoot> {
+        match &self.established_scratch_root {
+            Some(handle) => handle
+                .current()
+                .map(crate::scratch_root::ScratchRoot::Established),
+            None => self
+                .scratch_dir
+                .clone()
+                .map(crate::scratch_root::ScratchRoot::Configured),
+        }
+    }
+
     /// This configuration taking bucket claims as `participant`: the one way a
     /// background caller (the maintenance tick, background migrate) joins the
     /// claim protocol, so every compaction, migration and erasure rewrite it

@@ -316,6 +316,7 @@ use crate::config::{AdmissionMode, CompactorConfig, MergeCharges, MergeMemoryTra
 use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
 use crate::read::InputRecord;
 use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
+use crate::scratch_root::{EstablishedRoot, ScratchRoot};
 use ravel_cpu_gate::ReadSite;
 
 mod scatter;
@@ -1529,7 +1530,7 @@ async fn merge_catalogs_with_geometry(
                 return Ok(merged);
             }
         }
-        let Some(scratch_dir) = config.scratch_dir.as_deref() else {
+        let Some(scratch_root) = config.scratch_root() else {
             return Err(refusal);
         };
         let target = TwoLevelTarget {
@@ -1539,9 +1540,10 @@ async fn merge_catalogs_with_geometry(
             input_set_hash,
             dry_run,
             retain_bytes,
-            scratch_dir,
+            scratch_dir: scratch_root.path(),
         };
-        return two_level_merge(&target, shared, &stream_ids, width_ns, output).await;
+        return two_level_merge(&target, &scratch_root, shared, &stream_ids, width_ns, output)
+            .await;
     }
     let mut sink = PartSink {
         store,
@@ -2337,6 +2339,51 @@ static SCRATCH_LOCKS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::fs::File>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// Make `root` ready for a unit and take this process's lock on it
+/// ([`lock_scratch_dir`]), before anything is written under it. A configured
+/// root is created on demand. An established root is never created: it must
+/// still be the directory its establish step recorded, or the unit is
+/// refused with [`MaintainError::ScratchRootChanged`] ([`verify_root`]).
+async fn prepare_and_lock_scratch_root(config: &CompactorConfig, root: &ScratchRoot) -> Result<()> {
+    let root = root.clone();
+    let handle = config.established_scratch_root.clone();
+    scratch_blocking(move || {
+        match &root {
+            ScratchRoot::Configured(path) => std::fs::create_dir_all(path).map_err(|e| {
+                MaintainError::Store(StoreError::Permanent(format!(
+                    "scratch directory {}: {e}",
+                    path.display()
+                )))
+            })?,
+            ScratchRoot::Established(established) => {
+                verify_root(established, handle.as_deref())?;
+            }
+        }
+        lock_scratch_dir(root.path())
+    })
+    .await
+}
+
+/// [`verify_established_root`] for a unit: a mismatch is recorded on
+/// `handle`, so the embedding process can establish a fresh root, and
+/// returned as [`MaintainError::ScratchRootChanged`].
+///
+/// [`verify_established_root`]: crate::scratch_root::verify_established_root
+fn verify_root(
+    root: &EstablishedRoot,
+    handle: Option<&crate::scratch_root::EstablishedScratchRoot>,
+) -> Result<std::fs::File> {
+    crate::scratch_root::verify_established_root(root).map_err(|found| {
+        if let Some(handle) = handle {
+            handle.record_refusal(&root.path, &found);
+        }
+        MaintainError::ScratchRootChanged {
+            path: root.path.clone(),
+            found,
+        }
+    })
+}
+
 /// Take this process's exclusive lock on `scratch_dir` the first time a merge
 /// uses it, and while holding it remove every unit directory there, all of
 /// which a dead process left (ADR-3853 D2). Later calls return at once. A
@@ -2653,20 +2700,54 @@ struct ScratchUnit {
 }
 
 impl ScratchUnit {
+    /// Open a unit directory under `root`. Under an established root the
+    /// directory is created through a descriptor [`verify_root`] returned, so
+    /// it is created inside the verified directory or not at all, and the root
+    /// itself is never created.
     async fn open(
-        scratch_dir: &std::path::Path,
+        config: &CompactorConfig,
+        root: &ScratchRoot,
         input_set_hash: &[u8; 32],
         reservation: ScratchReservation,
     ) -> Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = scratch_dir.join(format!(
+        let name = format!(
             "{SCRATCH_UNIT_PREFIX}{}-{}-{seq}",
             hex::encode(&input_set_hash[..8]),
             std::process::id()
-        ));
-        let store =
-            scratch_blocking(move || Ok(ScratchStore::open(dir, SCRATCH_LIST_PAGE)?)).await?;
+        );
+        let dir = root.path().join(&name);
+        let established = root.established().cloned();
+        let handle = config.established_scratch_root.clone();
+        let store = scratch_blocking(move || {
+            if let Some(established) = &established {
+                let parent = verify_root(established, handle.as_deref())?;
+                match rustix::fs::mkdirat(&parent, name.as_str(), rustix::fs::Mode::RWXU) {
+                    Ok(()) => {}
+                    Err(e) if e == rustix::io::Errno::EXIST => {}
+                    // The verified directory was removed since it was opened.
+                    Err(e) if e == rustix::io::Errno::NOENT => {
+                        let found = crate::scratch_root::ScratchRootMismatch::Missing;
+                        if let Some(handle) = &handle {
+                            handle.record_refusal(&established.path, &found);
+                        }
+                        return Err(MaintainError::ScratchRootChanged {
+                            path: established.path.clone(),
+                            found,
+                        });
+                    }
+                    Err(e) => {
+                        return Err(MaintainError::Store(StoreError::Permanent(format!(
+                            "scratch unit {}: {e}",
+                            dir.display()
+                        ))));
+                    }
+                }
+            }
+            Ok(ScratchStore::open(dir, SCRATCH_LIST_PAGE)?)
+        })
+        .await?;
         Ok(ScratchUnit {
             store: Arc::new(store),
             closed: false,
@@ -2843,6 +2924,7 @@ impl ObjectStoreBackend for ScratchMeter {
 /// compaction reaches this, and it keeps every record.
 async fn two_level_merge(
     target: &TwoLevelTarget<'_>,
+    scratch_root: &ScratchRoot,
     catalogs: &Arc<[RlogInputCatalog]>,
     stream_ids: &[LogStreamId],
     width_ns: i64,
@@ -2955,24 +3037,14 @@ async fn two_level_merge(
         .iter()
         .fold(0u64, |a, c| a.saturating_add(c.object_size));
     let need = stored.saturating_mul(scratch_need_percent()).div_ceil(100);
-    let scratch_dir = target.scratch_dir.to_path_buf();
-    scratch_blocking(move || {
-        std::fs::create_dir_all(&scratch_dir).map_err(|e| {
-            MaintainError::Store(StoreError::Permanent(format!(
-                "scratch directory {}: {e}",
-                scratch_dir.display()
-            )))
-        })?;
-        lock_scratch_dir(&scratch_dir)
-    })
-    .await?;
+    prepare_and_lock_scratch_root(config, scratch_root).await?;
     let reservation =
         ScratchReservation::admit(target.scratch_dir, config.scratch_max_bytes, need).await?;
     let free = reservation.free;
     let cap = reservation.cap(config.scratch_max_bytes);
     let unit_key = reservation.unit;
 
-    let unit = ScratchUnit::open(target.scratch_dir, target.input_set_hash, reservation).await?;
+    let unit = ScratchUnit::open(config, scratch_root, target.input_set_hash, reservation).await?;
     let meter = ScratchMeter {
         scratch: scratch_backend(&unit.store),
         ledger: config.request_ledger.clone(),
@@ -21214,7 +21286,12 @@ mod tests {
                     .await
                     .expect("admit");
                 let cap = reservation.cap(Some(Self::CAP)).expect("capped");
-                let unit = ScratchUnit::open(dir, &[7u8; 32], reservation)
+                let unit = ScratchUnit::open(
+                    &CompactorConfig::default(),
+                    &ScratchRoot::Configured(dir.to_path_buf()),
+                    &[7u8; 32],
+                    reservation,
+                )
                     .await
                     .expect("open");
                 let root = unit.store.root().to_path_buf();
@@ -21272,6 +21349,213 @@ mod tests {
             assert_eq!(compaction_records(&store).await, 0);
             assert!(scratch_entries(&dir).is_empty());
             drop(holder);
+        }
+
+        /// A private directory created at `dir` and recorded the way an
+        /// embedding process's establish step records it.
+        fn establish_at(
+            dir: &std::path::Path,
+        ) -> (
+            Arc<crate::scratch_root::EstablishedScratchRoot>,
+            crate::scratch_root::EstablishedRoot,
+        ) {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("establish");
+            let meta = std::fs::symlink_metadata(dir).expect("stat");
+            let root = crate::scratch_root::EstablishedRoot {
+                path: dir.to_path_buf(),
+                identity: crate::scratch_root::ScratchRootIdentity::of(&meta),
+            };
+            let handle = Arc::new(crate::scratch_root::EstablishedScratchRoot::new(
+                root.clone(),
+            ));
+            (handle, root)
+        }
+
+        /// The two-level fixture's config over the established root `handle`,
+        /// with the scatter route on or off.
+        async fn established_config(
+            handle: &Arc<crate::scratch_root::EstablishedScratchRoot>,
+            scatter: bool,
+        ) -> CompactorConfig {
+            let probe = ProbeStore::new();
+            let keys = seed_inputs(&probe, &two_level_inputs()).await;
+            let per_input = level1_per_input(&probe, &keys).await;
+            let run_target = TWO_LEVEL_RUN_TARGET;
+            CompactorConfig {
+                established_scratch_root: Some(Arc::clone(handle)),
+                rlog_scatter_route: scatter,
+                ..two_level_config(group_ceiling(per_input, run_target, 12), run_target, None)
+            }
+        }
+
+        /// Compacts the two-level fixture under `config` and asserts the unit
+        /// was refused for the established root at `dir`, with `found`,
+        /// before any block GET or scratch write and with nothing published,
+        /// and that the refusal was recorded on `handle`.
+        async fn assert_root_refused(
+            config: &CompactorConfig,
+            handle: &crate::scratch_root::EstablishedScratchRoot,
+            dir: &std::path::Path,
+            found: impl Fn(&crate::scratch_root::ScratchRootMismatch) -> bool,
+        ) {
+            let before = crate::compaction_refused_total(
+                crate::CompactionRefusedReason::ScratchRootChanged,
+            );
+            let (outcome, run, store, _) = compact_two_level(config).await;
+            match outcome {
+                Ok(CompactionOutcome::ScratchRootChanged { path, found: got }) => {
+                    assert_eq!(path, dir);
+                    assert!(found(&got), "{got:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                crate::compaction_refused_total(
+                    crate::CompactionRefusedReason::ScratchRootChanged
+                ) > before
+            );
+            let r = &run.report;
+            assert_eq!(r.block_read.requests, 0, "{r:?}");
+            assert_eq!(r.scratch_write_bytes, 0, "{r:?}");
+            assert_eq!(compaction_records(&store).await, 0);
+            let refusal = handle.take_refusal().expect("the refusal is recorded");
+            assert_eq!(refusal.path, dir);
+            assert!(found(&refusal.found), "{refusal:?}");
+        }
+
+        /// An established root that is fine compacts the bucket through
+        /// either route, and each unit's directory is gone afterwards.
+        #[tokio::test]
+        async fn an_established_root_serves_both_routes() {
+            for scatter in [false, true] {
+                let dir = fresh_scratch(&format!("established-ok-{scatter}"));
+                let (handle, _) = establish_at(&dir);
+                let config = established_config(&handle, scatter).await;
+                let (outcome, run, store, _) = compact_two_level(&config).await;
+                assert!(
+                    matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+                    "{outcome:?}"
+                );
+                assert_eq!(run.report.scatter_rows > 0, scatter, "{:?}", run.report);
+                assert_eq!(compaction_records(&store).await, 1);
+                assert!(scratch_entries(&dir).is_empty());
+                assert_eq!(handle.take_refusal(), None);
+                std::fs::remove_dir_all(&dir).expect("cleanup");
+            }
+        }
+
+        /// An established root removed under the process refuses the unit on
+        /// either route under `scratch_root_changed`, and is not created
+        /// again: the path does not exist afterwards.
+        ///
+        /// Distinguishing: `create_dir_all` in place of the established check
+        /// recreates the directory and compacts the bucket.
+        #[tokio::test]
+        async fn a_removed_established_root_is_refused_and_not_recreated() {
+            for scatter in [false, true] {
+                let dir = fresh_scratch(&format!("established-removed-{scatter}"));
+                let (handle, _) = establish_at(&dir);
+                std::fs::remove_dir(&dir).expect("remove the root");
+                let config = established_config(&handle, scatter).await;
+                assert_root_refused(&config, &handle, &dir, |found| {
+                    *found == crate::scratch_root::ScratchRootMismatch::Missing
+                })
+                .await;
+                assert!(!dir.exists(), "the root was created again");
+            }
+        }
+
+        /// Another private directory of this user put at the root's path
+        /// refuses the unit, and nothing is written into it: no scratch lock,
+        /// no unit directory. The original stays on disk, so the replacement
+        /// cannot reuse its inode.
+        ///
+        /// Distinguishing: skipping the established check, or checking only
+        /// that the path is a private directory of this user, compacts into
+        /// the replacement.
+        #[tokio::test]
+        async fn a_replaced_established_root_is_refused_and_left_untouched() {
+            let dir = fresh_scratch("established-replaced");
+            let moved = fresh_scratch("established-replaced-original");
+            let (handle, _) = establish_at(&dir);
+            std::fs::rename(&dir, &moved).expect("move the original away");
+            let (_, replacement) = establish_at(&dir);
+            let config = established_config(&handle, true).await;
+            assert_root_refused(&config, &handle, &dir, |found| {
+                *found
+                    == crate::scratch_root::ScratchRootMismatch::Replaced {
+                        dev: replacement.identity.dev,
+                        ino: replacement.identity.ino,
+                    }
+            })
+            .await;
+            assert_eq!(
+                std::fs::read_dir(&dir).expect("list").count(),
+                0,
+                "nothing written into the replacement"
+            );
+            std::fs::remove_dir(&dir).expect("cleanup");
+            std::fs::remove_dir(&moved).expect("cleanup");
+        }
+
+        /// A symlink at the root's path to the established directory itself
+        /// refuses the unit: the check does not follow it, and nothing is
+        /// written through it.
+        ///
+        /// Distinguishing: an open that follows the symlink finds the
+        /// recorded device and inode and compacts through it.
+        #[tokio::test]
+        async fn a_symlinked_established_root_is_refused() {
+            let dir = fresh_scratch("established-symlink");
+            let target = fresh_scratch("established-symlink-target");
+            let (handle, _) = establish_at(&dir);
+            std::fs::rename(&dir, &target).expect("move the root");
+            std::os::unix::fs::symlink(&target, &dir).expect("symlink");
+            let config = established_config(&handle, true).await;
+            assert_root_refused(&config, &handle, &dir, |found| {
+                *found == crate::scratch_root::ScratchRootMismatch::Symlink
+            })
+            .await;
+            assert_eq!(std::fs::read_dir(&target).expect("list").count(), 0);
+            std::fs::remove_file(&dir).expect("cleanup");
+            std::fs::remove_dir(&target).expect("cleanup");
+        }
+
+        /// A configured scratch directory that does not exist is created on
+        /// demand, on either route, and the bucket compacts.
+        ///
+        /// Distinguishing: the established rule applied to a configured
+        /// root refuses the unit as `scratch_root_changed`.
+        #[tokio::test]
+        async fn a_missing_configured_root_is_created_on_demand() {
+            for scatter in [false, true] {
+                let dir = fresh_scratch(&format!("configured-missing-{scatter}"));
+                let probe = ProbeStore::new();
+                let keys = seed_inputs(&probe, &two_level_inputs()).await;
+                let per_input = level1_per_input(&probe, &keys).await;
+                let run_target = TWO_LEVEL_RUN_TARGET;
+                let config = CompactorConfig {
+                    rlog_scatter_route: scatter,
+                    ..two_level_config(
+                        group_ceiling(per_input, run_target, 12),
+                        run_target,
+                        Some(dir.clone()),
+                    )
+                };
+                assert!(!dir.exists());
+                let (outcome, _, store, _) = compact_two_level(&config).await;
+                assert!(
+                    matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+                    "{outcome:?}"
+                );
+                assert!(dir.is_dir());
+                assert_eq!(compaction_records(&store).await, 1);
+                std::fs::remove_dir_all(&dir).expect("cleanup");
+            }
         }
 
         /// ADR-3853 D2: a scratch volume with one byte less than 1.3 times

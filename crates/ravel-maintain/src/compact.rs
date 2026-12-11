@@ -114,6 +114,16 @@ pub enum CompactionOutcome {
     /// [`Self::GeometryUnsupported`], so buckets that do not need the
     /// two-level merge keep compacting.
     ScratchLocked { path: std::path::PathBuf },
+    /// The bucket needed scratch and the established scratch root at `path`
+    /// is no longer the directory the embedding process created: `found`
+    /// names what was there (ADR-3853, scatter default amendment). Refused
+    /// before anything is created under it and before the first block GET;
+    /// the next pass tries the bucket again, after the embedding process has
+    /// had the chance to establish a fresh root.
+    ScratchRootChanged {
+        path: std::path::PathBuf,
+        found: crate::scratch_root::ScratchRootMismatch,
+    },
     /// Built and published (or converged / abandoned): `parts` parts written,
     /// `publish` records how the record PUT resolved.
     Compacted {
@@ -263,14 +273,18 @@ pub enum CompactionRefusedReason {
     ScratchHeadroom,
     /// [`CompactionOutcome::ScratchLocked`] (ADR-3853 D2).
     ScratchLocked,
+    /// [`CompactionOutcome::ScratchRootChanged`] (ADR-3853, scatter default
+    /// amendment).
+    ScratchRootChanged,
 }
 
 impl CompactionRefusedReason {
-    pub const ALL: [CompactionRefusedReason; 4] = [
+    pub const ALL: [CompactionRefusedReason; 5] = [
         CompactionRefusedReason::Geometry,
         CompactionRefusedReason::TwoLevel,
         CompactionRefusedReason::ScratchHeadroom,
         CompactionRefusedReason::ScratchLocked,
+        CompactionRefusedReason::ScratchRootChanged,
     ];
 
     /// The `reason` label value.
@@ -280,6 +294,7 @@ impl CompactionRefusedReason {
             CompactionRefusedReason::TwoLevel => "two_level",
             CompactionRefusedReason::ScratchHeadroom => "scratch_headroom",
             CompactionRefusedReason::ScratchLocked => "scratch_locked",
+            CompactionRefusedReason::ScratchRootChanged => "scratch_root_changed",
         }
     }
 
@@ -289,6 +304,9 @@ impl CompactionRefusedReason {
             CompactionRefusedReason::TwoLevel => &COMPACTIONS_REFUSED_TWO_LEVEL,
             CompactionRefusedReason::ScratchHeadroom => &COMPACTIONS_REFUSED_SCRATCH_HEADROOM,
             CompactionRefusedReason::ScratchLocked => &COMPACTIONS_REFUSED_SCRATCH_LOCKED,
+            CompactionRefusedReason::ScratchRootChanged => {
+                &COMPACTIONS_REFUSED_SCRATCH_ROOT_CHANGED
+            }
         }
     }
 }
@@ -300,6 +318,7 @@ static COMPACTIONS_REFUSED_GEOMETRY: AtomicU64 = AtomicU64::new(0);
 static COMPACTIONS_REFUSED_TWO_LEVEL: AtomicU64 = AtomicU64::new(0);
 static COMPACTIONS_REFUSED_SCRATCH_HEADROOM: AtomicU64 = AtomicU64::new(0);
 static COMPACTIONS_REFUSED_SCRATCH_LOCKED: AtomicU64 = AtomicU64::new(0);
+static COMPACTIONS_REFUSED_SCRATCH_ROOT_CHANGED: AtomicU64 = AtomicU64::new(0);
 
 /// Compactions this process has refused for `reason` since it started.
 pub fn compaction_refused_total(reason: CompactionRefusedReason) -> u64 {
@@ -1493,7 +1512,8 @@ fn merge_end_outcome(
             | MaintainError::PartRangeWindow { .. }
             | MaintainError::PartKeySpace { .. }
             | MaintainError::ScratchHeadroom { .. }
-            | MaintainError::ScratchLocked { .. },
+            | MaintainError::ScratchLocked { .. }
+            | MaintainError::ScratchRootChanged { .. },
         ) => "refused",
         Err(_) => "failed",
         Ok(_) if cancelled => "cancelled",
@@ -2031,6 +2051,20 @@ async fn compact_bucket_scoped(
                  published (ADR-3853 D2)"
             );
             CompactionOutcome::ScratchLocked { path }
+        }
+        Err(MaintainError::ScratchRootChanged { path, found }) => {
+            count_refusal(CompactionRefusedReason::ScratchRootChanged);
+            tracing::warn!(
+                signal = ?bucket.signal,
+                shard = bucket.shard,
+                ingest_hour_bucket = bucket.ingest_hour_bucket,
+                path = %path.display(),
+                found = %found,
+                "compaction refused a bucket: the scratch directory this process \
+                 established is no longer the directory it created; nothing created \
+                 under it, fetched or published (ADR-3853)"
+            );
+            CompactionOutcome::ScratchRootChanged { path, found }
         }
         // Like a part-index refusal below: returned as an error once the claim
         // is released, and held by the scan and maintain passes.
