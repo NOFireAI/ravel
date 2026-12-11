@@ -513,6 +513,9 @@ pub fn build_compactor_config(
         // format floor, the default `migrate_family` also falls back to.
         format_floor: Some(ravel_ingest::FormatFloorPolicy::default()),
         emit_declared_stat_aggregates: scratch.declared_stat_aggregates.emits(),
+        // No `ravel-cli maintain` flag turns the scatter route on, and its
+        // cost report splits a two-level merge's levels.
+        rlog_scatter_route: false,
         ..CompactorConfig::default()
     };
     if let Some(ns) = max_flush_lifetime_ns {
@@ -991,6 +994,13 @@ async fn compact_bucket_report(
             out,
             "outcome: ScratchLocked (another process holds the scratch lock {}; \
              refused before any block was read, ADR-3853 D2)",
+            path.display()
+        )?,
+        CompactionOutcome::ScratchRootChanged { path, found } => writeln!(
+            out,
+            "outcome: ScratchRootChanged (the established scratch directory {} is no \
+             longer the directory that was created, found {found}; refused before any \
+             block was read)",
             path.display()
         )?,
         CompactionOutcome::Compacted { parts, publish } => {
@@ -1781,6 +1791,14 @@ fn emit_bucket_outcome(
             writeln!(
                 out,
                 "shard={shard} hour={hour} outcome=ScratchLocked path={}",
+                path.display()
+            )?;
+        }
+        Ok(CompactionOutcome::ScratchRootChanged { path, found }) => {
+            report.geometry_unsupported += 1;
+            writeln!(
+                out,
+                "shard={shard} hour={hour} outcome=ScratchRootChanged path={} found={found}",
                 path.display()
             )?;
         }
@@ -4428,6 +4446,10 @@ mod tests {
             ..ScratchOptions::default()
         });
         assert_eq!(set.rlog_run_block_target_records, 8192);
+        assert!(
+            !set.rlog_scatter_route,
+            "ravel-cli keeps the scatter route off with a scratch directory"
+        );
         let unset = build(&ScratchOptions::default());
         assert_eq!(
             unset.rlog_run_block_target_records,

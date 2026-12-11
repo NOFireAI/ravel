@@ -6614,9 +6614,14 @@ fn render_maintain_safety_family(
              bucket's two-level merge does not fit its unit's memory ceiling. \
              reason=\"scratch_headroom\": the scratch directory has less free than the two-level \
              merge needs, or a scratch write ran out of space. reason=\"scratch_locked\": another \
-             process holds the scratch directory's lock. Nothing is published, the claim is \
-             released and the L0 inputs stay live; the server's in-memory maintain memo stops \
-             retrying the bucket until restart. A warn log line names the bucket.",
+             process holds the scratch directory's lock. reason=\"scratch_root_changed\": the \
+             default scratch directory this process established is no longer the directory it \
+             created (removed, replaced, a symlink, or opened to other users); nothing is \
+             created under it, and the process establishes a fresh one before its next pass, \
+             which retries the bucket. Nothing is published, the claim is released and the L0 \
+             inputs stay live; except for scratch_root_changed and a scratch_headroom refusal \
+             caused only by this process's other merges, the server's in-memory maintain memo \
+             stops retrying the bucket until restart. A warn log line names the bucket.",
             ravel_maintain::rlog::MAX_CURSOR_DECODE_AMPLIFICATION,
             ravel_maintain::rlog::MIN_GEOMETRY_PREDICTED_DECODED_ROWS
         ),
@@ -16854,6 +16859,10 @@ mod tests {
                 (ravel_maintain::CompactionRefusedReason::TwoLevel, 33),
                 (ravel_maintain::CompactionRefusedReason::ScratchHeadroom, 34),
                 (ravel_maintain::CompactionRefusedReason::ScratchLocked, 35),
+                (
+                    ravel_maintain::CompactionRefusedReason::ScratchRootChanged,
+                    39,
+                ),
             ],
             compaction_deadline_abandoned: vec![
                 (
@@ -17048,6 +17057,7 @@ mod tests {
             ("two_level", 33),
             ("scratch_headroom", 34),
             ("scratch_locked", 35),
+            ("scratch_root_changed", 39),
         ] {
             let sample = format!(
                 "ravel_maintain_compaction_refused_total{{mode=\"maintain\",reason=\"{reason}\"}} \

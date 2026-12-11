@@ -60,7 +60,8 @@ pub struct ScanReport {
     /// ([`CompactionOutcome::GeometryUnsupported`], ADR-3853 D0), including a
     /// two-level merge's refusal ([`CompactionOutcome::TwoLevelUnsupported`],
     /// [`CompactionOutcome::ScratchHeadroom`],
-    /// [`CompactionOutcome::ScratchLocked`]) and a refusal for the part-index
+    /// [`CompactionOutcome::ScratchLocked`],
+    /// [`CompactionOutcome::ScratchRootChanged`]) and a refusal for the part-index
     /// windows ([`MaintainError::is_part_index_refusal`]). Later hours still compact; the
     /// cursor stops before the first refused hour, so a build that can merge
     /// it revisits it.
@@ -167,7 +168,8 @@ pub async fn scan_and_compact(
             CompactionOutcome::GeometryUnsupported { .. }
             | CompactionOutcome::TwoLevelUnsupported { .. }
             | CompactionOutcome::ScratchHeadroom { .. }
-            | CompactionOutcome::ScratchLocked { .. } => {
+            | CompactionOutcome::ScratchLocked { .. }
+            | CompactionOutcome::ScratchRootChanged { .. } => {
                 report.geometry_unsupported += 1;
                 first_held.get_or_insert(hour);
             }
@@ -236,7 +238,8 @@ pub struct MaintainReport {
     /// ([`CompactionOutcome::GeometryUnsupported`], ADR-3853 D0), including a
     /// two-level merge's refusal ([`CompactionOutcome::TwoLevelUnsupported`],
     /// [`CompactionOutcome::ScratchHeadroom`],
-    /// [`CompactionOutcome::ScratchLocked`]), and a refusal for the part-index
+    /// [`CompactionOutcome::ScratchLocked`],
+    /// [`CompactionOutcome::ScratchRootChanged`]), and a refusal for the part-index
     /// windows ([`MaintainError::is_part_index_refusal`]). Not counted for a
     /// bucket the [`MaintainMemo`] already holds as refused.
     pub geometry_unsupported: usize,
@@ -2068,6 +2071,10 @@ fn classify_terminal(
                     CompactionOutcome::HeldOutOfWindow { .. }
                     | CompactionOutcome::HeldUnknownSection { .. },
                 ) => None,
+                // Refused because the established scratch root changed: the
+                // embedding process establishes a fresh one before its next
+                // pass, so the next tick tries again.
+                Some(CompactionOutcome::ScratchRootChanged { .. }) => None,
                 // Refused only because this process's other two-level merges
                 // hold their share of the scratch (ADR-3853 D2): the volume
                 // alone has room, and it is free again once they end, so the
@@ -2340,7 +2347,8 @@ pub async fn scan_and_maintain_with_memo(
                     CompactionOutcome::GeometryUnsupported { .. }
                     | CompactionOutcome::TwoLevelUnsupported { .. }
                     | CompactionOutcome::ScratchHeadroom { .. }
-                    | CompactionOutcome::ScratchLocked { .. },
+                    | CompactionOutcome::ScratchLocked { .. }
+                    | CompactionOutcome::ScratchRootChanged { .. },
                 )) => report.geometry_unsupported += 1,
                 Some(ClaimedCompaction::Ran(CompactionOutcome::BelowMinInputs { count })) => {
                     report.already_done += 1;
@@ -2543,6 +2551,21 @@ mod scratch_headroom_memo_tests {
             classify_terminal(&live, &headroom(100, 500, 0)),
             Some(TerminalState::GeometryUnsupported),
             "a scratch write ran out of space with room on the figures"
+        );
+    }
+
+    /// A refusal for a changed established scratch root is not memoized: the
+    /// embedding process establishes a fresh root before its next pass, which
+    /// tries the bucket again.
+    #[test]
+    fn a_changed_scratch_root_refusal_is_retried_next_tick() {
+        let changed = Some(CompactionOutcome::ScratchRootChanged {
+            path: std::path::PathBuf::from("/tmp/scratch"),
+            found: crate::scratch_root::ScratchRootMismatch::Missing,
+        });
+        assert_eq!(
+            classify_terminal(&RetentionOutcome::NotExpired, &changed),
+            None
         );
     }
 }
