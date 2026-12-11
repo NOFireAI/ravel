@@ -3610,15 +3610,55 @@ mod tests {
             clock: Arc<TestClock>,
             phase_hook: Option<PhaseHook>,
         ) -> Self {
+            Self::spawn_configured(
+                config,
+                store,
+                clock,
+                Uuid::new_v4(),
+                Arc::new(ravel_commit::rng::SystemRng),
+                |ctx| {
+                    if let Some(hook) = phase_hook {
+                        let _ = ctx.phase_hook.set(hook);
+                    }
+                },
+            )
+        }
+
+        /// A harness whose writer id and random draws are fixed, so two runs
+        /// of the same writes publish the same bytes, with `configure` run on
+        /// the flush context before the actor starts.
+        fn spawn_seeded(
+            config: IngestConfig,
+            store: Arc<dyn ObjectStoreBackend>,
+            configure: impl FnOnce(&LogFlushCtx),
+        ) -> Self {
+            Self::spawn_configured(
+                config,
+                store,
+                TestClock::new(BASE_NS),
+                Uuid::from_u128(0x5eed),
+                Arc::new(ravel_commit::rng::SeededRng::new(7)),
+                configure,
+            )
+        }
+
+        fn spawn_configured(
+            config: IngestConfig,
+            store: Arc<dyn ObjectStoreBackend>,
+            clock: Arc<TestClock>,
+            writer_id: Uuid,
+            rng: Arc<dyn RngSource>,
+            configure: impl FnOnce(&LogFlushCtx),
+        ) -> Self {
             let metrics = Arc::new(LogIngestMetrics::default());
             let (tx, rx) = mpsc::channel(64);
             let actor = LogShardActor::new(
                 0,
-                Uuid::new_v4(),
+                writer_id,
                 7,
                 Arc::clone(&store),
                 clock.clone(),
-                Arc::new(ravel_commit::rng::SystemRng),
+                rng,
                 config,
                 Arc::clone(&metrics),
                 rx,
@@ -3632,9 +3672,7 @@ mod tests {
                 #[cfg(feature = "stage-timing")]
                 Arc::new(LogStageTimings::new()),
             );
-            if let Some(hook) = phase_hook {
-                let _ = actor.ctx.phase_hook.set(hook);
-            }
+            configure(&actor.ctx);
             let task = tokio::spawn(actor.run());
             Harness {
                 tx,
@@ -7891,6 +7929,273 @@ mod tests {
                 ("total", 1),
             ]
         );
+    }
+
+    // ---- #3853: a row flush hands the writer its rows in the writer's order ----
+
+    fn order_tenant() -> TenantId {
+        TenantId::new("row-order")
+    }
+
+    /// A format-version-3 tenant config declaring `n` (I64), `flag` (BOOL)
+    /// and `k` (STR), and with `clustering` a clustering key on `k`.
+    async fn put_order_layout(store: &dyn ObjectStoreBackend, clustering: bool) {
+        use prost::Message;
+        use ravel_proto::sys::v1::{
+            BloomScope, ClusteringBucketWidth, ClusteringKeyConfig, TenantConfigRecord,
+            TenantLifecycleState, TypedAttrColumn, TypedAttrColumnConfig, TypedAttrColumnType,
+        };
+        let tenant_hash = order_tenant().hash();
+        let column = |key: &str, ty: TypedAttrColumnType| TypedAttrColumn {
+            key: key.to_string(),
+            r#type: ty as i32,
+            key_index: false,
+        };
+        let rec = TenantConfigRecord {
+            format_version: 3,
+            tenant_hash: tenant_hash.0.to_vec(),
+            lifecycle_state: TenantLifecycleState::Active as i32,
+            typed_attr_columns: Some(TypedAttrColumnConfig {
+                columns: vec![
+                    column("n", TypedAttrColumnType::I64),
+                    column("flag", TypedAttrColumnType::Bool),
+                    column("k", TypedAttrColumnType::Str),
+                ],
+            }),
+            clustering_key: clustering.then(|| ClusteringKeyConfig {
+                columns: vec!["k".to_string()],
+                bucket_width: ClusteringBucketWidth::SixHours as i32,
+                generation: 3,
+            }),
+            bloom_scope: BloomScope::All as i32,
+            created_unix_ns: 1,
+            updated_unix_ns: 1,
+            ..Default::default()
+        };
+        store
+            .put(
+                &ravel_catalog::config_key(&tenant_hash),
+                rec.encode_to_vec().into(),
+                ravel_object_store::PutOptions::default(),
+            )
+            .await
+            .expect("put config record");
+    }
+
+    /// What one row flush published, and the bodies of the rows its encode
+    /// pushed into the writer, in the order pushed.
+    struct OrderedFlush {
+        object: Vec<u8>,
+        commit: Vec<u8>,
+        pushed_bodies: Vec<String>,
+    }
+
+    /// One strict write of `records` through the real flush of a seeded
+    /// harness, under the layout [`put_order_layout`] writes, with the row
+    /// order forced to `order` when set.
+    async fn flush_in_order(
+        records: Vec<NormalizedLogRecord>,
+        clustering: bool,
+        order: Option<FlushRowOrder>,
+    ) -> OrderedFlush {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        put_order_layout(store.as_ref(), clustering).await;
+        let pushed: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&pushed);
+        let h = Harness::spawn_seeded(flush_on_first(), Arc::clone(&store), move |ctx| {
+            if let Some(order) = order {
+                let _ = ctx.row_order_override.set(order);
+            }
+            let _ = ctx
+                .pushed_batch_hook
+                .set(Arc::new(move |batch: &ColumnarLogBatch| {
+                    let mut seen = seen.lock().expect("hook lock");
+                    for row in 0..batch.num_rows {
+                        seen.push(String::from_utf8_lossy(batch.body.get(row)).into_owned());
+                    }
+                }));
+        });
+        let tenant = order_tenant();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        h.tx.send(LogShardMsg::Write {
+            arrival: false,
+            tenant: tenant.clone(),
+            records: records.into(),
+            ack: Some(ack_tx),
+            charge: None,
+        })
+        .await
+        .expect("send write");
+        let token = ack_rx
+            .await
+            .expect("ack sender not dropped")
+            .expect("strict write commits");
+        let commit_key = keys::commit_key_for_token(&tenant.hash(), Signal::Logs, &token)
+            .expect("commit key");
+        let commit = store
+            .get(&commit_key, GetRange::Full)
+            .await
+            .expect("get commit record")
+            .data
+            .to_vec();
+        let object_key = record::decode(&commit)
+            .expect("decode commit record")
+            .object_key;
+        let object = store
+            .get(&object_key, GetRange::Full)
+            .await
+            .expect("get data object")
+            .data
+            .to_vec();
+        h.shutdown().await;
+        let pushed_bodies = std::mem::take(&mut *pushed.lock().expect("hook lock"));
+        OrderedFlush {
+            object,
+            commit,
+            pushed_bodies,
+        }
+    }
+
+    /// The bodies of `records` in the writer's unclustered order, computed
+    /// independently of the flush: a stable sort by stream id, then
+    /// timestamp.
+    fn writer_order_bodies(records: &[NormalizedLogRecord]) -> Vec<String> {
+        let mut sorted: Vec<&NormalizedLogRecord> = records.iter().collect();
+        sorted.sort_by(|a, b| a.stream_id.cmp(&b.stream_id).then(a.ts_ns.cmp(&b.ts_ns)));
+        sorted.into_iter().map(|r| r.body.clone()).collect()
+    }
+
+    fn arrival_bodies(records: &[NormalizedLogRecord]) -> Vec<String> {
+        records.iter().map(|r| r.body.clone()).collect()
+    }
+
+    /// Attribute names from a small set, so names repeat within a record and
+    /// one name takes several types across and within records; values from
+    /// few choices, with `0.0`, `-0.0` and NaN, and nested lists and maps.
+    fn order_attr_strategy() -> impl Strategy<Value = (String, AttrValue)> {
+        let leaf = prop_oneof![
+            (-3i64..3).prop_map(AttrValue::I64),
+            any::<bool>().prop_map(AttrValue::Bool),
+            prop_oneof![Just("eu"), Just("us")].prop_map(|s| AttrValue::Str(s.to_string())),
+            prop_oneof![Just(0.0), Just(-0.0), Just(f64::NAN), Just(1.5)].prop_map(AttrValue::F64),
+            proptest::collection::vec(0u8..3, 0..3).prop_map(AttrValue::Bytes),
+        ];
+        let value = leaf.prop_recursive(2, 8, 3, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..3).prop_map(AttrValue::List),
+                proptest::collection::vec(
+                    (prop_oneof![Just("a"), Just("b")].prop_map(String::from), inner),
+                    0..3
+                )
+                .prop_map(AttrValue::Map),
+            ]
+        });
+        (
+            prop_oneof![Just("n"), Just("flag"), Just("k"), Just("x")].prop_map(String::from),
+            value,
+        )
+    }
+
+    /// One of three streams, one of four timestamps (so a stream holds equal
+    /// timestamps), a severity, a trace id or none, and up to five attributes
+    /// (so any name can be absent on a row).
+    type OrderRow = (usize, i64, u8, bool, Vec<(String, AttrValue)>);
+
+    fn order_row_strategy() -> impl Strategy<Value = OrderRow> {
+        (
+            0usize..3,
+            0i64..4,
+            any::<u8>(),
+            any::<bool>(),
+            proptest::collection::vec(order_attr_strategy(), 0..5),
+        )
+    }
+
+    /// Records from generated rows, each body naming its arrival position so
+    /// two rows never encode alike and a reordered tie changes the object.
+    fn order_records(rows: Vec<OrderRow>) -> Vec<NormalizedLogRecord> {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, (stream, ts, severity, traced, attrs))| {
+                let service = ["api", "db", "web"][stream];
+                let mut rec = norm_record(
+                    &[("service.name", service)],
+                    "scope",
+                    BASE_NS + ts,
+                    &format!("row {i}"),
+                );
+                rec.severity_num = severity;
+                rec.trace_id = traced.then_some([i as u8; 16]);
+                rec.attrs = attrs;
+                rec
+            })
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
+
+        /// #3853: a flush without a clustering key pushes its rows in the
+        /// writer's order (by stream id, then timestamp, ties in arrival
+        /// order), and publishes the object and commit record, declared-column
+        /// stamps included, that the same flush in arrival order publishes,
+        /// byte for byte.
+        #[test]
+        fn a_writer_ordered_row_flush_publishes_the_arrival_ordered_bytes(
+            rows in proptest::collection::vec(order_row_strategy(), 1..48)
+        ) {
+            let records = order_records(rows);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let (arrival, writer) = runtime.block_on(async {
+                let arrival =
+                    flush_in_order(records.clone(), false, Some(FlushRowOrder::Arrival)).await;
+                let writer = flush_in_order(records.clone(), false, None).await;
+                (arrival, writer)
+            });
+            prop_assert_eq!(&arrival.pushed_bodies, &arrival_bodies(&records));
+            prop_assert_eq!(&writer.pushed_bodies, &writer_order_bodies(&records));
+            prop_assert!(writer.object == arrival.object, "the objects differ");
+            prop_assert!(writer.commit == arrival.commit, "the commit records differ");
+            let commit = record::decode(&writer.commit).expect("decode commit record");
+            let stamps = ravel_commit::declared_stats::read_commit_record(&commit);
+            prop_assert!(stamps.column("n").is_some(), "n is stamped");
+            prop_assert!(stamps.column("flag").is_some(), "flag is stamped");
+        }
+    }
+
+    /// #3853: under a clustering key the flush leaves its rows in arrival
+    /// order, which here is neither the clustered nor the unclustered order.
+    #[tokio::test]
+    async fn a_clustered_row_flush_hands_the_writer_its_rows_in_arrival_order() {
+        assert_eq!(
+            FlushRowOrder::for_descriptor(Some(&region_sort_descriptor())),
+            FlushRowOrder::Arrival
+        );
+        assert_eq!(FlushRowOrder::for_descriptor(None), FlushRowOrder::Writer);
+        let records: Vec<NormalizedLogRecord> = (0..24)
+            .map(|i: i64| {
+                let service = ["api", "db"][(i % 2) as usize];
+                let mut rec = norm_record(
+                    &[("service.name", service)],
+                    "scope",
+                    BASE_NS + (24 - i) / 3,
+                    &format!("row {i}"),
+                );
+                rec.attrs = vec![(
+                    "k".to_string(),
+                    AttrValue::Str(["us", "eu", "ap"][(i % 3) as usize].to_string()),
+                )];
+                rec
+            })
+            .collect();
+        assert_ne!(arrival_bodies(&records), writer_order_bodies(&records));
+        let clustered = flush_in_order(records.clone(), true, None).await;
+        assert_eq!(clustered.pushed_bodies, arrival_bodies(&records));
+        let forced = flush_in_order(records, true, Some(FlushRowOrder::Arrival)).await;
+        assert!(clustered.object == forced.object, "the objects differ");
     }
 }
 
