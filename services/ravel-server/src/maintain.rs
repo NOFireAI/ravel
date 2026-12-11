@@ -1509,11 +1509,12 @@ pub struct MaintenanceTaskConfig {
     /// `--dry-run` sets it.
     pub compactor: CompactorConfig,
     /// The default scratch directory `main` established
-    /// ([`crate::maintain_scratch::establish_maintain_scratch`]), whose root
+    /// ([`crate::maintain_scratch::establish_startup_scratch`]), whose root
     /// is [`compactor`](Self::compactor)'s established scratch root. The
     /// maintenance loop calls its
-    /// [`recover`](crate::maintain_scratch::DefaultScratch::recover) before
-    /// each pass. `None` with a configured directory or none.
+    /// [`recover`](crate::maintain_scratch::DefaultScratch::recover) on the
+    /// blocking pool before each pass. `None` with a configured directory or
+    /// none.
     pub default_scratch: Option<Arc<crate::maintain_scratch::DefaultScratch>>,
     /// Validated per-tenant retention windows (ADR-0019). `RetentionConfig`'s
     /// default is "no retention", so with no `--retention-*` flags this task
@@ -2182,9 +2183,10 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
 
                     // A unit of the last pass that found the default scratch
                     // directory changed refused itself; this pass gets a fresh
-                    // one (at most one per pass).
+                    // one (at most one per pass), established on the blocking
+                    // pool.
                     if let Some(scratch) = &default_scratch {
-                        scratch.recover(&crate::maintain_scratch::ScratchHost::system());
+                        crate::maintain_scratch::recover_off_worker(Arc::clone(scratch)).await;
                     }
 
                     // Latest live set from the heartbeat task (fail-open: the

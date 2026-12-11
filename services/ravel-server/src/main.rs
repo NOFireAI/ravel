@@ -436,9 +436,9 @@ async fn main() -> anyhow::Result<()> {
     let mut compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
     // Held until main returns, and by the maintenance loop, which recovers it
     // before each pass: the default scratch directory's owner lock is what
-    // keeps another process's startup sweep from removing it.
-    // A process that does not run the maintenance loop resolves no
-    // directory, so this creates and sweeps nothing there.
+    // keeps another process's startup sweep from removing it. A process that
+    // does not run the maintenance loop resolves no directory, so this
+    // creates and sweeps nothing there.
     let default_scratch = ravel_server::maintain_scratch::establish_startup_scratch(
         &cli,
         &mut compactor,
@@ -1461,7 +1461,7 @@ mod tests {
     /// and nowhere else; and the maintain tasks' compactor is the one
     /// `resolve_compactor_config` built, which carries the same flag (startup
     /// changes only its scratch fields, through
-    /// `establish_maintain_scratch`). The field's type accepts a literal
+    /// `establish_startup_scratch`). The field's type accepts a literal
     /// `true` just as well, so this is asserted over the source, as above. Whitespace is stripped so the
     /// needles survive rustfmt's line breaks.
     #[test]

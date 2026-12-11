@@ -191,6 +191,36 @@ impl DefaultScratch {
     }
 }
 
+/// [`DefaultScratch::recover`] for this host, run on tokio's blocking pool so
+/// its mkdir, open, lock and statvfs calls and its retry pause never stall an
+/// async worker. The caller's tracing dispatcher goes with it, so the
+/// warning reaches the caller's subscriber. Awaiting it before a pass keeps
+/// the at-most-one-directory-per-pass rule. A panic in `recover` resumes in
+/// the caller, as it would have inline.
+pub async fn recover_off_worker(scratch: Arc<DefaultScratch>) -> Option<ScratchRecovery> {
+    recover_on_blocking_pool(scratch, ScratchHost::system).await
+}
+
+/// [`recover_off_worker`] with the host `host` builds.
+async fn recover_on_blocking_pool(
+    scratch: Arc<DefaultScratch>,
+    host: fn() -> ScratchHost<'static>,
+) -> Option<ScratchRecovery> {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let job = move || tracing::dispatcher::with_default(&dispatch, || scratch.recover(&host()));
+    match tokio::task::spawn_blocking(job).await {
+        Ok(recovery) => recovery,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "maintenance: the default scratch directory check before this pass did not run"
+            );
+            None
+        }
+    }
+}
+
 /// Why a sweep left a matching sibling in place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
@@ -1267,6 +1297,138 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(scratch.recover(&host), None, "one refusal, one recovery");
+    }
+
+    /// The startup step follows `Cli::runs_maintenance`: the default mode,
+    /// `--mode all` and `--mode maintain` establish the default directory
+    /// under the temporary directory, sweep the stale sibling there and log
+    /// the one `scratch directory resolved` line naming it; `all
+    /// --disable-maintenance`, `query` and `gateway` establish none, leave the
+    /// sibling and log nothing.
+    ///
+    /// Distinguishing: a resolver gated on the mode not being `query`
+    /// establishes one in `gateway`; one gated on `maintain` or `all` alone
+    /// establishes one under `--disable-maintenance`; one gated on `maintain`
+    /// alone establishes none in the default mode.
+    #[test]
+    fn startup_establishes_the_default_only_where_the_maintenance_loop_runs() {
+        use clap::Parser;
+        for (args, establishes) in [
+            (&[][..], true),
+            (&["--mode", "all"][..], true),
+            (&["--mode", "maintain"][..], true),
+            (&["--mode", "all", "--disable-maintenance"][..], false),
+            (&["--mode", "query"][..], false),
+            (&["--mode", "gateway"][..], false),
+        ] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let stale = stale_sibling(
+                root.path(),
+                &file_name(&named(root.path(), 4_000_000_009, 1)),
+            );
+            let mut argv = vec!["ravel-server"];
+            argv.extend_from_slice(args);
+            let cli = crate::config::Cli::try_parse_from(argv).expect("flags parse");
+            let mut compactor = ravel_maintain::CompactorConfig::default();
+            let bytes = available(10_000_000);
+            let suffix = counting();
+            let host = host(&bytes, &suffix);
+            let (out, log) =
+                capture(|| establish_startup_scratch(&cli, &mut compactor, root.path(), &host));
+            let held = out.expect("startup goes on");
+            let resolved_lines: Vec<_> = log
+                .lines("INFO")
+                .into_iter()
+                .filter(|line| line.contains("scratch directory resolved"))
+                .collect();
+            if establishes {
+                let held = held.unwrap_or_else(|| panic!("{args:?}: established"));
+                let dir = held.path().expect("a directory");
+                assert_eq!(dir.parent(), Some(root.path()), "{args:?}");
+                assert_eq!(compactor.scratch_dir.as_deref(), Some(dir.as_path()));
+                assert_eq!(resolved_lines.len(), 1, "{args:?}: {resolved_lines:?}");
+                assert_eq!(field(&resolved_lines[0], "dir"), dir.display().to_string());
+                assert!(!stale.exists(), "{args:?}: the sweep ran");
+            } else {
+                assert!(held.is_none(), "{args:?}");
+                assert_eq!(compactor.scratch_dir, None, "{args:?}");
+                assert!(log.lines("").is_empty(), "{args:?}: {:?}", log.lines(""));
+                let entries: Vec<_> = std::fs::read_dir(root.path())
+                    .expect("read root")
+                    .map(|e| e.expect("entry").path())
+                    .collect();
+                assert_eq!(entries, vec![stale.clone()], "{args:?}");
+                assert!(stale.join(OWNER_LOCK_FILE).exists(), "{args:?}");
+            }
+        }
+    }
+
+    /// The thread the last [`recording_host`] read the available bytes on.
+    static RECOVER_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+    fn recording_available(_: &Path) -> std::io::Result<u64> {
+        *RECOVER_THREAD.lock().expect("thread lock") = Some(std::thread::current().id());
+        Ok(1 << 30)
+    }
+
+    /// A host like [`host`] whose available-bytes read records its thread.
+    fn recording_host() -> ScratchHost<'static> {
+        ScratchHost {
+            pid: PID,
+            uid: own_uid(),
+            pid_alive: &nobody_alive,
+            available_bytes: &recording_available,
+            suffix: &random_suffix,
+        }
+    }
+
+    /// The maintenance loop's recovery runs on the blocking pool, not on the
+    /// async worker that awaits it, and its warning still reaches the
+    /// awaiting task's subscriber. It keeps `recover`'s rule: one refusal,
+    /// one fresh directory, and a second call does nothing.
+    ///
+    /// Distinguishing: calling `scratch.recover(&host())` inline on the
+    /// worker records the test's own thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_loop_recovers_on_the_blocking_pool() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (out, compactor, _) = establish(default_in(root.path()), None, &available(1 << 30));
+        let scratch = out.expect("startup").expect("established");
+        let old = scratch.path().expect("a directory");
+        let handle = compactor
+            .established_scratch_root
+            .clone()
+            .expect("established root");
+        std::fs::remove_dir_all(&old).expect("remove the directory");
+        handle.record_refusal(&old, &ravel_maintain::ScratchRootMismatch::Missing);
+
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let recovered = recover_on_blocking_pool(Arc::clone(&scratch), recording_host).await;
+        drop(guard);
+
+        let Some(ScratchRecovery::Reestablished { previous, dir, .. }) = recovered else {
+            panic!("{recovered:?}");
+        };
+        assert_eq!(previous, old);
+        assert_eq!(scratch.path(), Some(dir));
+        let ran_on = RECOVER_THREAD
+            .lock()
+            .expect("thread lock")
+            .expect("recorded");
+        assert_ne!(ran_on, std::thread::current().id(), "ran on the worker");
+        assert_eq!(log.lines("WARN").len(), 1, "{:?}", log.lines("WARN"));
+        assert_eq!(
+            recover_on_blocking_pool(scratch, recording_host).await,
+            None,
+            "one refusal, one recovery"
+        );
     }
 
     /// When no fresh directory can be established after a refusal, the

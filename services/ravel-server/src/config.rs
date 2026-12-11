@@ -12103,8 +12103,8 @@ pub mod limits {
 pub enum MaintainScratchDirSource {
     /// `--maintain-scratch-dir`.
     Configured,
-    /// [`default_maintain_scratch_dir`], `--mode maintain` without either
-    /// scratch directory flag.
+    /// [`default_maintain_scratch_dir`], a process that runs the maintenance
+    /// loop without either scratch directory flag.
     Default,
 }
 
@@ -12118,7 +12118,7 @@ impl MaintainScratchDirSource {
     }
 }
 
-/// A scratch directory name a maintain process with no
+/// A scratch directory name a process that runs the maintenance loop with no
 /// `--maintain-scratch-dir` tries: `ravel-maintain-scratch-<pid>-<suffix>`
 /// under `temp_dir`, the suffix `suffix` in 16 lowercase hex digits. The
 /// suffix, random in production, keeps another local user from creating the
@@ -19736,8 +19736,8 @@ mod tests {
     /// `--no-maintain-rlog-scatter` turns the scatter route off, and the later
     /// of it and `--maintain-rlog-scatter` wins. The route flags leave the
     /// scratch directory alone, and an explicit `--maintain-rlog-scatter`
-    /// with no directory to use (outside `--mode maintain`, without
-    /// `--maintain-scratch-dir`) is refused at startup.
+    /// with no directory to use (`--no-maintain-scratch-dir`) is refused at
+    /// startup.
     #[test]
     fn the_later_of_the_scatter_route_flags_wins() {
         let route = |args: &[&str]| {
