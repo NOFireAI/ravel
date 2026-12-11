@@ -900,7 +900,12 @@ fn hits(polls: &[ClimbPoll]) -> Vec<u64> {
 /// and its hit counter by the resolve's commit-record cache hits.
 fn assert_counters_match_gets(polls: &[ClimbPoll], label: &str) {
     for (i, p) in polls.iter().enumerate() {
-        assert_eq!(p.counters.misses, p.commit_gets, "{label} poll {}: misses", i + 1);
+        assert_eq!(
+            p.counters.misses,
+            p.commit_gets,
+            "{label} poll {}: misses",
+            i + 1
+        );
         assert_eq!(p.counters.hits, p.hits, "{label} poll {}: hits", i + 1);
     }
 }
@@ -1043,7 +1048,11 @@ async fn unfolded_poll_with_the_process_budget_below_the_tail() {
     .await;
     assert_eq!(commit_gets(&polls), vec![300, 0, 50, 50, 50]);
     assert_counters_match_gets(&polls, "below-tail-at-the-floor");
-    assert_eq!(evictions(&polls), vec![(0, 0); 5], "the floor holds the tail");
+    assert_eq!(
+        evictions(&polls),
+        vec![(0, 0); 5],
+        "the floor holds the tail"
+    );
 }
 
 /// A `ts` bound does not shrink the unfolded records a poll resolves, and a

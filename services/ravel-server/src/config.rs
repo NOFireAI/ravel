@@ -12615,7 +12615,10 @@ mod tests {
             "Startup refuses `0`".to_owned(),
             "in `--mode gateway`".to_owned(),
         ] {
-            assert!(help.contains(&needle), "long help must state {needle:?}: {help}");
+            assert!(
+                help.contains(&needle),
+                "long help must state {needle:?}: {help}"
+            );
         }
     }
 
@@ -12729,7 +12732,10 @@ mod tests {
             message.contains("catalog_record_cache_max_bytes (700000000)"),
             "{message}"
         );
-        assert!(message.contains("--catalog-record-cache-max-bytes"), "{message}");
+        assert!(
+            message.contains("--catalog-record-cache-max-bytes"),
+            "{message}"
+        );
     }
 
     /// Startup refuses the process-wide flag at `0`, beside `--disable-cache`
@@ -12743,11 +12749,20 @@ mod tests {
                 "--catalog-record-cache-max-bytes '0'",
             ),
             (
-                vec!["--catalog-record-cache-max-bytes", "100000000", "--disable-cache"],
+                vec![
+                    "--catalog-record-cache-max-bytes",
+                    "100000000",
+                    "--disable-cache",
+                ],
                 "--catalog-record-cache-max-bytes was set with --disable-cache",
             ),
             (
-                vec!["--mode", "gateway", "--catalog-record-cache-max-bytes", "100000000"],
+                vec![
+                    "--mode",
+                    "gateway",
+                    "--catalog-record-cache-max-bytes",
+                    "100000000",
+                ],
                 "--catalog-record-cache-max-bytes was set with --mode gateway",
             ),
         ] {

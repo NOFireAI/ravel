@@ -411,9 +411,8 @@ pub fn build_catalog_for_server(
                 .floor_bytes_per_cache
                 .saturating_mul(ravel_catalog::RECORD_CACHES_PER_TENANT),
             record_cache_tenant_floors_held = budget.tenant_floors_held(),
-            record_cache_per_tenant_ceiling_bytes = budget
-                .per_tenant_ceiling
-                .then_some(per_tenant_bound_bytes),
+            record_cache_per_tenant_ceiling_bytes =
+                budget.per_tenant_ceiling.then_some(per_tenant_bound_bytes),
             cache_capacity_per_tenant = budget
                 .per_tenant_ceiling
                 .then_some(sizing.cache_capacity_per_tenant),

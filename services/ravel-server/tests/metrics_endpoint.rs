@@ -746,7 +746,11 @@ async fn metrics_render_the_record_cache_counter_families() {
             body.lines()
                 .filter(|l| l.starts_with(&format!("{family}{{")))
                 .count(),
-            if family.ends_with("evictions_total") { 4 } else { 2 },
+            if family.ends_with("evictions_total") {
+                4
+            } else {
+                2
+            },
             "{family} sample count"
         );
     }

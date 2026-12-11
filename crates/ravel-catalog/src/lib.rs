@@ -75,9 +75,8 @@ pub use config::{
     MAX_CACHE_CAPACITY_PER_TENANT, MAX_RECORD_CACHE_BYTES_PER_TENANT, MAX_RESOLVE_GET_CONCURRENCY,
     MIN_RECORD_CACHE_PROCESS_BYTES, RECORD_CACHE_ENTRY_BYTES, RECORD_CACHE_FLOOR_BYTES_PER_CACHE,
     RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT, RECORD_CACHE_PROCESS_MEMORY_PERCENT,
-    RECORD_CACHES_PER_TENANT, RecordCacheBudget,
-    derive_cache_capacity_per_tenant, derive_cache_capacity_per_tenant_within,
-    derive_record_cache_process_max_bytes,
+    RECORD_CACHES_PER_TENANT, RecordCacheBudget, derive_cache_capacity_per_tenant,
+    derive_cache_capacity_per_tenant_within, derive_record_cache_process_max_bytes,
 };
 pub use covering_postings::{LoadPostingsError, LoadedCoveringPostings, load_covering_postings};
 pub use declared_stats::{

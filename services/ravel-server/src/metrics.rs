@@ -3461,7 +3461,10 @@ fn render_catalog_family(out: &mut String, mode: Mode, snapshot: &CatalogCounter
         );
     }
     let record_cache_counters = [
-        (RecordCacheKind::Commit, snapshot.commit_record_cache_counters),
+        (
+            RecordCacheKind::Commit,
+            snapshot.commit_record_cache_counters,
+        ),
         (
             RecordCacheKind::Compaction,
             snapshot.compaction_record_cache_counters,

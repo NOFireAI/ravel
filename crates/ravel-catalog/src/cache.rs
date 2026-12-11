@@ -471,10 +471,9 @@ impl RecordCaches {
                     .commit
                     .get_mut(tenant)
                     .map_or((0, 0), |p| evict_partition_to(p, capacity, max_bytes)),
-                Side::Compaction => state
-                    .compaction
-                    .get_mut(tenant)
-                    .map_or((0, 0), |p| evict_partition_to(p, capacity.max(1), max_bytes)),
+                Side::Compaction => state.compaction.get_mut(tenant).map_or((0, 0), |p| {
+                    evict_partition_to(p, capacity.max(1), max_bytes)
+                }),
             };
             state.charged_total = state.charged_total.saturating_sub(freed);
             self.counters(side)
@@ -739,9 +738,11 @@ impl RecordCache {
 fn totals_of<P: Partition>(partitions: &HashMap<TenantHash, P>) -> RecordCacheTotals {
     partitions
         .values()
-        .fold(RecordCacheTotals::default(), |acc, cache| RecordCacheTotals {
-            charged_bytes: acc.charged_bytes.saturating_add(cache.charged()),
-            entries: acc.entries.saturating_add(cache.len() as u64),
+        .fold(RecordCacheTotals::default(), |acc, cache| {
+            RecordCacheTotals {
+                charged_bytes: acc.charged_bytes.saturating_add(cache.charged()),
+                entries: acc.entries.saturating_add(cache.len() as u64),
+            }
         })
 }
 
@@ -861,13 +862,7 @@ impl CompactionTenantCache {
     /// compaction record can hold thousands of inputs and so cost hundreds of
     /// times what an ordinary commit-record entry does. Eviction is the
     /// caller's ([`RecordCaches::settle`]).
-    fn insert(
-        &mut self,
-        key: String,
-        record: Arc<CompactionRecord>,
-        bytes: u64,
-        tick: u64,
-    ) -> u64 {
+    fn insert(&mut self, key: String, record: Arc<CompactionRecord>, bytes: u64, tick: u64) -> u64 {
         if self.touch(&key, tick).is_some() {
             return 0;
         }
@@ -4953,7 +4948,11 @@ mod process_budget_tests {
     fn floors_win_when_tenants_times_floor_exceed_the_budget() {
         let e = entry_bytes();
         let (cache, _) = RecordCaches::split(Some(budget(10 * e, 4 * e)));
-        let tenants = [TenantHash([1; 16]), TenantHash([2; 16]), TenantHash([3; 16])];
+        let tenants = [
+            TenantHash([1; 16]),
+            TenantHash([2; 16]),
+            TenantHash([3; 16]),
+        ];
         for i in 0..6 {
             for tenant in tenants {
                 insert(&cache, tenant, key('k', i));
@@ -5008,11 +5007,23 @@ mod process_budget_tests {
         for i in 0..3 {
             insert(&commits, tenant, key('k', i));
         }
-        assert!(compactions.get(&tenant, &key('c', 0), &accounting).is_some());
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 0), &accounting)
+                .is_some()
+        );
         insert(&commits, tenant, key('k', 3));
         assert_eq!(compactions.entry_count(&tenant), 1, "c1 was least recent");
-        assert!(compactions.get(&tenant, &key('c', 0), &accounting).is_some());
-        assert!(compactions.get(&tenant, &key('c', 1), &accounting).is_none());
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 0), &accounting)
+                .is_some()
+        );
+        assert!(
+            compactions
+                .get(&tenant, &key('c', 1), &accounting)
+                .is_none()
+        );
         assert_eq!(commits.entry_count(&tenant), 4);
         assert_eq!(compactions.counters().evictions_process_budget, 1);
         assert_eq!(compactions.counters().hits, 2);
@@ -5049,8 +5060,9 @@ mod process_budget_tests {
     /// declared columns, or a compaction record with eleven inputs.
     fn max_entry_bytes() -> u64 {
         let t = TenantHash([0; 16]);
-        commit_entry_admitted_bytes(&key('k', 0), &wide_record(t, 5))
-            .max(compaction_entry_resident_bytes(&key('c', 0), &compaction(t, 11)))
+        commit_entry_admitted_bytes(&key('k', 0), &wide_record(t, 5)).max(
+            compaction_entry_resident_bytes(&key('c', 0), &compaction(t, 11)),
+        )
     }
 
     proptest! {

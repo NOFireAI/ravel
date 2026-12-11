@@ -360,7 +360,8 @@ pub fn derive_record_cache_process_max_bytes(memory_budget_bytes: u64) -> u64 {
     let percent = |p: u64| {
         u64::try_from(u128::from(memory_budget_bytes) * u128::from(p) / 100).unwrap_or(u64::MAX)
     };
-    let minimum = MIN_RECORD_CACHE_PROCESS_BYTES.min(percent(RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT));
+    let minimum =
+        MIN_RECORD_CACHE_PROCESS_BYTES.min(percent(RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT));
     percent(RECORD_CACHE_PROCESS_MEMORY_PERCENT).max(minimum)
 }
 
@@ -406,11 +407,9 @@ impl RecordCacheBudget {
         let per_tenant = self
             .floor_bytes_per_cache
             .saturating_mul(RECORD_CACHES_PER_TENANT);
-        if per_tenant == 0 {
-            u64::MAX
-        } else {
-            self.process_max_bytes / per_tenant
-        }
+        self.process_max_bytes
+            .checked_div(per_tenant)
+            .unwrap_or(u64::MAX)
     }
 }
 
