@@ -198,7 +198,8 @@ takeover is rejected below.
 
 Each worker persists, every tick (debounced: skipped when unchanged), a
 compact summary of what it has verified, to a second self-owned key (a tick
-here is a pass that runs the per-interval work, at most one per interval; see
+here is a pass that runs the per-interval work: at most one per interval while
+the loop runs, and the first pass after the loop starts or restarts; see
 ADR-0048's back-to-back pass amendment, which defines the two cadences):
 
 ```
@@ -241,13 +242,13 @@ corrupted snapshot degrades to the cold rescan we do unconditionally today.
 into three zones with different change dynamics:
 
 - **Head** (hours newer than the seal margin plus one hour of slack): new
-  L0 objects, sealing, first compaction. Evaluated every tick, as today.
+  L0 objects, sealing, first compaction. The unit's scan evaluates it on every
+  pass, including a pass started at once without the per-interval work (see
+  ADR-0048's back-to-back pass amendment, which defines the two cadences).
 - **Tail** (hours inside the retention-expiry window widened by the
-  protection horizon): tombstoning and physical sweep. Evaluated every tick.
-
-Here a tick is every pass, including a pass started at once without the
-per-interval work; see ADR-0048's back-to-back pass amendment, which defines
-the two cadences.
+  protection horizon): tombstoning and physical sweep. The unit's scan
+  evaluates it on every pass, as it does the head; the shard sweep of its
+  hours below keeps the interval cadence and runs only on a tick.
 - **Interior** (below the frontier, outside the tail): nothing can change a
   terminal interior bucket except a future retention expiry (computable:
   `hour + retention_window`), an operator action (tombstone, hold), or a
@@ -257,7 +258,8 @@ the two cadences.
   `maintain_interior_reverify`, replacing the flat 1 h memo interval for
   this zone; head/tail keep tick-cadence evaluation).
 
-`sweep_shard` is split on the same zones: the per-tick sweep lists only head
+`sweep_shard` is split on the same zones: the per-tick sweep, which a pass
+started at once without the per-interval work does not run, lists only head
 and tail hour prefixes (the keys are hour-bucketed, so
 `commit_shard_hour_prefix` scopes each LIST), which is where orphans (age
 gate = grace + max flush lifetime), superseded records (post-compaction), and
