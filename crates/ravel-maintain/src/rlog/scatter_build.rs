@@ -3427,8 +3427,10 @@ mod tests {
     /// The declared names occur at two type bytes in one record, the higher
     /// byte last as an object rebuilds the record (FIELD_DIR order), so the
     /// higher one is the occurrence the record layer resolves to. `code` is
-    /// both times in the run tier, I64 changing once at the middle row: Str
-    /// then I64 on even streams, I64 then Bool on odd ones. `ok`, absent on
+    /// Str then I64 on even streams, I64 then Bool on odd ones, the I64
+    /// changing once at the middle row: both join the run tier in a stream
+    /// run of at least the gather's minimum length on one side of that row,
+    /// and the I64 stays in the cell tier in a run across it. `ok`, absent on
     /// odd inputs under `absent_on_odd_inputs` as untyped `tenant` is, has
     /// one occurrence per tier: on even streams a per-row I64 in the cell
     /// tier and a constant Bool in the run tier, on odd streams a constant
