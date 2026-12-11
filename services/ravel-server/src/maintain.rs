@@ -1508,6 +1508,14 @@ pub struct MaintenanceTaskConfig {
     /// `dry_run` is always false for the running service; only the CLI's
     /// `--dry-run` sets it.
     pub compactor: CompactorConfig,
+    /// The default scratch directory `main` established
+    /// ([`crate::maintain_scratch::establish_startup_scratch`]), whose root
+    /// is [`compactor`](Self::compactor)'s established scratch root. The
+    /// maintenance loop calls its
+    /// [`recover`](crate::maintain_scratch::DefaultScratch::recover) on the
+    /// blocking pool before each pass. `None` with a configured directory or
+    /// none.
+    pub default_scratch: Option<Arc<crate::maintain_scratch::DefaultScratch>>,
     /// Validated per-tenant retention windows (ADR-0019). `RetentionConfig`'s
     /// default is "no retention", so with no `--retention-*` flags this task
     /// compacts and sweeps but never age-deletes.
@@ -1549,6 +1557,7 @@ impl Default for MaintenanceTaskConfig {
             interval: DEFAULT_MAINTAIN_INTERVAL,
             shard_count: 4,
             compactor: CompactorConfig::default(),
+            default_scratch: None,
             retention: RetentionConfig::default(),
             unit_concurrency: DEFAULT_UNIT_CONCURRENCY,
             stalled_after_intervals: DEFAULT_STALLED_AFTER_INTERVALS,
@@ -1747,6 +1756,7 @@ pub fn spawn(
         store,
         fallback_allow,
         compactor,
+        default_scratch: config.default_scratch.clone(),
         retention,
         shard_count: config.shard_count,
         interval: config.interval,
@@ -1844,6 +1854,9 @@ struct LoopContext {
     store: Arc<dyn ObjectStoreBackend>,
     fallback_allow: Option<Vec<TenantHash>>,
     compactor: Arc<CompactorConfig>,
+    /// Recovered before each pass; see
+    /// [`MaintenanceTaskConfig::default_scratch`].
+    default_scratch: Option<Arc<crate::maintain_scratch::DefaultScratch>>,
     retention: Arc<RetentionConfig>,
     shard_count: u32,
     interval: Duration,
@@ -1990,6 +2003,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         store,
         fallback_allow,
         compactor,
+        default_scratch,
         retention,
         shard_count,
         interval,
@@ -2166,6 +2180,14 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     // Test seam (a no-op in production): drives a panic through
                     // the guard to exercise the supervisor's restart path.
                     (*cycle_hook)();
+
+                    // A unit of the last pass that found the default scratch
+                    // directory changed refused itself; this pass gets a fresh
+                    // one (at most one per pass), established on the blocking
+                    // pool.
+                    if let Some(scratch) = &default_scratch {
+                        crate::maintain_scratch::recover_off_worker(Arc::clone(scratch)).await;
+                    }
 
                     // Latest live set from the heartbeat task (fail-open: the
                     // receiver holds the last-known set across a read failure). A
@@ -12331,6 +12353,7 @@ mod tests {
                 store,
                 fallback_allow: None,
                 compactor,
+                default_scratch: None,
                 retention,
                 shard_count: 1,
                 interval: discovery_interval,
@@ -14910,6 +14933,7 @@ mod tests {
                 store,
                 fallback_allow: None,
                 compactor,
+                default_scratch: None,
                 retention,
                 shard_count: 1,
                 interval: Duration::from_secs(1),
@@ -15000,6 +15024,7 @@ mod tests {
                 store,
                 fallback_allow: None,
                 compactor,
+                default_scratch: None,
                 retention,
                 shard_count: 1,
                 // Discovery interval far past the test window: only the
@@ -15086,6 +15111,7 @@ mod tests {
                 store: Arc::clone(&store),
                 fallback_allow: None,
                 compactor: Arc::new(CompactorConfig::default()),
+                default_scratch: None,
                 retention: Arc::new(RetentionConfig::default()),
                 shard_count: 1,
                 // Past the whole simulated test window, so no discovery cycle
@@ -15194,6 +15220,7 @@ mod tests {
             store,
             fallback_allow: None,
             compactor: Arc::new(CompactorConfig::default()),
+            default_scratch: None,
             retention: Arc::new(RetentionConfig::default()),
             shard_count: 1,
             interval: Duration::from_secs(1),

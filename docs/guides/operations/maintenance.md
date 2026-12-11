@@ -79,8 +79,9 @@ A tenant the restriction leaves out gets no maintenance, erasure included;
 `ravel_maintain_tenants_discovered` and `RavelMaintainTenantsUnmaintained`
 fires.
 
-These flags size how much work one tick does, where the two-level log merge
-writes its level-1 runs, and how quickly a stuck unit is visible:
+These flags size how much work one tick does, where the scatter route and the
+two-level log merge write their scratch, and how quickly a stuck unit is
+visible:
 
 | Flag | Default | What to change it for |
 |---|---|---|
@@ -88,11 +89,13 @@ writes its level-1 runs, and how quickly a stuck unit is visible:
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
-| `--maintain-scratch-dir` | unset | The local directory the two-level RLOG merge writes its level-1 runs under. Set it to compact a log bucket whose cursor merge would decode more than 16 rows per input record and more than 10 million rows in all; without it that bucket is refused and counted under `ravel_maintain_compaction_refused_total{reason="geometry"}`. The directory is a cache: each unit's runs are wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first two-level merge locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 1.3 times the stored input bytes of the largest bucket it merges: a unit is admitted only when that much is free, and is otherwise refused under `reason="scratch_headroom"`. |
-| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
-| `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
-| `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
-| `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag without `--maintain-scratch-dir`, is refused at startup. |
+| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory | The local directory the scatter route and the two-level RLOG merge write their scratch under. Omitted, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under the system temporary directory (`TMPDIR`, else `/tmp`) when it can create it owner-only at startup, capped at half the bytes available on its filesystem, and otherwise logs one warning and runs without a scratch directory; if that directory is removed or replaced later, the unit that finds it is refused under `reason="scratch_root_changed"` and the process tries, by the same rules, to create a fresh one before its next pass. See [The default scratch directory](#the-default-scratch-directory) for those rules, what that is in a container and what happens when it is small. A configured directory that cannot be created stops startup, and one removed later is created again on demand. A process that does not run the maintenance loop gets no directory, and the flag is refused at startup there. The startup line `maintenance: scratch directory resolved` names the directory once, with `source="default"` or `source="configured"`. The directory is a cache: each unit's scratch is wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first merge that uses it locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 3 times the stored input bytes of the largest bucket it merges: the scatter route admits a unit only when 3 times them is free and the two-level merge when 1.3 times is, and a unit neither admits is refused under `reason="scratch_headroom"`. |
+| `--maintain-scratch-max-bytes` | none with `--maintain-scratch-dir`; half the available bytes with the default directory | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory; the scatter route and the two-level merge both are. Omitted with the default directory, the cap is the bytes available to this user on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`) divided by 2, rounded down, and the startup line `maintenance: scratch directory resolved` logs it as `max_bytes` with the directory. Omitted with a configured directory, there is no cap. `0`, or the flag with no directory to cap (with `--no-maintain-scratch-dir`, or in a process that does not run the maintenance loop), is refused at startup. |
+| `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
+| `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
+| `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
+| `--no-maintain-rlog-scatter` | route on | Turns the one-pass scatter route off, so a logs unit bound for the two-level merge runs that merge directly. `--maintain-rlog-scatter` turns it on again, and the later of the two flags wins; `--maintain-rlog-scatter` with no directory to use is refused at startup. A process that does not run the maintenance loop has the route off and refuses both flags at startup. See [One-pass scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--no-maintain-scratch-dir` | default directory on | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: no default directory is created, capped or swept, and a unit that needs scratch is refused under `reason="geometry"`. Together with `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It cannot be combined with `--maintain-scratch-dir`, the flags that need a directory are refused with it, and it is refused at startup in a process that does not run the maintenance loop. |
 | `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. |
 | `--maintain-interior-reverify` | `6h` | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
 
@@ -170,12 +173,17 @@ unknown and neither `--memory-budget-bytes` nor
 `--maintain-l1-part-memory-target-bytes` is set, it falls back to 256 MiB and
 every process that runs the loop logs a `WARN` line saying so.
 
-A default-mode process gets a scratch directory only from
-`--maintain-scratch-dir`, and the two-level merge needs one. Without it,
-metrics and spans buckets merge in one level as on any maintain process, and
-a logs or audit bucket merges in one level too, unless its cursor merge would
-decode more than 16 rows per input record and more than 10 million rows in
-all: that bucket is refused and counted under
+A default-mode process gets a scratch directory as a `--mode maintain`
+process does: `--maintain-scratch-dir` when given, and otherwise
+[the default scratch directory](#the-default-scratch-directory) under the
+system temporary directory, which the scatter route and the two-level merge
+write to and which takes local disk (or memory, where `/tmp` is a `tmpfs`)
+up to its cap. It has none with `--no-maintain-scratch-dir`, or when the
+default cannot be used (a read-only root filesystem, for one; startup logs a
+warning). Without one, metrics and spans buckets merge in one level as on
+any maintain process, and a logs or audit bucket merges in one level too,
+unless its cursor merge would decode more than 16 rows per input record and
+more than 10 million rows in all: that bucket is refused and counted under
 `ravel_maintain_compaction_refused_total{reason="geometry"}`, and its L0
 inputs stay live and queryable. Give the process a scratch directory, sized
 as [Compaction scratch](configuration.md#compaction-scratch) describes, to
@@ -193,8 +201,152 @@ retention, swept or scrubbed. `--disable-maintenance` keeps that behaviour:
 set it on every `all` process of a deployment that runs a separate `--mode
 maintain` tier, so that only that tier maintains, or on any `all` process
 that should spend no CPU, memory or object-store requests on maintenance. It
-is refused in every other mode, and `--maintain-key-file` and
-`--background-migrate` are refused with it.
+is refused in every other mode, and `--maintain-key-file`,
+`--background-migrate` and the scratch and scatter route flags
+(`--maintain-scratch-dir`, `--no-maintain-scratch-dir`,
+`--maintain-scratch-max-bytes`, `--maintain-rlog-scatter` and
+`--no-maintain-rlog-scatter`) are refused with it. Such a process creates no
+default scratch directory and sweeps none.
+
+### The default scratch directory
+
+A process that runs the maintenance loop (`--mode maintain`, or `--mode all`
+without `--disable-maintenance`) given neither `--maintain-scratch-dir` nor
+`--no-maintain-scratch-dir` tries to write compaction scratch to local
+temporary storage: `ravel-maintain-scratch-<pid>-<suffix>` under `TMPDIR`, or
+`/tmp` when `TMPDIR` is unset, where the suffix is 16 random hex digits (64
+bits). Another local user cannot practically guess the name to create it
+first, and if anything is at the path anyway the process takes another name.
+The process id is there for whoever reads the listing; no process decides by
+it. Nothing durable is read from the directory, so
+losing it loses no data: a unit whose scratch fails is retried from the
+bucket's objects in object storage on a later pass.
+
+- **Best effort.** The temporary directory is shared and may be read-only,
+  missing or crowded, so the default never stops startup. When the
+  directory cannot be created, verified, locked or capped as below, the
+  process logs one warning, `maintenance: the default scratch directory
+  cannot be used`, with the directory and the reason, and starts without a
+  scratch directory: a unit that needs scratch is refused
+  under `reason="geometry"`, as in earlier releases without
+  `--maintain-scratch-dir`. A configured `--maintain-scratch-dir` stays
+  strict: one that cannot be created stops startup.
+- **Private.** The temporary directory must be a directory, and when group
+  or other users may write to it, it must carry the sticky bit, so no other
+  user can rename or remove an entry this user owns. The process creates the
+  directory with mode `0700` under the name with `.staging` appended, using a
+  create call that fails if anything already exists at the path, and never
+  uses a path that already exists: it draws a fresh suffix and tries again.
+  It then opens the new directory with `O_NOFOLLOW` and checks that it is
+  owned by the process's effective uid with no group or other permission
+  bits.
+- **Owned for the life of the process.** Once the directory passes, and
+  while it still has its `.staging` name, the process creates
+  `ravel-scratch-owner.lock` inside it, again without following a symlink,
+  takes that file's lock without waiting and holds it until it exits or
+  replaces the directory. Only then does it rename the directory to its
+  default name, with a rename that fails if anything is at that name, and
+  check that the name still names the directory it locked. So a directory
+  has a default name only while its owner holds its lock, or after its owner
+  has released it by exiting or by replacing the directory. A name that already exists, a lock another process holds, or a
+  directory removed or moved in between sends it to a fresh name, up to 8
+  names in all (with a 100 ms pause after either of the last two), and then
+  to the warning; the staging directory of a try that failed is removed. A
+  process killed between creating its staging directory and renaming it
+  leaves that directory, holding at most an empty lock file, until you
+  remove it.
+- **Not created again, not trusted once changed.** The process records the
+  directory's device and inode. Compaction does not create the default
+  directory: before a unit writes anything under it, the unit opens the path
+  without following a symlink and checks that it is still that directory,
+  owned by this user with no group or other permission bits, creates its own
+  subdirectory through that descriptor, and checks the path again once the
+  subdirectory is open. One race remains: a directory removed between the
+  unit creating its subdirectory and the scratch store opening it is created
+  again, empty and with the process umask, by the store; the last check
+  refuses that unit and removes its subdirectory, and the empty directory
+  stays (no sweep removes it, since it has no owner lock file) until you
+  remove it. When the path is missing (an
+  age-based temporary-file cleaner such as `systemd-tmpfiles` removing an
+  idle directory is the ordinary cause), names another directory, is a
+  symlink, or has been opened to other users, the unit is refused under
+  `ravel_maintain_compaction_refused_total{reason="scratch_root_changed"}`,
+  with a warning naming what was found, and the unit writes nothing under
+  the path. That refusal is not a failure of the pass, and the bucket is tried
+  again on the next pass. Before that next pass the process creates a fresh
+  default directory by the rules above and logs one warning, `maintenance:
+  the default scratch directory is no longer the directory this process
+  created, so it established a fresh one`, with the old directory
+  (`previous`), what was found (`found`) and the new directory (`dir`). It
+  establishes at most one directory per pass, so a removed directory costs
+  the units that needed scratch in the pass that found it, not scratch for
+  the rest of the process's life. When no fresh directory can be created,
+  the process logs one warning with the reason and runs without a scratch
+  directory from then on, as at startup.
+- **Capped.** Without `--maintain-scratch-max-bytes`, the cap is half the
+  bytes available to this user on the directory's filesystem at startup:
+  `statvfs` `f_bavail` times `f_frsize`, divided by 2 and rounded down, read
+  after the stale-directory sweep below. The startup line `maintenance:
+  scratch directory resolved`, logged once, carries the directory (`dir`),
+  the cap (`max_bytes`), the bytes available it was derived from
+  (`available_bytes`) and `max_bytes_source`. The figure is fixed at startup,
+  and a fresh directory established later keeps it; the admission also
+  reads the filesystem's free bytes on every unit, so a disk that fills later
+  still refuses units. When half the available bytes is zero, the process
+  warns and runs without a scratch directory. A given
+  `--maintain-scratch-max-bytes` replaces the default cap, and a configured
+  directory has no cap unless the flag is given.
+- **In a container without a volume**, `/tmp` is on the container's writable
+  layer, which is the node's disk. Under Kubernetes it counts against the
+  pod's `ephemeral-storage`, and a pod over its limit is evicted. The default
+  cap is half of the node filesystem's available bytes, not of what the limit
+  leaves, so on such a pod set `--maintain-scratch-max-bytes` below the
+  limit, or mount an `emptyDir` with a size limit and pass it as
+  `--maintain-scratch-dir`. With a read-only root filesystem the default
+  cannot be created and the process runs without a scratch directory. Where
+  `/tmp` is a `tmpfs`, scratch takes memory.
+- **When the directory is small**, the scratch refusals bound what it takes.
+  The scatter route admits a unit only when 3 times its stored input bytes
+  is free (under the cap), and otherwise refuses it as `scratch_headroom`; a
+  write past that need or past the cap is refused as `scratch_need` or
+  `scratch_cap`. Each refusal gives the scratch back and lets the two-level
+  merge build the unit at its own 1.3 times. A unit the two-level merge
+  cannot admit either is refused under
+  `ravel_maintain_compaction_refused_total{reason="scratch_headroom"}`, and
+  its bucket stays uncompacted and queryable.
+- **A restarted process** gets a new directory, and once its own directory
+  is secured it removes the directories earlier processes left. It looks only
+  at entries in the temporary directory named exactly
+  `ravel-maintain-scratch-<pid>-<suffix>`, with the id in decimal digits, a
+  dash and 16 lowercase hex digits, and nothing after them. It opens each
+  without following a symlink and leaves one that is not a directory, and
+  the one directory it established itself (the same device and inode),
+  without opening anything inside them; it skips one that another user owns.
+  For every other entry the owner lock decides, whatever process id the name
+  carries. A restarted container usually runs under the process id its
+  previous run had, often 1, and an unrelated live process can have taken a
+  dead owner's id, so the id is no guide: a restarted container whose
+  temporary directory survived the restart reclaims its previous run's
+  directory, crashed units' scratch included. The process
+  opens the entry's `ravel-scratch-owner.lock` without following a symlink
+  and never creates it: an entry with no owner lock file is skipped, because
+  a directory gets its default name only with that file in it, so such an
+  entry was not made that way. Such an entry stays until someone removes it
+  by hand. It removes an entry only while holding that lock, taken without
+  waiting, and only when the path still names the directory it opened; an
+  entry whose lock is held is skipped. A process starting at the same moment
+  is safe: it takes its lock while its directory still has the `.staging`
+  name, which the sweep never looks at, and gives the directory its default
+  name only after, so the sweep never meets a directory whose owner has yet
+  to lock it. The startup line `maintenance:
+  reclaimed stale default scratch directories` gives the count removed
+  (`removed`), the directories removed (`removed_dirs`), the bytes their
+  files held (`removed_bytes`) and the directories skipped with the reason
+  (`skipped`, `skipped_dirs`). The sweep
+  runs only when the default directory is in use: with
+  `--maintain-scratch-dir` or `--no-maintain-scratch-dir` the process sweeps
+  nothing, and leftover unit directories in a configured directory are
+  removed when the first merge takes its lock.
 
 ## Catalog fold and verify
 
@@ -645,7 +797,7 @@ that bucket's line. The worker counts are the ones the merge ran with, after
 any cap, not the flags' values, and `level2_ranges` is the number of ranges
 level 2 cut. A refused bucket's outcome names the reason.
 
-### One-pass scatter route (off by default)
+### One-pass scatter route (on by default in ravel-server)
 
 The two-level merge decodes and encodes every row twice, once per level. The
 scatter route builds the same unit in one pass instead. It decodes each input
@@ -654,15 +806,29 @@ segment once from them, in the order the two-level merge emits the same rows.
 At the same settings it publishes the same segment keys and bytes and the
 same compaction record as the two-level merge.
 
-The route is off by default. It is turned on by the compactor setting
-`rlog_scatter_route` alone, and no `ravel-server` or `ravel-cli` flag sets it
-in this release. When it is on, only a compaction unit that would otherwise
-take the two-level merge reaches it: a unit that merges in one pass keeps that
-merge, and rewrites and erasure rewrites never reach the route. It uses the
-two-level merge's scratch directory, lock and admission. A unit is admitted
-only when about 1.3 times its stored input bytes is free, and every extent
-write is charged, cumulatively, against that need and against
-`--maintain-scratch-max-bytes` when set.
+The route is on by default in a `ravel-server` process that runs the
+maintenance loop (`--mode maintain`, or `--mode all` without
+`--disable-maintenance`), which also has a scratch directory by default
+([The default scratch directory](#the-default-scratch-directory)).
+`--no-maintain-rlog-scatter` turns it off and `--maintain-rlog-scatter` turns
+it on; the later of the two wins. `ravel-cli maintain compact-bucket` and
+`compact-tenant` keep it off, and no `ravel-cli` flag turns it on. When it is
+on, only a compaction unit that would otherwise take the two-level merge
+reaches it: a unit that merges in one pass keeps that merge, and rewrites and
+erasure rewrites never reach the route. It uses the two-level merge's scratch
+directory, lock and admission. A unit is admitted only when 3 times its
+stored input bytes is free (the compactor setting
+`rlog_scatter_scratch_need_percent`, 300 by default; no flag sets it), and
+every extent write is charged, cumulatively, against that need and against
+`--maintain-scratch-max-bytes` when set. The two-level merge keeps its own
+need of 1.3 times.
+
+`--no-maintain-rlog-scatter` alone keeps the scatter route off but not the
+rest of the earlier behaviour: the two-level merge still writes to a scratch
+directory, the default one when `--maintain-scratch-dir` is not given, and
+builds a unit that earlier releases refused under `reason="geometry"` for
+want of a directory. To restore the earlier releases' behaviour in full, pass
+both `--no-maintain-rlog-scatter` and `--no-maintain-scratch-dir`.
 
 **Fallback.** The route refuses a unit it cannot build exactly, and the
 two-level merge then builds the whole unit as if the route were off. A unit is
@@ -695,14 +861,17 @@ such an error, not a refusal.
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
 | `estimate_over_lifetime` | With unit admission on, the elapsed time plus the estimate of the deadline section below, at the route's spill and range worker counts, passes `max_compaction_lifetime`. `detail` names the worker counts and both times in milliseconds. |
 
-The need is the two-level merge's figure, not one measured for this route.
 The spill writes one fragment per stream per group of inputs, so a unit whose
-groups each hold one or two inputs can write more than 1.3 times its stored
-bytes. On the test fixtures it wrote 2 to 3 times. Such a unit is refused as
-`scratch_need` and built by the two-level merge. Measured on 2026-12-07: a
-real shard-hour of the logs benchmark (117.5 million records) wrote 1.62
-times its stored bytes and a synthetic bucket of the same width 3.3 times,
-so at the default need the route refuses units of that shape.
+groups each hold one or two inputs can write well past its stored bytes. On
+the test fixtures it wrote 2 to 3 times. Measured on 2026-12-07 with zstd
+scratch pieces: a real shard-hour of the logs benchmark (117.5 million
+records) wrote 1.62 times its stored bytes and a synthetic bucket of the same
+width 3.3 times. Scratch pieces are lz4 now, which are larger: the synthetic
+bucket wrote 5.2 times, and the real shard-hour is predicted, not measured,
+at about 2.3 to 2.6 times. The default need
+of 3 times admits the real-hour shape with margin; a unit that writes past it,
+such as the synthetic bucket, is refused as `scratch_need` and built by the
+two-level merge.
 
 **Why the worker count is bounded by memory.** When a range worker's share
 of the unit's memory is smaller than what its segments reserve, the window
