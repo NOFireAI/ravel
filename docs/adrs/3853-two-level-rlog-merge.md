@@ -2067,6 +2067,8 @@ yields a run directly). The ranged gatherer gains `gather_runs` beside
 `gather` (`crates/ravel-logseg/src/ranged.rs:948`): within a stream run of a
 block, a column constant and present on every row joins that run's set when
 the run reaches the minimum run length (R6); otherwise it stays cell-form.
+(That per-run rule is no longer the default: see the consistent columns
+amendment below.)
 The spill's partition builder, today a `ColumnarBatchBuilder`
 (`crates/ravel-maintain/src/rlog/scatter_spill.rs:698-701`), becomes a
 `RunBatchBuilder`, and the scratch payload carries the run tier (R7).
@@ -2301,3 +2303,67 @@ derivation holds as written unless one is set.
 
 No command-line flag or server option sets the knobs; the profile binary
 `rlog_compaction_profile` does.
+
+## Amendment (2026-12-11): the consistent columns amendment, which columns may join a run's set (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-10): the run-space input amendment, the scatter route's writer takes constant cells once per run (#3853)" pointer="consistent columns amendment" -->
+
+R3 of the run-space input amendment admitted a column to a stream run's
+constant set whenever the column was present and equal on every row of that
+run. That rule is now `RunAdmit::EveryRun` and is no longer the default of
+`RangedGatherer::gather_runs`.
+
+**Why.** On 30 real L0 objects of a logs benchmark a stream's consecutive
+runs almost never shared a set under that rule: 26,583 sets for 29,142
+runs (#3853 comment 7607793563). A stream attribute changing value is not
+the cause: between consecutive runs of one stream a value changed at 3 of
+34,729 boundaries. The sets differ because of 36,624 flips, a column
+constant over one run and not over the next, spread over ten
+low-cardinality columns that vary per row and are constant over a run of
+about nine rows by chance; with those ten left out of the set a stream has
+one set (#3853 comment 7611027245). Sets that never repeat cannot join
+downstream, so every scratch fragment carries sets of its own and the
+writer sees runs of about ten rows instead of stream-long ones.
+
+**The rule.** Within one `gather_runs` call a column may join constant sets
+only if it is consistent over every qualifying run of that call: on each
+run of at least the minimum run length it is either present and equal on
+every row, or absent on every row. A column that is mixed in any
+qualifying run (present with two values, or present on some rows only)
+stays cell-form on every row of the call. This is
+`RunAdmit::ConsistentColumns`, the default of `RunGatherConfig`
+(`crates/ravel-logseg/src/ranged.rs`; the first pass of `plan_runs` in
+`crates/ravel-logseg/src/gather.rs` decides it). Consequences:
+
+- A call holding a single qualifying run admits as `EveryRun` does.
+- A column constant for some streams and wholly absent for others is
+  admitted; the runs where it is absent do not list it.
+- A stream-constant column that changes value inside one run is left out
+  for that call only, at the cost of that call's saving.
+- Expansion is unchanged: `gather_runs(r).to_columnar()` equals
+  `gather(r)` under both rules, so the rule changes cost and never bytes
+  (R2 item 1).
+
+**Measured**, on a fixture of 600 nine-row runs with 21 stream-constant
+and 8 per-row columns (the test `measure_consistent_admission` in
+`crates/ravel-logseg/tests/rlog_run_gather.rs`, measured 2026-12-11):
+
+| Per-row columns constant over a run | Run-form share of attribute cells, EveryRun | ConsistentColumns | Distinct set contents per stream, EveryRun | ConsistentColumns | Gather CPU per row, ConsistentColumns over EveryRun | Source |
+|---|---|---|---|---|---|---|
+| rarely (probability 0.056) | 0.7383 | 0.7241 | 2.307 | 1.000 | 0.958 | measured 2026-12-11, measure_consistent_admission |
+| mostly (probability 0.944) | 0.9843 | 0.7241 | 2.413 | 1.000 | 1.031 | measured 2026-12-11, measure_consistent_admission |
+
+The real objects are in the first regime: their share constant over a run
+is 0.728 and over the whole stream 0.705
+(`benchmarks/rlog-compaction/run-census-2026-12-10.md`). In the second
+regime the rule gives up the cells the old rule carried by chance; that is
+its purpose, and the share it leaves is the stream-constant share.
+
+**What this does to R6.** R6's `a`, the share of attribute cells admitted
+run-form, and the rows of its table (0.728, 0.728, 0.723, 0.588 at m = 1,
+2, 4, 8) were measured under `EveryRun`. Under `ConsistentColumns` the
+admitted share on that data is not yet measured; it is bounded above by
+the old figure and expected near the whole-stream share. Any use of R6's
+`a` after this amendment needs the share re-measured under the default
+rule, and the effect of this rule on the route's CPU is measured with the
+spill change that first calls `gather_runs`.
