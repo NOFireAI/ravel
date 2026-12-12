@@ -249,6 +249,9 @@ bloom_coverage (3 column(s)):
   column_id=4 name=severity_text kind=fixed
   column_id=5 name=body kind=fixed
   column_id=11 name=svc kind=str
+page_dir (1 row_group(s)):
+  row_group[0] first_block=0 block_count=2 chunks=9
+  row_groups 1, blocks 2, group_target_blocks implied >= 2
 ```
 
 Field by field:
@@ -351,6 +354,12 @@ Field by field:
   attribute column). The default scope covers `body`, `severity_text`, and
   every string attribute column. A word or equality predicate on a column that
   the list omits is never bloom-pruned.
+- `page_dir`: the row groups decoded from PAGE_DIR after validating chunk
+  extents against BLOCKS and total block count against the footer. Prints one
+  `row_group[i]` line per group with its `first_block`, `block_count`, and
+  column `chunks` count, followed by a summary line giving `row_groups`,
+  total `blocks`, and the implied `group_target_blocks` lower bound (`>= max
+  block_count`).
 - `key_idx`: printed only when the object has a KEY_IDX section. The header
   line gives the section's `version` byte (2 from a current RLOG writer,
   whose keys follow the reader's resolution of declared fields; 1 on an older
