@@ -3780,7 +3780,11 @@ mod pacing_tests {
             unit_pacing: Some(Arc::new(UnitPacing::new(Arc::new(FixedClock::new(0))))),
             ..late
         };
-        assert_eq!(route_check(&off, MEASURED_ROWS, 2, 2), None, "admission off");
+        assert_eq!(
+            route_check(&off, MEASURED_ROWS, 2, 2),
+            None,
+            "admission off"
+        );
     }
 
     /// The two-level merge's after-plan check keeps the two-level model:
@@ -3814,7 +3818,10 @@ mod pacing_tests {
             abandoned(check(CompactorConfig::default().max_compaction_lifetime_ns)),
             "the two-level check abandons the measured unit"
         );
-        assert!(abandoned(check(3_650_710_000_000)), "finish past 3,650,710 ms");
+        assert!(
+            abandoned(check(3_650_710_000_000)),
+            "finish past 3,650,710 ms"
+        );
         assert!(
             check(3_650_711_000_000).is_ok(),
             "finish inside 3,650,711 ms"
@@ -3829,7 +3836,11 @@ mod pacing_tests {
     fn route_model_follows_worker_counts_and_share() {
         let two = estimate_route_secs(MEASURED_ROWS, 2, 2, 2);
         let one = estimate_route_secs(MEASURED_ROWS, 1, 1, 2);
-        assert_eq!(one.to_bits(), (2.0 * two).to_bits(), "1 and 1 is twice 2 and 2");
+        assert_eq!(
+            one.to_bits(),
+            (2.0 * two).to_bits(),
+            "1 and 1 is twice 2 and 2"
+        );
         assert_eq!(one.to_bits(), 2_273.316_331_5_f64.to_bits());
         assert_eq!(
             estimate_route_secs(MEASURED_ROWS, 2, 2, 1).to_bits(),
@@ -3837,7 +3848,8 @@ mod pacing_tests {
             "a share of 1 holds 2 workers to 1"
         );
         assert!(
-            estimate_route_secs(MEASURED_ROWS, 1, 2, 2) > estimate_route_secs(MEASURED_ROWS, 2, 1, 2),
+            estimate_route_secs(MEASURED_ROWS, 1, 2, 2)
+                > estimate_route_secs(MEASURED_ROWS, 2, 1, 2),
             "the spill costs more per row than the build"
         );
         assert_eq!(
