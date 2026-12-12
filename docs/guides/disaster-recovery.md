@@ -616,10 +616,19 @@ compaction reasoning, and the sweeper's re-verify LIST.
 1. **Freeze.** Stop every Ravel process that writes to the lost or suspect
    primary. Region loss usually does this for you. Let nothing write to the
    restore target until step 5.
-2. **Choose the restore bucket.** Promote the replica in place, or copy it to
-   a fresh bucket. Both are sanctioned. Objects are immutable and
-   content-addressed, so every replicated object is bit-identical to its
-   original. The only skew is presence or absence.
+2. **Choose the restore bucket.** Promote the replica in place. Objects are
+   immutable and content-addressed, so every replicated object is
+   bit-identical to its original, and the skew between them is presence or
+   absence. Copying the replica to a fresh bucket is different: the copy is
+   a new object with a new store stamp (`LastModified`; on GCS the new
+   object's creation time), so every commit record of every sealed hour
+   lands after its hour's late-commit cutoff. The fence then leaves all of
+   them out of compaction, migration and the raw-L0 erasure rewrite. They are
+   still served, but those hours are never compacted, and the plan reports
+   only `BelowMinInputs { count: 0 }`. A copied bucket of 114,255 commit
+   records compacted 0 units in 19.5 hours this way. Do not
+   restore by copy when you can promote; if you must copy, plan for step 3.3's
+   fence-off run over every sealed hour, with its erasure check.
 3. **Reconcile to a consistency point.** This step repairs the lack of
    ordering in replication, with three shipped tools:
    1. Run `ravel-cli maintain verify-custody` in its versioning-aware mode.
@@ -641,6 +650,16 @@ compaction reasoning, and the sweeper's re-verify LIST.
       the shard's maintenance once with `--late-commit-fence off` after its
       writers are gone (see
       [operations/maintenance.md](operations/maintenance.md#commit-records-that-land-after-the-seal)).
+      **Check completed erasure requests first.** A fence-off compaction
+      copies a late record's rows into L1, where the rewrite of an already
+      completed erasure request never reaches them, so once the record's keep
+      ends those rows are served again. Before the run, list the tenant's
+      requests (`ravel-cli erase status --tenant <name> --signal <signal>`) and, after
+      it, resubmit every completed request whose window overlaps the affected
+      hours, from your own record of its matchers: `erase status` prints
+      matchers only for pending requests. If you have no record of a completed
+      request's matchers, keep the fence on for that tenant and leave those
+      hours uncompacted.
    4. Run `ravel-cli catalog verify`. It classifies catalog staleness.
       Catalog objects are derived. The fold rebuilds them over the reconciled
       commit-record set.
