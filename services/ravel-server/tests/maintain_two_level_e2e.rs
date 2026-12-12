@@ -362,6 +362,73 @@ fn compactor_with_default_scratch_under(
     (config, held)
 }
 
+/// Request-ledger figures sampled over a whole server run, each kept on its
+/// own: the largest value any sample read, and the first `fallback_reason`
+/// set.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SampledLedger {
+    scatter_rows: u64,
+    fallback_rows: u64,
+    fallback_reason: Option<&'static str>,
+    level1_groups: u64,
+    level1_workers: u64,
+    level2_workers: u64,
+    level2_ranges: u64,
+}
+
+/// A thread reading a [`ravel_maintain::RequestLedger`] in a loop, sleeping
+/// 100 microseconds between reads, until [`Self::finish`].
+///
+/// A pass that compacted is followed by the next one at once, and that pass
+/// resets the ledger when it opens a run on the bucket, possibly before a
+/// test reads it; the reset also zeroes one figure at a time, so one report
+/// can be torn. Each figure is folded separately, and every one of them is
+/// zero or `None` after a reset and within a run is only added to or set
+/// once, so neither a torn report nor a reset can lower a figure the
+/// compacting run set. The
+/// scatter route records its rows just before it publishes, so they stand
+/// only until the next pass opens its run: the short period is what reads
+/// them in that window.
+struct LedgerSampler {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<SampledLedger>,
+}
+
+impl LedgerSampler {
+    fn start(ledger: &ravel_maintain::RequestLedger) -> Self {
+        let ledger = ledger.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut seen = SampledLedger::default();
+                loop {
+                    // Read once more after the stop, so the last state is in.
+                    let stopping = stop.load(std::sync::atomic::Ordering::Acquire);
+                    let report = ledger.report();
+                    seen.scatter_rows = seen.scatter_rows.max(report.scatter_rows);
+                    seen.fallback_rows = seen.fallback_rows.max(report.fallback_rows);
+                    seen.fallback_reason = seen.fallback_reason.or(report.fallback_reason);
+                    seen.level1_groups = seen.level1_groups.max(report.level1_groups);
+                    seen.level1_workers = seen.level1_workers.max(report.level1_workers);
+                    seen.level2_workers = seen.level2_workers.max(report.level2_workers);
+                    seen.level2_ranges = seen.level2_ranges.max(report.level2_ranges);
+                    if stopping {
+                        return seen;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            })
+        };
+        Self { stop, thread }
+    }
+
+    fn finish(self) -> SampledLedger {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.join().expect("the ledger sampler joins")
+    }
+}
+
 /// Starts a maintain server over `store` with `compactor`, polls until
 /// `done(store, body)` holds, and returns the last `/metrics` body. Panics
 /// naming `waiting_for` and the last body when it has not held after two
@@ -448,21 +515,18 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
     assert!(!config.rlog_scatter_route);
     let expected = refused_now_plus(&[]);
 
-    let mut seen = None;
+    let sampler = LedgerSampler::start(&ledger);
     let body = run_until(
         &store,
         &tenant,
         config,
         "a compaction record or a refusal counter to move",
         async |store, body| {
-            if !compaction_records(store, &tenant, hour).await.is_empty() {
-                seen = Some(ledger.report());
-                return true;
-            }
-            refused(body) != expected
+            !compaction_records(store, &tenant, hour).await.is_empty() || refused(body) != expected
         },
     )
     .await;
+    let seen = sampler.finish();
 
     let records = compaction_records(store.as_ref(), &tenant, hour).await;
     assert_eq!(
@@ -475,9 +539,8 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
         "two-level e2e: {INPUTS} inputs, {stored} stored bytes, record {}",
         records[0]
     );
-    let report = seen.expect("the ledger was read when the record appeared");
-    assert!(report.level1_groups > 0, "{report:?}");
-    assert_eq!(report.scatter_rows, 0, "{report:?}");
+    assert!(seen.level1_groups > 0, "{seen:?}");
+    assert_eq!(seen.scatter_rows, 0, "{seen:?}");
     assert!(
         scratch.path().join(SCRATCH_LOCK_FILE).exists(),
         "the two-level merge locked the scratch directory"
@@ -615,34 +678,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
     };
     let expected = refused_now_plus(&[]);
 
-    // The ledger is reset when the next pass opens a run on the bucket, and
-    // a pass that compacted is followed by the next one at once, so a thread
-    // samples it throughout and keeps the last report that had all three
-    // figures set. The reset zeroes them one store at a time, so a report
-    // read during it can hold some figures and not others.
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = {
-        let ledger = ledger.clone();
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            let mut last = None;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let report = ledger.report();
-                if report.level1_workers > 0
-                    && report.level2_workers > 0
-                    && report.level2_ranges > 0
-                {
-                    last = Some((
-                        report.level1_workers,
-                        report.level2_workers,
-                        report.level2_ranges,
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            last
-        })
-    };
+    let sampler = LedgerSampler::start(&ledger);
     let body = run_until(
         &store,
         &tenant,
@@ -653,8 +689,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         },
     )
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let seen = sampler.join().expect("the ledger sampler joins");
+    let seen = sampler.finish();
 
     assert_eq!(
         compaction_records(store.as_ref(), &tenant, hour)
@@ -664,15 +699,10 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         "one compaction record: {:?}",
         refused(&body)
     );
-    let (level1_workers, level2_workers, level2_ranges) =
-        seen.expect("the sampler saw level 2 report its ranges");
-    println!(
-        "range-worker e2e: level1_workers={level1_workers} level2_workers={level2_workers} \
-         level2_ranges={level2_ranges}"
-    );
-    assert_eq!(level2_ranges, RANGES);
-    assert_eq!(level2_workers, RANGES);
-    assert_eq!(level1_workers, 1);
+    println!("range-worker e2e: {seen:?}");
+    assert_eq!(seen.level2_ranges, RANGES, "{seen:?}");
+    assert_eq!(seen.level2_workers, RANGES, "{seen:?}");
+    assert_eq!(seen.level1_workers, 1, "{seen:?}");
     assert_eq!(
         scratch_entries(scratch.path()),
         Vec::<std::path::PathBuf>::new()
@@ -744,21 +774,18 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     };
     let expected = refused_now_plus(&[]);
 
-    let mut seen = None;
+    let sampler = LedgerSampler::start(&ledger);
     let body = run_until(
         &store,
         &tenant,
         config,
         "a compaction record or a refusal counter to move",
         async |store, body| {
-            if !compaction_records(store, &tenant, hour).await.is_empty() {
-                seen = Some(ledger.report());
-                return true;
-            }
-            refused(body) != expected
+            !compaction_records(store, &tenant, hour).await.is_empty() || refused(body) != expected
         },
     )
     .await;
+    let seen = sampler.finish();
     drop(sibling_lock);
     drop(sibling_owner);
 
@@ -770,16 +797,15 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
         "one compaction record: {:?}",
         refused(&body)
     );
-    let report = seen.expect("the ledger was read when the record appeared");
     assert_eq!(
         (
-            report.scatter_rows,
-            report.fallback_rows,
-            report.fallback_reason,
-            report.level1_groups
+            seen.scatter_rows,
+            seen.fallback_rows,
+            seen.fallback_reason,
+            seen.level1_groups
         ),
         (u64::from(INPUTS * RECORDS_PER_INPUT), 0, None, 0),
-        "{report:?}"
+        "{seen:?}"
     );
     assert!(
         dir.join(SCRATCH_LOCK_FILE).exists(),
