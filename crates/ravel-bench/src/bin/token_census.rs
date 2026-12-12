@@ -49,7 +49,8 @@ struct Args {
     /// The tenant hash, hex.
     #[arg(long, conflicts_with = "tenant")]
     tenant_hash: Option<String>,
-    /// The tenant id, hashed with the unkeyed default scheme.
+    /// The tenant id, hashed by `TenantId::hash`; a deployment with a keyed
+    /// tenant-hash scheme passes --tenant-hash instead.
     #[arg(long)]
     tenant: Option<String>,
     /// The tenant's logs shard count.

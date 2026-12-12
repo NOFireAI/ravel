@@ -794,6 +794,97 @@ listed four "findings outside the experiments"; this list corrects them.
   the default path moved 2,314,818,480 bytes and the crossover-off path
   2,314,733,670, 84,810 bytes less over 30 tokens and nine objects.
 
+## token_census
+
+Issue #5062 (ADR-5060 decision 1). It measures what an exact token index over
+log bodies would cost for one tenant before any index format exists. It is
+report-only: no production path calls it, it writes nothing to the tenant's
+store (`--fixture` publishes its two objects to an in-memory store of its own),
+and the index it builds exists only in memory. Issue #5071 runs it against real
+tenants.
+
+The binary resolves the tenant's logs snapshot through ravel-catalog over
+`[0, now]`, so it reads only the objects the snapshot serves and never a
+superseded L0 object, GETs each object whole, and decodes the body column of
+every block (with `ts` and `stream_ref`, which every scan decodes) and no other
+column. From the bodies it builds one index shared by every object
+(`crates/ravel-bench/src/token_census.rs`), with one global block numbering
+(objects in snapshot order, blocks ascending), and encodes every layer:
+
+| layer | encoding | compressed |
+|---|---|---|
+| dictionary | sorted terms, front coded in blocks of 128, each entry with its block count and the lengths of its postings and counts; a sparse index of each block's first term and offset | each block, and the sparse index, zstd level 3 |
+| block postings | per term, a bitset over every block when the term is in more than 1/16 of blocks, else the first block then each gap minus one, bit packed in runs of 128 with one width byte per run | no |
+| counts | per term per block, the distinct rows holding the term, minus one, bit packed the same way | no |
+| locators | per block: object ordinal, block ordinal, row count, and the body pages' offset into BLOCKS and stored length from PAGE_DIR | zstd level 3 |
+| metadata | tokenizer id, each object's blake3 and block count, the layer lengths | no |
+
+Row sets are optional and measured apart: per term per block, the rows holding
+the term as 13-bit offsets when there are at most 512, else a bitset over the
+block's rows, not compressed. Their bytes are reported by the number of blocks
+holding the term, tested in this order: 1 block, 2 to 16, more than 1/16 of all
+blocks, and 17 up to 1/16. A block of more than 8,192 rows fails the run,
+because a 13-bit offset cannot name its rows.
+
+Counting reads the tokenizer's output directly, with a per-term marker of the
+last row that counted the term: a row holding a token twice counts once, and no
+cache sits between a token and its count. It does not go through
+`BloomBuilder`, whose `recent_keys` cache returns before staging a key it saw
+recently (`token_census::tests::counts_repeated_tokens_once_per_row_across_dedup_cache_hits`).
+Invalid UTF-8 bodies yield no token, as in `ravel_codec::tokenizer`.
+
+### Figures
+
+One stamp line (git HEAD, `uname -m`, nproc, total memory, tenant hash, object
+count, live bytes), then one `figure <name> <value>` line per figure:
+
+- `live_bytes`, `rows`, `blocks`: the served objects' summed sizes from the
+  snapshot, and the rows and blocks decoded.
+- `layer_bytes.<layer>` and `layer_share.<layer>` for `dictionary`,
+  `block_postings`, `counts`, `locators` and `metadata`: encoded bytes, and
+  their share of `live_bytes`.
+- `base_index_bytes`, `base_index_share`: the five layers together.
+- `row_set_bytes.<class>`, `row_set_share.<class>` for `df_1`, `df_2_16`,
+  `df_17_to_1_16` and `df_above_1_16`.
+- `distinct_terms`, `distinct_term_blocks`: distinct terms and distinct
+  (term, block) pairs.
+- `peak_tracked_bytes`: the most bytes the builder's own structures held at
+  once, from their capacities. It is an accounting, not the process RSS.
+- `decode_cpu_s_median`, `index_cpu_s_median`, `build_cpu_us_per_row`: process
+  CPU time of a decode pass with indexing off and of the same decode with
+  indexing on plus the encode of every layer, each the median over `--repeat`
+  passes (default 5), and the difference of the medians per row. The CPU
+  clock is read around each object's decode and index work and around the
+  encode, never around a GET. The index pass tokenizes; the decode pass does
+  not, so the tokenizer's CPU is inside `build_cpu_us_per_row`.
+
+A `--term WORD` adds one `query` line: the blocks and rows the index gives for
+the word when it is one token, and `not counted` when it tokenizes to nothing
+or to more than one token. Each pass GETs every object once and runs both
+the decode and the index work on those bytes, so a run moves `--repeat` times
+the tenant's live bytes over the wire.
+
+The JSON report (`--out`, default `token_census.json`) holds the stamp, the
+figures, the query answers and each object's key and blake3. The exit code is
+0 when every figure is present exactly once with a value, and 1 otherwise or
+on any error; a tenant with no live bytes or no rows leaves the shares or the
+CPU figure missing and exits 1.
+
+### The gate
+
+`--decide` prints one line for the one tenant the run measured; it never
+combines corpora. GO when `base_index_share` is at most 0.08 and
+`build_cpu_us_per_row` at most 2.5; STOP when the share is above 0.12 or the
+CPU above 4.0; EXPERIMENTAL otherwise (`token_census::decide`, ADR-5060
+decision 1). Row sets count against the same cap in ADR-5060 but are not part
+of `base_index_share`; read them from their own figures.
+
+```sh
+RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> --shard-count <n> \
+    --decide --term error --out tenant.json
+token_census --fixture --decide    # the built-in two-object fixture
+```
+
 ## Selective investigations (benchmarks/investigations)
 
 Issue #3699 (ADR-3692 decision 8, T1). Not a `ravel-bench` report: a box
