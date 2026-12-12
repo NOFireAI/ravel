@@ -35,13 +35,15 @@ Three code facts narrow ADR-5009's reach:
 
 - the bloom-guided plan applies only when the block predicate is `has_word`
   arms and nothing else (`crates/ravel-query/src/log_fetcher.rs:447-452`);
-- it applies only to objects above the 18,900,000-byte whole-object plan bound
-  on the S3 profile (`crates/ravel-query/src/config.rs`,
-  `plan_whole_object_bound`), and a server compacting at its defaults wrote
+- it applies only to objects above the whole-object plan bound, which the
+  fetch policy derives: 18,900,000 bytes under the default cost-based policy
+  on the S3 intra-region profile (`crates/ravel-query/src/config.rs`,
+  `plan_whole_object_bound`), lower under a byte-minimal policy or an explicit
+  setting. A server compacting at its defaults wrote
   parts of 5.42 to 5.54 MB in all 12 units built in the def4 runs (full-hour
   units: 1,337 to 1,417 parts, 7.35 to 7.68 GB; to be published with the
-  phase 2 readout on #3853), so a server-compacted tenant never takes that
-  route;
+  phase 2 readout on #3853), so under the default policy a server-compacted
+  tenant never takes that route;
 - a descending TopK never skips blocks
   (`crates/ravel-sql/src/logs_scan/threshold.rs:116`).
 
@@ -66,7 +68,7 @@ resolve has not been measured above 25,000 records since ADR-1733's limiter,
 nor on GCS.
 
 **Nothing records what a query read.** The query audit record carries seven
-attributes and no snapshot identity, no object set, no cost and no result
+attributes (nine when the principal has a subject) and no snapshot identity, no object set, no cost and no result
 digest (`crates/ravel-maintain/src/query_audit.rs`). The object set already
 exists on every SQL execution (`crates/ravel-sql/src/executor.rs:1964`,
 `segment_set`) and is discarded.
@@ -109,8 +111,9 @@ scheduling; it records the acceptance definition this epic consumes (Decision
   postings: they answer a single-token count without reading bodies, which no
   existing structure does.
 - RLOG already has a POSTINGS section (kind 6, epic #19) for exact equality on
-  declared attribute fields, per object, capped at 10,000 distinct values per
-  field per object (`docs/log-segment-format.md:1338`). It holds no body
+  declared attribute fields, per object; a field with more than
+  `postings_max_distinct` distinct values in one object (default 10,000) has
+  its postings dropped for that object (`docs/log-segment-format.md:1338`). It holds no body
   tokens.
 - The bloom builder already stages each block's distinct `(column, token)`
   keys as token bytes (`crates/ravel-codec/src/bloom.rs:302-356`), behind two
@@ -129,7 +132,7 @@ frequency class; peak memory; and incremental CPU per row over the same encode
 without indexing. Sizes are divided by live compressed data bytes, excluding
 superseded L0.
 
-It runs on two corpora, each at the server's default part size and at the
+It runs on two kinds of corpus, each at the server's default part size and at the
 CLI's larger parts: the kept 1B SearchBench tenant, and LogHub HDFS v1 (about
 11 M lines; bodies carry unique block ids and IP addresses), with LogHub BGL as
 a second high-entropy check, the two subjects T13 already used. The sustained
@@ -147,13 +150,14 @@ Row counting in the census, and in any later builder, must count before either
 dedup cache can hide a hit: 8,192 identical `error error` bodies in one block
 count 8,192 rows containing `error`, across cache hits.
 
-Go/no-go, per corpus, never averaged:
+Go/no-go, per corpus, never averaged. Both figures must pass to proceed;
+either figure in its stop band stops:
 
 | base index (dictionary, block postings, counts, locators, metadata) | build CPU | outcome |
 |---|---|---|
 | at most 8 % of live bytes | at most 2.5 µs/row | proceed to a format ADR |
 | over 12 % | or over 4 µs/row | stop; redesign (coarser blocks, counts only, or no index) |
-| between | between | experimental only |
+| over 8 % up to 12 % | or over 2.5 up to 4 µs/row, with neither figure in its stop band | experimental only |
 
 Optional row sets are reported separately and every layer a format would
 enable counts against the 8 % cap.
@@ -176,7 +180,7 @@ enable counts against the 8 % cap.
 
 ### 3. The term pack: direction fixed, format undecided (not authorized)
 
-If and only if Decision 1 passes on both corpora, a follow-up ADR proposes one
+If and only if Decision 1 passes on every corpus it measures (the 1B tenant, HDFS and BGL), a follow-up ADR proposes one
 derived object per compaction output, under the format-change procedure. This
 ADR fixes the constraints that ADR must meet, so the census measures the right
 thing:
@@ -217,12 +221,13 @@ before any writer is enabled (#855's rule).
 A statement's resolved snapshot is partitioned **once** into covered and
 uncovered objects:
 
-- coverage is per object. An object is covered for a (column, token class)
-  only by exactly one pack that lists it, when every object that pack lists is
-  served by the snapshot with the listed content hash, the reader supports the
-  pack's version and tokenizer version, and every range the reader consumes
-  validates. Other served objects of the same shard-hour that the pack does not
-  list are uncovered, not a reason to reject the pack;
+- coverage is decided per object, and a pack is valid or invalid as a whole.
+  A pack is valid when every object it lists is served by the snapshot with
+  the listed content hash, the reader supports the pack's version and
+  tokenizer version, and every range the reader consumes validates. An object
+  is covered for a (column, token class) only by exactly one valid pack that
+  lists it. A served object that no valid pack lists, including another object
+  of the same shard-hour, is uncovered; it is not a reason to reject the pack;
 - every other object is uncovered and scanned as today. Fallback reasons are
   counted: `missing`, `corrupt`, `stale`, `overlapping`, `incompatible`;
 - two packs claiming one object both lose for it (`overlapping`). Counts from
