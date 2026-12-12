@@ -599,6 +599,57 @@ pub fn estimate_unit_wall_secs(
         + estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share)
 }
 
+/// The scatter route's spill cost per input row, in worker-microseconds
+/// (wall seconds x spill workers / rows): the upper end of the 12.66 to
+/// 13.02 five route units measured, rounded up. Measured with 2 workers per
+/// stage on a share of 2 of 8 cores, with 120,000 log lines/s of ingest on
+/// the same node, n2d-standard-8, 2026-12-12 (issue #3853 comment
+/// 7658540811).
+pub const ROUTE_MODEL_SPILL_WORKER_US_PER_ROW: f64 = 13.1;
+/// The scatter route's build cost per input row, in worker-microseconds
+/// (wall seconds x range workers / rows): the upper end of the 7.27 to 7.55
+/// the same five units measured, rounded up, under the same conditions as
+/// [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
+
+/// The predicted wall seconds of the scatter route's spill and build, after
+/// its plan, for `rows` input rows on `spill_workers` and `range_workers`
+/// on a `core_share` of the cores:
+///
+/// `rows x s / min(Ws, share) + rows x b / min(Wr, share)`, each divisor at
+/// least 1, with `s` = [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`] and `b` =
+/// [`ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`]. The constants are per worker as
+/// measured (wall seconds x workers / rows), so no busy-cores factor
+/// ([`UNIT_MODEL_BUSY_CORES_PER_WORKER`]) applies.
+///
+/// Against the five units of issue #3853 comment 7658540811 (2 spill and 2
+/// range workers on a share of 2 of an n2d-standard-8's cores, 120,000 log
+/// lines/s of ingest on the same node; measured is spill plus build wall
+/// time, from the plan's end to the built unit):
+///
+/// | rows | predicted s | measured s | measured / predicted |
+/// |---|---|---|---|
+/// | 61,378,050 | 635.3 | 611.6 | 0.96 |
+/// | 62,922,314 | 651.2 | 646.6 | 0.99 |
+/// | 63,889,905 | 661.3 | 654.7 | 0.99 |
+/// | 63,117,280 | 653.3 | 640.7 | 0.98 |
+/// | 105,493,203 | 1,091.9 | 1,053.0 | 0.96 |
+///
+/// Not measured: worker counts other than 2, and a node with no ingest
+/// load. Those shapes are predicted.
+pub fn estimate_route_secs(
+    rows: u64,
+    spill_workers: usize,
+    range_workers: usize,
+    core_share: usize,
+) -> f64 {
+    let share = core_share.max(1);
+    let spill = spill_workers.max(1).min(share) as f64;
+    let build = range_workers.max(1).min(share) as f64;
+    rows as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / spill / 1e6
+        + rows as f64 * ROUTE_MODEL_BUILD_WORKER_US_PER_ROW / build / 1e6
+}
+
 /// Per-process pacing of compaction units (issue #4927): the clock the
 /// in-merge deadline checks read, and, when on, the admission rule. One
 /// instance is shared, through an `Arc` on [`CompactorConfig::unit_pacing`],
@@ -810,7 +861,10 @@ pub(crate) fn check_unit_estimate_after_plan(
         ),
         _ => level2_workers,
     };
-    let estimate = finish_estimate(deadline, rows, level1_workers, level2_workers, core_share);
+    let estimate = finish_estimate(
+        deadline,
+        estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share),
+    );
     if !estimate.past_lifetime() {
         return Ok(());
     }
@@ -848,7 +902,7 @@ pub(crate) fn check_unit_estimate_after_plan(
     })
 }
 
-/// A unit's elapsed time and its estimated remaining levels against its
+/// A unit's elapsed time and its estimated remaining time against its
 /// lifetime ([`finish_estimate`]).
 #[derive(Debug, Clone, Copy)]
 struct FinishEstimate {
@@ -867,46 +921,45 @@ impl FinishEstimate {
     }
 }
 
-/// The elapsed time of `deadline`'s run plus [`estimate_unit_levels_secs`]
-/// over `rows` at the given worker counts.
-fn finish_estimate(
-    deadline: &RunDeadline,
-    rows: u64,
-    level1_workers: usize,
-    level2_workers: usize,
-    core_share: usize,
-) -> FinishEstimate {
+/// The elapsed time of `deadline`'s run plus `remaining_secs`, the
+/// estimate of what the run has left.
+fn finish_estimate(deadline: &RunDeadline, remaining_secs: f64) -> FinishEstimate {
     let elapsed_ns = deadline.clock.now_ns().saturating_sub(deadline.start_ns);
     FinishEstimate {
         elapsed_ns,
-        remaining_secs: estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share),
+        remaining_secs,
         lifetime_ns: deadline.lifetime_ns,
     }
 }
 
 /// An estimated finish past the run's lifetime, in whole milliseconds since
-/// the run started ([`unit_estimate_past_lifetime`]).
+/// the run started ([`route_estimate_past_lifetime`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EstimatePastLifetime {
     pub(crate) finish_ms: u64,
     pub(crate) lifetime_ms: u64,
 }
 
-/// The after-plan estimate of [`check_unit_estimate_after_plan`] at
-/// `level1_workers` and `level2_workers` on `core_share` cores, without its
-/// effects: it records no abandon on the run's [`RunDeadline`], counts
-/// nothing, logs nothing and keeps no shape. `Some` when, with admission on,
-/// the estimated finish passes the lifetime. A caller that declines the
-/// unit on it leaves the run's first abandon to a later check.
-pub(crate) fn unit_estimate_past_lifetime(
+/// The scatter route's after-plan estimate: the run's elapsed time plus
+/// [`estimate_route_secs`] at `spill_workers` and `range_workers` on
+/// `core_share` cores, against the run's lifetime. `Some` when, with
+/// admission on, the estimated finish passes the lifetime. Unlike
+/// [`check_unit_estimate_after_plan`] it records no abandon on the run's
+/// [`RunDeadline`], counts nothing, logs nothing and keeps no shape, so a
+/// caller that declines the unit on it leaves the run's first abandon to a
+/// later check.
+pub(crate) fn route_estimate_past_lifetime(
     config: &CompactorConfig,
     rows: u64,
-    level1_workers: usize,
-    level2_workers: usize,
+    spill_workers: usize,
+    range_workers: usize,
     core_share: usize,
 ) -> Option<EstimatePastLifetime> {
     let (_, deadline) = run_admission(config)?;
-    let estimate = finish_estimate(deadline, rows, level1_workers, level2_workers, core_share);
+    let estimate = finish_estimate(
+        deadline,
+        estimate_route_secs(rows, spill_workers, range_workers, core_share),
+    );
     estimate.past_lifetime().then(|| EstimatePastLifetime {
         finish_ms: (estimate.finish_secs() * 1e3).ceil() as u64,
         lifetime_ms: u64::try_from(estimate.lifetime_ns / 1_000_000).unwrap_or(0),
