@@ -41,3 +41,6 @@ bloom_coverage (3 column(s)):
   column_id=4 name=severity_text kind=fixed
   column_id=5 name=body kind=fixed
   column_id=11 name=svc kind=str
+page_dir (1 row_group(s)):
+  row_group[0] first_block=0 block_count=2 chunks=9
+  row_groups 1, blocks 2, group_target_blocks implied >= 2
