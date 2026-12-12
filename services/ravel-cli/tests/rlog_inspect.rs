@@ -136,7 +136,8 @@ fn rlog_inspect_output_matches_golden_fixture() {
         expected.contains("name=SKIP_IDX")
             && expected.contains("name=PAGE_DIR")
             && expected.contains("stream_dir")
-            && expected.contains("field_dir"),
+            && expected.contains("field_dir")
+            && expected.contains("page_dir ("),
         "the golden fixture stopped exercising a section listing"
     );
 }
@@ -577,6 +578,93 @@ fn corrupt_key_idx_prints_typed_error_not_panic() {
     assert!(
         stderr.contains("failed to verify KEY_IDX section") && stderr.contains("crc mismatch"),
         "expected the typed KEY_IDX corruption text on stderr, got: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "inspector panicked: {stderr}");
+}
+
+/// Six sorted blocks at `group_target_blocks` (one record per block).
+fn build_six_block_object(group_target_blocks: usize) -> Vec<u8> {
+    let cfg = RlogConfig {
+        block_target_records: 1,
+        group_target_blocks,
+        ..RlogConfig::default()
+    };
+    let identity = ObjectIdentity {
+        tenant_hash: [0xabu8; 16],
+        shard: 3,
+        writer_id: [0xcdu8; 16],
+        writer_epoch: 7,
+        writer_seq: 42,
+    };
+    let mut w = RlogWriter::new(cfg, identity);
+    for i in 0..6i64 {
+        w.push(rec(1, 100 + i * 10, 9, "get /api ok", "api", 200 + i))
+            .expect("push");
+    }
+    w.finish().expect("finish")
+}
+
+/// A six-block object written at `group_target_blocks: 4` inspects with two
+/// row groups whose block counts are 4 and 2 (#3275).
+#[test]
+fn rlog_inspect_prints_page_dir_two_groups_for_six_blocks_at_target_four() {
+    let bytes = build_six_block_object(4);
+    let stdout = inspect_stdout(&bytes, "page-dir-two-groups");
+    let page_dir_block = block(&stdout, "page_dir ");
+    assert_eq!(
+        page_dir_block,
+        [
+            "page_dir (2 row_group(s)):",
+            "  row_group[0] first_block=0 block_count=4 chunks=9",
+            "  row_group[1] first_block=4 block_count=2 chunks=9",
+            "  row_groups 2, blocks 6, group_target_blocks implied >= 4",
+        ]
+    );
+}
+
+/// A six-block object written inside a single row group inspects as `row_groups 1`
+/// (#3275).
+#[test]
+fn rlog_inspect_prints_page_dir_one_group() {
+    let bytes = build_six_block_object(8);
+    let stdout = inspect_stdout(&bytes, "page-dir-one-group");
+    let page_dir_block = block(&stdout, "page_dir ");
+    assert_eq!(
+        page_dir_block,
+        [
+            "page_dir (1 row_group(s)):",
+            "  row_group[0] first_block=0 block_count=6 chunks=9",
+            "  row_groups 1, blocks 6, group_target_blocks implied >= 6",
+        ]
+    );
+}
+
+/// A flipped PAGE_DIR byte fails the whole-section crc and surfaces as a typed
+/// error with a non-zero exit, never a panic.
+#[test]
+fn corrupt_page_dir_prints_typed_error_not_panic() {
+    let good = build_object();
+    let footer = ravel_logseg::footer::open(&good).expect("known-good object opens");
+    let desc = footer
+        .section(ravel_logseg::footer::kind::PAGE_DIR)
+        .expect("object has a PAGE_DIR section");
+    let flip_at = desc.offset as usize + (desc.len as usize / 2);
+    let mut corrupt = good.clone();
+    corrupt[flip_at] ^= 0xFF;
+
+    let path = temp_path("corrupt-page-dir");
+    std::fs::write(&path, &corrupt).expect("writes corrupt object");
+    let output = run_inspect(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert!(
+        !output.status.success(),
+        "a corrupt PAGE_DIR must not be reported as successfully inspected"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("failed to read page directory section") && stderr.contains("crc mismatch"),
+        "expected the typed PAGE_DIR corruption text on stderr, got: {stderr}"
     );
     assert!(!stderr.contains("panicked"), "inspector panicked: {stderr}");
 }

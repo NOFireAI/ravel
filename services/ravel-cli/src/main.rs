@@ -12,6 +12,7 @@ use ravel_logseg::block::NumStat;
 use ravel_logseg::field_dir::FieldDir;
 use ravel_logseg::footer::{self, COMP_NONE, COMP_ZSTD, SortBucketWidth, SortKeyType, kind};
 use ravel_logseg::key_index;
+use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::record::FieldType;
 use ravel_logseg::rlog_bloom::RlogBloomSection;
 use ravel_logseg::skip_index::SkipIndex;
@@ -5511,7 +5512,8 @@ fn rlog_stat_value(ty: FieldType, bits: u64) -> String {
 /// and summary, the sort descriptor and clustering generation (ADR-2135), the
 /// section table, the level-0 skip index (one line per block plus its numeric
 /// column stats), the stream directory, the field directory, the columns
-/// BLOOM covers, and, when the object carries one, the crc-verified KEY_IDX
+/// BLOOM covers, the PAGE_DIR row groups and per-group extents (#3275), and,
+/// when the object carries one, the crc-verified KEY_IDX
 /// summary. Every decode is the reader's own path, so a corrupt SKIP_IDX or a
 /// section crc mismatch surfaces as a typed error with a non-zero exit, never a
 /// panic. BLOOM also goes through `read_section`, so its whole-section crc is
@@ -5656,6 +5658,44 @@ fn rlog_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         let (name, column_kind) = rlog_footprint::column_name(column_id, &field_dir);
         println!("  column_id={column_id} name={name} kind={column_kind}");
     }
+
+    // Page directory: row-group count, per-group extents and chunk counts (#3275).
+    let page_raw = read_section(bytes, section(kind::PAGE_DIR)?, &cfg)
+        .map_err(|err| anyhow::anyhow!("failed to read page directory section: {err}"))?;
+    let page_dir = PageDir::decode(&page_raw)
+        .map_err(|err| anyhow::anyhow!("failed to decode page directory: {err}"))?;
+    let blocks_desc = section(kind::BLOCKS)?;
+    page_dir
+        .validate_extents(blocks_desc.len)
+        .map_err(|err| anyhow::anyhow!("failed to validate page directory: {err}"))?;
+    let page_dir_blocks = page_dir.block_count();
+    if page_dir_blocks != footer.block_count {
+        anyhow::bail!(
+            "page directory covers {page_dir_blocks} blocks but footer counts {}",
+            footer.block_count
+        );
+    }
+    let max_group_blocks = page_dir
+        .groups
+        .iter()
+        .map(|g| g.block_count)
+        .max()
+        .unwrap_or(0);
+    println!("page_dir ({} row_group(s)):", page_dir.groups.len());
+    for (i, group) in page_dir.groups.iter().enumerate() {
+        println!(
+            "  row_group[{i}] first_block={} block_count={} chunks={}",
+            group.first_block,
+            group.block_count,
+            group.chunks.len(),
+        );
+    }
+    println!(
+        "  row_groups {}, blocks {}, group_target_blocks implied >= {}",
+        page_dir.groups.len(),
+        page_dir_blocks,
+        max_group_blocks,
+    );
 
     // KEY_IDX is optional: an object written without declared key-index fields
     // has no section and prints no summary.
