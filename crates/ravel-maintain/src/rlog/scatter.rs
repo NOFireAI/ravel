@@ -19,9 +19,10 @@
 //!    or a configured spill worker, range worker, group memory or encode
 //!    task setting under which the configured count does not, refuses.
 //! 3. With the worker counts known,
-//!    [`crate::compact::unit_estimate_past_lifetime`] (issue #4927): a unit
-//!    the model says cannot publish inside its lifetime at these counts
-//!    refuses. The check records no abandon on the run's deadline, so the
+//!    [`crate::compact::route_estimate_past_lifetime`] (issues #4927,
+//!    #3853): a unit the route's own model
+//!    ([`crate::compact::estimate_route_secs`]) says cannot publish inside
+//!    its lifetime at these counts refuses. The check records no abandon on the run's deadline, so the
 //!    two-level merge's own after-plan estimate check, at its own worker
 //!    counts, decides whether the unit runs or is abandoned.
 //! 4. Before the first block GET, the unit reserves its scratch need
@@ -144,7 +145,7 @@ pub(super) enum ScatterRefusal {
         ceiling: u64,
     },
     /// At the plan's worker counts, the unit's estimated finish passes its
-    /// lifetime ([`crate::compact::unit_estimate_past_lifetime`]).
+    /// lifetime ([`crate::compact::route_estimate_past_lifetime`]).
     #[error(
         "at {spill_workers} spill and {range_workers} range workers the unit's estimated finish \
          of {finish_ms} ms passes its lifetime of {lifetime_ms} ms"
@@ -793,7 +794,7 @@ pub(super) async fn scatter_merge(
     };
     // Recording nothing on the run's deadline, so the two-level merge's own
     // estimate check after a refusal still counts the run's first abandon.
-    if let Some(past) = crate::compact::unit_estimate_past_lifetime(
+    if let Some(past) = crate::compact::route_estimate_past_lifetime(
         config,
         unit_rows,
         plan.spill.decode_workers,

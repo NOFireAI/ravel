@@ -1845,8 +1845,9 @@ range worker's share `U / W` and `P` the memory split target.
   for the spill stage.
 - **The after-plan estimate.** The sized counts can be lower than the core
   share, so the estimate of issue #4927 at those counts can pass the
-  lifetime where it did not before. With unit admission on, such a unit is
-  refused before any scratch is created, with the label
+  lifetime where it did not before (the route lifetime model amendment
+  prices the route with its own model instead). With unit admission on,
+  such a unit is refused before any scratch is created, with the label
   `estimate_over_lifetime`. The route's check records no abandon on the
   run's deadline and counts nothing, so the two-level merge's own
   after-plan check, at its own worker counts, either builds the unit or
@@ -2817,3 +2818,68 @@ the scratch directory.**
   fails, or the unit is counted under `scratch_locked` or
   `scratch_root_changed`, before any compaction record is published, and a
   later pass tries the bucket again from its L0 objects.
+
+## Amendment (2026-12-12): the route lifetime model amendment, the scatter route's lifetime check prices the route (#3853)
+
+<!-- amendment-applies: sections="Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling" pointer="route lifetime model amendment" -->
+<!-- amendment-supersedes: phrase="the estimate of issue #4927 at those counts" pointer="route lifetime model amendment" -->
+
+The #4982 correction's after-plan estimate priced a route run with the
+two-level merge's model of issue #4927 (`estimate_unit_levels_secs`):
+`rows x 28.2 / min(W1 x 0.9, share) + rows x 29.8 / min(W2 x 0.9, share)`
+core-microseconds, with the route's spill and range worker counts in place
+of `W1` and `W2`. At 2 and 2 workers on a share of 2 that is 32.22
+microseconds per row. The route is a different algorithm and runs faster
+than that model says, so the check refused units the route would finish.
+On an n2d-standard-8 holding compaction to 2 cores while it ingested
+120,000 log lines/s, `ravel-server` refused shard 2's unit of 108,515,090
+rows with an estimated finish of 3,609,615 ms and shard 1's unit of
+109,822,045 rows with one of 3,650,131 ms (3,538.710 s remaining plus
+111.4 s elapsed), against a lifetime of 3,600,000 ms. The two-level merge's
+own after-plan check then abandoned each run, and each unit was planned,
+read and refused again on every pass.
+
+**Decision.** The route's after-plan check prices the route with its own
+model (`estimate_route_secs` and `route_estimate_past_lifetime` in
+`crates/ravel-maintain/src/compact.rs`), the remaining seconds of its spill
+and build after its plan:
+
+`rows x 13.1 / min(Ws, share) + rows x 7.6 / min(Wr, share)`
+microseconds, with `Ws` and `Wr` the spill and range worker counts and each
+divisor at least 1. The constants
+(`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`, `ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`)
+are worker-microseconds per input row, wall seconds times workers over
+rows, so the two-level model's 0.9 busy cores per worker does not apply.
+Each is the upper end of five route units, rounded up to one decimal. The
+units ran on the same node, cores and load as the refusals above, each at
+2 spill workers and 2 range workers on a share of 2; the plan ends at the
+`rlog merge read mode` line, where the check runs, the spill at `scatter
+spill wrote the unit's rows to scratch` and the build at `scatter route
+built the unit`:
+
+| rows | inputs | plan s | spill s | build s | spill worker-us per row | build worker-us per row | source |
+|---|---|---|---|---|---|---|---|
+| 61,378,050 | 5,470 | 57.7 | 388.6 | 223.0 | 12.66 | 7.27 | issue #3853 comment 7658540811, measured 2026-12-12 |
+| 62,922,314 | 5,641 | 58.9 | 409.2 | 237.4 | 13.01 | 7.55 | issue #3853 comment 7658540811, measured 2026-12-12 |
+| 63,889,905 | 5,710 | 61.6 | 415.9 | 238.8 | 13.02 | 7.47 | issue #3853 comment 7658540811, measured 2026-12-12 |
+| 63,117,280 | 5,594 | 59.4 | 407.0 | 233.7 | 12.90 | 7.41 | issue #3853 comment 7658540811, measured 2026-12-12 |
+| 105,493,203 | 9,379 | 93.9 | 669.5 | 383.5 | 12.69 | 7.27 | issue #3853 comment 7658540811, measured 2026-12-12 |
+
+The per-row figures are wall seconds times 2 workers over rows, not
+measured CPU. The model predicts the five units' spill plus build at 635.3
+s to 1,091.9 s, and they measured 0.96 to 0.99 of it. It gives shard 1's
+109,822,045 row unit 1,136.658 s after its plan, so 112 s into its run the
+route's check no longer refuses it; 338,000,000 rows at the same counts and
+elapsed time are refused with a finish of 3,610,300 ms. Worker counts other
+than 2 and a node with no ingest load are predicted, not measured.
+
+**Unchanged.** The check keeps the #4982 correction's shape: it runs once
+the worker counts are sized and before scratch is reserved, refuses only
+with unit admission on, records no abandon on the run's deadline and
+counts nothing, so after a refusal the two-level merge's own
+`estimate_after_plan` check decides at its own worker counts. That check,
+admission's unit price and `estimate_unit_wall_secs` keep the two-level
+model, and admission prices a unit with it whether or not the route will
+build the unit. The in-run deadline checks, `between_levels` and
+`before_part_put`, compare the clock against the lifetime and use no
+estimate.
