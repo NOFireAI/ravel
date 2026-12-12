@@ -3724,15 +3724,13 @@ mod pacing_tests {
         );
     }
 
-    /// A unit the route cannot finish is still refused, by size and by
-    /// elapsed time, with the model's finish. At 2 and 2 workers 112 s
-    /// into the default hour, 338,000,000 rows finish at 3,610,300 ms and
-    /// are refused; 337,000,000 finish at 3,599.95 s and are not. The
-    /// 109,822,045 row unit 2,464 s into its run finishes at 3,600,659 ms
-    /// and is refused; 2,463 s in it is not. The check records no abandon
-    /// on the run, and with admission off it refuses nothing.
+    /// A unit too large for the route to finish is still refused, with the
+    /// model's finish. At 2 and 2 workers 112 s into the default hour,
+    /// 338,000,000 rows finish at 3,610,300 ms and are refused;
+    /// 337,000,000 finish at 3,599.95 s and are not. The check records no
+    /// abandon on the run.
     #[test]
-    fn route_check_refuses_a_unit_past_its_lifetime() {
+    fn route_check_refuses_a_unit_past_its_lifetime_by_size() {
         let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
         let config = admitted_run(112, lifetime_ns, false);
         assert_eq!(
@@ -3753,7 +3751,15 @@ mod pacing_tests {
             !deadline.abandoned.load(Ordering::Acquire),
             "the route's check records no abandon"
         );
+    }
 
+    /// A unit started too late for the route to finish is refused with the
+    /// model's finish: the 109,822,045 row unit 2,464 s into its run
+    /// finishes at 3,600,659 ms and is refused; 2,463 s in it is not. With
+    /// admission off the check refuses nothing.
+    #[test]
+    fn route_check_refuses_a_unit_past_its_lifetime_by_elapsed_time() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
         let late = admitted_run(2_464, lifetime_ns, false);
         assert_eq!(
             route_check(&late, MEASURED_ROWS, 2, 2),
