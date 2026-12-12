@@ -77,7 +77,7 @@ exists on every SQL execution (`crates/ravel-sql/src/executor.rs:1964`,
 stored 120,005 rows/s with 0 dropped and built 62,570 rows/s, with 23 route
 refusals; #5059 has since priced the route's lifetime check with a route model.
 Admission still prices every unit as a two-level merge
-(`crates/ravel-maintain/src/compact.rs:1131` calls `estimate_unit_wall_secs`
+(`crates/ravel-maintain/src/compact.rs:1184` calls `estimate_unit_wall_secs`
 with the level-1 and level-2 constants).
 Phase 2 measures a 3-of-8 share. This ADR does not decide compaction
 scheduling; it records the acceptance definition this epic consumes (Decision
@@ -132,10 +132,12 @@ frequency class; peak memory; and incremental CPU per row over the same encode
 without indexing. Sizes are divided by live compressed data bytes, excluding
 superseded L0.
 
-It runs on two kinds of corpus, each at the server's default part size and at the
-CLI's larger parts: the kept 1B SearchBench tenant, and LogHub HDFS v1 (about
-11 M lines; bodies carry unique block ids and IP addresses), with LogHub BGL as
-a second high-entropy check, the two subjects T13 already used. The sustained
+It runs on three corpora, each at the server's default part size and at the
+CLI's larger parts, and the gate reads all three: the kept 1B SearchBench
+tenant; LogHub HDFS v1 (about 11 M lines; bodies carry unique block ids and IP
+addresses); and LogHub BGL (about 4.7 M lines), the two subjects T13 already
+used. Every corpus must pass on its own; BGL, which T13 measured at 26.5 %, is
+not a reported-only check. The sustained
 logs benchmark is not a high-entropy corpus: its bodies are generated phrases
 and its unique request ids are attributes, not body text.
 
