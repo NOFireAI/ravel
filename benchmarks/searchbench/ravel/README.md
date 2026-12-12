@@ -91,9 +91,10 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   6. Restart the server, then wait until a statement that names
      `"service.name"`, `"scope.name"` and `"k8s.pod.name"` is accepted. A
      running server reads a new declaration only after its staleness
-     horizon, 60 s by default; a new process resolves it at startup. Before the restart, the retiring
-     server's CPU is added to `server-cpu-carry` in the state directory, and
-     `load-cpu-usage` reports the live server's CPU plus that carry.
+     horizon, 60 s by default; a new process resolves it at startup.
+     Before the restart, the retiring server's CPU is added to
+     `server-cpu-carry` in the state directory, and `load-cpu-usage` reports
+     the live server's CPU plus that carry.
   7. Run `SELECT count(*) FROM logs` over the query window, and require it to
      equal the footer total.
 
