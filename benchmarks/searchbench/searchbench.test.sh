@@ -94,6 +94,20 @@ check "otel_logs.mapping.toml: resource attributes are service.name from Service
   eq "$(mapping_entries "$ADAPTER/otel_logs.mapping.toml" | paste -sd'|' -)" \
   "resource_attribute service.name ServiceName - str|resource_attribute k8s.pod.name ResourceAttributes k8s.pod.name str|attribute scope.name ScopeName - str"
 
+# The load's step 6 waits for a statement naming the declared columns; one it
+# leaves out could still be unresolved when the load reports success.
+probe_names_every_mapped_key() {
+  local probe key missing=""
+  probe="$(grep -F 'FROM logs LIMIT 1' "$ADAPTER/load")" || return 1
+  [ "$(printf '%s\n' "$probe" | wc -l)" -eq 1 ] || { echo "     want one probe line"; return 1; }
+  while read -r _ key _; do
+    case "$probe" in *"\"$key\""*) ;; *) missing="$missing $key" ;; esac
+  done < <(mapping_entries "$ADAPTER/otel_logs.mapping.toml")
+  [ -z "$missing" ] || { echo "     probe does not name:$missing"; return 1; }
+}
+check "load: the step 6 declaration probe names every attribute the mapping declares" \
+  probe_names_every_mapped_key
+
 # --- query against a stub /api/v1/sql ---------------------------------------
 
 STUB="$TMP/stub"

@@ -110,7 +110,7 @@ body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
 deadline=$(($(date +%s) + ${RAVEL_SB_DECLARE_WAIT:-240}))
 while :; do
-  res="$(sb_post_sql 'SELECT "service.name", "scope.name" FROM logs LIMIT 1' "$body" "$window")" || res="000 0"
+  res="$(sb_post_sql 'SELECT "service.name", "scope.name", "k8s.pod.name" FROM logs LIMIT 1' "$body" "$window")" || res="000 0"
   [ "${res%% *}" = 200 ] && break
   [ "$(date +%s)" -lt "$deadline" ] \
     || sb_die "the declared columns are not queryable after ${RAVEL_SB_DECLARE_WAIT:-240}s: HTTP ${res%% *} $(head -c 400 "$body")"
