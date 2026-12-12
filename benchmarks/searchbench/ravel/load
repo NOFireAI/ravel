@@ -88,7 +88,7 @@ window="$state/window.json"
 
 # A running server reads a new declaration only after its staleness horizon
 # (60 s by default), and a new process resolves it at startup: restart, then
-# prove the declaration with a statement naming both columns.
+# prove the declaration with a statement naming every declared column.
 t="$(now)"
 # load-cpu-usage reads the live server, and the driver takes its change across
 # ./load: carry the retiring server's CPU forward so the restart loses none of
