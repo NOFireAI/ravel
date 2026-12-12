@@ -624,8 +624,10 @@ compaction reasoning, and the sweeper's re-verify LIST.
    object's creation time), so every commit record of every sealed hour
    lands after its hour's late-commit cutoff. The fence then leaves all of
    them out of compaction, migration and the raw-L0 erasure rewrite. They are
-   still served, but those hours are never compacted, and the plan reports
-   only `BelowMinInputs { count: 0 }`. A copied bucket of 114,255 commit
+   still served, but those hours are never compacted. The plan outcome is the
+   ordinary `BelowMinInputs { count: 0 }`; the cause shows in a warning per
+   late record per pass, in `ravel_maintain_late_commit_records_total`, and in
+   `late_commit_records` from `ravel-cli maintain status --hour`. A copied bucket of 114,255 commit
    records compacted 0 units in 19.5 hours this way. Do not
    restore by copy when you can promote; if you must copy, plan for step 3.3's
    fence-off run over every sealed hour, with its erasure check.
@@ -656,8 +658,8 @@ compaction reasoning, and the sweeper's re-verify LIST.
       ends those rows are served again. Before the run, list the tenant's
       requests (`ravel-cli erase status --tenant <name> --signal <signal>`) and, after
       it, resubmit every completed request whose window overlaps the affected
-      hours, from your own record of its matchers: `erase status` prints
-      matchers only for pending requests. If you have no record of a completed
+      hours, from your own record of its matchers and window: `erase status`
+      prints them only for pending requests. If you have no record of a completed
       request's matchers, keep the fence on for that tenant and leave those
       hours uncompacted.
    4. Run `ravel-cli catalog verify`. It classifies catalog staleness.
@@ -895,7 +897,11 @@ real rehearsal, not from estimation. The definitions are:
   stops its writer before `replicate.sh` copies bucket A with
   `aws s3 cp --recursive`, so every acknowledged sample is already in A when
   the copy starts. Measuring replication lag needs bucket replication and a
-  live writer during the disaster, and the harness uses neither.
+  live writer during the disaster, and the harness uses neither. Because the
+  harness restores by copy, bucket B is the re-stamped case of step 2: every
+  sealed hour in it is late, so a rehearsal proves read completeness only. It
+  runs no maintenance, and it says nothing about compaction or erasure on a
+  restored bucket.
 
 ## Rehearsal record
 
