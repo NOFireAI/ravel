@@ -859,7 +859,7 @@ such an error, not a refusal.
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
-| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the estimate of the deadline section below, at the route's spill and range worker counts, passes `max_compaction_lifetime`. `detail` names the worker counts and both times in milliseconds. |
+| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. `detail` names the worker counts and both times in milliseconds. |
 
 The spill writes one fragment per stream per group of inputs, so a unit whose
 groups each hold one or two inputs can write well past its stored bytes. On
@@ -929,14 +929,21 @@ refused unit's figure holds what the spill wrote before it refused plus the
 two-level merge's runs. A spill that completes also logs its own total as
 `scratch_bytes` on its `scatter spill wrote the unit's rows to scratch` line.
 
-The deadline checks of the next section apply to the route as well:
-`between_levels` after the spill and before the build, and
-`before_part_put` before each segment PUT. The after-plan estimate is a
+The deadline checks of the compaction lifetime section below apply to the
+route as well: `between_levels` after the spill and before the build, and
+`before_part_put` before each segment PUT. Both compare the clock against
+the lifetime; neither uses an estimate. The after-plan estimate is a
 refusal on the route, not an abandon: once its worker counts are sized, and
-before it reserves scratch, a unit whose estimate passes the lifetime is
-refused as `estimate_over_lifetime`. That refusal counts no abandon, so the
-two-level merge then runs its own `estimate_after_plan` check at its own
-worker counts, and builds the unit or abandons the run there.
+before it reserves scratch, a unit whose elapsed time plus the route
+model's estimate (the route model in that section) passes the lifetime is
+refused as `estimate_over_lifetime`. The route's check prices the route,
+not a two-level merge: at 2 spill and 2 range workers on a share of 2, the
+two-level model gives a 109,822,045 row unit 3,538.7 s after its plan,
+which with 112 s of the run elapsed passes the hour, and the route model
+gives it 1,136.7 s, which does not. That refusal counts no abandon, so
+the two-level merge then runs its own `estimate_after_plan` check, with the
+two-level model at its own worker counts, and builds the unit or abandons
+the run there.
 
 ### Compaction cost report
 
@@ -1407,9 +1414,31 @@ levels' estimate passes the lifetime, the run stops before level 1 with the
 `estimate_after_plan` reason above. The merge's shape is kept, so the next
 attempt of that bucket is admitted on it.
 
-The calibration runs (ravel-server 0.37.0, real logs data, one
-shard-hour per unit; a count marked * was not reported and is the value
-taken):
+The scatter route's after-plan check (`estimate_over_lifetime`, in the
+one-pass scatter route section above) prices the route with its own model instead,
+the remaining seconds of its spill and build:
+
+```text
+route_secs = rows * s / min(Ws, share) + rows * b / min(Wr, share)
+s = 13.1   spill worker-microseconds per row   (measured 12.66 to 13.02)
+b = 7.6    build worker-microseconds per row   (measured 7.27 to 7.55)
+```
+
+where `Ws` and `Wr` are the route's spill and range worker counts and each
+divisor is at least 1. A worker-microsecond is wall time times workers, so
+no busy-cores factor applies. The constants are the upper end of five route
+units of 61,378,050 to 105,493,203 rows, rounded up, measured on
+2026-12-12 at 2 spill and 2 range workers on a share of 2 of an
+n2d-standard-8's 8 cores, with 120,000 log lines/s of ingest on the same
+node. The model predicts those units at
+635.3 s to 1,091.9 s and they measured 611.6 s to 1,053.0 s, 0.96 to 0.99
+of it. Worker counts other than 2 and a node with no ingest load are
+predicted, not measured. Admission prices a unit with the two-level
+estimate above whether or not the route will build it.
+
+The two-level model's calibration runs (ravel-server 0.37.0, real logs
+data, one shard-hour per unit; a count marked * was not reported and is the
+value taken):
 
 | Run | Node, units at once | Rows | W1 | W2 | Share | Predicted | Measured | Measured / predicted |
 |---|---|---|---|---|---|---|---|---|
