@@ -599,6 +599,57 @@ pub fn estimate_unit_wall_secs(
         + estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share)
 }
 
+/// The scatter route's spill cost per input row, in worker-microseconds
+/// (wall seconds x spill workers / rows): five route units measured 12.66
+/// to 13.02, and this is the upper end rounded up to one decimal. Measured
+/// with 2 workers per stage on a share of 2 of 8 cores, with 120,000 log
+/// lines/s of ingest on the same node, n2d-standard-8, 2026-12-12 (issue
+/// #3853 comment 7658540811).
+pub const ROUTE_MODEL_SPILL_WORKER_US_PER_ROW: f64 = 13.1;
+/// The scatter route's build cost per input row, in worker-microseconds
+/// (wall seconds x range workers / rows): the same five units measured 7.27
+/// to 7.55, and this is the upper end rounded up to one decimal, under the
+/// conditions of [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
+
+/// The predicted wall seconds of the scatter route's spill and build, after
+/// its plan, for `rows` input rows on `spill_workers` and `range_workers`
+/// on a `core_share` of the cores:
+///
+/// `rows x s / min(Ws, share) + rows x b / min(Wr, share)`, each divisor at
+/// least 1, with `s` = [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`] and `b` =
+/// [`ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`]. The constants are per worker as
+/// measured (wall seconds x workers / rows), so no busy-cores factor
+/// ([`UNIT_MODEL_BUSY_CORES_PER_WORKER`]) applies.
+///
+/// Against the five units of issue #3853 comment 7658540811 (2 spill and 2
+/// range workers on a share of 2 of an n2d-standard-8's cores, 120,000 log
+/// lines/s of ingest on the same node; measured is spill plus build wall
+/// time, from the plan's end to the built unit):
+///
+/// | rows | predicted s | measured s | measured / predicted |
+/// |---|---|---|---|
+/// | 61,378,050 | 635.3 | 611.6 | 0.96 |
+/// | 62,922,314 | 651.2 | 646.6 | 0.99 |
+/// | 63,889,905 | 661.3 | 654.7 | 0.99 |
+/// | 63,117,280 | 653.3 | 640.7 | 0.98 |
+/// | 105,493,203 | 1,091.9 | 1,053.0 | 0.96 |
+///
+/// Not measured: worker counts other than 2, and a node with no ingest
+/// load. Those shapes are predicted.
+pub fn estimate_route_secs(
+    rows: u64,
+    spill_workers: usize,
+    range_workers: usize,
+    core_share: usize,
+) -> f64 {
+    let share = core_share.max(1);
+    let spill = spill_workers.max(1).min(share) as f64;
+    let build = range_workers.max(1).min(share) as f64;
+    rows as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / spill / 1e6
+        + rows as f64 * ROUTE_MODEL_BUILD_WORKER_US_PER_ROW / build / 1e6
+}
+
 /// Per-process pacing of compaction units (issue #4927): the clock the
 /// in-merge deadline checks read, and, when on, the admission rule. One
 /// instance is shared, through an `Arc` on [`CompactorConfig::unit_pacing`],
@@ -810,7 +861,10 @@ pub(crate) fn check_unit_estimate_after_plan(
         ),
         _ => level2_workers,
     };
-    let estimate = finish_estimate(deadline, rows, level1_workers, level2_workers, core_share);
+    let estimate = finish_estimate(
+        deadline,
+        estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share),
+    );
     if !estimate.past_lifetime() {
         return Ok(());
     }
@@ -848,7 +902,7 @@ pub(crate) fn check_unit_estimate_after_plan(
     })
 }
 
-/// A unit's elapsed time and its estimated remaining levels against its
+/// A unit's elapsed time and its estimated remaining time against its
 /// lifetime ([`finish_estimate`]).
 #[derive(Debug, Clone, Copy)]
 struct FinishEstimate {
@@ -867,46 +921,45 @@ impl FinishEstimate {
     }
 }
 
-/// The elapsed time of `deadline`'s run plus [`estimate_unit_levels_secs`]
-/// over `rows` at the given worker counts.
-fn finish_estimate(
-    deadline: &RunDeadline,
-    rows: u64,
-    level1_workers: usize,
-    level2_workers: usize,
-    core_share: usize,
-) -> FinishEstimate {
+/// The elapsed time of `deadline`'s run plus `remaining_secs`, the
+/// estimate of what the run has left.
+fn finish_estimate(deadline: &RunDeadline, remaining_secs: f64) -> FinishEstimate {
     let elapsed_ns = deadline.clock.now_ns().saturating_sub(deadline.start_ns);
     FinishEstimate {
         elapsed_ns,
-        remaining_secs: estimate_unit_levels_secs(rows, level1_workers, level2_workers, core_share),
+        remaining_secs,
         lifetime_ns: deadline.lifetime_ns,
     }
 }
 
 /// An estimated finish past the run's lifetime, in whole milliseconds since
-/// the run started ([`unit_estimate_past_lifetime`]).
+/// the run started ([`route_estimate_past_lifetime`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EstimatePastLifetime {
     pub(crate) finish_ms: u64,
     pub(crate) lifetime_ms: u64,
 }
 
-/// The after-plan estimate of [`check_unit_estimate_after_plan`] at
-/// `level1_workers` and `level2_workers` on `core_share` cores, without its
-/// effects: it records no abandon on the run's [`RunDeadline`], counts
-/// nothing, logs nothing and keeps no shape. `Some` when, with admission on,
-/// the estimated finish passes the lifetime. A caller that declines the
-/// unit on it leaves the run's first abandon to a later check.
-pub(crate) fn unit_estimate_past_lifetime(
+/// The scatter route's after-plan estimate: the run's elapsed time plus
+/// [`estimate_route_secs`] at `spill_workers` and `range_workers` on
+/// `core_share` cores, against the run's lifetime. `Some` when, with
+/// admission on, the estimated finish passes the lifetime. Unlike
+/// [`check_unit_estimate_after_plan`] it records no abandon on the run's
+/// [`RunDeadline`], counts nothing, logs nothing and keeps no shape, so a
+/// caller that declines the unit on it leaves the run's first abandon to a
+/// later check.
+pub(crate) fn route_estimate_past_lifetime(
     config: &CompactorConfig,
     rows: u64,
-    level1_workers: usize,
-    level2_workers: usize,
+    spill_workers: usize,
+    range_workers: usize,
     core_share: usize,
 ) -> Option<EstimatePastLifetime> {
     let (_, deadline) = run_admission(config)?;
-    let estimate = finish_estimate(deadline, rows, level1_workers, level2_workers, core_share);
+    let estimate = finish_estimate(
+        deadline,
+        estimate_route_secs(rows, spill_workers, range_workers, core_share),
+    );
     estimate.past_lifetime().then(|| EstimatePastLifetime {
         finish_ms: (estimate.finish_secs() * 1e3).ceil() as u64,
         lifetime_ms: u64::try_from(estimate.lifetime_ns / 1_000_000).unwrap_or(0),
@@ -3589,6 +3642,249 @@ mod pacing_tests {
         assert_eq!(
             estimate_unit_wall_secs(92_000_000, 4, 9, 4).to_bits(),
             estimate_unit_wall_secs(92_000_000, 4, 5, 4).to_bits()
+        );
+    }
+
+    /// The five route units of issue #3853 comment 7658540811, at 2 spill
+    /// and 2 range workers on a share of 2: each prediction is the doc
+    /// comment's figure, and spill plus build as measured is 0.96 to 0.99
+    /// of it. Each constant is the largest per-row figure of the five,
+    /// wall seconds x 2 workers / rows, rounded up to one decimal.
+    #[test]
+    fn route_model_reproduces_the_five_measured_units() {
+        let mut spill_max: f64 = 0.0;
+        let mut build_max: f64 = 0.0;
+        for (rows, spill_secs, build_secs, predicted, ratio) in [
+            (61_378_050, 388.6, 223.0, 635.3, 0.96),
+            (62_922_314, 409.2, 237.4, 651.2, 0.99),
+            (63_889_905, 415.9, 238.8, 661.3, 0.99),
+            (63_117_280, 407.0, 233.7, 653.3, 0.98),
+            (105_493_203, 669.5, 383.5, 1_091.9, 0.96),
+        ] {
+            let estimate = estimate_route_secs(rows, 2, 2, 2);
+            close(estimate, predicted);
+            let measured: f64 = spill_secs + build_secs;
+            assert!(
+                ((measured / estimate) - ratio).abs() < 0.005,
+                "{rows}: {measured} / {estimate}"
+            );
+            spill_max = spill_max.max(spill_secs * 2.0 / rows as f64 * 1e6);
+            build_max = build_max.max(build_secs * 2.0 / rows as f64 * 1e6);
+        }
+        let rounded_up = |x: f64| (x * 10.0).ceil() / 10.0;
+        close(spill_max, 13.02);
+        close(build_max, 7.55);
+        assert_eq!(
+            rounded_up(spill_max).to_bits(),
+            ROUTE_MODEL_SPILL_WORKER_US_PER_ROW.to_bits()
+        );
+        assert_eq!(
+            rounded_up(build_max).to_bits(),
+            ROUTE_MODEL_BUILD_WORKER_US_PER_ROW.to_bits()
+        );
+    }
+
+    /// The rows of shard 1's unit in issue #3853 comment 7658540811.
+    const MEASURED_ROWS: u64 = 109_822_045;
+
+    /// A run's config with unit admission on, `elapsed_secs` into a run of
+    /// `lifetime_ns`. With `abandoned`, the run has already recorded its
+    /// first abandon, so a check counts nothing on the process-wide abandon
+    /// counters other tests read.
+    fn admitted_run(elapsed_secs: i64, lifetime_ns: i64, abandoned: bool) -> CompactorConfig {
+        let clock = Arc::new(FixedClock::new(elapsed_secs * 1_000_000_000));
+        let pacing = UnitPacing::new(clock.clone())
+            .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8));
+        CompactorConfig {
+            max_compaction_lifetime_ns: lifetime_ns,
+            unit_pacing: Some(Arc::new(pacing)),
+            run_deadline: Some(RunDeadline {
+                clock,
+                start_ns: 0,
+                lifetime_ns,
+                bucket: logs_bucket(SHARD),
+                abandoned: Arc::new(std::sync::atomic::AtomicBool::new(abandoned)),
+            }),
+            ..CompactorConfig::default()
+        }
+    }
+
+    fn route_check(
+        config: &CompactorConfig,
+        rows: u64,
+        spill_workers: usize,
+        range_workers: usize,
+    ) -> Option<EstimatePastLifetime> {
+        route_estimate_past_lifetime(config, rows, spill_workers, range_workers, 2)
+    }
+
+    /// Issue #3853 comment 7658540811: the two-level model refused shard
+    /// 1's unit of 109,822,045 rows at 2 spill and 2 range workers on a
+    /// share of 2, 111.4 s into its run, for a finish of 3,650,131 ms. The
+    /// route model prices its spill and build at 1,136.65816575 s, so 112 s
+    /// into the run under the default hour the route's check does not
+    /// refuse it.
+    #[test]
+    fn route_check_admits_the_measured_unit() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        assert_eq!(lifetime_ns, 3_600_000_000_000);
+        assert_eq!(
+            estimate_route_secs(MEASURED_ROWS, 2, 2, 2).to_bits(),
+            1_136.658_165_75_f64.to_bits()
+        );
+        let config = admitted_run(112, lifetime_ns, false);
+        assert_eq!(
+            route_check(&config, MEASURED_ROWS, 2, 2),
+            None,
+            "the route finishes the measured unit inside its lifetime"
+        );
+    }
+
+    /// A unit too large for the route to finish is still refused, with the
+    /// model's finish. At 2 and 2 workers 112 s into the default hour,
+    /// 338,000,000 rows finish at 3,610,300 ms and are refused;
+    /// 337,000,000 finish at 3,599.95 s and are not. The check records no
+    /// abandon on the run.
+    #[test]
+    fn route_check_refuses_a_unit_past_its_lifetime_by_size() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        let config = admitted_run(112, lifetime_ns, false);
+        assert_eq!(
+            route_check(&config, 338_000_000, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 3_610_300,
+                lifetime_ms: 3_600_000,
+            }),
+            "refused by size"
+        );
+        assert_eq!(
+            route_check(&config, 337_000_000, 2, 2),
+            None,
+            "a million rows fewer finishes inside the lifetime"
+        );
+        let deadline = config.run_deadline.as_ref().expect("deadline");
+        assert!(
+            !deadline.abandoned.load(Ordering::Acquire),
+            "the route's check records no abandon"
+        );
+    }
+
+    /// A unit started too late for the route to finish is refused with the
+    /// model's finish: the 109,822,045 row unit 2,464 s into its run
+    /// finishes at 3,600,659 ms and is refused; 2,463 s in it is not. With
+    /// admission off the check refuses nothing.
+    #[test]
+    fn route_check_refuses_a_unit_past_its_lifetime_by_elapsed_time() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        let late = admitted_run(2_464, lifetime_ns, false);
+        assert_eq!(
+            route_check(&late, MEASURED_ROWS, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 3_600_659,
+                lifetime_ms: 3_600_000,
+            }),
+            "refused by elapsed time"
+        );
+        let earlier = admitted_run(2_463, lifetime_ns, false);
+        assert_eq!(
+            route_check(&earlier, MEASURED_ROWS, 2, 2),
+            None,
+            "a second less elapsed finishes inside the lifetime"
+        );
+
+        let off = CompactorConfig {
+            unit_pacing: Some(Arc::new(UnitPacing::new(Arc::new(FixedClock::new(0))))),
+            ..late
+        };
+        assert_eq!(
+            route_check(&off, MEASURED_ROWS, 2, 2),
+            None,
+            "admission off"
+        );
+    }
+
+    /// The two-level merge's after-plan check keeps the two-level model:
+    /// the 109,822,045 row unit at 2 and 2 workers on a share of 2 prices
+    /// at 3,538.710 s, so 112 s into its run it finishes at 3,650.710 s,
+    /// past the default hour and past a lifetime of 3,650,710 ms, and
+    /// inside one of 3,650,711 ms.
+    #[test]
+    fn two_level_check_keeps_the_two_level_model() {
+        let remaining = estimate_unit_levels_secs(MEASURED_ROWS, 2, 2, 2);
+        assert_eq!(remaining.to_bits(), 3_538.710_338_888_888_6_f64.to_bits());
+        let check = |lifetime_ns: i64| {
+            check_unit_estimate_after_plan(
+                &admitted_run(112, lifetime_ns, true),
+                None,
+                MEASURED_ROWS,
+                2,
+                2,
+                2,
+            )
+        };
+        let abandoned = |result: Result<()>| {
+            matches!(
+                result,
+                Err(MaintainError::ClaimLost {
+                    at: "estimate_after_plan"
+                })
+            )
+        };
+        assert!(
+            abandoned(check(CompactorConfig::default().max_compaction_lifetime_ns)),
+            "the two-level check abandons the measured unit"
+        );
+        assert!(
+            abandoned(check(3_650_710_000_000)),
+            "finish past 3,650,710 ms"
+        );
+        assert!(
+            check(3_650_711_000_000).is_ok(),
+            "finish inside 3,650,711 ms"
+        );
+    }
+
+    /// The route model's worker counts and share: 1 spill and 1 range
+    /// worker take twice the time of 2 and 2, a share of 1 holds 2 workers
+    /// to the 1-worker figure, each stage counts its own workers, and a
+    /// count or share of 0 prices as 1.
+    #[test]
+    fn route_model_follows_worker_counts_and_share() {
+        let two = estimate_route_secs(MEASURED_ROWS, 2, 2, 2);
+        let one = estimate_route_secs(MEASURED_ROWS, 1, 1, 2);
+        assert_eq!(
+            one.to_bits(),
+            (2.0 * two).to_bits(),
+            "1 and 1 is twice 2 and 2"
+        );
+        assert_eq!(one.to_bits(), 2_273.316_331_5_f64.to_bits());
+        assert_eq!(
+            estimate_route_secs(MEASURED_ROWS, 2, 2, 1).to_bits(),
+            one.to_bits(),
+            "a share of 1 holds 2 workers to 1"
+        );
+        assert!(
+            estimate_route_secs(MEASURED_ROWS, 1, 2, 2)
+                > estimate_route_secs(MEASURED_ROWS, 2, 1, 2),
+            "the spill costs more per row than the build"
+        );
+        assert_eq!(
+            estimate_route_secs(MEASURED_ROWS, 0, 0, 0).to_bits(),
+            estimate_route_secs(MEASURED_ROWS, 1, 1, 1).to_bits()
+        );
+        // Through the check, 112 s into the hour: 170,000,000 rows finish
+        // at 1,871.5 s on 2 and 2 workers, and at 3,631,000 ms on 1 and 1
+        // or on 2 and 2 held to a share of 1.
+        let config = admitted_run(112, NS_PER_HOUR, false);
+        let past = Some(EstimatePastLifetime {
+            finish_ms: 3_631_000,
+            lifetime_ms: 3_600_000,
+        });
+        assert_eq!(route_check(&config, 170_000_000, 2, 2), None);
+        assert_eq!(route_check(&config, 170_000_000, 1, 1), past);
+        assert_eq!(
+            route_estimate_past_lifetime(&config, 170_000_000, 2, 2, 1),
+            past
         );
     }
 

@@ -1324,22 +1324,25 @@ async fn f9_scatter_refuses_a_range_worker_over_the_ceiling() {
     );
 }
 
-/// F1 with unit admission on, the spill pinned to one worker and one range
-/// worker configured: the route's after-plan estimate, at one level-1 and
-/// one level-2 worker, sits above the two-level merge's, whose level 1 runs
-/// more workers. Under a lifetime between the two, the route refuses the
-/// unit as `estimate_over_lifetime` before any scratch is created, and the
-/// two-level merge builds it with the oracle's output. Under a lifetime
-/// below both, the route still refuses, and the two-level merge's own check
-/// is the run's first abandon: it logs the abandon line once, and the run
-/// is abandoned with nothing published.
+/// F1 with unit admission on, the spill pinned to one worker and 150
+/// encode tasks configured, which fit one range worker's share of F1's
+/// ceiling and not two workers' shares, so the route derives one range
+/// worker: the route's after-plan estimate ([`crate::compact::estimate_route_secs`]
+/// at 1 spill and 1 range worker) sits above the two-level merge's
+/// ([`crate::compact::estimate_unit_levels_secs`] at the level-1 and
+/// level-2 workers its check prices). Under a lifetime between the two, the
+/// route refuses the unit as `estimate_over_lifetime` before any scratch is
+/// created, and the two-level merge builds it with the oracle's output.
+/// Under a lifetime below both, the route still refuses, and the two-level
+/// merge's own check is the run's first abandon: it logs the abandon line
+/// once, and the run is abandoned with nothing published.
 #[tokio::test]
 async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
     let fixture = f1();
     let rows = unit_rows(&fixture);
     let base = f1_config(&fixture).await;
     let base = CompactorConfig {
-        level2_workers: Some(1),
+        rlog_scatter_encode_tasks: Some(150),
         merge_cursor_budget_bytes: base.merge_resident_ceiling_bytes.expect("ceiling"),
         ..base
     };
@@ -1353,10 +1356,16 @@ async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
     let line = probe.run.line("rlog two-level merge (ADR-3853)");
     let level1_workers = log_field(&line, "level1_workers") as usize;
     let share = log_field(&line, "cores_per_unit") as usize;
-    assert_eq!(log_field(&line, "level2_workers"), 1, "{line}");
+    // The after-plan check prices the joint derivation's `W2`, logged as
+    // `level2_workers_predicted` where it differs from the re-derived one.
+    let level2_workers = match log_field(&line, "level2_workers_predicted") {
+        0 => log_field(&line, "level2_workers"),
+        predicted => predicted,
+    } as usize;
     assert!(level1_workers > 1, "{line}");
-    let route_secs = crate::compact::estimate_unit_levels_secs(rows, 1, 1, share);
-    let two_level_secs = crate::compact::estimate_unit_levels_secs(rows, level1_workers, 1, share);
+    let route_secs = crate::compact::estimate_route_secs(rows, 1, 1, share);
+    let two_level_secs =
+        crate::compact::estimate_unit_levels_secs(rows, level1_workers, level2_workers, share);
     assert!(two_level_secs < route_secs, "{two_level_secs} {route_secs}");
 
     let knobs = Knobs {
@@ -1418,6 +1427,11 @@ async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
         log_field(&abandon, "level1_workers") as usize,
         level1_workers,
         "the two-level merge's check abandoned: {abandon}"
+    );
+    assert_eq!(
+        log_field(&abandon, "level2_workers") as usize,
+        level2_workers,
+        "{abandon}"
     );
     assert_eq!(abandoned.run.report.scratch_write_bytes, 0, "{log}");
     assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
