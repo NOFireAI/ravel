@@ -627,10 +627,10 @@ compaction reasoning, and the sweeper's re-verify LIST.
    still served, but those hours are never compacted. The plan outcome is the
    ordinary `BelowMinInputs { count: 0 }`; the cause shows in a warning per
    late record per pass, in `ravel_maintain_late_commit_records_total`, and in
-   `late_commit_records` from `ravel-cli maintain status --hour`. A copied bucket of 114,255 commit
-   records compacted 0 units in 19.5 hours this way. Do not
-   restore by copy when you can promote; if you must copy, plan for step 3.3's
-   fence-off run over every sealed hour, with its erasure check.
+   `late_commit_records` from `ravel-cli maintain status --hour`. A copied
+   bucket of 114,255 commit records compacted 0 units in 19.5 hours this way.
+   Do not restore by copy when you can promote; if you must copy, plan for
+   step 3.3's fence-off run over every sealed hour, with its erasure check.
 3. **Reconcile to a consistency point.** This step repairs the lack of
    ordering in replication, with three shipped tools:
    1. Run `ravel-cli maintain verify-custody` in its versioning-aware mode.
@@ -900,8 +900,9 @@ real rehearsal, not from estimation. The definitions are:
   live writer during the disaster, and the harness uses neither. Because the
   harness restores by copy, bucket B is the re-stamped case of step 2: every
   sealed hour in it is late, so a rehearsal proves read completeness only. It
-  runs no maintenance, and it says nothing about compaction or erasure on a
-  restored bucket.
+  runs `maintain verify-custody`, `commit reconstruct` and the catalog fold and
+  verify, but no compaction pass, so it says nothing about compaction or
+  erasure on a restored bucket.
 
 ## Rehearsal record
 
