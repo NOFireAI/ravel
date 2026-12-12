@@ -464,6 +464,11 @@ path = "src/bin/fulltext_sidecar_report.rs"
 bench = false
 
 [[bin]]
+name = "token_census"
+path = "src/bin/token_census.rs"
+bench = false
+
+[[bin]]
 name = "parquet_baseline"
 path = "src/bin/parquet_baseline.rs"
 required-features = ["parquet-baseline"]

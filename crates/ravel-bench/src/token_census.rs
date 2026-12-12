@@ -915,6 +915,18 @@ pub fn figure_line(f: &Figure) -> String {
     }
 }
 
+/// The host a census ran on: git HEAD, `uname -m`, CPU count and total
+/// memory in KiB.
+pub fn host() -> (String, String, usize, u64) {
+    use crate::string_fingerprint_report::{command_out, git_head, mem_total_kib};
+    (
+        git_head(),
+        command_out("uname", &["-m"]),
+        std::thread::available_parallelism().map_or(1, usize::from),
+        mem_total_kib(),
+    )
+}
+
 /// The two RLOG objects of the hand-built fixture: the first holds two blocks
 /// of three rows, the second one block of two.
 pub fn fixture_objects() -> Result<Vec<Vec<u8>>, String> {
