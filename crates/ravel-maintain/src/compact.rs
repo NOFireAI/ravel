@@ -600,16 +600,16 @@ pub fn estimate_unit_wall_secs(
 }
 
 /// The scatter route's spill cost per input row, in worker-microseconds
-/// (wall seconds x spill workers / rows): the upper end of the 12.66 to
-/// 13.02 five route units measured, rounded up. Measured with 2 workers per
-/// stage on a share of 2 of 8 cores, with 120,000 log lines/s of ingest on
-/// the same node, n2d-standard-8, 2026-12-12 (issue #3853 comment
-/// 7658540811).
+/// (wall seconds x spill workers / rows): five route units measured 12.66
+/// to 13.02, and this is the upper end rounded up to one decimal. Measured
+/// with 2 workers per stage on a share of 2 of 8 cores, with 120,000 log
+/// lines/s of ingest on the same node, n2d-standard-8, 2026-12-12 (issue
+/// #3853 comment 7658540811).
 pub const ROUTE_MODEL_SPILL_WORKER_US_PER_ROW: f64 = 13.1;
 /// The scatter route's build cost per input row, in worker-microseconds
-/// (wall seconds x range workers / rows): the upper end of the 7.27 to 7.55
-/// the same five units measured, rounded up, under the same conditions as
-/// [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+/// (wall seconds x range workers / rows): the same five units measured 7.27
+/// to 7.55, and this is the upper end rounded up to one decimal, under the
+/// conditions of [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
 pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
 
 /// The predicted wall seconds of the scatter route's spill and build, after
@@ -3648,9 +3648,12 @@ mod pacing_tests {
     /// The five route units of issue #3853 comment 7658540811, at 2 spill
     /// and 2 range workers on a share of 2: each prediction is the doc
     /// comment's figure, and spill plus build as measured is 0.96 to 0.99
-    /// of it.
+    /// of it. Each constant is the largest per-row figure of the five,
+    /// wall seconds x 2 workers / rows, rounded up to one decimal.
     #[test]
     fn route_model_reproduces_the_five_measured_units() {
+        let mut spill_max: f64 = 0.0;
+        let mut build_max: f64 = 0.0;
         for (rows, spill_secs, build_secs, predicted, ratio) in [
             (61_378_050, 388.6, 223.0, 635.3, 0.96),
             (62_922_314, 409.2, 237.4, 651.2, 0.99),
@@ -3665,7 +3668,20 @@ mod pacing_tests {
                 ((measured / estimate) - ratio).abs() < 0.005,
                 "{rows}: {measured} / {estimate}"
             );
+            spill_max = spill_max.max(spill_secs * 2.0 / rows as f64 * 1e6);
+            build_max = build_max.max(build_secs * 2.0 / rows as f64 * 1e6);
         }
+        let rounded_up = |x: f64| (x * 10.0).ceil() / 10.0;
+        close(spill_max, 13.02);
+        close(build_max, 7.55);
+        assert_eq!(
+            rounded_up(spill_max).to_bits(),
+            ROUTE_MODEL_SPILL_WORKER_US_PER_ROW.to_bits()
+        );
+        assert_eq!(
+            rounded_up(build_max).to_bits(),
+            ROUTE_MODEL_BUILD_WORKER_US_PER_ROW.to_bits()
+        );
     }
 
     /// The rows of shard 1's unit in issue #3853 comment 7658540811.
