@@ -3042,24 +3042,39 @@ cores, so a unit beside it would pass the share. Units outside admission
 (metrics and spans compaction, sweeps) run beside it within the fan-out's
 bound, as beside any unit.
 
-The route's lifetime check (`unit_estimate_past_lifetime`) is a known
-limit: it prices the route's spill and build with the two-level merge's
-level-1 and level-2 constants at the route's worker counts, 2 spill and 2
-range workers on a share of 2, and so over-predicts the route. With no time
-elapsed before the check, 108,000,000 rows finish at 3,480.0 s, inside the
-3,600 s lifetime, and the route proceeds; 117,000,000 rows finish at
-3,770.0 s and the route refuses them. At a share of 2 it refuses from
-111,724,138 rows (pinned by the ravel-maintain test
-`route_lifetime_check_at_the_share_for_the_benchmark_units`). On a share of
-2 of 8 cores the route built a unit of about 105.5 million rows in 1,147 s,
-where the check's formula gives 3,399.4 s for 105,500,000 rows (the same
-test), and the check refused two units of about 108.5 million and 109.8
-million rows as `estimate_over_lifetime` (measured 2026-12-12, issue #3853
-comment 7658540811). So the route builds a unit planned `share_route` only
-when this check passes. When it refuses, the refusal is recorded and the
-bucket's next attempt is planned without the route, which is the intended
-outcome for a unit the route's estimate says cannot finish on the share. A
-measured route price is to replace the check.
+The route's lifetime check (`route_estimate_past_lifetime`) is the one the
+route lifetime model amendment decides: it prices the route's spill and
+build with that amendment's route model at the route's worker counts. On a
+share of 2 with a budget that does not hold them lower those are 2 spill
+and 2 range workers (the ravel-maintain test
+`route_plan_sizes_from_the_cpu_share`), 10.35 microseconds per row. With no
+time elapsed before the check, 108,000,000 rows finish at 1,117.8 s and
+117,000,000 rows at 1,210.95 s, inside the 3,600 s lifetime, and the route
+proceeds; 348,000,000 rows finish at 3,601.8 s and the route refuses them.
+At a share of 2 it refuses from 347,826,087 rows (pinned by the
+ravel-maintain test
+`route_lifetime_check_at_the_share_for_the_benchmark_units`). The history
+behind that amendment: on a share of 2 of 8 cores the check it replaced,
+which priced the route with the two-level model, refused two units of about
+108.5 million and 109.8 million rows as `estimate_over_lifetime` while the
+route built a unit of about 105.5 million rows in 1,147 s (measured
+2026-12-12, issue #3853 comment 7658540811). So the route builds a unit
+planned `share_route` only when this check passes. When it refuses, the
+refusal is recorded and the bucket's next attempt is planned without the
+route, which is the intended outcome for a unit the route's estimate says
+cannot finish on the share.
+
+An hour of 120,000 log lines/s is 432,000,000 rows, four units of
+108,000,000 rows when four shards hold it evenly. The route's check admits
+such a unit on a share of 2, as above. The five units of the route lifetime
+model amendment's table were built on the share's 2 cores under that ingest
+rate at 89,188 to 91,981 rows/s, rows over their plan, spill and build
+seconds, about 90,000 rows/s (measured 2026-12-12, issue #3853 comment
+7658540811). At 90,000 rows/s a 108,000,000 row unit takes 1,200 s, and
+four of them, built one at a time as `share_route` units are, take 4,800 s,
+longer than the hour they arrive in (arithmetic on the measured rate; no
+run has measured that backlog). That is an input to the choice of the
+share's default, and this amendment does not change it.
 
 On 8 cores at the default share, a unit of run D's shape (117,000,000 rows)
 with its stream estimate known is predicted at 3,870.6 s alone on the
@@ -3073,9 +3088,10 @@ machine when it cannot take the route, and on the share's 2 cores with
 reason `share_route` when it can (pinned by the ravel-maintain tests
 `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine` and
 `share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`). When
-the merge calls the route for it there, the route's lifetime check refuses
-117,000,000 rows (3,770.0 s, above), and after a route refusal, or after a
-lifetime abandon of the
+the merge calls the route for it there, the route's lifetime check does not
+refuse 117,000,000 rows with no time elapsed (1,210.95 s, above), so the
+route builds the unit on those 2 cores when its other checks pass too.
+After a route refusal, or after a lifetime abandon of the
 `share_route` run, its next attempt runs on the whole machine
 (`a_route_refusal_prices_the_next_attempt_without_the_route`,
 `a_share_route_abandon_is_kept_until_the_bucket_is_forgotten`).
