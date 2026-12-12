@@ -1951,12 +1951,13 @@ fn derive_level_workers(
     best
 }
 
-/// Whether a compaction unit bound for the two-level merge would try the
-/// scatter route under `config` (issue #3853): the switch the merge reads
-/// before it calls the route, and the configuration half of the route's
-/// first check, with range cutting on as compaction always runs it. Only an
-/// input with a sort descriptor, which needs the unit's catalogs, is left to
-/// the route itself.
+/// Whether `config` lets a compaction unit try the scatter route (issue
+/// #3853): the route's switch, and the configuration half of the route's
+/// first check, with range cutting on as compaction always runs it. It
+/// covers nothing about the unit. The merge calls the route only for a unit
+/// whose geometry sends it to the two-level merge, and the route's own
+/// checks (among them an input's sort descriptor, its sizing, its lifetime
+/// estimate and its scratch) run there, at merge time.
 pub(crate) fn scatter_route_available(config: &CompactorConfig) -> bool {
     config.rlog_scatter_route && scatter::config_check(config, RangeCut::On).is_ok()
 }

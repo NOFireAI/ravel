@@ -2980,29 +2980,58 @@ ingest loss the share removes.
 **The share route.** A unit that fits at no count up to the whole machine
 but can take the scatter route is force-admitted alone on the share's
 cores, at `k = 1` with the whole merge budget, with reason `share_route`.
-"Can take the route" is the predicate the merge itself reads before it
-calls the route: the compactor's `rlog_scatter_route` switch, and the
-configuration half of the route's first check (a scratch directory, the
-stored-size target not below the memory split target, range cutting on,
-as compaction always runs it), shared as one function with that check
-(`rlog::scatter_route_available`). Only an input's sort descriptor, which
-needs the catalogs, is left to the route at run time. The route's own
-lifetime check then decides whether the route builds the unit. Every
-refusal the route returns sends the whole unit to the two-level merge on
-those cores, so every refusal is recorded on the bucket's learned state,
-and admission prices that bucket's next attempt as a unit that cannot take
-the route: deadline widening, and the whole machine when no count fits.
-Without the record, a unit the route keeps refusing would be held on the
-share and stopped after the two-level merge's plan on every tick. What the
-route returns other than a refusal (a built unit, or an error such as a
-deadline abandon after the spill) needs no record: it does not hand the
-unit to the two-level merge. The scatter default amendment turns the route
-on in a `ravel-server` process that runs the maintenance loop and gives it
-a scratch directory by default, so there a unit that fits at no count takes
-this path. It takes the path without the route under
-`--no-maintain-rlog-scatter`, with no scratch directory
-(`--no-maintain-scratch-dir`, or a default directory that could not be
-established), and in `ravel-cli maintain`, which keeps the route off.
+"Can take the route" means two things at admission. The route is available
+under the process's configuration, which is one predicate
+(`rlog::scatter_route_available`): the compactor's `rlog_scatter_route`
+switch, and the configuration half of the route's first check (a scratch
+directory, the stored-size target not below the memory split target, range
+cutting on, as compaction always runs it), shared as one function with
+that check. And the bucket's learned state holds neither of the two records
+below. The predicate covers nothing about the unit. The merge calls the
+route only for a unit whose geometry D0 refuses, the unit bound for the
+two-level merge, and the route's own checks run there, at merge time, among
+them an input's sort descriptor, the sizing of its workers under the unit's
+ceiling, its lifetime estimate and its scratch need. So a `share_route`
+unit is not always built by the route. One whose geometry merges in one
+level runs that merge on the share's cores, and the route is not called.
+One the route refuses goes to the two-level merge on those cores.
+
+Two records on the bucket's learned state keep such a unit from being held
+on the share attempt after attempt. Every refusal the route returns is
+recorded (`route_refused`), since each sends the whole unit to the
+two-level merge on the share's cores. The first lifetime abandon of a run
+planned `share_route` is recorded too (`share_route_abandoned`), at
+whichever check stops it: an in-merge deadline check
+(`check_run_deadline`: the route's check after its spill, the two-level
+merge's check between its levels, and the check before a part PUT in the
+route's build and in either merge), the two-level merge's after-plan
+estimate check, or publish's lifetime check. A run planned with any other
+reason records no abandon. Admission prices a bucket with either record as
+a unit that cannot take the route: deadline widening, and the whole machine
+when no count fits. Without the first record, a unit the route keeps
+refusing would be held on the share and stopped after the two-level merge's
+plan on every tick. Without the second, a unit the lifetime abandoned on
+the share's cores was priced with the same inputs on its next attempt and
+planned `share_route` on the same cores again, where the lifetime could
+abandon it again, attempt after attempt on a node that does not go idle.
+Nothing clears either record, a publish included:
+each lasts as long as the bucket's learned state, which the process keeps
+in memory for 256 buckets, dropping the one added first. A unit the route
+builds needs no record. (Pinned by the ravel-maintain tests
+`f1_share_route_abandoned_after_the_spill_is_widened_next`,
+`a_share_route_unit_abandoned_in_a_one_level_merge_is_widened_next`,
+`a_share_route_unit_abandoned_at_publish_is_widened_next`,
+`a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next`,
+`a_lifetime_abandon_of_a_share_run_records_nothing` and
+`a_share_route_abandon_is_kept_until_the_bucket_is_forgotten`.)
+
+The scatter default amendment turns the route on in a `ravel-server`
+process that runs the maintenance loop and gives it a scratch directory by
+default, so there a unit that fits at no count takes this path. It takes
+the path without the route under `--no-maintain-rlog-scatter`, with no
+scratch directory (`--no-maintain-scratch-dir`, or a default directory that
+could not be established), and in `ravel-cli maintain`, which keeps the
+route off.
 
 A widened unit and a `share_route` unit run alone. Each is admitted only
 when no admitted unit runs, holds the whole merge budget, and is marked
@@ -3016,14 +3045,21 @@ bound, as beside any unit.
 The route's lifetime check (`unit_estimate_past_lifetime`) is a known
 limit: it prices the route's spill and build with the two-level merge's
 level-1 and level-2 constants at the route's worker counts, 2 spill and 2
-range workers on a share of 2, and so is expected to over-predict the route
-(predicted; no route run has been held to it). With no time elapsed before
-the check, 108,000,000 rows finish at 3,480.0 s, inside the 3,600 s
-lifetime, and the route proceeds; 117,000,000 rows finish at 3,770.0 s and
-the route refuses them. At a share of 2 it refuses from 111,724,138 rows
-(pinned by the ravel-maintain test
-`route_lifetime_check_at_the_share_for_the_benchmark_units`). A measured
-route price is to replace it.
+range workers on a share of 2, and so over-predicts the route. With no time
+elapsed before the check, 108,000,000 rows finish at 3,480.0 s, inside the
+3,600 s lifetime, and the route proceeds; 117,000,000 rows finish at
+3,770.0 s and the route refuses them. At a share of 2 it refuses from
+111,724,138 rows (pinned by the ravel-maintain test
+`route_lifetime_check_at_the_share_for_the_benchmark_units`). On a share of
+2 of 8 cores the route built a unit of about 105.5 million rows in 1,147 s,
+where the check's formula gives 3,399.4 s for 105,500,000 rows (the same
+test), and the check refused two units of about 108.5 million and 109.8
+million rows as `estimate_over_lifetime` (measured 2026-12-12, issue #3853
+comment 7658540811). So the route builds a unit planned `share_route` only
+when this check passes. When it refuses, the refusal is recorded and the
+bucket's next attempt is planned without the route, which is the intended
+outcome for a unit the route's estimate says cannot finish on the share. A
+measured route price is to replace the check.
 
 On 8 cores at the default share, a unit of run D's shape (117,000,000 rows)
 with its stream estimate known is predicted at 3,870.6 s alone on the
@@ -3036,13 +3072,20 @@ count (5,807.6 s on 2, 4,432.9 s on 8). Its first attempt runs on the whole
 machine when it cannot take the route, and on the share's 2 cores with
 reason `share_route` when it can (pinned by the ravel-maintain tests
 `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine` and
-`share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`); after
-a route refusal its next attempt runs on the whole machine
-(`a_route_refusal_prices_the_next_attempt_without_the_route`).
-`ravel_maintain_compaction_deadline_widened_total` counts the widened units,
-not `share_route` units, and each widened unit's plan line carries
-`share_cores`, `share_estimate_secs`, `widened_estimate_secs` and
-`deadline_fits` beside the chosen `cpu_share_cores`.
+`share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`). When
+the merge calls the route for it there, the route's lifetime check refuses
+117,000,000 rows (3,770.0 s, above), and after a route refusal, or after a
+lifetime abandon of the
+`share_route` run, its next attempt runs on the whole machine
+(`a_route_refusal_prices_the_next_attempt_without_the_route`,
+`a_share_route_abandon_is_kept_until_the_bucket_is_forgotten`).
+`ravel_maintain_compaction_deadline_widened_total` counts the units planned
+`deadline_widening`, one per admitted attempt. A `share_route` unit is not
+counted; an attempt of its bucket planned `deadline_widening` after a
+recorded route refusal or `share_route` abandon is counted. Each
+widened unit's plan line carries `share_cores`, `share_estimate_secs`,
+`widened_estimate_secs` and `deadline_fits` beside the chosen
+`cpu_share_cores`.
 
 **Logs.** Each unit that runs logs `compaction unit planned under a CPU
 share` with `cpu_share_reason` (`share`, `idle_widening`, `maintain_mode`,
@@ -3074,7 +3117,8 @@ is widened to the least cores at which it fits. Only one that fits at no
 count up to the whole machine is admitted with an estimate past the limit:
 on the share's cores when it can take the scatter route, else on the whole
 machine. The deadline checks end it if it overruns the lifetime, as before
-(predicted, not measured). Not bounded by the share: worker counts set by flag, encode
+(predicted, not measured), and a `share_route` unit they end is planned
+without the route on its next attempt. Not bounded by the share: worker counts set by flag, encode
 tasks multiplied across range workers, the one closed part a level-2 worker
 encodes while its next fills, and the read CPU gate, whose permits queries
 share and which is sized at startup; units run on the runtime threads

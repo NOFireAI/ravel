@@ -1454,6 +1454,188 @@ async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
     assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
 }
 
+/// A clock at the sealed now until it is armed and the run's ledger shows a
+/// scratch write, then one nanosecond past the lifetime.
+struct SpillTripClock {
+    ledger: RequestLedger,
+    lifetime_ns: i64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Clock for SpillTripClock {
+    fn now_ns(&self) -> i64 {
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
+            && self.ledger.report().scratch_writes > 0
+        {
+            sealed_now_ns() + self.lifetime_ns + 1
+        } else {
+            sealed_now_ns()
+        }
+    }
+}
+
+/// Issue #3853: F1 on a share of 2 of 8 cores while ingest is active, with
+/// the route on, under an admission limit of 1 ms (the fraction scaled down
+/// from the hour) that its 2,400 rows pass at every core count, since the
+/// model's plan term alone prices them at 2.064 ms. The first attempt is
+/// planned `share_route` on the share's 2 cores and the route takes it; the
+/// clock crosses the lifetime once the spill has written scratch, so the
+/// route's check between its spill and its build abandons the run. That
+/// counts `between_levels` once, counts no widened unit, and records the
+/// abandon on the bucket with no route refusal. The second attempt, inside
+/// its lifetime, is planned `deadline_widening` on all 8 cores, counts one
+/// widened unit and publishes.
+#[tokio::test]
+async fn f1_share_route_abandoned_after_the_spill_is_widened_next() {
+    let fixture = f1();
+    let rows = unit_rows(&fixture);
+    assert_eq!(rows, 2_400);
+    assert!(crate::compact::estimate_unit_wall_secs(rows, 8, 8, 8) > 0.001);
+    let base = f1_config(&fixture).await;
+    let dir = fresh_scratch("scatter-f1-share-route-abandoned");
+    let ledger = RequestLedger::new();
+    let clock = Arc::new(SpillTripClock {
+        ledger: ledger.clone(),
+        lifetime_ns: base.max_compaction_lifetime_ns,
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    assert_eq!(base.max_compaction_lifetime_ns, 3_600_000_000_000);
+    let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+        FixedClock::new(sealed_now_ns()),
+    )));
+    let pacing = Arc::new(
+        crate::compact::UnitPacing::new(clock.clone())
+            .with_admission(0.001 / 3_600.0, Some(8))
+            .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                crate::cpu_share::DEFAULT_INGEST_IDLE,
+                activity,
+            )),
+    );
+    let config = CompactorConfig {
+        rlog_scatter_route: true,
+        scratch_dir: Some(dir.clone()),
+        merge_cursor_budget_bytes: base.merge_resident_ceiling_bytes.expect("ceiling"),
+        unit_pacing: Some(Arc::clone(&pacing)),
+        request_ledger: Some(ledger.clone()),
+        merge_memory_tracker: Some(MergeMemoryTracker::new()),
+        ..base
+    };
+    assert!(scatter_route_available(&config));
+    let store = MemoryStore::new();
+    seed_fixture(&store, &fixture).await;
+    let attempt = || async {
+        USABLE_CORES_OVERRIDE.with(|c| c.set(Some(8)));
+        let (outcome, log) = compact_captured(&store, &config, false).await;
+        USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+        let run = Run {
+            report: ledger.report(),
+            tracker: MergeMemoryTracker::new(),
+            log,
+        };
+        let plan = run.line("compaction unit planned under a CPU share");
+        (outcome, run, plan)
+    };
+    let between = crate::compact::DeadlineAbandonReason::BetweenLevels;
+    let abandoned_before = crate::compact::compaction_deadline_abandoned_total(between);
+    let widened_before = crate::compact::compaction_deadline_widened_total();
+    let counted = || {
+        (
+            crate::compact::compaction_deadline_abandoned_total(between) - abandoned_before,
+            crate::compact::compaction_deadline_widened_total() - widened_before,
+        )
+    };
+
+    let (outcome, first, plan) = attempt().await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: crate::PublishOutcome::Abandoned,
+            })
+        ),
+        "{outcome:?}\n{}",
+        first.log
+    );
+    assert!(plan.contains("cpu_share_reason=\"share_route\""), "{plan}");
+    assert_eq!(
+        (
+            log_field(&plan, "cpu_share_cores"),
+            log_field(&plan, "share_cores"),
+            log_field(&plan, "usable_cores"),
+        ),
+        (2, 2, 8),
+        "{plan}"
+    );
+    assert!(plan.contains("deadline_fits=false"), "{plan}");
+    // The route held the unit: it spilled, refused nothing, and the
+    // two-level merge never ran, so the check that abandoned is the route's.
+    let r = &first.report;
+    assert!(r.scratch_writes > 0, "the spill ran: {r:?}");
+    assert_eq!(
+        (
+            r.scatter_rows,
+            r.fallback_rows,
+            r.fallback_reason,
+            r.level1_groups
+        ),
+        (0, 0, None, 0),
+        "{r:?}"
+    );
+    assert_eq!(r.part_put.requests, 0, "{r:?}");
+    assert!(
+        !first.log.contains("scatter route refused the unit"),
+        "{}",
+        first.log
+    );
+    let abandon = first.line("compaction abandoned:");
+    assert!(abandon.contains("reason=\"between_levels\""), "{abandon}");
+    assert_eq!(
+        counted(),
+        (1, 0),
+        "one between_levels abandon, and a share_route unit is not counted as widened"
+    );
+
+    clock
+        .armed
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let (outcome, second, plan) = attempt().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        plan.contains("cpu_share_reason=\"deadline_widening\""),
+        "the attempt after a share_route abandon is widened, not held on the share again: {plan}"
+    );
+    assert_eq!(
+        (
+            log_field(&plan, "cpu_share_cores"),
+            log_field(&plan, "share_cores"),
+            log_field(&plan, "usable_cores"),
+        ),
+        (8, 2, 8),
+        "{plan}"
+    );
+    assert!(plan.contains("deadline_fits=false"), "{plan}");
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
+        "{outcome:?}\n{}",
+        second.log
+    );
+    assert_eq!(
+        counted(),
+        (1, 1),
+        "the attempt after a recorded share_route abandon is counted as widened"
+    );
+    assert!(pacing.share_route_abandoned(&bucket()));
+    assert!(!pacing.route_refused(&bucket()));
+}
+
 /// The inputs of F10.
 const F10_INPUTS: u32 = 24;
 

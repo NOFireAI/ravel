@@ -89,9 +89,12 @@ pub enum CpuShareReason {
     /// take the scatter route.
     DeadlineWidening,
     /// Ingest was active, a lone unit's estimate fits the admission limit at
-    /// no core count up to the whole machine, and the unit can take the
-    /// scatter route: the share's cores, alone, where the route's own
-    /// lifetime check decides whether the route builds it.
+    /// no core count up to the whole machine, and the route is available to
+    /// it (switched on and configured, with no route refusal and no
+    /// `share_route` lifetime abandon recorded for its bucket): the share's
+    /// cores, alone. The merge calls the route there when the unit's
+    /// geometry sends it to the two-level merge, and the route's own checks
+    /// decide whether the route builds it.
     ShareRoute,
 }
 
