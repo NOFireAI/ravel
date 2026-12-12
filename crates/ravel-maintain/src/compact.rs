@@ -5940,7 +5940,7 @@ mod pacing_tests {
 
     /// An admitted unit's run config as `compact_bucket` builds it: the plan
     /// admission gave it, and the run's deadline starting at `clock`'s now.
-    fn admitted_run(
+    fn admitted_unit_run(
         config: &CompactorConfig,
         clock: &FixedClock,
         bucket: &Bucket,
@@ -5977,7 +5977,7 @@ mod pacing_tests {
             (crate::cpu_share::CpuShareReason::Share, 2, 8)
         );
         close(first.estimate_secs, 1_984.9);
-        let run = admitted_run(&config, &clock, &bucket, &first);
+        let run = admitted_unit_run(&config, &clock, &bucket, &first);
         let reason = DeadlineAbandonReason::BeforePartPut;
         let before = compaction_deadline_abandoned_total(reason);
         assert!(check_run_deadline(&run, reason).is_ok());
@@ -6027,7 +6027,7 @@ mod pacing_tests {
         let (ticket, first) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
         assert_eq!(first.cpu, plan.share_route());
         assert_eq!((first.cpu.cores, first.cpu.usable_cores), (2, 8));
-        let run = admitted_run(&config, &clock, &bucket, &first);
+        let run = admitted_unit_run(&config, &clock, &bucket, &first);
         clock.set(config.max_compaction_lifetime_ns + 1);
         assert!(check_run_deadline(&run, DeadlineAbandonReason::BetweenLevels).is_err());
         drop(ticket);
@@ -6083,7 +6083,7 @@ mod pacing_tests {
         let bucket = logs_bucket(1);
         let (ticket, first) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
         assert_eq!(first.cpu, plan.share_route());
-        let run = admitted_run(&config, &clock, &bucket, &first);
+        let run = admitted_unit_run(&config, &clock, &bucket, &first);
         close(estimate_unit_levels_secs(117_000_000, 2, 1, 2), 5_707.0);
         let reason = DeadlineAbandonReason::EstimateAfterPlan;
         let before = compaction_deadline_abandoned_total(reason);
@@ -6375,14 +6375,17 @@ mod pacing_tests {
         assert_share_route_then_widened(&first, &second, &pacing);
     }
 
-    /// The route's own lifetime check ([`unit_estimate_past_lifetime`]) for
+    /// The route's own lifetime check ([`route_estimate_past_lifetime`]) for
     /// the benchmark's unit sizes on a share of 2 of 8 cores, where the
     /// route runs 2 spill and 2 range workers on 2 cores
     /// (`rlog::scatter`'s `route_plan_sizes_from_the_cpu_share`). It prices
-    /// them with the two-level merge's level constants: with no time
-    /// elapsed, 108,000,000 rows finish at 3,480.0 s, inside the 3,600 s
-    /// lifetime, so the route proceeds; 117,000,000 rows finish at 3,770.0 s
-    /// and the route refuses. It starts refusing at 111,724,138 rows.
+    /// them with the route model ([`estimate_route_secs`]), 10.35
+    /// microseconds per row at those counts: with no time elapsed,
+    /// 108,000,000 rows finish at 1,117.8 s and 117,000,000 at 1,210.95 s,
+    /// inside the 3,600 s lifetime, so the route proceeds; 348,000,000 rows
+    /// finish at 3,601.8 s and the route refuses. It starts refusing at
+    /// 347,826,087 rows. The refusal is one of the share: at 8 workers per
+    /// stage on 8 cores the model gives the 348,000,000 rows 900.45 s.
     #[test]
     fn route_lifetime_check_at_the_share_for_the_benchmark_units() {
         let clock = FixedClock::new(0);
@@ -6392,21 +6395,31 @@ mod pacing_tests {
         ));
         let run = with_run_deadline(&route_config(&pacing, true, true), &clock, &logs_bucket(1));
         assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
-        close(estimate_unit_levels_secs(108_000_000, 2, 2, 2), 3_480.0);
-        close(estimate_unit_levels_secs(117_000_000, 2, 2, 2), 3_770.0);
-        close(estimate_unit_levels_secs(105_500_000, 2, 2, 2), 3_399.4);
+        close(estimate_route_secs(108_000_000, 2, 2, 2), 1_117.8);
+        close(estimate_route_secs(117_000_000, 2, 2, 2), 1_210.95);
+        close(estimate_route_secs(348_000_000, 2, 2, 2), 3_601.8);
+        close(estimate_route_secs(105_500_000, 2, 2, 2), 1_091.9);
         assert_eq!(
-            unit_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
+            route_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
             None
         );
-        let past = unit_estimate_past_lifetime(&run, 117_000_000, 2, 2, 2).expect("refused");
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 117_000_000, 2, 2, 2),
+            None
+        );
+        let past = route_estimate_past_lifetime(&run, 348_000_000, 2, 2, 2).expect("refused");
         assert_eq!(past.lifetime_ms, 3_600_000);
-        assert!(past.finish_ms.abs_diff(3_770_000) <= 1, "{past:?}");
+        assert!(past.finish_ms.abs_diff(3_601_800) <= 1, "{past:?}");
         assert_eq!(
-            unit_estimate_past_lifetime(&run, 111_724_137, 2, 2, 2),
+            route_estimate_past_lifetime(&run, 347_826_086, 2, 2, 2),
             None
         );
-        assert!(unit_estimate_past_lifetime(&run, 111_724_138, 2, 2, 2).is_some());
+        assert!(route_estimate_past_lifetime(&run, 347_826_087, 2, 2, 2).is_some());
+        close(estimate_route_secs(348_000_000, 8, 8, 8), 900.45);
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 348_000_000, 8, 8, 8),
+            None
+        );
     }
 
     /// A deadline-widened unit runs alone: admission registers it with the

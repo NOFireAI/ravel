@@ -400,24 +400,35 @@ at no core count (5,808 s on 2, 4,433 s on all 8). Without the route it runs
 alone on the whole machine, as before the share, and ingest on that node
 competes with it for CPU while it runs. With the route its first attempt is
 planned on the share's 2 cores, and it is built there only when the route's
-own estimate check passes, which at this size it does not.
+own checks pass. Its estimate check does not refuse a unit of this size
+that reaches it with no time elapsed.
 
-The route's own estimate check is a known limit. It prices the route's
-spill and build with the two-level merge's level-1 and level-2 constants
-at the route's worker counts, 2 spill and 2 range workers on a share of 2,
-so it over-predicts the route. With no time elapsed before the check,
-108,000,000 rows are predicted to finish at 3,480 s, inside the 3,600 s
-lifetime, and the route proceeds; 117,000,000 rows are predicted at
-3,770 s, and the route refuses the unit as `estimate_over_lifetime`. At a
-share of 2 it refuses from 111,724,138 rows, fewer when the listing and
-reads before the check took time. On a share of 2 of 8 cores the route
-built a unit of about 105.5 million rows in 1,147 s, where the check's
-formula gives 3,399 s for that row count, and the check refused two units
-of about 108.5 million and 109.8 million rows (measured 2026-12-12). A
-refused unit goes to the two-level merge on the share's cores, and its
-bucket's next attempt is planned without the route; that is the intended
-outcome for a unit the route's estimate says cannot finish on the share. A
-measured route price is to replace the check.
+The route's own estimate check prices the route's spill and build with the
+route model in [Compaction lifetime: deadline checks and unit
+admission](#compaction-lifetime-deadline-checks-and-unit-admission), at the
+route's worker counts. On a share of 2 with a budget that does not hold
+them lower those are 2 spill and 2 range workers, 10.35 microseconds per
+row. With no time elapsed before the check, 108,000,000 rows are predicted
+to finish at 1,118 s and 117,000,000 rows at 1,211 s, inside the 3,600 s
+lifetime, and the route proceeds; 348,000,000 rows are predicted at
+3,602 s, and the route refuses the unit as `estimate_over_lifetime`. At a
+share of 2 it refuses from 347,826,087 rows, fewer when the listing and
+reads before the check took time. A refused unit goes to the two-level
+merge on the share's cores, and its bucket's next attempt is planned
+without the route; that is the intended outcome for a unit the route's
+estimate says cannot finish on the share.
+
+An hour of 120,000 log lines/s is 432,000,000 rows, four units of
+108,000,000 rows when four shards hold it evenly. The route's check does
+not refuse such a unit on a share of 2. On a share of 2 of 8 cores under
+that ingest rate the route built five units of 61,378,050 to 105,493,203
+rows at about 90,000 rows/s, counting each unit's plan, spill and build
+(measured 2026-12-12). At that rate a 108,000,000 row unit takes 1,200 s,
+and four of them, built one at a time as `share_route` units are, take
+4,800 s, longer than the hour they arrive in. That is arithmetic on the
+measured rate, not a measured backlog. Weigh it when you choose
+`--maintain-cpu-share` for a node that ingests at such a rate with no idle
+periods.
 
 `ravel_maintain_compaction_deadline_widened_total` counts the units planned
 `deadline_widening`, one per admitted attempt. It does not count a
