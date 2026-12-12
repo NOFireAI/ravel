@@ -81,6 +81,7 @@ pub mod string_fingerprint;
 pub mod string_fingerprint_report;
 pub mod structural_fetch;
 pub mod t13;
+pub mod token_census;
 pub mod value_shapes;
 #[cfg(feature = "walk-expiry")]
 pub mod walk_expiry;
