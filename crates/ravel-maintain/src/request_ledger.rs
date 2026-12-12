@@ -64,6 +64,11 @@
 //! [`crate::rewrite::rewrite_and_publish`] still get a scope of its own without
 //! wiping the LIST an enclosing driver already counted.
 //!
+//! Opening a scope clears the previous run's figures. A ledger made with
+//! [`RequestLedger::with_run_history`] keeps each cleared run's report first,
+//! for a caller that reads a run's figures after a later run has reused the
+//! ledger ([`RequestLedger::run_history`]).
+//!
 //! The instrumented paths are the shared compaction pipeline: the bucket
 //! listing, input commit-record reads, per-input catalog reads, the merge's
 //! block reads, part PUTs, and the publish protocol. The erasure rewrite
@@ -339,6 +344,18 @@ struct RequestLedgerInner {
     /// enclosing driver already opened one; it never reaches any store or
     /// fetch decision.
     run_open: AtomicBool,
+    /// The opt-in run history ([`RequestLedger::with_run_history`]); `None`
+    /// for every other ledger.
+    run_history: Option<Mutex<RunHistory>>,
+}
+
+/// The reports of the runs a ledger made with
+/// [`RequestLedger::with_run_history`] has cleared, oldest first.
+#[derive(Debug, Default)]
+struct RunHistory {
+    /// Whether the ledger has cleared its counters at least once.
+    cleared_once: bool,
+    reports: Vec<RunRequestReport>,
 }
 
 /// A test-injectable, cheap-atomics ledger of a compaction run's store requests
@@ -357,9 +374,51 @@ pub struct RequestLedger {
 }
 
 impl RequestLedger {
-    /// A fresh ledger with every counter at zero and no run open.
+    /// A fresh ledger with every counter at zero and no run open. It keeps no
+    /// run history: clearing its counters for a new run checks one `Option`
+    /// and neither takes the history lock nor allocates.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A fresh ledger that also keeps a run history: each time it clears its
+    /// counters for a new run ([`Self::reset_for_run`], or a
+    /// [`Self::reset_for_run_unless_open`] that opens the scope), it first
+    /// appends the report of the run being cleared to a list
+    /// [`Self::run_history`] returns.
+    ///
+    /// The history is for a caller that reads a run's report after later runs
+    /// have reused the ledger. It grows by one report per run and is not
+    /// trimmed, so it suits a bounded process such as a test or one CLI
+    /// invocation.
+    ///
+    /// The first clear of a ledger that has counted nothing appends nothing,
+    /// since no run precedes it. Every later clear appends, including the
+    /// clear of a run that counted nothing.
+    pub fn with_run_history() -> Self {
+        Self {
+            inner: Arc::new(RequestLedgerInner {
+                run_history: Some(Mutex::new(RunHistory::default())),
+                ..RequestLedgerInner::default()
+            }),
+        }
+    }
+
+    /// The reports of the runs this ledger has cleared, oldest first, each as
+    /// [`Self::report`] would have returned it just before that clear. The
+    /// run whose figures the ledger holds now is not among them until the
+    /// next clear; read it with [`Self::report`]. Empty for a ledger not made
+    /// with [`Self::with_run_history`]. Clones of one ledger share one
+    /// history.
+    pub fn run_history(&self) -> Vec<RunRequestReport> {
+        match &self.inner.run_history {
+            Some(history) => history
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reports
+                .clone(),
+            None => Vec::new(),
+        }
     }
 
     /// Account one GET issued by `phase`, with the response payload length it
@@ -407,7 +466,29 @@ impl RequestLedger {
         self.inner.run_open.store(true, Ordering::Relaxed);
     }
 
+    /// Clears every counter for a new run, keeping the cleared run's report
+    /// first when this ledger has a run history.
     fn clear_counters(&self) {
+        self.keep_run_history();
+        self.zero_counters();
+    }
+
+    /// Appends the report of the run about to be cleared to the run history,
+    /// if this ledger keeps one. Must run before any counter is zeroed.
+    fn keep_run_history(&self) {
+        let Some(history) = &self.inner.run_history else {
+            return;
+        };
+        let report = self.report();
+        let mut history = history.lock().unwrap_or_else(PoisonError::into_inner);
+        let untouched = !history.cleared_once && report == RunRequestReport::default();
+        history.cleared_once = true;
+        if !untouched {
+            history.reports.push(report);
+        }
+    }
+
+    fn zero_counters(&self) {
         for counters in &self.inner.phases {
             counters.requests.store(0, Ordering::Relaxed);
             counters.wire_bytes_received.store(0, Ordering::Relaxed);
@@ -753,5 +834,153 @@ mod tests {
             "once the scope closed, the next entry starts from zero"
         );
         assert!(ledger.run_is_open());
+    }
+
+    /// Figures of a run through the scatter route: a LIST, a record read, a
+    /// part PUT and the route's row count.
+    fn record_scatter_run(ledger: &RequestLedger) {
+        ledger.record_metadata(RequestPhase::List);
+        ledger.record_get(RequestPhase::RecordRead, 100);
+        ledger.record_put(RequestPhase::PartPut, 4_000);
+        ledger.record_scatter_rows(120_000);
+    }
+
+    /// Figures of a run the scatter route refused and the two-level merge
+    /// built.
+    fn record_two_level_run(ledger: &RequestLedger) {
+        ledger.record_metadata(RequestPhase::List);
+        ledger.record_scatter_fallback(7, "scratch_headroom");
+        ledger.record_level1_groups(5);
+        ledger.record_level1_workers(1);
+        ledger.record_level2_ranges(4, 4);
+        ledger.record_put(RequestPhase::PartPut, 9_000);
+    }
+
+    /// A ledger made without a history returns none, whichever path cleared
+    /// its runs.
+    #[test]
+    fn a_ledger_without_history_keeps_none() {
+        for ledger in [RequestLedger::new(), RequestLedger::default()] {
+            ledger.reset_for_run();
+            record_scatter_run(&ledger);
+            ledger.end_run();
+            assert!(ledger.reset_for_run_unless_open());
+            record_two_level_run(&ledger);
+            ledger.reset_for_run();
+            assert_eq!(ledger.run_history(), Vec::new());
+        }
+    }
+
+    /// The history holds one report per cleared run, in order, each equal to
+    /// what `report()` returned just before that run was cleared, and the
+    /// current run joins it only at the next clear.
+    #[test]
+    fn the_run_history_holds_each_cleared_run_in_order() {
+        let ledger = RequestLedger::with_run_history();
+        ledger.reset_for_run();
+        record_scatter_run(&ledger);
+        let first = ledger.report();
+        assert_eq!(
+            (
+                first.scatter_rows,
+                first.part_put.requests,
+                first.list.requests
+            ),
+            (120_000, 1, 1)
+        );
+        assert_eq!(
+            ledger.run_history(),
+            Vec::new(),
+            "the current run is not in the history"
+        );
+
+        ledger.reset_for_run();
+        assert_eq!(ledger.run_history(), vec![first]);
+        assert_eq!(ledger.report(), RunRequestReport::default());
+        record_two_level_run(&ledger);
+        let second = ledger.report();
+        assert_eq!(
+            (
+                second.level1_groups,
+                second.level1_workers,
+                second.level2_workers,
+                second.level2_ranges,
+                second.fallback_rows,
+                second.fallback_reason,
+                second.scatter_rows,
+            ),
+            (5, 1, 4, 4, 7, Some("scratch_headroom"), 0)
+        );
+        assert_eq!(
+            ledger.run_history(),
+            vec![first],
+            "the current run is not in the history"
+        );
+
+        ledger.reset_for_run();
+        assert_eq!(ledger.run_history(), vec![first, second]);
+    }
+
+    /// Both clear paths append: `reset_for_run`, and a
+    /// `reset_for_run_unless_open` that opens the scope. One that finds the
+    /// scope open clears nothing and appends nothing.
+    #[test]
+    fn both_clear_paths_append_to_the_run_history() {
+        let ledger = RequestLedger::with_run_history();
+        ledger.reset_for_run();
+        record_scatter_run(&ledger);
+        let first = ledger.report();
+        ledger.end_run();
+
+        assert!(ledger.reset_for_run_unless_open());
+        assert_eq!(ledger.run_history(), vec![first]);
+        record_two_level_run(&ledger);
+        let second = ledger.report();
+        assert_ne!(first, second);
+
+        assert!(!ledger.reset_for_run_unless_open());
+        assert_eq!(ledger.run_history(), vec![first]);
+        assert_eq!(ledger.report(), second);
+
+        ledger.reset_for_run();
+        assert_eq!(ledger.run_history(), vec![first, second]);
+    }
+
+    /// The first clear of a ledger that has counted nothing appends nothing,
+    /// on either clear path. Figures counted before the first clear are kept,
+    /// and a later run that counted nothing is kept as an all-zero report.
+    #[test]
+    fn the_first_clear_of_an_untouched_ledger_appends_nothing() {
+        let ledger = RequestLedger::with_run_history();
+        ledger.reset_for_run();
+        assert_eq!(ledger.run_history(), Vec::new());
+        ledger.reset_for_run();
+        assert_eq!(ledger.run_history(), vec![RunRequestReport::default()]);
+
+        let ledger = RequestLedger::with_run_history();
+        assert!(ledger.reset_for_run_unless_open());
+        assert_eq!(ledger.run_history(), Vec::new());
+
+        let ledger = RequestLedger::with_run_history();
+        record_scatter_run(&ledger);
+        let before_any_run = ledger.report();
+        ledger.reset_for_run();
+        assert_eq!(ledger.run_history(), vec![before_any_run]);
+        assert_eq!(before_any_run.scatter_rows, 120_000);
+    }
+
+    /// Clones of one ledger share one history: a run recorded and cleared
+    /// through one clone reads back through the other.
+    #[test]
+    fn clones_share_one_run_history() {
+        let ledger = RequestLedger::with_run_history();
+        let clone = ledger.clone();
+        ledger.reset_for_run();
+        record_scatter_run(&clone);
+        let run = ledger.report();
+        assert_eq!(run.scatter_rows, 120_000);
+        clone.reset_for_run();
+        assert_eq!(ledger.run_history(), vec![run]);
+        assert_eq!(clone.run_history(), vec![run]);
     }
 }

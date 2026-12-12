@@ -362,77 +362,30 @@ fn compactor_with_default_scratch_under(
     (config, held)
 }
 
-/// Request-ledger figures sampled over a whole server run, each kept on its
-/// own: the largest value any sample read, and the first `fallback_reason`
-/// set.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct SampledLedger {
-    scatter_rows: u64,
-    fallback_rows: u64,
-    fallback_reason: Option<&'static str>,
-    level1_groups: u64,
-    level1_workers: u64,
-    level2_workers: u64,
-    level2_ranges: u64,
-}
-
-/// A thread reading a [`ravel_maintain::RequestLedger`] in a loop, sleeping
-/// 100 microseconds between reads, until [`Self::finish`].
+/// The report of the one run that built the unit, among every run `ledger`
+/// counted. Call it only after the server has stopped.
 ///
-/// A pass that compacted is followed by the next one at once, and that pass
-/// resets the ledger when it opens a run on the bucket, possibly before a
-/// test reads it; the reset also zeroes one figure at a time, so one report
-/// can be torn. Each figure is folded separately, and every one of them is
-/// zero or `None` after a reset and within a run is only added to or set
-/// once, so neither a torn report nor a reset can lower a figure the
-/// compacting run set. The
-/// scatter route records its rows just before it publishes, so they stand
-/// only until the next pass opens its run: the short period is what reads
-/// them in that window.
-struct LedgerSampler {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: std::thread::JoinHandle<SampledLedger>,
-}
-
-impl LedgerSampler {
-    fn start(ledger: &ravel_maintain::RequestLedger) -> Self {
-        let ledger = ledger.clone();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread = {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut seen = SampledLedger::default();
-                loop {
-                    // Read once more after the stop, so the last state is in.
-                    let stopping = stop.load(std::sync::atomic::Ordering::Acquire);
-                    let report = ledger.report();
-                    seen.scatter_rows = seen.scatter_rows.max(report.scatter_rows);
-                    seen.fallback_rows = seen.fallback_rows.max(report.fallback_rows);
-                    seen.fallback_reason = seen.fallback_reason.or(report.fallback_reason);
-                    seen.level1_groups = seen.level1_groups.max(report.level1_groups);
-                    seen.level1_workers = seen.level1_workers.max(report.level1_workers);
-                    seen.level2_workers = seen.level2_workers.max(report.level2_workers);
-                    seen.level2_ranges = seen.level2_ranges.max(report.level2_ranges);
-                    if stopping {
-                        return seen;
-                    }
-                    std::thread::sleep(Duration::from_micros(100));
-                }
-            })
-        };
-        Self { stop, thread }
-    }
-
-    fn finish(self) -> SampledLedger {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.thread.join().expect("the ledger sampler joins")
-    }
+/// The next pass clears the ledger when it opens its run on the bucket, so
+/// the compacting run's report is read from the run history, with the run the
+/// ledger still holds as the last candidate.
+fn merged_run(ledger: &ravel_maintain::RequestLedger) -> ravel_maintain::RunRequestReport {
+    let mut runs = ledger.run_history();
+    runs.push(ledger.report());
+    // A run that built the unit PUT its parts, on the scatter route and on the
+    // two-level merge alike; a run that finds the bucket already compacted
+    // stops after its LIST and PUTs none.
+    let merged: Vec<_> = runs
+        .iter()
+        .filter(|run| run.part_put.requests > 0)
+        .collect();
+    assert_eq!(merged.len(), 1, "one run built the unit: {runs:#?}");
+    *merged[0]
 }
 
 /// Starts a maintain server over `store` with `compactor`, polls until
-/// `done(store, body)` holds, and returns the last `/metrics` body. Panics
-/// naming `waiting_for` and the last body when it has not held after two
-/// minutes.
+/// `done(store, body)` holds, stops the server, and returns the last
+/// `/metrics` body. Panics naming `waiting_for` and the last body when it has
+/// not held after two minutes.
 async fn run_until<F>(
     store: &Arc<MemoryStore>,
     tenant: &TenantId,
@@ -503,7 +456,7 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
     let stored = publish_inputs(store.as_ref(), &tenant, hour).await;
     let scratch = tempfile::tempdir().expect("scratch dir");
     let scratch_dir = scratch.path().to_str().expect("utf-8 path");
-    let ledger = ravel_maintain::RequestLedger::new();
+    let ledger = ravel_maintain::RequestLedger::with_run_history();
     let config = ravel_maintain::CompactorConfig {
         request_ledger: Some(ledger.clone()),
         ..compactor(&[
@@ -515,7 +468,6 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
     assert!(!config.rlog_scatter_route);
     let expected = refused_now_plus(&[]);
 
-    let sampler = LedgerSampler::start(&ledger);
     let body = run_until(
         &store,
         &tenant,
@@ -526,7 +478,6 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
         },
     )
     .await;
-    let seen = sampler.finish();
 
     let records = compaction_records(store.as_ref(), &tenant, hour).await;
     assert_eq!(
@@ -535,6 +486,7 @@ async fn a_maintain_server_compacts_a_many_input_bucket_in_two_levels() {
         "one compaction record: {records:?} {:?}",
         refused(&body)
     );
+    let seen = merged_run(&ledger);
     println!(
         "two-level e2e: {INPUTS} inputs, {stored} stored bytes, record {}",
         records[0]
@@ -662,7 +614,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
     publish_inputs(store.as_ref(), &tenant, hour).await;
     let scratch = tempfile::tempdir().expect("scratch dir");
     let scratch_dir = scratch.path().to_str().expect("utf-8 path");
-    let ledger = ravel_maintain::RequestLedger::new();
+    let ledger = ravel_maintain::RequestLedger::with_run_history();
     let config = ravel_maintain::CompactorConfig {
         rlog_range_records: RANGE_RECORDS,
         request_ledger: Some(ledger.clone()),
@@ -678,7 +630,6 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
     };
     let expected = refused_now_plus(&[]);
 
-    let sampler = LedgerSampler::start(&ledger);
     let body = run_until(
         &store,
         &tenant,
@@ -689,7 +640,6 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         },
     )
     .await;
-    let seen = sampler.finish();
 
     assert_eq!(
         compaction_records(store.as_ref(), &tenant, hour)
@@ -699,6 +649,7 @@ async fn a_maintain_server_runs_level_2_on_range_workers() {
         "one compaction record: {:?}",
         refused(&body)
     );
+    let seen = merged_run(&ledger);
     println!("range-worker e2e: {seen:?}");
     assert_eq!(seen.level2_ranges, RANGES, "{seen:?}");
     assert_eq!(seen.level2_workers, RANGES, "{seen:?}");
@@ -755,7 +706,7 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     std::fs::write(stale.join(OWNER_LOCK_FILE), b"").expect("stale owner lock file");
     std::fs::write(stale.join("leftover"), b"scratch").expect("stale scratch");
 
-    let ledger = ravel_maintain::RequestLedger::new();
+    let ledger = ravel_maintain::RequestLedger::with_run_history();
     let (resolved, held) = compactor_with_default_scratch_under(
         root.path(),
         &[],
@@ -774,7 +725,6 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
     };
     let expected = refused_now_plus(&[]);
 
-    let sampler = LedgerSampler::start(&ledger);
     let body = run_until(
         &store,
         &tenant,
@@ -785,7 +735,6 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
         },
     )
     .await;
-    let seen = sampler.finish();
     drop(sibling_lock);
     drop(sibling_owner);
 
@@ -797,6 +746,7 @@ async fn a_maintain_server_without_scratch_flags_compacts_through_the_scatter_ro
         "one compaction record: {:?}",
         refused(&body)
     );
+    let seen = merged_run(&ledger);
     assert_eq!(
         (
             seen.scatter_rows,
