@@ -488,7 +488,9 @@ static DEADLINE_WIDENED: AtomicU64 = AtomicU64::new(0);
 /// least cores above the share at which a lone unit's estimate fits the
 /// admission limit, or on the whole machine when it fits at none and cannot
 /// take the scatter route. A unit held on the share for the route (reason
-/// `share_route`) is not counted.
+/// `share_route`) is not counted. An attempt of its bucket planned
+/// `deadline_widening` after the route refused it or its lifetime abandoned
+/// it is.
 pub fn compaction_deadline_widened_total() -> u64 {
     DEADLINE_WIDENED.load(Ordering::Relaxed)
 }
@@ -732,6 +734,10 @@ struct LearnedUnit {
     /// The scatter route refused an attempt of the bucket, so a later attempt
     /// is priced as a unit that cannot take it ([`note_route_refused`]).
     route_refused: bool,
+    /// The lifetime abandoned an attempt of the bucket planned with reason
+    /// `share_route`, so a later attempt is priced as a unit that cannot take
+    /// the route ([`note_share_route_abandoned`]).
+    share_route_abandoned: bool,
 }
 
 /// The buckets [`UnitAdmission::learned`] remembers; the oldest is dropped
@@ -836,6 +842,16 @@ impl UnitPacing {
             .is_some_and(|l| l.route_refused)
     }
 
+    /// Whether admission recorded a lifetime abandon of a `share_route`
+    /// attempt of `bucket`.
+    #[cfg(test)]
+    pub(crate) fn share_route_abandoned(&self, bucket: &Bucket) -> bool {
+        self.admission
+            .as_ref()
+            .and_then(|a| learned_unit(a, bucket))
+            .is_some_and(|l| l.share_route_abandoned)
+    }
+
     /// The resident ceiling of each RLOG unit running under admission now.
     pub fn granted_ceilings(&self) -> Vec<u64> {
         self.admission.as_ref().map_or_else(Vec::new, |a| {
@@ -875,6 +891,7 @@ fn learn(admission: &UnitAdmission, bucket: &Bucket, update: impl FnOnce(&mut Le
         stream_estimate: None,
         deferred: None,
         route_refused: false,
+        share_route_abandoned: false,
     };
     update(&mut entry);
     if learned.len() >= LEARNED_UNITS_CAP {
@@ -915,6 +932,34 @@ pub(crate) fn note_route_refused(config: &CompactorConfig) {
     if let Some((admission, deadline)) = run_admission(config) {
         learn(admission, &deadline.bucket, |l| l.route_refused = true);
     }
+}
+
+/// Record that the lifetime abandoned this run when its unit was planned with
+/// reason `share_route`, for admission of a later attempt of the same bucket
+/// (issue #3853): held alone on the share's cores, the unit did not finish. A
+/// run planned with any other reason records nothing.
+pub(crate) fn note_share_route_abandoned(config: &CompactorConfig) {
+    let share_route = config
+        .unit_cpu
+        .is_some_and(|cpu| cpu.reason == crate::cpu_share::CpuShareReason::ShareRoute);
+    if !share_route {
+        return;
+    }
+    if let Some((admission, deadline)) = run_admission(config) {
+        learn(admission, &deadline.bucket, |l| {
+            l.share_route_abandoned = true;
+        });
+    }
+}
+
+/// Whether this is the run's first abandon ([`RunDeadline::first_abandon`]),
+/// which [`note_share_route_abandoned`] records.
+fn first_run_abandon(config: &CompactorConfig, deadline: &RunDeadline) -> bool {
+    let first = deadline.first_abandon();
+    if first {
+        note_share_route_abandoned(config);
+    }
+    first
 }
 
 /// The after-plan estimate check of a two-level RLOG merge (issue #4927),
@@ -968,7 +1013,7 @@ pub(crate) fn check_unit_estimate_after_plan(
         ..
     } = estimate;
     let reason = DeadlineAbandonReason::EstimateAfterPlan;
-    if !deadline.first_abandon() {
+    if !first_run_abandon(config, deadline) {
         return Err(MaintainError::ClaimLost {
             at: reason.checkpoint(),
         });
@@ -1133,7 +1178,7 @@ pub(crate) fn check_run_deadline(
     if !past_deadline(now_ns, deadline.start_ns, deadline.lifetime_ns) {
         return Ok(());
     }
-    if deadline.first_abandon() {
+    if first_run_abandon(config, deadline) {
         count_deadline_abandon(
             reason,
             now_ns.saturating_sub(deadline.start_ns),
@@ -1293,9 +1338,12 @@ fn decide_admission(
 /// it alone at `k = 1` on the least core count above the share, up to the
 /// usable cores, at which its estimate fits `limit_secs`. When it fits at
 /// none and `route` says it can take the scatter route, it is force-admitted
-/// on the share's cores, where the route's own lifetime check decides
-/// whether it runs; when it cannot, it is force-admitted on the usable
-/// cores, as with no share. A unit planned on the whole machine, or one that
+/// on the share's cores, where the merge calls the route when the unit's
+/// geometry sends it to the two-level merge and the route's own checks
+/// decide whether the route builds it; when it cannot, it is force-admitted
+/// on the usable cores, as with no share. [`decide_unit`] passes `route`
+/// false for a bucket with a route refusal or a `share_route` lifetime
+/// abandon recorded. A unit planned on the whole machine, or one that
 /// fits at some grant on the share's cores, is decided exactly as
 /// [`decide_admission`] decides it.
 fn decide_admission_under_plan(
@@ -1485,10 +1533,13 @@ fn decide_unit<'a>(
         .and_then(|l| l.shape.clone())
         .unwrap_or_else(|| unit.shape.clone());
     let stream_estimate = learned.as_ref().and_then(|l| l.stream_estimate);
-    // A bucket the route refused before is priced as one that cannot take
-    // it, so it is widened rather than held on the share again.
+    // A bucket the route refused before, or whose `share_route` attempt the
+    // lifetime abandoned, is priced as one that cannot take the route, so it
+    // is widened rather than held on the share again.
     let route = crate::rlog::scatter_route_available(config)
-        && !learned.as_ref().is_some_and(|l| l.route_refused);
+        && !learned
+            .as_ref()
+            .is_some_and(|l| l.route_refused || l.share_route_abandoned);
     let budget = config.merge_cursor_budget_bytes;
     let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * admission.safety_fraction;
     let running = lock_running(&admission.running);
@@ -5887,6 +5938,443 @@ mod pacing_tests {
         assert_eq!(other.cpu, plan.share_route());
     }
 
+    /// An admitted unit's run config as `compact_bucket` builds it: the plan
+    /// admission gave it, and the run's deadline starting at `clock`'s now.
+    fn admitted_run(
+        config: &CompactorConfig,
+        clock: &FixedClock,
+        bucket: &Bucket,
+        admitted: &AdmittedUnit,
+    ) -> CompactorConfig {
+        CompactorConfig {
+            unit_cpu: Some(admitted.cpu),
+            ..with_run_deadline(config, clock, bucket)
+        }
+    }
+
+    /// A run planned with reason `share` that the lifetime abandons records
+    /// nothing. 60,000,000 rows with the stream estimate known fit alone on
+    /// the share's 2 cores (1,984.9 s), so the unit is planned `share` on 2.
+    /// Past its lifetime the check before a part PUT abandons the run and
+    /// counts `before_part_put` once. The bucket has no `share_route`
+    /// abandon recorded, its next attempt is planned `share` on 2 cores as
+    /// before, and a first-attempt-priced unit of 117,000,000 rows of the
+    /// same bucket is still held on the share's 2 cores with reason
+    /// `share_route`.
+    #[test]
+    fn a_lifetime_abandon_of_a_share_run_records_nothing() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = route_config(&pacing, true, true);
+        let plan = pacing.plan_unit_cpu();
+        let bucket = logs_bucket(1);
+        let (ticket, first) = admit_run_c(&config, &bucket, 60_000_000, true, &plan);
+        assert_eq!(
+            (first.cpu.reason, first.cpu.cores, first.cpu.usable_cores),
+            (crate::cpu_share::CpuShareReason::Share, 2, 8)
+        );
+        close(first.estimate_secs, 1_984.9);
+        let run = admitted_run(&config, &clock, &bucket, &first);
+        let reason = DeadlineAbandonReason::BeforePartPut;
+        let before = compaction_deadline_abandoned_total(reason);
+        assert!(check_run_deadline(&run, reason).is_ok());
+        clock.set(config.max_compaction_lifetime_ns + 1);
+        assert!(check_run_deadline(&run, reason).is_err());
+        assert_eq!(compaction_deadline_abandoned_total(reason) - before, 1);
+        drop(ticket);
+        assert!(
+            !pacing.share_route_abandoned(&bucket),
+            "the abandon of a run planned `share` was recorded"
+        );
+        assert!(!pacing.route_refused(&bucket));
+
+        clock.set(0);
+        assert_eq!(pacing.plan_unit_cpu(), plan);
+        let (ticket, next) = admit_run_c(&config, &bucket, 60_000_000, true, &plan);
+        assert_eq!(next.cpu, plan, "the next attempt is planned as before");
+        assert_eq!(next.grant, first.grant);
+        drop(ticket);
+        let (_ticket, large) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
+        assert_eq!(
+            large.cpu,
+            plan.share_route(),
+            "the abandon of a run planned `share` priced the bucket without the route"
+        );
+    }
+
+    /// The record of a `share_route` abandon lasts as long as the bucket's
+    /// learned state, as a route refusal's does: only the cap on remembered
+    /// buckets drops it. A first-attempt-priced unit of 117,000,000 rows is
+    /// planned `share_route` on the share's 2 cores and abandoned past its
+    /// lifetime at a check between the levels. With 255 other buckets learned
+    /// after it the record stands and each of the next two attempts takes
+    /// all 8 cores with reason `deadline_widening` and is counted as widened;
+    /// the 256th other bucket pushes the bucket's learned state out, and its
+    /// next attempt is planned `share_route` on 2 cores again.
+    #[test]
+    fn a_share_route_abandon_is_kept_until_the_bucket_is_forgotten() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = route_config(&pacing, true, true);
+        let plan = pacing.plan_unit_cpu();
+        let bucket = logs_bucket(1);
+        let (ticket, first) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
+        assert_eq!(first.cpu, plan.share_route());
+        assert_eq!((first.cpu.cores, first.cpu.usable_cores), (2, 8));
+        let run = admitted_run(&config, &clock, &bucket, &first);
+        clock.set(config.max_compaction_lifetime_ns + 1);
+        assert!(check_run_deadline(&run, DeadlineAbandonReason::BetweenLevels).is_err());
+        drop(ticket);
+        clock.set(0);
+        assert!(pacing.share_route_abandoned(&bucket));
+        assert!(!pacing.route_refused(&bucket));
+
+        let admission = pacing.admission.as_ref().expect("admission on");
+        let others = LEARNED_UNITS_CAP as u32;
+        assert_eq!(others, 256);
+        for shard in 2..=others {
+            learn(admission, &logs_bucket(shard), |_| {});
+        }
+        assert_eq!(lock_learned(&admission.learned).len(), LEARNED_UNITS_CAP);
+        assert!(pacing.share_route_abandoned(&bucket));
+        // Each admitted attempt planned `deadline_widening` is counted.
+        let widened_before = compaction_deadline_widened_total();
+        for attempt in 1..=2 {
+            let (ticket, next) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
+            assert_eq!(next.cpu, plan.deadline_widened(8));
+            assert_eq!(next.grant, grant_for(BUDGET, 8, 1));
+            drop(ticket);
+            assert_eq!(
+                compaction_deadline_widened_total() - widened_before,
+                attempt
+            );
+        }
+
+        learn(admission, &logs_bucket(others + 1), |_| {});
+        assert!(learned_unit(admission, &bucket).is_none());
+        assert!(!pacing.share_route_abandoned(&bucket));
+        let (_ticket, again) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
+        assert_eq!(again.cpu, plan.share_route());
+    }
+
+    /// A `share_route` unit the two-level merge's after-plan estimate check
+    /// stops is recorded as one a deadline check stops is. A
+    /// first-attempt-priced unit of 117,000,000 rows is planned
+    /// `share_route` on the share's 2 cores. At 2 level-1 workers and 1
+    /// level-2 worker on 2 cores its levels are priced at 5,707.0 s, past
+    /// the 3,600 s lifetime, so the check abandons the run and counts
+    /// `estimate_after_plan` once. The bucket's next attempt takes all 8
+    /// cores with reason `deadline_widening`.
+    #[test]
+    fn a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(
+            &clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = route_config(&pacing, true, true);
+        let plan = pacing.plan_unit_cpu();
+        let bucket = logs_bucket(1);
+        let (ticket, first) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
+        assert_eq!(first.cpu, plan.share_route());
+        let run = admitted_run(&config, &clock, &bucket, &first);
+        close(estimate_unit_levels_secs(117_000_000, 2, 1, 2), 5_707.0);
+        let reason = DeadlineAbandonReason::EstimateAfterPlan;
+        let before = compaction_deadline_abandoned_total(reason);
+        assert!(check_unit_estimate_after_plan(&run, None, 117_000_000, 2, 1, 2).is_err());
+        assert_eq!(compaction_deadline_abandoned_total(reason) - before, 1);
+        drop(ticket);
+        assert!(pacing.share_route_abandoned(&bucket));
+        assert!(!pacing.route_refused(&bucket));
+        let (_ticket, next) = admit_run_c(&config, &bucket, 117_000_000, false, &plan);
+        assert_eq!(
+            next.cpu,
+            plan.deadline_widened(8),
+            "the attempt after a share_route abandon is widened, not held on the share again"
+        );
+    }
+
+    /// A [`TripClock`] that stays at its base until it is armed.
+    struct ArmedTripClock {
+        armed: std::sync::atomic::AtomicBool,
+        tripping: TripClock,
+    }
+
+    impl Clock for ArmedTripClock {
+        fn now_ns(&self) -> i64 {
+            if self.armed.load(Ordering::Relaxed) {
+                self.tripping.now_ns()
+            } else {
+                self.tripping.base_ns
+            }
+        }
+    }
+
+    /// What one attempt of [`share_route_abandon_then_widened`]'s bucket did:
+    /// its outcome, the fields of its plan line, and its ledger report.
+    struct ShareAttempt {
+        outcome: CompactionOutcome,
+        reason: String,
+        cores: String,
+        share_cores: String,
+        usable_cores: String,
+        deadline_fits: String,
+        log: String,
+        report: RunRequestReport,
+    }
+
+    /// One logs bucket of 3 inputs of 50 rows on a share of 2 of 8 cores
+    /// while ingest is active, with the scatter route on and a scratch root.
+    /// The admission limit is 0.1 ms (the fraction scaled down from the
+    /// hour), under the 0.129 ms the model's plan term alone prices 150 rows
+    /// at, so the unit fits at no core count. Its geometry merges in one
+    /// level, so the merge never calls the route.
+    ///
+    /// The first attempt runs under a clock that crosses the lifetime once
+    /// `trip` holds, the second under the same clock disarmed, on the same
+    /// pacing. Returns both attempts and the pacing; the widened counter and
+    /// the abandoned counter of `counted` are asserted here.
+    async fn share_route_abandon_then_widened(
+        name: &str,
+        trip: fn(&RunRequestReport) -> bool,
+        counted: Option<DeadlineAbandonReason>,
+    ) -> (ShareAttempt, ShareAttempt, Arc<UnitPacing>) {
+        let store = counting_store();
+        seed_bucket(&store, SHARD, 3, 50, 4).await;
+        let ledger = RequestLedger::new();
+        let base = four_units();
+        let clock = Arc::new(ArmedTripClock {
+            armed: std::sync::atomic::AtomicBool::new(true),
+            tripping: TripClock {
+                base_ns: sealed_now_ns(),
+                past_ns: sealed_now_ns() + base.max_compaction_lifetime_ns + 1,
+                ledger: ledger.clone(),
+                trip,
+            },
+        });
+        let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+            FixedClock::new(sealed_now_ns()),
+        )));
+        let pacing = Arc::new(
+            UnitPacing::new(clock.clone())
+                .with_admission(0.000_1 / LIFETIME_SECS, Some(8))
+                .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                    crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                    crate::cpu_share::DEFAULT_INGEST_IDLE,
+                    activity,
+                )),
+        );
+        assert!(estimate_unit_wall_secs(150, 8, 8, 8) > 0.000_1);
+        let dir = fresh_scratch(name);
+        let config = CompactorConfig {
+            unit_pacing: Some(Arc::clone(&pacing)),
+            request_ledger: Some(ledger.clone()),
+            rlog_scatter_route: true,
+            scratch_dir: Some(dir.clone()),
+            ..base
+        };
+        assert!(crate::rlog::scatter_route_available(&config));
+        let bucket = logs_bucket(SHARD);
+        let attempt = || async {
+            let log = super::tests::Captured::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let outcome = compact_bucket(&store, clock.as_ref(), &config, &bucket)
+                .await
+                .expect("compact");
+            drop(guard);
+            let bytes = log.0.lock().expect("log buffer lock").clone();
+            let log = String::from_utf8_lossy(&bytes).into_owned();
+            let lines: Vec<&str> = log
+                .lines()
+                .filter(|l| l.contains("compaction unit planned under a CPU share"))
+                .collect();
+            assert_eq!(lines.len(), 1, "one plan line: {log}");
+            let field = |name: &str| log_value(lines[0], name).to_string();
+            ShareAttempt {
+                outcome,
+                reason: field("cpu_share_reason"),
+                cores: field("cpu_share_cores"),
+                share_cores: field("share_cores"),
+                usable_cores: field("usable_cores"),
+                deadline_fits: field("deadline_fits"),
+                report: ledger.report(),
+                log,
+            }
+        };
+        let abandoned_total =
+            || DeadlineAbandonReason::ALL.map(|r| (r, compaction_deadline_abandoned_total(r)));
+        let widened_before = compaction_deadline_widened_total();
+        let abandoned_before = abandoned_total();
+
+        let first = attempt().await;
+        assert_eq!(
+            (first.reason.as_str(), first.cores.as_str()),
+            ("share_route", "2"),
+            "the first attempt is held on the share: {}",
+            first.log
+        );
+        assert_eq!(
+            compaction_deadline_widened_total() - widened_before,
+            0,
+            "a share_route unit is not counted as widened"
+        );
+        let abandoned_after = abandoned_total();
+        for ((reason, before), (_, after)) in abandoned_before.iter().zip(abandoned_after) {
+            assert_eq!(
+                after - before,
+                u64::from(counted == Some(*reason)),
+                "{name}: {reason:?}"
+            );
+        }
+
+        clock.armed.store(false, Ordering::Relaxed);
+        let second = attempt().await;
+        assert_eq!(
+            (second.reason.as_str(), second.cores.as_str()),
+            ("deadline_widening", "8"),
+            "the attempt after a share_route abandon is widened, not held on the share again: {}",
+            second.log
+        );
+        assert_eq!(
+            compaction_deadline_widened_total() - widened_before,
+            1,
+            "the attempt after a recorded share_route abandon is counted as widened"
+        );
+        assert_eq!(abandoned_total(), abandoned_after, "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+        (first, second, pacing)
+    }
+
+    /// The first attempt of [`share_route_abandon_then_widened`] was planned
+    /// `share_route` on the share's 2 of 8 cores, never reached the route or
+    /// a level 1, and left a `share_route` abandon and no route refusal on
+    /// the bucket; the second was planned `deadline_widening` on all 8 cores
+    /// and published, and the record outlives the publish.
+    fn assert_share_route_then_widened(
+        first: &ShareAttempt,
+        second: &ShareAttempt,
+        pacing: &UnitPacing,
+    ) {
+        let plan = |a: &ShareAttempt| {
+            (
+                a.reason.clone(),
+                a.cores.clone(),
+                a.share_cores.clone(),
+                a.usable_cores.clone(),
+                a.deadline_fits.clone(),
+            )
+        };
+        let expect = |reason: &str, cores: &str| {
+            (
+                reason.to_string(),
+                cores.to_string(),
+                "2".to_string(),
+                "8".to_string(),
+                "false".to_string(),
+            )
+        };
+        assert_eq!(
+            plan(first),
+            expect("share_route", "2"),
+            "the first attempt's plan: {}",
+            first.log
+        );
+        let r = &first.report;
+        assert_eq!(
+            (
+                r.scatter_rows,
+                r.fallback_rows,
+                r.fallback_reason,
+                r.level1_groups,
+                r.scratch_writes
+            ),
+            (0, 0, None, 0, 0),
+            "the unit merged in one level and never reached the route: {r:?}"
+        );
+        assert!(r.block_read.requests > 0, "the merge ran: {r:?}");
+        assert_eq!(
+            plan(second),
+            expect("deadline_widening", "8"),
+            "the second attempt's plan: {}",
+            second.log
+        );
+        assert!(
+            matches!(
+                second.outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{:?}",
+            second.outcome
+        );
+        let bucket = logs_bucket(SHARD);
+        assert!(pacing.share_route_abandoned(&bucket));
+        assert!(!pacing.route_refused(&bucket));
+    }
+
+    /// A `share_route` unit that merges in one level, so never reaches the
+    /// route, and that the lifetime abandons at the check before its part
+    /// PUT: the abandon counts `before_part_put` once and PUTs no part, and
+    /// the bucket's next attempt is widened to all 8 cores and counted as
+    /// widened.
+    #[tokio::test]
+    async fn a_share_route_unit_abandoned_in_a_one_level_merge_is_widened_next() {
+        let (first, second, pacing) = share_route_abandon_then_widened(
+            "share-route-one-level",
+            blocks_read,
+            Some(DeadlineAbandonReason::BeforePartPut),
+        )
+        .await;
+        assert_eq!(first.outcome, ABANDONED);
+        assert_eq!(first.report.part_put.requests, 0);
+        assert_share_route_then_widened(&first, &second, &pacing);
+    }
+
+    /// A `share_route` unit whose parts are PUT inside the lifetime and whose
+    /// publish finds it past: publish abandons the run, no deadline check
+    /// counts it, and the bucket's next attempt is widened to all 8 cores
+    /// and counted as widened.
+    #[tokio::test]
+    async fn a_share_route_unit_abandoned_at_publish_is_widened_next() {
+        fn part_put(report: &RunRequestReport) -> bool {
+            report.part_put.requests > 0
+        }
+        let (first, second, pacing) =
+            share_route_abandon_then_widened("share-route-publish", part_put, None).await;
+        assert!(
+            matches!(
+                first.outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Abandoned,
+                    ..
+                }
+            ),
+            "{:?}",
+            first.outcome
+        );
+        assert!(first.report.part_put.requests > 0, "the parts were PUT");
+        assert!(
+            first.log.contains("abandoning without publish"),
+            "{}",
+            first.log
+        );
+        assert_share_route_then_widened(&first, &second, &pacing);
+    }
+
     /// The route's own lifetime check ([`unit_estimate_past_lifetime`]) for
     /// the benchmark's unit sizes on a share of 2 of 8 cores, where the
     /// route runs 2 spill and 2 range workers on 2 cores
@@ -5906,6 +6394,7 @@ mod pacing_tests {
         assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
         close(estimate_unit_levels_secs(108_000_000, 2, 2, 2), 3_480.0);
         close(estimate_unit_levels_secs(117_000_000, 2, 2, 2), 3_770.0);
+        close(estimate_unit_levels_secs(105_500_000, 2, 2, 2), 3_399.4);
         assert_eq!(
             unit_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
             None

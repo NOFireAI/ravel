@@ -357,15 +357,26 @@ count at which its estimate fits. When it fits at none:
   That is the case with `--no-maintain-rlog-scatter`, and with no scratch
   directory (`--no-maintain-scratch-dir`, or a default directory that
   could not be established at startup).
-- If it can, which is the default (the route is on, the process has a
-  scratch directory, the stored-size segment target is not below the
-  memory split target, and the route refused no earlier attempt of the
-  same bucket among the last 256 buckets this process's admission
-  remembers), it is admitted alone on the share's cores, with the whole
-  merge budget and reason `share_route`. The route's own estimate check
-  then decides whether the route builds it; when the route refuses it for
-  any reason, the two-level merge runs on those cores, and admission prices
-  the bucket's next attempt as a unit that cannot take the route.
+- If it can, which is the default, it is admitted alone on the share's
+  cores, with the whole merge budget and reason `share_route`. "Can" is
+  what admission knows before it reads the unit: the route is on, the
+  process has a scratch directory, the stored-size segment target is not
+  below the memory split target, and admission remembers neither a route
+  refusal nor a lifetime abandon of a `share_route` run for the bucket (it
+  remembers 256 buckets, and forgets the one it added first).
+
+"Can take the route" does not mean the route builds the unit. That is
+decided when the unit merges. The merge calls the route only for a unit
+whose geometry sends it to the two-level merge, and the route then applies
+its own checks, among them an input's sort descriptor, the sizing of its
+workers, its lifetime estimate and its scratch need. The merge of a `share_route` unit
+the route does not take still runs on the share's cores: the one-level
+merge when its geometry allows that, and the two-level merge when the route
+refuses it. When the route refuses the unit for any reason, or
+`max_compaction_lifetime` abandons the `share_route` run at any of its
+checks, admission plans the bucket's next attempt as a unit that cannot
+take the route: if it still fits at no grant on the share, alone on the
+least cores at which it fits, or on the whole machine when it fits at none.
 
 A unit planned on the whole machine (idle widening, `--mode maintain`,
 `--maintain-cpu-share 1.0`) and a unit that fits at some grant on the share
@@ -387,22 +398,36 @@ runs alone on 4, with or without the route. On a first attempt no stream
 estimate is known, level 2 is priced at one worker, and the same unit fits
 at no core count (5,808 s on 2, 4,433 s on all 8). Without the route it runs
 alone on the whole machine, as before the share, and ingest on that node
-competes with it for CPU while it runs. With the route it is held on the
-share's 2 cores.
+competes with it for CPU while it runs. With the route its first attempt is
+planned on the share's 2 cores, and it is built there only when the route's
+own estimate check passes, which at this size it does not.
 
 The route's own estimate check is a known limit. It prices the route's
 spill and build with the two-level merge's level-1 and level-2 constants
 at the route's worker counts, 2 spill and 2 range workers on a share of 2,
-so it is expected to over-predict the route (no route run has been held to
-it). With no time elapsed before the check, 108,000,000 rows are predicted
-to finish at 3,480 s, inside the 3,600 s lifetime, and the route proceeds;
-117,000,000 rows are predicted at 3,770 s, and the route refuses the unit
-as `estimate_over_lifetime`. At a share of 2 it refuses from 111,724,138
-rows, fewer when the listing and reads before the check took time. A
-measured route price is to replace it.
+so it over-predicts the route. With no time elapsed before the check,
+108,000,000 rows are predicted to finish at 3,480 s, inside the 3,600 s
+lifetime, and the route proceeds; 117,000,000 rows are predicted at
+3,770 s, and the route refuses the unit as `estimate_over_lifetime`. At a
+share of 2 it refuses from 111,724,138 rows, fewer when the listing and
+reads before the check took time. On a share of 2 of 8 cores the route
+built a unit of about 105.5 million rows in 1,147 s, where the check's
+formula gives 3,399 s for that row count, and the check refused two units
+of about 108.5 million and 109.8 million rows (measured 2026-12-12). A
+refused unit goes to the two-level merge on the share's cores, and its
+bucket's next attempt is planned without the route; that is the intended
+outcome for a unit the route's estimate says cannot finish on the share. A
+measured route price is to replace the check.
 
-`ravel_maintain_compaction_deadline_widened_total` counts the widened units;
-it does not count `share_route` units. Each widened unit's plan line,
+`ravel_maintain_compaction_deadline_widened_total` counts the units planned
+`deadline_widening`, one per admitted attempt. It does not count a
+`share_route` unit. It does count an attempt planned `deadline_widening`
+after a route refusal or a lifetime abandon of a `share_route` run. So a
+`share_route` run the lifetime abandons shows as one count in
+`ravel_maintain_compaction_deadline_abandoned_total`, under the reason of
+the check that stopped it (none when publish stopped it), and one count
+here when the bucket's next attempt is widened. Each widened unit's plan
+line,
 `compaction unit planned under a CPU share`, carries `cpu_share_reason`
 `deadline_widening`, `cpu_share_cores` (the cores chosen), `share_cores`
 (the share's), `share_estimate_secs` and `widened_estimate_secs` (the
