@@ -177,8 +177,8 @@ is predicted until the T4 re-measure.
 | figure | today | predicted band | source |
 |---|---|---|---|
 | hot geomean, 57 common, against #5058 | 7.018 s | 5.9 to 6.5 s, predicted (point 6.12 s); T4 runs on a main that also has #5064, #5067 and epic #5086 (whose key index changes which statements plan from tails), so T4's band is re-registered against the then-current baseline before it runs | #5058 round JSON (comment 7662523530); 37 statements that plan from tails each lose 0.49 s of hot time, floored at 0.15 s. The 0.49 s is measured on Q77 alone (0.70 to 0.21 s), with the read cache admitting everything (stage 0 C2, comment 7678470751), and Q77's scan is 5 to 22 MB, so the saving is its tails |
-| cold geomean, 57 common | 7.275 s | 7.1 to 7.35 s, predicted (unchanged within noise) | stage 0, comment 7678470751: Q01's plan served 75 MB of tails from the cache inside the cold try; the scan's 3.75 GB of within-statement BLOCKS reuse is outside the tail scope |
-| hot over cold | 0.965 | 0.82 to 0.92, predicted | predicted, the quotient of the two rows above |
+| cold geomean, 57 common | 7.275 s | 6.8 to 7.35 s, predicted (at most a small gain from tail reuse inside a cold try) | stage 0, comment 7678470751: Q01's plan served 75 MB of tails from the cache inside the cold try; the scan's 3.75 GB of within-statement BLOCKS reuse is outside the tail scope |
+| hot over cold | 0.965 | 0.80 to 0.96, predicted | predicted, the quotient of the two rows above (5.9 / 7.35 to 6.5 / 6.8) |
 | Q77 hot | 0.68 s | 0.15 to 0.30 s, predicted | stage 0 C2, comment 7678470751: 0.23 and 0.19 s with a 32 GiB cache |
 | Q81 hot, on a tenant loaded without the `service.name` key index | 7.73 s | 7.3 to 8.3 s, predicted (unchanged: whole-object plan reads are not admitted) | stage 0 C1, comment 7678470751, caches off |
 | Q81 hot, on a tenant loaded with the key index (ADR-5086 decision 2) | 7.73 s | 0.15 to 0.6 s, predicted: the plan reads KEY_IDX and tail sections, which the tier admits | predicted; stage 0 A6, #5086 comment 7679527316: 0.24 s cold on 100M |
