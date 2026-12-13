@@ -63,8 +63,10 @@ before it loads.
 `regexp_like` is DataFusion's builtin. For a scalar pattern it calls
 arrow-string 59.3.0's `regexp_is_match_scalar`, which runs `Regex::new` on
 each call (`regexp.rs:193`), and a call happens per batch. The statement
-scans 122,269 blocks. Eleven common-set statements use `regexp_like` or
-`LIKE` on the body.
+scans 122,269 blocks. Twelve common-set statements use `regexp_like` or
+`LIKE` on the body: Q16 to Q21, Q25 to Q27, Q58, Q74 and Q82. The research
+report's regex class counts eleven, leaving out Q82, a LIMIT with no ORDER
+BY that stops after 0.4 s.
 
 **Boolean shapes of `has_word` beyond an OR stay above the scan.** Stage 0
 compared three cold tries of each pair, reading identical bytes:
@@ -205,7 +207,7 @@ predicted until T5.
 
 | figure | today | predicted band | source |
 |---|---|---|---|
-| cold geomean, 57 common, against #5058 | 7.275 s | 4.9 to 5.7 s, predicted (point 5.29 s); T5 runs on a main that also has #5064 and #5067, and possibly epic #5087's tail-cache tier, which moves hot figures only; T5's geomean band is re-registered against the then-current baseline before it runs, and the per-statement rows below are the acceptance figures. T5 runs first or shares a run with #5087's T4, whose bands are re-registered from T5's measured state | predicted; today from #5058 comment 7662523530; log gains add: decision 2 `ln(8.47/0.80)+ln(8.31/0.90)+ln(8.33/0.90)+ln(20.75/14.0)` = 7.20/57 = 0.126; decision 3 0.037 and decision 4 (including decision 1) 0.155 from research report section 3.1; `7.276*exp(-0.318)` |
+| cold geomean, 57 common, against #5058 | 7.275 s | 4.9 to 5.7 s, predicted (point 5.29 s); T5 runs on a main that also has #5064 and #5067, and possibly epic #5087's tail-cache tier, which moves hot figures only; T5's geomean band is re-registered against the then-current baseline before it runs, and the per-statement rows below are the acceptance figures. T5 runs first or shares a run with #5087's T4, whose bands are re-registered from T5's measured state | predicted; today from #5058 comment 7662523530; log gains add, each from #5058's three-round cold medians (Q81 8.47 s there, 8.32 s in stage 0 A1): decision 2 `ln(8.47/0.80)+ln(8.31/0.90)+ln(8.33/0.90)+ln(20.75/14.0)` = 7.20/57 = 0.126; decision 3 0.037 and decision 4 (including decision 1) 0.155 from research report section 3.1; `7.276*exp(-0.318)` |
 | Q81 cold | 8.32 s | 0.3 to 1.1 s, predicted | A1, comment 7678471024; A6, comment 7679527316: 0.24 s on 100M |
 | Q16 cold, after decision 1 alone | 24.26 s | 19.5 to 22.0 s, predicted | A3, comment 7678471024: 15.6% of CPU is compile, at 83% CPU busy |
 | Q16 cold, after decision 4 | 24.26 s | 8.5 to 11.5 s, predicted | predicted, research report S4 |
@@ -214,7 +216,7 @@ predicted until T5.
 | load time | 5,802 s | 5,500 to 6,800 s, predicted (the key index adds flush work) | #5058 comment 7662523530 |
 | data size | 28.13 GB | 28.1 to 28.6 GB, predicted | #5058 comment 7662523530; A6, comment 7679527316: 43 KEY_IDX sections of 432,189 bytes together, read by the fold |
 | check-hits | 66 of 66 | 66 of 66 | #5058 comment 7662523530 |
-| Q31, Q66, Q68, Q72 (`service.name` with `has_word`) | 13.1 to 13.3 s | reported, not banded: the key index prunes their segments too, on top of #5064's tail plan | #5058 comment 7662523530 |
+| Q31, Q66, Q68, Q69, Q72 (`service.name` with `has_word`) | 9.4 to 13.3 s | reported, not banded: the key index prunes their segments too, on top of #5064's tail plan | #5058 comment 7662523530 |
 
 ## Task decomposition
 
