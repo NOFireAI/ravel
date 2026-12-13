@@ -28,11 +28,11 @@
 //! - **metadata**: the tokenizer id, each object's blake3 and block count, and
 //!   the layer lengths. Not compressed.
 //!
-//! Row sets are optional and reported apart from the base index: per term per
-//! block, the rows holding the term as sorted 13-bit offsets when there are at
-//! most [`ROW_SET_LIST_MAX`] of them, else a bitset over the block's rows. Not
-//! compressed. Their bytes are reported by term frequency class
-//! ([`RowSetClass`]).
+//! Row sets are optional ([`CensusConfig::row_sets`]) and reported apart from
+//! the base index: per term per block, the rows holding the term as sorted
+//! 13-bit offsets when there are at most [`ROW_SET_LIST_MAX`] of them, else a
+//! bitset over the block's rows. Not compressed. Their bytes are reported by
+//! term frequency class ([`RowSetClass`]).
 //!
 //! Counting is from the tokenizer's output with a per-term marker of the last
 //! row that counted it, so a row holding a token twice counts once and no
@@ -73,6 +73,9 @@ pub struct CensusConfig {
     /// each token. The ADR-5060 decision 1 CPU baseline, since the index
     /// reuses the bloom builder's token stream (decision 3).
     pub tokenize: bool,
+    /// With `indexing` on: also build each term's row set per block. Off, the
+    /// builder builds the base layers only and [`Census::row_sets`] is zero.
+    pub row_sets: bool,
     /// Keep every encoded layer in [`Census::encoded`], for tests.
     pub keep_encoded: bool,
     /// Words to answer from the finished index.
@@ -420,18 +423,8 @@ impl CensusBuilder {
                 j += 1;
             }
             let n = j - i;
-            self.row_buf.clear();
-            if n <= ROW_SET_LIST_MAX {
-                let mut packer = BitPacker::new(&mut self.row_buf);
-                for &(_, r) in &self.scratch[i..j] {
-                    packer.put(u64::from(r), ROW_OFFSET_BITS);
-                }
-                packer.flush();
-            } else {
-                self.row_buf.resize(block_rows.div_ceil(8), 0);
-                for &(_, r) in &self.scratch[i..j] {
-                    self.row_buf[usize::from(r) / 8] |= 1 << (r % 8);
-                }
+            if self.cfg.row_sets {
+                self.encode_row_set(i, j, block_rows);
             }
             let st = &mut self.states[id as usize];
             let gap = if st.df == 0 {
@@ -446,12 +439,32 @@ impl CensusBuilder {
             st.df += 1;
             st.last_block = global;
             st.rows += n as u64;
-            st.row_set_bytes += self.row_buf.len() as u64;
-            st.row_set_pairs += 1;
+            if self.cfg.row_sets {
+                st.row_set_bytes += self.row_buf.len() as u64;
+                st.row_set_pairs += 1;
+            }
             i = j;
         }
         self.scratch.clear();
         self.note_peak(0);
+    }
+
+    /// Encodes the row set of `scratch[i..j]`, one term's hits in a block of
+    /// `block_rows` rows, into `row_buf`.
+    fn encode_row_set(&mut self, i: usize, j: usize, block_rows: usize) {
+        self.row_buf.clear();
+        if j - i <= ROW_SET_LIST_MAX {
+            let mut packer = BitPacker::new(&mut self.row_buf);
+            for &(_, r) in &self.scratch[i..j] {
+                packer.put(u64::from(r), ROW_OFFSET_BITS);
+            }
+            packer.flush();
+        } else {
+            self.row_buf.resize(block_rows.div_ceil(8), 0);
+            for &(_, r) in &self.scratch[i..j] {
+                self.row_buf[usize::from(r) / 8] |= 1 << (r % 8);
+            }
+        }
     }
 
     fn tracked(&self) -> u64 {
@@ -835,6 +848,8 @@ pub const FIGURES: &[&str] = &[
     "row_set_share.df_17_to_1_16",
     "row_set_bytes.df_above_1_16",
     "row_set_share.df_above_1_16",
+    "row_set_cpu_s_median",
+    "row_set_cpu_us_per_row",
     "distinct_terms",
     "distinct_term_blocks",
     "peak_tracked_bytes",
@@ -845,25 +860,65 @@ pub const FIGURES: &[&str] = &[
     "build_cpu_us_per_row",
 ];
 
-/// One reported figure; `None` when it could not be computed.
+/// The figures of [`FIGURES`] reported only when row sets are built.
+pub const ROW_SET_FIGURES: [&str; 10] = [
+    "row_set_bytes.df_1",
+    "row_set_share.df_1",
+    "row_set_bytes.df_2_16",
+    "row_set_share.df_2_16",
+    "row_set_bytes.df_17_to_1_16",
+    "row_set_share.df_17_to_1_16",
+    "row_set_bytes.df_above_1_16",
+    "row_set_share.df_above_1_16",
+    "row_set_cpu_s_median",
+    "row_set_cpu_us_per_row",
+];
+
+/// The figures a run reports, in order: [`FIGURES`], less
+/// [`ROW_SET_FIGURES`] when row sets are not built.
+pub fn figure_names(row_sets: bool) -> Vec<&'static str> {
+    FIGURES
+        .iter()
+        .copied()
+        .filter(|n| row_sets || !ROW_SET_FIGURES.contains(n))
+        .collect()
+}
+
+/// One reported figure; `None` when it could not be computed. `noisy` marks
+/// a CPU-per-row figure of [`CPU_PER_ROW_FIGURES`] that is negative or not
+/// finite: a difference of medians that noise pushed below zero, not a cost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Figure {
     pub name: String,
     pub value: Option<f64>,
+    #[serde(default)]
+    pub noisy: bool,
 }
 
 /// The figures of `census` over `live_bytes`, with the build CPU medians of
-/// the decode-only, decode-and-tokenize and indexing passes.
+/// the decode-only, decode-and-tokenize and base index passes, and, when row
+/// sets were built, of the index-with-row-sets pass. Without it the figures of
+/// [`ROW_SET_FIGURES`] are left out.
 pub fn figures(
     census: &Census,
     live_bytes: u64,
     decode_cpu_s: &[f64],
     tokenize_cpu_s: &[f64],
     index_cpu_s: &[f64],
+    row_set_cpu_s: Option<&[f64]>,
 ) -> Vec<Figure> {
     let share = |b: u64| (live_bytes > 0).then(|| b as f64 / live_bytes as f64);
+    let index = crate::t13::median(index_cpu_s);
+    let per_row = |base: Option<f64>, over: Option<f64>| match (base, over) {
+        (Some(b), Some(i)) if census.rows > 0 => Some((i - b) * 1e6 / census.rows as f64),
+        _ => None,
+    };
     let mut out = Vec::new();
-    let mut put = |name: String, value: Option<f64>| out.push(Figure { name, value });
+    let mut put = |name: String, value: Option<f64>| {
+        let noisy = CPU_PER_ROW_FIGURES.contains(&name.as_str())
+            && value.is_some_and(|v| !(v.is_finite() && v >= 0.0));
+        out.push(Figure { name, value, noisy })
+    };
     put("live_bytes".into(), Some(live_bytes as f64));
     put("rows".into(), Some(census.rows as f64));
     put("blocks".into(), Some(census.blocks as f64));
@@ -874,10 +929,15 @@ pub fn figures(
     let base = census.layers.base();
     put("base_index_bytes".into(), Some(base as f64));
     put("base_index_share".into(), share(base));
-    for class in RowSetClass::ALL {
-        let b = census.row_set(class).bytes;
-        put(format!("row_set_bytes.{}", class.name()), Some(b as f64));
-        put(format!("row_set_share.{}", class.name()), share(b));
+    if let Some(row_set_cpu_s) = row_set_cpu_s {
+        for class in RowSetClass::ALL {
+            let b = census.row_set(class).bytes;
+            put(format!("row_set_bytes.{}", class.name()), Some(b as f64));
+            put(format!("row_set_share.{}", class.name()), share(b));
+        }
+        let row_set = crate::t13::median(row_set_cpu_s);
+        put("row_set_cpu_s_median".into(), row_set);
+        put("row_set_cpu_us_per_row".into(), per_row(index, row_set));
     }
     put("distinct_terms".into(), Some(census.distinct_terms as f64));
     put(
@@ -890,56 +950,59 @@ pub fn figures(
     );
     let decode = crate::t13::median(decode_cpu_s);
     let tokenize = crate::t13::median(tokenize_cpu_s);
-    let index = crate::t13::median(index_cpu_s);
     put("decode_cpu_s_median".into(), decode);
     put("tokenize_cpu_s_median".into(), tokenize);
     put("index_cpu_s_median".into(), index);
-    let per_row = |base: Option<f64>| match (base, index) {
-        (Some(b), Some(i)) if census.rows > 0 => Some((i - b) * 1e6 / census.rows as f64),
-        _ => None,
-    };
-    put("build_cpu_us_per_row_incl_tokenize".into(), per_row(decode));
-    put("build_cpu_us_per_row".into(), per_row(tokenize));
+    put(
+        "build_cpu_us_per_row_incl_tokenize".into(),
+        per_row(decode, index),
+    );
+    put("build_cpu_us_per_row".into(), per_row(tokenize, index));
     out
 }
 
-/// The CPU figures a decision may not be taken on when negative or not
-/// finite: a difference of medians that noise pushed below zero is not a
-/// cost.
-pub const CPU_PER_ROW_FIGURES: [&str; 2] =
-    ["build_cpu_us_per_row_incl_tokenize", "build_cpu_us_per_row"];
+/// The CPU figure the gate reads: the base index over a decode-and-tokenize
+/// baseline, since the index reuses the bloom builder's tokens.
+pub const GATED_CPU_FIGURE: &str = "build_cpu_us_per_row";
 
-/// The gate's inputs from `figures`: `Ok(None)` when `base_index_share` or
-/// `build_cpu_us_per_row` is absent, `Err` when a figure of
-/// [`CPU_PER_ROW_FIGURES`] is negative or not finite, else the decision with
-/// the share and `build_cpu_us_per_row` it was taken on.
-pub fn gate(figures: &[Figure]) -> Result<Option<(Decision, f64, f64)>, String> {
-    for name in CPU_PER_ROW_FIGURES {
-        if let Some(v) = figure(figures, name)
-            && !(v.is_finite() && v >= 0.0)
-        {
-            return Err(format!(
-                "{name} is {v}, negative or not finite: the index passes cost no more \
-                 than their baseline within noise; rerun with a larger --repeat"
-            ));
-        }
+/// The differences of CPU medians, marked noisy when negative or not finite.
+/// Only [`GATED_CPU_FIGURE`] can stop a decision; the others are diagnostic.
+pub const CPU_PER_ROW_FIGURES: [&str; 3] = [
+    "row_set_cpu_us_per_row",
+    "build_cpu_us_per_row_incl_tokenize",
+    GATED_CPU_FIGURE,
+];
+
+/// The gate over `figures`, with the share and gated CPU figure it read.
+///
+/// A `base_index_share` past [`STOP_SHARE`] is STOP whatever the CPU figures
+/// are. Otherwise a [`GATED_CPU_FIGURE`] that is negative or not finite is
+/// `Err`: the decision would rest on noise. `Ok(None)` when the share, or the
+/// gated figure below the stop share, is absent. The diagnostic CPU figures
+/// are never read.
+pub fn gate(figures: &[Figure]) -> Result<Option<(Decision, f64, Option<f64>)>, String> {
+    let share = figure(figures, "base_index_share");
+    let cpu = figure(figures, GATED_CPU_FIGURE);
+    let Some(s) = share else { return Ok(None) };
+    if s > STOP_SHARE {
+        return Ok(Some((Decision::Stop, s, cpu)));
     }
-    Ok(
-        match (
-            figure(figures, "base_index_share"),
-            figure(figures, "build_cpu_us_per_row"),
-        ) {
-            (Some(s), Some(c)) => Some((decide(s, c), s, c)),
-            _ => None,
-        },
-    )
+    let Some(c) = cpu else { return Ok(None) };
+    if !(c.is_finite() && c >= 0.0) {
+        return Err(format!(
+            "{GATED_CPU_FIGURE} is {c}, negative or not finite: the index passes cost no \
+             more than their baseline within noise; rerun with a larger --repeat"
+        ));
+    }
+    Ok(Some((decide(s, c), s, Some(c))))
 }
 
-/// True when every name in [`FIGURES`] appears exactly once with a value and
-/// nothing else appears.
-pub fn complete(figures: &[Figure]) -> bool {
-    figures.len() == FIGURES.len()
-        && FIGURES.iter().all(|name| {
+/// True when every name of [`figure_names`]`(row_sets)` appears exactly once
+/// with a value and nothing else appears.
+pub fn complete(figures: &[Figure], row_sets: bool) -> bool {
+    let names = figure_names(row_sets);
+    figures.len() == names.len()
+        && names.iter().all(|name| {
             let mut hits = figures.iter().filter(|f| f.name == *name);
             matches!((hits.next(), hits.next()), (Some(f), None) if f.value.is_some())
         })
@@ -955,12 +1018,17 @@ pub fn figure(figures: &[Figure], name: &str) -> Option<f64> {
 }
 
 /// One printed line per figure: `figure <name> <value>`, or `missing` in place
-/// of a value that could not be computed.
+/// of a value that could not be computed, with ` noisy` after a noisy one.
 pub fn figure_line(f: &Figure) -> String {
-    match f.value {
+    let line = match f.value {
         Some(v) if v.fract() == 0.0 && v.abs() < 1e15 => format!("figure {} {}", f.name, v as i64),
         Some(v) => format!("figure {} {v:.6}", f.name),
         None => format!("figure {} missing", f.name),
+    };
+    if f.noisy {
+        format!("{line} noisy")
+    } else {
+        line
     }
 }
 
@@ -1055,6 +1123,7 @@ mod tests {
         CensusConfig {
             indexing: true,
             tokenize: false,
+            row_sets: true,
             keep_encoded: true,
             query_terms: query_terms.iter().map(|s| s.to_string()).collect(),
         }
@@ -1287,8 +1356,11 @@ mod tests {
         assert_eq!(empty.layers.block_postings, 0);
         assert_eq!(empty.layers.counts, 0);
         assert_eq!(single(&empty, 0), (0, 0));
-        let f = figures(&empty, 0, &[0.0], &[0.0], &[0.0]);
-        assert!(!complete(&f), "no live bytes leaves every share missing");
+        let f = figures(&empty, 0, &[0.0], &[0.0], &[0.0], Some(&[0.0]));
+        assert!(
+            !complete(&f, true),
+            "no live bytes leaves every share missing"
+        );
         assert_eq!(figure(&f, "base_index_share"), None);
         assert_eq!(figure(&f, "build_cpu_us_per_row"), None);
 
@@ -1438,21 +1510,17 @@ mod tests {
     fn gate_on(decode: f64, tokenize: f64, index: f64) -> Result<Option<Decision>, String> {
         let c = fixture_census();
         let live = c.layers.base() * 100;
-        let f = figures(&c, live, &[decode], &[tokenize], &[index]);
+        let f = figures(&c, live, &[decode], &[tokenize], &[index], None);
         gate(&f).map(|g| g.map(|(d, _, _)| d))
     }
 
     #[test]
-    fn gate_refuses_a_negative_or_non_finite_cpu_figure() {
+    fn gate_refuses_a_negative_or_non_finite_gated_figure() {
         // index - tokenize = -1 s over 8 rows: noise, not a cost of zero.
         let err = gate_on(1.0, 3.0, 2.0).unwrap_err();
         assert!(err.contains("build_cpu_us_per_row is -125000"), "{err}");
-        // incl_tokenize negative while the gated figure is not.
-        let err = gate_on(3.0, 1.0, 2.0).unwrap_err();
-        assert!(
-            err.starts_with("build_cpu_us_per_row_incl_tokenize is"),
-            "{err}"
-        );
+        // incl_tokenize negative while the gated figure is 125000 us/row.
+        assert_eq!(gate_on(3.0, 1.0, 2.0), Ok(Some(Decision::Stop)));
         assert!(gate_on(1.0, f64::NAN, 2.0).is_err());
         assert!(gate_on(1.0, 1.0, f64::INFINITY).is_err());
         // Zero is a figure, not a refusal: 0.01 share and 0 us/row go.
@@ -1466,6 +1534,52 @@ mod tests {
             gate_on(0.0, 0.6e-6 * rows, 3.0e-6 * rows),
             Ok(Some(Decision::Go))
         );
+    }
+
+    /// A gate over the fixture census's figures with these per-pass CPU
+    /// seconds (decode, decode and tokenize, index), over live bytes of
+    /// `live_per_base` times the base index bytes.
+    fn gate_at(
+        live_per_base: u64,
+        decode: f64,
+        tokenize: f64,
+        index: f64,
+    ) -> Result<Option<Decision>, String> {
+        let c = fixture_census();
+        let f = figures(
+            &c,
+            c.layers.base() * live_per_base,
+            &[decode],
+            &[tokenize],
+            &[index],
+            None,
+        );
+        gate(&f).map(|g| g.map(|(d, _, _)| d))
+    }
+
+    #[test]
+    fn a_share_past_the_stop_bound_stops_whatever_the_cpu_figures() {
+        // Share 0.2: both CPU figures negative, then non-finite.
+        assert_eq!(gate_at(5, 3.0, 3.0, 1.0), Ok(Some(Decision::Stop)));
+        assert_eq!(gate_at(5, 1.0, f64::NAN, 1.0), Ok(Some(Decision::Stop)));
+    }
+
+    #[test]
+    fn a_negative_gated_figure_at_a_go_share_refuses() {
+        // Share 0.0125 (<= 0.08); index - tokenize = -1 s over 8 rows.
+        let err = gate_at(80, 1.0, 3.0, 2.0).unwrap_err();
+        assert!(err.starts_with("build_cpu_us_per_row is -125000"), "{err}");
+    }
+
+    #[test]
+    fn a_negative_diagnostic_figure_never_refuses() {
+        // Share 0.0125; index - decode = -1 s (diagnostic, noisy) while
+        // index - tokenize = 0.5 s over 8 rows = 62500 us/row: STOP on the
+        // gated figure, not a refusal.
+        assert_eq!(gate_at(80, 3.0, 1.5, 2.0), Ok(Some(Decision::Stop)));
+        // And GO when the gated figure is inside the go bound.
+        let rows = fixture_census().rows as f64;
+        assert_eq!(gate_at(80, 1.0, 0.0, 1.0e-6 * rows), Ok(Some(Decision::Go)));
     }
 
     #[test]
@@ -1485,15 +1599,18 @@ mod tests {
     #[test]
     fn figures_are_complete_exactly_once() {
         let c = fixture_census();
-        // Medians: decode 2.0, decode and tokenize 2.5, index 3.0, over 8 rows.
+        // Medians: decode 2.0, decode and tokenize 2.5, index 3.0, index
+        // with row sets 3.5, over 8 rows.
         let f = figures(
             &c,
             10_000,
             &[1.0, 2.0, 3.0],
             &[2.5, 2.0, 3.0],
             &[2.0, 3.0, 4.0],
+            Some(&[3.5, 3.0, 4.0]),
         );
-        assert!(complete(&f));
+        assert!(complete(&f, true));
+        assert!(!complete(&f, false));
         let names: Vec<&str> = f.iter().map(|x| x.name.as_str()).collect();
         assert_eq!(names, FIGURES);
         assert_eq!(figure(&f, "tokenize_cpu_s_median"), Some(2.5));
@@ -1502,12 +1619,82 @@ mod tests {
             Some(1e6 / 8.0)
         );
         assert_eq!(figure(&f, "build_cpu_us_per_row"), Some(0.5e6 / 8.0));
+        assert_eq!(figure(&f, "row_set_cpu_s_median"), Some(3.5));
+        assert_eq!(figure(&f, "row_set_cpu_us_per_row"), Some(0.5e6 / 8.0));
+        assert!(f.iter().all(|x| !x.noisy));
         let mut twice = f.clone();
         twice.push(f[0].clone());
-        assert!(!complete(&twice));
+        assert!(!complete(&twice, true));
         let mut short = f.clone();
         short.pop();
-        assert!(!complete(&short));
+        assert!(!complete(&short, true));
+
+        // Without row sets their figures are left out, not reported missing.
+        let f = figures(&c, 10_000, &[1.0], &[1.0], &[1.0], None);
+        assert!(complete(&f, false));
+        assert!(!complete(&f, true));
+        let names: Vec<&str> = f.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, figure_names(false));
+        assert_eq!(names.len(), FIGURES.len() - ROW_SET_FIGURES.len());
+    }
+
+    #[test]
+    fn negative_or_non_finite_cpu_per_row_figures_are_marked_noisy() {
+        let c = fixture_census();
+        // index - decode = -1 s, index - tokenize = NaN, row sets - index =
+        // -0.5 s, over 8 rows.
+        let f = figures(&c, 10_000, &[3.0], &[f64::NAN], &[2.0], Some(&[1.5]));
+        let noisy: Vec<&str> = f
+            .iter()
+            .filter(|x| x.noisy)
+            .map(|x| x.name.as_str())
+            .collect();
+        assert_eq!(
+            noisy,
+            [
+                "row_set_cpu_us_per_row",
+                "build_cpu_us_per_row_incl_tokenize",
+                "build_cpu_us_per_row"
+            ]
+        );
+        let lines: Vec<String> = f.iter().filter(|x| x.noisy).map(figure_line).collect();
+        assert_eq!(
+            lines,
+            [
+                "figure row_set_cpu_us_per_row -62500 noisy",
+                "figure build_cpu_us_per_row_incl_tokenize -125000 noisy",
+                "figure build_cpu_us_per_row NaN noisy",
+            ]
+        );
+        let json = serde_json::to_value(&f[f.len() - 2]).unwrap();
+        assert_eq!(json["noisy"], serde_json::Value::Bool(true));
+        assert_eq!(json["value"].as_f64(), Some(-125000.0));
+        let json = serde_json::to_value(&f[f.len() - 1]).unwrap();
+        assert_eq!(json["noisy"], serde_json::Value::Bool(true));
+        assert!(json["value"].is_null(), "{json}");
+        // Zero is a cost, not noise.
+        let f = figures(&c, 10_000, &[1.0], &[1.0], &[1.0], Some(&[1.0]));
+        assert!(f.iter().all(|x| !x.noisy));
+    }
+
+    #[test]
+    fn row_sets_off_builds_the_same_base_layers_and_no_row_set() {
+        let objs = fixture_objects().unwrap();
+        let input: Vec<(&str, &[u8])> = vec![("a", &objs[0]), ("b", &objs[1])];
+        let with = census(&input, indexing(&["disk"])).unwrap();
+        let without = census(
+            &input,
+            CensusConfig {
+                row_sets: false,
+                ..indexing(&["disk"])
+            },
+        )
+        .unwrap();
+        assert_eq!(without.layers, with.layers);
+        assert_eq!(without.encoded, with.encoded);
+        assert_eq!(without.queries, with.queries);
+        assert_eq!(without.row_sets, [RowSetFigures::default(); 4]);
+        assert_ne!(with.row_sets, [RowSetFigures::default(); 4]);
     }
 
     /// The blocks and counts of `term`, read from the encoded layers alone.

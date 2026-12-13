@@ -830,9 +830,11 @@ column. From the bodies it builds one index shared by every object
 | locators | per block: object ordinal, block ordinal, row count, and the body pages' offset into BLOCKS and stored length from PAGE_DIR | zstd level 3 |
 | metadata | tokenizer id, each object's blake3 and block count, the layer lengths | no |
 
-Row sets are optional and measured apart: per term per block, the rows holding
+Row sets are optional (`--row-sets`, on by default; `--row-sets false` skips
+them) and measured apart: per term per block, the rows holding
 the term as 13-bit offsets when there are at most 512, else a bitset over the
-block's rows, not compressed. Their bytes are reported by the number of blocks
+block's rows, not compressed. The timed index pass builds the base layers only;
+row sets are built and timed in a pass of their own. Their bytes are reported by the number of blocks
 holding the term, tested in this order: 1 block, 2 to 16, more than 1/16 of all
 blocks, and 17 up to 1/16. A block of more than 8,192 rows fails the run,
 because a 13-bit offset cannot name its rows.
@@ -885,29 +887,45 @@ The figures:
 - `base_index_bytes`, `base_index_share`: the five layers together.
 - `row_set_bytes.<class>`, `row_set_share.<class>` for `df_1`, `df_2_16`,
   `df_17_to_1_16` and `df_above_1_16`.
+- `row_set_cpu_s_median`: process CPU time of a fourth pass, the index pass
+  with row sets built, median over `--repeat`.
+- `row_set_cpu_us_per_row`: that pass minus the index median, per row: the CPU
+  row sets add, reported apart from the gated figure as their bytes are
+  reported apart from `base_index_share`. Diagnostic; the gate never reads it.
+
+`--row-sets false` leaves out the ten `row_set_` figures and the fourth pass;
+the figures it leaves out are not reported missing
+(`token_census::tests::figures_are_complete_exactly_once`).
 - `distinct_terms`, `distinct_term_blocks`: distinct terms and distinct
   (term, block) pairs.
-- `peak_tracked_bytes`: the most bytes the builder's own structures held at
-  once, from their capacities. It is an accounting, not the process RSS.
+- `peak_tracked_bytes`: the most bytes the base index pass's own structures
+  held at once, from their capacities, with no row set built. It is an
+  accounting, not the process RSS.
 - `decode_cpu_s_median`, `tokenize_cpu_s_median`, `index_cpu_s_median`:
   process CPU time of three passes over the same bytes, each the median over
   `--repeat` passes (default 5): decode only; decode plus the tokenizer over
-  every body with the index structures off; and decode with indexing on plus
-  the encode of every layer. The CPU clock is read around each object's work
-  in each pass and around the encode, never around a GET, and the order of the
-  three passes rotates per repeat.
+  every body with the index structures off; and decode with the base index
+  built (no row sets) plus the encode of its layers. The CPU clock is read
+  around each object's work in each pass and around each encode, never around
+  a GET, and the order of the passes, the row-set pass included, rotates per
+  repeat.
 - `build_cpu_us_per_row_incl_tokenize`: index minus decode medians, per row.
-  It holds the tokenizer's CPU.
-- `build_cpu_us_per_row`: index minus tokenize medians, per row. The gate
-  reads this one: ADR-5060 decision 1, as issue #5062 cites it, measures the
-  CPU an index adds over the same encode without it, and its decision 3
-  builds the index from the token stream the bloom builder already produces,
-  so tokenizing is not a cost the index adds.
+  It holds the tokenizer's CPU. Diagnostic; the gate never reads it.
+- `build_cpu_us_per_row`: the gated CPU figure, the base index over a
+  decode-and-tokenize baseline: index minus tokenize medians, per row.
+  ADR-5060 decision 1, as issue #5062 cites it, measures the CPU an index
+  adds over the same encode without it, and its decision 3 builds the index
+  from the token stream the bloom builder already produces, so tokenizing is
+  not a cost the index adds. Row-set CPU is not in it; it is reported apart,
+  like row-set bytes.
 
-Both CPU figures are differences of medians and noise can push either below
-zero. A negative or non-finite one is refused: the run prints `refused:`, takes
-no decision, writes `refused` into the JSON report, and exits 1
-(`token_census::tests::gate_refuses_a_negative_or_non_finite_cpu_figure`).
+The three `cpu_us_per_row` figures are differences of medians and noise can
+push any of them below zero. A negative or non-finite one is printed with a
+`noisy` marker (`figure build_cpu_us_per_row_incl_tokenize -5.755385 noisy`),
+and its JSON entry carries `"noisy": true` (a non-finite value is `null`
+there) (`token_census::tests::negative_or_non_finite_cpu_per_row_figures_are_marked_noisy`).
+A noisy figure refuses a decision only when the decision would rest on it; see
+the gate below.
 
 A `--term WORD` adds one `query` line: the blocks and rows the index gives for
 the word when it is one token, and `not counted` when it tokenizes to nothing
@@ -916,9 +934,10 @@ three passes on those bytes, so a run moves `--repeat` times the tenant's live
 bytes over the wire.
 
 The JSON report (`--out`, default `token_census.json`) holds the stamp, the
-figures, the decision, the refusal if any, the query answers and each object's
-key and blake3. The exit code is 0 when every figure is present exactly once
-with a value and no CPU figure is refused, and 1 otherwise or on any error; a
+figures (each with its `noisy` flag), whether row sets were built, the
+decision, the refusal if any, the query answers and each object's key and
+blake3. The exit code is 0 when every figure is present exactly once with a
+value and the gate does not refuse, and 1 otherwise or on any error; a
 tenant with no live bytes or no rows leaves the shares or the CPU figures
 missing and exits 1.
 
@@ -929,7 +948,17 @@ combines corpora. GO when `base_index_share` is at most 0.08 and
 `build_cpu_us_per_row` at most 2.5; STOP when the share is above 0.12 or the
 CPU above 4.0; EXPERIMENTAL otherwise (`token_census::decide`, ADR-5060
 decision 1). Row sets count against the same cap in ADR-5060 but are not part
-of `base_index_share`; read them from their own figures.
+of `base_index_share` or `build_cpu_us_per_row`; read them from their own
+figures.
+
+The gate reads the share first. A share above 0.12 is STOP whatever the CPU
+figures say, noisy or not. Otherwise a noisy `build_cpu_us_per_row` refuses:
+the run prints `refused:`, takes no decision, writes `refused` into the JSON
+report, and exits 1. The diagnostic CPU figures never refuse
+(`token_census::tests::a_share_past_the_stop_bound_stops_whatever_the_cpu_figures`,
+`a_negative_gated_figure_at_a_go_share_refuses`,
+`a_negative_diagnostic_figure_never_refuses`). The fixture's share is 0.147433,
+so its run decides STOP on any machine (`token_census_cli`).
 
 ```sh
 RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> \

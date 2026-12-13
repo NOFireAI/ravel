@@ -10,8 +10,11 @@
 //! one `figure` line per figure and one `query` line per `--term`, and writes a
 //! JSON report.
 //!
-//! Exit codes: 0 when every figure is present exactly once and no CPU figure is
-//! negative or not finite, 1 otherwise or on any error.
+//! A CPU-per-row figure that is negative or not finite is printed with a
+//! `noisy` marker. Exit codes: 0 when every figure is present exactly once and
+//! the gate does not refuse (it refuses only when `base_index_share` is within
+//! the stop bound and `build_cpu_us_per_row` is noisy), 1 otherwise or on any
+//! error.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -58,9 +61,14 @@ struct Args {
     #[arg(long)]
     shard_count: Option<u32>,
     /// Index passes, each paired with a decode-only and a decode-and-tokenize
-    /// pass; CPU figures are the medians.
+    /// pass and, with row sets on, an index-with-row-sets pass; CPU figures are
+    /// the medians.
     #[arg(long, default_value_t = 5)]
     repeat: usize,
+    /// Build row sets in their own timed pass and report their bytes and CPU
+    /// apart from the base index (`--row-sets false` skips the pass).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    row_sets: bool,
     /// A word to answer from the index (repeatable).
     #[arg(long = "term")]
     terms: Vec<String>,
@@ -96,6 +104,7 @@ struct Stamp {
 struct Report<'a> {
     stamp: &'a Stamp,
     repeat: usize,
+    row_sets: bool,
     figures: &'a [Figure],
     complete: bool,
     decision: Option<token_census::Decision>,
@@ -104,8 +113,8 @@ struct Report<'a> {
     objects: &'a [token_census::ObjectEntry],
 }
 
-const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize or \
-     index work and the index encode, never around a GET";
+const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
+     index or index-with-row-sets work and each index encode, never around a GET";
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -233,23 +242,31 @@ async fn run(args: &Args) -> Result<bool, String> {
     );
 
     let cfg = RlogConfig::default();
-    let mut decode_cpu = Vec::with_capacity(args.repeat);
-    let mut tokenize_cpu = Vec::with_capacity(args.repeat);
-    let mut index_cpu = Vec::with_capacity(args.repeat);
+    let index_cfg = |row_sets: bool| CensusConfig {
+        indexing: true,
+        tokenize: false,
+        row_sets,
+        keep_encoded: false,
+        query_terms: args.terms.clone(),
+    };
+    // Sides: decode only, decode and tokenize, base index, and, with row
+    // sets on, the index with row sets.
+    let sides = if args.row_sets { 4 } else { 3 };
+    let mut cpu: [Vec<f64>; 4] = Default::default();
     let mut kept: Option<Census> = None;
     for pass in 0..args.repeat {
-        let mut decode = CensusBuilder::new(CensusConfig::default());
-        let mut tokenize = CensusBuilder::new(CensusConfig {
-            tokenize: true,
-            ..CensusConfig::default()
-        });
-        let mut index = CensusBuilder::new(CensusConfig {
-            indexing: true,
-            tokenize: false,
-            keep_encoded: false,
-            query_terms: args.terms.clone(),
-        });
-        let mut spent = [0.0f64; 3];
+        let mut builders = vec![
+            CensusBuilder::new(CensusConfig::default()),
+            CensusBuilder::new(CensusConfig {
+                tokenize: true,
+                ..CensusConfig::default()
+            }),
+            CensusBuilder::new(index_cfg(false)),
+        ];
+        if args.row_sets {
+            builders.push(CensusBuilder::new(index_cfg(true)));
+        }
+        let mut spent = [0.0f64; 4];
         for seg in segments {
             let key = &seg.data_object_key;
             let got = store
@@ -265,25 +282,32 @@ async fn run(args: &Args) -> Result<bool, String> {
             }
             // Rotate which pass meets the bytes first, so none always runs on
             // a cold cache.
-            for step in 0..3 {
-                let side = (pass + step) % 3;
-                let builder = match side {
-                    0 => &mut decode,
-                    1 => &mut tokenize,
-                    _ => &mut index,
-                };
+            for step in 0..sides {
+                let side = (pass + step) % sides;
                 let t0 = process_cpu_s();
-                token_census::census_object(builder, key, &got.data, &cfg)?;
+                token_census::census_object(&mut builders[side], key, &got.data, &cfg)?;
                 spent[side] += process_cpu_s() - t0;
             }
         }
-        let t0 = process_cpu_s();
-        let census = index.finish()?;
-        spent[2] += process_cpu_s() - t0;
-        for base in [decode.finish()?, tokenize.finish()?] {
+        let mut done = Vec::with_capacity(sides);
+        for (side, b) in builders.into_iter().enumerate() {
+            let t0 = process_cpu_s();
+            done.push(b.finish()?);
+            spent[side] += process_cpu_s() - t0;
+        }
+        let row_set_pass = if args.row_sets { done.pop() } else { None };
+        let mut census = done.pop().ok_or("no index pass")?;
+        for base in &done {
             if base.rows != census.rows || base.blocks != census.blocks {
                 return Err("the baseline and index passes saw different rows".into());
             }
+        }
+        if let Some(rs) = row_set_pass {
+            if rs.layers != census.layers || rs.distinct_term_blocks != census.distinct_term_blocks
+            {
+                return Err("the index passes with and without row sets differ".into());
+            }
+            census.row_sets = rs.row_sets;
         }
         if let Some(prev) = &kept
             && (prev.layers != census.layers
@@ -292,21 +316,29 @@ async fn run(args: &Args) -> Result<bool, String> {
         {
             return Err(format!("pass {pass} encoded different bytes than pass 0"));
         }
-        decode_cpu.push(spent[0]);
-        tokenize_cpu.push(spent[1]);
-        index_cpu.push(spent[2]);
+        for (side, s) in spent.iter().enumerate().take(sides) {
+            cpu[side].push(*s);
+        }
         kept.get_or_insert(census);
     }
     let census = kept.ok_or("no pass ran")?;
+    let [decode_cpu, tokenize_cpu, index_cpu, row_set_cpu] = &cpu;
 
-    let figs = figures(&census, live_bytes, &decode_cpu, &tokenize_cpu, &index_cpu);
+    let figs = figures(
+        &census,
+        live_bytes,
+        decode_cpu,
+        tokenize_cpu,
+        index_cpu,
+        args.row_sets.then_some(row_set_cpu.as_slice()),
+    );
     for f in &figs {
         println!("{}", figure_line(f));
     }
     for q in &census.queries {
         println!("{}", query_line(q));
     }
-    let ok = complete(&figs);
+    let ok = complete(&figs, args.row_sets);
     let (decision, refused) = match gate(&figs) {
         Ok(d) => (d, None),
         Err(e) => (None, Some(e)),
@@ -316,23 +348,28 @@ async fn run(args: &Args) -> Result<bool, String> {
     } else if args.decide {
         match decision {
             Some((d, s, c)) => println!(
-                "decide {} base_index_share={s:.6} build_cpu_us_per_row={c:.6} \
+                "decide {} base_index_share={s:.6} build_cpu_us_per_row={} \
                  (GO: share <= {} and cpu <= {}; STOP: share > {} or cpu > {})",
                 serde_json::to_value(d)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default(),
+                c.map_or_else(|| "missing".to_string(), |c| format!("{c:.6}")),
                 token_census::GO_SHARE,
                 token_census::GO_CPU_US_PER_ROW,
                 token_census::STOP_SHARE,
                 token_census::STOP_CPU_US_PER_ROW,
             ),
-            None => println!("decide missing: base_index_share or build_cpu_us_per_row absent"),
+            None => println!(
+                "decide missing: base_index_share absent, or build_cpu_us_per_row absent \
+                 within the stop share"
+            ),
         }
     }
     let report = Report {
         stamp: &stamp,
         repeat: args.repeat,
+        row_sets: args.row_sets,
         figures: &figs,
         complete: ok,
         decision: decision.map(|d| d.0),
