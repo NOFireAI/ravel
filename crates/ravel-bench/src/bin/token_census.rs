@@ -1,0 +1,369 @@
+//! Token census (issue #5062, ADR-5060 decision 1): the encoded size and build
+//! CPU of an exact token index over one tenant's log bodies, by layer.
+//! Report-only: an operator runs it against a tenant; no production path calls
+//! it. docs/internal/bench-reports.md, "token_census", describes the figures.
+//!
+//! The tenant's logs snapshot is resolved through ravel-catalog with
+//! provisioning enforcement over every event time, so the tenant's shard
+//! generations decide the shards and only served objects (no superseded L0)
+//! are read. Each object is read whole once per repeat. Prints one stamp line,
+//! one `figure` line per figure and one `query` line per `--term`, and writes a
+//! JSON report.
+//!
+//! Exit codes: 0 when every figure is present exactly once and no CPU figure is
+//! negative or not finite, 1 otherwise or on any error.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, ValueEnum};
+use ravel_bench::token_census::{
+    self, Census, CensusBuilder, CensusConfig, Figure, QueryAnswer, complete, figure_line, figures,
+    gate,
+};
+use ravel_bench::token_census_tenant::{
+    FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
+};
+use ravel_logseg::RlogConfig;
+use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::s3::{S3Config, S3Store};
+use ravel_object_store::{GetRange, ObjectStoreBackend};
+use ravel_types::{TenantHash, TenantId};
+use serde::Serialize;
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum StoreKind {
+    /// S3 from the `RAVEL_S3_*` environment.
+    S3,
+}
+
+#[derive(Parser, Debug)]
+#[command(about = "Token census: exact token index size and build CPU for one tenant")]
+struct Args {
+    #[arg(long, value_enum, default_value_t = StoreKind::S3)]
+    store: StoreKind,
+    /// Run on the built-in fixture tenant in a memory store instead.
+    #[arg(long)]
+    fixture: bool,
+    /// The tenant hash, hex.
+    #[arg(long, conflicts_with = "tenant")]
+    tenant_hash: Option<String>,
+    /// The tenant id, hashed by `TenantId::hash`; a deployment with a keyed
+    /// tenant-hash scheme passes --tenant-hash instead.
+    #[arg(long)]
+    tenant: Option<String>,
+    /// The tenant's logs shard count, only for a tenant with no provisioning
+    /// record. With a record its generation history decides the shards, and
+    /// a value other than its current generation's count is refused.
+    #[arg(long)]
+    shard_count: Option<u32>,
+    /// Index passes, each paired with a decode-only and a decode-and-tokenize
+    /// pass; CPU figures are the medians.
+    #[arg(long, default_value_t = 5)]
+    repeat: usize,
+    /// A word to answer from the index (repeatable).
+    #[arg(long = "term")]
+    terms: Vec<String>,
+    /// Where to write the JSON report.
+    #[arg(long, default_value = "token_census.json")]
+    out: std::path::PathBuf,
+    /// Print GO, EXPERIMENTAL or STOP against ADR-5060 decision 1's gate.
+    #[arg(long)]
+    decide: bool,
+}
+
+#[derive(Serialize)]
+struct Stamp {
+    git: String,
+    arch: String,
+    nproc: usize,
+    mem_total_kib: u64,
+    tenant: String,
+    shard_count: u32,
+    shard_generations: usize,
+    shard_source: ShardSource,
+    watermark_hour: Option<u32>,
+    pending_erasure: usize,
+    objects: usize,
+    objects_l0: usize,
+    objects_l1: usize,
+    live_bytes: u64,
+    profile: &'static str,
+    cpu_clock: &'static str,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    stamp: &'a Stamp,
+    repeat: usize,
+    figures: &'a [Figure],
+    complete: bool,
+    decision: Option<token_census::Decision>,
+    refused: Option<&'a str>,
+    queries: &'a [QueryAnswer],
+    objects: &'a [token_census::ObjectEntry],
+}
+
+const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize or \
+     index work and the index encode, never around a GET";
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: runtime: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match rt.block_on(run(&args)) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn process_cpu_s() -> f64 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+fn s3_config_from_env() -> S3Config {
+    let get = |key: &str| std::env::var(key).unwrap_or_default();
+    S3Config {
+        bucket: get("RAVEL_S3_BUCKET"),
+        region: get("RAVEL_S3_REGION"),
+        endpoint: std::env::var("RAVEL_S3_ENDPOINT").ok(),
+        access_key_id: get("RAVEL_S3_ACCESS_KEY_ID"),
+        secret_access_key: get("RAVEL_S3_SECRET_ACCESS_KEY"),
+        allow_http: std::env::var("RAVEL_S3_ALLOW_HTTP").as_deref() == Ok("true"),
+        force_path_style: std::env::var("RAVEL_S3_FORCE_PATH_STYLE").as_deref() != Ok("false"),
+        kms_key_id: None,
+        session_token: None,
+        credentials_file: None,
+        auth: Default::default(),
+        instance_metadata_endpoint: None,
+    }
+}
+
+fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "none".to_string(), |v| v.to_string())
+}
+
+async fn run(args: &Args) -> Result<bool, String> {
+    if args.repeat == 0 {
+        return Err("--repeat must be at least 1".into());
+    }
+    let (store, tenant, now_ns): (Arc<dyn ObjectStoreBackend>, TenantHash, i64) = if args.fixture {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let tenant = TenantId::new("token-census-fixture").hash();
+        publish_fixture(Arc::clone(&store), tenant).await?;
+        (store, tenant, FIXTURE_NOW_NS)
+    } else {
+        let tenant = match (&args.tenant_hash, &args.tenant) {
+            (Some(h), _) => TenantHash::from_hex(h).map_err(|e| format!("--tenant-hash: {e}"))?,
+            (None, Some(t)) => TenantId::new(t).hash(),
+            (None, None) => return Err("name the tenant: --tenant-hash or --tenant".into()),
+        };
+        let store: Arc<dyn ObjectStoreBackend> = match args.store {
+            StoreKind::S3 => {
+                Arc::new(S3Store::new(s3_config_from_env()).map_err(|e| format!("S3 store: {e}"))?)
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("clock: {e}"))?;
+        let now_ns = i64::try_from(now.as_nanos()).map_err(|_| "clock past i64 ns")?;
+        (store, tenant, now_ns)
+    };
+
+    let served: Served =
+        resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count).await?;
+    let live_bytes = served.live_bytes();
+    let segments = &served.segments;
+
+    let (git, arch, nproc, mem_total_kib) = token_census::host();
+    let stamp = Stamp {
+        git,
+        arch,
+        nproc,
+        mem_total_kib,
+        tenant: tenant.to_hex(),
+        shard_count: served.shard_count,
+        shard_generations: served.shard_generations,
+        shard_source: served.shard_source,
+        watermark_hour: served.watermark_hour,
+        pending_erasure: served.pending_erasure,
+        objects: segments.len(),
+        objects_l0: served.objects_l0,
+        objects_l1: served.objects_l1,
+        live_bytes,
+        profile: if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        cpu_clock: CPU_CLOCK,
+    };
+    println!(
+        "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
+         shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
+         objects_l0={} objects_l1={} live_bytes={} profile={}",
+        stamp.git,
+        stamp.arch,
+        stamp.nproc,
+        stamp.mem_total_kib,
+        stamp.tenant,
+        stamp.shard_count,
+        stamp.shard_generations,
+        stamp.shard_source.name(),
+        opt(stamp.watermark_hour),
+        stamp.pending_erasure,
+        stamp.objects,
+        stamp.objects_l0,
+        stamp.objects_l1,
+        stamp.live_bytes,
+        stamp.profile
+    );
+
+    let cfg = RlogConfig::default();
+    let mut decode_cpu = Vec::with_capacity(args.repeat);
+    let mut tokenize_cpu = Vec::with_capacity(args.repeat);
+    let mut index_cpu = Vec::with_capacity(args.repeat);
+    let mut kept: Option<Census> = None;
+    for pass in 0..args.repeat {
+        let mut decode = CensusBuilder::new(CensusConfig::default());
+        let mut tokenize = CensusBuilder::new(CensusConfig {
+            tokenize: true,
+            ..CensusConfig::default()
+        });
+        let mut index = CensusBuilder::new(CensusConfig {
+            indexing: true,
+            tokenize: false,
+            keep_encoded: false,
+            query_terms: args.terms.clone(),
+        });
+        let mut spent = [0.0f64; 3];
+        for seg in segments {
+            let key = &seg.data_object_key;
+            let got = store
+                .get(key, GetRange::Full)
+                .await
+                .map_err(|e| format!("get {key}: {e}"))?;
+            if got.data.len() as u64 != seg.object_size {
+                return Err(format!(
+                    "{key}: read {} bytes, the snapshot names {}",
+                    got.data.len(),
+                    seg.object_size
+                ));
+            }
+            // Rotate which pass meets the bytes first, so none always runs on
+            // a cold cache.
+            for step in 0..3 {
+                let side = (pass + step) % 3;
+                let builder = match side {
+                    0 => &mut decode,
+                    1 => &mut tokenize,
+                    _ => &mut index,
+                };
+                let t0 = process_cpu_s();
+                token_census::census_object(builder, key, &got.data, &cfg)?;
+                spent[side] += process_cpu_s() - t0;
+            }
+        }
+        let t0 = process_cpu_s();
+        let census = index.finish()?;
+        spent[2] += process_cpu_s() - t0;
+        for base in [decode.finish()?, tokenize.finish()?] {
+            if base.rows != census.rows || base.blocks != census.blocks {
+                return Err("the baseline and index passes saw different rows".into());
+            }
+        }
+        if let Some(prev) = &kept
+            && (prev.layers != census.layers
+                || prev.row_sets != census.row_sets
+                || prev.distinct_term_blocks != census.distinct_term_blocks)
+        {
+            return Err(format!("pass {pass} encoded different bytes than pass 0"));
+        }
+        decode_cpu.push(spent[0]);
+        tokenize_cpu.push(spent[1]);
+        index_cpu.push(spent[2]);
+        kept.get_or_insert(census);
+    }
+    let census = kept.ok_or("no pass ran")?;
+
+    let figs = figures(&census, live_bytes, &decode_cpu, &tokenize_cpu, &index_cpu);
+    for f in &figs {
+        println!("{}", figure_line(f));
+    }
+    for q in &census.queries {
+        println!("{}", query_line(q));
+    }
+    let ok = complete(&figs);
+    let (decision, refused) = match gate(&figs) {
+        Ok(d) => (d, None),
+        Err(e) => (None, Some(e)),
+    };
+    if let Some(why) = &refused {
+        println!("refused: {why}; no decision");
+    } else if args.decide {
+        match decision {
+            Some((d, s, c)) => println!(
+                "decide {} base_index_share={s:.6} build_cpu_us_per_row={c:.6} \
+                 (GO: share <= {} and cpu <= {}; STOP: share > {} or cpu > {})",
+                serde_json::to_value(d)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                token_census::GO_SHARE,
+                token_census::GO_CPU_US_PER_ROW,
+                token_census::STOP_SHARE,
+                token_census::STOP_CPU_US_PER_ROW,
+            ),
+            None => println!("decide missing: base_index_share or build_cpu_us_per_row absent"),
+        }
+    }
+    let report = Report {
+        stamp: &stamp,
+        repeat: args.repeat,
+        figures: &figs,
+        complete: ok,
+        decision: decision.map(|d| d.0),
+        refused: refused.as_deref(),
+        queries: &census.queries,
+        objects: &census.objects,
+    };
+    let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
+    std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
+    if !ok {
+        println!("incomplete: a figure is missing or repeated");
+    }
+    Ok(ok && refused.is_none())
+}
+
+fn query_line(q: &QueryAnswer) -> String {
+    match q {
+        QueryAnswer::Single {
+            term,
+            token,
+            blocks,
+            rows,
+        } => format!("query {term:?} token={token:?} blocks={blocks} rows={rows}"),
+        QueryAnswer::TokenizesToNothing { term } => {
+            format!("query {term:?} tokenizes to nothing; not counted")
+        }
+        QueryAnswer::NotSingleToken { term, tokens } => {
+            format!(
+                "query {term:?} is {} tokens {tokens:?}; not counted",
+                tokens.len()
+            )
+        }
+    }
+}
