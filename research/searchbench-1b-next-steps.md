@@ -424,6 +424,85 @@ each side of the change differ (open question 7).
 
 ## 2. Arithmetic of the targets, cold and hot
 
+The geomean is `exp(sum(ln t) / 57)`. Today the cold sum is 113.12. The cold
+target needs `57 * ln(1.34) = 16.68`; the hot target needs
+`57 * ln(0.89) = -6.64` against today's hot sum of 111.5. So 96.4 of the
+113.1 log units must go for cold, and 118.1 of 111.5 for hot: more than all
+of it, because the hot target is below one second.
+
+**One statement barely moves a geomean; a class does.** Halving one statement
+changes the geomean by `2^(1/57) = 1.2%`. Halving all 32 class H statements
+changes it by `2^(32/57) = 1.48` times. Removing Q09 entirely (53.2 s to
+1.0 s) is `53.2^(1/57) = 1.07` times.
+
+**What each class is worth if it alone moves** (all figures computed from the
+table; the moved class's time is set to the value in the first column):
+
+| change, everything else as measured | cold geomean s | factor |
+|---|---|---|
+| none | 7.28 | 1.00 |
+| class U (Q09) to 9.2 s | 7.06 | 0.97 |
+| class R (11) to 9.9 s, the time their bytes need on the H line | 6.25 | 0.86 |
+| class R (11) to 5.3 s | 5.54 | 0.76 |
+| class R (11) to 1.0 s | 4.02 | 0.55 |
+| class W (8) to 1.0 s | 5.15 | 0.71 |
+| class H (32) halved | 4.93 | 0.68 |
+| class H (32) to 1.0 s | 2.66 | 0.37 |
+| class H (32) to 0.6 s | 2.00 | 0.27 |
+| classes H, U and W to 1.0 s, class R as measured | 1.75 | 0.24 |
+| classes H, U and W to 1.0 s, class R to 9.9 s | 1.51 | 0.21 |
+| classes H, U and W to 1.0 s, class R to 5.3 s | 1.34 | 0.18 |
+| every class except F to 1.0 s | 0.97 | 0.13 |
+| every statement capped at 1.34 s | 1.27 | 0.17 |
+
+**Which classes must move, and how far.**
+
+- Class H must move, and by about six times. With every other class at 1.0 s
+  and class H as measured, the geomean is
+  `exp((57.41 - 1.81) / 57) = 2.65 s`. No amount of work on regex, on
+  `service.name` or on Q09 reaches 1.34 s while a `has_word` statement takes
+  6 s.
+- Class H moving is not enough either. With class H at 1.0 s and the rest as
+  measured the geomean is 2.66 s. Classes R and W are 47% of the log-sum
+  between them.
+- The trade between the two is steep. For a cold geomean of 1.34 s, with
+  class F as measured, the 41 statements of classes H, U and W must average
+  (geometrically):
+
+  | class R at | classes H, U and W must average |
+  |---|---|
+  | 22 s (as today) | 0.69 s |
+  | 9.9 s | 0.85 s |
+  | 5.3 s | 1.00 s |
+  | 3.0 s | 1.17 s |
+  | 1.5 s | 1.41 s |
+
+- Put as one number: with class F as measured, the other 52 statements must
+  average 1.43 s for the cold target and 0.92 s for the hot target.
+
+**Why no scan of bodies gets there.** Three figures from section 1 set the
+budget.
+
+- The class H intercept alone is 1.46 s, above the 1.43 s average the cold
+  target allows, before a single block is read.
+- At the fitted slope a statement that may spend 1.43 s in total and pays
+  the 0.39 s floor and a 0.38 s plan pass has 0.66 s left, which moves
+  `0.66 / 0.604 = 1.1 GB`. The median class H statement moves 9.6 GB today.
+  The `body` pages of Q01's surviving blocks alone are about
+  `0.44 * 5.79 = 2.5 GB` (44% of blocks survive,
+  docs/adrs/5009-has-word-reads-what-it-needs.md:23), which on the line is
+  `1.46 + 0.604 * 2.5 = 3.0 s` (predicted), with the matching CPU of 437 M
+  rows on top.
+- For the hot target the same statement has `0.92 - 0.28 - 0.38 = 0.26 s`
+  beyond the hot floor and the plan pass, with data caches off.
+
+So the cold target is reachable only if most class H statements stop reading
+and tokenizing bodies at query time, and class R either does the same or
+drops to about 5 s. The hot target needs that plus a hot try that does not
+re-read what it used to plan. Section 3 predicts 2.7 s cold for every step
+that keeps scanning bodies, taken together, and 0.9 to 1.25 s once an exact
+token index answers from row sets.
+
 ## 3. Candidate steps, ranked
 
 ## 4. Recommended first epics
