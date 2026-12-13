@@ -375,8 +375,8 @@ each side of the change differ (open question 7).
   predicate (`crates/ravel-logseg/src/reader.rs:14`), which serves `LIKE` on
   declared string columns, not `body`. What the regex library does inside
   the builtin was not read.
-- A LIMIT is not pushed below an inexact filter; the scan gets a hint that
-  never truncates (`crates/ravel-sql/src/logs_scan/limit_hint.rs:10-19`).
+- A LIMIT is not pushed below an inexact filter; the scan gets a
+  non-truncating hint (`crates/ravel-sql/src/logs_scan/limit_hint.rs:10-19`).
   Q82 is fast because the engine stops pulling batches after 100 rows.
 
 **Class W.**
@@ -384,9 +384,9 @@ each side of the change differ (open question 7).
 - `"service.name" = 'x'` on a declared string column becomes a key-equality
   arm and a prune-only `Equals` arm
   (`crates/ravel-sql/src/logs_pushdown.rs:690-692`, `:715-717`, `:828-851`).
-  The SQL scan never turns it into a stream filter: it adds content, prune
-  and key arms only (`crates/ravel-sql/src/logs_scan/mod.rs:3764-3768`),
-  although `service.name` is part of the stream identity and STREAM_DIR sits
+  The SQL scan does not turn it into a stream filter: it adds content, prune
+  and key arms only (`crates/ravel-sql/src/logs_scan/mod.rs:3764-3768`), and
+  `with_stream_attr` has no caller under `crates/ravel-sql/src`, although `service.name` is part of the stream identity and STREAM_DIR sits
   in the object's tail.
 - Either arm makes `plan_has_word_only` false
   (`crates/ravel-query/src/log_fetcher.rs:449-452`), so the plan goes the
@@ -897,7 +897,7 @@ changes, cheapest first:
   column, with no bridge to argue about. The flag's own help names the
   cost: a larger group raises the raw bytes a merge holds per input.
 - *Do not fetch `ts` and `stream_ref` for a count.* The narrowest selection
-  always includes both (`crates/ravel-logseg/src/columns.rs:59-62`;
+  the reader offers holds both (`crates/ravel-logseg/src/columns.rs:59-62`;
   `crates/ravel-sql/src/logs_scan/mod.rs:637-638`, `:692`). `ts` is 1.97 GB
   of the tenant. When SKIP_IDX puts a block inside the window and no stream
   arm, row filter or pending erasure needs them, a count needs neither.
@@ -1585,21 +1585,41 @@ move a band.
     engine route (7 days) is the only one.
 12. **How wide is the run-to-run spread of a statement?** The class H fit
     has an rms residual of 0.31 s, and several predicted gains (S3 on Q28,
-    S7 on class F, S10 on Q77) are of that size. From the three rounds in
-    the run's `stats.jsonl`: the spread of each statement's cold try.
+    S7 on class F, S10 on Q77) are of that size. From the rounds in the
+    run's `stats.jsonl`: the spread of each statement's cold try.
     Expected under 5% for statements above 3 s and under 0.1 s for class F.
     A wider spread means the small steps cannot be confirmed on one run and
     need their own repeated measurement.
 13. **Why is Q73 4.0 s over the class H line, and Q19 9 s over Q16?** `perf`
     on each. Expected for Q73: the sort and the four-column materialisation
     of 43% of all rows above the scan, which S2 removes. Expected for Q19:
-    the regex automaton, since `.` in place of a literal defeats the
-    library's own literal search, which S4's pre-filter does not restore; if
-    so Q19 stays near 15 s after S4 and its row in S4's table is too low.
+    the regex automaton. Its pattern has a character class in the middle of
+    the word (`benchmarks/searchbench/ravel/queries.sql:63`), so the longest
+    literal every match must contain is the three bytes `che`, and S4's
+    pre-filter passes more rows to the verifier than it does for Q16. If the
+    share of rows containing `che` is above 20%, Q19's row in S4's table
+    (9.72 s) is too low.
 
 One question the box cannot answer and a full clone can: whether the read
 path at `a5714c4af`, the SHA of the run, matches `65270fe`, where every
 `file:line` here was read. `git diff a5714c4af 65270fe -- crates/ravel-query
 crates/ravel-sql crates/ravel-logseg` on a full clone settles it. The
-stage 0 items re-check each code fact a prediction rests on, so a
-difference shows there first.
+stage 0 items re-check the code facts the largest predictions rest on (the
+whole-object plan read, the regex above the scan, the unpushed boolean
+shape), so a difference in those shows there first.
+
+## Found while reading, reported and not fixed
+
+- The help text of `ravel-cli`'s `--key-index` flag says "Queries do not
+  read the index yet" (`services/ravel-cli/src/main.rs:1678-1679`).
+  docs/query-engine.md:1059-1064 describes the keyed plan route that probes
+  KEY_IDX, and `crates/ravel-query/src/log_fetcher.rs:7279-7285` is the
+  probe's decline path. The help text is stale.
+- ADR-4991 decision 3 is titled for data caches off and metadata caches on
+  (docs/adrs/4991-searchbench-on-s3.md:104-108), and the flags it fixes also
+  drop the footers, directories and blooms of every data object, because
+  Ravel caches those only in the data-object read cache
+  (`crates/ravel-query/src/log_fetcher.rs:7038-7041`, `:6661-6664`). Section
+  3.2 and epic C treat it as a decision to amend, not as a defect.
+- The run's headline hot geomean (7.018 s) is not what the table's hot
+  medians give (7.073 s); see open question 10.
