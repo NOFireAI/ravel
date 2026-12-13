@@ -1336,4 +1336,153 @@ shape ADR-4991's amendment already treats as variable from try to try.
 
 ## 4. Recommended first epics
 
+One step serves both targets: the exact token index with row sets (S8). It
+is also the step with a frozen-format change, a 50-day size and a size gate
+it may fail. So the recommendation is three pieces of work that can start
+now and do not wait on each other:
+
+| | what | serves | predicted, cold / hot s | starts with |
+|---|---|---|---|---|
+| A | plan and match in the reader (S1, S3, S4) | cold, by gain per day | 7.28 to 5.01 / 7.07 to 4.82 | an epic now |
+| B | the token index with row sets (S8, on S5) | cold and hot; the step each target depends on | 2.85 to 1.26 / 2.68 to 1.13 | its stage 0 now; the epic only if the census passes |
+| C | a metadata cache tier and the ADR-4991 amendment (S10) | hot | hot 7.07 to 6.60 today; 1.13 to 0.91 after B | an epic now |
+
+S2 and S7 are the next additions to A (4.42 s cold with S2, 4.16 s with S2
+and S7; hot 4.24 s and 3.94 s). S5 with S6 is the epic after A, and B needs
+S5 whichever order they land in. S9 follows B.
+
+Neither target is reached by A or C. Stating that is the point of the
+table: A is the cheapest fifth of the distance, and whether the rest exists
+is decided by B's stage 0, which costs days, not an epic.
+
+**Preconditions for every stage 0 below.** Each is stamped into the result
+next to the figures, and the expected figures are posted on #5085 before
+the first statement runs.
+
+- The binary is built from one recorded `main` SHA and run from a path that
+  names the SHA.
+- The tenant is the kept `otel_logs_1b` tenant: catalog folded to the last
+  write, typed columns declared, on-object RLOG version audited, and the
+  object count, row-group count and live bytes read from `ravel-cli rlog
+  footprint` (this report assumes about 280 objects and 13.68 GB).
+- The server runs with the adapter's flags
+  (`benchmarks/searchbench/ravel/start`) unless the item says otherwise,
+  with a restart and a page-cache drop before each cold try.
+- Each run records CPU busy and received MB/s per second beside the
+  statement's `stats.phases[]`, because every prediction in section 3 turns
+  on which of the two binds.
+
+### 4.1 Epic A, cold: plan and match in the reader
+
+**Intent.** Twenty-two of the 57 common searchbench statements take a slow
+path that no persistent format forces on them. Eight filter on
+`"service.name" = ...` and plan by reading every object whole, 12.9 GB
+before the scan starts, because an equality arm with no KEY_IDX answer has
+no tail-only plan. Eleven evaluate a body regex above the scan on a copied
+Arrow string array, at about 313 core-seconds a statement. Three (Q09, Q28
+and Q29) keep a boolean shape of `has_word` above the scan. Make each of
+these a reader predicate planned from the object's tail. Plan an equality on
+a declared resource attribute from STREAM_DIR and the tail sections, as
+`has_word` has been planned since ADR-5009, and have the benchmark adapter
+declare its typed columns and a `service.name` key index before the load
+instead of after it. Push any AND, OR and NOT tree of `has_word` on one
+column into the reader, with a bloom prune that treats NOT as unknown. Match
+a body regex or LIKE in the reader on the decoded page behind an exact
+literal pre-filter, keeping the builtin's regex library as the verifier.
+Answers do not change, and each pushed form is accepted on a differential
+test against the unpushed one. No frozen format changes. Predicted on
+`otel_logs_1b`: cold geomean 7.28 to 5.01 s, hot 7.07 to 4.82 s. The three
+parts move disjoint statements, so their log gains add:
+`ln(7.276/6.07) + ln(7.276/7.01) + ln(7.276/6.23) = 0.181 + 0.037 + 0.155 =
+0.373`, and `7.276 * exp(-0.373) = 5.01`. Size: about 22 days of executor
+work in three independent tasks (7, 5, 10), plus 2 days and one reload for
+the adapter.
+
+**Stage 0.**
+
+| # | measurement | expected (predicted) | if it misses |
+|---|---|---|---|
+| 1 | Q81 cold, `stats.phases[]` | `plan` wire bytes 12.9 GB (band 12.5 to 13.3); `plan_full_reads` within 10% of the object count; no KEY_IDX bytes | the class W reading in section 1.3 is wrong; re-derive S1 before any task |
+| 2 | Q76 cold and hot, same fields | the same plan bytes on both tries; wall 8.3 s (band 7.8 to 8.8) | the plan read is being cached or carried somewhere this report did not find |
+| 3 | `perf` on Q16, whole server, cold try | self time: regex automaton 45% or more; Arrow string building, `memcpy` and UTF-8 checks 15% or more; zstd 25% or less; CPU busy 85% or more | regex under 25%: S4 is worth less than half its prediction and leaves the epic |
+| 4 | Q09's plan (EXPLAIN) and CPU busy | a filter above the scan with 12 `has_word` call sites; every block scanned; CPU busy 90% or more | Q09 is bound by something else; S3 keeps only Q28 and Q29 |
+| 5 | Q28 against Q01, Q29 against Q06, three cold tries each | Q28 slower by 1.05 s (band 0.7 to 1.4), Q29 by 1.35 s (band 0.9 to 1.8), at equal wire bytes | the extra is not the filter above the scan |
+| 6 | the 100M slice loaded with the declaration first and `--key-index service.name --readers-rolled-out`, then Q81 | `plan` wire bytes under 5% of the slice's live bytes; `plan_full_reads` 0; hits equal to the slice's pinned band | the adapter route is dead; the engine route carries S1 alone |
+
+The epic's own acceptance figures, to be posted with the stage 0 results:
+on a full fresh run, cold geomean 5.01 s (band 4.6 to 5.5); Q81 0.80 s (band
+0.6 to 1.1); Q16 9.7 s (band 8.5 to 11.5); Q09 8.7 s (band 7.5 to 10.5).
+`check-hits` passes with no band changed.
+
+### 4.2 Epic B, cold and hot: the token index with row sets
+
+**Intent.** After every step that still scans bodies, the cold geomean is
+predicted at 2.85 s, twice the cold target: 32 statements read between 2 and
+13 GB each to answer a question about which rows hold a word. Build the
+exact token index whose direction ADR-5060 decision 3 fixes: one derived
+object per compaction output, holding a sorted dictionary, block postings,
+per-block row counts and per-term row sets, written from the token stream
+the bloom builder already stages, named by the compaction record and by
+HEAD, and read under the coverage contract of ADR-5060 decision 4 so that a
+row outside a pack is scanned as today and no answer changes. Plan
+single-token counts from the counts, boolean shapes from row-set arithmetic,
+and GROUP BY, TopK, LIMIT and phrase statements by reading only the pages of
+candidate rows, which needs reads narrowed to the wanted columns (S5) to
+land first. This is a frozen-format change on four boundaries (a
+`sys/compat` family, a compaction-record field, a HEAD part field with its
+HEAD version, and a new key prefix) and it runs under its own ADR and the
+format-change procedure, with readers, sweeper protection, retention, holds
+and erasure rebuild shipped before any writer. Predicted on `otel_logs_1b`:
+cold 2.85 to 1.26 s and hot 2.68 to 1.13 s on top of the scan steps; 0.90 s
+and 0.80 s with the token-level functions of S9; hot 0.91 s and 0.59 s with
+epic C. Size: about 50 days in three waves, and 12 more for S9.
+
+**Stage 0.** This is the census ADR-5060 already gates the pack on (issue
+#5071), with the additions that decide whether row sets are affordable. It
+is a measurement task, and it runs now.
+
+| # | measurement | expected (predicted) | if it misses |
+|---|---|---|---|
+| 1 | `token_census --decide` with row sets on the kept tenant | base index share 3% to 10% of live bytes; build cost at or under ADR-5060's 2.5 microseconds per row | ADR-5060's gate fails as written; no epic |
+| 2 | new figure: distinct row sets per block, and their bytes with each stored once | under 10% of live bytes; uncompressed per-term row sets 30% to 150% | over 25% stored once: row sets need another representation or an amended gate before B is an epic; a pack with counts only is worth 2.61 s, not 1.26 s |
+| 3 | `--term error` | blocks within 1% below the 53,445 the blooms keep; rows equal to Q01's count in the run | the census tokenizer and the reader's disagree; fix before any figure is used |
+| 4 | dictionary encoded bytes; terms with prefixes `charg`, `ord`, `conn`; terms ending `tion`; terms containing `nnec` | dictionary under 300 MB; tens to a few thousand terms per prefix | over 1 GB: Q19, Q26 and Q27 stay above 1 s and S9's margin goes |
+| 5 | timing probe: the encoded layers written to a scratch prefix, one cold read of dictionary block, postings and row sets for Q06's two words | 0.3 s or less on top of the 0.39 s floor; three dependent GETs per pack | over 0.6 s: every row of S8's table moves up by the excess, and 8 packs times the excess is the new floor |
+| 6 | offline, from SKIP_IDX and the census: for Q54 and Q61, the candidate blocks whose pages a narrowed read would fetch, and their bytes | under 1 GB each | the GROUP BY rows of S8's table (0.90 and 1.00 s) are too low; recompute the 1.26 s |
+
+Item 2 is the one figure in this report that can remove the route to the
+cold target, and nothing in the tree reports it today.
+
+### 4.3 Epic C, hot: a metadata cache tier, with ADR-4991 amended
+
+**Intent.** The benchmark's hot try runs with `--cache-max-bytes 0`, which
+ADR-4991 decision 3 describes as data off and metadata on. In Ravel the
+footers, directories and blooms of a data object are cached nowhere but in
+that data cache, so the hot try re-reads 0.45 GB of tail sections in about
+570 GETs for every statement that plans, and hot is 0.97 of cold. Add an
+admission scope to the read cache that keeps only extents outside BLOCKS and
+no whole-object read, turn it on in the adapter, and amend ADR-4991 so the
+policy is stated by what is cached and not by a flag value. The leak check
+keeps its purpose and gets sharper: a hot try whose BLOCKS bytes are more
+than 10% below its cold try's still fails; tail-section bytes are exempt,
+which needs the split of plan bytes into tail-section and whole-object bytes
+that ADR-5060 decision 2.1 authorises; and a new assertion fails a run whose
+hot tail-section bytes are above 5% of its cold ones, so the cache is
+measured and not assumed. The amendment also decides whether epic B's packs
+count as metadata. No frozen format changes and no answer changes. Predicted
+on `otel_logs_1b`: hot 7.07 to 6.60 s on today's code (0.30 s off the hot
+try of 36 statements), cold unchanged; hot 0.91 s after epic B and 0.59 s
+after S9, against 1.13 s and 0.80 s without it. Size: 5 days and the
+amendment.
+
+**Stage 0.** One session, the server started by hand, no code change.
+
+| # | measurement | expected (predicted) | if it misses |
+|---|---|---|---|
+| 1 | Q77, Q01, Q11 and Q81 with the adapter's flags, one cold and two hot tries each | hot `plan` wire bytes equal to cold; Q77 hot 0.66 s, Q01 hot 7.00 s, as in the run | the session does not reproduce the run; stop |
+| 2 | the same with `--cache-max-bytes` at 32 GiB | Q77 hot `plan` wire bytes 0 and hot wall 0.33 to 0.40 s | Q77 hot above 0.55 s with zero plan bytes: the plan pass is CPU, and C is worth a third of its prediction |
+| 3 | same session, Q01 hot | 5.3 to 6.0 s with zero wire bytes, which is S11's figure and not C's; it bounds what any cache can give class H while the matching stays | under 4 s: matching is cheaper than section 1.2 says, and the bytes-only steps (S5, S7) are worth more than predicted |
+| 4 | same session, Q81 hot | under 1 s: the whole-object plan read is served from the cache, which is the leak the amended check has to keep catching | if the amended check as drafted would pass this try, the draft is wrong |
+| 5 | resident memory and cache occupancy after the four statements, and the tail-section bytes per object | tail sections total 0.45 GB (band 0.40 to 0.50) for the tenant, so a metadata tier of 1 GiB holds all of it | above 2 GB: size the tier from the measured figure |
+
 ## 5. Open questions only a measurement on the box can answer
