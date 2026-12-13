@@ -21,7 +21,7 @@ use crate::error::{MaintainError, Result};
 use crate::publish::{PublishOutcome, conserve_exact};
 use crate::read;
 use crate::read::list_bucket_with_ledger;
-use crate::request_ledger::{RequestPhase, note_get};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
 use crate::rewrite::{FencedRewrite, UnwritableInputs};
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
@@ -1923,10 +1923,12 @@ async fn hold_out_of_window_input(
     reader_error: MaintainError,
 ) -> Result<CompactionOutcome> {
     let crate::error::RefusedVersion { version, section } = refused;
+    let timer = request_timer(config.request_ledger.as_ref());
     let whole = store.get(object_key, GetRange::Full).await;
     note_get(
         config.request_ledger.as_ref(),
         RequestPhase::CatalogRead,
+        timer,
         &whole,
     );
     let data = whole?.data;
@@ -2111,37 +2113,56 @@ async fn drive(
     bucket: &Bucket,
     coordinate: Coordinate,
 ) -> Result<(ClaimedCompaction, Option<ClaimAcquisition>)> {
-    // This is the run's outermost driver, so it opens the request ledger's
-    // scope here, BEFORE the bucket LIST below: that LIST is the run's first
-    // store request and belongs in the run's own report, and the rewrite
-    // primitive it later dispatches to therefore must not reset (ADR-0996 task
-    // 996-8). The scope is closed on every exit path, including the gates that
-    // return before any rewrite runs.
-    let scope = config.request_ledger.as_ref().map(|l| {
-        l.reset_for_run();
-        l.run_scope_guard()
-    });
-    let outcome = compact_bucket_scoped(store, clock, config, bucket, coordinate).await;
-    // As the opener, this driver emits the run's report on EVERY outcome: the
-    // gates that return before any rewrite (NotSealed, AlreadyCompacted,
-    // RewritePresent, Tombstoned, BelowMinInputs) still paid their LIST and
-    // report it
-    // (ADR-0996 task 996-8). The guard closes the scope even on cancellation.
-    crate::rewrite::emit_request_report(config, bucket, outcome.is_ok());
-    if let Some(scope) = scope {
-        scope.close();
+    // The run's ledger is the caller's when one is installed and otherwise one
+    // made here for this run alone, so units driven concurrently off one
+    // shared config never count into each other's figures.
+    //
+    // This is the run's outermost driver, so it opens the ledger's scope here,
+    // BEFORE the bucket LIST below: that LIST is the run's first store request
+    // and belongs in the run's own report, and the rewrite primitive it later
+    // dispatches to therefore must not reset (ADR-0996 task 996-8). The guard
+    // closes the scope on every exit path, including the gates that return
+    // before any rewrite runs, and on cancellation.
+    let ledger = config.request_ledger.clone().unwrap_or_default();
+    ledger.reset_for_run();
+    let scope = ledger.run_scope_guard();
+    let mut merge_started = false;
+    let outcome = compact_bucket_scoped(
+        store,
+        clock,
+        config,
+        bucket,
+        coordinate,
+        &ledger,
+        &mut merge_started,
+    )
+    .await;
+    // As the opener, this driver emits the run's report. For an installed
+    // ledger that is on EVERY outcome: the gates that return before any
+    // rewrite (NotSealed, AlreadyCompacted, RewritePresent, Tombstoned,
+    // BelowMinInputs) still paid their LIST and report it (ADR-0996 task
+    // 996-8). For a ledger made here it is only when the config asks for unit
+    // reports and the run's merge started, so a visit that stops at a gate
+    // logs nothing.
+    if config.request_ledger.is_some() || (config.unit_request_report && merge_started) {
+        crate::rewrite::emit_ledger_report(&ledger, bucket, outcome.is_ok());
     }
+    scope.close();
     outcome
 }
 
-/// [`compact_bucket`]'s body, with the request ledger's run scope already
-/// opened and guaranteed to be closed by its caller.
+/// [`compact_bucket`]'s body, with the run's `ledger` scope already opened
+/// and guaranteed to be closed by its caller. `merge_started` is set once the
+/// bucket passed every gate and its merge began, whatever the merge then
+/// returns.
 async fn compact_bucket_scoped(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
     config: &CompactorConfig,
     bucket: &Bucket,
     coordinate: Coordinate,
+    ledger: &RequestLedger,
+    merge_started: &mut bool,
 ) -> Result<(ClaimedCompaction, Option<ClaimAcquisition>)> {
     crate::rlog::check_rlog_writer_config(config, bucket)?;
     let start_ns = clock.now_ns();
@@ -2162,8 +2183,7 @@ async fn compact_bucket_scoped(
         return Ok((ClaimedCompaction::Ran(deferred), None));
     }
 
-    let mut listing =
-        list_bucket_with_ledger(store, bucket, config.request_ledger.as_ref()).await?;
+    let mut listing = list_bucket_with_ledger(store, bucket, Some(ledger)).await?;
     if let Some(refused) = listing_gate(&listing) {
         return Ok((ClaimedCompaction::Ran(refused), None));
     }
@@ -2197,7 +2217,7 @@ async fn compact_bucket_scoped(
         bucket,
         &planning_keys,
         config.input_read_concurrency,
-        config.request_ledger.as_ref(),
+        Some(ledger),
     )
     .await?;
 
@@ -2253,17 +2273,27 @@ async fn compact_bucket_scoped(
     // for the scatter route, runs on the plan admission gave it.
     let cpu_plan = admitted.map(|a| a.cpu).or(cpu_plan);
 
+    // The run's OWN config clone, never the caller's, carries the run's ledger
+    // from here on, so the compat policy read, the floor read and the claim
+    // protocol count into it. The merge-end line reads the level-2 shape from
+    // the same ledger.
+    let mut run_config = CompactorConfig {
+        request_ledger: Some(ledger.clone()),
+        ..config.clone()
+    };
+
     // ADR-4233 decision 3: the part version is fixed here, before the claim,
     // with `compaction-record` as a ceiling on the version 1 record this run
     // writes.
     let compat_run =
-        crate::compat_policy::begin_compaction_run(store, config, bucket, "compaction").await?;
+        crate::compat_policy::begin_compaction_run(store, &run_config, bucket, "compaction")
+            .await?;
     // ADR-1746 decision 4: the parts this run would write, at the run's
     // version, are checked against the bucket's format floor before the claim,
     // the first catalog read, and every PUT.
     crate::format_floor::check_output_floor(
         store,
-        config,
+        &run_config,
         bucket,
         "compaction",
         compat_run.as_ref().or(config.compat_run.as_ref()),
@@ -2275,36 +2305,24 @@ async fn compact_bucket_scoped(
     // size, because the claim fences this publish against an erasure rewrite of
     // the same bucket (the 2026-10-03 amendment); one refused the claim backs
     // off without building anything.
-    let (guard, acquisition) = match acquire_claim(store, config, bucket, coordinate).await? {
+    let (guard, acquisition) = match acquire_claim(store, &run_config, bucket, coordinate).await? {
         BucketClaim::Skipped(skip) => return Ok((ClaimedCompaction::SkippedClaimed(skip), None)),
         BucketClaim::NotParticipating => (None, None),
         BucketClaim::Held { guard, stolen } => (Some(guard), Some(ClaimAcquisition { stolen })),
     };
-    // The merge-end line reads the level-2 shape from the run's ledger. A run
-    // the caller installed none for records into one of its own, opened as
-    // the run's scope so no rewrite underneath reports from it.
-    let ledger = config.request_ledger.clone().unwrap_or_else(|| {
-        let ledger = crate::request_ledger::RequestLedger::new();
-        ledger.reset_for_run();
-        ledger
+    // The guard rides on the run's config clone too: two buckets compacted
+    // concurrently under one base config each get their own, so a checkpoint
+    // can only ever renew its own bucket's claim.
+    run_config.claim_guard = guard.clone().or_else(|| config.claim_guard.clone());
+    run_config.compat_run = compat_run.or_else(|| config.compat_run.clone());
+    run_config.run_deadline = config.unit_pacing.as_ref().map(|pacing| RunDeadline {
+        clock: Arc::clone(&pacing.clock),
+        start_ns,
+        lifetime_ns: config.max_compaction_lifetime_ns,
+        bucket: *bucket,
+        abandoned: Arc::default(),
     });
-    // The guard rides on this run's OWN config clone, never on the caller's:
-    // two buckets compacted concurrently under one base config each get their
-    // own, so a checkpoint can only ever renew its own bucket's claim.
-    let mut run_config = CompactorConfig {
-        claim_guard: guard.clone().or_else(|| config.claim_guard.clone()),
-        request_ledger: Some(ledger.clone()),
-        compat_run: compat_run.or_else(|| config.compat_run.clone()),
-        run_deadline: config.unit_pacing.as_ref().map(|pacing| RunDeadline {
-            clock: Arc::clone(&pacing.clock),
-            start_ns,
-            lifetime_ns: config.max_compaction_lifetime_ns,
-            bucket: *bucket,
-            abandoned: Arc::default(),
-        }),
-        unit_cpu: cpu_plan,
-        ..config.clone()
-    };
+    run_config.unit_cpu = cpu_plan;
     if let Some(admitted) = admitted {
         apply_grant(&mut run_config, &admitted.grant);
     }
@@ -2318,7 +2336,8 @@ async fn compact_bucket_scoped(
     // signal and run the identical shared pipeline (canonical ordering,
     // input_set_hash, publish) around it (ADR-0032).
     let planned = &listing;
-    let in_flight = MergeInFlight::start(bucket, ledger)?;
+    let in_flight = MergeInFlight::start(bucket, ledger.clone())?;
+    *merge_started = true;
     let outcome = match bucket.signal {
         Signal::Metrics => {
             run_pipeline::<RsegCodec>(store, clock, &run_config, bucket, inputs, start_ns, planned)

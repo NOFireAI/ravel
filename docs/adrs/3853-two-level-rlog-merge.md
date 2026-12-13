@@ -430,7 +430,9 @@ and `level2_passes`, `level1_groups`, and GETs per input in the catalog and
 block phases from the request ledger (`RequestPhase`,
 `crates/ravel-maintain/src/request_ledger.rs:81-121`). Scratch traffic is
 not a store request and is never pooled into the ledger's phases. The
-#4140 amendment adds `level2_workers_predicted`.
+#4140 amendment adds `level2_workers_predicted`. The unit cost report
+amendment at the end of this ADR adds request latency by phase and has
+`ravel-server` log the report for each unit.
 
 Bands for hour 498273, shard 0 (N = 19,177, about 242M records, 16.7 GiB).
 Every figure is predicted; the profile task 108ffe3b (bin
@@ -3140,3 +3142,61 @@ encodes while its next fills, and the read CPU gate, whose permits queries
 share and which is sized at startup; units run on the runtime threads
 ingest uses, so the share bounds how much work is started, not which
 threads run it.
+
+## Amendment (2026-12-13): the unit cost report amendment, each server unit logs its store cost and request latency (#3853)
+
+<!-- amendment-applies: sections="D6. Counters and bands" pointer="unit cost report amendment" -->
+
+D6 put the merge's counters in a per-unit report built on the request
+ledger. Until this amendment only `ravel-cli` logged that report:
+`ravel-server` installed no ledger, so a unit's store cost was not in its
+log.
+
+**Why.** On a node with 8 vCPU ingesting 120,000 log lines per second,
+scatter route units whose inputs an earlier attempt had already read spilled
+about 35% faster, about 40 to 50 ms of worker time per input, at lower CPU
+(measured, issue #3853 comment 7677072593). The server logged no per-unit
+store cost, so the difference could not be attributed to store requests, to
+their latency, or to neither.
+
+**Decision.**
+
+1. One ledger per unit run. The compaction driver counts each run into the
+   ledger its caller installed, or into one it makes for that run. The
+   server's shared compactor configuration is not changed, and units that
+   run at the same time do not share a ledger. The run's ledger counts from
+   the bucket listing on, so the listing, the commit-record reads, the floor
+   read and the claim are in it.
+2. The server reports per unit. `CompactorConfig::unit_request_report`, off
+   by default, is set by `ravel-server`. With it on and no ledger installed,
+   a run whose merge started logs the report once when it ends, whatever the
+   merge returned. A visit that stops before the merge logs nothing. A run
+   with an installed ledger reports on every outcome, as `ravel-cli` runs
+   did before.
+3. Latency per phase. The ledger keeps, per phase, the count of timed
+   requests, the sum of their durations and the longest one, in nanoseconds.
+   A duration is a call-site duration on the tokio clock: from the compactor
+   issuing the request to the compactor observing its result, including time
+   the request's future was not polled. It is not the store's own latency,
+   which `ravel-object-store` measures around the store call. The claim
+   protocol issues up to three requests inside one `ravel-fleet` call, so
+   the `coordinate` phase times a claim call as one span.
+4. Two lines. `compaction store requests by phase` keeps its fields and
+   gains `bucket`, the bucket's commit prefix. A second line, `compaction
+   store request latency by phase`, carries `bucket`, `signal`, `shard`,
+   `ingest_hour_bucket`, `outcome` and, for each of the phases `list`,
+   `record_read`, `catalog_read`, `block_read`, `part_put`, `publish`,
+   `coordinate` and `floor_read`, `<phase>_timed_requests`,
+   `<phase>_latency_ns_sum` and `<phase>_latency_ns_max`.
+
+**Consequences.** The latency figures are a separate report
+(`RunLatencyReport`), not fields of `RunRequestReport`. A compaction run now
+has a ledger from its bucket listing on, whether or not one was installed,
+so each of its store requests reads the clock twice and updates three
+atomics beyond the one or two it updated before. A claim call does that once
+for the up to three requests it issues. Code that runs outside a
+compaction run with no ledger installed, such as the erasure rewrite, starts
+no request timer. The two lines do not by themselves explain the 35%
+difference: they give each unit's request count, wire bytes and call-site
+latency per phase, which a comparison of a first attempt with a repeated
+one needs. No run has made that comparison yet.

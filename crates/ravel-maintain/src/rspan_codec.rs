@@ -151,7 +151,7 @@ use crate::config::{CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, Result};
 use crate::read::InputRecord;
 use crate::read_gate::MaintainReadGate;
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
 use ravel_cpu_gate::ReadSite;
 
 /// The RSPAN trailer version an L1 part is written at when no `sys/compat`
@@ -253,19 +253,21 @@ pub(crate) async fn load_catalog_from_object(
     // RSPAN analogue of the RSEG/RLOG read path). This fails loud here on a
     // missing or corrupt input, before the merge fetches any block bytes.
     let ledger = config.request_ledger.as_ref();
+    let timer = request_timer(ledger);
     let probe = store
         .get(&object_key, GetRange::Suffix(config.footer_probe_bytes))
         .await;
-    note_get(ledger, RequestPhase::CatalogRead, &probe);
+    note_get(ledger, RequestPhase::CatalogRead, timer, &probe);
     let probe = probe?;
     let total = probe.total_size;
     let ftr = match footer::open_from_suffix(&probe.data, total)? {
         SuffixOutcome::Ready(f) => f,
         SuffixOutcome::NeedRange { offset, len } => {
+            let timer = request_timer(ledger);
             let tail = store
                 .get(&object_key, GetRange::Range(offset, offset + len))
                 .await;
-            note_get(ledger, RequestPhase::CatalogRead, &tail);
+            note_get(ledger, RequestPhase::CatalogRead, timer, &tail);
             let tail = tail?;
             match footer::open_from_suffix(&tail.data, total)? {
                 SuffixOutcome::Ready(f) => f,
@@ -289,13 +291,14 @@ pub(crate) async fn load_catalog_from_object(
     let skip_desc = ftr
         .section(kind::SKIP_IDX)
         .ok_or_else(|| MaintainError::Invariant("rspan input missing SKIP_IDX section".into()))?;
+    let timer = request_timer(ledger);
     let skip_section = store
         .get(
             &object_key,
             GetRange::Range(skip_desc.offset, skip_desc.offset + skip_desc.len),
         )
         .await;
-    note_get(ledger, RequestPhase::CatalogRead, &skip_section);
+    note_get(ledger, RequestPhase::CatalogRead, timer, &skip_section);
     let skip_section = skip_section?;
     let skip_idx_raw = footer::decode_section(
         skip_section.data.as_ref(),
@@ -910,10 +913,11 @@ impl<'a> BlockCursor<'a> {
         while self.next_block < self.total_blocks {
             let loc: BlockLoc = self.reader.block_loc(self.next_block)?;
             self.next_block += 1;
+            let timer = request_timer(ledger);
             let got = store
                 .get(self.object_key, GetRange::Range(loc.start(), loc.end()))
                 .await;
-            note_get(ledger, RequestPhase::BlockRead, &got);
+            note_get(ledger, RequestPhase::BlockRead, timer, &got);
             let got = got?;
             let raw_len = got.data.len() as u64;
             // Releases the raw charge if the decode below fails.

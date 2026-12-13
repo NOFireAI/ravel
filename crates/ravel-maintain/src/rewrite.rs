@@ -99,7 +99,7 @@ use crate::read::{
     BucketListing, input_set_hash, list_bucket_strict_with_ledger, list_bucket_with_ledger,
     load_inputs_with_ledger,
 };
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
 
@@ -221,12 +221,36 @@ pub async fn rewrite_and_publish<C: SegmentCodec>(
 /// `compact-bucket` does when `--scratch-dir` is set.
 pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok: bool) {
     if let Some(l) = config.request_ledger.as_ref() {
-        let r = l.report();
+        emit_ledger_report(l, bucket, ok);
+    }
+}
+
+/// The two lines of a run's report, read from the run's `ledger`: its store
+/// requests and wire bytes by phase, then its request latency by phase.
+/// `bucket` on both is the bucket's commit prefix, the value the merge
+/// start and end lines carry, and is empty for a bucket whose shard has no
+/// key form.
+///
+/// The latency figures are
+/// [call-site durations](crate::request_ledger#request-latency), not the
+/// store's own latency.
+pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bool) {
+    let prefix = keys::commit_shard_hour_prefix(
+        &bucket.tenant_hash,
+        bucket.signal,
+        bucket.shard,
+        bucket.ingest_hour_bucket,
+    )
+    .unwrap_or_default();
+    let outcome = if ok { "ok" } else { "err" };
+    {
+        let r = ledger.report();
         tracing::info!(
+            bucket = %prefix,
             signal = ?bucket.signal,
             shard = bucket.shard,
             ingest_hour_bucket = bucket.ingest_hour_bucket,
-            outcome = if ok { "ok" } else { "err" },
+            outcome,
             list_requests = r.list.requests,
             record_read_requests = r.record_read.requests,
             record_read_wire_bytes_received = r.record_read.wire_bytes_received,
@@ -274,6 +298,41 @@ pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok:
             "compaction store requests by phase (received and sent bytes are different kinds; do not sum them together)"
         );
     }
+    let l = ledger.latency_report();
+    tracing::info!(
+        bucket = %prefix,
+        signal = ?bucket.signal,
+        shard = bucket.shard,
+        ingest_hour_bucket = bucket.ingest_hour_bucket,
+        outcome,
+        list_timed_requests = l.list.timed_requests,
+        list_latency_ns_sum = l.list.latency_ns_sum,
+        list_latency_ns_max = l.list.latency_ns_max,
+        record_read_timed_requests = l.record_read.timed_requests,
+        record_read_latency_ns_sum = l.record_read.latency_ns_sum,
+        record_read_latency_ns_max = l.record_read.latency_ns_max,
+        catalog_read_timed_requests = l.catalog_read.timed_requests,
+        catalog_read_latency_ns_sum = l.catalog_read.latency_ns_sum,
+        catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
+        block_read_timed_requests = l.block_read.timed_requests,
+        block_read_latency_ns_sum = l.block_read.latency_ns_sum,
+        block_read_latency_ns_max = l.block_read.latency_ns_max,
+        part_put_timed_requests = l.part_put.timed_requests,
+        part_put_latency_ns_sum = l.part_put.latency_ns_sum,
+        part_put_latency_ns_max = l.part_put.latency_ns_max,
+        publish_timed_requests = l.publish.timed_requests,
+        publish_latency_ns_sum = l.publish.latency_ns_sum,
+        publish_latency_ns_max = l.publish.latency_ns_max,
+        // A claim call can issue up to three requests and is timed as one
+        // span, so this maximum is a claim call's, not one request's.
+        coordinate_timed_requests = l.coordinate.timed_requests,
+        coordinate_latency_ns_sum = l.coordinate.latency_ns_sum,
+        coordinate_latency_ns_max = l.coordinate.latency_ns_max,
+        floor_read_timed_requests = l.floor_read.timed_requests,
+        floor_read_latency_ns_sum = l.floor_read.latency_ns_sum,
+        floor_read_latency_ns_max = l.floor_read.latency_ns_max,
+        "compaction store request latency by phase (call-site durations, nanoseconds)"
+    );
 }
 
 /// [`rewrite_and_publish`]'s body, with the request ledger's run scope already
@@ -1545,8 +1604,9 @@ async fn read_compaction_records(
 ) -> Result<Vec<(String, CompactionRecord)>> {
     let mut records = Vec::with_capacity(record_keys.len());
     for key in record_keys {
+        let timer = request_timer(ledger);
         let got = store.get(key, GetRange::Full).await;
-        note_get(ledger, RequestPhase::RecordRead, &got);
+        note_get(ledger, RequestPhase::RecordRead, timer, &got);
         let record = ravel_commit::record::decode_compaction(got?.data.as_ref()).map_err(|e| {
             MaintainError::Invariant(format!("compaction record {key} does not decode: {e}"))
         })?;
@@ -1718,10 +1778,12 @@ async fn confirm_out_of_window(
     else {
         return err;
     };
+    let timer = request_timer(config.request_ledger.as_ref());
     let got = store.get(object_key, GetRange::Full).await;
     note_get(
         config.request_ledger.as_ref(),
         RequestPhase::CatalogRead,
+        timer,
         &got,
     );
     match got {
@@ -1767,8 +1829,9 @@ async fn reencode_rseg_parts(
     let mut built = Vec::with_capacity(part_keys.len());
     for (part, key) in predecessor.parts.iter().zip(part_keys) {
         crate::claim_guard::checkpoint(config, store, Checkpoint::MergeLoop).await?;
+        let timer = request_timer(ledger);
         let got = store.get(key, GetRange::Full).await;
-        note_get(ledger, RequestPhase::BlockRead, &got);
+        note_get(ledger, RequestPhase::BlockRead, timer, &got);
         let object = got?.data;
         if blake3::hash(&object).as_bytes().as_slice() != part.content_hash.as_slice() {
             return Err(MaintainError::PartContentHashMismatch {

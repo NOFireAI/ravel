@@ -40,7 +40,7 @@ use ravel_types::{Signal, TenantHash};
 use crate::bucket::Bucket;
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
-use crate::request_ledger::{RequestPhase, note_get};
+use crate::request_ledger::{RequestPhase, note_get, request_timer};
 
 /// `P` when `sys/compat` records none: the compiled `max_flush_lifetime` and
 /// the default `max_compaction_lifetime`, one hour (ADR-4233 decision 7).
@@ -694,10 +694,12 @@ pub(crate) async fn begin_bucket_run_with_ceilings(
         return Ok(Some(outer.clone()));
     }
     let key = provisioning_key(&bucket.tenant_hash, bucket.signal);
+    let timer = request_timer(config.request_ledger.as_ref());
     let got = store.get(&key, GetRange::Full).await;
     note_get(
         config.request_ledger.as_ref(),
         RequestPhase::FloorRead,
+        timer,
         &got,
     );
     let record = match got {

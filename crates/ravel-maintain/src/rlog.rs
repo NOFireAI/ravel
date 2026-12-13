@@ -315,7 +315,7 @@ use crate::compact::CompactionInputSkipReason;
 use crate::config::{AdmissionMode, CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
 use crate::read::InputRecord;
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
 use crate::scratch_root::{EstablishedRoot, ScratchRoot};
 use ravel_cpu_gate::ReadSite;
 
@@ -603,13 +603,14 @@ async fn load_catalog_noted(
     // Locate the footer and section directory from a suffix probe: one
     // ranged GET, growing to a second only if the probe missed the footer
     // (the RLOG analogue of the RSEG read path).
+    let timer = request_timer(ledger);
     let probe = store
         .get(
             &object_key,
             GetRange::Suffix(config.rlog_footer_probe_bytes),
         )
         .await;
-    note_get(ledger, RequestPhase::CatalogRead, &probe);
+    note_get(ledger, RequestPhase::CatalogRead, timer, &probe);
     let probe = probe?;
     let total = probe.total_size;
     let probe = CatalogProbe {
@@ -619,10 +620,11 @@ async fn load_catalog_noted(
     let ftr = match footer::open_from_suffix(&probe.bytes, total)? {
         SuffixOutcome::Ready(f) => f,
         SuffixOutcome::NeedRange { offset, len } => {
+            let timer = request_timer(ledger);
             let tail = store
                 .get(&object_key, GetRange::Range(offset, offset + len))
                 .await;
-            note_get(ledger, RequestPhase::CatalogRead, &tail);
+            note_get(ledger, RequestPhase::CatalogRead, timer, &tail);
             let tail = tail?;
             match footer::open_from_suffix(&tail.data, total)? {
                 SuffixOutcome::Ready(f) => f,
@@ -834,8 +836,9 @@ async fn read_catalog_range(
     if let Some(bytes) = probe.slice(start, end) {
         return Ok(bytes);
     }
+    let timer = request_timer(ledger);
     let got = store.get(object_key, GetRange::Range(start, end)).await;
-    note_get(ledger, RequestPhase::CatalogRead, &got);
+    note_get(ledger, RequestPhase::CatalogRead, timer, &got);
     Ok(got?.data)
 }
 
@@ -1182,10 +1185,11 @@ async fn read_bloom_scope(
         Some(bytes) => bytes,
         None => {
             let (start, end) = bloom_scope_range(&desc, strings.len());
+            let timer = request_timer(ledger);
             let got = store
                 .get(&catalog.object_key, GetRange::Range(start, end))
                 .await;
-            note_get(ledger, RequestPhase::CatalogRead, &got);
+            note_get(ledger, RequestPhase::CatalogRead, timer, &got);
             fetched = got?.data;
             &fetched
         }
@@ -7941,8 +7945,9 @@ async fn fetch_range(
     (start, end): (u64, u64),
     ledger: Option<&RequestLedger>,
 ) -> Result<bytes::Bytes> {
+    let timer = request_timer(ledger);
     let got = store.get(object_key, GetRange::Range(start, end)).await;
-    note_get(ledger, RequestPhase::BlockRead, &got);
+    note_get(ledger, RequestPhase::BlockRead, timer, &got);
     Ok(got?.data)
 }
 

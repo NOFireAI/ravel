@@ -110,7 +110,9 @@ use crate::compat_policy::CompatRun;
 use crate::config::{CompactorConfig, MergeCharges};
 use crate::error::{MaintainError, Result};
 use crate::read::{InputCatalog, InputRecord, RunPlan, SeriesPlan};
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_part_put_retry, note_put};
+use crate::request_ledger::{
+    RequestLedger, RequestPhase, note_get, note_part_put_retry, note_put, request_timer,
+};
 
 /// Maximum concurrent page GETs in flight across a whole `build_parts` call.
 /// A single global cap (one shared [`Semaphore`]) driving
@@ -719,8 +721,9 @@ async fn fetch_one_range<'a>(
         .acquire()
         .await
         .map_err(|_| MaintainError::Invariant("page-fetch semaphore closed".into()))?;
+    let timer = request_timer(ledger);
     let got = store.get(key, GetRange::Range(start, end)).await;
-    note_get(ledger, RequestPhase::BlockRead, &got);
+    note_get(ledger, RequestPhase::BlockRead, timer, &got);
     Ok((key, start, got?.data))
 }
 
@@ -1738,6 +1741,7 @@ async fn put_part_once(
     })?;
     crate::compat_policy::before_put(compat, store).await?;
     let checksum = UploadChecksum::Crc32c(crc32c::crc32c(bytes));
+    let timer = request_timer(ledger);
     let result = store
         .put(
             &part.key,
@@ -1745,7 +1749,7 @@ async fn put_part_once(
             PutOptions::create_if_absent().with_checksum(checksum),
         )
         .await;
-    note_put(ledger, RequestPhase::PartPut, bytes.len() as u64);
+    note_put(ledger, RequestPhase::PartPut, timer, bytes.len() as u64);
     Ok(match result {
         Ok(_) => Ok(PartPut::Created),
         Err(StoreError::AlreadyExists) => Ok(PartPut::AlreadyExisted),
