@@ -3,34 +3,33 @@
 //! Report-only: an operator runs it against a tenant; no production path calls
 //! it. docs/internal/bench-reports.md, "token_census", describes the figures.
 //!
-//! The tenant's logs snapshot is resolved through ravel-catalog over its full
-//! time range, so only served objects (no superseded L0) are read. Each object
-//! is read whole once per repeat. Prints one stamp line, one `figure` line per
-//! figure and one `query` line per `--term`, and writes a JSON report.
+//! The tenant's logs snapshot is resolved through ravel-catalog with
+//! provisioning enforcement over every event time, so the tenant's shard
+//! generations decide the shards and only served objects (no superseded L0)
+//! are read. Each object is read whole once per repeat. Prints one stamp line,
+//! one `figure` line per figure and one `query` line per `--term`, and writes a
+//! JSON report.
 //!
-//! Exit codes: 0 when every figure is present exactly once, 1 otherwise or on
-//! any error.
+//! Exit codes: 0 when every figure is present exactly once and no CPU figure is
+//! negative or not finite, 1 otherwise or on any error.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use ravel_bench::token_census::{
-    self, Census, CensusBuilder, CensusConfig, Figure, QueryAnswer, complete, decide, figure,
-    figure_line, figures,
+    self, Census, CensusBuilder, CensusConfig, Figure, QueryAnswer, complete, figure_line, figures,
+    gate,
 };
-use ravel_catalog::{Catalog, CatalogConfig};
-use ravel_commit::publish::RetryPolicy;
-use ravel_commit::record::NewCommitRecord;
-use ravel_commit::{keys, publish, record};
+use ravel_bench::token_census_tenant::{
+    FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
+};
 use ravel_logseg::RlogConfig;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::{S3Config, S3Store};
-use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
-use ravel_types::{Signal, TenantHash, TenantId, TimeRange};
+use ravel_object_store::{GetRange, ObjectStoreBackend};
+use ravel_types::{TenantHash, TenantId};
 use serde::Serialize;
-use uuid::Uuid;
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum StoreKind {
@@ -43,7 +42,7 @@ enum StoreKind {
 struct Args {
     #[arg(long, value_enum, default_value_t = StoreKind::S3)]
     store: StoreKind,
-    /// Run on the built-in two-object fixture in a memory store instead.
+    /// Run on the built-in fixture tenant in a memory store instead.
     #[arg(long)]
     fixture: bool,
     /// The tenant hash, hex.
@@ -53,11 +52,13 @@ struct Args {
     /// tenant-hash scheme passes --tenant-hash instead.
     #[arg(long)]
     tenant: Option<String>,
-    /// The tenant's logs shard count.
-    #[arg(long, default_value_t = 1)]
-    shard_count: u32,
-    /// Index passes, each paired with a decode-only pass; CPU figures are the
-    /// medians.
+    /// The tenant's logs shard count, only for a tenant with no provisioning
+    /// record. With a record its generation history decides the shards, and
+    /// a value other than its current generation's count is refused.
+    #[arg(long)]
+    shard_count: Option<u32>,
+    /// Index passes, each paired with a decode-only and a decode-and-tokenize
+    /// pass; CPU figures are the medians.
     #[arg(long, default_value_t = 5)]
     repeat: usize,
     /// A word to answer from the index (repeatable).
@@ -78,7 +79,14 @@ struct Stamp {
     nproc: usize,
     mem_total_kib: u64,
     tenant: String,
+    shard_count: u32,
+    shard_generations: usize,
+    shard_source: ShardSource,
+    watermark_hour: Option<u32>,
+    pending_erasure: usize,
     objects: usize,
+    objects_l0: usize,
+    objects_l1: usize,
     live_bytes: u64,
     profile: &'static str,
     cpu_clock: &'static str,
@@ -91,12 +99,13 @@ struct Report<'a> {
     figures: &'a [Figure],
     complete: bool,
     decision: Option<token_census::Decision>,
+    refused: Option<&'a str>,
     queries: &'a [QueryAnswer],
     objects: &'a [token_census::ObjectEntry],
 }
 
-const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode or index work \
-     and the index encode, never around a GET";
+const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize or \
+     index work and the index encode, never around a GET";
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -143,46 +152,8 @@ fn s3_config_from_env() -> S3Config {
     }
 }
 
-/// The fixture's time: past every seal margin of its one hour.
-const FIXTURE_NOW_NS: i64 = 4 * 3_600 * 1_000_000_000;
-
-/// Publishes the fixture objects as L0 commits of `tenant`.
-async fn publish_fixture(store: &dyn ObjectStoreBackend, tenant: TenantHash) -> Result<(), String> {
-    for (i, bytes) in token_census::fixture_objects()?.into_iter().enumerate() {
-        let version = u32::from(
-            ravel_logseg::footer::trailer_version(&bytes).map_err(|e| format!("trailer: {e}"))?,
-        );
-        let writer_id = Uuid::from_u128(0x5062_0000 + i as u128);
-        let rec = record::build(NewCommitRecord {
-            tenant_hash: tenant,
-            signal: Signal::Logs,
-            shard: 0,
-            writer_id,
-            writer_epoch: 1,
-            writer_seq: i as u64 + 1,
-            object_size: bytes.len() as u64,
-            content_hash: *blake3::hash(&bytes).as_bytes(),
-            sample_count: 0,
-            series_count: 1,
-            min_event_ts_ns: 1_000,
-            max_event_ts_ns: 10_000,
-            min_ingest_ts_ns: 1_000,
-            max_ingest_ts_ns: 10_000,
-            segment_format_version: version,
-            created_unix_ns: 10,
-            ingest_hour_bucket: 0,
-        })
-        .map_err(|e| format!("commit record: {e}"))?;
-        let key = keys::reconstruct_data_key(&rec).map_err(|e| format!("data key: {e}"))?;
-        store
-            .put(&key, Bytes::from(bytes), PutOptions::default())
-            .await
-            .map_err(|e| format!("put {key}: {e}"))?;
-        publish::publish(store, &rec, &RetryPolicy::default())
-            .await
-            .map_err(|e| format!("publish: {e}"))?;
-    }
-    Ok(())
+fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "none".to_string(), |v| v.to_string())
 }
 
 async fn run(args: &Args) -> Result<bool, String> {
@@ -192,7 +163,7 @@ async fn run(args: &Args) -> Result<bool, String> {
     let (store, tenant, now_ns): (Arc<dyn ObjectStoreBackend>, TenantHash, i64) = if args.fixture {
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
         let tenant = TenantId::new("token-census-fixture").hash();
-        publish_fixture(store.as_ref(), tenant).await?;
+        publish_fixture(Arc::clone(&store), tenant).await?;
         (store, tenant, FIXTURE_NOW_NS)
     } else {
         let tenant = match (&args.tenant_hash, &args.tenant) {
@@ -212,29 +183,10 @@ async fn run(args: &Args) -> Result<bool, String> {
         (store, tenant, now_ns)
     };
 
-    let catalog = Catalog::new(
-        Arc::clone(&store),
-        CatalogConfig {
-            shard_count: args.shard_count,
-            ..CatalogConfig::default()
-        },
-    )
-    .map_err(|e| format!("catalog: {e}"))?;
-    let snapshot = catalog
-        .resolve(
-            &tenant,
-            Signal::Logs,
-            TimeRange {
-                start_ns: 0,
-                end_ns: now_ns,
-            },
-            &[],
-            now_ns,
-        )
-        .await
-        .map_err(|e| format!("resolve: {e}"))?;
-    let segments = snapshot.segments;
-    let live_bytes: u64 = segments.iter().map(|s| s.object_size).sum();
+    let served: Served =
+        resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count).await?;
+    let live_bytes = served.live_bytes();
+    let segments = &served.segments;
 
     let (git, arch, nproc, mem_total_kib) = token_census::host();
     let stamp = Stamp {
@@ -243,7 +195,14 @@ async fn run(args: &Args) -> Result<bool, String> {
         nproc,
         mem_total_kib,
         tenant: tenant.to_hex(),
+        shard_count: served.shard_count,
+        shard_generations: served.shard_generations,
+        shard_source: served.shard_source,
+        watermark_hour: served.watermark_hour,
+        pending_erasure: served.pending_erasure,
         objects: segments.len(),
+        objects_l0: served.objects_l0,
+        objects_l1: served.objects_l1,
         live_bytes,
         profile: if cfg!(debug_assertions) {
             "debug"
@@ -253,30 +212,45 @@ async fn run(args: &Args) -> Result<bool, String> {
         cpu_clock: CPU_CLOCK,
     };
     println!(
-        "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} objects={} live_bytes={} profile={}",
+        "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
+         shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
+         objects_l0={} objects_l1={} live_bytes={} profile={}",
         stamp.git,
         stamp.arch,
         stamp.nproc,
         stamp.mem_total_kib,
         stamp.tenant,
+        stamp.shard_count,
+        stamp.shard_generations,
+        stamp.shard_source.name(),
+        opt(stamp.watermark_hour),
+        stamp.pending_erasure,
         stamp.objects,
+        stamp.objects_l0,
+        stamp.objects_l1,
         stamp.live_bytes,
         stamp.profile
     );
 
     let cfg = RlogConfig::default();
     let mut decode_cpu = Vec::with_capacity(args.repeat);
+    let mut tokenize_cpu = Vec::with_capacity(args.repeat);
     let mut index_cpu = Vec::with_capacity(args.repeat);
     let mut kept: Option<Census> = None;
     for pass in 0..args.repeat {
         let mut decode = CensusBuilder::new(CensusConfig::default());
+        let mut tokenize = CensusBuilder::new(CensusConfig {
+            tokenize: true,
+            ..CensusConfig::default()
+        });
         let mut index = CensusBuilder::new(CensusConfig {
             indexing: true,
+            tokenize: false,
             keep_encoded: false,
             query_terms: args.terms.clone(),
         });
-        let (mut d_s, mut i_s) = (0.0, 0.0);
-        for seg in &segments {
+        let mut spent = [0.0f64; 3];
+        for seg in segments {
             let key = &seg.data_object_key;
             let got = store
                 .get(key, GetRange::Full)
@@ -289,25 +263,27 @@ async fn run(args: &Args) -> Result<bool, String> {
                     seg.object_size
                 ));
             }
-            // Alternate which pass meets the bytes first, so neither always
-            // runs on a warm cache.
-            for side in [pass % 2, 1 - pass % 2] {
+            // Rotate which pass meets the bytes first, so none always runs on
+            // a cold cache.
+            for step in 0..3 {
+                let side = (pass + step) % 3;
+                let builder = match side {
+                    0 => &mut decode,
+                    1 => &mut tokenize,
+                    _ => &mut index,
+                };
                 let t0 = process_cpu_s();
-                if side == 0 {
-                    token_census::census_object(&mut decode, key, &got.data, &cfg)?;
-                    d_s += process_cpu_s() - t0;
-                } else {
-                    token_census::census_object(&mut index, key, &got.data, &cfg)?;
-                    i_s += process_cpu_s() - t0;
-                }
+                token_census::census_object(builder, key, &got.data, &cfg)?;
+                spent[side] += process_cpu_s() - t0;
             }
         }
         let t0 = process_cpu_s();
         let census = index.finish()?;
-        i_s += process_cpu_s() - t0;
-        let base = decode.finish()?;
-        if base.rows != census.rows || base.blocks != census.blocks {
-            return Err("the decode and index passes saw different rows".into());
+        spent[2] += process_cpu_s() - t0;
+        for base in [decode.finish()?, tokenize.finish()?] {
+            if base.rows != census.rows || base.blocks != census.blocks {
+                return Err("the baseline and index passes saw different rows".into());
+            }
         }
         if let Some(prev) = &kept
             && (prev.layers != census.layers
@@ -316,13 +292,14 @@ async fn run(args: &Args) -> Result<bool, String> {
         {
             return Err(format!("pass {pass} encoded different bytes than pass 0"));
         }
-        decode_cpu.push(d_s);
-        index_cpu.push(i_s);
+        decode_cpu.push(spent[0]);
+        tokenize_cpu.push(spent[1]);
+        index_cpu.push(spent[2]);
         kept.get_or_insert(census);
     }
     let census = kept.ok_or("no pass ran")?;
 
-    let figs = figures(&census, live_bytes, &decode_cpu, &index_cpu);
+    let figs = figures(&census, live_bytes, &decode_cpu, &tokenize_cpu, &index_cpu);
     for f in &figs {
         println!("{}", figure_line(f));
     }
@@ -330,14 +307,13 @@ async fn run(args: &Args) -> Result<bool, String> {
         println!("{}", query_line(q));
     }
     let ok = complete(&figs);
-    let decision = match (
-        figure(&figs, "base_index_share"),
-        figure(&figs, "build_cpu_us_per_row"),
-    ) {
-        (Some(s), Some(c)) => Some((decide(s, c), s, c)),
-        _ => None,
+    let (decision, refused) = match gate(&figs) {
+        Ok(d) => (d, None),
+        Err(e) => (None, Some(e)),
     };
-    if args.decide {
+    if let Some(why) = &refused {
+        println!("refused: {why}; no decision");
+    } else if args.decide {
         match decision {
             Some((d, s, c)) => println!(
                 "decide {} base_index_share={s:.6} build_cpu_us_per_row={c:.6} \
@@ -360,6 +336,7 @@ async fn run(args: &Args) -> Result<bool, String> {
         figures: &figs,
         complete: ok,
         decision: decision.map(|d| d.0),
+        refused: refused.as_deref(),
         queries: &census.queries,
         objects: &census.objects,
     };
@@ -368,7 +345,7 @@ async fn run(args: &Args) -> Result<bool, String> {
     if !ok {
         println!("incomplete: a figure is missing or repeated");
     }
-    Ok(ok)
+    Ok(ok && refused.is_none())
 }
 
 fn query_line(q: &QueryAnswer) -> String {
