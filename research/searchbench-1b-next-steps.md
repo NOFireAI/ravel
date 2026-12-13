@@ -931,7 +931,8 @@ After S4, class R joins: `body` alone is 5.79 GB, `1.46 + 0.604 * 5.79 =
 as 6.0 s each.
 
 **Predicted geomean after them:** S5 alone 6.39 s cold, 6.14 s hot. S6 alone
-7.13 s cold, 6.90 s hot. Together 5.38 s cold, 5.16 s hot. On top of S1,
+7.13 s cold, 6.90 s hot, which is no change: the bytes still bind, and the
+0.15 s is the fit's residuals. Together 5.38 s cold, 5.16 s hot. On top of S1,
 S7, S3, S4 and S2: 2.85 s cold, 2.68 s hot.
 
 **Risk.** No format change, on two conditions the stage 0 checks: that
@@ -958,6 +959,156 @@ tokenizing.
    fall, the chunk arithmetic above is wrong for this tenant.
 3. `ravel-cli rlog footprint` on the fresh tenant, for the object count, the
    per-column bytes and the row-group count this section assumes.
+
+### S8. An exact token index with row sets
+
+**What changes.** This is the term pack ADR-5060 decision 3 fixes the
+direction of and does not authorise: one derived object per compaction
+output, built from the token stream the bloom builder already stages
+(`crates/ravel-codec/src/bloom.rs:302-356`), named by the compaction record
+and then by HEAD. `crates/ravel-bench/src/token_census.rs` already encodes
+its layers for measurement: a sorted, front-coded dictionary; block postings
+per term; per-block row counts; block locators; and, optionally, per-term
+row sets within a block (module doc, `:1-40`). The work spans
+`ravel-maintain` (build beside L1, sweeper protection), `ravel-catalog` and
+`proto/` (the carrier fields), `ravel-query` (pack reader, the coverage
+partition of ADR-5060 decision 4), `ravel-logseg` (a scan that evaluates
+only candidate rows) and `ravel-sql` (planning a statement onto the pack).
+
+**Row sets are the layer that matters for this benchmark.** Per-block counts
+answer a single-token count over blocks wholly inside the window: Q01, Q02
+and Q30. Every other class H statement combines terms per row (AND, OR,
+NOT, at least two of four), or needs the matching rows themselves (GROUP BY,
+TopK). ADR-5060 decision 4 already says so: those shapes "use exact row sets
+where present, otherwise verify candidate rows against bodies"
+(docs/adrs/5060-token-index-plane-restore-provenance-and-io-budgets.md:262-264).
+Verifying against bodies is today's scan. A pack with counts and no row sets
+is predicted at 2.61 s after every scan step; with row sets, 1.26 s.
+
+**Statements moved (predicted, cold).** One pack per compaction output is
+8 packs for this tenant, whose rows sit in one ingest hour
+(docs/adrs/5008-parquet-loader-map-key-resource-attributes.md:14-15). A pack
+read is three dependent requests (metadata, dictionary block, postings and
+row sets): about `0.39 + 3 * 0.07 = 0.6 s` with the floor.
+
+| shape | statements | arithmetic | predicted s |
+|---|---|---|---|
+| one-token count | Q01, Q02, Q30 | floor + pack read | 0.60 |
+| boolean count | Q03-Q07, Q09, Q28, Q29 | + row sets: a term in half the blocks is at most 61 thousand bitsets of 1 KiB, 63 MB; two to four terms at 1.66 GB/s | 0.80 |
+| eight-term count | Q08, Q32 | + up to 0.5 GB of row sets | 0.90 |
+| phrase count | Q10, Q11, Q12, Q14, Q15 | candidates from row sets, order verified on `body` pages of candidate blocks: `0.6 + 0.604 * 0.41 * S` | 1.43, 1.41, 1.05, 1.41, 1.36 |
+| GROUP BY severity or scope, service filter | Q54-Q57, Q60, Q66, Q67, Q31 | row sets plus one small column's pages | 0.90 |
+| GROUP BY minute | Q61, Q62, Q64, Q65; Q63 (phrase) | row sets plus `ts` pages of blocks that straddle a minute | 1.00; 1.61 |
+| TopK newest 100 | Q68-Q70, Q72, Q75; Q71 (phrase); Q73 (no text) | exact candidate blocks ordered by maximum `ts`, a few hundred blocks' pages | 1.00; 1.20; 2.00 |
+| LIMIT, no ORDER BY | Q76-Q78, Q80, Q83; Q79 (phrase) | pack read, then the first candidate blocks | 0.60; 0.70 |
+| regex | class R | not moved by S8; see S9 | 6.0 after S4 and S5 |
+
+**S8 depends on S5.** The GROUP BY, TopK and phrase rows above read a few
+columns' pages for many blocks. Under today's bridge that is a whole-object
+read again (section 1.3), so without S5 the pack moves only the count and
+LIMIT rows: 2.57 s after the other scan steps, 3.85 s on the run as
+measured.
+
+**Predicted geomean after it:** cold 1.26 s, hot 1.13 s with the caches as
+today, 0.91 s hot with S10. If the phrase statements gain only 20% over
+today, cold is 1.39 s. If every indexed statement is 1.5 times slower than
+the table, cold is 1.72 s.
+
+**Risk: a frozen-format change, on four boundaries.** ADR-5060 decision 3
+lists them (`:217-227`): a new `sys/compat` family; a compaction-record
+proto field; a HEAD part field, which raises the HEAD version for the HEADs
+that carry it; and a key location, which must be a new prefix because the
+unreferenced-part sweep fails on a foreign key under `l1/`. It needs its own
+ADR under the format-change procedure, with readers, sweeper protection,
+retention, holds and erasure rebuild shipped before any writer.
+
+The second risk is size, and it is the one that can kill the step. ADR-5060
+gates the pack at 8% of live bytes with "every layer a format would enable"
+counted (`:173-174`). The census stores a row set as 13-bit offsets up to
+512 rows and as an 8,192-bit bitset above that, uncompressed
+(`crates/ravel-bench/src/token_census.rs:30-35`, `:62-65`). A block of
+templated log lines has many words that each occur in most rows; at 1 KiB
+per such word, 100 words is 100 KiB against the block's roughly 112 KB of
+stored bytes (13.68 GB over 122 thousand blocks). So uncompressed row sets
+are predicted between 30% and 150% of live bytes, far over the gate. The
+same templating is the way out: words of one template occur in exactly the
+same rows, so their row sets are identical, and a block has few distinct
+row sets. Stored once each they are predicted under 10% of live bytes. That
+figure decides S8 and the census does not report it yet.
+
+**Size.** About 50 days across three waves (the ADR and format procedure;
+readers and protection; the builder and the planner), after the census gate.
+
+**Stage 0.** On the kept tenant, `token_census --decide` with row sets
+(issue #5071 runs it), plus two additions to the census:
+
+1. The number of distinct row sets per block and their bytes when each is
+   stored once. Expected under 10% of live bytes. Over 25%, a pack with row
+   sets fails ADR-5060's gate by a wide margin and S8 needs a different
+   representation or an amended gate before it is an epic.
+2. `--term error`: expected blocks within 1% below the 53,445 the blooms
+   keep, and rows equal to Q01's count from the run.
+3. The base index share, which ADR-5060 predicts at 3% to 10% for this
+   tenant, and the dictionary's own bytes, which S9 needs.
+4. A timing probe with the encoded layers written to a scratch prefix: one
+   cold read of the dictionary block, postings and row sets for Q06's two
+   words. Expected 0.3 s or less on top of the floor.
+
+### S9. Token predicates answered from the dictionary
+
+**What changes.** The benchmark's regex, prefix, suffix and substring
+statements are token-level by definition, and the adapter writes them as
+`regexp_like` over the whole body anchored to token boundaries because Ravel
+has no token-level operator (`benchmarks/searchbench/ravel/README.md:206`,
+`:213-219`). Add SQL functions whose semantics are defined on the RLOG
+tokenizer: a token with a given prefix, suffix or infix, and a token
+matching a pattern (`crates/ravel-sql/src/logs_udf.rs` beside `has_word`,
+pushed in `crates/ravel-sql/src/logs_pushdown.rs`). With S8 they resolve to
+a set of dictionary terms, a range of the sorted dictionary for a prefix and
+a scan of it otherwise, and then to the union of those terms' row sets.
+Then retarget Q16 to Q21, Q25 to Q27, Q58, Q74 and Q82 in
+`benchmarks/searchbench/ravel/queries.sql`, with the README's translation
+table, the pins in `benchmarks/searchbench/searchbench.test.sh`, and an
+amendment to ADR-4991 decision 6, which says translation is literal where
+Ravel has the operator.
+
+Recognising a token-anchored regex inside the planner would avoid the
+adapter change, and is not proposed: it turns an answer on whether a
+rewrite fires into a property of how a pattern was spelled.
+
+**Statements moved (predicted, cold, with S8).**
+
+| shape | statements | arithmetic | predicted s |
+|---|---|---|---|
+| prefix count | Q16, Q17, Q18, Q20, Q21, Q25 | pack read, a dictionary range, union of row sets | 0.80 |
+| prefix, GROUP BY scope | Q58 | + one small column | 1.00 |
+| prefix, TopK | Q74 | + newest candidate blocks | 1.20 |
+| one-character wildcard, suffix, infix | Q19, Q26, Q27 | every dictionary block read and matched (band 0.8 to 3.0, by dictionary size) | 1.50 |
+
+Without S8 these functions are worth what S4 is worth for the same
+statements, since they would scan `body` through the tokenizer on the H
+line. S9 is ranked as a step only on top of S8.
+
+**Predicted geomean after it:** cold 0.90 s, hot 0.80 s with the caches as
+today, 0.59 s hot with S10.
+
+**Risk.** No format change beyond S8's. The answers must equal the regex
+translation's, statement by statement: `check-hits` compares hits exactly,
+so a divergence fails the run and cannot be shipped as a speed-up. Two
+places to look: the tokenizer truncates a token past its byte cap
+(`crates/ravel-codec/src/tokenizer.rs:96-101`), which a regex over the body
+does not; and the Unicode class the patterns use against the tokenizer's
+own notion of alphanumeric.
+
+**Size.** 12 days after S8.
+
+**Stage 0.** From the census dictionary on the kept tenant: the number of
+terms with the prefixes `charg`, `ord` and `conn`; the number ending in
+`tion` and containing `nnec`; and the dictionary's encoded bytes. Expected:
+tens to a few thousand terms per prefix, and a dictionary under 300 MB,
+which a cold full scan reads in under 0.2 s. A dictionary over 1 GB (bodies
+that carry ids or numbers as tokens) puts Q19, Q26 and Q27 above 1 s each
+and takes most of S9's margin away.
 
 ## 4. Recommended first epics
 
