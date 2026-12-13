@@ -1657,14 +1657,18 @@ bytes.
   two-level merge's measured peaks of 16.5 GiB on 32 vCPU and 17.5 GiB on
   8 vCPU (comments 7455624886 and 7455939326). It covers everything the
   process holds while the unit runs: the largest stream's ordering window
-  (S2), the input reads in prefetch, the in-flight part encoders, the
+  (S2), the input reads in prefetch (as built, the row groups of a spill
+  worker's read window; see the spill read-ahead amendment below), the
+  in-flight part encoders, the
   spill buffers that batch fragment writes, and allocator and runtime
   overhead. It is a target, not a bound the route enforces: it is not
   charged to the tracker and not compared with `U`.
 - **Tracked bytes, bounded by `U`.** The route charges to the same
   `MergeMemoryTracker` and the same unit ceiling `U` as the other routes
   only the categories that tracker already accounts: fetched block bytes
-  (the input reads in prefetch), decoded residency (the ordering window's
+  (the input reads in prefetch; what the spill fetches ahead and what
+  bounds it is in the spill read-ahead amendment below), decoded
+  residency (the ordering window's
   fragments held for the stream being emitted), and the writer's buffer
   estimate (each in-flight part encoder). Spill buffers and allocator
   overhead are not tracked; the tracker reads no RSS (ADR-0065 decision
@@ -1848,7 +1852,9 @@ range worker's share `U / W` and `P` the memory split target.
   share, whose group memory, `min(256 MiB, U / W)`, or the largest input's
   decode estimate when that is larger, fits `U` across the count. When the
   largest input alone passes `U`, the route refuses with `worker_memory`
-  for the spill stage.
+  for the spill stage. (That count prices decoded bytes only. The fetched
+  bytes a worker holds beside them, and why reading ahead adds no term to
+  it, are in the spill read-ahead amendment below.)
 - **The after-plan estimate.** The sized counts can be lower than the core
   share, so the estimate of issue #4927 at those counts can pass the
   lifetime where it did not before (the route lifetime model amendment
@@ -2877,7 +2883,10 @@ s to 1,091.9 s, and they measured 0.96 to 0.99 of it. It gives shard 1's
 109,822,045 row unit 1,136.658 s after its plan, so 112 s into its run the
 route's check no longer refuses it; 338,000,000 rows at the same counts and
 elapsed time are refused with a finish of 3,610,300 ms. Worker counts other
-than 2 and a node with no ingest load are predicted, not measured.
+than 2 and a node with no ingest load are predicted, not measured. (The
+five units ran before the spill read its inputs ahead, so the spill
+constant is predicted to be conservative since; see the spill read-ahead
+amendment below.)
 
 **Unchanged.** The check keeps the #4982 correction's shape: it runs once
 the worker counts are sized and before scratch is reserved, refuses only
@@ -3200,3 +3209,138 @@ no request timer. The two lines do not by themselves explain the 35%
 difference: they give each unit's request count, wire bytes and call-site
 latency per phase, which a comparison of a first attempt with a repeated
 one needs. No run has made that comparison yet.
+
+## Amendment (2026-12-13): the spill read-ahead amendment, a spill worker fetches its group's next inputs while it decodes (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling|Amendment (2026-12-12): the route lifetime model amendment, the scatter route's lifetime check prices the route (#3853)" pointer="spill read-ahead amendment" -->
+<!-- amendment-supersedes: phrase="the input reads in prefetch" pointer="spill read-ahead amendment" -->
+
+S5 counts "the input reads in prefetch" in both of its figures, and the
+#4982 correction sizes the spill's workers by decoded bytes alone. Neither
+described the spill as #4963 built it. A spill worker took one input at a
+time: it awaited the input's row group GETs, up to `input_read_concurrency`
+of them in flight, then awaited the input's decode, and issued nothing
+meanwhile. With one row group per input that is one GET in flight per worker
+while it fetches and none while it decodes. No input's fetch began before
+the input before it had been decoded. The first test named under Tests
+below, run against that worker, finds one GET held where it expects four.
+
+**Why.** On a node with 8 vCPU ingesting 120,000 log lines per second,
+route units whose inputs an earlier attempt had already read spilled about
+35% faster, about 40 to 50 ms of worker time per input, at lower CPU (the
+unit cost report amendment above; issue #3853 comment 7677072593). A worker that waits for each input's fetch before it decodes
+it cannot overlap the two, whatever the fetch costs.
+
+**Decision.** `crates/ravel-maintain/src/rlog/scatter_spill.rs`:
+
+1. **The window.** Inside the group it holds, a spill worker keeps a window
+   of the inputs after the one it is decoding, in canonical order, with
+   their row group GETs issued. The first input of a group is fetched with
+   nothing to decode. The workers claim groups from one shared counter, so
+   a worker does not know its next group while it works on one, and that
+   group's inputs are not counted in this group's memory. The window does
+   not reach past its group.
+2. **One poll loop.** The worker polls the decode's join handle and the
+   window's GETs together. A stream buffered on the worker's own task
+   advances only when the worker polls it, so GETs issued ahead through one
+   would not progress while the worker awaited the decode.
+3. **The request cap.** A worker has at most `input_read_concurrency` GETs
+   in flight, the current input's included. That is the count the claim
+   renewal spacing (`lease_renewal_spacing` in
+   `crates/ravel-maintain/src/rlog.rs`) allows for between two checkpoints,
+   so that derivation stands as written. The core share is not a term.
+4. **The byte rule.** Read-ahead reserves nothing. An input's fetched bytes
+   (its row groups' catalog lengths, summed) are charged to the tracker's
+   fetched term when the input enters the window, set to the landed length
+   as each row group lands, and released as that row group's blocks are
+   gathered, or when the window is dropped. Input `j` enters the window
+   ahead of the current input only while `raw(j) <= estimate(j)` and
+   `ahead_raw + raw(j) <= ahead_estimate + estimate(j)`, where `estimate`
+   is the input's group price (its blocks' decoded ceilings) and the
+   `ahead` terms sum over the inputs already ahead. The group plan counts
+   every input of the group at its estimate against the group memory `G`,
+   and an input ahead has decoded nothing, so its fetched bytes take room
+   the plan already counts. The first condition is stricter than the sum
+   alone: inputs leave the front of the window one at a time, and an input
+   over its estimate admitted on an earlier input's slack would outlast
+   it. The spill's sizing, `W` and `G`, is unchanged. A smaller `U` gives a
+   smaller `G`, shorter groups and a shorter window, down to none for a
+   group of one input. An input over its estimate is fetched once it is the
+   current input. Nothing is refused.
+5. **A stopped worker.** A worker checks the level's stop token and the
+   spill's first error before it hands each input to its decode, as well as
+   before each group. A worker that stops or fails inside a group drops its
+   window first: the GETs in flight are dropped unfinished, the row groups
+   landed and not yet decoded are freed, and the window's charge guard
+   releases what it had charged. It then waits for a decode still running,
+   so the worker's writer is removed on the blocking pool as before. The
+   run's deadline is still checked after the spill (`between_levels`), not
+   inside it.
+6. **Figures.** The `scatter spill wrote the unit's rows to scratch` line
+   gains `spill_wall_ns`, `fetch_wait_ns` (the time the workers waited for
+   a GET with no decode of their own running, summed over the workers),
+   `read_ahead_inputs_max` and `read_ahead_bytes_peak` (the most inputs,
+   and the most fetched bytes, one worker had ahead of its current input).
+   Both times are on the tokio clock. The `scatter route built the unit`
+   line repeats them, the wait as `spill_fetch_wait_ns`.
+7. **The route model.** `ROUTE_MODEL_SPILL_WORKER_US_PER_ROW` stays 13.1.
+   It was measured without read-ahead, so the route's after-plan estimate
+   is predicted to be conservative for the spill by whatever wait the
+   window removes. It is recalibrated from a run, not from the prediction
+   below.
+
+**Predicted effect.** No run has measured the window yet.
+
+| figure | value | source |
+|---|---|---|
+| worker time per input a repeated attempt saved | 40 to 50 ms | issue #3853 comment 7677072593 |
+| rows per input, five route units | 11,154 to 11,283, taken as 11,200 | rows over inputs in the route lifetime model amendment's table; issue #3853 comment 7658540811, measured 2026-12-12 |
+| spill worker time per row, the same units | 12.66 to 13.02 microseconds, taken as 13.0 | the same table; issue #3853 comment 7658540811, measured 2026-12-12 |
+| spill worker time per input | 145.6 ms | 11,200 rows at 13.0 microseconds, from the two rows above; comment 7658540811 |
+| spill worker time per row with 40 to 50 ms removed from every input | 8.5 to 9.4 microseconds | predicted: `(145.6 - 50) / 11,200` and `(145.6 - 40) / 11,200` |
+| inputs per group at the measured shape | about 6 | predicted; `inputs` over `groups` on a unit's spill line is the check |
+| spill worker time per row when one input in 6 keeps its wait | 9.3 to 10.0 microseconds | predicted: five sixths of 40 to 50 ms removed, `(145.6 - 41.7) / 11,200` and `(145.6 - 33.3) / 11,200` |
+
+Both per-row predictions assume the 40 to 50 ms is time a worker waited
+for a fetch. The measurement does not say so. `fetch_wait_ns` on a unit's
+spill line is the figure that would.
+
+**Unchanged.** The spill issues the same GETs, one per row group holding a
+candidate block, each once, for the same bytes. The cap on GETs in flight,
+the core share, `W`, `G`, the scratch need and the route model's constants
+are as they were, and the route publishes the same bytes. What can rise is
+a worker's tracked peak: the fetched bytes of its group's later inputs are
+now held while the earlier ones decode, where before they had not been
+fetched yet. Each enters the window at no more than its own estimate.
+
+**Tests.** In `crates/ravel-maintain/src/rlog/scatter_spill.rs`:
+
+- `a_worker_reads_the_next_inputs_ahead_while_it_decodes`: hold gates on
+  the store's GETs, one worker, 10 one-row-group inputs in one group,
+  `input_read_concurrency` 4. Four GETs are held before any is released,
+  four again after each release while an input is left to issue, their
+  keys in canonical order, 10 GETs in all, and the rows and fragments equal
+  those of the same group spilled with nothing read ahead.
+- `fetches_of_a_group_overlap_on_the_clock`: each GET takes a fixed delay
+  on a paused clock. The spill's wall time and its workers' fetch wait are
+  exactly 3 delays at 4 GETs in flight, 1 at 32 and 10 at 1.
+- `the_request_cap_spans_the_inputs_of_a_window`: 41 inputs of 120 row
+  groups in one group at 3 GETs in flight, each GET a fixed delay on a
+  paused clock. The store sees at most 3 in flight, each row group is
+  fetched once and the spill takes exactly 40 delays.
+- `the_group_share_bounds_the_inputs_read_ahead`: the group memory pinned
+  at 4, 2 and 1 inputs' estimates gives `read_ahead_inputs_max` of 3, 1
+  and 0.
+- `an_input_is_admitted_ahead_within_its_estimate` and
+  `an_input_over_its_estimate_waits_for_its_turn`: the byte rule as a
+  table, and an input priced one byte under its fetched bytes, which is
+  not fetched ahead and holds back the inputs behind it.
+- `a_stop_between_inputs_drops_the_window_and_its_charges`: the level's
+  stop token set with four GETs in flight. The tracker's live terms return
+  to zero, the three GETs still gated never reach the store and no further
+  GET is issued.
+
+In `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
+`f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes`:
+60 inputs in one group with 59 ahead publish the two-level merge's
+objects, with one block read per input.

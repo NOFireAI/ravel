@@ -762,12 +762,22 @@ fn route_need_percent(config: &CompactorConfig) -> u64 {
     u64::from(config.rlog_scatter_scratch_need_percent)
 }
 
+/// The spill's wall time and what its read windows measured, as
+/// [`super::scatter_spill::Spilled`] reports them, for the route's line.
+#[derive(Debug, Clone, Copy)]
+struct SpillRead {
+    wall_ns: u64,
+    fetch_wait_ns: u64,
+    read_ahead_inputs_max: usize,
+    read_ahead_bytes_peak: u64,
+}
+
 /// What one route run inside its scratch unit ended with: the parts, the
-/// build's figures and the window plan they were checked against, or a
-/// refusal with the rows the spill had read when it was decided (`None` when
-/// the spill stopped partway).
+/// build's figures, the window plan they were checked against and the
+/// spill's read figures, or a refusal with the rows the spill had read when
+/// it was decided (`None` when the spill stopped partway).
 enum InUnit {
-    Built(MergeOutput, ScatterBuildStats, WindowPlan),
+    Built(MergeOutput, Box<ScatterBuildStats>, WindowPlan, SpillRead),
     Refused(ScatterRefusal, Option<u64>),
 }
 
@@ -871,7 +881,7 @@ pub(super) async fn scatter_merge(
     // two-level merge's admission.
     scratch.close().await;
     match ran? {
-        InUnit::Built(merged, stats, planned) => {
+        InUnit::Built(merged, stats, planned, spill_read) => {
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
@@ -904,6 +914,10 @@ pub(super) async fn scatter_merge(
                 window_budget_bytes = plan.window_budget_bytes,
                 worker_share_bytes = plan.worker_share_bytes,
                 range_worker_bound = plan.range_bound.label(),
+                spill_wall_ns = spill_read.wall_ns,
+                spill_fetch_wait_ns = spill_read.fetch_wait_ns,
+                read_ahead_inputs_max = spill_read.read_ahead_inputs_max,
+                read_ahead_bytes_peak = spill_read.read_ahead_bytes_peak,
                 read_ns = stats.read_ns,
                 order_ns = stats.order_ns,
                 append_ns = stats.append_ns,
@@ -993,6 +1007,12 @@ async fn run_in_unit(
         }
         Err(SpillError::Extent(e)) => return Err(extent_error(e)),
         Err(SpillError::Maintain(e)) => return Err(e),
+    };
+    let spill_read = SpillRead {
+        wall_ns: spilled.spill_wall_ns,
+        fetch_wait_ns: spilled.fetch_wait_ns,
+        read_ahead_inputs_max: spilled.read_ahead_inputs_max,
+        read_ahead_bytes_peak: spilled.read_ahead_bytes_peak,
     };
     let readers: Arc<[ExtentReader]> = spilled.readers.into();
     let checked = crate::compact::check_run_deadline(config, DeadlineAbandonReason::BetweenLevels)
@@ -1085,8 +1105,9 @@ async fn run_in_unit(
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
         },
-        built.stats,
+        Box::new(built.stats),
         windows,
+        spill_read,
     ))
 }
 
