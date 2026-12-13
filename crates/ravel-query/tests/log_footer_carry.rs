@@ -824,6 +824,87 @@ async fn any_has_word_plan_reads_only_the_tail() {
     assert!(!attr.plan_has_word_only());
 }
 
+/// ADR-5009 decision 1, 2026-12-13 amendment (issue #5064): a `has_word` arm
+/// beside a stream-attribute arm, and beside a KEY_IDX arm on an object with
+/// no KEY_IDX section (the probe prunes nothing), plans from the tail like
+/// `has_word` alone: the plan reads the tail probe and nothing else, carries
+/// its tail bytes, names the reader's own survivors, and reports every plan
+/// byte as a tail-section byte. A stream arm no stream of the object matches
+/// leaves no survivor.
+#[tokio::test]
+async fn has_word_with_stream_or_key_arm_plans_from_the_tail() {
+    use ravel_logseg::key_index::{KeyType, key8_i64};
+    use ravel_query::{KeyEquals, StreamAttrEquals};
+
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let seg = seg_ref(total);
+    let has_word = || {
+        LogQuery::new(i64::MIN, i64::MAX).with_content(Predicate::HasWord {
+            field: FieldSel::Body,
+            word: "3".to_string(),
+        })
+    };
+    let stream =
+        |value: &str| StreamAttrEquals::new("service.name", AttrValue::Str(value.to_string()));
+    for (label, query, survivors) in [
+        (
+            "stream arm",
+            has_word().with_stream_attr(stream("svc")),
+            vec![3],
+        ),
+        (
+            "stream arm matching no stream",
+            has_word().with_stream_attr(stream("other")),
+            vec![],
+        ),
+        (
+            "KEY_IDX arm, no KEY_IDX section",
+            has_word().with_key_equals(KeyEquals::new("code", KeyType::I64, key8_i64(3))),
+            vec![3],
+        ),
+    ] {
+        assert!(!query.plan_has_word_only(), "{label}");
+        assert!(query.plan_from_tail_sections(), "{label}");
+        let recording = Arc::new(RangeRecordingStore {
+            inner: store_with_object(bytes.clone()).await,
+            gets: Mutex::new(Vec::new()),
+        });
+        let store: Arc<dyn ObjectStoreBackend> =
+            Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+        let fetcher = ranged_fetcher(store, tail);
+        let acc = QueryAccounting::new();
+        let keyed = fetcher
+            .plan_segment_keyed(&seg, TENANT, &query, &acc, &acc)
+            .await
+            .expect("plan");
+        assert_eq!(
+            recording.take(),
+            vec![(total - tail, total)],
+            "{label}: the plan reads the tail probe and nothing else"
+        );
+        assert_eq!(keyed.key_blocks, None, "{label}");
+        assert!(
+            keyed.sections.is_some(),
+            "{label}: the tail bytes are offered"
+        );
+        assert_eq!(
+            (
+                keyed.plan_wire.tail_section_bytes,
+                keyed.plan_wire.tail_section_gets,
+                keyed.plan_wire.whole_object_bytes,
+                keyed.plan_wire.bridged_bytes,
+            ),
+            (tail, 1, 0, 0),
+            "{label}: every plan byte is a tail-section byte"
+        );
+        let (planned, _dirs, _stats, footer, whole) = keyed.plan.expect("relevant");
+        assert!(footer.is_some() && whole.is_none(), "{label}");
+        assert_eq!(planned, survivors, "{label}: the reader's survivors");
+    }
+}
+
 /// [`ravel_query::CarriedPlanSections`] is bound to the object and tenant its
 /// plan read fetched: a subset open handed them for another object or tenant
 /// is refused before it places a byte.

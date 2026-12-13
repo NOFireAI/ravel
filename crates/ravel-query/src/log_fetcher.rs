@@ -7434,10 +7434,11 @@ impl BlockRangeFetcher {
             _ if matches!(keys, PlanKeys::Unrestricted) => None,
             Some(KeyProbe::Absent) => return Ok(KeyedPlanRead::Absent { fetch: stats }),
             Some(KeyProbe::Present(blocks)) if plan_present => Some(blocks),
-            // A probe that pruned nothing leaves a tail-decided query
-            // (ADR-5009 decision 1, 2026-12-13 amendment) to the plan below,
-            // with no key restriction, rather than the whole-object fallback.
-            Some(KeyProbe::Declined) if tail_plan => None,
+            // A probe that pruned nothing (no KEY_IDX section, or every arm
+            // declined) leaves a tail-decided query (ADR-5009 decision 1,
+            // 2026-12-13 amendment) to the plan below, with no key
+            // restriction, rather than the whole-object fallback.
+            Some(KeyProbe::Declined) | None if tail_plan => None,
             Some(KeyProbe::Present(_) | KeyProbe::Declined) | None => {
                 return Ok(KeyedPlanRead::Unkeyed {
                     primed: PrimedProbe {
