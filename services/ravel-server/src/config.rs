@@ -10026,6 +10026,9 @@ impl Cli {
             )),
             late_commit_fence: self.maintenance.late_commit_fence.mode(),
             emit_declared_stat_aggregates: self.emit_declared_stat_aggregates,
+            // Each compaction unit whose merge started logs its own store
+            // requests, wire bytes and request latency by phase (issue #3853).
+            unit_request_report: true,
             ..ravel_maintain::CompactorConfig::default()
         };
         let memory_target = self.resolve_l1_part_memory_target(

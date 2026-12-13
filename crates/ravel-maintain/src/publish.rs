@@ -16,7 +16,9 @@ use crate::clock::Clock;
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::read::InputRecord;
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_metadata, note_put};
+use crate::request_ledger::{
+    RequestLedger, RequestPhase, note_get, note_metadata, note_put, request_timer,
+};
 
 /// What publishing did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,8 +353,9 @@ async fn publish_compaction_record(
     // the request it spent exactly like the winning arm.
     let payload_len = payload.len() as u64;
     crate::compat_policy::before_put(config.compat_run.as_ref(), store).await?;
+    let timer = request_timer(ledger);
     let put = store.put(&record_key, payload.clone(), opts).await;
-    note_put(ledger, RequestPhase::Publish, payload_len);
+    note_put(ledger, RequestPhase::Publish, timer, payload_len);
     match put {
         Ok(_) => {
             ravel_invariant::inv_reachable!(
@@ -403,8 +406,9 @@ async fn verify_already_existed_parts(
     ledger: Option<&RequestLedger>,
 ) -> Result<()> {
     for part in parts.iter().filter(|p| p.put_already_existed) {
+        let timer = request_timer(ledger);
         let head = store.head(&part.key).await;
-        note_metadata(ledger, RequestPhase::Publish);
+        note_metadata(ledger, RequestPhase::Publish, timer);
         match head {
             Ok(_) => {}
             Err(StoreError::NotFound) => {
@@ -458,8 +462,9 @@ async fn assert_record_is_ours(
     let _ = &details;
     ravel_invariant::inv_always_if_known!(
         {
+            let timer = request_timer(ledger);
             let after = store.get(record_key, GetRange::Full).await;
-            note_get(ledger, RequestPhase::Publish, &after);
+            note_get(ledger, RequestPhase::Publish, timer, &after);
             match after {
                 Ok(got) => Some(got.data == *our_payload),
                 Err(_) => None,
@@ -524,8 +529,9 @@ async fn resolve_already_exists(
     ledger: Option<&RequestLedger>,
     config: &CompactorConfig,
 ) -> Result<PublishOutcome> {
+    let timer = request_timer(ledger);
     let existing = store.get(record_key, GetRange::Full).await;
-    note_get(ledger, RequestPhase::Publish, &existing);
+    note_get(ledger, RequestPhase::Publish, timer, &existing);
     let existing = existing?;
     if ravel_invariant::inv_mutant!("catalog/compaction-loser-overwrites") {
         store
@@ -560,8 +566,9 @@ async fn resolve_already_exists(
     // replaced, and a failed read cannot tell.
     ravel_invariant::inv_always!(
         existing.data == *our_payload || {
+            let timer = request_timer(ledger);
             let after = store.get(record_key, GetRange::Full).await;
-            note_get(ledger, RequestPhase::Publish, &after);
+            note_get(ledger, RequestPhase::Publish, timer, &after);
             match after {
                 Ok(after) => after.data == existing.data,
                 Err(_) => true,
@@ -610,8 +617,9 @@ async fn assert_loser_resolution(
         );
         ravel_invariant::inv_always_if_known!(
             {
+                let timer = request_timer(ledger);
                 let after = store.head(record_key).await;
-                note_metadata(ledger, RequestPhase::Publish);
+                note_metadata(ledger, RequestPhase::Publish, timer);
                 match after {
                     Ok(after) => Some(after.version == existing.version),
                     Err(_) => None,
@@ -653,8 +661,9 @@ async fn resolve_against_winner(
     let mut absent: Vec<String> = Vec::new();
     for part in &winner.parts {
         let part_key = keys::reconstruct_l1_part_key(&winner, part)?;
+        let timer = request_timer(ledger);
         let head = store.head(&part_key).await;
-        note_metadata(ledger, RequestPhase::Publish);
+        note_metadata(ledger, RequestPhase::Publish, timer);
         if matches!(head, Err(StoreError::NotFound)) {
             absent.push(part_key.clone());
         }

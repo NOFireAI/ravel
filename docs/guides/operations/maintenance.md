@@ -1247,6 +1247,54 @@ call and it took the two-level merge. Otherwise the ten window lines print
   inside the publish window`: the merges ran one after another. Run
   `compact-bucket`, or narrow `compact-tenant` to one bucket, for the split.
 
+**Store cost per unit.** A compaction run also logs what it cost in object
+storage, as two `INFO` lines written when the run ends. Both carry `bucket`
+(the bucket's commit prefix, the value on the `compaction merge started` and
+`compaction merge ended` lines), `signal`, `shard`, `ingest_hour_bucket` and
+`outcome` (`ok` or `err`):
+
+- `compaction store requests by phase` has each phase's `<phase>_requests`,
+  the wire bytes the phase moved where the compactor sees them
+  (`<phase>_wire_bytes_received`, `<phase>_wire_bytes_sent`), the totals and
+  the merge's counters.
+- `compaction store request latency by phase` has each phase's
+  `<phase>_timed_requests`, `<phase>_latency_ns_sum` and
+  `<phase>_latency_ns_max`.
+
+| Phase | Requests it counts |
+|---|---|
+| `list` | Listing pages of the bucket. |
+| `record_read` | GETs of the input commit records. |
+| `catalog_read` | Footer and directory reads of each input. |
+| `block_read` | Page and block reads during the merge. |
+| `part_put` | PUTs of the L1 segments, retries included. |
+| `publish` | The compaction record's PUT, and the HEADs and GETs of the publish protocol. |
+| `coordinate` | The advisory claim's requests, such as its acquisition, renewals and completion. |
+| `floor_read` | The format-floor read of the provisioning record. |
+
+`ravel-server` logs the two lines for every unit whose merge started, once,
+when the unit ends, whatever the merge returned. A visit that stops before
+the merge starts logs neither, for example at a bucket that is already
+compacted. A merge whose task is dropped mid-run logs neither as well; its
+`compaction merge ended` line says `outcome=dropped`. Each unit counts into a
+ledger of its own, so the figures of units that run at the same time are not
+pooled. `compact-tenant` logs the two lines for every bucket it visits, on
+every outcome, and `compact-bucket` does when `--scratch-dir` is set.
+
+A latency figure is a call-site duration in nanoseconds: from the compactor
+issuing the request to the compactor seeing its result. That includes any
+time the request waited inside the process without being polled, and
+everything the store client does under one call. It is not the store's own
+latency, which is `ravel_store_latency_seconds` on `/metrics`: that histogram
+is timed around the store call and is split by operation for the whole
+process, not by unit or phase. Every request a phase counts is timed, so
+`<phase>_timed_requests` equals `<phase>_requests`, and
+`<phase>_latency_ns_sum` divided by it is the mean. A phase that issues
+requests concurrently can report a sum above the unit's wall time. A claim
+call issues up to three requests and is timed as one span, so
+`coordinate_latency_ns_max` is the longest claim call, not the longest
+single request.
+
 ### L1 segment size
 
 Two targets decide where the compactor closes one L1 segment and starts the

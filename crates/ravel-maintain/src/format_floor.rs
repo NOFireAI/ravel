@@ -22,7 +22,7 @@ use crate::bucket::Bucket;
 use crate::compat_policy::{CompatRun, part_write_version};
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
 
 /// Check the floor before a `run` (named in the log line) writes into
 /// `bucket`, with `config`'s policy; a no-op when none is installed. `compat`
@@ -110,8 +110,9 @@ async fn read_floor(
     family: FormatFamily,
 ) -> Result<Option<u32>> {
     let key = provisioning_key(&bucket.tenant_hash, bucket.signal);
+    let timer = request_timer(ledger);
     let got = store.get(&key, GetRange::Full).await;
-    note_get(ledger, RequestPhase::FloorRead, &got);
+    note_get(ledger, RequestPhase::FloorRead, timer, &got);
     match got {
         Ok(outcome) => {
             let record = sysproto::ProvisioningRecord::decode(outcome.data.as_ref())

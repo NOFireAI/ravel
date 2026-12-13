@@ -48,7 +48,7 @@ use ravel_types::{LabelSet, SeriesId, Signal};
 use crate::bucket::Bucket;
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_metadata};
+use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_metadata, request_timer};
 use ravel_cpu_gate::ReadSite;
 
 /// Persistent section-kind numbers (docs/segment-format.md); not re-exported
@@ -260,8 +260,9 @@ async fn list_all_counted(
         MAX_LIST_PAGES,
         |_start_after, page_token| async move {
             // Recorded before the error check: a failed page was still spent.
+            let timer = request_timer(ledger);
             let page = store.list(prefix, page_token).await;
-            note_metadata(ledger, RequestPhase::List);
+            note_metadata(ledger, RequestPhase::List, timer);
             Ok(page?)
         },
         |meta: ObjectMeta| -> Result<DrainStep> {
@@ -349,8 +350,9 @@ async fn load_one_input(
     key: &str,
     ledger: Option<&RequestLedger>,
 ) -> Result<InputRecord> {
+    let timer = request_timer(ledger);
     let got = store.get(key, GetRange::Full).await;
-    note_get(ledger, RequestPhase::RecordRead, &got);
+    note_get(ledger, RequestPhase::RecordRead, timer, &got);
     let got = got?;
     let record = record::decode(&got.data)?;
     // The record's key must reconstruct to the key we listed it at.
@@ -595,19 +597,21 @@ pub async fn load_catalog_from_object(
     let ledger = config.request_ledger.as_ref();
 
     // Locate the footer from a suffix probe.
+    let timer = request_timer(ledger);
     let probe = store
         .get(&object_key, GetRange::Suffix(config.footer_probe_bytes))
         .await;
-    note_get(ledger, RequestPhase::CatalogRead, &probe);
+    note_get(ledger, RequestPhase::CatalogRead, timer, &probe);
     let probe = probe?;
     let total = probe.total_size;
     let loc = match open_from_suffix(&probe.data, total, limits)? {
         FooterOutcome::Ready(loc) => loc,
         FooterOutcome::NeedRange { offset, len } => {
+            let timer = request_timer(ledger);
             let tail = store
                 .get(&object_key, GetRange::Range(offset, offset + len))
                 .await;
-            note_get(ledger, RequestPhase::CatalogRead, &tail);
+            note_get(ledger, RequestPhase::CatalogRead, timer, &tail);
             let tail = tail?;
             match open_from_suffix(&tail.data, total, limits)? {
                 FooterOutcome::Ready(loc) => loc,
@@ -632,8 +636,9 @@ pub async fn load_catalog_from_object(
         // routine input shape, not a rare one; the whole-object GET is the
         // stated cost of the sparse catalog decode, not evidence of a corner
         // case.
+        let timer = request_timer(ledger);
         let whole = store.get(&object_key, GetRange::Full).await;
-        note_get(ledger, RequestPhase::CatalogRead, &whole);
+        note_get(ledger, RequestPhase::CatalogRead, timer, &whole);
         CatalogSections::Sparse(whole?.data)
     } else {
         CatalogSections::Dense {
@@ -872,13 +877,14 @@ async fn get_section(
         .ok_or(StoreError::Corrupted(format!(
             "missing section kind {kind}"
         )))?;
+    let timer = request_timer(ledger);
     let got = store
         .get(
             key,
             GetRange::Range(section.offset, section.offset + section.len),
         )
         .await;
-    note_get(ledger, RequestPhase::CatalogRead, &got);
+    note_get(ledger, RequestPhase::CatalogRead, timer, &got);
     Ok(got?.data)
 }
 

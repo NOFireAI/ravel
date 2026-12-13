@@ -2651,14 +2651,27 @@ pub struct CompactorConfig {
     pub read_gate: MaintainReadGate,
     /// Optional test-injectable ledger of the run's store requests and wire
     /// bytes, split by the phase that issued them (ADR-0996 task 996-8).
-    /// `None` in production (every hook is skipped); a test or an operator
-    /// build installs one and reads [`RequestLedger::report`] after the run.
+    /// `None` in `ravel-server`; a test or `ravel-cli` installs one and reads
+    /// [`RequestLedger::report`] after the run. With none installed a
+    /// compaction run counts into a ledger it makes for itself
+    /// ([`Self::unit_request_report`]), and every other entry point skips
+    /// every hook.
     /// Counters only: no fetch decision, coalescing choice, or budget anywhere
     /// in this crate reads a ledger figure (see [`crate::request_ledger`]).
     /// Carried in the config like every other merge knob, so
     /// `..CompactorConfig::default()` call sites are unaffected. Default
     /// `None`.
     pub request_ledger: Option<RequestLedger>,
+    /// Whether a compaction run with no [`Self::request_ledger`] installed
+    /// logs its own request report: the two lines
+    /// `compaction store requests by phase` and
+    /// `compaction store request latency by phase`, read from the ledger
+    /// [`crate::compact_bucket`] and [`crate::compact_bucket_claimed`] make
+    /// for each run. When set, a run whose merge started logs them once at
+    /// its end, whatever the merge returned, and a visit that stops at a gate
+    /// logs nothing. A run with an installed ledger reports on every outcome
+    /// whatever this says. `ravel-server` sets it. Default `false`.
+    pub unit_request_report: bool,
     /// The format-floor policy a compaction, erasure rewrite or migration
     /// checks its output version against before it builds or PUTs anything
     /// (ADR-1746 decisions 4 and 5): refuse below the bucket's recorded floor,
@@ -2809,6 +2822,7 @@ impl Default for CompactorConfig {
             dry_run: false,
             merge_memory_tracker: None,
             request_ledger: None,
+            unit_request_report: false,
             format_floor: None,
             read_gate: MaintainReadGate::default(),
             interior_reverify_ns: DEFAULT_INTERIOR_REVERIFY_NS,

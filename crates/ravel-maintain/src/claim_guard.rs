@@ -117,6 +117,8 @@
 //! request, and says so where it is counted ([`ClaimGuard::acquire`]'s
 //! `Vanished` arm).
 //!
+//! [`RequestPhase::Coordinate`]: crate::request_ledger::RequestPhase::Coordinate
+//!
 //! # A lost claim is not a store error
 //!
 //! A CAS that comes back `PreconditionFailed` means the claim was stolen, and
@@ -160,7 +162,7 @@ use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::{ClaimParticipant, CompactorConfig, Coordination};
 use crate::error::{MaintainError, Result};
-use crate::request_ledger::{RequestLedger, RequestPhase};
+use crate::request_ledger::{RequestLedger, RequestTimer, note_coordinate, request_timer};
 
 /// One of the quiescent points a claimed run may be cancelled at (ADR-1029
 /// decision 3). Ordered as the pipeline reaches them. Decision 3's first
@@ -449,7 +451,8 @@ impl ClaimGuard {
     }
 
     /// Store requests this run's claim protocol has issued so far. The same
-    /// events land in [`RequestPhase::Coordinate`] when a ledger is installed.
+    /// events land in [`crate::request_ledger::RequestPhase::Coordinate`] when
+    /// a ledger is installed.
     pub async fn requests(&self) -> u32 {
         self.inner.state.lock().await.requests
     }
@@ -480,6 +483,7 @@ impl ClaimGuard {
             if attempt > 0 {
                 self.wait_jitter().await;
             }
+            let timer = request_timer(inner.ledger.as_ref());
             let outcome = claim::acquire(store, &inner.identity, &inner.owner, &inner.cfg).await?;
             match outcome {
                 Acquisition::Acquired {
@@ -489,7 +493,7 @@ impl ClaimGuard {
                     ..
                 } => {
                     // The uncontended path is exactly one PUT and no reads.
-                    self.note_requests(1).await;
+                    self.note_requests(1, timer).await;
                     let now_ns = inner.clock.now_ns();
                     let mut state = inner.state.lock().await;
                     state.held = Some(Held {
@@ -503,7 +507,7 @@ impl ClaimGuard {
                 Acquisition::Held { observed } => {
                     // The contention path is the rejected PUT plus exactly one
                     // GET and one `head()`.
-                    self.note_requests(3).await;
+                    self.note_requests(3, timer).await;
                     return self.contend(store, observed).await;
                 }
                 Acquisition::Vanished { .. } => {
@@ -512,7 +516,7 @@ impl ClaimGuard {
                     // succeeded, and which of the two 404ed is not visible at
                     // this seam, so a claim that vanishes between them counts
                     // one request short here.
-                    self.note_requests(2).await;
+                    self.note_requests(2, timer).await;
                     if attempt == 1 {
                         let now_ms = self.now_unix_ms();
                         return Ok(Acquire::Skipped(ClaimSkip {
@@ -654,6 +658,7 @@ impl ClaimGuard {
             // after the claim was taken, or a completed run). No contention
             // with another process, so no jitter wait, and no requirement
             // that it be expired.
+            let timer = request_timer(inner.ledger.as_ref());
             let reclaimed = match claim::reclaim(store, &observed, &inner.owner, &inner.cfg).await {
                 // Deleted between the observation and the CAS: the S3
                 // adapter's spelling of a lost race, as for `steal` below.
@@ -666,7 +671,7 @@ impl ClaimGuard {
                     version,
                     payload,
                 } => {
-                    self.note_requests(1).await;
+                    self.note_requests(1, timer).await;
                     let now_ns = inner.clock.now_ns();
                     let mut state = inner.state.lock().await;
                     state.held = Some(Held {
@@ -680,7 +685,7 @@ impl ClaimGuard {
                     Ok(Acquire::Acquired)
                 }
                 Reclaim::Lost => {
-                    self.note_requests(1).await;
+                    self.note_requests(1, timer).await;
                     Ok(skip(ClaimSkipReason::StealLost))
                 }
                 Reclaim::Refused => Err(MaintainError::Invariant(
@@ -712,6 +717,7 @@ impl ClaimGuard {
             self.wait_jitter().await;
         }
         let now_ms = self.now_unix_ms();
+        let timer = request_timer(inner.ledger.as_ref());
         let stolen = match claim::steal(store, &observed, &inner.owner, &inner.cfg, now_ms).await {
             // The claim object was deleted between the observation and the
             // steal's CAS: the S3 adapter's spelling of the lost race a
@@ -725,7 +731,7 @@ impl ClaimGuard {
                 version,
                 payload,
             } => {
-                self.note_requests(1).await;
+                self.note_requests(1, timer).await;
                 let now_ns = inner.clock.now_ns();
                 let mut state = inner.state.lock().await;
                 state.held = Some(Held {
@@ -738,7 +744,7 @@ impl ClaimGuard {
                 Ok(Acquire::Acquired)
             }
             Steal::Lost => {
-                self.note_requests(1).await;
+                self.note_requests(1, timer).await;
                 Ok(skip(ClaimSkipReason::StealLost))
             }
             // Refused locally: no store request was issued at all.
@@ -781,11 +787,10 @@ impl ClaimGuard {
         let (key, version, payload) =
             (held.key.clone(), held.version.clone(), held.payload.clone());
 
+        let timer = request_timer(inner.ledger.as_ref());
         let renewal = claim::renew(store, &key, &version, &payload, now_ns).await;
+        note_coordinate(inner.ledger.as_ref(), 1, timer);
         state.requests = state.requests.saturating_add(1);
-        if let Some(ledger) = inner.ledger.as_ref() {
-            ledger.record_metadata(RequestPhase::Coordinate);
-        }
         match renewal {
             Ok(Renewal::Renewed { version, payload }) => {
                 state.held = Some(Held {
@@ -842,11 +847,10 @@ impl ClaimGuard {
         };
         let (key, version, payload) =
             (held.key.clone(), held.version.clone(), held.payload.clone());
+        let timer = request_timer(inner.ledger.as_ref());
         let marked = claim::mark_completed(store, &key, &version, &payload, now_ns).await;
+        note_coordinate(inner.ledger.as_ref(), 1, timer);
         state.requests = state.requests.saturating_add(1);
-        if let Some(ledger) = inner.ledger.as_ref() {
-            ledger.record_metadata(RequestPhase::Coordinate);
-        }
         match marked {
             Ok(Completion::Marked { version, payload }) => {
                 state.held = Some(Held {
@@ -878,14 +882,14 @@ impl ClaimGuard {
     /// [`ravel_fleet::claim`] and never cross this seam, so the coordinate
     /// phase's two byte figures stay zero, exactly as they do for a phase that
     /// only issues LIST or HEAD.
-    async fn note_requests(&self, n: u32) {
+    ///
+    /// `timer` was started before the one `ravel_fleet::claim` call that
+    /// issued all `n`, and its span is recorded before the state lock is
+    /// awaited, so the wait for the lock is not in it.
+    async fn note_requests(&self, n: u32, timer: RequestTimer) {
+        note_coordinate(self.inner.ledger.as_ref(), n, timer);
         let mut state = self.inner.state.lock().await;
         state.requests = state.requests.saturating_add(n);
-        if let Some(ledger) = self.inner.ledger.as_ref() {
-            for _ in 0..n {
-                ledger.record_metadata(RequestPhase::Coordinate);
-            }
-        }
     }
 }
 

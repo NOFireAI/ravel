@@ -54,6 +54,31 @@
 //! with an attempts source, `calls <= attempts`, and the difference is retry
 //! overhead this ledger does not see.
 //!
+//! # Request latency
+//!
+//! Beside its count, a phase keeps three latency figures for the requests its
+//! call sites timed: how many, the sum of their durations and the longest
+//! one, in nanoseconds ([`PhaseLatency`], read through
+//! [`RequestLedger::latency_report`]). They are a separate report, not fields
+//! of [`RunRequestReport`].
+//!
+//! A duration is a CALL-SITE duration on [`tokio::time::Instant`]: from the
+//! call site issuing the request to the call site observing its result. It
+//! includes time the request's future was not polled and everything below the
+//! [`ObjectStoreBackend`] seam. It is not the store's own latency:
+//! `ravel_object_store::instrument::StoreMetrics::get_latency` times a GET
+//! around the store call itself.
+//!
+//! The clock is read by [`request_timer`], and only when a ledger is
+//! installed. A request recorded through [`RequestLedger::record_get`],
+//! [`RequestLedger::record_put`] or [`RequestLedger::record_metadata`]
+//! directly is counted and not timed.
+//!
+//! The claim protocol issues its requests inside `ravel_fleet::claim`, up to
+//! three per call, so [`RequestPhase::Coordinate`] times a claim call as one
+//! span: the span is added once to the sum, every request it issued is counted
+//! as timed, and the maximum takes the whole span.
+//!
 //! # Run scope
 //!
 //! One ledger per concurrent run, like the memory tracker. The run's outermost
@@ -310,11 +335,69 @@ impl RunRequestReport {
     }
 }
 
+/// One phase's latency figures: call-site durations of the requests that were
+/// timed, in nanoseconds on [`tokio::time::Instant`]. See the
+/// [module docs](self#request-latency) for what a duration spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhaseLatency {
+    /// Requests of this phase that were timed. A request recorded without a
+    /// started timer is in [`PhaseRequests::requests`] and not here.
+    pub timed_requests: u64,
+    /// The sum of the timed durations, in nanoseconds.
+    pub latency_ns_sum: u64,
+    /// The longest timed duration, in nanoseconds. For
+    /// [`RequestPhase::Coordinate`] it is the longest claim call, which can
+    /// span up to three requests.
+    pub latency_ns_max: u64,
+}
+
+/// One compaction run's request latency split by phase. Read from a
+/// [`RequestLedger`] via [`RequestLedger::latency_report`]; cleared with the
+/// run's counters, and not kept in a ledger's run history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunLatencyReport {
+    /// Bucket listing ([`RequestPhase::List`]).
+    pub list: PhaseLatency,
+    /// Input commit-record reads ([`RequestPhase::RecordRead`]).
+    pub record_read: PhaseLatency,
+    /// Per-input catalog reads ([`RequestPhase::CatalogRead`]).
+    pub catalog_read: PhaseLatency,
+    /// Merge page/block reads ([`RequestPhase::BlockRead`]).
+    pub block_read: PhaseLatency,
+    /// L1 part PUT attempts ([`RequestPhase::PartPut`]).
+    pub part_put: PhaseLatency,
+    /// The publish protocol ([`RequestPhase::Publish`]).
+    pub publish: PhaseLatency,
+    /// The advisory claim protocol ([`RequestPhase::Coordinate`]).
+    pub coordinate: PhaseLatency,
+    /// The format-floor read ([`RequestPhase::FloorRead`]).
+    pub floor_read: PhaseLatency,
+}
+
+impl RunLatencyReport {
+    /// One phase's figures.
+    pub fn phase(&self, phase: RequestPhase) -> PhaseLatency {
+        match phase {
+            RequestPhase::List => self.list,
+            RequestPhase::RecordRead => self.record_read,
+            RequestPhase::CatalogRead => self.catalog_read,
+            RequestPhase::BlockRead => self.block_read,
+            RequestPhase::PartPut => self.part_put,
+            RequestPhase::Publish => self.publish,
+            RequestPhase::Coordinate => self.coordinate,
+            RequestPhase::FloorRead => self.floor_read,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct PhaseCounters {
     requests: AtomicU64,
     wire_bytes_received: AtomicU64,
     wire_bytes_sent: AtomicU64,
+    timed_requests: AtomicU64,
+    latency_ns_sum: AtomicU64,
+    latency_ns_max: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -365,9 +448,11 @@ struct RunHistory {
 /// `ravel-cli maintain compact-tenant` installs one per bucket, and
 /// `compact-bucket` one when `--scratch-dir` is set, which surfaces
 /// [`Self::report`] to an operator through the `tracing::info!` request
-/// report the run's outermost driver emits; otherwise
-/// [`crate::config::CompactorConfig::request_ledger`] is `None` and every hook
-/// is a single `Option` check.
+/// report the run's outermost driver emits. With
+/// [`crate::config::CompactorConfig::request_ledger`] `None`, a compaction
+/// run counts into a ledger it makes for itself
+/// ([`crate::config::CompactorConfig::unit_request_report`]), and outside a
+/// compaction run every hook is a single `Option` check.
 #[derive(Clone, Debug, Default)]
 pub struct RequestLedger {
     inner: Arc<RequestLedgerInner>,
@@ -451,6 +536,52 @@ impl RequestLedger {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Account the span `timer` has measured since [`request_timer`] started
+    /// it as the latency of `requests` requests `phase` issued: one count per
+    /// request, the span once in the sum, and the span against the maximum.
+    /// A timer started with no ledger installed never read the clock and
+    /// records nothing.
+    pub(crate) fn record_latency(&self, phase: RequestPhase, requests: u64, timer: RequestTimer) {
+        let Some(started) = timer.started else {
+            return;
+        };
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let counters = &self.inner.phases[phase.index()];
+        counters
+            .timed_requests
+            .fetch_add(requests, Ordering::Relaxed);
+        counters
+            .latency_ns_sum
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        counters
+            .latency_ns_max
+            .fetch_max(elapsed_ns, Ordering::Relaxed);
+    }
+
+    /// The run's request latency by phase. See [`RunLatencyReport`] and the
+    /// [module docs](self#request-latency): call-site durations, not the
+    /// store's own latency.
+    pub fn latency_report(&self) -> RunLatencyReport {
+        let read = |phase: RequestPhase| {
+            let counters = &self.inner.phases[phase.index()];
+            PhaseLatency {
+                timed_requests: counters.timed_requests.load(Ordering::Relaxed),
+                latency_ns_sum: counters.latency_ns_sum.load(Ordering::Relaxed),
+                latency_ns_max: counters.latency_ns_max.load(Ordering::Relaxed),
+            }
+        };
+        RunLatencyReport {
+            list: read(RequestPhase::List),
+            record_read: read(RequestPhase::RecordRead),
+            catalog_read: read(RequestPhase::CatalogRead),
+            block_read: read(RequestPhase::BlockRead),
+            part_put: read(RequestPhase::PartPut),
+            publish: read(RequestPhase::Publish),
+            coordinate: read(RequestPhase::Coordinate),
+            floor_read: read(RequestPhase::FloorRead),
+        }
+    }
+
     /// Open a run's scope: clear every phase counter and mark a run in
     /// progress. Called by the run's outermost driver
     /// ([`crate::compact::compact_bucket`],
@@ -493,6 +624,9 @@ impl RequestLedger {
             counters.requests.store(0, Ordering::Relaxed);
             counters.wire_bytes_received.store(0, Ordering::Relaxed);
             counters.wire_bytes_sent.store(0, Ordering::Relaxed);
+            counters.timed_requests.store(0, Ordering::Relaxed);
+            counters.latency_ns_sum.store(0, Ordering::Relaxed);
+            counters.latency_ns_max.store(0, Ordering::Relaxed);
         }
         self.inner.part_put_retries.store(0, Ordering::Relaxed);
         self.inner.merge_passes.store(0, Ordering::Relaxed);
@@ -739,24 +873,55 @@ impl Drop for RunScopeGuard<'_> {
     }
 }
 
+/// When a call site issued a store request, for the latency a `note_*` hook
+/// records once the result is in. Holds no reading when no ledger was
+/// installed at [`request_timer`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestTimer {
+    started: Option<tokio::time::Instant>,
+}
+
+/// Start timing a store request the caller is about to issue. Reads the clock
+/// only when `ledger` is installed; with none it is an `Option` check.
+///
+/// The duration the matching `note_*` call records is a call-site duration:
+/// from this call to that one, which a call site places directly around the
+/// request. It includes time the request's future was not polled. The store's
+/// own GET latency is `ravel_object_store::instrument::StoreMetrics::get_latency`.
+pub(crate) fn request_timer(ledger: Option<&RequestLedger>) -> RequestTimer {
+    RequestTimer {
+        started: ledger.map(|_| tokio::time::Instant::now()),
+    }
+}
+
 /// Record one GET into `ledger` if one is installed, whether or not it
 /// succeeded: a failed GET still spent the request, and carried no payload
-/// back. Takes the result by reference so a call site keeps its `?`.
+/// back. Takes the result by reference so a call site keeps its `?`. `timer`
+/// is the [`request_timer`] started before the GET was issued.
 pub(crate) fn note_get(
     ledger: Option<&RequestLedger>,
     phase: RequestPhase,
+    timer: RequestTimer,
     result: &std::result::Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError>,
 ) {
     if let Some(l) = ledger {
+        l.record_latency(phase, 1, timer);
         l.record_get(phase, result.as_ref().map_or(0, |g| g.data.len() as u64));
     }
 }
 
 /// Record one PUT of `payload_len` bytes into `ledger` if one is installed.
 /// Called on every outcome: a rejected write (`AlreadyExists`, a failed
-/// precondition) still sent the body.
-pub(crate) fn note_put(ledger: Option<&RequestLedger>, phase: RequestPhase, payload_len: u64) {
+/// precondition) still sent the body. `timer` is the [`request_timer`]
+/// started before the PUT was issued.
+pub(crate) fn note_put(
+    ledger: Option<&RequestLedger>,
+    phase: RequestPhase,
+    timer: RequestTimer,
+    payload_len: u64,
+) {
     if let Some(l) = ledger {
+        l.record_latency(phase, 1, timer);
         l.record_put(phase, payload_len);
     }
 }
@@ -769,9 +934,27 @@ pub(crate) fn note_part_put_retry(ledger: Option<&RequestLedger>) {
 }
 
 /// Record one HEAD, or one listing page, into `ledger` if one is installed.
-pub(crate) fn note_metadata(ledger: Option<&RequestLedger>, phase: RequestPhase) {
+/// `timer` is the [`request_timer`] started before the request was issued.
+pub(crate) fn note_metadata(
+    ledger: Option<&RequestLedger>,
+    phase: RequestPhase,
+    timer: RequestTimer,
+) {
     if let Some(l) = ledger {
+        l.record_latency(phase, 1, timer);
         l.record_metadata(phase);
+    }
+}
+
+/// Record `requests` requests of the claim protocol into `ledger` if one is
+/// installed, all issued by one `ravel_fleet::claim` call that `timer` spans
+/// (see the [module docs](self#request-latency)).
+pub(crate) fn note_coordinate(ledger: Option<&RequestLedger>, requests: u32, timer: RequestTimer) {
+    if let Some(l) = ledger {
+        l.record_latency(RequestPhase::Coordinate, u64::from(requests), timer);
+        for _ in 0..requests {
+            l.record_metadata(RequestPhase::Coordinate);
+        }
     }
 }
 
@@ -967,6 +1150,157 @@ mod tests {
         ledger.reset_for_run();
         assert_eq!(ledger.run_history(), vec![before_any_run]);
         assert_eq!(before_any_run.scatter_rows, 120_000);
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Issue one request of `phase` that takes `ms` on the paused clock: the
+    /// timer is started, the clock moves, and the hook for `kind` records it.
+    async fn timed_request(ledger: &RequestLedger, phase: RequestPhase, kind: &str, ms: u64) {
+        let timer = request_timer(Some(ledger));
+        tokio::time::advance(std::time::Duration::from_millis(ms)).await;
+        match kind {
+            "get" => note_get(
+                Some(ledger),
+                phase,
+                timer,
+                &Err(ravel_object_store::StoreError::NotFound),
+            ),
+            "put" => note_put(Some(ledger), phase, timer, 10),
+            _ => note_metadata(Some(ledger), phase, timer),
+        }
+    }
+
+    /// Three GETs of 5, 20 and 7 ms under `catalog_read`, two PUTs of 11 and
+    /// 3 ms under `part_put`, one 9 ms listing page, and one 30 ms claim call
+    /// that issued three requests.
+    async fn record_timed_run(ledger: &RequestLedger) {
+        for ms in [5, 20, 7] {
+            timed_request(ledger, RequestPhase::CatalogRead, "get", ms).await;
+        }
+        for ms in [11, 3] {
+            timed_request(ledger, RequestPhase::PartPut, "put", ms).await;
+        }
+        timed_request(ledger, RequestPhase::List, "metadata", 9).await;
+        let timer = request_timer(Some(ledger));
+        tokio::time::advance(std::time::Duration::from_millis(30)).await;
+        note_coordinate(Some(ledger), 3, timer);
+    }
+
+    fn latency(timed_requests: u64, sum_ms: u64, max_ms: u64) -> PhaseLatency {
+        PhaseLatency {
+            timed_requests,
+            latency_ns_sum: sum_ms * MS,
+            latency_ns_max: max_ms * MS,
+        }
+    }
+
+    /// Each phase keeps its own count, sum and maximum of the timed
+    /// durations, a phase that issued nothing stays at zero, and every timed
+    /// request is also a counted one.
+    ///
+    /// Fails against a `request_timer` that never reads the clock
+    /// (`started: None`): every figure reads zero.
+    #[tokio::test(start_paused = true)]
+    async fn latency_is_counted_summed_and_maxed_per_phase() {
+        let ledger = RequestLedger::new();
+        ledger.reset_for_run();
+        record_timed_run(&ledger).await;
+
+        let report = ledger.latency_report();
+        assert_eq!(
+            report,
+            RunLatencyReport {
+                list: latency(1, 9, 9),
+                catalog_read: latency(3, 32, 20),
+                part_put: latency(2, 14, 11),
+                coordinate: latency(3, 30, 30),
+                ..RunLatencyReport::default()
+            },
+            "count, sum and max per phase"
+        );
+        let requests = ledger.report();
+        for phase in RequestPhase::ALL {
+            assert_eq!(
+                report.phase(phase).timed_requests,
+                requests.phase(phase).requests,
+                "{}: every request went through a timer",
+                phase.name()
+            );
+        }
+    }
+
+    /// Both clear paths zero the latency figures with the counters:
+    /// `reset_for_run`, and a `reset_for_run_unless_open` that opens the
+    /// scope. One that finds the scope open clears nothing.
+    ///
+    /// Fails against a `zero_counters` that leaves the three latency atomics
+    /// alone: the first run's figures are still there after the reset.
+    #[tokio::test(start_paused = true)]
+    async fn both_clear_paths_clear_the_latency() {
+        let ledger = RequestLedger::new();
+        ledger.reset_for_run();
+        record_timed_run(&ledger).await;
+        let first = ledger.latency_report();
+        assert_eq!(first.catalog_read, latency(3, 32, 20));
+
+        ledger.reset_for_run();
+        assert_eq!(
+            ledger.latency_report(),
+            RunLatencyReport::default(),
+            "reset_for_run clears the latency"
+        );
+
+        timed_request(&ledger, RequestPhase::BlockRead, "get", 4).await;
+        assert!(!ledger.reset_for_run_unless_open());
+        assert_eq!(
+            ledger.latency_report().block_read,
+            latency(1, 4, 4),
+            "a nested reset clears nothing"
+        );
+
+        ledger.end_run();
+        assert!(ledger.reset_for_run_unless_open());
+        assert_eq!(
+            ledger.latency_report(),
+            RunLatencyReport::default(),
+            "reset_for_run_unless_open clears the latency when it opens the scope"
+        );
+    }
+
+    /// A request recorded with no started timer is counted and not timed:
+    /// through the `record_*` methods, and through a hook handed a timer that
+    /// was started with no ledger installed. Such a timer holds no clock
+    /// reading.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_recorded_without_a_timer_records_no_latency() {
+        let ledger = RequestLedger::new();
+        ledger.reset_for_run();
+        ledger.record_get(RequestPhase::RecordRead, 100);
+        ledger.record_put(RequestPhase::PartPut, 4_000);
+        ledger.record_metadata(RequestPhase::List);
+
+        let unstarted = request_timer(None);
+        assert!(
+            unstarted.started.is_none(),
+            "no ledger: the clock is not read"
+        );
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        note_metadata(Some(&ledger), RequestPhase::Publish, unstarted);
+        note_coordinate(Some(&ledger), 2, unstarted);
+
+        assert_eq!(ledger.report().total_requests(), 6);
+        assert_eq!(ledger.latency_report(), RunLatencyReport::default());
+
+        // With no ledger installed a hook records nowhere, timer or not.
+        note_put(
+            None,
+            RequestPhase::PartPut,
+            request_timer(Some(&ledger)),
+            10,
+        );
+        assert_eq!(ledger.report().total_requests(), 6);
+        assert_eq!(ledger.latency_report(), RunLatencyReport::default());
     }
 
     /// Clones of one ledger share one history: a run recorded and cleared
