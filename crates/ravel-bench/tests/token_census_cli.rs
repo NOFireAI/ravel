@@ -2,19 +2,28 @@
 //! the stamp names the fixture's shards, fold watermark, pending erasure and
 //! served objects by level; every figure line appears exactly once; live
 //! bytes, rows, blocks and the decision are the served set's; and the report
-//! carries the same stamp and figures.
+//! carries the same stamp and figures. The CPU figures are timings, so the
+//! test asserts only that each is printed once, finite or marked noisy, and
+//! that the decision does not hang on them: the fixture's share is past the
+//! stop bound.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::process::Command;
 
 use ravel_bench::token_census::FIGURES;
 
+const CPU_PER_ROW: [&str; 3] = [
+    "build_cpu_us_per_row_incl_tokenize",
+    "build_cpu_us_per_row",
+    "row_set_cpu_us_per_row",
+];
+
 #[test]
 fn fixture_run_prints_every_figure_once_and_decides() {
     let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("token_census_cli_{}.json", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
-        .args(["--fixture", "--decide", "--repeat", "1"])
+        .args(["--fixture", "--decide", "--repeat", "3"])
         .args(["--term", "ERROR", "--term", "  ", "--term", "ok ok"])
         .arg("--out")
         .arg(&out_path)
@@ -50,6 +59,22 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         assert_eq!(hits.len(), 1, "{name}: {stdout}");
         assert!(!hits[0].ends_with(" missing"), "{name}: {stdout}");
     }
+    for name in CPU_PER_ROW {
+        let prefix = format!("figure {name} ");
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("{name}: {stdout}"));
+        let rest: Vec<&str> = line[prefix.len()..].split(' ').collect();
+        match rest.as_slice() {
+            [v] => {
+                let v: f64 = v.parse().unwrap_or_else(|_| panic!("{line}"));
+                assert!(v.is_finite() && v >= 0.0, "unmarked noise: {line}");
+            }
+            [_, "noisy"] => {}
+            _ => panic!("{line}"),
+        }
+    }
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("figure ")).count(),
         FIGURES.len()
@@ -65,6 +90,11 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         "figure layer_bytes.block_postings 14",
         "figure layer_bytes.counts 17",
         "figure layer_bytes.metadata 161",
+        // The base index pass's own accounting: it builds no row set (2,875
+        // when it does, from the row-set buffer).
+        "figure peak_tracked_bytes 2867",
+        "figure row_set_bytes.df_1 23",
+        "figure row_set_bytes.df_2_16 28",
         // "error" in both blocks of A and in the shard-1 object.
         "query \"ERROR\" token=\"error\" blocks=3 rows=4",
         "query \"  \" tokenizes to nothing; not counted",
@@ -120,6 +150,18 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         .map(|f| f["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, FIGURES);
+    for f in report["figures"].as_array().unwrap() {
+        let name = f["name"].as_str().unwrap();
+        let noisy = f["noisy"].as_bool().unwrap_or_else(|| panic!("{f}"));
+        if CPU_PER_ROW.contains(&name) {
+            let clean = f["value"]
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && v >= 0.0);
+            assert_eq!(noisy, !clean, "{f}");
+        } else {
+            assert!(!noisy, "{f}");
+        }
+    }
     assert_eq!(report["decision"].as_str(), Some(verdict));
     let _ = std::fs::remove_file(&out_path);
 }
