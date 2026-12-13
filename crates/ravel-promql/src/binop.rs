@@ -295,11 +295,14 @@ fn align_histogram_operands<'a>(
     // `copy_to_scale` clones even when it has nothing to convert, so the equal-
     // scale case (every matched pair the corpus carries) borrows instead.
     let rhs = if rhs.scale == scale {
-        Cow::Borrowed(rhs)
+        Ok(Cow::Borrowed(rhs))
     } else {
-        Cow::Owned(rhs.copy_to_scale(scale))
+        rhs.copy_to_scale(scale).map(Cow::Owned)
     };
-    HistogramAlignment::Combine(lhs.copy_to_scale(scale), rhs)
+    match (lhs.copy_to_scale(scale), rhs) {
+        (Ok(lhs), Ok(rhs)) => HistogramAlignment::Combine(lhs, rhs),
+        _ => HistogramAlignment::Incompatible,
+    }
 }
 
 /// The outcome of combining one matched (or scalar-paired) sample: a plain

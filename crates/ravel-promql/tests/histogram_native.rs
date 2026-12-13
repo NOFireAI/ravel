@@ -867,6 +867,38 @@ fn resets_counts_a_schema_increase_but_not_a_schema_decrease() {
 }
 
 #[test]
+fn sum_aligns_exponential_scales_32_apart() {
+    // At scale 20, indices -1 and 0 end at or below 1.0 and indices 1 and 2
+    // start at or above it. At scale -12 bucket 0 ends at 1.0 and bucket 1
+    // starts there, so the fine counts land as 1+2 and 3+4.
+    let src = TestSource::new()
+        .with_histogram_series(
+            &[("__name__", "h"), ("i", "fine")],
+            &[(sec_ns(300), hist_scale(20, -1, &[1.0, 2.0, 3.0, 4.0], 10.0))],
+        )
+        .expect("valid series")
+        .with_histogram_series(
+            &[("__name__", "h"), ("i", "coarse")],
+            &[(sec_ns(300), hist_scale(-12, 0, &[10.0, 20.0], 30.0))],
+        )
+        .expect("valid series");
+    let got = Evaluator::new()
+        .instant(&src, "sum(h)", 5 * 60_000)
+        .expect("evaluates");
+    assert_eq!(got.len(), 1);
+    let h = got[0].histogram.as_ref().expect("histogram element");
+    assert_eq!(h.scale, -12);
+    assert_eq!(
+        h.positive_spans,
+        vec![Span {
+            offset: 0,
+            length: 2
+        }]
+    );
+    assert_eq!(h.positive_buckets, vec![13.0, 27.0]);
+}
+
+#[test]
 fn rate_subtracts_across_a_schema_decrease_end_to_end() {
     // The same decrease pair through `rate`, which reaches `detect_reset` via
     // `histogram_rate`'s compensation loop rather than `irate`'s pairwise

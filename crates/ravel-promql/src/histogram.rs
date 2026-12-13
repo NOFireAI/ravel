@@ -94,6 +94,18 @@ pub struct FloatHistogram {
 /// histograms.
 pub const CUSTOM_BUCKETS_SCALE: i32 = -53;
 
+/// [`FloatHistogram::copy_to_scale`] was asked to convert between an
+/// exponential schema and custom buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "cannot convert a histogram from scale {scale} to {target_scale}: \
+     custom buckets and exponential buckets share no bounds"
+)]
+pub struct IncompatibleSchemaError {
+    pub scale: i32,
+    pub target_scale: i32,
+}
+
 /// One native-histogram sample within a matrix window: its event timestamp
 /// and value. The unit the histogram `rate`/`increase`/`delta` reducers
 /// consume, named to keep those function-pointer signatures readable
@@ -404,7 +416,10 @@ impl FloatHistogram {
                 // equal scales borrow it untouched. Comparing by absolute
                 // bucket index then handles differing span layouts.
                 let prev = if self.scale < prev.scale {
-                    Cow::Owned(prev.copy_to_scale(self.scale))
+                    let Ok(aligned) = prev.copy_to_scale(self.scale) else {
+                        return true;
+                    };
+                    Cow::Owned(aligned)
                 } else {
                     Cow::Borrowed(prev)
                 };
@@ -695,20 +710,33 @@ impl FloatHistogram {
     /// one, Prometheus' `FloatHistogram.CopyToSchema`. Bucket bounds stay a
     /// subset, so quantiles computed after are on coarser buckets exactly as
     /// Prometheus does when a rate window mixes schemas. A no-op when the
-    /// scales already match. Custom-bucket histograms cannot be rescaled and
-    /// are returned unchanged.
-    pub fn copy_to_scale(&self, target_scale: i32) -> FloatHistogram {
-        if target_scale >= self.scale || self.uses_custom_buckets() {
-            return self.clone();
+    /// scales already match.
+    ///
+    /// Custom buckets and exponential ones share no bounds, so a conversion
+    /// between the two in either direction is an [`IncompatibleSchemaError`].
+    pub fn copy_to_scale(
+        &self,
+        target_scale: i32,
+    ) -> Result<FloatHistogram, IncompatibleSchemaError> {
+        if self.uses_custom_buckets() != (target_scale == CUSTOM_BUCKETS_SCALE) {
+            return Err(IncompatibleSchemaError {
+                scale: self.scale,
+                target_scale,
+            });
         }
-        let shift = self.scale - target_scale;
+        if target_scale >= self.scale {
+            return Ok(self.clone());
+        }
+        // Ingest admits any scale above the sentinel, so the gap can exceed the
+        // index width. Any shift from 32 up gives the same 0 or -1.
+        let shift = self.scale.saturating_sub(target_scale).min(63);
         let merge = |map: &BTreeMap<i32, f64>| -> BTreeMap<i32, f64> {
             let mut out: BTreeMap<i32, f64> = BTreeMap::new();
             for (&idx, &count) in map {
                 // Prometheus maps bucket idx at schema s to
                 // ((idx - 1) >> shift) + 1 at the coarser schema, so the
                 // upper bounds of the merged buckets stay a subset.
-                let merged = ((idx - 1) >> shift) + 1;
+                let merged = (((i64::from(idx) - 1) >> shift) + 1) as i32;
                 *out.entry(merged).or_insert(0.0) += count;
             }
             out
@@ -717,7 +745,7 @@ impl FloatHistogram {
         let neg = merge(&self.negative_index_map());
         let (ps, pb) = rebuild_side(&pos);
         let (ns, nb) = rebuild_side(&neg);
-        FloatHistogram {
+        Ok(FloatHistogram {
             counter_reset_hint: self.counter_reset_hint,
             scale: target_scale,
             zero_threshold: self.zero_threshold,
@@ -729,7 +757,7 @@ impl FloatHistogram {
             positive_buckets: pb,
             negative_buckets: nb,
             custom_values: Vec::new(),
-        }
+        })
     }
 }
 
@@ -1078,12 +1106,10 @@ fn fraction_rank(value: f64, h: &FloatHistogram) -> f64 {
 /// Prometheus applies it in `extrapolatedRate` after `histogramRate` returns.
 /// Returns `None` for fewer than two samples (no defined rate), matching the
 /// float path, and also for a window mixing an exponential-schema sample
-/// with a custom-buckets one: the custom-buckets sentinel scale sits far
-/// outside the exponential range, and rescaling an exponential operand
-/// toward it overflows `FloatHistogram::copy_to_scale`'s bucket-index shift
-/// (issue #678). Prometheus does not consider the two comparable at all, so
-/// refusing to combine them is conservative rather than a guessed
-/// approximation of its exact annotation for this window shape (unverified:
+/// with a custom-buckets one, which [`FloatHistogram::copy_to_scale`] cannot
+/// convert between (issue #678). Prometheus does not consider the two
+/// comparable at all, so refusing to combine them is conservative rather than
+/// a guessed approximation of its exact annotation for this window shape (unverified:
 /// the difftest generator cannot emit `custom_values`, so this case has no
 /// oracle-checkable fixture).
 ///
@@ -1128,8 +1154,8 @@ pub fn histogram_rate(samples: &[TimedHistogram], is_counter: bool) -> Option<Fl
         min_scale = min_scale.min(h.scale);
     }
 
-    let mut result = last.copy_to_scale(min_scale);
-    result.sub_assign(&first.copy_to_scale(min_scale));
+    let mut result = last.copy_to_scale(min_scale).ok()?;
+    result.sub_assign(&first.copy_to_scale(min_scale).ok()?);
 
     if is_counter {
         // Reset detection runs on the raw adjacent pair, not on the
@@ -1142,7 +1168,7 @@ pub fn histogram_rate(samples: &[TimedHistogram], is_counter: bool) -> Option<Fl
         let mut prev = first.clone();
         for (_, curr) in &samples[1..] {
             if curr.detect_reset(&prev) {
-                result.add_assign(&prev.copy_to_scale(min_scale));
+                result.add_assign(&prev.copy_to_scale(min_scale).ok()?);
             }
             prev = curr.clone();
         }
@@ -1157,9 +1183,8 @@ pub fn histogram_rate(samples: &[TimedHistogram], is_counter: bool) -> Option<Fl
 /// first member (down-converting each addend to the running schema so the
 /// bounds stay aligned). Returns `None` for an empty group, or for a group
 /// mixing an exponential-schema member with a custom-buckets one -- the same
-/// unrescalable-schema-sentinel overflow [`histogram_rate`] guards against
-/// (issue #678), unverified here for the same reason (no generator support
-/// for `custom_values` fixtures).
+/// unconvertible pair [`histogram_rate`] drops (issue #678), unverified here
+/// for the same reason (no generator support for `custom_values` fixtures).
 ///
 /// That schema-family check is not a bounds check. A group whose members all
 /// use custom buckets passes it whatever boundaries they carry, because they
@@ -1188,9 +1213,9 @@ pub fn sum_histograms<'a>(
         }
         let scale = acc.scale.min(h.scale);
         if scale < acc.scale {
-            acc = acc.copy_to_scale(scale);
+            acc = acc.copy_to_scale(scale).ok()?;
         }
-        acc.add_assign(&h.copy_to_scale(scale));
+        acc.add_assign(&h.copy_to_scale(scale).ok()?);
     }
     acc.counter_reset_hint = ResetHint::Gauge;
     Some(acc)
@@ -1654,10 +1679,49 @@ mod tests {
         // scale 1 -> scale 0 merges pairs. Buckets at scale 1 indices 1,2
         // both fall into scale 0 index 1.
         let h = positive(1, 1, &[3.0, 4.0], 0.0);
-        let coarse = h.copy_to_scale(0);
+        let coarse = h.copy_to_scale(0).expect("both scales are exponential");
         assert_eq!(coarse.scale, 0);
         let map = coarse.positive_index_map();
         assert_eq!(map.get(&1), Some(&7.0));
+    }
+
+    #[test]
+    fn copy_to_scale_refuses_to_cross_custom_and_exponential_schemas() {
+        let exponential = positive(0, 1, &[3.0, 4.0], 10.0);
+        let custom = custom_buckets(3.0, 6.0);
+        for (h, target_scale) in [(&exponential, CUSTOM_BUCKETS_SCALE), (&custom, 0)] {
+            assert_eq!(
+                h.copy_to_scale(target_scale),
+                Err(IncompatibleSchemaError {
+                    scale: h.scale,
+                    target_scale
+                })
+            );
+        }
+        assert_eq!(custom.copy_to_scale(CUSTOM_BUCKETS_SCALE), Ok(custom));
+    }
+
+    #[test]
+    fn copy_to_scale_handles_extreme_scales_and_indices() {
+        // (scale, first index, target scale, expected index -> count)
+        let cases = [
+            // The widest gap: i32::MAX - (-52) does not fit in an i32.
+            (i32::MAX, 0, -52, vec![(0, 1.0), (1, 2.0)]),
+            // ceil(i32::MIN / 2) and ceil((i32::MIN + 1) / 2).
+            (
+                1,
+                i32::MIN,
+                0,
+                vec![(-(1 << 30), 1.0), (1 - (1 << 30), 2.0)],
+            ),
+        ];
+        for (scale, first_index, target_scale, want) in cases {
+            let coarse = positive(scale, first_index, &[1.0, 2.0], 3.0)
+                .copy_to_scale(target_scale)
+                .expect("both scales are exponential");
+            assert_eq!(coarse.scale, target_scale);
+            assert_eq!(coarse.positive_index_map(), BTreeMap::from_iter(want));
+        }
     }
 
     /// A one-bucket custom-buckets (NHCB) histogram: `scale: -53` is
@@ -1684,9 +1748,8 @@ mod tests {
     #[test]
     fn detect_reset_over_mismatched_exponential_and_custom_schemas_does_not_rescale() {
         // The custom-buckets sentinel (-53) reads as a schema DECREASE against
-        // any exponential scale, so without the schema-type guard the aligning
-        // branch would hand `copy_to_scale` a 53-bit bucket-index shift. The
-        // pair is not comparable in either direction: report a reset.
+        // any exponential scale. The pair is not comparable in either
+        // direction: report a reset.
         let prev = positive(0, 1, &[10.0], 20.0);
         let curr = custom_buckets(12.0, 24.0);
         assert!(
