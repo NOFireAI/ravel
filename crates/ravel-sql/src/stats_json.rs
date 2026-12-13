@@ -484,7 +484,9 @@ mod tests {
     /// exactly: a renamed, added, or dropped key here would otherwise ship
     /// silently, since the two renderings are independently maintained.
     /// Exact set equality, not a per-key `contains`, so a stray extra key
-    /// fails this the same way a missing one does.
+    /// fails this the same way a missing one does. The `plan` entry alone
+    /// adds the six plan wire split keys, which the PromQL rendering does not
+    /// carry: its plan reads no RLOG object.
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
@@ -506,11 +508,24 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let mut plan_expected = expected.clone();
+        plan_expected.extend([
+            "tailSectionWireBytes",
+            "tailSectionGetRequests",
+            "wholeObjectWireBytes",
+            "wholeObjectGetRequests",
+            "bridgedWireBytes",
+            "bridgedGetRequests",
+        ]);
         for entry in &entries {
             let object = entry.as_object().expect("phase entry renders an object");
             let keys: std::collections::BTreeSet<&str> =
                 object.keys().map(String::as_str).collect();
-            assert_eq!(keys, expected);
+            if object["phase"] == "plan" {
+                assert_eq!(keys, plan_expected);
+            } else {
+                assert_eq!(keys, expected);
+            }
         }
     }
 

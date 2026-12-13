@@ -90,6 +90,8 @@ of it again.** A count needs body plus BLOOM, 6.2 GB. Q01 reads 24.0 GB.
    - `plan_full_reads` counts zero for these statements.
 
    docs/query-engine.md:1011-1014 is amended to say so, in the same change.
+   The 2026-12-13 tail-plan amendment below widens this decision to
+   `has_word` beside arms the tail sections decide.
 2. **A body is matched in one pass with no per-row allocation.**
    - The query's tokens are computed once per predicate per batch, not per
      row.
@@ -188,3 +190,52 @@ Wave 1 is T1 (ravel-query and ravel-sql) and T2 (ravel-logseg and
 ravel-codec), on disjoint crates. No task touches durability, the commit
 protocol or a format, so none is high risk. Wave 2 is T3, which edits
 ravel-logseg after T2. T4 follows.
+
+## Amendment (2026-12-13): the tail-section plan covers has_word beside tail-decided arms
+
+<!-- amendment-applies: sections="Decision" pointer="2026-12-13 tail-plan amendment" -->
+
+Issue #5064. Decision 1 named statements whose block predicate is `has_word`
+arms only. Every other arm beside a `has_word` arm sent the statement back to
+the whole-object plan read, including arms the reader decides from the same
+tail sections. This amendment widens decision 1's scope to those arms. The
+plan and its carry stay as decision 1 describes them.
+
+1. **Shapes that plan from tail sections.** Above the whole-object bound,
+   a statement plans from the tail sections when its content arms are all
+   `has_word` arms in decision 1's sense (with decision 3's OR form) and
+   each other arm is one of these (`LogQuery::plan_from_tail_sections`):
+   - a numeric range (`NumRange`) or not-equal (`NumNotEq`), which the skip
+     index decides through FIELD_DIR;
+   - an equality on an attribute (`attrs['k']='v'`, or `=` on a declared
+     Str/Bytes column), which POSTINGS decides;
+   - a stream-attribute filter, which STREAM_DIR resolves;
+   - a KEY_IDX equality or `IN` arm. When the KEY_IDX probe names a block
+     set, the plan is restricted to it, as before. When it prunes nothing
+     (no KEY_IDX section, or every arm declined), the plan is the
+     unrestricted tail plan, not the whole-object read.
+
+   The plan reads the suffix probe, then whichever of SKIP_IDX, PAGE_DIR,
+   STREAM_DIR, FIELD_DIR and BLOOM the probe missed, plus POSTINGS when an
+   arm is an attribute equality. It reads no BLOCKS byte, and runs the
+   reader's own prune over those sections.
+2. **Shapes that keep the whole-object plan.** A statement with an arm that
+   only decoded BLOCKS cells decide keeps today's path. That covers a
+   `LIKE '%x%'` (`Contains`) arm beside `has_word`, with or without other
+   arms, and a content arm that is not `has_word`. A statement with no
+   `has_word` arm is outside this ADR.
+3. **The plan's wire bytes are split by what they read.** The SQL
+   `stats.phases` `plan` entry reports, beside its phase figures, the bytes
+   and GETs of tail-section reads, of whole-object (data) reads, and the
+   bytes coalescing bridged between wanted extents, with the GETs that
+   bridged. The three byte figures sum to the plan's RLOG GET bytes, so a
+   report can see whether a statement's plan read data or only tails
+   (docs/query-engine.md, `stats.phases`).
+
+Consequences: `plan_full_reads` stops counting the shapes in item 1. A
+benchmark or test that used one of them as its whole-object fallback vehicle
+changes it to a `Contains` shape. The ravel-sql fallback tests already use
+`Contains`. ravel-bench's `cache_flag_cuts_store_gets_within_a_run` uses
+`has_word` beside an `attrs['service.name']` equality as its fallback vehicle
+and pins the fallback's GETs, so it needs the same change. That is a
+follow-up, since this change does not edit ravel-bench.

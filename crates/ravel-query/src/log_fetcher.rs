@@ -416,7 +416,10 @@ impl LogQuery {
     /// BLOOM check alone, so a plan pass that places SKIP_IDX, PAGE_DIR and
     /// BLOOM names the reader's own survivors with no BLOCKS byte read
     /// ([`LogSegmentFetcher::plan_segment_keyed`]). Pending erasure is not
-    /// consulted: it filters rows inside surviving blocks.
+    /// consulted: it filters rows inside surviving blocks. The plan route
+    /// itself gates on the wider
+    /// [`plan_from_tail_sections`](Self::plan_from_tail_sections), which
+    /// every query this accepts passes.
     ///
     /// Destructures `Self` by name for the reason
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
@@ -2707,8 +2710,9 @@ impl LogSegmentFetcher {
             // content arm with only a per-block bloom, an attribute-equality POSTINGS
             // prune, a stream filter), or an object at or below
             // `plan_whole_object_bound`. `plan_segment_keyed` plans from BLOOM
-            // instead (ADR-5009 decision 1) only a query that passes
-            // `LogQuery::plan_has_word_only`, on an object above the bound whose
+            // instead (ADR-5009 decision 1 and its 2026-12-13 amendment) only a
+            // query that passes `LogQuery::plan_from_tail_sections`, on an object
+            // above the bound whose
             // event span is ordered and overlaps the window. Such a query reaches
             // this fallback only for an object at or under the bound or with an
             // inverted span: a span that misses the window returns `None` from
