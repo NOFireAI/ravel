@@ -723,6 +723,145 @@ received MB/s per second through each run. If Q01 does not move and CPU is
 above 90% busy, class H is CPU-bound today and S6 moves ahead of S5 (open
 question 1).
 
+### S3. Push any boolean shape of `has_word` on one column into the reader
+
+**What changes.** `any_has_word_predicate` accepts only an OR of bare calls
+(`crates/ravel-sql/src/logs_pushdown.rs:1299-1302`). Generalise it to a tree
+of AND, OR and NOT over `has_word` calls on one column, carried as one
+reader predicate beside `HasWord` and `AnyHasWord`
+(`crates/ravel-logseg/src/record.rs:505-530`). The block prune evaluates the
+tree on the blooms (`crates/ravel-logseg/src/reader.rs:1035-1052`,
+`:1191-1193`), treating a NOT as unknown so that it never drops a block. The
+row match extends `AnyPhraseMatcher` (`crates/ravel-logseg/src/phrase.rs:146`)
+to record which words matched in one tokenization and then evaluates the
+tree. The predicate is exact, so the filter above the scan goes, and with
+it the Arrow copy of `body`.
+
+**Statements moved (predicted).**
+
+| statement | today s | arithmetic | predicted s |
+|---|---|---|---|
+| Q09 | 53.23 | a block must pass at least two of four blooms, so its blocks are a subset of an OR of the four words; Q07 is a four-word OR at 11,994 MB and 8.71 s | 8.7 |
+| Q28 | 8.26 | same bytes as Q01, no filter above the scan | 7.21 |
+| Q29 | 9.55 | same bytes as Q06 | 8.20 |
+
+**Predicted geomean after it:** cold 7.01 s, hot 6.81 s. Q09 falls by a
+factor of 6 and the geomean by 3.6%, which is section 2's point about single
+statements.
+
+**Risk.** No format change. The exactness risk is the NOT: a bloom answers
+"maybe present", which under a NOT is no information, so the prune must be
+three-valued. A differential test against the unpushed function over
+generated trees is the acceptance test. If reader predicates are serialised
+for the distributed coordinator, the new arm needs a version there; that
+was not traced.
+
+**Size.** 5 days.
+
+**Stage 0.** On the kept tenant: Q09's plan shows a filter above the scan
+with 12 `has_word` call sites and all blocks scanned, at CPU busy of 90% or
+more (expected). Offline, from the BLOOM sections: the share of blocks that
+pass at least two of the four words' blooms. Expected 60% to 100%. At 100%
+Q09 lands at 9.7 s, not 8.7 s, and the step is worth the same.
+
+### S4. Match a body regex or LIKE in the reader, behind a literal pre-filter
+
+**What changes.** `handle_leaf` has no arm for `regexp_like`
+(`crates/ravel-sql/src/logs_pushdown.rs:624-665`), and the `LIKE` arm needs
+a declared string column (`:675`). Add a content arm for
+`regexp_like(body, <literal pattern>[, flags])` and for `LIKE` on `body`,
+carried as a reader predicate (`crates/ravel-logseg/src/record.rs:505`) and
+evaluated in place on the decoded cells, as `Arm::Word` is
+(`crates/ravel-logseg/src/reader.rs:2808-2810`). Two parts:
+
+- *Verifier.* The same regex library and flag handling the builtin uses, so
+  the answer is the builtin's by construction.
+- *Pre-filter.* The longest literal every match must contain (`charg`,
+  `conn`, `tion`, `nnec`), searched with the `memchr::memmem` the reader
+  already links (`crates/ravel-logseg/src/reader.rs:14`), ASCII
+  case-insensitively. It applies only to a cell that is all ASCII; any other
+  cell goes straight to the verifier, because under the `i` flag a
+  non-ASCII character can fold to an ASCII letter. A pattern with no
+  required literal gets no pre-filter. The pre-filter only rejects, so it
+  cannot change an answer.
+
+**Statements moved (predicted).** All 11 class R statements move the same
+13.68 GB as now; what goes is the CPU above the fetch.
+
+- CPU after the change: the decoded `body` is about 85 GB (ADR-5060's
+  42.2 GB decompressed for 53,445 of 122,241 blocks, scaled, less `ts`).
+  Decompression at an assumed 2.5 GB/s per core is 34 core-s, the decode
+  copy about 9, a literal search at 3 to 6 GB/s per core 14 to 28, and the
+  verifier only on candidates. That is 57 to 71 core-s, 3.8 to 4.7 s on 15
+  permits (predicted), against about 313 core-s today.
+- The bytes then bind: `1.46 + 0.604 * 13.68 = 9.72 s` for each of Q16 to
+  Q21, Q25 to Q27, Q58 and Q74 (today 12.1 to 31.4 s).
+- Being exact, the predicate lets a LIMIT reach the scan. Q82 is already at
+  the floor.
+
+**Predicted geomean after it:** cold 6.23 s, hot 6.02 s.
+
+**Risk.** No format change. The risk is semantic drift from the builtin
+(flags, Unicode classes, case folding), which is why the builtin's own
+library stays the verifier and a differential test over generated patterns
+and bodies, non-ASCII and invalid UTF-8 included, is the acceptance test.
+The same serialisation question as S3.
+
+**Size.** 10 days.
+
+**Stage 0.** `perf` on Q16 on the kept tenant. Expected self time: regex
+automaton 45% or more; Arrow string building, `memcpy` and UTF-8 checks 15%
+or more; zstd 25% or less; CPU busy 85% or more. If the regex is under 25%
+the step is worth less than half its prediction. Offline, on one decoded
+object: rows per core-second for the builtin's regex with and without the
+ASCII pre-filter. Expected: 5 times or more with it.
+
+### S2. Let a descending TopK skip blocks by their time bound
+
+**What changes.** `ascending_topk_filter_id` refuses a descending key
+(`crates/ravel-sql/src/logs_scan/threshold.rs:113-118`), so
+`ORDER BY ts DESC LIMIT 100` decodes every matching block. ADR-5060
+decision 2.3 already authorises the mirror image: read a floor from the
+TopK's `ts > t`, and skip a block whose maximum `ts` in SKIP_IDX is strictly
+below it, ties kept. For the bytes to fall and not only the CPU, the fetch
+has to follow: today a scan plans an object's ranges before any threshold
+exists. The scan (`crates/ravel-sql/src/logs_scan/scan.rs`,
+`crates/ravel-sql/src/logs_scan/plan.rs`) fetches in two waves: the blocks
+with the highest maximum `ts` first, then only the blocks at or above the
+threshold those produced. That is exact: a block entirely below the 100th
+newest matching row cannot hold a result row.
+
+**Statements moved (predicted).** Records leave compaction in stream then
+time order (docs/adrs/5007-rlog-merge-head-heap.md:57-58), so a stream's
+newest rows are in its last block. The corpus has about 948 stream
+identities (docs/adrs/5008-parquet-loader-map-key-resource-attributes.md:68-69),
+so 1,000 to 3,000 of 122 thousand blocks can hold one of the newest 100
+rows. Under the 6.3 MB bridge a wanted block pulls up to its row group,
+`13.68 GB / 3,820 groups = 3.6 MB`: 1.8 to 3.6 GB at the low end, plus the
+tail plan. `1.46 + 0.604 * (0.45 + 2.2) = 3.1 s`.
+
+| statements | today s | predicted s (band 1.5 to 4.5) |
+|---|---|---|
+| Q69, Q70, Q75 | 9.38, 7.43, 7.21 | 3.0 |
+| Q71 | 3.68 | 3.0 |
+| Q74 (regex above the scan; blocks are skipped before decode) | 25.56 | 3.0 |
+| Q68, Q72, Q73 with S1 | 12.93, 13.17, 20.75 | 3.0 |
+| Q68, Q72, Q73 without S1 (the 12.9 GB plan read remains) | | 9.8 |
+
+**Predicted geomean after it:** cold 6.48 s, hot 6.28 s alone; with S1 the
+three class W statements join and the pair gives 5.27 s cold, 5.09 s hot.
+
+**Risk.** No format change. Ties and NULL `ts` at the threshold decide
+exactness; the two-wave fetch adds one round of dependency depth. A
+differential test against the full sort is the acceptance test.
+
+**Size.** 10 days.
+
+**Stage 0.** Offline, from the kept tenant's SKIP_IDX sections: for Q70, the
+number of blocks whose maximum `ts` is at or above the `ts` of the 100th
+newest matching row (the row is known from one run of Q70). Expected 1,000
+to 3,000 blocks, 0.8% to 2.5%. Above 20% the step is dead for this corpus.
+
 ## 4. Recommended first epics
 
 ## 5. Open questions only a measurement on the box can answer
