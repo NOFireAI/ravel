@@ -28,17 +28,20 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         "{stdout}"
     );
     let stamp = lines[0];
-    for key in [
-        "git=",
-        "arch=",
-        "nproc=",
-        "mem_total_kib=",
-        "tenant=",
-        "objects=2",
-        "live_bytes=",
-    ] {
+    for key in ["git=", "arch=", "nproc=", "mem_total_kib=", "tenant="] {
         assert!(stamp.contains(key), "{key} missing from {stamp}");
     }
+    // The fixture: a reshard to 2 shards from hour 1, hour 0 folded, one
+    // pending erasure request, served objects A and B (L0, hour 0), the L1
+    // part of hour 1 on shard 0 and one L0 of hour 1 on shard 1. The two L0
+    // the part supersedes (563 and 544 bytes) are not counted.
+    assert!(
+        stamp.contains(
+            " shard_count=2 shard_generations=2 shard_source=record watermark_hour=0 \
+             pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2428 "
+        ),
+        "{stamp}"
+    );
     for name in FIGURES {
         let prefix = format!("figure {name} ");
         let hits: Vec<&&str> = lines.iter().filter(|l| l.starts_with(&prefix)).collect();
@@ -50,21 +53,30 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         FIGURES.len()
     );
     for want in [
-        "figure distinct_terms 6",
-        "figure distinct_term_blocks 13",
-        "figure layer_bytes.block_postings 6",
-        "figure layer_bytes.counts 7",
-        "figure layer_bytes.metadata 95",
-        "query \"ERROR\" token=\"error\" blocks=2 rows=3",
+        "figure live_bytes 2428",
+        "figure rows 13",
+        "figure blocks 5",
+        "figure base_index_bytes 359",
+        "figure base_index_share 0.147858",
+        "figure distinct_terms 14",
+        "figure distinct_term_blocks 22",
+        "figure layer_bytes.block_postings 14",
+        "figure layer_bytes.counts 17",
+        "figure layer_bytes.metadata 161",
+        // "error" in both blocks of A and in the shard-1 object.
+        "query \"ERROR\" token=\"error\" blocks=3 rows=4",
         "query \"  \" tokenizes to nothing; not counted",
     ] {
         assert!(lines.contains(&want), "{want}: {stdout}");
     }
+    assert!(!stdout.contains("refused:"), "{stdout}");
     let decide: Vec<&&str> = lines.iter().filter(|l| l.starts_with("decide ")).collect();
     assert_eq!(decide.len(), 1, "{stdout}");
+    // A share of 0.147858 is past the 0.12 stop bound whatever the CPU.
     let verdict = decide[0].split_whitespace().nth(1).unwrap();
+    assert_eq!(verdict, "STOP", "{stdout}");
     assert!(
-        ["GO", "EXPERIMENTAL", "STOP"].contains(&verdict),
+        decide[0].starts_with("decide STOP base_index_share=0.147858 build_cpu_us_per_row="),
         "{stdout}"
     );
 
@@ -72,6 +84,33 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report written"))
             .expect("report is JSON");
     assert_eq!(report["complete"], serde_json::Value::Bool(true));
+    assert_eq!(report["refused"], serde_json::Value::Null);
+    let s = &report["stamp"];
+    assert_eq!(
+        (
+            s["shard_count"].as_u64(),
+            s["shard_generations"].as_u64(),
+            s["shard_source"].as_str(),
+            s["watermark_hour"].as_u64(),
+            s["pending_erasure"].as_u64(),
+            s["objects"].as_u64(),
+            s["objects_l0"].as_u64(),
+            s["objects_l1"].as_u64(),
+            s["live_bytes"].as_u64(),
+        ),
+        (
+            Some(2),
+            Some(2),
+            Some("record"),
+            Some(0),
+            Some(1),
+            Some(4),
+            Some(3),
+            Some(1),
+            Some(2428)
+        ),
+        "{s}"
+    );
     let names: Vec<&str> = report["figures"]
         .as_array()
         .unwrap()
