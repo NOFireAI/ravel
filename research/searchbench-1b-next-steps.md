@@ -505,6 +505,83 @@ token index answers from row sets.
 
 ## 3. Candidate steps, ranked
 
+### 3.0 How the predictions are made
+
+Every figure in this section is **predicted**. The model has seven constants,
+all taken from section 1:
+
+| constant | value | source |
+|---|---|---|
+| line | `s = 1.46 + 0.604 * GB` | fit over 15 `has_word` counts, section 1.1 |
+| cold floor, hot floor | 0.39 s, 0.28 s | Q82 |
+| plan pass from tails | 0.38 s, 0.45 GB | Q77, Q79, Q83 less the floor; their bytes |
+| whole-object plan read | 12.913 GB | Q76, Q80, Q81 |
+| carried from plan to scan | 1.56 GB | 32 objects of 48.9 MB (`crates/ravel-sql/src/logs_scan/plan.rs:766-773`, object size assumed) |
+| matching CPU | 8.72 core-s per GB of today's scan bytes, over 15 permits | ADR-5060's 80 core-s for Q01, over Q01's 9.17 GB of scan bytes |
+| `body` share of object bytes | 0.41 | 5.79 / 14.07 GB |
+
+A statement a step does not touch keeps its measured cold and hot medians. A
+statement a step moves gets its predicted cold time, and, with the caches as
+they are today, a hot time of `cold - (0.08 + 0.02 * cold)`. That is the
+cold-to-hot gap the table shows with every cache off: Q82 0.11 s, Q77
+0.09 s, Q01 0.21 s, Q08 0.27 s. The cold and hot geomeans therefore move
+together for every step except the two cache steps, S10 and S11.
+
+The bands are wide. Where a prediction rests on a figure this report could
+not measure, the step's stage-0 measurement is the one that would confirm
+or kill it, and its expected figure is stated.
+
+### 3.1 The ranking
+
+Each step alone, applied to the run as measured. "Gain per day" is
+`ln(7.276 / cold geomean) / days`, in log units per working day.
+
+| rank | step | cold s | hot s | days | gain per day | format change |
+|---|---|---|---|---|---|---|
+| 1 | S1 plan `"service.name" = ...` from the tail | 6.07 | 5.88 | 2 (adapter) to 7 (engine) | 0.091 to 0.026 | none |
+| 2 | S7 request concurrency and unit of work | 6.72 | 6.39 | 2 (flags) to 8 (code) | 0.040 to 0.010 | none |
+| 3 | S9 token predicates answered from the dictionary | needs S8; 1.25 to 0.90 after it | 1.13 to 0.80 | 12 | 0.028 | none beyond S8 |
+| 4 | S5 + S6 read only the wanted columns, pre-filter `has_word` | 5.38 | 5.16 | 18 | 0.017 | none, if the stage 0 holds |
+| 5 | S4 body regex matched in the reader | 6.23 | 6.02 | 10 | 0.015 | none |
+| 6 | S8 exact token index with row sets | 3.85 alone; 2.69 to 1.25 after S1 to S7 | 3.61; 2.52 to 1.13 | 50 | 0.015 | yes: new key prefix, proto fields, HEAD version |
+| 7 | S2 descending TopK skips blocks by time | 6.48 | 6.28 | 10 | 0.012 | none |
+| 8 | S3 any boolean shape of `has_word` pushed down | 7.01 | 6.81 | 5 | 0.007 | none |
+| hot only | S10 metadata cache tier, ADR-4991 amended | 7.28 | 6.60 | 5 | hot: 0.014 | none |
+| hot only | S11 data cache on (a different method) | 7.28 | 4.84 | 0 | not comparable | none |
+
+S5 alone is 6.39 s and S6 alone is 7.13 s; they are ranked together because
+each removes the limit that hides the other's gain (section 1.2).
+
+The same steps taken in order, each on top of the ones above it:
+
+| after | cold s | hot s, caches as today | hot s with S10 |
+|---|---|---|---|
+| the run as measured | 7.28 | 7.07 | 6.60 |
+| + S1 | 6.07 | 5.88 | |
+| + S7 | 5.49 | 5.19 | |
+| + S3 | 5.30 | 5.01 | |
+| + S4 | 4.55 | 4.29 | |
+| + S2 | 4.04 | 3.81 | |
+| + S5 + S6 (every step that still scans bodies) | 2.69 | 2.52 | 2.32 |
+| + S8 | 1.25 | 1.13 | 0.91 |
+| + S9 | 0.90 | 0.80 | 0.59 |
+
+Read against the two targets:
+
+- **Cold, 1.34 s.** No combination of the steps that keep scanning bodies is
+  predicted below 2.7 s. S8 is the step that crosses the target (1.25 s
+  predicted), and S9 gives the margin (0.90 s). If every indexed statement
+  turns out 1.5 times slower than predicted, S8 gives 1.72 s and S8 with S9
+  gives 1.23 s; the target then depends on S9.
+- **Hot, 0.89 s.** With the caches as today the hot figure tracks the cold
+  one: 1.13 s after S8, 0.80 s after S9. S10 on top of S8 is predicted at
+  0.91 s, and on top of S9 at 0.59 s. S11 on today's code is 4.84 s: turning
+  the data cache on does not reach the hot target by itself, because it
+  removes the fetch and leaves the matching.
+- A token index with per-block counts and no row sets is not enough. It
+  answers Q01, Q02 and Q30 and nothing else in the common set: 2.47 s after
+  every scan step, against 1.25 s with row sets.
+
 ## 4. Recommended first epics
 
 ## 5. Open questions only a measurement on the box can answer
