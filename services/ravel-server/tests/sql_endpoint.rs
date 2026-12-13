@@ -3734,7 +3734,13 @@ async fn stats_signals_is_rendered_in_the_json_response() {
 
     for (index, total) in phases.iter().enumerate() {
         let fields = total.as_object().expect("a phase entry");
-        assert_eq!(fields.len(), 12, "the phase name and eleven figures");
+        // The plan entry also carries the six PlanWireSplit figures.
+        let expected = if total["phase"] == "plan" { 18 } else { 12 };
+        assert_eq!(
+            fields.len(),
+            expected,
+            "the phase name and its figures in {total}"
+        );
         for (key, figure) in fields.iter().filter(|(key, _)| key.as_str() != "phase") {
             let sum: u64 = signals
                 .iter()
