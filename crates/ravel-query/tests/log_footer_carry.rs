@@ -41,7 +41,9 @@ use ravel_object_store::{
     Capabilities, DelimitedList, Etag, GetOutcome, GetRange, ListPage, ObjectMeta,
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
 };
-use ravel_query::{BlockRangeFetcher, LogQuery, LogSegmentFetcher, ProbePhase, StreamAttrEquals};
+use ravel_query::{
+    BlockRangeFetcher, KeyEquals, LogQuery, LogSegmentFetcher, ProbePhase, StreamAttrEquals,
+};
 use ravel_types::TenantHash;
 use ravel_types::accounting::QueryAccounting;
 use uuid::Uuid;
@@ -822,6 +824,51 @@ async fn any_has_word_plan_reads_only_the_tail() {
         words: vec!["2".to_string()],
     });
     assert!(!attr.plan_has_word_only());
+}
+
+/// ADR-5009 decision 1, 2026-12-13 amendment: a `has_word` arm with a KEY_IDX
+/// arm on an object with no KEY_IDX section (a probe that prunes nothing)
+/// plans from the tail alone, unrestricted, and offers its tail bytes, where
+/// it used to read the object whole.
+#[tokio::test]
+async fn has_word_with_an_unpruning_key_arm_plans_from_the_tail() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let seg = seg_ref(total);
+    let recording = Arc::new(RangeRecordingStore {
+        inner: store_with_object(bytes).await,
+        gets: Mutex::new(Vec::new()),
+    });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let fetcher = ranged_fetcher(store, tail);
+    let query = LogQuery::new(i64::MIN, i64::MAX)
+        .with_content(Predicate::HasWord {
+            field: FieldSel::Body,
+            word: "3".to_string(),
+        })
+        .with_key_equals(KeyEquals::new(
+            "trace_id",
+            ravel_codec::key_idx::KeyType::Id16,
+            [7u8; 8],
+        ));
+    assert!(query.plan_from_tail_sections());
+    assert!(fetcher.plans_from_blooms(&seg, &query));
+    let acc = QueryAccounting::new();
+    let keyed = fetcher
+        .plan_segment_keyed(&seg, TENANT, &query, &acc, &acc)
+        .await
+        .expect("plan");
+    assert_eq!(
+        recording.take(),
+        vec![(total - tail, total)],
+        "the plan reads the tail probe and nothing else"
+    );
+    assert_eq!(keyed.key_blocks, None, "the probe restricts nothing");
+    assert!(keyed.sections.is_some(), "the plan offers its tail bytes");
+    let (survivors, _dirs, _stats, footer, whole) = keyed.plan.expect("relevant");
+    assert!(footer.is_some() && whole.is_none());
+    assert_eq!(survivors, vec![3]);
 }
 
 /// ADR-5009 decision 1, 2026-12-13 amendment: a `has_word` arm with a

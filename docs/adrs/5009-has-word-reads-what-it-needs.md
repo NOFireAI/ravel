@@ -231,5 +231,6 @@ the plan phase reported one wire-byte figure.
 Tests: `logs_has_word_plan_bytes::mixed_has_word_plans_with_zero_whole_object_reads`,
 `has_word_with_an_arm_needing_blocks_still_plans_whole` and
 `plan_bytes_split_into_tail_whole_and_bridged` (crates/ravel-sql/tests), and
-`log_footer_carry::has_word_with_a_stream_attribute_plans_from_the_tail`
+`log_footer_carry::has_word_with_a_stream_attribute_plans_from_the_tail` and
+`log_footer_carry::has_word_with_an_unpruning_key_arm_plans_from_the_tail`
 (crates/ravel-query/tests). No persistent format changes.

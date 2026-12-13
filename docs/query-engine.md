@@ -1057,7 +1057,9 @@ planned as before. `crates/ravel-sql/tests/logs_has_word_plan_bytes.rs` pins
 the plan and scan reads (`mixed_has_word_plans_with_zero_whole_object_reads`
 for a range, a declared-column equality and an attribute equality beside
 `has_word`), and `crates/ravel-query/tests/log_footer_carry.rs` the
-stream-attribute shape (`has_word_with_a_stream_attribute_plans_from_the_tail`).
+stream-attribute shape (`has_word_with_a_stream_attribute_plans_from_the_tail`)
+and a KEY_IDX arm whose probe prunes nothing
+(`has_word_with_an_unpruning_key_arm_plans_from_the_tail`).
 
 Every other predicate the skip index cannot decide still reads the whole
 object in the plan phase above the bound and is counted in the
