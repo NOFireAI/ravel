@@ -445,12 +445,18 @@ async fn compute_fast_path_verdict(
                 return Ok::<(usize, u64, bool), SqlError>((idx, bytes, false));
             }
             let plan = ctx.phase_accounting.plan();
-            let (footer, dirs, _) = ctx
+            let reads = QueryAccounting::new();
+            reads.set_access_intent(plan.access_intent());
+            let read = ctx
                 .fetcher
                 .block_range_fetcher()
-                .fetch_plan_directories(seg, ctx.tenant_hash, plan)
-                .await
-                .map_err(SqlError::from)?;
+                .fetch_plan_directories(seg, ctx.tenant_hash, &reads)
+                .await;
+            let charged = reads.snapshot();
+            plan.merge_snapshot(&charged);
+            let (footer, dirs, fetch) = read.map_err(SqlError::from)?;
+            ctx.phase_accounting
+                .add_plan_wire(&fetch.plan_wire_split(&charged));
             plan.add_decompressed_bytes(dirs.open_decompressed_bytes());
             let corrupt = |source| {
                 SqlError::LogFetch(LogFetchError::Corrupt {
@@ -859,10 +865,19 @@ async fn compute_plan_counts(
                 ctx.phase_accounting.key_index(),
             );
             let read = if probe_only {
-                ctx.fetcher
-                    .probe_segment_keyed(seg, ctx.tenant_hash, &ctx.query, plan, key_index)
-                    .await
-                    .map(PlanPassRead::Probed)
+                // The probe reads the footer and nothing else on the plan
+                // handle, so every plan byte it moves is a tail-section byte.
+                let probe = QueryAccounting::new();
+                probe.set_access_intent(plan.access_intent());
+                let read = ctx
+                    .fetcher
+                    .probe_segment_keyed(seg, ctx.tenant_hash, &ctx.query, &probe, key_index)
+                    .await;
+                let probed = probe.snapshot();
+                plan.merge_snapshot(&probed);
+                ctx.phase_accounting
+                    .add_plan_wire(&BlockRangeStats::default().plan_wire_split(&probed));
+                read.map(PlanPassRead::Probed)
             } else if let Some(blocks) = blocks {
                 ctx.fetcher
                     .plan_segment_routed(seg, ctx.tenant_hash, &ctx.query, blocks, plan, key_index)
@@ -915,6 +930,7 @@ async fn compute_plan_counts(
                 continue;
             }
         };
+        ctx.phase_accounting.add_plan_wire(&keyed.plan_wire);
         key_index.segments_pruned += keyed.key_index.segments_pruned;
         key_index.blocks_pruned += keyed.key_index.blocks_pruned;
         if keyed.key_blocks.as_ref().is_some_and(Vec::is_empty) {

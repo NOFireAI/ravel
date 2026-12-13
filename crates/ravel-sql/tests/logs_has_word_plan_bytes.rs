@@ -43,6 +43,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use futures::TryStreamExt;
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
@@ -62,14 +63,14 @@ use ravel_object_store::{
 };
 use ravel_query::{
     BlockRangeFetcher, EngineConfig, LogFetchError, LogSegmentFetcher, PhaseAccounting,
-    PhaseWireByteCounts, QueryPhase, SegmentFetcher,
+    PhaseAccountingSnapshot, PhaseWireByteCounts, QueryPhase, SegmentFetcher,
 };
 use ravel_sql::{
-    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SpanSegmentFetcher, SqlConfig,
-    SqlError, SqlExecutor, logs_schema_with_declared,
+    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, LogsTableProvider, SpanSegmentFetcher,
+    SqlConfig, SqlError, SqlExecutor, logs_schema_with_declared,
 };
 use ravel_types::TenantHash;
-use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
+use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
 use uuid::Uuid;
 
 const TENANT: TenantHash = TenantHash([44u8; 16]);
@@ -125,7 +126,9 @@ fn terms(b: usize, i: usize) -> &'static str {
     }
 }
 
-fn record(n: usize, b: usize, i: usize) -> LogRecord {
+/// Row `i` of block `b` of object `n`. A `mixed` fixture's rows also carry
+/// `grp` and a per-group `region` ([`mixed_attrs`]).
+fn record(n: usize, b: usize, i: usize, mixed: bool) -> LogRecord {
     let resource = vec![(
         "service.name".to_string(),
         AttrValue::Str("api".to_string()),
@@ -148,26 +151,53 @@ fn record(n: usize, b: usize, i: usize) -> LogRecord {
         trace_id: None,
         span_id: None,
         flags: 0,
-        attrs: vec![
-            ("region".to_string(), AttrValue::Str("eu-west".to_string())),
-            ("zone".to_string(), AttrValue::Str("a".to_string())),
-        ],
+        attrs: if mixed {
+            mixed_attrs(b)
+        } else {
+            vec![
+                ("region".to_string(), AttrValue::Str("eu-west".to_string())),
+                ("zone".to_string(), AttrValue::Str("a".to_string())),
+            ]
+        },
     }
 }
 
-/// `region`, declared `Str`, so `region LIKE '%eu%'` is a `Contains` arm;
-/// `zone` stays undeclared, so `attrs['zone'] = 'a'` is a POSTINGS equality.
+/// A mixed fixture's attributes for block `b`: `region` is `us-east` in row
+/// group 0 and `eu-west` in the others, so an equality on it prunes a row
+/// group the `has_word` terms reach, and `grp` is the block's row group.
+fn mixed_attrs(b: usize) -> Vec<(String, AttrValue)> {
+    let group = b / BLOCKS_PER_GROUP;
+    let region = if group == 0 { "us-east" } else { "eu-west" };
+    vec![
+        ("region".to_string(), AttrValue::Str(region.to_string())),
+        ("zone".to_string(), AttrValue::Str("a".to_string())),
+        ("grp".to_string(), AttrValue::I64(group as i64)),
+    ]
+}
+
+/// `region`, declared `Str`, so `region LIKE '%eu%'` is a `Contains` arm and
+/// `region = 'eu-west'` a POSTINGS equality; `grp` (the block's row group),
+/// declared `I64`, so `grp >= 1` is a `NumRange` arm and `grp <> 1` a
+/// `NumNotEq` arm; `zone` stays undeclared, so `attrs['zone'] = 'a'` is a
+/// POSTINGS equality.
 fn declared() -> Vec<DeclaredColumn> {
-    vec![DeclaredColumn::new("region", DeclaredType::Str)]
+    vec![
+        DeclaredColumn::new("region", DeclaredType::Str),
+        DeclaredColumn::new("grp", DeclaredType::I64),
+    ]
 }
 
 fn key(n: usize) -> String {
     format!("logs/has-word-plan-{n}.rlog")
 }
 
-async fn write_object(store: &dyn ObjectStoreBackend, n: usize) -> (SegmentRef, Vec<u8>) {
+async fn write_object(
+    store: &dyn ObjectStoreBackend,
+    n: usize,
+    mixed: bool,
+) -> (SegmentRef, Vec<u8>) {
     let records: Vec<LogRecord> = (0..BLOCKS_PER_OBJECT)
-        .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| record(n, b, i)))
+        .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| record(n, b, i, mixed)))
         .collect();
     let mut w = RlogWriter::new(
         RlogConfig {
@@ -183,6 +213,9 @@ async fn write_object(store: &dyn ObjectStoreBackend, n: usize) -> (SegmentRef, 
             writer_seq: n as u64 + 1,
         },
     );
+    if mixed {
+        w = w.with_indexed_fields(vec!["region".to_string()]);
+    }
     for r in &records {
         w.push(r.clone()).expect("push");
     }
@@ -290,6 +323,9 @@ struct Layout {
     blocks: (u64, u64),
     /// Every section the plan places, `(start, len)`.
     plan_sections: Vec<(u64, u64)>,
+    /// POSTINGS, `(start, len)`, which only an object with indexed fields
+    /// holds and only a statement with an attribute equality places.
+    postings: Option<(u64, u64)>,
     /// The end of the last section the footer lists: the footer and trailer
     /// follow it.
     sections_end: u64,
@@ -320,6 +356,7 @@ impl Layout {
                     (s.offset, s.len)
                 })
                 .collect(),
+            postings: f.section(kind::POSTINGS).map(|s| (s.offset, s.len)),
             sections_end: f
                 .sections
                 .iter()
@@ -355,6 +392,17 @@ impl Layout {
                 .filter(|(start, _)| *start < probe_start)
                 .map(|(_, len)| len)
                 .sum::<u64>()
+    }
+
+    /// [`plan_bytes`](Self::plan_bytes) for a statement that also places
+    /// POSTINGS when `postings` is set.
+    fn plan_bytes_with(&self, suffix: u64, postings: bool) -> u64 {
+        let probe_start = self.size - suffix;
+        let extra = match self.postings {
+            Some((start, len)) if postings && start < probe_start => len,
+            _ => 0,
+        };
+        self.plan_bytes(suffix) + extra
     }
 
     /// BLOOM, `(start, len)`.
@@ -425,11 +473,20 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    build_fixture(false).await
+}
+
+/// The fixture with `grp` and a per-group `region` on every row.
+async fn fixture_mixed() -> Fixture {
+    build_fixture(true).await
+}
+
+async fn build_fixture(mixed: bool) -> Fixture {
     let inner = Arc::new(MemoryStore::new());
     let mut segments = Vec::new();
     let mut layouts = BTreeMap::new();
     for n in 0..OBJECTS {
-        let (seg, bytes) = write_object(inner.as_ref(), n).await;
+        let (seg, bytes) = write_object(inner.as_ref(), n, mixed).await;
         layouts.insert(seg.data_object_key.clone(), Layout::new(&bytes));
         segments.push(seg);
     }
@@ -1529,4 +1586,294 @@ async fn a_refused_sections_carry_leaves_the_scan_its_own_tail() {
         (gets, bytes),
         "the refused objects read their own tails"
     );
+}
+
+/// Issue #5064 (ADR-5009 decision 1, 2026-12-13 amendment): a `has_word` arm
+/// beside a prune-only arm the skip index or POSTINGS decides, or beside an
+/// equality on a stream (resource) attribute, plans from the tail sections as
+/// `has_word` alone does.
+///
+/// For each shape, on the planned route: no whole-object plan read
+/// (`plan_full_reads == 0`), no plan GET inside BLOCKS, and plan bytes equal to
+/// the probe plus each tail section the shape places that the probe does not
+/// wholly hold (POSTINGS only for the attribute equalities); and against the whole-object route on the same
+/// objects: the same rows and the same blocks scanned. `disk` sits in blocks
+/// 2 (row group 0) and 6 (row group 1), so the numeric, not-equal and
+/// declared-equality arms each drop block 2, which only those arms can do,
+/// and a plan that ignored the arm would keep it.
+#[tokio::test]
+async fn mixed_has_word_plans_with_zero_whole_object_reads() {
+    let fx = fixture_mixed().await;
+    let suffix = fx.suffix();
+    for (label, predicate, postings, rows_per_object, blocks_per_object) in [
+        (
+            "numeric range",
+            "has_word(body, 'disk') AND grp >= 1",
+            false,
+            10,
+            1,
+        ),
+        (
+            "numeric not-equal",
+            "has_word(body, 'disk') AND grp <> 0",
+            false,
+            10,
+            1,
+        ),
+        (
+            "declared-column equality",
+            "has_word(body, 'disk') AND region = 'eu-west'",
+            true,
+            10,
+            1,
+        ),
+        (
+            "stream-attribute equality",
+            "has_word(body, 'disk') AND attrs['service.name'] = 'api'",
+            true,
+            20,
+            2,
+        ),
+    ] {
+        let sql = format!("SELECT ts, body FROM logs WHERE {predicate}");
+        let planned = run(&fx, Route::Planned, &sql).await;
+        let whole = run(&fx, Route::WholeObject, &sql).await;
+
+        assert_eq!(planned.plan_full_reads, 0, "{label}: plan_full_reads");
+        assert_eq!(planned.unplanned, 0, "{label}: every segment planned");
+        let plan_requests = planned.phases.phase_requests(QueryPhase::Plan) as usize;
+        assert!(plan_requests >= OBJECTS, "{label}: one probe per object");
+        for g in &planned.gets[..plan_requests] {
+            let l = &fx.layouts[&g.key];
+            assert!(
+                g.end <= l.blocks.0 || l.blocks.1 <= g.start,
+                "{label}: plan GET {g:?} reads BLOCKS"
+            );
+        }
+        let expected_plan: u64 = fx
+            .layouts
+            .values()
+            .map(|l| l.plan_bytes_with(suffix, postings))
+            .sum();
+        assert_eq!(
+            planned.phases.phase(QueryPhase::Plan),
+            expected_plan,
+            "{label}: the probe plus each tail section it does not wholly hold"
+        );
+
+        let rows = sorted_rows(&planned.batches);
+        assert_eq!(rows.len(), OBJECTS * rows_per_object, "{label}");
+        assert_eq!(rows, sorted_rows(&whole.batches), "{label}: the same rows");
+        assert_eq!(
+            (planned.blocks_scanned, whole.blocks_scanned),
+            (OBJECTS * blocks_per_object, OBJECTS * blocks_per_object),
+            "{label}: both routes scan only the blocks every arm keeps"
+        );
+    }
+}
+
+/// The split route: the planned route's thresholds, a coalesce gap wider than
+/// any object so every run of one read is a single GET, and the coverage
+/// crossover off, so a ranged read never turns into a whole-object read.
+fn bridging_fetcher(fx: &Fixture) -> LogSegmentFetcher {
+    let backend: Arc<dyn ObjectStoreBackend> = Arc::clone(&fx.store) as Arc<dyn ObjectStoreBackend>;
+    let sizes = fx.snapshot.segments.iter().map(|s| s.object_size);
+    LogSegmentFetcher::new(Arc::clone(&backend))
+        .with_block_range(
+            BlockRangeFetcher::new(backend)
+                .with_suffix_len(fx.suffix())
+                .with_coalesce_gap(1 << 40)
+                .with_coverage_threshold(2.0),
+        )
+        .with_block_range_threshold(sizes.min().expect("segments") / 2)
+}
+
+/// One statement's plan-phase figures through the shipping logs scan, built
+/// by the logs table provider from `filters` over `fx`'s objects, with its
+/// own per-phase accounting.
+async fn split_run(fx: &Fixture, filters: &[Expr]) -> (PhaseAccountingSnapshot, Vec<Get>, usize) {
+    let fetcher = bridging_fetcher(fx);
+    for seg in &fx.snapshot.segments {
+        assert!(seg.object_size > fetcher.plan_whole_object_bound());
+    }
+    let accounting = PhaseAccounting::new();
+    let provider = LogsTableProvider::new(fx.snapshot.clone(), TENANT, fetcher, accounting.clone())
+        .with_declared_columns(declared());
+    let plan = provider
+        .plan_filters(PARTITIONS, filters)
+        .expect("plan_filters");
+    fx.store.take();
+    collect(Arc::clone(&plan), Arc::new(TaskContext::default()))
+        .await
+        .expect("collect");
+    let gets: Vec<Get> = fx
+        .store
+        .take()
+        .into_iter()
+        .filter(|g| fx.layouts.contains_key(&g.key))
+        .collect();
+    let scan = find_scan(&plan);
+    (
+        accounting.snapshot(),
+        gets,
+        sum_metric(&scan, "plan_full_reads"),
+    )
+}
+
+/// The `plan` entry of `stats.phases` as the SQL endpoint renders it.
+fn plan_entry(phases: &PhaseAccountingSnapshot) -> serde_json::Value {
+    ravel_sql::stats_json::phase_costs_json(phases)
+        .into_iter()
+        .find(|e| e["phase"] == "plan")
+        .expect("a plan entry")
+}
+
+/// Issue #5064: the plan phase's wire bytes split into tail-section,
+/// whole-object and bridged bytes, each pinned exactly against the objects'
+/// own section and chunk extents, and rendered on the `plan` entry of
+/// `stats.phases`.
+///
+/// - `has_word(body, 'error')` plans from the tail: every plan byte is a
+///   tail-section byte, the probe plus the plan sections it misses.
+/// - `has_word(body, 'error') AND region LIKE '%eu%' AND grp <> 1` keeps the
+///   whole-object plan fallback (no tail section decides the `Contains` arm),
+///   on its ranged route: the same tail sections, then one GET per object of
+///   every column of row groups 0, 2 and 3, which `grp <> 1` keeps. That GET
+///   bridges row group 1. Its whole-object bytes are the three groups'
+///   chunks and its bridged bytes the gap between them.
+///
+/// In both, the three byte figures sum to the plan's wire bytes.
+#[tokio::test]
+async fn plan_bytes_split_into_tail_whole_and_bridged() {
+    use datafusion::prelude::{col, lit};
+    let fx = fixture_mixed().await;
+    let suffix = fx.suffix();
+    let tail: u64 = fx.layouts.values().map(|l| l.plan_bytes(suffix)).sum();
+    let error = || ravel_sql::has_word_udf().call(vec![col("body"), lit("error")]);
+
+    // The tail route.
+    let (phases, _, full_reads) = split_run(&fx, &[error()]).await;
+    assert_eq!(full_reads, 0, "has_word alone plans from the tail");
+    let plan = &phases.plan;
+    let split = phases.plan_wire;
+    assert_eq!(
+        (
+            split.tail_section_bytes,
+            split.whole_object_bytes,
+            split.bridged_bytes
+        ),
+        (tail, 0, 0),
+        "tail route: every plan byte is a tail-section byte"
+    );
+    assert_eq!(
+        (
+            split.tail_section_gets,
+            split.whole_object_gets,
+            split.bridged_gets
+        ),
+        (plan.s3_requests(AccountedOp::Get), 0, 0)
+    );
+    assert_eq!(split.total_bytes(), plan.s3_bytes(AccountedOp::Get));
+
+    // The whole-object fallback, ranged.
+    let filters = [
+        error(),
+        col("region").like(lit("%eu%")),
+        col("grp").not_eq(lit(1i64)),
+    ];
+    let (phases, gets, full_reads) = split_run(&fx, &filters).await;
+    assert_eq!(full_reads, OBJECTS, "the Contains arm keeps the fallback");
+    let mut whole = 0u64;
+    let mut bridged = 0u64;
+    for l in fx.layouts.values() {
+        let mut chunks: Vec<(u64, u64)> = [0usize, 2, 3]
+            .iter()
+            .flat_map(|&g| l.page_dir.groups[g].chunks.iter())
+            .filter_map(|c| c.extent())
+            .map(|(o, n)| (l.blocks.0 + o, l.blocks.0 + o + n))
+            .collect();
+        chunks.sort_unstable();
+        let wanted: u64 = chunks.iter().map(|(s, e)| e - s).sum();
+        let first = chunks.first().expect("chunks").0;
+        let last = chunks.iter().map(|c| c.1).max().expect("chunks");
+        whole += wanted;
+        bridged += (last - first) - wanted;
+        // The run is one GET from the first chunk to the last.
+        assert_eq!(
+            gets.iter()
+                .filter(|g| fx.layouts[&g.key].object == l.object
+                    && g.start == first
+                    && g.end == last)
+                .count(),
+            1,
+            "one GET spans row groups 0 to 3"
+        );
+    }
+    let group1: u64 = fx
+        .layouts
+        .values()
+        .map(|l| {
+            let (s, e) = l.group_span(1);
+            e - s
+        })
+        .sum();
+    assert!(
+        bridged >= group1 && bridged > 0,
+        "the bridge holds row group 1"
+    );
+    let plan = &phases.plan;
+    let split = phases.plan_wire;
+    eprintln!(
+        "split: tail {} B in {} GETs, whole {} B in {} GETs, bridged {} B in {} GETs",
+        split.tail_section_bytes,
+        split.tail_section_gets,
+        split.whole_object_bytes,
+        split.whole_object_gets,
+        split.bridged_bytes,
+        split.bridged_gets
+    );
+    assert_eq!(
+        (
+            split.tail_section_bytes,
+            split.whole_object_bytes,
+            split.bridged_bytes
+        ),
+        (tail, whole, bridged),
+        "fallback route: the exact split"
+    );
+    assert_eq!(
+        (
+            split.whole_object_gets,
+            split.bridged_gets,
+            split.tail_section_gets
+        ),
+        (
+            OBJECTS as u64,
+            OBJECTS as u64,
+            plan.s3_requests(AccountedOp::Get) - OBJECTS as u64
+        )
+    );
+    assert_eq!(split.total_bytes(), plan.s3_bytes(AccountedOp::Get));
+
+    // The surface the SQL endpoint renders under `stats.phases`.
+    let entry = plan_entry(&phases);
+    assert_eq!(entry["tailSectionWireBytes"], tail);
+    assert_eq!(entry["wholeObjectWireBytes"], whole);
+    assert_eq!(entry["bridgedWireBytes"], bridged);
+    assert_eq!(entry["tailSectionGetRequests"], split.tail_section_gets);
+    assert_eq!(entry["wholeObjectGetRequests"], OBJECTS as u64);
+    assert_eq!(entry["bridgedGetRequests"], OBJECTS as u64);
+    assert_eq!(
+        entry["s3GetWireBytes"],
+        tail + whole + bridged,
+        "the three figures sum to the plan's wire bytes"
+    );
+    for other in ravel_sql::stats_json::phase_costs_json(&phases) {
+        if other["phase"] != "plan" {
+            assert!(
+                other.get("bridgedWireBytes").is_none(),
+                "only the plan entry carries the split: {other}"
+            );
+        }
+    }
 }

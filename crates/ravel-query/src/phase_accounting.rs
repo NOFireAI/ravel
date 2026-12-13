@@ -288,6 +288,105 @@ impl PhaseWireByteCounts {
     }
 }
 
+/// The plan phase's RLOG wire bytes and GETs split by what they read (issue
+/// #5064). Every figure is WIRE bytes of live store GETs; cache-served bytes
+/// are in none of them.
+///
+/// - Tail-section bytes: the suffix probe, a footer chase, and the FOOTER,
+///   FIELD_DIR, STREAM_DIR, PAGE_DIR, SKIP_IDX, BLOOM and POSTINGS ranges a
+///   plan reads, less any bytes coalescing bridged between them.
+/// - Whole-object bytes: what the whole-object plan fallback read to get
+///   block data: a whole-object (or covering) GET, or, on its ranged route,
+///   the BLOCKS ranges of every column of the candidate blocks, less any bytes
+///   coalescing bridged between them.
+/// - Bridged bytes: bytes inside a coalesced GET that no wanted range asked
+///   for, which the fetch policy's gap (ADR-2414) read to save a request.
+///
+/// For a plan read the three byte figures sum to its plan wire bytes. The
+/// GET figures split the same GETs into tail-section and whole-object GETs;
+/// `bridged_gets` counts those of them that bridged any bytes, so it overlaps
+/// the other two. KEY_IDX reads are the [`QueryPhase::KeyIndex`] phase's, not
+/// the plan's, and a plan-phase GET outside an RLOG plan read (a logs
+/// `.cstat` load) is in none of these figures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanWireSplit {
+    pub tail_section_bytes: u64,
+    pub tail_section_gets: u64,
+    pub whole_object_bytes: u64,
+    pub whole_object_gets: u64,
+    pub bridged_bytes: u64,
+    pub bridged_gets: u64,
+}
+
+impl PlanWireSplit {
+    /// Field-wise saturating sum.
+    #[must_use]
+    pub fn saturating_add(&self, other: &PlanWireSplit) -> PlanWireSplit {
+        PlanWireSplit {
+            tail_section_bytes: self
+                .tail_section_bytes
+                .saturating_add(other.tail_section_bytes),
+            tail_section_gets: self
+                .tail_section_gets
+                .saturating_add(other.tail_section_gets),
+            whole_object_bytes: self
+                .whole_object_bytes
+                .saturating_add(other.whole_object_bytes),
+            whole_object_gets: self
+                .whole_object_gets
+                .saturating_add(other.whole_object_gets),
+            bridged_bytes: self.bridged_bytes.saturating_add(other.bridged_bytes),
+            bridged_gets: self.bridged_gets.saturating_add(other.bridged_gets),
+        }
+    }
+
+    /// The three byte figures summed: the plan wire bytes they split.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.tail_section_bytes
+            .saturating_add(self.whole_object_bytes)
+            .saturating_add(self.bridged_bytes)
+    }
+}
+
+/// The running [`PlanWireSplit`] of one [`PhaseAccounting`], shared by its
+/// clones.
+#[derive(Debug, Default)]
+struct PlanWireCounter {
+    tail_section_bytes: AtomicU64,
+    tail_section_gets: AtomicU64,
+    whole_object_bytes: AtomicU64,
+    whole_object_gets: AtomicU64,
+    bridged_bytes: AtomicU64,
+    bridged_gets: AtomicU64,
+}
+
+impl PlanWireCounter {
+    fn add(&self, split: &PlanWireSplit) {
+        for (slot, value) in [
+            (&self.tail_section_bytes, split.tail_section_bytes),
+            (&self.tail_section_gets, split.tail_section_gets),
+            (&self.whole_object_bytes, split.whole_object_bytes),
+            (&self.whole_object_gets, split.whole_object_gets),
+            (&self.bridged_bytes, split.bridged_bytes),
+            (&self.bridged_gets, split.bridged_gets),
+        ] {
+            slot.fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> PlanWireSplit {
+        PlanWireSplit {
+            tail_section_bytes: self.tail_section_bytes.load(Ordering::Relaxed),
+            tail_section_gets: self.tail_section_gets.load(Ordering::Relaxed),
+            whole_object_bytes: self.whole_object_bytes.load(Ordering::Relaxed),
+            whole_object_gets: self.whole_object_gets.load(Ordering::Relaxed),
+            bridged_bytes: self.bridged_bytes.load(Ordering::Relaxed),
+            bridged_gets: self.bridged_gets.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Six independent [`QueryAccounting`] handles, one per [`QueryPhase`]
 /// (issue #796). Cheap to clone: each phase handle is itself an `Arc`-backed
 /// clone, exactly like `QueryAccounting`, so cloning the whole struct clones
@@ -323,6 +422,9 @@ pub struct PhaseAccounting {
     /// time to (ADR-4802 decision 1). `None` runs no phase timer and reads no
     /// clock.
     timings: Option<Arc<QueryTimings>>,
+    /// The plan phase's wire bytes split by what they read (issue #5064),
+    /// shared by every clone.
+    plan_wire: Arc<PlanWireCounter>,
 }
 
 impl PhaseAccounting {
@@ -365,6 +467,7 @@ impl PhaseAccounting {
             decoded_cache: Arc::default(),
             dictionary_probe: Arc::default(),
             timings: None,
+            plan_wire: Arc::default(),
         }
     }
 
@@ -378,6 +481,13 @@ impl PhaseAccounting {
     /// The request timings per-phase time is charged to, if any.
     pub(crate) fn timings(&self) -> Option<&Arc<QueryTimings>> {
         self.timings.as_ref()
+    }
+
+    /// Add one plan read's [`PlanWireSplit`] to this handle's running split.
+    /// The caller records the same read's GETs on [`Self::plan`], so the split
+    /// describes bytes that handle already counts.
+    pub fn add_plan_wire(&self, split: &PlanWireSplit) {
+        self.plan_wire.add(split);
     }
 
     /// This attempt's decoded-column cache counters.
@@ -476,6 +586,7 @@ impl PhaseAccounting {
             scan: self.scan.snapshot(),
             key_index: self.key_index.snapshot(),
             fetch: self.fetch.snapshot(),
+            plan_wire: self.plan_wire.snapshot(),
         }
     }
 
@@ -511,6 +622,10 @@ pub struct PhaseAccountingSnapshot {
     pub scan: QueryAccountingSnapshot,
     pub key_index: QueryAccountingSnapshot,
     pub fetch: QueryAccountingSnapshot,
+    /// The plan phase's RLOG wire bytes split by what they read (issue
+    /// #5064). Not part of [`pooled`](Self::pooled): it splits bytes
+    /// [`Self::plan`] already counts.
+    pub plan_wire: PlanWireSplit,
 }
 
 impl PhaseAccountingSnapshot {

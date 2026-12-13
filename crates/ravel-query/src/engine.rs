@@ -3920,6 +3920,7 @@ fn combine_phase_accounting(
         scan: a.scan.saturating_add(&b.scan),
         key_index: a.key_index.saturating_add(&b.key_index),
         fetch: a.fetch.saturating_add(&b.fetch),
+        plan_wire: a.plan_wire.saturating_add(&b.plan_wire),
     }
 }
 
