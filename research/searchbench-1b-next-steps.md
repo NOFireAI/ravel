@@ -1503,3 +1503,103 @@ amendment.
 | 5 | resident memory and cache occupancy after the four statements, and the tail-section bytes per object | tail sections total 0.45 GB (band 0.40 to 0.50) for the tenant, so a metadata tier of 1 GiB holds all of it | above 2 GB: size the tier from the measured figure |
 
 ## 5. Open questions only a measurement on the box can answer
+
+Each question names the measurement, the figure this report expects
+(predicted), and what the answer decides. The numbers are the ones the text
+above cites. Questions 1, 2, 5 and 6 can each move the ranking; the rest
+move a band.
+
+1. **Is class H bound by CPU today?** ADR-5060's 80 core-seconds for Q01
+   comes from the previous tenant and an older build. Measure CPU busy per
+   second and a `perf` profile through Q01, Q08 and Q05 cold at `a5714c4af`
+   or later. Expected for Q01: 10 to 12 of 16 cores busy (`80 / 7.21 =
+   11.1`), which is 67% to 80% of the 15 read permits. Above 14 cores, the
+   read gate binds: S5 and S7 are worth little alone and S6 goes first.
+   Below 8, bytes bind alone and S5's value is its S5-alone figure or
+   better.
+2. **What is the usable network ceiling?** The fastest statements reach
+   12.4 Gbit/s (Q76, Q80) against a rated 15. Fetch every object of the
+   tenant whole and discard the bytes, at 32, 64 and 128 connections, and
+   record received MB/s per second. Expected 1,550 to 1,850 MB/s. At
+   1,550 MB/s the box is already at its ceiling on class W and every
+   prediction of the form `0.604 * GB` is a floor, not an estimate. At
+   1,850 MB/s there is 19% left that S7's concurrency could buy.
+3. **What is the 0.7 s of class H's intercept that the table does not
+   attribute?** Section 1.2 reads it from the code as the slowest object:
+   one unit, fetched on one connection, matched on one thread. Measure the
+   per-partition timeline of Q05 (the time each object's fetch ends and its
+   decode ends). Expected: the last object ends 0.5 to 0.7 s after the plan
+   pass, and the median object ends in half that. If the objects end
+   together, the 0.7 s is somewhere else and S7's stripe buys nothing.
+4. **What is the fresh tenant's shape?** This report assumes about 280
+   objects of about 49 MB, 3,820 row groups, 122 thousand blocks, and `body`
+   at 41% of stored bytes. `ravel-cli rlog footprint` on the tenant gives
+   all four. Expected within 5% of each. The `body` share scales S5 and the
+   class R figure after S4 directly: at 55% in place of 41%, S5's gain on
+   Q01 falls by about a quarter.
+5. **How do the 183 ns per row of a pushed `has_word` split?** `perf` on
+   Q01. Expected self time: zstd 25% to 40%, tokenizer and matcher 40% to
+   60%, the decode copy 10% or less. S6 is a bet that the tokenizer share
+   can be halved by an exact byte pre-filter, and there is no measurement of
+   that share at all.
+6. **How large are row sets when each distinct set in a block is stored
+   once, and how large is the dictionary?** The census with the addition in
+   section 4.2. Expected under 10% of live bytes and under 300 MB. This
+   decides whether epic B exists (row sets) and whether S9's wildcard
+   statements land near 1.5 s (dictionary).
+7. **What does the floor consist of, and what does a LIST round cost?**
+   Q82's 0.39 s cold and 0.28 s hot are read from the code as one
+   generation-history GET, the HEAD read, one to nine LISTs and the first
+   block. Time Q82 with phase timings in two sessions, one before and one
+   after the clock crosses the hour past the HEAD watermark (1 LIST against
+   9). Expected: a LIST round of 0.03 to 0.08 s, and 0.10 s of the cold
+   figure from the restart. The floor is 29% of the cold target, so after
+   epic B this is the next bottleneck and it has not been profiled.
+8. **What are the first-byte latency and the per-connection throughput of
+   S3 from this box, and does S3 throttle above 32 concurrent GETs on one
+   prefix?** The fetch policy prices a request at 70 ms and 90 MB/s
+   (6.3 MB), but the plan pass's rounds take 20 to 23 ms (section 1.2).
+   Measure time to first byte for 64 KiB, 1 MiB and 8 MiB ranges, MB/s for a
+   49 MB GET, and the count of 503 responses at 64, 128 and 256 concurrent
+   GETs. Expected: first byte 15 to 30 ms, 80 to 150 MB/s per connection, no
+   503 at 128. If the first byte is 25 ms, the true request cost is about
+   2.3 MB (`0.025 * 90`), the bridge is reading up to 4 MB too much per gap,
+   and a cost profile measured on the box is a change of one constant that
+   gives part of S5 for nothing.
+9. **Does a tenant clustering key that leads with `service.name` let class W
+   and the service-filtered TopK prune objects or blocks?** Not evaluated
+   here. Load the 100M slice with and without it and compare Q73 and Q31:
+   blocks scanned and wire bytes. Expected, if a service's rows become
+   contiguous: Q73's scan bytes fall from 91% of live bytes toward the
+   service's 43% share. It changes the load, so its cost on load time and on
+   the ADR-5008 fix has to be measured in the same run.
+10. **Which tries does the headline hot geomean use?** The table's hot
+    medians give 7.073 s and the headline is 7.018 s. Recompute from the
+    run's `stats.jsonl` with both rules (median of tries 2 and 3 pooled;
+    median over rounds of the faster of the two). Expected: the second rule
+    gives 7.018 s. Until then every hot figure here is against 7.07 s.
+11. **Does `ravel-cli load` write KEY_IDX and declared-field statistics when
+    the declaration is made just before it?** The in-process flush was not
+    traced to the declaration read. The 100M load in section 4.1, item 6,
+    answers it. Expected yes. If no, S1's adapter route is dead and the
+    engine route (7 days) is the only one.
+12. **How wide is the run-to-run spread of a statement?** The class H fit
+    has an rms residual of 0.31 s, and several predicted gains (S3 on Q28,
+    S7 on class F, S10 on Q77) are of that size. From the three rounds in
+    the run's `stats.jsonl`: the spread of each statement's cold try.
+    Expected under 5% for statements above 3 s and under 0.1 s for class F.
+    A wider spread means the small steps cannot be confirmed on one run and
+    need their own repeated measurement.
+13. **Why is Q73 4.0 s over the class H line, and Q19 9 s over Q16?** `perf`
+    on each. Expected for Q73: the sort and the four-column materialisation
+    of 43% of all rows above the scan, which S2 removes. Expected for Q19:
+    the regex automaton, since `.` in place of a literal defeats the
+    library's own literal search, which S4's pre-filter does not restore; if
+    so Q19 stays near 15 s after S4 and its row in S4's table is too low.
+
+One question the box cannot answer and a full clone can: whether the read
+path at `a5714c4af`, the SHA of the run, matches `65270fe`, where every
+`file:line` here was read. `git diff a5714c4af 65270fe -- crates/ravel-query
+crates/ravel-sql crates/ravel-logseg` on a full clone settles it. The
+stage 0 items re-check each code fact a prediction rests on, so a
+difference shows there first.
