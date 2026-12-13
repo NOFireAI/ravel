@@ -121,8 +121,12 @@ flags its implementation.
 ### 4. The leak check keeps its purpose, on the bytes it is about
 
 The judge's hot-cache leak check changes in three ways. The last two need
-#5064's split of plan wire bytes into tail-section, whole-object and
-bridged-gap bytes, so this decision lands after #5064.
+plan wire bytes split into tail-section, whole-object and bridged-gap
+bytes. ADR-5060 decision 2 item 1 asks for that split under #5057, and
+#5064 is the task that delivers it: its item 1, "Attribute plan bytes", is
+titled as covering #5057. So this decision lands after #5064 has merged
+and the split's fields are in the statement stats. T2 checks that those
+fields exist before it builds on them.
 
 - **A hot try is a leak when its data bytes are more than 10% below its
   cold try's.** Data bytes are the `s3GetWireBytes` of the scan, probe,
@@ -172,11 +176,12 @@ is predicted until the T4 re-measure.
 
 | figure | today | predicted band | source |
 |---|---|---|---|
-| hot geomean, 57 common, against #5058 | 7.018 s | 5.9 to 6.5 s, predicted (point 6.12 s); T4 runs on a main that also has #5064 and #5067, so T4's band is re-registered against the then-current baseline before it runs | #5058 round JSON (comment 7662523530); 37 statements that plan from tails each lose 0.49 s of hot time, floored at 0.15 s. The 0.49 s is measured on Q77 alone (0.70 to 0.21 s), with the read cache admitting everything (stage 0 C2, comment 7678470751), and Q77's scan is 5 to 22 MB, so the saving is its tails |
+| hot geomean, 57 common, against #5058 | 7.018 s | 5.9 to 6.5 s, predicted (point 6.12 s); T4 runs on a main that also has #5064, #5067 and epic #5086 (whose key index changes which statements plan from tails), so T4's band is re-registered against the then-current baseline before it runs | #5058 round JSON (comment 7662523530); 37 statements that plan from tails each lose 0.49 s of hot time, floored at 0.15 s. The 0.49 s is measured on Q77 alone (0.70 to 0.21 s), with the read cache admitting everything (stage 0 C2, comment 7678470751), and Q77's scan is 5 to 22 MB, so the saving is its tails |
 | cold geomean, 57 common | 7.275 s | 7.1 to 7.35 s, predicted (unchanged within noise) | stage 0, comment 7678470751: Q01's plan served 75 MB of tails from the cache inside the cold try; the scan's 3.75 GB of within-statement BLOCKS reuse is outside the tail scope |
 | hot over cold | 0.965 | 0.82 to 0.92, predicted | predicted, the quotient of the two rows above |
 | Q77 hot | 0.68 s | 0.15 to 0.30 s, predicted | stage 0 C2, comment 7678470751: 0.23 and 0.19 s with a 32 GiB cache |
-| Q81 hot | 7.73 s | 7.3 to 8.3 s, predicted (unchanged: whole-object plan reads are not admitted) | stage 0 C1, comment 7678470751, caches off |
+| Q81 hot, on a tenant loaded without the `service.name` key index | 7.73 s | 7.3 to 8.3 s, predicted (unchanged: whole-object plan reads are not admitted) | stage 0 C1, comment 7678470751, caches off |
+| Q81 hot, on a tenant loaded with the key index (ADR-5086 decision 2) | 7.73 s | 0.15 to 0.6 s, predicted: the plan reads KEY_IDX and tail sections, which the tier admits | predicted; stage 0 A6, #5086 comment 7679527316: 0.24 s cold on 100M |
 | hot tail-section bytes over the common set | equal to cold | at most 5% of cold, predicted | predicted, from decision 4 |
 | hot cache leaks | 0 | 0, predicted | predicted; ADR-4991 decision 3 as this ADR states it |
 | server RSS growth from the tier | 0 | at most 1.1 GB, predicted | 0.398 GB of tails, `rlog footprint`, measured 2026-12-13 |
@@ -185,6 +190,16 @@ The 37 statements are the common-set `has_word` statements, less Q09 (which
 plans nothing) and the mixed shapes Q31, Q66, Q68, Q69 and Q72, which read
 whole objects until #5064 lands. With #5064 in, those five join, and the
 same 0.49 s saving gives 6.09 s.
+
+**Interaction with epic #5086.** ADR-5086 decision 2 makes the adapter
+declare a `service.name` key index before the load. Q73, Q76, Q80 and Q81
+then plan from KEY_IDX and tail sections instead of whole objects, so they
+join the statements this tier serves on the hot try, and the mixed shapes
+are pruned by the key index as well. #5086's re-measure (its T5) runs
+first, or in the same run as this epic's T4. Either way, the hot-geomean
+and Q81 bands here are re-registered from that run's measured state before
+T4 is judged. The whole-object leak case is still exercised by T2's
+`kit.test.sh` fixtures, which do not depend on how a tenant was loaded.
 
 The saving per statement is fixed while scan costs fall. So the tier is
 worth more after the epics that cut scan time: the research report predicts
@@ -195,7 +210,7 @@ worth more after the epics that cut scan time: the research report predicts
 | ID | Title | Crates | Acceptance test | Risk | Deps |
 |---|---|---|---|---|---|
 | T1 | `--cache-admit tail`: the read cache admits tail extents only | ravel-server (config.rs, store.rs), ravel-query (log_fetcher.rs admission points) | `ravel-server` test `cache_admit_tail_serves_tails_and_never_blocks` through the shipping SQL logs scan: a second statement's plan tail bytes come from the cache, its BLOCKS bytes and whole-object reads come from the store, and the cache holds no BLOCKS key; plus `cache_admit_tail_with_zero_bytes_is_refused` | medium | #5064 merged (shares log_fetcher.rs) |
-| T2 | Leak check on data bytes; tail-cache assertion | benchmarks/searchbench/kit (judge, prereg.toml, kit.test.sh) | `kit.test.sh` cases: a hot Q81-shaped try served whole objects from a cache fails; a hot try with zero tail bytes and equal data bytes passes; a run whose hot tail bytes exceed 5% of cold fails | low | #5064 merged (the byte split it reads) |
+| T2 | Leak check on data bytes; tail-cache assertion | benchmarks/searchbench/kit (judge, prereg.toml, kit.test.sh) | `kit.test.sh` cases: a hot Q81-shaped try served whole objects from a cache fails; a hot try with zero tail bytes and equal data bytes passes; a run whose hot tail bytes exceed 5% of cold fails | low | #5064 merged, which delivers #5057's plan-byte split; the task refuses to start if the split's fields are absent from the statement stats |
 | T3 | Adapter flags and the ADR-4991 amendment | benchmarks/searchbench/ravel (start, README.md), docs/adrs/4991-searchbench-on-s3.md | `searchbench.test.sh` check that `start` passes `--cache-admit tail` with a non-zero `--cache-max-bytes`; `check-amendment-integrity.sh` passes | low | T1 |
 | T4 | Re-measure: the full 1B kit run | operator, AWS | the Consequences bands, judged | low | T1, T2, T3 |
 

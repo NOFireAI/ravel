@@ -82,9 +82,8 @@ The extra is the filter DataFusion evaluates above the scan.
 - the mixed `has_word` shapes (Q31, Q66, Q68, Q69, Q72), #5064;
 - the descending TopK block skip (Q73's tie handling), #5067.
 
-ADR-5060 decision 2 also keeps block pruning for regex and LIKE out until a
-required-word extraction is measured. This epic prunes nothing for regex or
-LIKE. It only evaluates them more cheaply.
+This epic prunes no block for regex or LIKE (decision 4 says why). It only
+evaluates them more cheaply.
 
 ## Decision
 
@@ -145,10 +144,16 @@ no Arrow string array is built for rows the predicate rejects.
 - **Pre-check.** Before running the regex on a row, the reader checks the
   exact literal substrings that every match must contain, taken from the
   pattern's literal prefix or required run. With the `i` flag, a required
-  literal is used only if it is ASCII, and it is matched ASCII
-  case-insensitively. A non-ASCII literal under `i` gives no pre-check,
-  because Unicode simple case folding can map it to bytes of another length.
-  Q16's required run is `charg`, which is ASCII. A row without them is rejected
+  literal is used only if every one of its characters has a simple case
+  folding class that is entirely ASCII, and it is then matched ASCII
+  case-insensitively. A character whose class reaches outside ASCII
+  disqualifies the literal: `k` (U+212A KELVIN SIGN folds to it), `s` (U+017F
+  LATIN SMALL LETTER LONG S) and any non-ASCII character. A body holding
+  `maſſ` must still match `(?i)mass`, and an ASCII-only check would reject
+  it. The disqualifying set is computed from the `regex-syntax` crate's
+  simple case folding table, the one the verifier uses, not written by hand.
+  Q16's required run is `charg`, whose characters all fold within ASCII. A
+  row without the required literals is rejected
   without running the regex. Taking the literals is conservative: a pattern
   whose required literals cannot be proven gets no pre-check, and the regex
   runs on every row.
@@ -156,7 +161,12 @@ no Arrow string array is built for rows the predicate rejects.
   crate and flags as decision 1, so answers are byte-identical to the
   unpushed path.
 - **No block pruning.** No bloom or block statistic prunes for these
-  predicates (ADR-5060 decision 2).
+  predicates. This is this ADR's own decision: pruning a block for a regex
+  needs words that every match provably contains, taken from the pattern and
+  matched by the bloom's tokenizer. Nothing has measured how many corpus
+  patterns yield such words, or whether a bloom built from tokens agrees with
+  a regex on raw bytes. Regex pruning needs that measurement and its own
+  decision.
 
 ```mermaid
 flowchart LR
@@ -176,9 +186,10 @@ flowchart LR
   same plan bytes with no engine change. The engine route stays available
   for tenants that cannot declare before they load. It is not needed here,
   and it would edit `log_fetcher.rs`, which #5064 is changing.
-- **Regex block pruning from required words.** ADR-5060 decision 2 keeps it
-  out until required-word extraction is measured on the corpus. This epic
-  evaluates and does not prune.
+- **Regex block pruning from required words.** Rejected for now. No one has
+  measured how often the corpus's patterns yield provable required words, or
+  whether the bloom's tokens agree with a regex on raw bytes (decision 4).
+  This epic evaluates and does not prune.
 - **Leave regex in DataFusion and only cache the compiled pattern.**
   Decision 1 does exactly that as its first step. It does not remove the
   Arrow string building and copy (10.0% of Q16's CPU), or the regex runs on
@@ -194,7 +205,7 @@ predicted until T5.
 
 | figure | today | predicted band | source |
 |---|---|---|---|
-| cold geomean, 57 common, against #5058 | 7.275 s | 4.9 to 5.7 s, predicted (point 5.29 s); T5 runs on a main that also has #5064 and #5067, so T5's geomean band is re-registered against the then-current baseline before it runs, and the per-statement rows below are the acceptance figures | predicted; today from #5058 comment 7662523530; log gains add: decision 2 `ln(8.47/0.80)+ln(8.31/0.90)+ln(8.33/0.90)+ln(20.75/14.0)` = 7.20/57 = 0.126; decision 3 0.037 and decision 4 (including decision 1) 0.155 from research report section 3.1; `7.276*exp(-0.318)` |
+| cold geomean, 57 common, against #5058 | 7.275 s | 4.9 to 5.7 s, predicted (point 5.29 s); T5 runs on a main that also has #5064 and #5067, and possibly epic #5087's tail-cache tier, which moves hot figures only; T5's geomean band is re-registered against the then-current baseline before it runs, and the per-statement rows below are the acceptance figures. T5 runs first or shares a run with #5087's T4, whose bands are re-registered from T5's measured state | predicted; today from #5058 comment 7662523530; log gains add: decision 2 `ln(8.47/0.80)+ln(8.31/0.90)+ln(8.33/0.90)+ln(20.75/14.0)` = 7.20/57 = 0.126; decision 3 0.037 and decision 4 (including decision 1) 0.155 from research report section 3.1; `7.276*exp(-0.318)` |
 | Q81 cold | 8.32 s | 0.3 to 1.1 s, predicted | A1, comment 7678471024; A6, comment 7679527316: 0.24 s on 100M |
 | Q16 cold, after decision 1 alone | 24.26 s | 19.5 to 22.0 s, predicted | A3, comment 7678471024: 15.6% of CPU is compile, at 83% CPU busy |
 | Q16 cold, after decision 4 | 24.26 s | 8.5 to 11.5 s, predicted | predicted, research report S4 |
