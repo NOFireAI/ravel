@@ -5196,7 +5196,9 @@ ravel_cli_sha256 = "$GCP_CLI_SHA"
 machine = "c2d-highcpu-16"
 EOF
 
-# write_gcp_toml FILE: a GCP run.toml for the stubs.
+# write_gcp_toml FILE: a GCP run.toml for the stubs. A round's deadline is whole
+# epoch seconds, so a 1 s round that opens late in a second can end before its
+# first call, which leaves its figures null.
 write_gcp_toml() {
   cat >"$1" <<EOF
 cloud = "gcp"
@@ -5209,7 +5211,7 @@ ravel_cli_sha256 = "$GCP_CLI_SHA"
 phases = ["benchmark", "concurrent"]
 concurrent_rounds = 1
 concurrent_connections = 2
-concurrent_duration_s = 1
+concurrent_duration_s = 2
 project = "kit-test-project"
 region = "us-central1"
 zone = "us-central1-a"
@@ -5618,6 +5620,25 @@ else
   fail "gcp box run" "exit $code; $(head -n 3 "$GOUT/FAILED" 2>/dev/null); run.log: $(tail -n 5 "$GBOX/kit/run.log")"
 fi
 
+# Catches: a box whose concurrent phase recorded no call, so the figures the
+# fetch and pre-registration cases below read are null. GCP_GAP names them, and
+# those cases repeat it when they fail.
+GCP_GAP="$(python3 - "$GOUT/results.json" <<'PY' 2>&1 | tail -n 1
+import json, sys
+c = json.load(open(sys.argv[1]))["concurrent"]
+p = c["pooled"]
+gap = ["concurrent.pooled." + k for k in ("qps_pooled", "error_ratio_weighted") if p[k] is None]
+if gap:
+    print("the GCP box run left %s null: its concurrent phase recorded %d calls in %d round(s) of %s s"
+          % (" and ".join(gap), p["calls"], p["rounds"], c["duration_s"]))
+PY
+)"
+if [ -z "$GCP_GAP" ]; then
+  pass "the GCP box run records the concurrent figures the fetch and pre-registration cases read"
+else
+  fail "gcp concurrent figures" "$GCP_GAP"
+fi
+
 # Catches: an S3 setting reaching a --store gcs process (ADR-3456 D6 refuses
 # it, from the command line or the environment), a command run against
 # another store, an LD_PRELOAD the release does not ship, or a build step on
@@ -5704,7 +5725,8 @@ if u["data_size"] != r["provenance"]["store_footprint"]["tenants"]["0123abcd"]["
     bad.append("data_size %r" % u["data_size"])
 if u["machine"] != "c2d-highcpu-16" or not isinstance(u["load_time"], int):
     bad.append("machine or load_time")
-if u["concurrent_qps"] != round(r["concurrent"]["pooled"]["qps_pooled"], 3):
+qps = r["concurrent"]["pooled"]["qps_pooled"]
+if qps is None or u["concurrent_qps"] != round(qps, 3):
     bad.append("concurrent_qps")
 print("; ".join(bad))
 PY
@@ -5713,7 +5735,7 @@ if [ "$code" = 0 ] && [ -z "$up" ] && [ "$(grep -c '^PASS ' "$TMP/gfetch.out")" 
   && ! grep -q '^MISS\|^UNJUDGED' "$TMP/gfetch.out"; then
   pass "fetch-gcp writes the ClickBench results file and passes all 25 pre-registered figures"
 else
-  fail "fetch-gcp" "exit $code, '$up': $(tail -n 3 "$TMP/gfetch.err") $(grep -v '^PASS' "$TMP/gfetch.out" | head -n 3)"
+  fail "fetch-gcp" "${GCP_GAP:+$GCP_GAP; }exit $code, '$up': $(tail -n 3 "$TMP/gfetch.err") $(grep -v '^PASS' "$TMP/gfetch.out" | head -n 3)"
 fi
 
 # prereg_case NAME WANT_CODE WANT PREREG RESULTS PROGRESS: kit.py prereg on
@@ -5725,7 +5747,7 @@ prereg_case() {
   if [ "$code" = "$want_code" ] && grep -qF -- "$want" "$TMP/prereg-case.out"; then
     pass "the pre-registration judge: $name"
   else
-    fail "prereg $name" "exit $code: $(grep -v '^PASS' "$TMP/prereg-case.out" | head -c 300)"
+    fail "prereg $name" "${GCP_GAP:+$GCP_GAP; }exit $code: $(grep -v '^PASS' "$TMP/prereg-case.out" | head -c 300)"
   fi
 }
 GRES="$TMP/gfetch/A/results.json"
@@ -5762,7 +5784,7 @@ python3 "$KIT_SRC/lib/kit.py" prereg "$GCP_PREREG" "$GRES" "$GPROG" "$TMP/gfetch
 if [ "$code" = 1 ] && grep -q '^MISS .*store_identity' "$TMP/prereg-other.out"; then
   pass "the pre-registration judge: the store identity must name the run's own bucket"
 else
-  fail "prereg other bucket" "exit $code"
+  fail "prereg other bucket" "${GCP_GAP:+$GCP_GAP; }exit $code"
 fi
 
 # gcp_box_fails NAME STEP [ENV=VALUE...]: the box must upload FAILED naming
