@@ -29,7 +29,7 @@ use ravel_bench::token_census_tenant::{
 };
 use ravel_logseg::RlogConfig;
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::s3::{S3Config, S3Store};
+use ravel_object_store::s3::S3Store;
 use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_types::{TenantHash, TenantId};
 use serde::Serialize;
@@ -143,24 +143,6 @@ fn process_cpu_s() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
 }
 
-fn s3_config_from_env() -> S3Config {
-    let get = |key: &str| std::env::var(key).unwrap_or_default();
-    S3Config {
-        bucket: get("RAVEL_S3_BUCKET"),
-        region: get("RAVEL_S3_REGION"),
-        endpoint: std::env::var("RAVEL_S3_ENDPOINT").ok(),
-        access_key_id: get("RAVEL_S3_ACCESS_KEY_ID"),
-        secret_access_key: get("RAVEL_S3_SECRET_ACCESS_KEY"),
-        allow_http: std::env::var("RAVEL_S3_ALLOW_HTTP").as_deref() == Ok("true"),
-        force_path_style: std::env::var("RAVEL_S3_FORCE_PATH_STYLE").as_deref() != Ok("false"),
-        kms_key_id: None,
-        session_token: None,
-        credentials_file: None,
-        auth: Default::default(),
-        instance_metadata_endpoint: None,
-    }
-}
-
 fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "none".to_string(), |v| v.to_string())
 }
@@ -181,9 +163,10 @@ async fn run(args: &Args) -> Result<bool, String> {
             (None, None) => return Err("name the tenant: --tenant-hash or --tenant".into()),
         };
         let store: Arc<dyn ObjectStoreBackend> = match args.store {
-            StoreKind::S3 => {
-                Arc::new(S3Store::new(s3_config_from_env()).map_err(|e| format!("S3 store: {e}"))?)
-            }
+            StoreKind::S3 => Arc::new(
+                S3Store::new(ravel_bench::harness::s3_config_from_env())
+                    .map_err(|e| format!("S3 store: {e}"))?,
+            ),
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

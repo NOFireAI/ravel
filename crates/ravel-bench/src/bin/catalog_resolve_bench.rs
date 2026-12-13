@@ -16,7 +16,7 @@ use ravel_commit::publish::RetryPolicy;
 use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::s3::{S3Config, S3Store};
+use ravel_object_store::s3::S3Store;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
     PageToken, Pin, PinnedRead, PutOptions, PutOutcome, StoreError,
@@ -83,24 +83,6 @@ struct Args {
     /// selectivity is `1 / gate_segments`.
     #[arg(long, default_value_t = 200)]
     gate_segments: u32,
-}
-
-fn s3_config_from_env() -> S3Config {
-    let get = |key: &str| std::env::var(key).unwrap_or_default();
-    S3Config {
-        bucket: get("RAVEL_S3_BUCKET"),
-        region: get("RAVEL_S3_REGION"),
-        endpoint: std::env::var("RAVEL_S3_ENDPOINT").ok(),
-        access_key_id: get("RAVEL_S3_ACCESS_KEY_ID"),
-        secret_access_key: get("RAVEL_S3_SECRET_ACCESS_KEY"),
-        allow_http: std::env::var("RAVEL_S3_ALLOW_HTTP").as_deref() == Ok("true"),
-        force_path_style: std::env::var("RAVEL_S3_FORCE_PATH_STYLE").as_deref() != Ok("false"),
-        kms_key_id: None,
-        session_token: None,
-        credentials_file: None,
-        auth: Default::default(),
-        instance_metadata_endpoint: None,
-    }
 }
 
 /// Store requests are the metric that matters for this benchmark (wall time
@@ -598,9 +580,10 @@ async fn main() {
     let args = Args::parse();
     let raw_store: Arc<dyn ObjectStoreBackend> = match args.store {
         StoreKind::Memory => Arc::new(MemoryStore::new()),
-        StoreKind::S3 => {
-            Arc::new(S3Store::new(s3_config_from_env()).expect("build S3Store from RAVEL_S3_* env"))
-        }
+        StoreKind::S3 => Arc::new(
+            S3Store::new(ravel_bench::harness::s3_config_from_env())
+                .expect("build S3Store from RAVEL_S3_* env"),
+        ),
     };
 
     match args.scenario {
