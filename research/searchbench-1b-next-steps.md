@@ -582,6 +582,76 @@ Read against the two targets:
   answers Q01, Q02 and Q30 and nothing else in the common set: 2.47 s after
   every scan step, against 1.25 s with row sets.
 
+### S1. Plan `"service.name" = ...` from the object's tail
+
+**What changes.** Class W reads every object whole to plan (section 1.3).
+There are two routes to the same result, and the first needs no engine
+change.
+
+- *Adapter route.* `benchmarks/searchbench/ravel/load` declares the typed
+  columns after compaction and the fold (`:65-73`). Move the declaration
+  before `ravel-cli load` and add `--key-index service.name
+  --readers-rolled-out` (`services/ravel-cli/src/main.rs:1676-1695`). The
+  flush then writes a KEY_IDX section from the declaration in force
+  (`crates/ravel-ingest/src/log_shard.rs:1059-1061`, `:1129-1130`) and the
+  compactor carries the inputs' KEY_IDX fields to its output
+  (`crates/ravel-maintain/src/rlog.rs:67-71`). With a KEY_IDX answer on an
+  object above the plan bound, the plan reads the directories and BLOOM for
+  the named blocks and no BLOCKS byte (docs/query-engine.md:1059-1063).
+- *Engine route.* In `crates/ravel-query/src/log_fetcher.rs`, when the key
+  probe declines (`:7279-7285`) the plan drops to the whole-object fallback
+  (`:2648-2674`). Plan the remaining `Equals` arm from the tail instead, as
+  the `has_word` arms are since ADR-5009. And in
+  `crates/ravel-sql/src/logs_scan/mod.rs:3764-3768`, turn an equality on a
+  declared resource attribute into the stream filter the fetcher can already
+  resolve from STREAM_DIR (`LogQuery::with_stream_attr`,
+  `crates/ravel-query/src/log_fetcher.rs:303`; `matching_streams_in`,
+  `:4615`). A stream arm also lets the reader prove a whole block matches
+  without evaluating rows (`crates/ravel-logseg/src/reader.rs:2522-2546`).
+  This is ADR-5060 decision 2.2 (the Q31, Q66, Q68 and Q72 shapes) widened
+  to the pure-equality shapes Q73 and Q81.
+
+**Statements moved (predicted).** Bytes after the change are today's scan
+bytes, plus the 1.56 GB the scan no longer inherits from the plan, plus a
+0.45 GB tail plan.
+
+| statement | today s | arithmetic | predicted s |
+|---|---|---|---|
+| Q81 | 8.47 | floor + tail plan, as Q77 to Q79 (0.75 to 0.80) | 0.80 |
+| Q76, Q80 | 8.31, 8.33 | as Q78, which also stops after a short scan (0.93) | 0.90 |
+| Q68 | 12.93 | 16.845 - 12.913 + 1.56 + 0.45 = 5.94 GB; 1.46 + 0.604 * 5.94 | 5.05 |
+| Q72 | 13.17 | 18.779 - 12.913 + 2.01 = 7.88 GB | 6.22 |
+| Q31 | 13.10 | 18.877 - 12.913 + 2.01 = 7.97 GB | 6.28 |
+| Q66 | 13.25 | 18.889 - 12.913 + 2.01 = 7.99 GB | 6.28 |
+| Q73 | 20.75 | min(12.381 + 1.56, 13.68) + 0.45 = 14.13 GB gives 9.99; plus its 4.0 s over the line today | 14.0 |
+
+**Predicted geomean after it:** cold 6.07 s, hot 5.88 s.
+
+**Risk.** No format change on either route. The adapter route adds KEY_IDX
+bytes to every object and declared-field statistics that today's objects
+lack, so the data size and the load time both move and their bands on the
+run need re-registering. It writes a version-4 tenant config record, which
+is why the flag asks for `--readers-rolled-out`. Whether `ravel-cli load`'s
+in-process flush picks up a declaration made just before it was not traced;
+the stage 0 checks it. The engine route changes which bytes a plan reads for
+a shape that has answer-affecting tests today; it needs a differential test
+against the whole-object plan.
+
+**Size.** Adapter route: 2 days plus a reload (5,802 s) and a query round.
+Engine route: about 7 days.
+
+**Stage 0.**
+
+1. On the kept tenant, run Q81 once and read `stats.phases[]`. Expected: the
+   `plan` phase carries 12.9 GB (band 12.5 to 13.3 GB), `keyIndex` carries no
+   bytes or only declined probes, `plan_full_reads` is within 10% of the
+   object count. Outside the band, the class W reading in section 1.3 is
+   wrong and S1 is re-derived before any work.
+2. Load the 100M slice with the declaration first. Expected: Q81's `plan`
+   wire bytes under 5% of the tenant's live bytes and `plan_full_reads` 0.
+   If the plan still reads objects whole, the adapter route is dead and the
+   engine route is the step.
+
 ## 4. Recommended first epics
 
 ## 5. Open questions only a measurement on the box can answer
