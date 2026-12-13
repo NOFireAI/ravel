@@ -499,8 +499,8 @@ budget.
 So the cold target is reachable only if most class H statements stop reading
 and tokenizing bodies at query time, and class R either does the same or
 drops to about 5 s. The hot target needs that plus a hot try that does not
-re-read what it used to plan. Section 3 predicts 2.7 s cold for every step
-that keeps scanning bodies, taken together, and 0.9 to 1.25 s once an exact
+re-read what it used to plan. Section 3 predicts 2.85 s cold for every step
+that keeps scanning bodies, taken together, and 0.90 to 1.26 s once an exact
 token index answers from row sets.
 
 ## 3. Candidate steps, ranked
@@ -539,16 +539,18 @@ Each step alone, applied to the run as measured. "Gain per day" is
 | rank | step | cold s | hot s | days | gain per day | format change |
 |---|---|---|---|---|---|---|
 | 1 | S1 plan `"service.name" = ...` from the tail | 6.07 | 5.88 | 2 (adapter) to 7 (engine) | 0.091 to 0.026 | none |
-| 2 | S7 request concurrency and unit of work | 6.72 | 6.39 | 2 (flags) to 8 (code) | 0.040 to 0.010 | none |
-| 3 | S9 token predicates answered from the dictionary | needs S8; 1.25 to 0.90 after it | 1.13 to 0.80 | 12 | 0.028 | none beyond S8 |
+| 2 | S9 token predicates answered from the dictionary | needs S8; 1.26 to 0.90 after it | 1.13 to 0.80 | 12 | 0.028 | none beyond S8 |
+| 3 | S7 request concurrency and unit of work | 6.95 | 6.63 | 2 (flags) to 8 (code) | 0.023 to 0.006 | none |
 | 4 | S5 + S6 read only the wanted columns, pre-filter `has_word` | 5.38 | 5.16 | 18 | 0.017 | none, if the stage 0 holds |
-| 5 | S4 body regex matched in the reader | 6.23 | 6.02 | 10 | 0.015 | none |
-| 6 | S8 exact token index with row sets | 3.85 alone; 2.69 to 1.25 after S1 to S7 | 3.61; 2.52 to 1.13 | 50 | 0.015 | yes: new key prefix, proto fields, HEAD version |
+| 5 | S8 exact token index with row sets | 3.85 alone; 2.85 to 1.26 after the scan steps | 3.61; 2.68 to 1.13 | 50 | 0.016 | yes: new key prefix, proto fields, HEAD version |
+| 6 | S4 body regex matched in the reader | 6.23 | 6.02 | 10 | 0.015 | none |
 | 7 | S2 descending TopK skips blocks by time | 6.48 | 6.28 | 10 | 0.012 | none |
 | 8 | S3 any boolean shape of `has_word` pushed down | 7.01 | 6.81 | 5 | 0.007 | none |
 | hot only | S10 metadata cache tier, ADR-4991 amended | 7.28 | 6.60 | 5 | hot: 0.014 | none |
 | hot only | S11 data cache on (a different method) | 7.28 | 4.84 | 0 | not comparable | none |
 
+S8's gain per day is taken where it lands, after the scan steps:
+`ln(2.85 / 1.26) / 50`. S9's is `ln(1.26 / 0.90) / 12`.
 S5 alone is 6.39 s and S6 alone is 7.13 s; they are ranked together because
 each removes the limit that hides the other's gain (section 1.2).
 
@@ -558,29 +560,32 @@ The same steps taken in order, each on top of the ones above it:
 |---|---|---|---|
 | the run as measured | 7.28 | 7.07 | 6.60 |
 | + S1 | 6.07 | 5.88 | |
-| + S7 | 5.49 | 5.19 | |
-| + S3 | 5.30 | 5.01 | |
-| + S4 | 4.55 | 4.29 | |
-| + S2 | 4.04 | 3.81 | |
-| + S5 + S6 (every step that still scans bodies) | 2.69 | 2.52 | 2.32 |
-| + S8 | 1.25 | 1.13 | 0.91 |
+| + S7 | 5.76 | 5.47 | |
+| + S3 | 5.56 | 5.28 | |
+| + S4 | 4.77 | 4.53 | |
+| + S2 | 4.24 | 4.01 | |
+| + S5 + S6 (every step that still scans bodies) | 2.85 | 2.68 | 2.43 |
+| + S8 | 1.26 | 1.13 | 0.91 |
 | + S9 | 0.90 | 0.80 | 0.59 |
+
+The order here is the order of work, not of rank: S8 and S9 come last
+because S8 needs S5 to pay for anything but a bare count (see S8).
 
 Read against the two targets:
 
 - **Cold, 1.34 s.** No combination of the steps that keep scanning bodies is
-  predicted below 2.7 s. S8 is the step that crosses the target (1.25 s
+  predicted below 2.8 s. S8 is the step that crosses the target (1.26 s
   predicted), and S9 gives the margin (0.90 s). If every indexed statement
   turns out 1.5 times slower than predicted, S8 gives 1.72 s and S8 with S9
-  gives 1.23 s; the target then depends on S9.
+  gives 1.24 s; the target then depends on S9.
 - **Hot, 0.89 s.** With the caches as today the hot figure tracks the cold
   one: 1.13 s after S8, 0.80 s after S9. S10 on top of S8 is predicted at
   0.91 s, and on top of S9 at 0.59 s. S11 on today's code is 4.84 s: turning
   the data cache on does not reach the hot target by itself, because it
   removes the fetch and leaves the matching.
 - A token index with per-block counts and no row sets is not enough. It
-  answers Q01, Q02 and Q30 and nothing else in the common set: 2.47 s after
-  every scan step, against 1.25 s with row sets.
+  answers Q01, Q02 and Q30 and nothing else in the common set: 2.61 s after
+  every scan step, against 1.26 s with row sets.
 
 ### S1. Plan `"service.name" = ...` from the object's tail
 
