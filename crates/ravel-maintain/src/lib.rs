@@ -77,6 +77,8 @@ pub mod scan;
 pub mod scratch_root;
 pub mod scrub;
 pub mod sweep;
+#[cfg(test)]
+pub(crate) mod test_serial;
 pub mod unnamed_marker;
 /// Worker membership and rendezvous-hash work partitioning (ADR-0065 decisions
 /// 1 and 2). Relocated to the `ravel-fleet` crate (ADR-0071) and re-exported

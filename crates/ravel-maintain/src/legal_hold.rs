@@ -1118,6 +1118,7 @@ mod tests {
         use ravel_object_store::list_all;
         use ravel_object_store::memory::MemoryStore;
 
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         write_compat(
             store.as_ref(),
