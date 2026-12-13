@@ -3284,6 +3284,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # Names the cargo profile, as in `sql-shard` above.
           key: ci-profile
+      # Select the server alone so workspace feature unification cannot supply capture.
+      - name: Check ravel-server tests with only its own features
+        run: cargo check --locked --profile ci -p ravel-server --all-features --tests
+      - name: Test ravel-server library with Antithesis and mutants without capture
+        run: cargo nextest run --locked --cargo-profile ci -p ravel-server --lib --features ravel-invariant/antithesis,ravel-invariant/antithesis-mutants
       - name: Clippy ravel-server and ravel-cli with capture and mutants
         run: cargo clippy --locked --profile ci -p ravel-server -p ravel-cli --features ravel-invariant/capture,ravel-invariant/antithesis-mutants --all-targets -- -D warnings
       - name: Test ravel-server and ravel-cli with capture and mutants
