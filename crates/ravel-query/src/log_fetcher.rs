@@ -1713,7 +1713,7 @@ impl LogSegmentFetcher {
 
     /// Reserves [`PlanSections::byte_len`] of `sections` against the budget
     /// [`Self::reserve_carried_directories`] reserves against, for a caller
-    /// that keeps a `has_word`-only plan's tail bytes for the scan of the
+    /// that keeps a tail-section plan's tail bytes for the scan of the
     /// segment (ADR-5009 decision 1). The reservation lives as long as the
     /// returned carry or any clone of it, so every subset open that places the
     /// carry shares it instead of reserving the bytes again. A refusal is
@@ -3609,7 +3609,7 @@ impl LogSegmentFetcher {
     }
 
     /// [`scan_accounted_with_tenant_subset_raw`](Self::scan_accounted_with_tenant_subset_raw),
-    /// placing `sections`, the tail regions a `has_word`-only plan read
+    /// placing `sections`, the tail regions a tail-section plan read
     /// carried with `footer` ([`KeyedSegmentPlan::sections`]), before the
     /// ranged read issues any GET (ADR-5009 decision 1). A region the read
     /// would otherwise fetch (the footer and trailer, BLOOM) is then not
@@ -3917,7 +3917,7 @@ impl LogSegmentFetcher {
             // What the plan read that produced this footer already counted
             // (#883, issue #885 review). Every footer-carrying plan read (the
             // two footer-carrying branches of `plan_segment`, and the keyed
-            // and `has_word`-only plans of `plan_segment_keyed`) reads the
+            // and tail-section plans of `plan_segment_keyed`) reads the
             // segment's directories through `plan_directories_after_probe`,
             // which counts the SKIP_IDX and PAGE_DIR probe misses into the
             // plan phase. A footer
@@ -5589,16 +5589,17 @@ pub struct KeyedSegmentPlan {
     pub key_blocks: Option<Vec<usize>>,
     /// What the probe pruned.
     pub key_index: KeyIndexPruning,
-    /// The tail bytes a `has_word`-only plan read (ADR-5009 decision 1), not
+    /// The tail bytes a tail-section plan read (ADR-5009 decision 1), not
     /// yet reserved: a caller that keeps them for the scan of this segment
     /// reserves them with [`LogSegmentFetcher::reserve_carried_sections`].
     /// `None` on every other route.
     pub sections: Option<PlanSections>,
 }
 
-/// The object regions a `has_word`-only plan read already holds (ADR-5009
+/// The object regions a tail-section plan read already holds (ADR-5009
 /// decision 1): the footer probe's extents, which hold the footer and
-/// trailer, and the BLOOM section when the probe missed it. Nothing is
+/// trailer, and each of BLOOM and POSTINGS the plan placed that the probe
+/// missed. Nothing is
 /// reserved for them: [`LogSegmentFetcher::reserve_carried_sections`] turns
 /// them into the [`CarriedPlanSections`] a subset open places, and dropping
 /// them instead leaves the scan to read its own tail.

@@ -1088,7 +1088,7 @@ and carries its tail bytes as a statement without the arm does.
 
 The plan phase's wire bytes and GETs are split by read kind in each
 `stats.signals` entry's `planWire` object, beside that entry's `phases`
-(issue #5064; `ravel_sql::stats_json::plan_wire_json`):
+(`ravel_sql::stats_json::plan_wire_json`):
 
 - `tailWireBytes` and `tailGetRequests`: the suffix probe, the footer chase,
   and the FOOTER, FIELD_DIR, STREAM_DIR, PAGE_DIR, SKIP_IDX, BLOOM and
