@@ -42,13 +42,14 @@ Three code facts narrow ADR-5009's reach:
   setting. A server compacting at its defaults wrote
   parts of 5.42 to 5.54 MB in all 12 units built in the def4 runs (full-hour
   units: 1,337 to 1,417 parts, 7.35 to 7.68 GB; to be published with the
-  phase 2 readout on #3853), so under the default policy a server-compacted
-  tenant never takes that route;
-- a descending TopK never skips blocks
-  (`crates/ravel-sql/src/logs_scan/threshold.rs:116`).
+  phase 2 readout on #3853), so under the default policy no part of that
+  size takes that route;
+- a descending TopK publishes no threshold the scan skips blocks by: the
+  scan confirms a TopK filter only for an ascending, nulls-last leading key
+  (`crates/ravel-sql/src/logs_scan/threshold.rs:108-118`).
 
-**A copied bucket never compacts and nothing says so.** A bucket seeded by
-copy held 114,255 commit records and compacted 0 units in 19.5 hours: the copy
+**A copied bucket does not compact with the fence on, and nothing says so.**
+A bucket seeded by copy held 114,255 commit records and compacted 0 units in 19.5 hours: the copy
 gave every record a new store stamp past its hour's late-commit cutoff
 (`crates/ravel-maintain/src/read.rs:129-131`), and the plan reported the
 ordinary `BelowMinInputs { count: 0 }` (#3853 comment 7655330379). No shipped
@@ -71,16 +72,20 @@ nor on GCS.
 attributes, plus the principal's subject pair when it has one and, on a
 call-wrapped surface such as MCP, the query id and engine language; it carries
 no snapshot identity, no object set, no cost and no result
-digest (`crates/ravel-maintain/src/query_audit.rs`). The object set already
-exists on every SQL execution (`crates/ravel-sql/src/executor.rs:1964`,
-`segment_set`) and is discarded.
+digest (`crates/ravel-maintain/src/query_audit.rs:101-124`). The object set
+already exists on every SQL execution
+(`crates/ravel-sql/src/executor.rs:1964`, `segment_set`). The MCP paging
+cursor pins a digest of it
+(`services/ravel-server/src/mcp/service_impl.rs:773-775`); the audit record
+does not carry it.
 
 **Compaction keep-up is owned by #3853.** def4 phase 1 (comment 7660397709)
 stored 120,005 rows/s with 0 dropped and built 62,570 rows/s, with 23 route
 refusals; #5059 has since priced the route's lifetime check with a route model.
 Admission still prices every unit as a two-level merge
 (`crates/ravel-maintain/src/compact.rs:1184` calls `estimate_unit_wall_secs`
-with the level-1 and level-2 constants).
+with a level-1 and a level-2 worker count; `:590-591` says a unit that will
+merge in one level is priced as if it took two).
 Phase 2 measures a 3-of-8 share. This ADR does not decide compaction
 scheduling; it records the acceptance definition this epic consumes (Decision
 9).
@@ -112,7 +117,7 @@ scheduling; it records the acceptance definition this epic consumes (Decision
   rejection for candidate selection. Per-block matching-row counts are not row
   postings: they answer a single-token count without reading bodies, which no
   existing structure does.
-- RLOG already has a POSTINGS section (kind 6, epic #19) for exact equality on
+- RLOG already has a POSTINGS section (kind 6, ADR-0049) for exact equality on
   declared attribute fields, per object; a field with more than
   `postings_max_distinct` distinct values in one object (default 10,000) has
   its postings dropped for that object (`docs/log-segment-format.md:1338`). It holds no body
@@ -214,8 +219,11 @@ just deployed); a compaction-record proto field (content-versioned ceiling
 family; an older reader that ignores it answers correctly by scanning); a HEAD
 part field, which raises the HEAD version for exactly the HEADs that carry it
 (`head_format_version_for`); and a key location. A new suffix under `l1/` is
-not acceptable, because the sweeper deletes unknown objects there; the key
-layout rule asks for a new prefix.
+not acceptable: the unreferenced-part sweep parses every key it lists there as
+an L1 part and fails the pass on one that does not parse
+(`crates/ravel-maintain/src/sweep.rs:3850`), and it classifies for deletion a
+key that no compaction record of a compacted bucket names (`:3911-3923`). The
+key layout rule asks for a new prefix.
 
 Ordering the follow-up ADR must keep: readers, sweeper protection before and
 after fold, mixed-version tests, retention, holds and erasure rebuild ship
@@ -256,8 +264,8 @@ uncovered objects:
 
 #### Worked example
 
-One shard-hour `H` on shard 0. Compaction ran after the late-commit cutoff
-`end(H) + 65 min` and wrote one L1 part `P` (blocks `b0` and `b5`) and a pack
+One shard-hour `H` on shard 0, at the default margins. Compaction ran after
+the late-commit cutoff `end(H) + 65 min` and wrote one L1 part `P` (blocks `b0` and `b5`) and a pack
 `K` that lists `P` with `blake3(P)`. Rows containing `error`: `r1`, `r2` in
 `b0`; `r3` in `b5`.
 
@@ -297,7 +305,7 @@ flowchart TB
 | refolded after the rewrite, which wrote `P'` (no `r2`) and a rebuilt pack `K'` | `P'`, `L`; any `K` still named lists `blake3(P)`, so it covers nothing served (reason `stale`) | `P'` verified via `K'` because `E` is still listed | 2 + 1 = **3** |
 | counter-example: no erasure pending | `P`, `L` | `K` counts `b0` 2, `b5` 1, zero body reads on `P`; `L` scanned | 3 + 1 = 4, correct for that data |
 
-The late row is counted once in every variant because no pack ever lists `L`.
+The late row is counted once in every variant because no pack lists `L`.
 The worst case costs what today's scan costs for `P`; the best case reads no
 body page of `P`.
 
@@ -390,14 +398,14 @@ and need their own ADR.
 |---|---|
 | Design the term-pack format now | Its size and build cost on Ravel's data are unmeasured; the 1B tenant has under one distinct key per row per block and would flatter any index. The census decides first. |
 | A row-granular full-text sidecar per object | Measured NO-GO: 52 % and 58 % of object bytes on two LogHub corpora (T13 arm 2, #3711). |
-| A token index section inside each RLOG object | Routing per object: 280 objects today, about 1,339 parts per shard-hour at server defaults. ADR-0849 §2 rejects per-object routing. It would also tie index evolution to an RLOG version bump. |
+| A token index section inside each RLOG object | Routing per object: 280 objects on the 1B tenant today, 1,337 to 1,417 parts per full-hour unit at server defaults (Context). ADR-0849 §2 rejects per-object routing. It would also tie index evolution to an RLOG version bump. |
 | Keep tuning the bloom-guided scan | ADR-5009 reached 10.57 s and 10.8 GB for a count; blooms cannot count. Further gains are bounded by body bytes and matching CPU. Only the no-format fixes in Decision 2 stay. |
 | Rely on bigger caches for counts | Disposable compute means cold processes are routine; caches help warm repeats only. |
 | Turn the late-commit fence off for restored buckets | It can serve erased rows again (ADR-4561, #4750). |
 | Seed benchmarks by copying a bucket | Measured: 0 units in 19.5 hours. |
 | ADR-1199's fold-built tail checkpoint as specified | Needs a mutable tail head and a fold owner and is as stale as the fold; superseded by T1 and, if justified, writer-side summaries under their own ADR. |
 | Exact rollups now (ADR-0118) | The measured metrics cost is serial catalog decode; none of MetricsBench's long-range statements is rollup-exact. |
-| n-gram index, BM25, global dictionaries, a second durable catalog, an Iceberg copy | No measurement asks for them; each adds a carrier for erased data or a second source of truth. |
+| n-gram index, BM25, global dictionaries, a second durable catalog, a copy in an external table format | No measurement asks for them; each adds a carrier for erased data or a second source of truth. |
 
 ## Other ADRs and documents this decision changes
 
