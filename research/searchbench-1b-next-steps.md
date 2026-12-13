@@ -862,6 +862,103 @@ number of blocks whose maximum `ts` is at or above the `ts` of the 100th
 newest matching row (the row is known from one run of Q70). Expected 1,000
 to 3,000 blocks, 0.8% to 2.5%. Above 20% the step is dead for this corpus.
 
+### S5 and S6. Read only the wanted columns, and pre-filter `has_word`
+
+These are one step in the ranking because each is hidden by the other's
+limit: class H is bound by bytes with CPU at about 74% of its ceiling
+(section 1.2), so fewer bytes alone run into the CPU, and less CPU alone
+changes nothing while the bytes bind.
+
+**S5, what changes.** A statement that needs `body` moves every column,
+because `body` is one chunk per 32-block row group and the chunks between
+two `body` chunks are smaller than the bridge (section 1.3). Arithmetic for
+this tenant: about 3,820 row groups; `body` is `5.79 GB / 3,820 = 1.5 MB`
+per group; the other columns between two `body` chunks are
+`(13.68 - 5.79 - 0.45) / 3,820 = 1.95 MB`; the bridge is 6.3 MB. Three
+changes, cheapest first:
+
+- *Policy by flags.* `--logs-fetch-policy byte-minimal` sets the request
+  cost, and so the bridge, to 1,887,437 bytes
+  (`crates/ravel-query/src/log_fetcher.rs:4759`, `:6397-6400`), just under
+  the 1.95 MB between `body` chunks; `--logs-request-cost-bytes` sets it
+  directly (`services/ravel-server/src/config.rs:2787`). A `body`-only read
+  then becomes up to 3,820 GETs of 1.5 MB. At 32 permits and
+  `0.07 + 1.5 / 90 = 0.087 s` a GET that is `3,820 / 32 * 0.087 = 10.4 s`,
+  slower than today; at 256 permits it is 1.3 s. This is ADR-5060's
+  experiment S0 with concurrency as a second variable, and it is why S7's
+  flags come first.
+- *Bigger row groups from the compactor.* The compactor writes the default
+  32-block groups (`crates/ravel-maintain/src/rlog.rs:1440`). The loader
+  already takes `--group-target-blocks`, documented as "write each object
+  as one row group, so a narrow projection reads one chunk per column"
+  (`services/ravel-cli/src/main.rs:947-963`), so objects with larger groups
+  are a layout readers already read. Giving the compactor the same setting
+  makes `body` one extent of about 20 MB per object: about 280 GETs for the
+  column, with no bridge to argue about. The flag's own help names the
+  cost: a larger group raises the raw bytes a merge holds per input.
+- *Do not fetch `ts` and `stream_ref` for a count.* The narrowest selection
+  always includes both (`crates/ravel-logseg/src/columns.rs:59-62`;
+  `crates/ravel-sql/src/logs_scan/mod.rs:637-638`, `:692`). `ts` is 1.97 GB
+  of the tenant. When SKIP_IDX puts a block inside the window and no stream
+  arm, row filter or pending erasure needs them, a count needs neither.
+
+**S6, what changes.** `PhraseMatcher::matches` runs the tokenizer over each
+cell until a match (`crates/ravel-logseg/src/phrase.rs:101-110`;
+`crates/ravel-codec/src/tokenizer.rs:92-104`). For a cell that is all ASCII
+(the tokenizer already tests this, `tokenizer.rs:83`), first search for the
+query's longest token as an ASCII case-insensitive substring; with no hit
+the cell cannot match, and with a hit the existing matcher decides. For an
+ASCII cell a token equal to the query token is a substring of the cell, so
+the pre-filter only rejects. Non-ASCII cells take today's path unchanged.
+
+**Statements moved (predicted).** For a class H statement with `S` GB of
+scan bytes today (its wire bytes less the 0.45 GB tail):
+
+    bytes after S5   = 0.45 + 0.41 * S
+    time from bytes  = 1.46 + 0.604 * bytes
+    time from CPU    = 0.39 + 0.38 + 8.72 * S / 15      (halved by S6)
+    predicted        = max(time from bytes, time from CPU)
+
+| statement | S GB | today s | S5 alone | S6 alone | S5 + S6 |
+|---|---|---|---|---|---|
+| Q05 | 1.79 | 3.24 | max(2.17, 1.81) = 2.17 | 3.24 | max(2.17, 1.29) = 2.17 |
+| Q11 | 3.28 | 3.30 | max(2.54, 2.68) = 2.68 | 3.30 | max(2.54, 1.72) = 2.54 |
+| Q01 | 9.17 | 7.21 | max(4.00, 6.10) = 6.10 | 7.21 | max(4.00, 3.44) = 4.00 |
+| Q08 | 12.94 | 9.73 | max(4.94, 8.29) = 8.29 | 9.73 | max(4.94, 4.53) = 4.94 |
+
+After S4, class R joins: `body` alone is 5.79 GB, `1.46 + 0.604 * 5.79 =
+4.96 s` from bytes and `0.39 + 57..71 / 15 = 4.2 to 5.1 s` from CPU, taken
+as 6.0 s each.
+
+**Predicted geomean after them:** S5 alone 6.39 s cold, 6.14 s hot. S6 alone
+7.13 s cold, 6.90 s hot. Together 5.38 s cold, 5.16 s hot. On top of S1,
+S7, S3, S4 and S2: 2.85 s cold, 2.68 s hot.
+
+**Risk.** No format change, on two conditions the stage 0 checks: that
+every reader treats PAGE_DIR as the authority on where a page is (ADR-5060
+experiment S2), and that a larger compactor row group stays inside the merge
+memory budget. The predictions rest on three assumed figures: the 0.41 byte
+share applying to the surviving blocks; 8.72 core-s per GB, which comes from
+the previous tenant and build; and S6 halving it, for which there is no
+measured split of the 183 ns per row between decompression, copy and
+tokenizing.
+
+**Size.** S5 about 12 days, S6 about 6 days.
+
+**Stage 0.**
+
+1. `perf` on Q01 on the kept tenant. Expected self time: zstd 25% to 40%;
+   tokenizer and matcher 40% to 60%; the decode copy 10% or less. If the
+   tokenizer and matcher are under 25%, S6 is dead and S5's value is capped
+   at the S5-alone column.
+2. Q01, Q03, Q07 and Q10 under `--logs-fetch-policy byte-minimal` at 32, 128
+   and 256 GET permits. Expected for Q01: wire bytes fall from 9.6 GB to
+   between 3.5 and 5 GB; wall at 256 permits between 5.5 and 6.5 s (the CPU
+   bound); wall at 32 permits above today's 7.21 s. If the bytes do not
+   fall, the chunk arithmetic above is wrong for this tenant.
+3. `ravel-cli rlog footprint` on the fresh tenant, for the object count, the
+   per-column bytes and the row-group count this section assumes.
+
 ## 4. Recommended first epics
 
 ## 5. Open questions only a measurement on the box can answer
