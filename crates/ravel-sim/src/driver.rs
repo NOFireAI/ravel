@@ -178,7 +178,9 @@ impl ObjectStoreBackend for SharedStore {
 /// carries the same retryable-store-fault shape as `Store` (ADR-1029, 2026-09-30
 /// amendment; issue #2156) and is classified the same way. The simulator
 /// installs no claim participant today, so no run here takes a claim and this
-/// arm cannot fire; it keeps the classification right if one ever does. Every
+/// arm cannot fire; it keeps the classification right if one ever does.
+/// `PartPutFailed` carries the store error that ended `compact_bucket`'s own
+/// part PUT retry and is classified by that error too. Every
 /// other `MaintainError` (an
 /// invariant breach, a decode failure, a conservation violation) is surfaced
 /// immediately as a typed error, never retried.
@@ -187,6 +189,7 @@ fn is_recoverable_maintain_error(e: &MaintainError) -> bool {
     match e {
         MaintainError::Store(se) => retryable(se),
         MaintainError::ClaimRenewFailed { source, .. } => retryable(source),
+        MaintainError::PartPutFailed { source, .. } => retryable(source),
         _ => false,
     }
 }
@@ -385,6 +388,10 @@ pub struct CycleOutcome {
     /// across every tenant/shard/hour. A cycle that meant to exercise
     /// compaction can assert this is non-zero.
     pub buckets_compacted: usize,
+    /// How many times the driver ran `compact_bucket` again after a
+    /// recoverable error, across every bucket. A part PUT fault that
+    /// `compact_bucket` absorbs with its own retry does not count here.
+    pub compaction_reruns: usize,
     /// Total records observed by the post-compaction conservation probe
     /// (equal, per invariant (b), to the pre-compaction count).
     pub records_conserved: usize,
@@ -596,7 +603,7 @@ fn check_compaction_fault_invariant(
 }
 
 /// Compact one bucket, absorbing a recoverable compaction-phase fault with a
-/// bounded idempotent re-run. Returns the outcome on
+/// bounded idempotent re-run. Returns the outcome and the number of re-runs on
 /// the recover branch, or a typed [`CycleError::Compact`] when the budget is
 /// exhausted or the error is not recoverable -- the typed-error branch of the
 /// recover-or-typed-error invariant. `compact_bucket` returns a `Result`, so a
@@ -607,12 +614,12 @@ async fn compact_bucket_recover(
     config: &CompactorConfig,
     bucket: &Bucket,
     seed: u64,
-) -> Result<CompactionOutcome, CycleError> {
+) -> Result<(CompactionOutcome, usize), CycleError> {
     let mut attempt = 0usize;
     loop {
         attempt += 1;
         match compact_bucket(store, clock, config, bucket).await {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => return Ok((outcome, attempt - 1)),
             Err(e)
                 if attempt < COMPACTION_FAULT_RETRY_BUDGET && is_recoverable_maintain_error(&e) =>
             {
@@ -1139,6 +1146,7 @@ async fn run_cycle_async(
     let mut series_generated = 0usize;
     let mut queries_run = 0usize;
     let mut buckets_compacted = 0usize;
+    let mut compaction_reruns = 0usize;
     let mut records_conserved = 0usize;
     let mut sweep_superseded_records_deleted = 0usize;
     let mut sweep_superseded_data_deleted = 0usize;
@@ -1294,13 +1302,14 @@ async fn run_cycle_async(
         let hour_lo = hour_of(workload.start_ts_ns);
         let hour_hi = hour_of(bucket_hi_ns);
         // Drive compaction through the compaction-phase FaultStore, wrapping
-        // each bucket in the bounded idempotent re-run: the partial-write and missing-object faults fire
-        // once and the re-run recovers to an equivalent result, or an exhausted
-        // fault surfaces as a typed `CycleError::Compact`.
+        // each bucket in the bounded idempotent re-run. Of the two generated
+        // faults, the re-run recovers the missing object and `compact_bucket`'s
+        // own part PUT retry absorbs the partial write; an exhausted fault
+        // surfaces as a typed `CycleError::Compact`.
         for shard in 0..config.shard_count {
             for hour in hour_lo..=hour_hi {
                 let bucket = Bucket::new(tenant_hash, Signal::Metrics, shard, hour);
-                let outcome = compact_bucket_recover(
+                let (outcome, reruns) = compact_bucket_recover(
                     compact_store.as_ref(),
                     &compact_clock,
                     &compactor_config,
@@ -1308,6 +1317,7 @@ async fn run_cycle_async(
                     seed,
                 )
                 .await?;
+                compaction_reruns += reruns;
                 if matches!(outcome, CompactionOutcome::Compacted { .. }) {
                     buckets_compacted += 1;
                 }
@@ -1566,6 +1576,7 @@ async fn run_cycle_async(
         series_generated,
         queries_run,
         buckets_compacted,
+        compaction_reruns,
         records_conserved,
         sweep_superseded_records_deleted,
         sweep_superseded_data_deleted,
@@ -1935,6 +1946,18 @@ mod tests {
                 source: StoreError::PreconditionFailed,
             }
         ));
+        // So is the fault that ended a part PUT's in-bucket retry.
+        let part_put_failed = |source| MaintainError::PartPutFailed {
+            key: "part".into(),
+            attempts: 2,
+            source,
+        };
+        assert!(is_recoverable_maintain_error(&part_put_failed(
+            StoreError::Timeout
+        )));
+        assert!(!is_recoverable_maintain_error(&part_put_failed(
+            StoreError::Permanent("access revoked".into())
+        )));
         // Not recoverable: a genuine precondition failure or an invariant breach.
         assert!(!is_recoverable_maintain_error(&MaintainError::Store(
             StoreError::PreconditionFailed

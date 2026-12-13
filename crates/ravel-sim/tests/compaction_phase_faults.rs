@@ -1,19 +1,22 @@
 //! Compaction/sweep-phase fault injection.
 //!
-//! Two properties, one per branch of the recover-or-typed-error invariant:
+//! The two branches of the recover-or-typed-error invariant:
 //!
 //! - `each_compaction_fault_kind_recovers`: a seeded batch runs the full cycle
 //!   with the generated compaction/sweep faults armed, and every one fires (its
 //!   `FaultStore` counter moves) while the cycle stays green -- the recover
 //!   branch. This proves the injection is reachable in the same seeded cycle
-//!   the nightly sweep drives, not a separate unwired harness, and that the
-//!   driver's idempotent re-run absorbs each fault into an equivalent result.
+//!   the nightly sweep drives, not a separate unwired harness. The driver's
+//!   idempotent re-run recovers the not-found, list and delete faults. The
+//!   single partial write is absorbed inside `compact_bucket`, by its own part
+//!   PUT retry.
+//! - `a_part_put_fault_that_outlasts_the_in_bucket_retry_recovers_by_re_run`:
+//!   an L1 PUT that fails on every in-bucket attempt, so only the driver's
+//!   re-run can recover it.
 //! - `an_unrecoverable_compaction_fault_surfaces_a_typed_error`: an
 //!   `Occurrence::Always` partial write on the L1 path can never be recovered,
 //!   so the bounded re-run gives up and surfaces a typed `CycleError::Compact`
-//!   -- the typed-error branch. Never a panic, never a silent success. This is
-//!   the flip proving the recover-branch test is non-vacuous: the same fault
-//!   armed `Nth(1)` recovers, armed `Always` fails loud.
+//!   -- the typed-error branch. Never a panic, never a silent success.
 //!
 //! - `catalog_put_fault_on_fold_recovers_or_returns_typed_error`: the same two
 //!   branches for the fold phase. `Catalog::fold` is idempotent on retry after
@@ -29,8 +32,11 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use ravel_maintain::build::PART_PUT_MAX_ATTEMPTS;
 use ravel_object_store::fault::{FaultKind, FaultPlan, Occurrence, Op, Rule, ScriptedFault};
-use ravel_sim::fault_plan::{CATALOG_SNAPSHOT_SUBSTR, FaultSchedule, L1_SUBSTR};
+use ravel_sim::fault_plan::{
+    CATALOG_SNAPSHOT_SUBSTR, FaultSchedule, L1_SUBSTR, transient_then_pass_sequence,
+};
 use ravel_sim::workload::{CardinalityShape, WorkloadConfig};
 use ravel_sim::{CycleConfig, CycleError, MasterSeed, run_cycle};
 
@@ -92,6 +98,13 @@ fn each_compaction_fault_kind_recovers() {
             "seed {seed}: missing-object fault never fired on the L0 read path \
              (counters: {:?})",
             outcome.fault_counters
+        );
+
+        // One re-run for the two faults: the missing object's. The partial
+        // write was absorbed inside `compact_bucket`.
+        assert_eq!(
+            outcome.compaction_reruns, 1,
+            "seed {seed}: compaction re-runs for one missing object and one partial write"
         );
 
         // The pagination fault fired during the sweep (either flavor).
@@ -220,6 +233,55 @@ fn each_compaction_fault_kind_recovers() {
                 outcome.fault_counters
             );
         }
+    }
+}
+
+/// The first L1 part PUT fails on each of its `PART_PUT_MAX_ATTEMPTS` in-bucket
+/// attempts and every later PUT passes, so the bucket can only publish if the
+/// driver runs `compact_bucket` again.
+#[test]
+fn a_part_put_fault_that_outlasts_the_in_bucket_retry_recovers_by_re_run() {
+    let faulted = CycleConfig {
+        fault_schedule_override: Some(FaultSchedule {
+            compact_plan: FaultPlan::empty().with_sequence(transient_then_pass_sequence(
+                Op::Put,
+                L1_SUBSTR,
+                PART_PUT_MAX_ATTEMPTS as usize,
+            )),
+            ..FaultSchedule::none()
+        }),
+        ..compacting_config()
+    };
+    let clean = CycleConfig {
+        inject_faults: false,
+        ..compacting_config()
+    };
+
+    for seed in 1u64..=6 {
+        let outcome = run_cycle(MasterSeed::new(seed), &faulted)
+            .unwrap_or_else(|err| panic!("seed {seed}: the re-run did not recover: {err}"));
+        assert_eq!(
+            outcome.fault_counters.get(&(Op::Put, FaultKind::Transient)),
+            Some(&u64::from(PART_PUT_MAX_ATTEMPTS)),
+            "seed {seed}: the fault must use up every in-bucket attempt (counters: {:?})",
+            outcome.fault_counters
+        );
+        assert_eq!(
+            outcome.compaction_reruns, 1,
+            "seed {seed}: the recovery must be exactly one driver re-run"
+        );
+
+        let baseline = run_cycle(MasterSeed::new(seed), &clean)
+            .unwrap_or_else(|err| panic!("seed {seed}: fault-free baseline cycle failed: {err}"));
+        assert_eq!(baseline.compaction_reruns, 0, "seed {seed}");
+        assert_eq!(
+            outcome.buckets_compacted, baseline.buckets_compacted,
+            "seed {seed}: compacted buckets differ from the fault-free run"
+        );
+        assert_eq!(
+            outcome.digest, baseline.digest,
+            "seed {seed}: cycle digest differs from the fault-free run"
+        );
     }
 }
 
