@@ -72,6 +72,7 @@ use ravel_bench::generator::{CardinalityProfile, WorkloadConfig, generate_raw};
 use ravel_bench::read_accounting::{CountingBackend, CountingObjectStore};
 use ravel_bench::segment_support::build_segment;
 use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::s3::S3AuthMode;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_segment::{
     ReaderLimits, RunEntry, SeriesEntryV4, decode_catalog_matching_v4, decode_catalog_v4,
@@ -134,7 +135,7 @@ enum Backend {
 }
 
 async fn detect_backend() -> Backend {
-    let Some(config) = s3_config_from_env() else {
+    let Some(config) = s3_config_if_configured() else {
         return Backend::InProcess;
     };
     // Probe: a cheap list against the bucket. If it errors (unreachable,
@@ -154,33 +155,25 @@ async fn detect_backend() -> Backend {
     }
 }
 
-fn s3_config_from_env() -> Option<ravel_object_store::s3::S3Config> {
-    let bucket = std::env::var("RAVEL_S3_BUCKET").ok()?;
-    let region = std::env::var("RAVEL_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let access_key_id = std::env::var("RAVEL_S3_ACCESS_KEY_ID").ok()?;
-    let secret_access_key = std::env::var("RAVEL_S3_SECRET_ACCESS_KEY").ok()?;
-    let endpoint = std::env::var("RAVEL_S3_ENDPOINT").ok();
-    let allow_http = std::env::var("RAVEL_S3_ALLOW_HTTP")
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    // Contract default: path style unless explicitly disabled.
-    let force_path_style = std::env::var("RAVEL_S3_FORCE_PATH_STYLE")
-        .map(|v| v != "false")
-        .unwrap_or(true);
-    Some(ravel_object_store::s3::S3Config {
-        bucket,
-        region,
-        endpoint,
-        access_key_id,
-        secret_access_key,
-        allow_http,
-        force_path_style,
-        kms_key_id: None,
-        session_token: None,
-        credentials_file: None,
-        auth: Default::default(),
-        instance_metadata_endpoint: None,
-    })
+/// The shared `RAVEL_S3_*` reader, or `None` when no S3 backend is
+/// configured: `RAVEL_S3_BUCKET` unset, or static auth without both keys.
+/// Instance-role auth needs no keys. An unset `RAVEL_S3_REGION` means
+/// `us-east-1` here.
+fn s3_config_if_configured() -> Option<ravel_object_store::s3::S3Config> {
+    let set = |key: &str| std::env::var(key).is_ok();
+    if !set("RAVEL_S3_BUCKET") {
+        return None;
+    }
+    let mut config = ravel_bench::harness::s3_config_from_env();
+    if config.auth == S3AuthMode::Static
+        && !(set("RAVEL_S3_ACCESS_KEY_ID") && set("RAVEL_S3_SECRET_ACCESS_KEY"))
+    {
+        return None;
+    }
+    if !set("RAVEL_S3_REGION") {
+        config.region = "us-east-1".to_string();
+    }
+    Some(config)
 }
 
 fn backend_label(backend: &Backend) -> &'static str {
@@ -767,10 +760,19 @@ fn build_os_s3(config: &ravel_object_store::s3::S3Config) -> object_store::aws::
     let mut builder = AmazonS3Builder::new()
         .with_bucket_name(&config.bucket)
         .with_region(&config.region)
-        .with_access_key_id(&config.access_key_id)
-        .with_secret_access_key(&config.secret_access_key)
         .with_allow_http(config.allow_http)
         .with_virtual_hosted_style_request(!config.force_path_style);
+    // With no keys set, object_store uses its own credential chain, which
+    // ends at the EC2 instance metadata service.
+    builder = match config.auth {
+        S3AuthMode::Static => builder
+            .with_access_key_id(&config.access_key_id)
+            .with_secret_access_key(&config.secret_access_key),
+        S3AuthMode::InstanceRole => match &config.instance_metadata_endpoint {
+            Some(endpoint) => builder.with_metadata_endpoint(endpoint),
+            None => builder,
+        },
+    };
     if let Some(endpoint) = &config.endpoint {
         builder = builder.with_endpoint(endpoint.clone());
     }
