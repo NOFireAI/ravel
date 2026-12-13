@@ -657,6 +657,72 @@ Engine route: about 7 days.
    If the plan still reads objects whole, the adapter route is dead and the
    engine route is the step.
 
+The step sections below follow the order of work in the cumulative table,
+not the rank.
+
+### S7. Request concurrency and the unit of work
+
+**What changes.** Three things, the first by flags alone.
+
+- *Flags.* GET permits and SQL partitions both default to `2 * cores = 32`
+  (`services/ravel-server/src/config.rs:5726`, `:6573-6574`;
+  `--store-get-concurrency` at `:2919`, `--sql-partition-count` at `:2936`).
+  The plan pass runs `target_partitions` objects at a time
+  (`crates/ravel-sql/src/logs_scan/plan.rs:761-764`). The adapter passes
+  extra server flags through `RAVEL_SB_SERVER_EXTRA_FLAGS`, so 64 and 128
+  can be tried on the kept tenant with no build.
+- *One round trip per object in the plan.* The suffix probe is capped at
+  256 KiB (`crates/ravel-query/src/log_fetcher.rs:4687`, `:4735-4737`). The
+  tenant's BLOOM is 0.44 GB, about 1.6 MB an object, so every `has_word`
+  plan pays a second dependent GET per object: 570 GETs for about 280
+  objects. Under the cost-based policy one request is priced at 6.3 MB of
+  transfer, so reading the BLOOM-sized tail in the first GET is cheaper by
+  the fetch layer's own model.
+- *A unit of work smaller than an object.* With the caches off one object
+  is one partition's unit and is decoded on one thread
+  (`crates/ravel-sql/src/logs_scan/mod.rs:2612-2617`), and a whole-object
+  read up to 64 MiB is one GET (`crates/ravel-query/src/config.rs:339`;
+  `crates/ravel-query/src/log_fetcher.rs:6308-6316`). Striping row groups
+  across partitions is tied to the cache being present, because without it
+  each partition would issue its own GETs for the same object (the comment
+  at `mod.rs:2596-2605`). A per-statement single-flight on extents would
+  allow the stripe with the caches off; splitting a 49 MB read into parallel
+  ranges cuts its 0.54 s at 90 MB/s per connection.
+
+**Statements moved (predicted).**
+
+- The plan pass does not fall far. Its 0.45 GB cost
+  `0.45 / 1.55 = 0.29 s` at the plateau rate, against 0.38 s today, so fewer
+  rounds save about 0.08 s, not 0.3 s. The plan pass is nearly bound by the
+  BLOOM bytes themselves. That matters for S8 and S10: only not reading the
+  blooms removes this term.
+- The 0.7 s of the class H intercept that section 1.2 attributes to the
+  slowest object is predicted to fall by 0.25 s (a 49 MB GET in four
+  parallel ranges: `49 / 4 / 90 + 0.07 = 0.21 s` against 0.61 s, discounted
+  because matching on one thread remains until the stripe lands).
+- So: classes H and U `-0.33 s` each (Q01 7.21 to 6.88, Q05 3.24 to 2.91);
+  the four class F statements with a plan pass `-0.08 s`; classes W and R
+  `-0.2 s`.
+
+**Predicted geomean after it:** cold 6.95 s, hot 6.63 s. It is worth more
+later: the same 0.33 s is 5% of a 7 s statement and a third of a 1 s one.
+
+**Risk.** None to formats. More concurrent GETs raise the request rate
+against one prefix; S3 throttling (503 SlowDown) would show as retries in
+the stats line. The stripe changes GET counts per statement, which the
+per-phase request budgets pin in tests.
+
+**Size.** 2 days for the flag experiment; about 8 days for the probe sizing
+and the cache-less stripe.
+
+**Stage 0.** On the kept tenant, run Q01, Q05, Q11 and Q77 cold at
+`--store-get-concurrency` and `--sql-partition-count` of 32, 64 and 128.
+Expected at 128: Q77 falls from 0.75 s to between 0.60 and 0.70 s; Q01
+falls by 0.1 to 0.5 s; GET counts do not change. Record CPU busy and
+received MB/s per second through each run. If Q01 does not move and CPU is
+above 90% busy, class H is CPU-bound today and S6 moves ahead of S5 (open
+question 1).
+
 ## 4. Recommended first epics
 
 ## 5. Open questions only a measurement on the box can answer
