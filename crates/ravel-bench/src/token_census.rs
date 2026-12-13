@@ -1,0 +1,1594 @@
+//! Token census (issue #5062, ADR-5060 decision 1): what an exact token index
+//! over log bodies would cost, measured offline before any index format
+//! exists. Report-only: nothing in production calls this module, and nothing it
+//! encodes is written anywhere.
+//!
+//! Given RLOG objects, the census decodes the body column of every block and
+//! builds, in memory, one index shared by all of them, then encodes each layer
+//! for real and reports its encoded length:
+//!
+//! - **dictionary**: every distinct body token, sorted, front coded in blocks
+//!   of [`DICT_BLOCK_TERMS`] terms, each block zstd compressed at
+//!   [`ZSTD_LEVEL`], plus a zstd compressed sparse index (first term, offset
+//!   and length of each block). A dictionary entry carries the term's block
+//!   count and the lengths of its block postings and counts, and a block's
+//!   header carries the layer offsets of its first term, so a term's postings
+//!   are located from the dictionary alone.
+//! - **block postings**: per term, its blocks over one global block numbering
+//!   (objects in the order given, blocks ascending). A bitset of every block
+//!   when the term is in more than 1/[`BITSET_DIVISOR`] of the blocks, else
+//!   the first block and then each gap minus one, bit packed in runs of
+//!   [`PACK_RUN`] values with one width byte per run. Not compressed.
+//! - **counts**: per term per block, the number of distinct rows of the block
+//!   whose body holds the term, minus one, bit packed the same way. Not
+//!   compressed.
+//! - **locators**: per global block, its object ordinal, block ordinal, row
+//!   count, and the offset (into BLOCKS) and stored length of its body pages
+//!   as PAGE_DIR records them; zstd compressed.
+//! - **metadata**: the tokenizer id, each object's blake3 and block count, and
+//!   the layer lengths. Not compressed.
+//!
+//! Row sets are optional and reported apart from the base index: per term per
+//! block, the rows holding the term as sorted 13-bit offsets when there are at
+//! most [`ROW_SET_LIST_MAX`] of them, else a bitset over the block's rows. Not
+//! compressed. Their bytes are reported by term frequency class
+//! ([`RowSetClass`]).
+//!
+//! Counting is from the tokenizer's output with a per-term marker of the last
+//! row that counted it, so a row holding a token twice counts once and no
+//! cache stands between a token and its count.
+
+use std::collections::HashMap;
+
+use ravel_codec::tokenizer::for_each_token_bytes;
+use ravel_logseg::record::COL_BODY;
+use ravel_logseg::varint::{get_uvarint, put_uvarint};
+use ravel_logseg::{ColumnSelection, Predicate, RlogConfig, RlogReader};
+use serde::{Deserialize, Serialize};
+
+/// Names the tokenizer the index was built with: the word tokenizer of
+/// docs/log-segment-format.md, "Tokenizer" (`ravel_codec::tokenizer`).
+pub const TOKENIZER_ID: &str = "rlog-word-tokenizer";
+/// Terms per dictionary block.
+pub const DICT_BLOCK_TERMS: usize = 128;
+/// Values per bit-packed run in block postings and counts.
+pub const PACK_RUN: usize = 128;
+/// A term in more than `blocks / BITSET_DIVISOR` blocks gets a bitset.
+pub const BITSET_DIVISOR: u64 = 16;
+/// The most rows a row set lists as offsets; above it, a bitset.
+pub const ROW_SET_LIST_MAX: usize = 512;
+/// Bits per row-set offset.
+pub const ROW_OFFSET_BITS: u32 = 13;
+/// The most rows a block may hold for a 13-bit offset to name each of them.
+pub const MAX_BLOCK_ROWS: usize = 1 << ROW_OFFSET_BITS;
+/// zstd level of every compressed layer.
+pub const ZSTD_LEVEL: i32 = 3;
+
+/// What the builder does with each row.
+#[derive(Clone, Debug, Default)]
+pub struct CensusConfig {
+    /// Off: decode and walk every body, index nothing.
+    pub indexing: bool,
+    /// With `indexing` off: also run the tokenizer over every body and drop
+    /// each token. The ADR-5060 decision 1 CPU baseline, since the index
+    /// reuses the bloom builder's token stream (decision 3).
+    pub tokenize: bool,
+    /// Keep every encoded layer in [`Census::encoded`], for tests.
+    pub keep_encoded: bool,
+    /// Words to answer from the finished index.
+    pub query_terms: Vec<String>,
+}
+
+/// A term frequency class, by the number of blocks holding the term. Classes
+/// are tested in the order listed, so on a corpus of fewer than 272 blocks the
+/// third class is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSetClass {
+    /// One block.
+    Df1,
+    /// 2 to 16 blocks.
+    Df2To16,
+    /// 17 blocks up to 1/16 of all blocks.
+    Df17To1_16,
+    /// More than 1/16 of all blocks.
+    DfAbove1_16,
+}
+
+impl RowSetClass {
+    pub const ALL: [RowSetClass; 4] = [
+        RowSetClass::Df1,
+        RowSetClass::Df2To16,
+        RowSetClass::Df17To1_16,
+        RowSetClass::DfAbove1_16,
+    ];
+
+    pub fn of(df: u64, blocks: u64) -> Self {
+        match df {
+            0 | 1 => RowSetClass::Df1,
+            2..=16 => RowSetClass::Df2To16,
+            _ if df * BITSET_DIVISOR > blocks => RowSetClass::DfAbove1_16,
+            _ => RowSetClass::Df17To1_16,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RowSetClass::Df1 => "df_1",
+            RowSetClass::Df2To16 => "df_2_16",
+            RowSetClass::Df17To1_16 => "df_17_to_1_16",
+            RowSetClass::DfAbove1_16 => "df_above_1_16",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Encoded bytes of each base layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerBytes {
+    pub dictionary: u64,
+    pub block_postings: u64,
+    pub counts: u64,
+    pub locators: u64,
+    pub metadata: u64,
+}
+
+impl LayerBytes {
+    pub fn named(&self) -> [(&'static str, u64); 5] {
+        [
+            ("dictionary", self.dictionary),
+            ("block_postings", self.block_postings),
+            ("counts", self.counts),
+            ("locators", self.locators),
+            ("metadata", self.metadata),
+        ]
+    }
+
+    /// The base index: every layer above.
+    pub fn base(&self) -> u64 {
+        self.dictionary + self.block_postings + self.counts + self.locators + self.metadata
+    }
+}
+
+/// Row sets of one class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowSetFigures {
+    /// Encoded bytes.
+    pub bytes: u64,
+    /// `(term, block)` pairs whose row set the bytes hold.
+    pub pairs: u64,
+}
+
+/// One object the census read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectEntry {
+    pub key: String,
+    pub blake3: String,
+    pub blocks: u32,
+}
+
+/// The answer the index gives for one query word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QueryAnswer {
+    /// The word is exactly one token: the blocks holding it and the rows
+    /// holding it, summed from the counts.
+    Single {
+        term: String,
+        token: String,
+        blocks: u64,
+        rows: u64,
+    },
+    /// The word tokenizes to nothing: no token, nothing counted.
+    TokenizesToNothing { term: String },
+    /// The word is a phrase; a block count does not answer it.
+    NotSingleToken { term: String, tokens: Vec<String> },
+}
+
+/// Every layer as encoded, kept when [`CensusConfig::keep_encoded`] is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncodedLayers {
+    pub dictionary_blocks: Vec<u8>,
+    pub dictionary_index: Vec<u8>,
+    pub block_postings: Vec<u8>,
+    pub counts: Vec<u8>,
+    pub locators: Vec<u8>,
+    pub metadata: Vec<u8>,
+}
+
+/// What one census measured.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Census {
+    pub objects: Vec<ObjectEntry>,
+    pub rows: u64,
+    pub blocks: u64,
+    pub layers: LayerBytes,
+    /// Indexed by [`RowSetClass`] in [`RowSetClass::ALL`] order.
+    pub row_sets: [RowSetFigures; 4],
+    pub distinct_terms: u64,
+    pub distinct_term_blocks: u64,
+    /// The most bytes the builder's own structures held at once, from their
+    /// capacities; an accounting, not the process RSS.
+    pub peak_tracked_bytes: u64,
+    pub queries: Vec<QueryAnswer>,
+    pub encoded: Option<EncodedLayers>,
+}
+
+impl Census {
+    pub fn row_set(&self, class: RowSetClass) -> RowSetFigures {
+        self.row_sets[class.index()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockLocator {
+    object: u32,
+    block: u32,
+    rows: u32,
+    body_offset: u64,
+    body_len: u64,
+}
+
+#[derive(Default)]
+struct TermState {
+    /// Global row ordinal plus one of the last row that counted this term.
+    last_row: u64,
+    df: u64,
+    last_block: u64,
+    /// `(block gap, distinct row count)` varint pairs; the first gap is the
+    /// block itself.
+    postings: Vec<u8>,
+    rows: u64,
+    row_set_bytes: u64,
+    row_set_pairs: u64,
+}
+
+enum Query {
+    Single { term: String, token: Vec<u8> },
+    Answered(QueryAnswer),
+}
+
+/// Builds one census over the objects given to it, in order.
+pub struct CensusBuilder {
+    cfg: CensusConfig,
+    terms: HashMap<Box<[u8]>, u32>,
+    key_bytes: u64,
+    states: Vec<TermState>,
+    postings_capacity: u64,
+    objects: Vec<ObjectEntry>,
+    object_hashes: Vec<[u8; 32]>,
+    locators: Vec<BlockLocator>,
+    /// `(term id, row in block)` for every row a term counted in this block.
+    scratch: Vec<(u32, u16)>,
+    row_buf: Vec<u8>,
+    rows: u64,
+    peak: u64,
+    queries: Vec<Query>,
+}
+
+impl CensusBuilder {
+    pub fn new(cfg: CensusConfig) -> Self {
+        let queries = cfg
+            .query_terms
+            .iter()
+            .map(|term| {
+                let mut toks: Vec<Vec<u8>> = Vec::new();
+                for_each_token_bytes(term.as_bytes(), |t| toks.push(t.to_vec()));
+                match toks.len() {
+                    0 => Query::Answered(QueryAnswer::TokenizesToNothing { term: term.clone() }),
+                    1 => Query::Single {
+                        term: term.clone(),
+                        token: toks.remove(0),
+                    },
+                    _ => Query::Answered(QueryAnswer::NotSingleToken {
+                        term: term.clone(),
+                        tokens: toks
+                            .iter()
+                            .map(|t| String::from_utf8_lossy(t).into_owned())
+                            .collect(),
+                    }),
+                }
+            })
+            .collect();
+        CensusBuilder {
+            cfg,
+            terms: HashMap::new(),
+            key_bytes: 0,
+            states: Vec::new(),
+            postings_capacity: 0,
+            objects: Vec::new(),
+            object_hashes: Vec::new(),
+            locators: Vec::new(),
+            scratch: Vec::new(),
+            row_buf: Vec::new(),
+            rows: 0,
+            peak: 0,
+            queries,
+        }
+    }
+
+    /// Starts the next object and returns its ordinal.
+    pub fn begin_object(&mut self, key: &str, bytes: &[u8]) -> Result<u32, String> {
+        let ordinal = u32::try_from(self.objects.len())
+            .map_err(|_| "more objects than a u32 ordinal names".to_string())?;
+        let digest = blake3::hash(bytes);
+        let hash = *digest.as_bytes();
+        self.objects.push(ObjectEntry {
+            key: key.to_string(),
+            blake3: digest.to_hex().to_string(),
+            blocks: 0,
+        });
+        self.object_hashes.push(hash);
+        Ok(ordinal)
+    }
+
+    /// Adds the next block of object `object`: its body page extent in BLOCKS
+    /// and each row's body, `None` for a row without one.
+    pub fn add_block<'b>(
+        &mut self,
+        object: u32,
+        body_page: (u64, u64),
+        bodies: impl IntoIterator<Item = Option<&'b [u8]>>,
+    ) -> Result<(), String> {
+        let entry = self
+            .objects
+            .get_mut(object as usize)
+            .ok_or_else(|| format!("block for object {object}, which was never begun"))?;
+        let block = entry.blocks;
+        entry.blocks += 1;
+        let global = self.locators.len() as u64;
+        let mut in_block = 0usize;
+        for body in bodies {
+            if in_block == MAX_BLOCK_ROWS {
+                return Err(format!(
+                    "object {object} block {block} holds more than {MAX_BLOCK_ROWS} rows, \
+                     past what a {ROW_OFFSET_BITS}-bit row offset names"
+                ));
+            }
+            self.rows += 1;
+            let row_marker = self.rows;
+            let row = in_block as u16;
+            in_block += 1;
+            let Some(body) = body else { continue };
+            if !self.cfg.indexing {
+                if self.cfg.tokenize {
+                    for_each_token_bytes(body, |tok| {
+                        std::hint::black_box(tok);
+                    });
+                } else {
+                    std::hint::black_box(body);
+                }
+                continue;
+            }
+            let CensusBuilder {
+                terms,
+                key_bytes,
+                states,
+                scratch,
+                ..
+            } = self;
+            let mut fault = None;
+            for_each_token_bytes(body, |tok| {
+                let id = match terms.get(tok) {
+                    Some(&id) => id,
+                    None => {
+                        let Ok(id) = u32::try_from(states.len()) else {
+                            fault = Some("more terms than a u32 id names".to_string());
+                            return;
+                        };
+                        terms.insert(tok.into(), id);
+                        *key_bytes += tok.len() as u64;
+                        states.push(TermState::default());
+                        id
+                    }
+                };
+                let st = &mut states[id as usize];
+                if st.last_row != row_marker {
+                    st.last_row = row_marker;
+                    scratch.push((id, row));
+                }
+            });
+            if let Some(f) = fault {
+                return Err(f);
+            }
+        }
+        self.locators.push(BlockLocator {
+            object,
+            block,
+            rows: in_block as u32,
+            body_offset: body_page.0,
+            body_len: body_page.1,
+        });
+        if self.cfg.indexing {
+            self.seal_block(global, in_block);
+        }
+        Ok(())
+    }
+
+    /// Turns the block's `(term, row)` hits into one posting, one count and one
+    /// row set per term.
+    fn seal_block(&mut self, global: u64, block_rows: usize) {
+        self.scratch.sort_unstable();
+        let mut i = 0;
+        while i < self.scratch.len() {
+            let id = self.scratch[i].0;
+            let mut j = i;
+            while j < self.scratch.len() && self.scratch[j].0 == id {
+                j += 1;
+            }
+            let n = j - i;
+            self.row_buf.clear();
+            if n <= ROW_SET_LIST_MAX {
+                let mut packer = BitPacker::new(&mut self.row_buf);
+                for &(_, r) in &self.scratch[i..j] {
+                    packer.put(u64::from(r), ROW_OFFSET_BITS);
+                }
+                packer.flush();
+            } else {
+                self.row_buf.resize(block_rows.div_ceil(8), 0);
+                for &(_, r) in &self.scratch[i..j] {
+                    self.row_buf[usize::from(r) / 8] |= 1 << (r % 8);
+                }
+            }
+            let st = &mut self.states[id as usize];
+            let gap = if st.df == 0 {
+                global
+            } else {
+                global - st.last_block
+            };
+            let before = st.postings.capacity();
+            put_uvarint(&mut st.postings, gap);
+            put_uvarint(&mut st.postings, n as u64);
+            self.postings_capacity += (st.postings.capacity() - before) as u64;
+            st.df += 1;
+            st.last_block = global;
+            st.rows += n as u64;
+            st.row_set_bytes += self.row_buf.len() as u64;
+            st.row_set_pairs += 1;
+            i = j;
+        }
+        self.scratch.clear();
+        self.note_peak(0);
+    }
+
+    fn tracked(&self) -> u64 {
+        let slot = std::mem::size_of::<(Box<[u8]>, u32)>() as u64 + 1;
+        self.terms.capacity() as u64 * slot
+            + self.key_bytes
+            + self.states.capacity() as u64 * std::mem::size_of::<TermState>() as u64
+            + self.postings_capacity
+            + self.scratch.capacity() as u64 * std::mem::size_of::<(u32, u16)>() as u64
+            + self.row_buf.capacity() as u64
+            + self.locators.capacity() as u64 * std::mem::size_of::<BlockLocator>() as u64
+            + self.objects.capacity() as u64 * std::mem::size_of::<ObjectEntry>() as u64
+            + self.object_hashes.capacity() as u64 * 32
+    }
+
+    fn note_peak(&mut self, extra: u64) {
+        self.peak = self.peak.max(self.tracked() + extra);
+    }
+
+    /// Encodes every layer and returns the census.
+    pub fn finish(mut self) -> Result<Census, String> {
+        let blocks = self.locators.len() as u64;
+        let mut census = Census {
+            rows: self.rows,
+            blocks,
+            ..Census::default()
+        };
+        if !self.cfg.indexing {
+            census.objects = self.objects;
+            return Ok(census);
+        }
+
+        let terms = std::mem::take(&mut self.terms);
+        let mut order: Vec<(Box<[u8]>, u32)> = terms.into_iter().collect();
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let order_bytes = order.capacity() as u64 * std::mem::size_of::<(Box<[u8]>, u32)>() as u64;
+        // The map's keys moved into `order`; its slots are gone.
+        self.note_peak(order_bytes);
+
+        let mut out = EncodedLayers::default();
+        let mut sparse = Vec::new();
+        put_uvarint(&mut sparse, order.len().div_ceil(DICT_BLOCK_TERMS) as u64);
+        let mut dict_raw = Vec::new();
+        let mut prev: &[u8] = &[];
+        let mut block_list = Vec::new();
+        let mut count_list = Vec::new();
+        let mut packed = Vec::new();
+        let mut answers: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
+        let wanted: Vec<Vec<u8>> = self
+            .queries
+            .iter()
+            .filter_map(|q| match q {
+                Query::Single { token, .. } => Some(token.clone()),
+                Query::Answered(_) => None,
+            })
+            .collect();
+
+        for (n, (term, id)) in order.iter().enumerate() {
+            if n % DICT_BLOCK_TERMS == 0 {
+                if n > 0 {
+                    seal_dict_block(&mut dict_raw, &mut out.dictionary_blocks)?;
+                }
+                put_uvarint(&mut sparse, term.len() as u64);
+                sparse.extend_from_slice(term);
+                put_uvarint(&mut sparse, out.dictionary_blocks.len() as u64);
+                put_uvarint(&mut dict_raw, out.block_postings.len() as u64);
+                put_uvarint(&mut dict_raw, out.counts.len() as u64);
+                prev = &[];
+                self.note_peak(order_bytes + encoded_capacity(&out) + dict_raw.capacity() as u64);
+            }
+            let st = &mut self.states[*id as usize];
+            let postings = std::mem::take(&mut st.postings);
+            self.postings_capacity -= postings.capacity() as u64;
+            block_list.clear();
+            count_list.clear();
+            let mut pos = 0usize;
+            let mut at = 0u64;
+            while pos < postings.len() {
+                let gap = get_uvarint(&postings, &mut pos).map_err(|e| e.to_string())?;
+                let count = get_uvarint(&postings, &mut pos).map_err(|e| e.to_string())?;
+                at = if block_list.is_empty() { gap } else { at + gap };
+                block_list.push(at);
+                count_list.push(count - 1);
+            }
+
+            let p0 = out.block_postings.len();
+            if st.df * BITSET_DIVISOR > blocks {
+                let base = out.block_postings.len();
+                out.block_postings
+                    .resize(base + blocks.div_ceil(8) as usize, 0);
+                for &b in &block_list {
+                    out.block_postings[base + (b / 8) as usize] |= 1 << (b % 8);
+                }
+            } else {
+                packed.clear();
+                let mut last = 0u64;
+                for (i, &b) in block_list.iter().enumerate() {
+                    packed.push(if i == 0 { b } else { b - last - 1 });
+                    last = b;
+                }
+                pack_runs(&packed, &mut out.block_postings);
+            }
+            let c0 = out.counts.len();
+            pack_runs(&count_list, &mut out.counts);
+
+            let shared = prev
+                .iter()
+                .zip(term.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            put_uvarint(&mut dict_raw, shared as u64);
+            put_uvarint(&mut dict_raw, (term.len() - shared) as u64);
+            dict_raw.extend_from_slice(&term[shared..]);
+            put_uvarint(&mut dict_raw, st.df);
+            put_uvarint(&mut dict_raw, (out.block_postings.len() - p0) as u64);
+            put_uvarint(&mut dict_raw, (out.counts.len() - c0) as u64);
+            prev = term;
+
+            let class = RowSetClass::of(st.df, blocks).index();
+            census.row_sets[class].bytes += st.row_set_bytes;
+            census.row_sets[class].pairs += st.row_set_pairs;
+            census.distinct_term_blocks += st.df;
+            if wanted.iter().any(|w| w.as_slice() == &term[..]) {
+                answers.insert(term.to_vec(), (st.df, st.rows));
+            }
+        }
+        if !dict_raw.is_empty() {
+            seal_dict_block(&mut dict_raw, &mut out.dictionary_blocks)?;
+        }
+        out.dictionary_index = zstd::bulk::compress(&sparse, ZSTD_LEVEL)
+            .map_err(|e| format!("zstd dictionary index: {e}"))?;
+
+        let mut loc_raw = Vec::new();
+        for l in &self.locators {
+            put_uvarint(&mut loc_raw, u64::from(l.object));
+            put_uvarint(&mut loc_raw, u64::from(l.block));
+            put_uvarint(&mut loc_raw, u64::from(l.rows));
+            put_uvarint(&mut loc_raw, l.body_offset);
+            put_uvarint(&mut loc_raw, l.body_len);
+        }
+        out.locators = zstd::bulk::compress(&loc_raw, ZSTD_LEVEL)
+            .map_err(|e| format!("zstd locators: {e}"))?;
+        self.note_peak(order_bytes + encoded_capacity(&out) + loc_raw.capacity() as u64);
+
+        let meta = &mut out.metadata;
+        put_uvarint(meta, TOKENIZER_ID.len() as u64);
+        meta.extend_from_slice(TOKENIZER_ID.as_bytes());
+        put_uvarint(meta, self.object_hashes.len() as u64);
+        for (hash, entry) in self.object_hashes.iter().zip(&self.objects) {
+            meta.extend_from_slice(hash);
+            put_uvarint(meta, u64::from(entry.blocks));
+        }
+        put_uvarint(meta, blocks);
+        put_uvarint(meta, self.rows);
+        put_uvarint(meta, order.len() as u64);
+        for len in [
+            out.dictionary_blocks.len(),
+            out.dictionary_index.len(),
+            out.block_postings.len(),
+            out.counts.len(),
+            out.locators.len(),
+        ] {
+            put_uvarint(meta, len as u64);
+        }
+
+        census.layers = LayerBytes {
+            dictionary: (out.dictionary_blocks.len() + out.dictionary_index.len()) as u64,
+            block_postings: out.block_postings.len() as u64,
+            counts: out.counts.len() as u64,
+            locators: out.locators.len() as u64,
+            metadata: out.metadata.len() as u64,
+        };
+        census.distinct_terms = order.len() as u64;
+        census.queries = self
+            .queries
+            .iter()
+            .map(|q| match q {
+                Query::Answered(a) => a.clone(),
+                Query::Single { term, token } => {
+                    let (blocks, rows) = answers.get(token.as_slice()).copied().unwrap_or((0, 0));
+                    QueryAnswer::Single {
+                        term: term.clone(),
+                        token: String::from_utf8_lossy(token).into_owned(),
+                        blocks,
+                        rows,
+                    }
+                }
+            })
+            .collect();
+        self.note_peak(order_bytes + encoded_capacity(&out));
+        census.peak_tracked_bytes = self.peak;
+        census.objects = self.objects;
+        if self.cfg.keep_encoded {
+            census.encoded = Some(out);
+        }
+        Ok(census)
+    }
+}
+
+fn encoded_capacity(out: &EncodedLayers) -> u64 {
+    (out.dictionary_blocks.capacity()
+        + out.dictionary_index.capacity()
+        + out.block_postings.capacity()
+        + out.counts.capacity()
+        + out.locators.capacity()
+        + out.metadata.capacity()) as u64
+}
+
+fn seal_dict_block(raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), String> {
+    let z = zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(|e| format!("zstd dictionary: {e}"))?;
+    put_uvarint(out, z.len() as u64);
+    out.extend_from_slice(&z);
+    raw.clear();
+    Ok(())
+}
+
+/// Appends `values` in runs of [`PACK_RUN`]: per run one byte naming the bit
+/// width of its largest value, then the run packed at that width, LSB first.
+pub fn pack_runs(values: &[u64], out: &mut Vec<u8>) {
+    for run in values.chunks(PACK_RUN) {
+        let max = run.iter().copied().max().unwrap_or(0);
+        let width = 64 - max.leading_zeros();
+        out.push(width as u8);
+        let mut packer = BitPacker::new(out);
+        for &v in run {
+            packer.put(v, width);
+        }
+        packer.flush();
+    }
+}
+
+struct BitPacker<'a> {
+    out: &'a mut Vec<u8>,
+    acc: u128,
+    bits: u32,
+}
+
+impl<'a> BitPacker<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        BitPacker {
+            out,
+            acc: 0,
+            bits: 0,
+        }
+    }
+
+    fn put(&mut self, v: u64, width: u32) {
+        self.acc |= u128::from(v) << self.bits;
+        self.bits += width;
+        while self.bits >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.bits > 0 {
+            self.out.push(self.acc as u8);
+        }
+        self.acc = 0;
+        self.bits = 0;
+    }
+}
+
+/// Decodes the body column of every block of one RLOG object into `builder`,
+/// taking each block's body page extent from PAGE_DIR.
+pub fn census_object(
+    builder: &mut CensusBuilder,
+    key: &str,
+    bytes: &[u8],
+    cfg: &RlogConfig,
+) -> Result<(), String> {
+    let object = builder.begin_object(key, bytes)?;
+    let reader = RlogReader::new(bytes, cfg).map_err(|e| format!("{key}: open: {e}"))?;
+    let mut scan = reader
+        .scan_blocks(
+            &Predicate::And(Vec::new()),
+            &[],
+            &ColumnSelection::fixed_only().with_body(),
+        )
+        .map_err(|e| format!("{key}: scan: {e}"))?;
+    let page_dir = std::sync::Arc::clone(scan.page_dir());
+    let mut expect = 0usize;
+    while let Some(index) = scan.next_block_index() {
+        if index != expect {
+            return Err(format!("{key}: block {index} read where {expect} was due"));
+        }
+        expect += 1;
+        let page = body_extent(&page_dir, index)
+            .ok_or_else(|| format!("{key}: block {index}: body pages not contiguous"))?;
+        let Some(view) = scan
+            .next_block_columnar(bytes)
+            .map_err(|e| format!("{key}: decode block {index}: {e}"))?
+        else {
+            break;
+        };
+        let rows = view.surviving_count();
+        builder.add_block(object, page, (0..rows).map(|i| view.body(i)))?;
+    }
+    Ok(())
+}
+
+/// `(offset into BLOCKS, stored length)` of block `block`'s body pages,
+/// `(0, 0)` when it has none, `None` when they are not contiguous.
+fn body_extent(page_dir: &ravel_logseg::page_dir::PageDir, block: usize) -> Option<(u64, u64)> {
+    let pages = page_dir.block_pages(u32::try_from(block).ok()?)?;
+    let mut extent: Option<(u64, u64)> = None;
+    for p in pages.iter().filter(|p| p.desc.column_id == COL_BODY) {
+        extent = Some(match extent {
+            None => (p.offset, p.desc.len),
+            Some((start, len)) if start + len == p.offset => (start, len + p.desc.len),
+            Some(_) => return None,
+        });
+    }
+    Some(extent.unwrap_or((0, 0)))
+}
+
+/// A census over `objects` (`(key, bytes)`), in order.
+pub fn census(objects: &[(&str, &[u8])], config: CensusConfig) -> Result<Census, String> {
+    let cfg = RlogConfig::default();
+    let mut builder = CensusBuilder::new(config);
+    for (key, bytes) in objects {
+        census_object(&mut builder, key, bytes, &cfg)?;
+    }
+    builder.finish()
+}
+
+/// The ADR-5060 decision 1 gate for one corpus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Decision {
+    Go,
+    Experimental,
+    Stop,
+}
+
+/// Base index share at or under which a corpus may go.
+pub const GO_SHARE: f64 = 0.08;
+/// Base index share above which a corpus stops.
+pub const STOP_SHARE: f64 = 0.12;
+/// Build CPU, microseconds per row, at or under which a corpus may go.
+pub const GO_CPU_US_PER_ROW: f64 = 2.5;
+/// Build CPU, microseconds per row, above which a corpus stops.
+pub const STOP_CPU_US_PER_ROW: f64 = 4.0;
+
+/// GO when both figures are inside the go bound, STOP when either is past its
+/// stop bound, EXPERIMENTAL otherwise. One corpus; nothing is averaged.
+pub fn decide(base_index_share: f64, cpu_us_per_row: f64) -> Decision {
+    if base_index_share > STOP_SHARE || cpu_us_per_row > STOP_CPU_US_PER_ROW {
+        Decision::Stop
+    } else if base_index_share <= GO_SHARE && cpu_us_per_row <= GO_CPU_US_PER_ROW {
+        Decision::Go
+    } else {
+        Decision::Experimental
+    }
+}
+
+/// Every figure the binary reports, each exactly once.
+pub const FIGURES: &[&str] = &[
+    "live_bytes",
+    "rows",
+    "blocks",
+    "layer_bytes.dictionary",
+    "layer_share.dictionary",
+    "layer_bytes.block_postings",
+    "layer_share.block_postings",
+    "layer_bytes.counts",
+    "layer_share.counts",
+    "layer_bytes.locators",
+    "layer_share.locators",
+    "layer_bytes.metadata",
+    "layer_share.metadata",
+    "base_index_bytes",
+    "base_index_share",
+    "row_set_bytes.df_1",
+    "row_set_share.df_1",
+    "row_set_bytes.df_2_16",
+    "row_set_share.df_2_16",
+    "row_set_bytes.df_17_to_1_16",
+    "row_set_share.df_17_to_1_16",
+    "row_set_bytes.df_above_1_16",
+    "row_set_share.df_above_1_16",
+    "distinct_terms",
+    "distinct_term_blocks",
+    "peak_tracked_bytes",
+    "decode_cpu_s_median",
+    "tokenize_cpu_s_median",
+    "index_cpu_s_median",
+    "build_cpu_us_per_row_incl_tokenize",
+    "build_cpu_us_per_row",
+];
+
+/// One reported figure; `None` when it could not be computed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Figure {
+    pub name: String,
+    pub value: Option<f64>,
+}
+
+/// The figures of `census` over `live_bytes`, with the build CPU medians of
+/// the decode-only, decode-and-tokenize and indexing passes.
+pub fn figures(
+    census: &Census,
+    live_bytes: u64,
+    decode_cpu_s: &[f64],
+    tokenize_cpu_s: &[f64],
+    index_cpu_s: &[f64],
+) -> Vec<Figure> {
+    let share = |b: u64| (live_bytes > 0).then(|| b as f64 / live_bytes as f64);
+    let mut out = Vec::new();
+    let mut put = |name: String, value: Option<f64>| out.push(Figure { name, value });
+    put("live_bytes".into(), Some(live_bytes as f64));
+    put("rows".into(), Some(census.rows as f64));
+    put("blocks".into(), Some(census.blocks as f64));
+    for (name, bytes) in census.layers.named() {
+        put(format!("layer_bytes.{name}"), Some(bytes as f64));
+        put(format!("layer_share.{name}"), share(bytes));
+    }
+    let base = census.layers.base();
+    put("base_index_bytes".into(), Some(base as f64));
+    put("base_index_share".into(), share(base));
+    for class in RowSetClass::ALL {
+        let b = census.row_set(class).bytes;
+        put(format!("row_set_bytes.{}", class.name()), Some(b as f64));
+        put(format!("row_set_share.{}", class.name()), share(b));
+    }
+    put("distinct_terms".into(), Some(census.distinct_terms as f64));
+    put(
+        "distinct_term_blocks".into(),
+        Some(census.distinct_term_blocks as f64),
+    );
+    put(
+        "peak_tracked_bytes".into(),
+        Some(census.peak_tracked_bytes as f64),
+    );
+    let decode = crate::t13::median(decode_cpu_s);
+    let tokenize = crate::t13::median(tokenize_cpu_s);
+    let index = crate::t13::median(index_cpu_s);
+    put("decode_cpu_s_median".into(), decode);
+    put("tokenize_cpu_s_median".into(), tokenize);
+    put("index_cpu_s_median".into(), index);
+    let per_row = |base: Option<f64>| match (base, index) {
+        (Some(b), Some(i)) if census.rows > 0 => Some((i - b) * 1e6 / census.rows as f64),
+        _ => None,
+    };
+    put("build_cpu_us_per_row_incl_tokenize".into(), per_row(decode));
+    put("build_cpu_us_per_row".into(), per_row(tokenize));
+    out
+}
+
+/// The CPU figures a decision may not be taken on when negative or not
+/// finite: a difference of medians that noise pushed below zero is not a
+/// cost.
+pub const CPU_PER_ROW_FIGURES: [&str; 2] =
+    ["build_cpu_us_per_row_incl_tokenize", "build_cpu_us_per_row"];
+
+/// The gate's inputs from `figures`: `Ok(None)` when `base_index_share` or
+/// `build_cpu_us_per_row` is absent, `Err` when a figure of
+/// [`CPU_PER_ROW_FIGURES`] is negative or not finite, else the decision with
+/// the share and `build_cpu_us_per_row` it was taken on.
+pub fn gate(figures: &[Figure]) -> Result<Option<(Decision, f64, f64)>, String> {
+    for name in CPU_PER_ROW_FIGURES {
+        if let Some(v) = figure(figures, name)
+            && !(v.is_finite() && v >= 0.0)
+        {
+            return Err(format!(
+                "{name} is {v}, negative or not finite: the index passes cost no more \
+                 than their baseline within noise; rerun with a larger --repeat"
+            ));
+        }
+    }
+    Ok(
+        match (
+            figure(figures, "base_index_share"),
+            figure(figures, "build_cpu_us_per_row"),
+        ) {
+            (Some(s), Some(c)) => Some((decide(s, c), s, c)),
+            _ => None,
+        },
+    )
+}
+
+/// True when every name in [`FIGURES`] appears exactly once with a value and
+/// nothing else appears.
+pub fn complete(figures: &[Figure]) -> bool {
+    figures.len() == FIGURES.len()
+        && FIGURES.iter().all(|name| {
+            let mut hits = figures.iter().filter(|f| f.name == *name);
+            matches!((hits.next(), hits.next()), (Some(f), None) if f.value.is_some())
+        })
+}
+
+/// The value of figure `name` when it appears exactly once with a value.
+pub fn figure(figures: &[Figure], name: &str) -> Option<f64> {
+    let mut hits = figures.iter().filter(|f| f.name == name);
+    match (hits.next(), hits.next()) {
+        (Some(f), None) => f.value,
+        _ => None,
+    }
+}
+
+/// One printed line per figure: `figure <name> <value>`, or `missing` in place
+/// of a value that could not be computed.
+pub fn figure_line(f: &Figure) -> String {
+    match f.value {
+        Some(v) if v.fract() == 0.0 && v.abs() < 1e15 => format!("figure {} {}", f.name, v as i64),
+        Some(v) => format!("figure {} {v:.6}", f.name),
+        None => format!("figure {} missing", f.name),
+    }
+}
+
+/// The host a census ran on: git HEAD, `uname -m`, CPU count and total
+/// memory in KiB.
+pub fn host() -> (String, String, usize, u64) {
+    use crate::string_fingerprint_report::{command_out, git_head, mem_total_kib};
+    (
+        git_head(),
+        command_out("uname", &["-m"]),
+        std::thread::available_parallelism().map_or(1, usize::from),
+        mem_total_kib(),
+    )
+}
+
+/// The two RLOG objects of the hand-built fixture: the first holds two blocks
+/// of three rows, the second one block of two.
+pub fn fixture_objects() -> Result<Vec<Vec<u8>>, String> {
+    let objects: [&[&str]; 2] = [
+        &[
+            "error disk full",
+            "Error ERROR retry",
+            "ok",
+            "disk ok",
+            "",
+            "İstanbul error",
+        ],
+        &["retry disk", "istanbul ok ok"],
+    ];
+    let mut out = Vec::new();
+    let mut ts = 1_000i64;
+    for (seq, bodies) in objects.iter().enumerate() {
+        out.push(rlog_object(bodies, ts, seq as u64 + 1)?);
+        ts += 1_000 * bodies.len() as i64;
+    }
+    Ok(out)
+}
+
+/// One RLOG object of one stream holding `bodies`, three rows to a block,
+/// event times `first_ts_ns` and on in steps of 1,000 ns.
+pub fn rlog_object(bodies: &[&str], first_ts_ns: i64, writer_seq: u64) -> Result<Vec<u8>, String> {
+    use ravel_logseg::{AttrValue, LogRecord, ObjectIdentity, RlogWriter, stream_attrs_bytes};
+    use ravel_types::logstream::log_stream_id;
+    let cfg = RlogConfig {
+        block_target_records: 3,
+        ..RlogConfig::default()
+    };
+    let resource = vec![(
+        "service.name".to_string(),
+        AttrValue::Str("token-census-fixture".to_string()),
+    )];
+    let stream_id = log_stream_id(&resource, "token_census", "1", &[]);
+    let stream_attrs = stream_attrs_bytes(&resource, "token_census", "1", &[]);
+    let mut writer = RlogWriter::new(
+        cfg,
+        ObjectIdentity {
+            tenant_hash: [0x5e; 16],
+            shard: 0,
+            writer_id: [0x62; 16],
+            writer_epoch: 1,
+            writer_seq,
+        },
+    );
+    let mut ts = first_ts_ns;
+    for body in bodies {
+        writer
+            .push(LogRecord {
+                stream_id,
+                stream_attrs: stream_attrs.clone(),
+                ts_ns: ts,
+                observed_ts_ns: ts,
+                severity_num: 9,
+                severity_text: "INFO".to_string(),
+                body: (*body).to_string(),
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs: Vec::new(),
+            })
+            .map_err(|e| format!("fixture push: {e}"))?;
+        ts += 1_000;
+    }
+    writer.finish().map_err(|e| format!("fixture finish: {e}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn indexing(query_terms: &[&str]) -> CensusConfig {
+        CensusConfig {
+            indexing: true,
+            tokenize: false,
+            keep_encoded: true,
+            query_terms: query_terms.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn one_block(bodies: &[&[u8]], query_terms: &[&str]) -> Census {
+        let mut b = CensusBuilder::new(indexing(query_terms));
+        let o = b.begin_object("k", b"object").unwrap();
+        b.add_block(o, (0, 0), bodies.iter().map(|x| Some(*x)))
+            .unwrap();
+        b.finish().unwrap()
+    }
+
+    fn single(census: &Census, i: usize) -> (u64, u64) {
+        match &census.queries[i] {
+            QueryAnswer::Single { blocks, rows, .. } => (*blocks, *rows),
+            other => panic!("not a single token: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn counts_repeated_tokens_once_per_row_across_dedup_cache_hits() {
+        let same: Vec<&[u8]> = vec![b"error error"; 8_192];
+        let c = one_block(&same, &["error"]);
+        assert_eq!(single(&c, 0), (1, 8_192));
+
+        let alternating: Vec<&[u8]> = (0..8_192)
+            .map(|i| {
+                if i % 2 == 0 {
+                    &b"error alpha"[..]
+                } else {
+                    &b"beta error"[..]
+                }
+            })
+            .collect();
+        let c = one_block(&alternating, &["error", "alpha", "beta"]);
+        assert_eq!(single(&c, 0), (1, 8_192));
+        assert_eq!(single(&c, 1), (1, 4_096));
+        assert_eq!(single(&c, 2), (1, 4_096));
+    }
+
+    /// The fixture's terms, by global block (0 and 1 in the first object, 2
+    /// in the second), with each block's distinct-row count:
+    ///
+    /// disk 0:1 1:1 2:1; error 0:2 1:1; full 0:1; istanbul 1:1 2:1;
+    /// ok 0:1 1:1 2:1; retry 0:1 2:1.
+    ///
+    /// `Error ERROR retry` holds `error` twice and counts one row; `İstanbul`
+    /// folds to `istanbul` and `istanbul ok ok` holds `ok` twice.
+    fn fixture_census() -> Census {
+        let objs = fixture_objects().unwrap();
+        census(
+            &[("a", &objs[0]), ("b", &objs[1])],
+            indexing(&["disk", "ERROR", "  ", "ok ok", "İstanbul", "absent"]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exact_layer_bytes_on_fixture() {
+        let c = fixture_census();
+        assert_eq!(c.rows, 8);
+        assert_eq!(c.blocks, 3);
+        assert_eq!(c.distinct_terms, 6);
+        assert_eq!(c.distinct_term_blocks, 13);
+        let enc = c.encoded.clone().unwrap();
+        // Every term is in more than 1/16 of 3 blocks: a 1-byte bitset each.
+        assert_eq!(
+            enc.block_postings,
+            vec![0b111, 0b011, 0b001, 0b110, 0b111, 0b101]
+        );
+        assert_eq!(c.layers.block_postings, 6);
+        // Counts minus one, one run per term: a width byte, then the run.
+        // error (1, 0) packs at width 1 into one byte; every other term is all
+        // zeros, width 0 and no packed byte.
+        assert_eq!(enc.counts, vec![0, 1, 0b01, 0, 0, 0, 0]);
+        assert_eq!(c.layers.counts, 7);
+        // Metadata: tokenizer id (1 + 19), object count 1, two objects of
+        // 32 + 1 bytes, blocks 1, rows 1, terms 1, five 1-byte lengths.
+        assert_eq!(c.layers.metadata, 1 + 19 + 1 + 2 * 33 + 1 + 1 + 1 + 5);
+        assert_eq!(c.layers.metadata, enc.metadata.len() as u64);
+        // The zstd layers: pinned, and equal to the bytes kept.
+        assert_eq!(
+            c.layers.dictionary,
+            (enc.dictionary_blocks.len() + enc.dictionary_index.len()) as u64
+        );
+        assert_eq!(c.layers.locators, enc.locators.len() as u64);
+        assert_eq!(c.layers.dictionary, DICTIONARY_BYTES);
+        assert_eq!(c.layers.locators, LOCATOR_BYTES);
+        assert_eq!(
+            c.layers.base(),
+            DICTIONARY_BYTES + 6 + 7 + LOCATOR_BYTES + 95
+        );
+
+        // Row sets: 13-bit offsets, 2 bytes for one row and 4 for two (error
+        // in block 0). `full` is the one term in a single block.
+        assert_eq!(
+            c.row_set(RowSetClass::Df1),
+            RowSetFigures { bytes: 2, pairs: 1 }
+        );
+        assert_eq!(
+            c.row_set(RowSetClass::Df2To16),
+            RowSetFigures {
+                bytes: 11 * 2 + 4,
+                pairs: 12
+            }
+        );
+        assert_eq!(c.row_set(RowSetClass::Df17To1_16), RowSetFigures::default());
+        assert_eq!(
+            c.row_set(RowSetClass::DfAbove1_16),
+            RowSetFigures::default()
+        );
+
+        // Every term decodes back from the encoded layers alone.
+        let want: &[(&str, &[u64], &[u64])] = &[
+            ("disk", &[0, 1, 2], &[1, 1, 1]),
+            ("error", &[0, 1], &[2, 1]),
+            ("full", &[0], &[1]),
+            ("istanbul", &[1, 2], &[1, 1]),
+            ("ok", &[0, 1, 2], &[1, 1, 1]),
+            ("retry", &[0, 2], &[1, 1]),
+        ];
+        for (term, blocks, counts) in want {
+            assert_eq!(
+                lookup(&enc, 3, term.as_bytes()),
+                Some((blocks.to_vec(), counts.to_vec())),
+                "{term}"
+            );
+        }
+        assert_eq!(lookup(&enc, 3, b"absent"), None);
+        assert_eq!(lookup(&enc, 3, b"a"), None);
+        assert_eq!(lookup(&enc, 3, b"zz"), None);
+    }
+
+    /// The two zstd layers of the fixture, as zstd level 3 encodes them; a
+    /// change to the dictionary or locator layout, to the fixture's page
+    /// offsets, or to zstd moves them.
+    const DICTIONARY_BYTES: u64 = 86;
+    const LOCATOR_BYTES: u64 = 24;
+
+    #[test]
+    fn fixture_locators_name_each_blocks_body_pages() {
+        let objs = fixture_objects().unwrap();
+        let c = fixture_census();
+        let raw = zstd::decode_all(&c.encoded.unwrap().locators[..]).unwrap();
+        let mut pos = 0;
+        let mut rows = Vec::new();
+        for (o, bytes) in objs.iter().enumerate() {
+            let reader = RlogReader::new(bytes, &RlogConfig::default()).unwrap();
+            let scan = reader
+                .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+                .unwrap();
+            let blocks = scan.page_dir().block_count();
+            for b in 0..blocks {
+                let mut v = [0u64; 5];
+                for x in &mut v {
+                    *x = get_uvarint(&raw, &mut pos).unwrap();
+                }
+                let pages = scan.page_dir().block_pages(b as u32).unwrap();
+                let body: Vec<_> = pages
+                    .iter()
+                    .filter(|p| p.desc.column_id == COL_BODY)
+                    .collect();
+                assert!(!body.is_empty());
+                let len: u64 = body.iter().map(|p| p.desc.len).sum();
+                assert_eq!(v[0], o as u64);
+                assert_eq!(v[1], b);
+                assert_eq!(v[3], body[0].offset);
+                assert_eq!(v[4], len);
+                rows.push(v[2]);
+            }
+        }
+        assert_eq!(pos, raw.len());
+        assert_eq!(rows, vec![3, 3, 2]);
+    }
+
+    #[test]
+    fn query_terms_are_answered_and_empty_ones_never_counted() {
+        let c = fixture_census();
+        assert_eq!(
+            c.queries,
+            vec![
+                QueryAnswer::Single {
+                    term: "disk".into(),
+                    token: "disk".into(),
+                    blocks: 3,
+                    rows: 3
+                },
+                QueryAnswer::Single {
+                    term: "ERROR".into(),
+                    token: "error".into(),
+                    blocks: 2,
+                    rows: 3
+                },
+                QueryAnswer::TokenizesToNothing { term: "  ".into() },
+                QueryAnswer::NotSingleToken {
+                    term: "ok ok".into(),
+                    tokens: vec!["ok".into(), "ok".into()]
+                },
+                QueryAnswer::Single {
+                    term: "İstanbul".into(),
+                    token: "istanbul".into(),
+                    blocks: 2,
+                    rows: 2
+                },
+                QueryAnswer::Single {
+                    term: "absent".into(),
+                    token: "absent".into(),
+                    blocks: 0,
+                    rows: 0
+                },
+            ]
+        );
+        let plain = census(
+            &[
+                ("a", &fixture_objects().unwrap()[0]),
+                ("b", &fixture_objects().unwrap()[1]),
+            ],
+            indexing(&[]),
+        )
+        .unwrap();
+        assert_eq!(plain.layers, c.layers);
+        assert_eq!(plain.distinct_terms, c.distinct_terms);
+    }
+
+    #[test]
+    fn zero_rows_and_zero_objects() {
+        let empty = census(&[], indexing(&["x"])).unwrap();
+        assert_eq!((empty.rows, empty.blocks, empty.distinct_terms), (0, 0, 0));
+        assert_eq!(empty.layers.block_postings, 0);
+        assert_eq!(empty.layers.counts, 0);
+        assert_eq!(single(&empty, 0), (0, 0));
+        let f = figures(&empty, 0, &[0.0], &[0.0], &[0.0]);
+        assert!(!complete(&f), "no live bytes leaves every share missing");
+        assert_eq!(figure(&f, "base_index_share"), None);
+        assert_eq!(figure(&f, "build_cpu_us_per_row"), None);
+
+        let mut b = CensusBuilder::new(indexing(&[]));
+        let o = b.begin_object("k", b"o").unwrap();
+        b.add_block(o, (0, 0), std::iter::empty()).unwrap();
+        let c = b.finish().unwrap();
+        assert_eq!((c.rows, c.blocks, c.distinct_terms), (0, 1, 0));
+    }
+
+    #[test]
+    fn empty_and_absent_bodies_yield_no_token() {
+        let mut b = CensusBuilder::new(indexing(&[]));
+        let o = b.begin_object("k", b"o").unwrap();
+        b.add_block(o, (0, 0), [Some(&b""[..]), None, Some(&b" ,.;"[..])])
+            .unwrap();
+        let c = b.finish().unwrap();
+        assert_eq!(c.rows, 3);
+        assert_eq!(c.distinct_terms, 0);
+        assert_eq!(c.distinct_term_blocks, 0);
+    }
+
+    #[test]
+    fn unicode_and_full_case_mapping_match_the_tokenizer() {
+        let bodies = [
+            "İstanbul",
+            "ISTANBUL",
+            "STRASSE",
+            "ΑΒΓ",
+            "МОСКВА",
+            "a\u{0301}\u{0300}\u{0307}",
+        ];
+        let raw: Vec<&[u8]> = bodies.iter().map(|b| b.as_bytes()).collect();
+        let c = one_block(
+            &raw,
+            &["istanbul", "strasse", "αβγ", "москва", "a", "İSTANBUL"],
+        );
+        // The pins of ravel_codec's tokenizer tests
+        // (`dotted_i_folds_to_ascii_across_case`, `unicode_word_is_lowercased`,
+        // `combining_marks_after_letter_fold_to_letter`).
+        assert_eq!(single(&c, 0), (1, 2));
+        assert_eq!(single(&c, 1), (1, 1));
+        assert_eq!(single(&c, 2), (1, 1));
+        assert_eq!(single(&c, 3), (1, 1));
+        assert_eq!(single(&c, 4), (1, 1));
+        assert_eq!(single(&c, 5), (1, 2));
+        let mut distinct: Vec<Vec<u8>> = bodies
+            .iter()
+            .flat_map(|b| ravel_codec::tokenizer::tokens(b))
+            .collect();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(c.distinct_terms, distinct.len() as u64);
+        assert_eq!(c.distinct_terms, 5);
+    }
+
+    #[test]
+    fn tokens_truncate_at_64_bytes() {
+        let long = "x".repeat(100);
+        let multi = "é".repeat(40);
+        let c = one_block(
+            &[long.as_bytes(), multi.as_bytes(), "x".repeat(64).as_bytes()],
+            &[&"x".repeat(64), &"x".repeat(80), &"é".repeat(32)],
+        );
+        // 100 x's and 64 x's are one term; 40 é's truncate to 32.
+        assert_eq!(c.distinct_terms, 2);
+        assert_eq!(single(&c, 0), (1, 2));
+        assert_eq!(single(&c, 1), (1, 2));
+        assert_eq!(single(&c, 2), (1, 1));
+    }
+
+    #[test]
+    fn invalid_utf8_bodies_yield_no_token() {
+        let bad: &[&[u8]] = &[
+            &[0xff, 0xfe, b'a'],
+            &[b'o', b'k', 0xc3],
+            &[0xed, 0xa0, 0x80],
+        ];
+        let mut bodies = bad.to_vec();
+        bodies.push(b"ok");
+        let c = one_block(&bodies, &["ok"]);
+        assert_eq!(c.rows, 4);
+        assert_eq!(c.distinct_terms, 1);
+        assert_eq!(single(&c, 0), (1, 1));
+    }
+
+    #[test]
+    fn row_sets_switch_to_a_bitset_past_512_rows() {
+        let bodies: Vec<&[u8]> = (0..1_000)
+            .map(|i| if i < 513 { &b"many"[..] } else { &b"few"[..] })
+            .collect();
+        let c = one_block(&bodies, &[]);
+        // many: 513 rows, a bitset of 1000 rows (125 bytes); few: 487 rows as
+        // 13-bit offsets, ceil(487 * 13 / 8) = 792 bytes.
+        assert_eq!(
+            c.row_set(RowSetClass::Df1),
+            RowSetFigures {
+                bytes: 125 + 792,
+                pairs: 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_block_past_8192_rows_is_refused() {
+        let mut b = CensusBuilder::new(indexing(&[]));
+        let o = b.begin_object("k", b"o").unwrap();
+        let err = b
+            .add_block(o, (0, 0), (0..=MAX_BLOCK_ROWS).map(|_| Some(&b"a"[..])))
+            .unwrap_err();
+        assert!(err.contains("more than 8192 rows"), "{err}");
+    }
+
+    #[test]
+    fn block_postings_pack_gaps_below_the_bitset_bound() {
+        let mut b = CensusBuilder::new(indexing(&["rare"]));
+        let o = b.begin_object("k", b"o").unwrap();
+        for i in 0..40u32 {
+            let body: &[u8] = if i == 3 || i == 10 {
+                b"rare common"
+            } else {
+                b"common"
+            };
+            b.add_block(o, (0, 0), [Some(body)]).unwrap();
+        }
+        let c = b.finish().unwrap();
+        let enc = c.encoded.clone().unwrap();
+        // common: 40 of 40 blocks, a 5-byte bitset; rare: 2 of 40, under
+        // 1/16, so the run (3, 10 - 3 - 1 = 6) at width 3: 1 + 1 bytes.
+        assert_eq!(c.layers.block_postings, 5 + 2);
+        assert_eq!(lookup(&enc, 40, b"rare"), Some((vec![3, 10], vec![1, 1])));
+        assert_eq!(single(&c, 0), (2, 2));
+    }
+
+    #[test]
+    fn decide_applies_each_bound() {
+        assert_eq!(decide(0.08, 2.5), Decision::Go);
+        assert_eq!(decide(0.0801, 2.5), Decision::Experimental);
+        assert_eq!(decide(0.08, 2.51), Decision::Experimental);
+        assert_eq!(decide(0.12, 4.0), Decision::Experimental);
+        assert_eq!(decide(0.1201, 1.0), Decision::Stop);
+        assert_eq!(decide(0.01, 4.01), Decision::Stop);
+    }
+
+    /// A gate over `figures` of the fixture census with these per-pass CPU
+    /// seconds (decode, decode and tokenize, index), over a share of 0.01.
+    fn gate_on(decode: f64, tokenize: f64, index: f64) -> Result<Option<Decision>, String> {
+        let c = fixture_census();
+        let live = c.layers.base() * 100;
+        let f = figures(&c, live, &[decode], &[tokenize], &[index]);
+        gate(&f).map(|g| g.map(|(d, _, _)| d))
+    }
+
+    #[test]
+    fn gate_refuses_a_negative_or_non_finite_cpu_figure() {
+        // index - tokenize = -1 s over 8 rows: noise, not a cost of zero.
+        let err = gate_on(1.0, 3.0, 2.0).unwrap_err();
+        assert!(err.contains("build_cpu_us_per_row is -125000"), "{err}");
+        // incl_tokenize negative while the gated figure is not.
+        let err = gate_on(3.0, 1.0, 2.0).unwrap_err();
+        assert!(
+            err.starts_with("build_cpu_us_per_row_incl_tokenize is"),
+            "{err}"
+        );
+        assert!(gate_on(1.0, f64::NAN, 2.0).is_err());
+        assert!(gate_on(1.0, 1.0, f64::INFINITY).is_err());
+        // Zero is a figure, not a refusal: 0.01 share and 0 us/row go.
+        assert_eq!(gate_on(1.0, 2.0, 2.0), Ok(Some(Decision::Go)));
+        // The gate reads build_cpu_us_per_row, not the figure with the
+        // tokenizer in it: 2.0 us/row incl. tokenize would be EXPERIMENTAL
+        // at 3.0, and is GO when the tokenizer's 0.6e-6 s/row is taken out.
+        let c = fixture_census();
+        let rows = c.rows as f64;
+        assert_eq!(
+            gate_on(0.0, 0.6e-6 * rows, 3.0e-6 * rows),
+            Ok(Some(Decision::Go))
+        );
+    }
+
+    #[test]
+    fn tokenize_baseline_walks_tokens_and_builds_nothing() {
+        let objs = fixture_objects().unwrap();
+        let input: Vec<(&str, &[u8])> = vec![("a", &objs[0]), ("b", &objs[1])];
+        let cfg = CensusConfig {
+            tokenize: true,
+            ..CensusConfig::default()
+        };
+        let c = census(&input, cfg).unwrap();
+        assert_eq!((c.rows, c.blocks), (8, 3));
+        assert_eq!((c.distinct_terms, c.distinct_term_blocks), (0, 0));
+        assert_eq!(c.layers.base(), 0);
+    }
+
+    #[test]
+    fn figures_are_complete_exactly_once() {
+        let c = fixture_census();
+        // Medians: decode 2.0, decode and tokenize 2.5, index 3.0, over 8 rows.
+        let f = figures(
+            &c,
+            10_000,
+            &[1.0, 2.0, 3.0],
+            &[2.5, 2.0, 3.0],
+            &[2.0, 3.0, 4.0],
+        );
+        assert!(complete(&f));
+        let names: Vec<&str> = f.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, FIGURES);
+        assert_eq!(figure(&f, "tokenize_cpu_s_median"), Some(2.5));
+        assert_eq!(
+            figure(&f, "build_cpu_us_per_row_incl_tokenize"),
+            Some(1e6 / 8.0)
+        );
+        assert_eq!(figure(&f, "build_cpu_us_per_row"), Some(0.5e6 / 8.0));
+        let mut twice = f.clone();
+        twice.push(f[0].clone());
+        assert!(!complete(&twice));
+        let mut short = f.clone();
+        short.pop();
+        assert!(!complete(&short));
+    }
+
+    /// The blocks and counts of `term`, read from the encoded layers alone.
+    fn lookup(enc: &EncodedLayers, blocks: u64, term: &[u8]) -> Option<(Vec<u64>, Vec<u64>)> {
+        let sparse = zstd::decode_all(&enc.dictionary_index[..]).unwrap();
+        let mut pos = 0;
+        let n = get_uvarint(&sparse, &mut pos).unwrap();
+        let mut firsts = Vec::new();
+        for _ in 0..n {
+            let len = get_uvarint(&sparse, &mut pos).unwrap() as usize;
+            let first = sparse[pos..pos + len].to_vec();
+            pos += len;
+            let off = get_uvarint(&sparse, &mut pos).unwrap() as usize;
+            firsts.push((first, off));
+        }
+        assert_eq!(pos, sparse.len());
+        let at = firsts.partition_point(|(f, _)| f.as_slice() <= term);
+        let (_, off) = firsts.get(at.checked_sub(1)?)?;
+        let mut p = *off;
+        let zlen = get_uvarint(&enc.dictionary_blocks, &mut p).unwrap() as usize;
+        let raw = zstd::decode_all(&enc.dictionary_blocks[p..p + zlen]).unwrap();
+        let mut q = 0;
+        let mut post_at = get_uvarint(&raw, &mut q).unwrap() as usize;
+        let mut count_at = get_uvarint(&raw, &mut q).unwrap() as usize;
+        let mut cur: Vec<u8> = Vec::new();
+        while q < raw.len() {
+            let shared = get_uvarint(&raw, &mut q).unwrap() as usize;
+            let suffix = get_uvarint(&raw, &mut q).unwrap() as usize;
+            cur.truncate(shared);
+            cur.extend_from_slice(&raw[q..q + suffix]);
+            q += suffix;
+            let df = get_uvarint(&raw, &mut q).unwrap();
+            let plen = get_uvarint(&raw, &mut q).unwrap() as usize;
+            let clen = get_uvarint(&raw, &mut q).unwrap() as usize;
+            if cur == term {
+                let post = &enc.block_postings[post_at..post_at + plen];
+                let list = if df * BITSET_DIVISOR > blocks {
+                    (0..blocks)
+                        .filter(|b| post[(b / 8) as usize] & (1 << (b % 8)) != 0)
+                        .collect()
+                } else {
+                    let gaps = unpack_runs(post, df as usize);
+                    let mut out = Vec::new();
+                    for (i, g) in gaps.iter().enumerate() {
+                        out.push(if i == 0 { *g } else { out[i - 1] + g + 1 });
+                    }
+                    out
+                };
+                let counts = unpack_runs(&enc.counts[count_at..count_at + clen], df as usize)
+                    .into_iter()
+                    .map(|c| c + 1)
+                    .collect();
+                return Some((list, counts));
+            }
+            post_at += plen;
+            count_at += clen;
+        }
+        None
+    }
+
+    fn unpack_runs(buf: &[u8], n: usize) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while out.len() < n {
+            let run = (n - out.len()).min(PACK_RUN);
+            let width = buf[pos] as usize;
+            pos += 1;
+            let base = pos * 8;
+            for i in 0..run {
+                let mut v = 0u64;
+                for bit in 0..width {
+                    let at = base + i * width + bit;
+                    if buf[at / 8] & (1 << (at % 8)) != 0 {
+                        v |= 1 << bit;
+                    }
+                }
+                out.push(v);
+            }
+            pos += (run * width).div_ceil(8);
+        }
+        assert_eq!(pos, buf.len());
+        out
+    }
+}
