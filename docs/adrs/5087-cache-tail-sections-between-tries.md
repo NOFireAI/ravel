@@ -176,7 +176,7 @@ is predicted until the T4 re-measure.
 
 | figure | today | predicted band | source |
 |---|---|---|---|
-| hot geomean, 57 common, against #5058 | 7.018 s | 5.9 to 6.5 s, predicted (point 6.12 s); T4 runs on a main that also has #5064, #5067 and epic #5086 (whose key index changes which statements plan from tails), so T4's band is re-registered against the then-current baseline before it runs | #5058 round JSON (comment 7662523530); 37 statements that plan from tails each lose 0.49 s of hot time, floored at 0.15 s. The 0.49 s is measured on Q77 alone (0.70 to 0.21 s), with the read cache admitting everything (stage 0 C2, comment 7678470751), and Q77's scan is 5 to 22 MB, so the saving is its tails |
+| hot geomean, 57 common, against #5058 | 7.018 s | 5.9 to 6.5 s, predicted (point 6.13 s); T4 runs on a main that also has #5064, #5067 and epic #5086 (whose key index changes which statements plan from tails), so T4's band is re-registered against the then-current baseline before it runs | #5058 round JSON (comment 7662523530); 35 statements that plan from tails each lose 0.49 s of hot time, floored at 0.15 s. The 0.49 s is measured on Q77 alone (0.70 to 0.21 s), with the read cache admitting everything (stage 0 C2, comment 7678470751), and Q77's scan is 5 to 22 MB, so the saving is its tails |
 | cold geomean, 57 common | 7.275 s | 6.8 to 7.35 s, predicted (at most a small gain from tail reuse inside a cold try) | stage 0, comment 7678470751: Q01's plan served 75 MB of tails from the cache inside the cold try; the scan's 3.75 GB of within-statement BLOCKS reuse is outside the tail scope |
 | hot over cold | 0.965 | 0.80 to 0.96, predicted | predicted, the quotient of the two rows above (5.9 / 7.35 to 6.5 / 6.8) |
 | Q77 hot | 0.68 s | 0.15 to 0.30 s, predicted | stage 0 C2, comment 7678470751: 0.23 and 0.19 s with a 32 GiB cache |
@@ -186,10 +186,18 @@ is predicted until the T4 re-measure.
 | hot cache leaks | 0 | 0, predicted | predicted; ADR-4991 decision 3 as this ADR states it |
 | server RSS growth from the tier | 0 | at most 1.1 GB, predicted | 0.398 GB of tails, `rlog footprint`, measured 2026-12-13 |
 
-The 37 statements are the common-set `has_word` statements, less Q09 (which
-plans nothing) and the mixed shapes Q31, Q66, Q68, Q69 and Q72, which read
-whole objects until #5064 lands. With #5064 in, those five join, and the
-same 0.49 s saving gives 6.09 s.
+The 35 statements are the common-set `has_word` statements, less three
+groups:
+- Q09, which plans nothing;
+- the mixed shapes Q31, Q66, Q68, Q69 and Q72, which read whole objects
+  until #5064 lands;
+- Q76 and Q80, which pair `has_word` with a `service.name` equality and
+  read whole objects until epic #5086's key index (stage 0 A2 measured
+  Q76's 12.913 GB plan on both tries).
+
+Adding the five once #5064 is in gives 6.11 s at the same 0.49 s saving.
+Adding Q73, Q76, Q80 and Q81 as well, once #5086 is in, gives 6.09 s,
+counting the tier's saving only.
 
 **Interaction with epic #5086.** ADR-5086 decision 2 makes the adapter
 declare a `service.name` key index before the load. Q73, Q76, Q80 and Q81

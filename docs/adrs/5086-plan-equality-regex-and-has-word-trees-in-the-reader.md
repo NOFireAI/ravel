@@ -21,7 +21,11 @@ at main `852220c9f`. Results are on #5086
 (#5086#issuecomment-7678471024 and #5086#issuecomment-7679527316).
 
 **Equality on `service.name` reads every object whole to plan.** These
-statements filter only on `"service.name" = ...`:
+statements filter on `"service.name" = ...`:
+- Q73 and Q81 filter on it alone.
+- Q76 and Q80 add `has_word` on the body, in a shape #5064 does not list.
+
+Each one plans by reading every object whole:
 
 | statement | cold wall | plan wire bytes | plan GETs | scan bytes | source |
 |---|---|---|---|---|---|
@@ -216,7 +220,7 @@ predicted until T5.
 | load time | 5,802 s | 5,500 to 6,800 s, predicted (the key index adds flush work) | #5058 comment 7662523530 |
 | data size | 28.13 GB | 28.1 to 28.6 GB, predicted | #5058 comment 7662523530; A6, comment 7679527316: 43 KEY_IDX sections of 432,189 bytes together, read by the fold |
 | check-hits | 66 of 66 | 66 of 66 | #5058 comment 7662523530 |
-| Q31, Q66, Q68, Q69, Q72 (`service.name` with `has_word`) | 9.4 to 13.3 s | reported, not banded: the key index prunes their segments too, on top of #5064's tail plan | #5058 comment 7662523530 |
+| Q31, Q66, Q68, Q72 (`service.name` equality with `has_word`, #5064's shapes) | 13.1 to 13.3 s | reported, not banded: the key index prunes their segments too, on top of #5064's tail plan. Q69, #5064's fifth shape, has no `service.name` predicate and is not moved by decision 2 | #5058 comment 7662523530 |
 
 ## Task decomposition
 
