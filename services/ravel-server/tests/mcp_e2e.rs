@@ -1366,9 +1366,10 @@ mod with_mcp {
     /// `max_store_requests` answers `ok` for the quartered budget.
     /// FLIP: passing `include_log_metric_names: false` for a bare `__name__`
     /// drops the two log metric names from the list.
-    /// FLIP: leaving the server's metadata envelope `presentation.max_rows`
-    /// (200) on the find_labels answer, or setting the effective value on
-    /// the explain answer, reports a row cap neither tool applies.
+    /// FLIP: leaving `presentation.max_rows` or `budget.effective.max_rows`
+    /// of the server's metadata envelope on the find_labels answer, or
+    /// setting either on the explain answer, reports a row cap neither tool
+    /// applies.
     #[tokio::test]
     async fn find_labels_and_explain_query_answer_through_the_route() {
         let (store, metrics) = instrumented_memory();
@@ -1384,7 +1385,11 @@ mod with_mcp {
         let (is_error, names) = call(
             &client,
             "ravel_find_labels",
-            serde_json::json!({"label_name": "__name__", "time_range": sql_window()}),
+            serde_json::json!({
+                "label_name": "__name__",
+                "time_range": sql_window(),
+                "max_rows": 1,
+            }),
         )
         .await;
         assert_eq!(is_error, Some(false), "{names}");
@@ -1400,6 +1405,9 @@ mod with_mcp {
             serde_json::json!(0),
             "{names}"
         );
+        let effective = &names["budget"]["effective"];
+        assert!(effective["max_response_bytes"].is_u64(), "{names}");
+        assert_eq!(effective.get("max_rows"), None, "{names}");
         assert!(
             names["warnings"]
                 .as_array()
@@ -1449,6 +1457,7 @@ mod with_mcp {
             serde_json::json!({
                 "query": "SELECT value FROM samples",
                 "time_range": sql_window(),
+                "max_rows": 1,
             }),
         )
         .await;
@@ -1464,6 +1473,9 @@ mod with_mcp {
             serde_json::json!(0),
             "{explained}"
         );
+        let effective = &explained["budget"]["effective"];
+        assert!(effective["max_response_bytes"].is_u64(), "{explained}");
+        assert_eq!(effective.get("max_rows"), None, "{explained}");
         assert!(
             explained["plan"]
                 .as_str()

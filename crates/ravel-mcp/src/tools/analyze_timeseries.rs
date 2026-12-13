@@ -750,6 +750,7 @@ mod tests {
         assert_eq!(envelope.data.rows.len(), 2);
         assert_eq!(envelope.presentation.rows_omitted, 1);
         assert!(envelope.presentation.row_cap_hit);
+        assert_eq!(envelope.presentation.max_rows, 2);
         let short = &envelope.data.rows[0];
         assert_eq!(short[1], Cell::Str("indeterminable".to_string()));
         assert_eq!(short[7], Cell::Int(22));
