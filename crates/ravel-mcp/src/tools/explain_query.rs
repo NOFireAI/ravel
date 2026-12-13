@@ -25,7 +25,7 @@ use crate::envelope::{
 use crate::service::QueryBackend;
 
 use super::ToolContext;
-use super::capabilities::{budget_ceilings, refused_with};
+use super::capabilities::{refused_with, uncapped_ceilings};
 
 /// Run the tool. Every refusal is an envelope; only a statement that passes
 /// validation and the one-table rule reaches `backend`.
@@ -295,7 +295,7 @@ fn render(request: &SqlRequest, outcome: ExplainOutcome, ctx: &ToolContext<'_>) 
     envelope.coverage.complete = true;
     envelope.accuracy.exact = true;
     envelope.budget = Budget {
-        effective: AnyJson(budget_ceilings(ctx)),
+        effective: AnyJson(uncapped_ceilings(ctx)),
         actual: AnyJson(Value::Object(Map::new())),
         estimate: AnyJson(estimate),
         estimate_is_upper_envelope: upper_envelope,
@@ -345,7 +345,7 @@ fn over_budget(
             ),
         )),
         budget: Budget {
-            effective: AnyJson(budget_ceilings(ctx)),
+            effective: AnyJson(uncapped_ceilings(ctx)),
             actual: AnyJson(Value::Object(Map::new())),
             estimate: AnyJson(estimate),
             estimate_is_upper_envelope: upper_envelope,
@@ -426,7 +426,7 @@ mod tests {
     use super::*;
     use crate::cursor::{CURSOR_KEY_LEN, CursorKey};
     use crate::draft::ExplainColumn;
-    use crate::tools::tests::{Stub, block_on, test_context};
+    use crate::tools::tests::{Stub, assert_no_row_cap, block_on, test_context};
 
     fn outcome(target: TargetSignal, estimate: CostEstimate) -> ExplainOutcome {
         ExplainOutcome {
@@ -453,13 +453,14 @@ mod tests {
     }
 
     /// Run the tool with requests, bytes and segments bounded at 100, 1000
-    /// and 50.
+    /// and 50, and a `max_rows` of 2.
     fn explain(stub: &Stub, query: &str) -> Envelope {
         let key = CursorKey::from_process_secret([21u8; CURSOR_KEY_LEN]);
         let mut ctx = test_context(&key);
         ctx.budgets.query.max_store_requests = RequestLimit::Bounded(100);
         ctx.budgets.query.max_bytes_scanned = ByteLimit::Bounded(1_000);
         ctx.budgets.query.max_segments = 50;
+        ctx.budgets.max_rows = 2;
         block_on(run(args(query), &ctx, stub))
     }
 
@@ -486,6 +487,8 @@ mod tests {
     /// gives 3 and 2.
     /// FLIP: a refusal that hardcodes `estimate_is_upper_envelope: false`
     /// contradicts its own empty `budget.estimate.unbounded`.
+    /// FLIP: reporting the call's `max_rows` in the refusal's
+    /// `budget.effective` advertises a row cap the explain never applies.
     #[test]
     fn the_narrowing_factor_is_the_largest_ratio_over_its_ceiling() {
         for (requests, bytes, factor) in [(300, 2_000, 3.0), (200, 5_000, 5.0)] {
@@ -511,6 +514,7 @@ mod tests {
                 json!(factor)
             );
             assert_eq!(envelope.next_steps[0].action, "narrow_the_query");
+            assert_no_row_cap(&envelope);
             assert_eq!(envelope.budget.estimate.0["unbounded"], json!([]));
             assert!(envelope.budget.estimate_is_upper_envelope);
             let exceeded: Vec<&str> = envelope.budget.estimate.0["comparisons"]
@@ -707,13 +711,13 @@ mod tests {
     /// no rows, the plan is `plan`, the estimate sits beside `effective`,
     /// and the request reached the port with `row_window` set and no
     /// per-request budgets. No rows are returned and none are capped, so
-    /// `presentation.max_rows` is 0.
+    /// the envelope reports no row cap.
     ///
     /// FLIP: putting the plan into `data.rows` or dropping `row_window`
     /// fails the matching assertion.
-    /// FLIP: reporting the effective `max_rows` (200) as
-    /// `presentation.max_rows` advertises a row cap the explain never
-    /// applies.
+    /// FLIP: reporting the effective `max_rows` (2) as
+    /// `presentation.max_rows` or in `budget.effective` advertises a row cap
+    /// the explain never applies.
     #[test]
     fn an_explain_inside_the_budget_places_schema_plan_and_estimate() {
         let stub = Stub {
@@ -729,7 +733,7 @@ mod tests {
         assert_eq!(envelope.data.columns.len(), 1);
         assert_eq!(envelope.data.columns[0].name, "ts");
         assert!(envelope.data.rows.is_empty());
-        assert_eq!(envelope.presentation.max_rows, 0);
+        assert_no_row_cap(&envelope);
         assert_eq!(
             envelope.plan.as_deref(),
             Some("ProjectionExec\n  RavelScan")

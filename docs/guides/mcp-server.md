@@ -410,7 +410,8 @@ records, not a lower bound, and no tool marks it.
 
 How the server shaped the result to fit the response cap:
 
-- `max_rows`
+- `max_rows`: the row cap the tool applied, or 0 when it applied none. The
+  [reference](../reference/mcp.md#the-envelope) lists the value for each tool
 - `row_cap_hit` and `bytes_cap_hit`: which cap stopped the result
 - `rows_omitted` and `cells_truncated`: how many rows the server omitted and
   how many cells it truncated
@@ -424,7 +425,8 @@ How the server shaped the result to fit the response cap:
 ### `budget`
 
 - `effective`: the server's ceiling and your request, combined to their
-  minimum. No per-tenant ceiling applies in this build.
+  minimum. No per-tenant ceiling applies in this build. `max_rows` is
+  absent when the tool applied no row cap.
 - `actual`: what the call spent
 - `estimate`: what the server estimated before it read anything, from
   `ravel_explain_query` and from each tool that runs a PromQL, analytics or

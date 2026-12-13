@@ -883,6 +883,21 @@ Which figures are JSON strings and which are JSON numbers:
 A tool section below names any other string-encoded field its own `data`
 carries, such as the PromQL samples' `ts_ns`.
 
+`presentation.max_rows` and `budget.effective.max_rows` report a row cap only
+where the tool applied one:
+
+| Answer | `presentation.max_rows` | `budget.effective.max_rows` |
+| --- | --- | --- |
+| `ravel_query_sql`, `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`, `ravel_analyze_timeseries` | the call's effective `max_rows` | the same value |
+| `ravel_capabilities`, `ravel_find_labels`, `ravel_explain_query` | 0 | absent |
+| `ravel_describe_data` | 100, its metric families per page; the table, column and indexed key rows are not counted against it | absent |
+| any refused or failed call | 0 | absent |
+
+The `budgets` row of `ravel_capabilities` still lists `max_rows`, the value the
+tools that apply it would run under.
+[Ravel Agents tools](#ravel-agents-tools) states the same rule for the agents
+tools.
+
 `accuracy.lower_bound_count` is reserved and always `false`; no tool sets
 it. A `COUNT` over `logs` or `spans` can include a row an at-least-once
 retry stored twice, so it is an upper bound on distinct records, not a
