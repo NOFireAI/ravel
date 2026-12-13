@@ -1,4 +1,5 @@
-//! `GcsStore`'s own JSON API `objects.list` client (ADR-3456 decision 1).
+//! `GcsStore`'s own JSON API `objects.list` client (ADR-3456 decision 1),
+//! which also sends the JSON `objects.get` that reads `head`'s stamp.
 //!
 //! Each request is one `GET <base>/storage/v1/b/<bucket>/o` carrying `prefix`,
 //! `delimiter` and `startOffset` as raw names, and the service's opaque
@@ -14,7 +15,9 @@
 //! Requests go through the data plane's [`S3HttpConnector`] recording around
 //! a reqwest client with redirects off, inside the caller's
 //! [`crate::s3::connector::scope`], so every attempt, retries included, is a
-//! store attempt for the `list` or `list_delimited` operation. The bearer
+//! store attempt for the operation that scope names: `list` or
+//! `list_delimited` for a listing, `head` for
+//! [`GcsListClient::time_created_ms`], which `head` and `pin_of` call. The bearer
 //! token comes from the credential provider the data-plane client holds.
 //! No error carries a response body.
 //!
@@ -49,9 +52,15 @@ const LIST_MAX_BODY_BYTES: usize = crate::s3::list::LIST_MAX_BODY_BYTES;
 const WIRE_PAGE_KEYS: usize = 1000;
 
 /// The response fields asked for: everything [`ObjectMeta`] needs, and no
-/// more. `md5Hash` and `componentCount` decide the listed ETag.
+/// more. `md5Hash` and `componentCount` decide the listed ETag. The stamp is
+/// `timeCreated`, not `updated`: a metadata patch moves `updated` without a
+/// new generation, and the store stamp must not change after the write.
 const FIELDS: &str =
-    "items(name,generation,size,updated,etag,md5Hash,componentCount),prefixes,nextPageToken";
+    "items(name,generation,size,timeCreated,etag,md5Hash,componentCount),prefixes,nextPageToken";
+
+/// The `fields` mask of the `objects.get` that [`GcsListClient::time_created_ms`]
+/// sends: the creation time alone.
+const STAMP_FIELDS: &str = "timeCreated";
 
 /// Consecutive responses carrying no listed object one `list` call accepts
 /// before it fails with [`StoreError::ListPageCeiling`], as on S3.
@@ -112,7 +121,7 @@ struct WireObject {
     name: Option<String>,
     generation: Option<String>,
     size: Option<String>,
-    updated: Option<String>,
+    time_created: Option<String>,
     etag: Option<String>,
     md5_hash: Option<String>,
     /// Present on a composite object only; its value is not used.
@@ -286,6 +295,35 @@ impl GcsListClient {
         list_delimited(self, prefix, ceiling).await
     }
 
+    /// The `timeCreated` of generation `generation` of `name`, in unix
+    /// milliseconds, from one `objects.get` asking for that field alone. A
+    /// 404 is [`StoreError::NotFound`]: the object, or that generation of it,
+    /// is gone.
+    pub(crate) async fn time_created_ms(
+        &self,
+        name: &str,
+        generation: &str,
+    ) -> Result<i64, StoreError> {
+        let url = format!(
+            "{}/{}?generation={}&fields={}",
+            self.url,
+            encode_component(name),
+            encode_component(generation),
+            encode_component(STAMP_FIELDS)
+        );
+        let context = format!("reading the creation time of {name:?}");
+        let body = self
+            .send(
+                &context,
+                Method::GET,
+                &url,
+                Bytes::new(),
+                NotFoundSubject::Object,
+            )
+            .await?;
+        parse_time_created(&context, &body)
+    }
+
     /// Store `data` under exactly `name` through the JSON API's media upload.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn upload_media(&self, name: &str, data: Bytes) -> Result<(), StoreError> {
@@ -420,6 +458,24 @@ impl GcsListClient {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireStamp {
+    time_created: Option<String>,
+}
+
+fn parse_time_created(context: &str, body: &[u8]) -> Result<i64, StoreError> {
+    let wire: WireStamp = serde_json::from_slice(body).map_err(|e| {
+        StoreError::Permanent(format!(
+            "{context}: the response is not an object resource: {e}"
+        ))
+    })?;
+    wire.time_created
+        .as_deref()
+        .and_then(stamp_ms)
+        .ok_or_else(|| StoreError::Permanent(format!("{context}: no readable timeCreated")))
+}
+
 /// The token to follow a page with: refused when it repeats the one just sent.
 fn next_token(prefix: &str, sent: Option<&str>, received: String) -> Result<String, StoreError> {
     if sent == Some(received.as_str()) {
@@ -478,11 +534,11 @@ impl Failure {
 
 /// What a 404 means for one request (ADR-3456 decision 4): `objects.list`
 /// reports a missing *bucket* this way, while the object-scoped JSON API
-/// calls (`delete`, media upload) report a missing *object* the same way.
+/// calls (`get`, `delete`, media upload) report a missing *object* the same
+/// way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotFoundSubject {
     Bucket,
-    #[cfg(any(test, feature = "test-support"))]
     Object,
 }
 
@@ -494,7 +550,6 @@ fn status_error(context: &str, status: u16, not_found: NotFoundSubject) -> Store
             NotFoundSubject::Bucket => {
                 StoreError::Permanent(format!("{context}: bucket does not exist (HTTP 404)"))
             }
-            #[cfg(any(test, feature = "test-support"))]
             NotFoundSubject::Object => StoreError::NotFound,
         },
         429 | 503 => StoreError::Throttled {
@@ -546,15 +601,11 @@ fn listed_object(prefix: &str, object: WireObject) -> Result<ObjectMeta, StoreEr
         .as_deref()
         .and_then(|size| size.parse().ok())
         .ok_or_else(|| refuse(format!("listed object {key:?} has no readable size")))?;
-    let (secs, nanos) = object
-        .updated
+    let last_modified_unix_ms = object
+        .time_created
         .as_deref()
-        .and_then(parse_iso8601)
-        .ok_or_else(|| {
-            refuse(format!(
-                "listed object {key:?} has no readable updated time"
-            ))
-        })?;
+        .and_then(stamp_ms)
+        .ok_or_else(|| refuse(format!("listed object {key:?} has no readable timeCreated")))?;
     let etag = match (object.md5_hash, object.component_count, object.etag) {
         (Some(md5), _, _) => md5_etag(&md5)
             .ok_or_else(|| refuse(format!("listed object {key:?} has an unreadable md5Hash")))?,
@@ -576,10 +627,17 @@ fn listed_object(prefix: &str, object: WireObject) -> Result<ObjectMeta, StoreEr
         size,
         etag: Etag(etag),
         version: Version(generation),
-        last_modified_unix_ms: secs
-            .saturating_mul(1000)
-            .saturating_add(i64::from(nanos / 1_000_000)),
+        last_modified_unix_ms,
     })
+}
+
+/// An RFC 3339 time from the JSON API as unix milliseconds.
+fn stamp_ms(text: &str) -> Option<i64> {
+    let (secs, nanos) = parse_iso8601(text)?;
+    Some(
+        secs.saturating_mul(1000)
+            .saturating_add(i64::from(nanos / 1_000_000)),
+    )
 }
 
 /// The ETag the XML API's `GET` and `HEAD` report for an object with an MD5,
@@ -645,7 +703,7 @@ mod tests {
             name: Some("p/k".to_string()),
             generation: generation.map(str::to_string),
             size: Some("3".to_string()),
-            updated: Some("2026-10-29T10:00:00.000Z".to_string()),
+            time_created: Some("2026-10-29T10:00:00.000Z".to_string()),
             etag: Some("CJbYtNGqvYkDEAE=".to_string()),
             md5_hash: md5_hash.map(str::to_string),
             component_count: component_count.map(serde_json::Value::from),
@@ -695,8 +753,40 @@ mod tests {
     fn the_fields_mask_names_what_object_meta_and_the_etag_need() {
         assert_eq!(
             FIELDS,
-            "items(name,generation,size,updated,etag,md5Hash,componentCount),prefixes,nextPageToken"
+            "items(name,generation,size,timeCreated,etag,md5Hash,componentCount),prefixes,\
+             nextPageToken"
         );
+        assert_eq!(STAMP_FIELDS, "timeCreated");
+    }
+
+    #[test]
+    fn the_listed_stamp_is_time_created_and_a_missing_one_fails_the_call() {
+        let listed = listed_object("p/", wire(Some("7"), Some(EMPTY_MD5), None)).expect("listed");
+        // 2026-10-29T10:00:00Z.
+        assert_eq!(listed.last_modified_unix_ms, 1_793_268_000_000);
+        for time_created in [None, Some("yesterday")] {
+            let mut object = wire(Some("7"), Some(EMPTY_MD5), None);
+            object.time_created = time_created.map(str::to_string);
+            match listed_object("p/", object) {
+                Err(StoreError::Permanent(message)) => {
+                    assert!(message.contains("timeCreated"), "{message}")
+                }
+                other => panic!("{time_created:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_wire_object_carrying_only_updated_has_no_stamp() {
+        let object: WireObject = serde_json::from_str(
+            r#"{"name":"p/k","generation":"7","size":"3","updated":"2026-10-29T10:00:00.000Z",
+                "md5Hash":"1B2M2Y8AsgTpgAmY7PhCfg=="}"#,
+        )
+        .expect("parses");
+        assert!(matches!(
+            listed_object("p/", object),
+            Err(StoreError::Permanent(_))
+        ));
     }
 
     #[test]

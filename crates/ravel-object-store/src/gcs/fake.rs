@@ -62,13 +62,18 @@
 //!   `delimiter` (rolled up into `prefixes`, each counted as one result),
 //!   `startOffset` (inclusive), `maxResults` (default and ceiling 1000; 0 or
 //!   a non-number is 400) and `pageToken`. Each item carries `name`,
-//!   `generation` and `size` as decimal strings, `updated` (RFC 3339), a
+//!   `generation`, `metageneration` and `size` as decimal strings,
+//!   `timeCreated` and `updated` (RFC 3339), a
 //!   JSON-API-style `etag` that is not the object's XML ETag, and `md5Hash`
 //!   (base64), or for a composite object `componentCount` and no `md5Hash`.
 //!   A `fields` mask (`name`, `name(sub,...)`, comma-separated) keeps only
 //!   the named fields of the response, recursively, as GCS does; a mask it
 //!   cannot parse is 400. A response with more results left carries an
 //!   opaque `nextPageToken`; one that does not decode is 400.
+//! - `GET /storage/v1/b/{bucket}/o/{name}`: the JSON API's `objects.get` for
+//!   metadata, `name` percent-decoded: the item resource a listing carries,
+//!   cut to a `fields` mask as a listing's is. `?generation=N` other than
+//!   the current generation, or a missing object, is a JSON 404.
 //! - `DELETE /storage/v1/b/{bucket}/o/{name}`: the JSON API's
 //!   `objects.delete`, `name` percent-decoded; 204, or a JSON 404.
 //! - `POST /upload/storage/v1/b/{bucket}/o?uploadType=media&name={name}`: the
@@ -79,6 +84,12 @@
 //! A composite object ([`FakeGcs::insert_composite`]) is planted without a
 //! request. Its XML ETag is a dash followed by its JSON `etag`, quoted, and
 //! its GET and HEAD carry `x-goog-component-count`, as on GCS.
+//!
+//! Each generation keeps two times, as GCS does: `timeCreated`, the fake's
+//! clock when the generation was written, and `updated`, which starts equal
+//! to it and moves to the clock on [`FakeGcs::patch_metadata`]. The XML API's
+//! `Last-Modified` is `updated`. [`FakeGcs::copy_object`] writes a new object
+//! with its own `timeCreated`, as `objects.copy` and `objects.rewrite` do.
 //!
 //! Anything else is 501 `NotImplemented`.
 //!
@@ -154,7 +165,13 @@ struct StoredObject {
     data: Bytes,
     generation: u64,
     etag: String,
-    last_modified_secs: i64,
+    /// The generation's `timeCreated`: fixed when the generation is written.
+    created_secs: i64,
+    /// The JSON API's `updated` and the XML API's `Last-Modified`: the
+    /// creation time, until a metadata patch moves it.
+    updated_secs: i64,
+    /// 1 at the write; a metadata patch adds one.
+    metageneration: u64,
     /// `Some` for a composite object: no MD5, a dash-prefixed ETag.
     component_count: Option<u32>,
     /// Whether the JSON resource carries `md5Hash`: false for a composite
@@ -187,6 +204,18 @@ struct Inner {
     /// Each with whether its body carries an XML error code.
     failures: Mutex<VecDeque<(u16, bool)>>,
     date_secs: AtomicI64,
+    /// What each of the next JSON `objects.get` requests does to its object
+    /// before it answers, in order.
+    races_before_get: Mutex<VecDeque<JsonGetRace>>,
+}
+
+/// A writer racing a `head` between its XML HEAD and its JSON `objects.get`.
+#[derive(Debug, Clone, Copy)]
+enum JsonGetRace {
+    /// The object is rewritten, same bytes, under a new generation.
+    Rewrite,
+    /// The object is deleted.
+    Delete,
 }
 
 /// A running fake GCS endpoint. Dropping it stops the server.
@@ -215,6 +244,7 @@ impl FakeGcs {
             requests: Mutex::new(Vec::new()),
             failures: Mutex::new(VecDeque::new()),
             date_secs: AtomicI64::new(DEFAULT_DATE_UNIX_SECS),
+            races_before_get: Mutex::new(VecDeque::new()),
         });
         let state = Arc::clone(&inner);
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
@@ -341,6 +371,65 @@ impl FakeGcs {
         generation
     }
 
+    /// Patch `key`'s metadata without a request, as `objects.patch` would:
+    /// the generation, the bytes and `timeCreated` stay, `metageneration`
+    /// goes up by one and `updated` moves to the fake's clock. Whether `key`
+    /// was present.
+    pub fn patch_metadata(&self, key: &str) -> bool {
+        let now = self.inner.date_secs.load(Ordering::Relaxed);
+        let mut objects = self.inner.objects.lock();
+        let Some(object) = objects.get_mut(key) else {
+            return false;
+        };
+        object.metageneration += 1;
+        object.updated_secs = now;
+        true
+    }
+
+    /// Copy `source` to `destination` without a request, as `objects.copy`
+    /// or `objects.rewrite` would: a new object under a new generation, with
+    /// the source's bytes and ETag and its own creation time from the fake's
+    /// clock. The new generation, or `None` when `source` is absent.
+    pub fn copy_object(&self, source: &str, destination: &str) -> Option<u64> {
+        let mut objects = self.inner.objects.lock();
+        let from = objects.get(source)?.clone();
+        let mut copy = self.inner.new_object(from.data);
+        copy.etag = from.etag;
+        copy.component_count = from.component_count;
+        copy.md5 = from.md5;
+        let generation = copy.generation;
+        objects.insert(destination.to_string(), copy);
+        Some(generation)
+    }
+
+    /// Have each of the next `times` JSON `objects.get` requests first
+    /// rewrite its object, same bytes, under a new generation, as a writer
+    /// racing a `head` would between its two requests.
+    pub fn rewrite_before_next_json_gets(&self, times: u64) {
+        let mut races = self.inner.races_before_get.lock();
+        races.clear();
+        races.extend((0..times).map(|_| JsonGetRace::Rewrite));
+    }
+
+    /// Have the first JSON `objects.get` after those
+    /// [`FakeGcs::rewrite_before_next_json_gets`] queued first delete its
+    /// object, as a deleter racing a `head` would between its two requests.
+    pub fn delete_before_a_later_json_get(&self) {
+        self.inner
+            .races_before_get
+            .lock()
+            .push_back(JsonGetRace::Delete);
+    }
+
+    /// `key`'s `timeCreated` and `updated`, in unix seconds.
+    pub fn times_of(&self, key: &str) -> Option<(i64, i64)> {
+        self.inner
+            .objects
+            .lock()
+            .get(key)
+            .map(|o| (o.created_secs, o.updated_secs))
+    }
+
     /// Remove `key` without a request. Whether it was present.
     pub fn remove_object(&self, key: &str) -> bool {
         self.inner.objects.lock().remove(key).is_some()
@@ -376,10 +465,13 @@ impl ForeignKeySeeder for FakeGcs {
 
 impl Inner {
     fn new_object(&self, data: Bytes) -> StoredObject {
+        let now = self.date_secs.load(Ordering::Relaxed);
         StoredObject {
             etag: format!("\"{}\"", hex(&md5(&data))),
             generation: self.next_generation.fetch_add(1, Ordering::Relaxed),
-            last_modified_secs: self.date_secs.load(Ordering::Relaxed),
+            created_secs: now,
+            updated_secs: now,
+            metageneration: 1,
             component_count: None,
             md5: true,
             data,
@@ -451,6 +543,10 @@ impl Inner {
             }
             return match (method, tail, tail.strip_prefix("o/")) {
                 (&Method::GET, "o", _) => self.list(query),
+                (&Method::GET, _, Some(raw)) => match percent_decode(raw, false) {
+                    Some(name) => self.json_get(&name, query),
+                    None => json_error(StatusCode::BAD_REQUEST, "bad object name"),
+                },
                 (&Method::DELETE, _, Some(raw)) => match percent_decode(raw, false) {
                     Some(name) => self.json_delete(&name),
                     None => json_error(StatusCode::BAD_REQUEST, "bad object name"),
@@ -787,6 +883,48 @@ impl Inner {
         response
     }
 
+    /// `objects.get` for metadata: the resource, cut to a `fields` mask.
+    fn json_get(&self, name: &str, query: &[(String, String)]) -> Response {
+        let mask = match query_param(query, "fields").map(parse_mask) {
+            None => None,
+            Some(Some(mask)) => Some(mask),
+            Some(None) => return json_error(StatusCode::BAD_REQUEST, "bad fields"),
+        };
+        let race = self.races_before_get.lock().pop_front();
+        let object = {
+            let mut objects = self.objects.lock();
+            match race {
+                Some(JsonGetRace::Rewrite) => {
+                    if let Some(current) = objects.get(name) {
+                        let mut replaced = self.new_object(current.data.clone());
+                        replaced.etag = current.etag.clone();
+                        replaced.component_count = current.component_count;
+                        replaced.md5 = current.md5;
+                        objects.insert(name.to_string(), replaced);
+                    }
+                }
+                Some(JsonGetRace::Delete) => {
+                    objects.remove(name);
+                }
+                None => {}
+            }
+            objects.get(name).cloned()
+        };
+        let Some(object) = object else {
+            return json_error(StatusCode::NOT_FOUND, "No such object.");
+        };
+        if let Some(generation) = query_param(query, "generation")
+            && generation.parse::<u64>().ok() != Some(object.generation)
+        {
+            return json_error(StatusCode::NOT_FOUND, "No such object.");
+        }
+        let mut resource = self.resource(name, &object);
+        if let Some(mask) = &mask {
+            apply_mask(&mut resource, mask);
+        }
+        json_response(StatusCode::OK, &resource)
+    }
+
     fn media_upload(&self, query: &[(String, String)], body: Bytes) -> Response {
         if query_param(query, "uploadType") != Some("media") {
             return json_error(StatusCode::BAD_REQUEST, "bad uploadType");
@@ -807,9 +945,10 @@ impl Inner {
             "name": name,
             "bucket": self.bucket,
             "generation": object.generation.to_string(),
-            "metageneration": "1",
+            "metageneration": object.metageneration.to_string(),
             "size": object.data.len().to_string(),
-            "updated": iso8601(object.last_modified_secs),
+            "timeCreated": iso8601(object.created_secs),
+            "updated": iso8601(object.updated_secs),
             "etag": json_etag(object.generation),
         });
         if let Some(count) = object.component_count {
@@ -1000,15 +1139,15 @@ fn json_error(status: StatusCode, message: &str) -> Response {
 fn object_headers(headers: &mut HeaderMap, object: &StoredObject, with_length: bool) {
     set_header(headers, "etag", object.etag.clone());
     set_header(headers, "x-goog-generation", object.generation.to_string());
-    set_header(headers, "x-goog-metageneration", "1".into());
+    set_header(
+        headers,
+        "x-goog-metageneration",
+        object.metageneration.to_string(),
+    );
     if let Some(count) = object.component_count {
         set_header(headers, "x-goog-component-count", count.to_string());
     }
-    set_header(
-        headers,
-        "last-modified",
-        imf_fixdate(object.last_modified_secs),
-    );
+    set_header(headers, "last-modified", imf_fixdate(object.updated_secs));
     set_header(headers, "content-type", "application/octet-stream".into());
     if with_length {
         set_header(headers, "content-length", object.data.len().to_string());
@@ -1257,7 +1396,8 @@ fn imf_fixdate(secs: i64) -> String {
     )
 }
 
-/// `secs` as the JSON API's `updated`, `2026-09-21T14:13:20.000Z`.
+/// `secs` as the JSON API writes `timeCreated` and `updated`,
+/// `2026-09-21T14:13:20.000Z`.
 fn iso8601(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let of_day = secs.rem_euclid(86_400);

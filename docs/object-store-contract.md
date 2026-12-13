@@ -438,6 +438,31 @@ ends one operation in practice.
   replication or restore that re-stamps a sealed hour's commit records makes
   every one late, so maintenance plans nothing there until it runs with
   `--late-commit-fence off`.
+- Which decisions read the stamp. From a listing: maintenance planning and
+  the late-commit fence (`ravel-maintain`'s `read.rs` and `sweep.rs`), the
+  late-write pass (`late_writes.rs`), the sweeps' age checks (`sweep.rs`,
+  `ravel-pqtable`'s `sweep.rs`), the memo-snapshot staleness skip
+  (`memo_snapshot.rs`), and the worker-set and query-worker reaps
+  (`ravel-fleet`, `ravel-ingest`'s `reconcile.rs`), `ravel-cli maintain
+  backlog`'s late-stamp classifier (`backlog.rs`), `ravel-cli commit
+  reconstruct`, which writes a data object's stamp into the rebuilt commit
+  record's `created_unix_ns` (`reconstruct.rs`), and the forged-manifest
+  and stray-key listings an operator reads before a delete
+  (`ravel-pqtable`'s `repair.rs`). From a `head`: fleet claim expiry
+  (`ravel-fleet`'s `claim.rs`) and the instrumented build's
+  abandoned-commit check (`ravel-ingest`'s `shard.rs`). Each assumes an
+  object's stamp does not change after its write (ADR-4561, "Why this
+  removes the partial cover": "a record's `LastModified` does not change
+  after it is written"), so a backend reports the time the object's current
+  version was written, not the time its metadata last changed. On a GCS
+  bucket Ravel owns, `GcsStore` reports `timeCreated` (see the `GcsStore`
+  paragraphs below), for listings and `head` alike. The read-only external
+  store (`external.rs`, for a granted bucket Ravel does not own) reports
+  `object_store`'s `last_modified`, which on GCS is the update time; none
+  of the decisions above reads a stamp through it. A copy is still a new
+  object with a new stamp on every backend: GCS's creation time is the copy's own and cannot
+  recover the source's stamp (ADR-5060 decision 5.2), so the copy and
+  restore rule above is unchanged.
 
 ### Conditional reads (ADR-2040 decision 1)
 
@@ -1098,7 +1123,20 @@ a positive decimal `generation` fails the call with `Permanent`. A listed
 ETag is the ETag `head` reports for the object: the quoted hex of the item's
 `md5Hash` when it has one, and for a composite object (no `md5Hash`, a
 `componentCount`) a dash followed by the JSON `etag`, quoted. An item with
-neither fails the call with `Permanent`, naming the key. Errors are classified by HTTP status: 429 and 503 are
+neither fails the call with `Permanent`, naming the key. A listed item's
+`last_modified_unix_ms` is its `timeCreated`, which GCS fixes when the
+generation is written; `updated`, which a metadata patch moves without a
+new generation, is not requested. An item without a readable `timeCreated`
+fails the call with `Permanent`. `head` and `pin_of` report the same stamp:
+the XML API's `Last-Modified` is the update time, so after the XML HEAD
+they send one JSON `objects.get` for the HEAD's generation with
+`fields=timeCreated`. That is two requests per call when no write races it,
+all counted under `Head` in `StoreMetrics`. When the generation was replaced between the two
+(the `objects.get` is a 404), both are sent again, up to three rounds. A
+404 on the third round is followed by one more HEAD: the call is
+`NotFound` when that HEAD finds no object, and `Transient` otherwise. An
+object deleted between a HEAD and its `objects.get` is therefore `NotFound`
+on every round. Errors are classified by HTTP status: 429 and 503 are
 `Throttled`, with or without an error code in the body, 401 and 403 are
 `AccessDenied`, and 412 depends on the put mode as above. On object requests
 404 is `NotFound`, or `Permanent` when the body names `NoSuchBucket`, so a
