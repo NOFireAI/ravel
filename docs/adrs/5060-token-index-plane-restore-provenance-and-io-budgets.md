@@ -37,8 +37,8 @@ Three code facts narrow ADR-5009's reach:
   arms and nothing else (`crates/ravel-query/src/log_fetcher.rs:447-452`);
 - it applies only to objects above the whole-object plan bound, which the
   fetch policy derives: 18,900,000 bytes under the default cost-based policy
-  on the S3 intra-region profile (`crates/ravel-query/src/config.rs`,
-  `plan_whole_object_bound`), lower under a byte-minimal policy or an explicit
+  on the S3 intra-region profile (`plan_whole_object_bound`,
+  `crates/ravel-query/src/log_fetcher.rs:1867`), lower under a byte-minimal policy or an explicit
   setting. A server compacting at its defaults wrote
   parts of 5.42 to 5.54 MB in all 12 units built in the def4 runs (full-hour
   units: 1,337 to 1,417 parts, 7.35 to 7.68 GB; to be published with the
@@ -68,7 +68,9 @@ resolve has not been measured above 25,000 records since ADR-1733's limiter,
 nor on GCS.
 
 **Nothing records what a query read.** The query audit record carries seven
-attributes (nine when the principal has a subject) and no snapshot identity, no object set, no cost and no result
+attributes, plus the principal's subject pair when it has one and, on a
+call-wrapped surface such as MCP, the query id and engine language; it carries
+no snapshot identity, no object set, no cost and no result
 digest (`crates/ravel-maintain/src/query_audit.rs`). The object set already
 exists on every SQL execution (`crates/ravel-sql/src/executor.rs:1964`,
 `segment_set`) and is discarded.
@@ -133,7 +135,8 @@ without indexing. Sizes are divided by live compressed data bytes, excluding
 superseded L0.
 
 It runs on three corpora, each at the server's default part size and at the
-CLI's larger parts, and the gate reads all three: the kept 1B SearchBench
+CLI's larger parts, and the gate reads all three, each part size as its own
+cell (a corpus passes only when both of its cells pass): the kept 1B SearchBench
 tenant; LogHub HDFS v1 (about 11 M lines; bodies carry unique block ids and IP
 addresses); and LogHub BGL (about 4.7 M lines), the two subjects T13 already
 used. Every corpus must pass on its own; BGL, which T13 measured at 26.5 %, is
@@ -229,7 +232,11 @@ uncovered objects:
   tokenizer version, and every range the reader consumes validates. An object
   is covered for a (column, token class) only by exactly one valid pack that
   lists it. A served object that no valid pack lists, including another object
-  of the same shard-hour, is uncovered; it is not a reason to reject the pack;
+  of the same shard-hour, is uncovered; it is not a reason to reject the pack.
+  The cost of all-or-nothing validity: one listed object no longer served
+  (rewritten by erasure, superseded by recompaction) leaves every object the
+  pack lists uncovered until a rebuilt pack is published, so that shard-hour
+  scans in the meantime;
 - every other object is uncovered and scanned as today. Fallback reasons are
   counted: `missing`, `corrupt`, `stale`, `overlapping`, `incompatible`;
 - two packs claiming one object both lose for it (`overlapping`). Counts from
@@ -326,8 +333,10 @@ erasure journal, and must not offer "delete the safety record" as a rollback.
 Every statement reports dependency depth, serial LIST pages, service batches,
 requests and wire bytes across resolve, planning, execution, retries and
 fallback, and the budget it would have exceeded. Budgets derive from the
-observed commit rate, not from `ceil(3600 / max_flush_delay)`
-(`crates/ravel-query/src/config.rs:235-249`). One release in report-only mode;
+observed commit rate, not from the flush cadence: today's per-shard allowance
+is `ceil(covered_span / max_flush_delay)` unsealed flushes times a fixed
+request count per flush (covered span 14,100 s at the reference seal margin; `request_budget_parts`, `crates/ravel-query/src/config.rs:235-249`),
+which under-counts a tenant whose flushes are size-triggered. One release in report-only mode;
 typed refusal naming the exceeded limit is a later decision on that release's
 evidence. Nothing is ever truncated silently.
 
