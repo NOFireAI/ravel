@@ -7334,6 +7334,12 @@ impl BlockRangeFetcher {
         )
         .await?;
         stats.metadata_gets += front_stats.metadata_gets;
+        // Bytes a coalesced front read bridged are bridged bytes, not tail
+        // section bytes.
+        stats.tail_bridged_bytes = stats
+            .tail_bridged_bytes
+            .saturating_add(front_stats.tail_bridged_bytes);
+        stats.bridged_gets = stats.bridged_gets.saturating_add(front_stats.bridged_gets);
 
         let mut sparse = SparseObject::new(seg_ref.object_size);
         for (start, bytes) in &resident {
