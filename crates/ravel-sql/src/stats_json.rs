@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use ravel_query::io_shape::QueryIoShape;
-use ravel_query::{PhaseAccountingSnapshot, QueryPhase};
+use ravel_query::{PhaseAccountingSnapshot, PlanWireSplit, QueryPhase};
 use ravel_types::accounting::{AccessIntent, AccountedOp};
 use serde_json::{Value as Json, json};
 
@@ -163,6 +163,7 @@ pub fn signals_json(signals: &[SignalStats]) -> Vec<Json> {
                 "segments": signal.segments,
                 "segmentsPruned": signal.segments_pruned,
                 "phases": phase_costs_json(&signal.phases),
+                "planWire": plan_wire_json(&signal.plan_wire),
             });
             if let (Some(figures), Some(object)) = (&signal.key_index, entry.as_object_mut()) {
                 object.insert("keyIndex".to_owned(), key_index_json(figures));
@@ -170,6 +171,26 @@ pub fn signals_json(signals: &[SignalStats]) -> Vec<Json> {
             entry
         })
         .collect()
+}
+
+/// A signal table's plan-phase wire bytes and GETs split by read kind (issue
+/// #5064), rendered as the entry's `planWire` in `stats.signals`, beside its
+/// `phases`. Wire bytes as transferred, retries excluded, range reads
+/// included, as the `phases` figures count them:
+/// `tailWireBytes + wholeObjectWireBytes + bridgedWireBytes` is the plan
+/// phase's wire bytes the table's logs scans moved, and
+/// `tailGetRequests + wholeObjectGetRequests` is their plan GETs.
+/// `bridgedGetRequests` counts the GETs that bridged a gap, within those two.
+/// A KEY_IDX read is a `keyIndex` phase read and is in none of these.
+pub fn plan_wire_json(split: &PlanWireSplit) -> Json {
+    json!({
+        "tailWireBytes": split.tail_bytes,
+        "tailGetRequests": split.tail_requests,
+        "wholeObjectWireBytes": split.whole_object_bytes,
+        "wholeObjectGetRequests": split.whole_object_requests,
+        "bridgedWireBytes": split.bridged_bytes,
+        "bridgedGetRequests": split.bridged_requests,
+    })
 }
 
 /// A spans `trace_id` lookup's key-index figures (ADR-3692 decision 7),
@@ -507,6 +528,7 @@ mod tests {
                 phases: samples.snapshot(),
                 budgets: None,
                 key_index: None,
+                plan_wire: PlanWireSplit::default(),
             },
             SignalStats {
                 table: "logs",
@@ -515,11 +537,19 @@ mod tests {
                 phases: logs.snapshot(),
                 budgets: None,
                 key_index: None,
+                plan_wire: PlanWireSplit {
+                    tail_bytes: 1,
+                    tail_requests: 2,
+                    whole_object_bytes: 3,
+                    whole_object_requests: 4,
+                    bridged_bytes: 5,
+                    bridged_requests: 6,
+                },
             },
         ];
         let entries = signals_json(&signals);
         let expected: std::collections::BTreeSet<&str> =
-            ["table", "segments", "segmentsPruned", "phases"]
+            ["table", "segments", "segmentsPruned", "phases", "planWire"]
                 .into_iter()
                 .collect();
         assert_eq!(entries.len(), 2);
@@ -538,6 +568,26 @@ mod tests {
         }
         assert_eq!(entries[0]["phases"][0]["s3ListRequests"], 1);
         assert_eq!(entries[1]["phases"][3]["s3GetRequests"], 1);
+        assert_eq!(entries[0]["planWire"]["tailWireBytes"], 0);
+        let plan_wire = entries[1]["planWire"]
+            .as_object()
+            .expect("planWire renders an object");
+        let rendered: Vec<(&str, u64)> = plan_wire
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_u64().expect("a count")))
+            .collect();
+        let mut expected = vec![
+            ("tailWireBytes", 1),
+            ("tailGetRequests", 2),
+            ("wholeObjectWireBytes", 3),
+            ("wholeObjectGetRequests", 4),
+            ("bridgedWireBytes", 5),
+            ("bridgedGetRequests", 6),
+        ];
+        expected.sort_unstable();
+        let mut rendered = rendered;
+        rendered.sort_unstable();
+        assert_eq!(rendered, expected);
     }
 
     /// `key_index_json`'s key set is exactly the eleven figures below, each
@@ -597,6 +647,7 @@ mod tests {
                 phases: spans.snapshot(),
                 budgets: None,
                 key_index: Some(KeyIndexStats::default()),
+                plan_wire: PlanWireSplit::default(),
             },
             SignalStats {
                 table: "logs",
@@ -605,6 +656,7 @@ mod tests {
                 phases: logs.snapshot(),
                 budgets: None,
                 key_index: None,
+                plan_wire: PlanWireSplit::default(),
             },
         ];
         let entries = signals_json(&signals);

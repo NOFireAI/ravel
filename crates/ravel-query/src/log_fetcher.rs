@@ -58,7 +58,9 @@ use crate::config::EngineConfigError;
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, ReadCache, bound_runs, gate_not_run};
 use crate::key_index_route::{KeySet, KeySetError, LeafRangeReader, LeafReadError};
-use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, QueryPhase};
+use crate::phase_accounting::{
+    PhaseAccounting, PhaseWireByteCounter, PlanRead, PlanReadClass, QueryPhase,
+};
 use crate::reserved_bytes::attach_reservation;
 use crate::span_fetcher::{KeyIndexPruning, key_idx_frame_decompressed_len};
 use bytes::Bytes;
@@ -412,28 +414,16 @@ impl LogQuery {
     ///
     /// The reader prunes such a query by its skip step and the per-block
     /// BLOOM check alone, so a plan pass that places SKIP_IDX, PAGE_DIR and
-    /// BLOOM names the reader's own survivors with no BLOCKS byte read
-    /// ([`LogSegmentFetcher::plan_segment_keyed`]). Pending erasure is not
-    /// consulted: it filters rows inside surviving blocks.
+    /// BLOOM names the reader's own survivors with no BLOCKS byte read.
+    /// [`LogSegmentFetcher::plan_segment_keyed`] plans from tail sections the
+    /// wider set of shapes [`plan_from_tail_sections`](Self::plan_from_tail_sections)
+    /// admits, of which this is one. Pending erasure is not consulted: it
+    /// filters rows inside surviving blocks.
     ///
     /// Destructures `Self` by name for the reason
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
     #[must_use]
     pub fn plan_has_word_only(&self) -> bool {
-        fn has_word_only(p: &Predicate) -> bool {
-            match p {
-                Predicate::HasWord {
-                    field: FieldSel::Body | FieldSel::SeverityText,
-                    ..
-                }
-                | Predicate::AnyHasWord {
-                    field: FieldSel::Body | FieldSel::SeverityText,
-                    ..
-                } => true,
-                Predicate::And(arms) => !arms.is_empty() && arms.iter().all(has_word_only),
-                _ => false,
-            }
-        }
         let Self {
             ts_min_ns: _,
             ts_max_ns: _,
@@ -445,11 +435,79 @@ impl LogQuery {
             key_in,
         } = self;
         !content.is_empty()
-            && content.iter().all(has_word_only)
+            && content.iter().all(predicate_is_has_word)
             && prune.is_empty()
             && stream_attrs.is_empty()
             && key_equals.is_empty()
             && key_in.is_none()
+    }
+
+    /// Whether a plan pass can name this query's surviving blocks from tail
+    /// sections alone (ADR-5009 decision 1, widened by its 2026-12-13
+    /// amendment): the content list holds one or more `has_word` arms and
+    /// nothing else, as for [`plan_has_word_only`](Self::plan_has_word_only),
+    /// and every prune-only arm is one the skip index or POSTINGS decides: a
+    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`], or an
+    /// [`Predicate::Equals`] on an attribute. Stream-attribute arms and
+    /// KEY_IDX arms are allowed too.
+    ///
+    /// The reader prunes such a query by its skip step, STREAM_DIR, the
+    /// POSTINGS probe and the per-block BLOOM check, so a plan pass that
+    /// places SKIP_IDX, PAGE_DIR, STREAM_DIR, FIELD_DIR and the filter
+    /// sections [`FilterSections::for_query`] names gets the reader's own
+    /// survivors with no BLOCKS byte read
+    /// ([`LogSegmentFetcher::plan_segment_keyed`]). KEY_IDX arms are
+    /// answered by the KEY_IDX probe before the plan, never by the reader.
+    /// Pending erasure is not consulted: it filters rows inside surviving
+    /// blocks.
+    ///
+    /// Destructures `Self` by name for the reason
+    /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
+    #[must_use]
+    pub fn plan_from_tail_sections(&self) -> bool {
+        let Self {
+            ts_min_ns: _,
+            ts_max_ns: _,
+            // Resolved through STREAM_DIR, which the plan places.
+            stream_attrs: _,
+            content,
+            prune,
+            erasure: _,
+            // Answered by the KEY_IDX probe, which runs before the plan.
+            key_equals: _,
+            key_in: _,
+        } = self;
+        !content.is_empty()
+            && content.iter().all(predicate_is_has_word)
+            && prune.iter().all(|p| {
+                matches!(
+                    p,
+                    Predicate::NumRange { .. }
+                        | Predicate::NumNotEq { .. }
+                        | Predicate::Equals {
+                            field: FieldSel::Attr(_),
+                            ..
+                        }
+                )
+            })
+    }
+}
+
+/// Whether `p` is a `has_word` arm on `body` or `severity_text`
+/// ([`Predicate::HasWord`] or [`Predicate::AnyHasWord`]), or a non-empty
+/// conjunction of such arms.
+fn predicate_is_has_word(p: &Predicate) -> bool {
+    match p {
+        Predicate::HasWord {
+            field: FieldSel::Body | FieldSel::SeverityText,
+            ..
+        }
+        | Predicate::AnyHasWord {
+            field: FieldSel::Body | FieldSel::SeverityText,
+            ..
+        } => true,
+        Predicate::And(arms) => !arms.is_empty() && arms.iter().all(predicate_is_has_word),
+        _ => false,
     }
 }
 
@@ -1142,6 +1200,19 @@ impl LogSegmentFetcher {
         self.wire_bytes.clone()
     }
 
+    /// This fetcher, recording every GET's wire bytes into `statement` as
+    /// well as into its own counter ([`PhaseWireByteCounter::teed`], issue
+    /// #5064), for a caller that reports one statement's share of a fetcher
+    /// many statements share. Replaces any earlier tee.
+    #[must_use]
+    pub fn with_wire_tee(mut self, statement: &PhaseWireByteCounter) -> Self {
+        self.wire_bytes = self.wire_bytes.teed(statement);
+        self.block_range = self
+            .block_range
+            .with_wire_byte_counter(self.wire_bytes.clone());
+        self
+    }
+
     /// This fetcher's accumulating per-phase probe-miss counter (#883). Clone it
     /// out before handing the fetcher to whatever will own it, then read
     /// [`ProbeMissCounter::snapshot`] around each execution to attribute misses
@@ -1597,7 +1668,8 @@ impl LogSegmentFetcher {
                 let len = got.data.len() as u64;
                 accounting.record_s3_request(AccountedOp::Get);
                 accounting.add_s3_bytes(AccountedOp::Get, len);
-                self.wire_bytes.record(phase, len);
+                self.wire_bytes
+                    .record_read(phase, len, PlanRead::WHOLE_OBJECT);
                 Ok::<_, LogFetchError>((got, reservation))
             }
         };
@@ -2804,15 +2876,20 @@ impl LogSegmentFetcher {
     /// overlaps the query window, whatever the projection break-even; every
     /// other segment, and every query with no arm, is planned by
     /// `plan_segment` over the query without its arms, with nothing
-    /// restricted, except a `has_word`-only query
-    /// ([`plans_from_blooms`](Self::plans_from_blooms)) on an object above
+    /// restricted, except a query whose `has_word` arms the plan can prune
+    /// from tail sections ([`plans_from_blooms`](Self::plans_from_blooms),
+    /// [`LogQuery::plan_from_tail_sections`]) on an object above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound) whose span
-    /// is ordered and overlaps the window (ADR-5009 decision 1). That one is
-    /// planned from the footer probe, the four directories and BLOOM, with no
-    /// BLOCKS byte read: its survivors are the reader's own prune, nothing is
-    /// restricted, and the tail bytes it read are returned in
-    /// [`KeyedSegmentPlan::sections`] for the scan to place. The probe's reads
-    /// are charged to `key_index_accounting`, the rest to `plan_accounting`.
+    /// is ordered and overlaps the window (ADR-5009 decision 1 and its
+    /// 2026-12-13 amendment). That one is planned from the footer probe, the
+    /// four directories, BLOOM and, for a POSTINGS prune arm, POSTINGS, with
+    /// no BLOCKS byte read: its survivors are the reader's own prune, and,
+    /// unless a KEY_IDX probe names a present set, nothing is restricted and
+    /// the tail bytes it read are returned in [`KeyedSegmentPlan::sections`]
+    /// for the scan to place. Such a query with a key arm probes KEY_IDX
+    /// first; a probe that prunes nothing leaves it on that tail-section plan
+    /// rather than the whole-object read. The probe's reads are charged to
+    /// `key_index_accounting`, the rest to `plan_accounting`.
     ///
     /// An absent arm returns no plan: no block of the object is read, and
     /// `key_index.segments_pruned` is 1. Above
@@ -2905,11 +2982,19 @@ impl LogSegmentFetcher {
         };
         let keys = match known {
             Some(blocks) => PlanKeys::Known(blocks),
-            None if self.plans_from_blooms(seg_ref, query) => PlanKeys::Unrestricted,
+            None if self.plans_from_blooms(seg_ref, query) => {
+                if query.has_key_arms() {
+                    PlanKeys::ProbeOrUnrestricted
+                } else {
+                    PlanKeys::Unrestricted
+                }
+            }
             None => PlanKeys::Probe,
         };
         let size_gate = match keys {
-            PlanKeys::Known(_) | PlanKeys::Unrestricted => self.plan_whole_object_bound(),
+            PlanKeys::Known(_) | PlanKeys::Unrestricted | PlanKeys::ProbeOrUnrestricted => {
+                self.plan_whole_object_bound()
+            }
             PlanKeys::Probe => self.block_range_threshold,
         };
         if (matches!(keys, PlanKeys::Probe) && !query.has_key_arms())
@@ -3019,14 +3104,16 @@ impl LogSegmentFetcher {
     }
 
     /// Whether [`plan_segment_keyed`](Self::plan_segment_keyed) plans
-    /// `seg_ref` from its directories and BLOOM rather than reading it whole
-    /// (ADR-5009 decision 1): the query's block predicate is `has_word` arms
-    /// only ([`LogQuery::plan_has_word_only`]) and the object is above
-    /// [`plan_whole_object_bound`](Self::plan_whole_object_bound). The caller
-    /// still requires an ordered span that overlaps the query window.
+    /// `seg_ref` from its tail sections rather than reading it whole
+    /// (ADR-5009 decision 1 and its 2026-12-13 amendment): the query's
+    /// content arms are `has_word` arms and its other arms are ones tail
+    /// sections decide ([`LogQuery::plan_from_tail_sections`]), and the
+    /// object is above [`plan_whole_object_bound`](Self::plan_whole_object_bound).
+    /// The caller still requires an ordered span that overlaps the query
+    /// window.
     #[must_use]
     pub fn plans_from_blooms(&self, seg_ref: &SegmentRef, query: &LogQuery) -> bool {
-        query.plan_has_word_only() && seg_ref.object_size > self.plan_whole_object_bound()
+        query.plan_from_tail_sections() && seg_ref.object_size > self.plan_whole_object_bound()
     }
 
     /// Whether [`probe_segment_keyed`](Self::probe_segment_keyed) reads
@@ -4024,7 +4111,8 @@ impl LogSegmentFetcher {
             .await?;
             accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
-            self.wire_bytes.record(phase, got.data.len() as u64);
+            self.wire_bytes
+                .record_read(phase, got.data.len() as u64, PlanRead::WHOLE_OBJECT);
             fetch_span.record("s3_requests", 1u64);
             fetch_span.record("s3_bytes", got.data.len() as u64);
             return Ok(attach_reservation(got.data, reservation).into());
@@ -4051,7 +4139,11 @@ impl LogSegmentFetcher {
                         .await?;
                     accounting.record_s3_request(AccountedOp::Get);
                     accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
-                    self.wire_bytes.record(phase, got.data.len() as u64);
+                    self.wire_bytes.record_read(
+                        phase,
+                        got.data.len() as u64,
+                        PlanRead::WHOLE_OBJECT,
+                    );
                     Ok(got.data)
                 })
                 .await
@@ -4986,6 +5078,72 @@ impl ReadPhases {
     };
 }
 
+/// The phase a GET's wire bytes are charged to, and the kind of plan read it
+/// is when that phase is [`QueryPhase::Plan`] (issue #5064). A bare
+/// [`QueryPhase`] converts to a tail-section read whose every byte is wanted;
+/// a whole-object GET ([`GetRange::Full`]) and a suffix probe are classed by
+/// their range whatever the tag says.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WireTag {
+    phase: QueryPhase,
+    read: PlanRead,
+}
+
+impl From<QueryPhase> for WireTag {
+    fn from(phase: QueryPhase) -> Self {
+        WireTag {
+            phase,
+            read: PlanRead::TAIL,
+        }
+    }
+}
+
+impl WireTag {
+    /// A coalesced run of tail sections holding `wanted` wanted bytes.
+    fn tail(phase: QueryPhase, wanted: u64) -> Self {
+        WireTag {
+            phase,
+            read: PlanRead {
+                class: PlanReadClass::Tail,
+                wanted: Some(wanted),
+            },
+        }
+    }
+
+    /// A read of block data or of the whole object, holding `wanted` wanted
+    /// bytes (`None`: all of them).
+    fn blocks(phase: QueryPhase, wanted: Option<u64>) -> Self {
+        WireTag {
+            phase,
+            read: PlanRead {
+                class: PlanReadClass::WholeObject,
+                wanted,
+            },
+        }
+    }
+
+    /// The plan read a GET of `range` under this tag is.
+    fn read_for(self, range: &GetRange) -> PlanRead {
+        match range {
+            GetRange::Full => PlanRead::WHOLE_OBJECT,
+            GetRange::Suffix(_) => PlanRead::TAIL,
+            GetRange::Range(..) => self.read,
+        }
+    }
+}
+
+/// The bytes of `wanted` inside `[start, end)`.
+fn wanted_within(wanted: &[ByteExtent], start: u64, end: u64) -> u64 {
+    wanted
+        .iter()
+        .map(|w| {
+            let lo = w.abs_start.max(start);
+            let hi = w.abs_end().min(end);
+            hi.saturating_sub(lo)
+        })
+        .sum()
+}
+
 /// Per-phase tail-section probe misses ([`BlockRangeStats::probe_misses`])
 /// accumulated across every read one [`LogSegmentFetcher`] served (#883).
 ///
@@ -5516,9 +5674,14 @@ pub(crate) enum PlanKeys<'a> {
     Probe,
     /// A tier-2 `Blocks` answer: no KEY_IDX byte is read.
     Known(&'a [u32]),
-    /// No key restriction: a `has_word`-only query (ADR-5009 decision 1),
-    /// planned from the directories and BLOOM, whose tail bytes are carried.
+    /// No key restriction: a query [`LogQuery::plan_from_tail_sections`]
+    /// admits (ADR-5009 decision 1), planned from its tail sections, whose
+    /// tail bytes are carried.
     Unrestricted,
+    /// [`Self::Probe`] for such a query that also carries key arms: a probe
+    /// that prunes nothing plans as [`Self::Unrestricted`] instead of handing
+    /// the segment to the whole-object route.
+    ProbeOrUnrestricted,
 }
 
 /// What [`BlockRangeFetcher::fetch_keyed_plan`] read for one segment.
@@ -5534,9 +5697,9 @@ pub(crate) enum KeyedPlanRead {
         survivors: Vec<usize>,
         stats: ScanStats,
         fetch: BlockRangeStats,
-        /// `None` under [`PlanKeys::Unrestricted`].
+        /// `None` when the plan is unrestricted.
         key_blocks: Option<Vec<u32>>,
-        /// The tail regions to carry, under [`PlanKeys::Unrestricted`] only.
+        /// The tail regions to carry, when the plan is unrestricted only.
         sections: Option<Box<PlanSections>>,
     },
     /// The probe pruned nothing (no KEY_IDX section, every arm declined, or
@@ -6313,7 +6476,7 @@ impl BlockRangeFetcher {
                     0,
                     total_size,
                     full_range,
-                    phase,
+                    WireTag::blocks(phase, None),
                     pin,
                     accounting,
                 )
@@ -6371,7 +6534,7 @@ impl BlockRangeFetcher {
                     start,
                     len,
                     GetRange::Range(start, end),
-                    phase,
+                    WireTag::blocks(phase, None),
                     pin,
                     accounting,
                 )
@@ -6477,9 +6640,11 @@ impl BlockRangeFetcher {
         &self,
         key: &str,
         range: GetRange,
-        phase: QueryPhase,
+        phase: impl Into<WireTag>,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, LogFetchError> {
+        let tag: WireTag = phase.into();
+        let phase = tag.phase;
         let _permit = self
             .get_limiter
             .acquire()
@@ -6501,7 +6666,8 @@ impl BlockRangeFetcher {
             })?;
         accounting.record_s3_request(AccountedOp::Get);
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
-        self.wire_bytes.record(phase, got.data.len() as u64);
+        self.wire_bytes
+            .record_read(phase, got.data.len() as u64, tag.read_for(&range));
         Ok(got)
     }
 
@@ -6514,7 +6680,7 @@ impl BlockRangeFetcher {
         &self,
         key: &str,
         range: GetRange,
-        phase: QueryPhase,
+        phase: impl Into<WireTag>,
         pin: &EtagPin,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, LogFetchError> {
@@ -6562,7 +6728,7 @@ impl BlockRangeFetcher {
         start: u64,
         len: u64,
         range: GetRange,
-        phase: QueryPhase,
+        phase: impl Into<WireTag>,
         pin: &EtagPin,
         accounting: &QueryAccounting,
     ) -> Result<(Bytes, bool), LogFetchError> {
@@ -6594,10 +6760,11 @@ impl BlockRangeFetcher {
         start: u64,
         len: u64,
         range: GetRange,
-        phase: QueryPhase,
+        phase: impl Into<WireTag>,
         pin: &EtagPin,
         accounting: &QueryAccounting,
     ) -> Result<(Bytes, ReadOutcome), LogFetchError> {
+        let phase: WireTag = phase.into();
         // Already read and accounted by the keyed probe this pin was primed
         // from: replayed with its original outcome and charged nothing again.
         if let Some(primed) = pin.primed_extent(start, len) {
@@ -6653,7 +6820,7 @@ impl BlockRangeFetcher {
         start: u64,
         len: u64,
         range: GetRange,
-        phase: QueryPhase,
+        phase: impl Into<WireTag>,
         pin: &EtagPin,
         asm: &mut ObjectAssembler,
         accounting: &QueryAccounting,
@@ -7000,7 +7167,7 @@ impl BlockRangeFetcher {
                     run.abs_start,
                     run.len,
                     GetRange::Range(run.abs_start, run.abs_end()),
-                    phase,
+                    WireTag::tail(phase, wanted_within(&missing, run.abs_start, run.abs_end())),
                     pin,
                     accounting,
                 )
@@ -7258,7 +7425,7 @@ impl BlockRangeFetcher {
                     Some(KeyProbe::Present(blocks.to_vec())),
                 )
             }
-            PlanKeys::Probe => {
+            PlanKeys::Probe | PlanKeys::ProbeOrUnrestricted => {
                 self.probe_footer_and_keys(
                     seg_ref,
                     tenant_hash,
@@ -7271,7 +7438,13 @@ impl BlockRangeFetcher {
                 .await?
             }
         };
-        let unrestricted = matches!(keys, PlanKeys::Unrestricted);
+        let unrestricted = match keys {
+            PlanKeys::Unrestricted => true,
+            PlanKeys::ProbeOrUnrestricted => {
+                matches!(probe, None | Some(KeyProbe::Declined))
+            }
+            PlanKeys::Probe | PlanKeys::Known(_) => false,
+        };
         let key_blocks = match probe {
             _ if unrestricted => None,
             Some(KeyProbe::Absent) => return Ok(KeyedPlanRead::Absent { fetch: stats }),
@@ -9216,7 +9389,10 @@ impl BlockRangeFetcher {
                     run.abs_start,
                     run.len,
                     GetRange::Range(run.abs_start, run.abs_end()),
-                    phase,
+                    WireTag::blocks(
+                        phase,
+                        Some(wanted_within(wanted, run.abs_start, run.abs_end())),
+                    ),
                     pin,
                     accounting,
                 )
@@ -9276,7 +9452,7 @@ impl BlockRangeFetcher {
                     run.abs_start,
                     run.len,
                     GetRange::Range(run.abs_start, run.abs_end()),
-                    phase,
+                    WireTag::tail(phase, wanted_within(&missing, run.abs_start, run.abs_end())),
                     pin,
                     asm,
                     accounting,
@@ -9697,9 +9873,13 @@ impl BlockRangeFetcher {
     ) -> Result<RunOutcome, LogFetchError> {
         let key = seg_ref.data_object_key.as_str();
         let range = GetRange::Range(run.abs_start, run.abs_end());
+        let run_tag = WireTag::blocks(
+            phase,
+            Some(blocks.iter().map(|b| b.len).fold(0u64, u64::saturating_add)),
+        );
         let Some(cache) = &self.cache else {
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, run_tag, pin, accounting)
                 .await?;
             let blocks = split_run(key, run.abs_start, &got.data, &blocks)?;
             return Ok(RunOutcome {
@@ -9739,7 +9919,7 @@ impl BlockRangeFetcher {
         let lead_bytes = cache
             .fetch_peeked(lead_key, intent, || async {
                 let got = self
-                    .store_get_pinned(key, range, phase, pin, accounting)
+                    .store_get_pinned(key, range, run_tag, pin, accounting)
                     .await
                     .map_err(to_cache_error)?;
                 let split =
@@ -9810,7 +9990,7 @@ impl BlockRangeFetcher {
                         .store_get_pinned(
                             key,
                             GetRange::Range(ext.abs_start, ext.abs_end()),
-                            phase,
+                            WireTag::blocks(phase, None),
                             pin,
                             accounting,
                         )

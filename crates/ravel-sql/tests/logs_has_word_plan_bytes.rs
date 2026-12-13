@@ -62,11 +62,11 @@ use ravel_object_store::{
 };
 use ravel_query::{
     BlockRangeFetcher, EngineConfig, LogFetchError, LogSegmentFetcher, PhaseAccounting,
-    PhaseWireByteCounts, QueryPhase, SegmentFetcher,
+    PhaseWireByteCounts, PlanWireSplit, QueryPhase, SegmentFetcher,
 };
 use ravel_sql::{
-    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SpanSegmentFetcher, SqlConfig,
-    SqlError, SqlExecutor, logs_schema_with_declared,
+    DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SignalStats, SpanSegmentFetcher,
+    SqlConfig, SqlError, SqlExecutor, logs_schema_with_declared,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
@@ -155,17 +155,45 @@ fn record(n: usize, b: usize, i: usize) -> LogRecord {
     }
 }
 
-/// `region`, declared `Str`, so `region LIKE '%eu%'` is a `Contains` arm;
-/// `zone` stays undeclared, so `attrs['zone'] = 'a'` is a POSTINGS equality.
+/// [`record`] for the mixed-arm statements (issue #5064): `region` is
+/// `eu-west` in row group 1 only and `us-east` elsewhere, and a declared
+/// `I64` `status` is `200 + 100 * group`, so a POSTINGS equality and a skip
+/// index range each keep group 1 of the two groups `disk` is in.
+fn mixed_record(n: usize, b: usize, i: usize) -> LogRecord {
+    let group = b / BLOCKS_PER_GROUP;
+    let region = if group == 1 { "eu-west" } else { "us-east" };
+    let mut r = record(n, b, i);
+    r.attrs = vec![
+        ("region".to_string(), AttrValue::Str(region.to_string())),
+        ("zone".to_string(), AttrValue::Str("a".to_string())),
+        (
+            "status".to_string(),
+            AttrValue::I64(200 + 100 * group as i64),
+        ),
+    ];
+    r
+}
+
+/// `region`, declared `Str`, so `region LIKE '%eu%'` is a `Contains` arm and
+/// `region = 'eu-west'` a POSTINGS equality; `status`, declared `I64`, so
+/// `status >= 300` is a skip-index range; `zone` stays undeclared, so
+/// `attrs['zone'] = 'a'` is a POSTINGS equality.
 fn declared() -> Vec<DeclaredColumn> {
-    vec![DeclaredColumn::new("region", DeclaredType::Str)]
+    vec![
+        DeclaredColumn::new("region", DeclaredType::Str),
+        DeclaredColumn::new("status", DeclaredType::I64),
+    ]
 }
 
 fn key(n: usize) -> String {
     format!("logs/has-word-plan-{n}.rlog")
 }
 
-async fn write_object(store: &dyn ObjectStoreBackend, n: usize) -> (SegmentRef, Vec<u8>) {
+async fn write_object_with(
+    store: &dyn ObjectStoreBackend,
+    n: usize,
+    record: fn(usize, usize, usize) -> LogRecord,
+) -> (SegmentRef, Vec<u8>) {
     let records: Vec<LogRecord> = (0..BLOCKS_PER_OBJECT)
         .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| record(n, b, i)))
         .collect();
@@ -297,6 +325,8 @@ struct Layout {
     /// barrier reserves for them.
     dirs_decoded: u64,
     page_dir: PageDir,
+    /// Every section the footer lists, by kind, `(start, len)`.
+    sections: BTreeMap<u32, (u64, u64)>,
 }
 
 impl Layout {
@@ -336,6 +366,11 @@ impl Layout {
             .map(|&k| section(k).uncomp_len)
             .sum(),
             page_dir,
+            sections: f
+                .sections
+                .iter()
+                .map(|s| (s.kind, (s.offset, s.len)))
+                .collect(),
         }
     }
 
@@ -425,11 +460,15 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(record).await
+}
+
+async fn fixture_with(record: fn(usize, usize, usize) -> LogRecord) -> Fixture {
     let inner = Arc::new(MemoryStore::new());
     let mut segments = Vec::new();
     let mut layouts = BTreeMap::new();
     for n in 0..OBJECTS {
-        let (seg, bytes) = write_object(inner.as_ref(), n).await;
+        let (seg, bytes) = write_object_with(inner.as_ref(), n, record).await;
         layouts.insert(seg.data_object_key.clone(), Layout::new(&bytes));
         segments.push(seg);
     }
@@ -1529,4 +1568,333 @@ async fn a_refused_sections_carry_leaves_the_scan_its_own_tail() {
         (gets, bytes),
         "the refused objects read their own tails"
     );
+}
+
+/// The `has_word` arm the mixed statements share: blocks 2 (row group 0) and
+/// 6 (row group 1), ten rows each per object.
+const DISK: &str = "has_word(body, 'disk')";
+
+/// Issue #5064 (ADR-5009 decision 1, 2026-12-13 amendment): a `has_word`
+/// statement that also carries a skip-index range, a declared-column
+/// equality or an attribute equality plans every object from its tail
+/// sections. On the mixed fixture the range and the declared equality each
+/// keep row group 1 alone, so the plan's survivors are fewer than the
+/// `has_word` arm's alone, and they are the whole-object route's: blocks
+/// scanned equal on both routes. A plan that admitted these shapes without
+/// placing the sections their arms prune by would scan the `has_word` arm's
+/// survivors instead.
+#[tokio::test]
+async fn mixed_has_word_plans_with_zero_whole_object_reads() {
+    let fx = fixture_with(mixed_record).await;
+    let tail_bytes: u64 = fx.layouts.values().map(Layout::tail).sum();
+    let alone = run(
+        &fx,
+        Route::Planned,
+        &format!("SELECT COUNT(*) FROM logs WHERE {DISK}"),
+    )
+    .await;
+    assert_eq!(count(&alone.batches), OBJECTS as i64 * 20);
+    for (label, arm, per_object, prunes) in [
+        ("numeric range", "status >= 300", 10, true),
+        ("declared-column equality", "region = 'eu-west'", 10, true),
+        ("attribute equality", "attrs['zone'] = 'a'", 20, false),
+    ] {
+        let count_sql = format!("SELECT COUNT(*) FROM logs WHERE {DISK} AND {arm}");
+        let select_sql = format!("SELECT ts, body FROM logs WHERE {DISK} AND {arm}");
+        let planned = run(&fx, Route::Planned, &count_sql).await;
+        let selected = run(&fx, Route::Planned, &select_sql).await;
+        let whole = run(&fx, Route::WholeObject, &count_sql).await;
+        let whole_select = run(&fx, Route::WholeObject, &select_sql).await;
+        assert_eq!(whole.unplanned, OBJECTS, "{label}");
+        for r in [&planned, &selected] {
+            assert_eq!(r.plan_full_reads, 0, "{label}: plan_full_reads");
+            let plan_requests = r.phases.phase_requests(QueryPhase::Plan) as usize;
+            let plan = &r.gets[..plan_requests];
+            for g in plan {
+                let l = &fx.layouts[&g.key];
+                assert!(
+                    g.end <= l.blocks.0 || l.blocks.1 <= g.start,
+                    "{label}: plan GET {g:?} reads BLOCKS"
+                );
+            }
+            let plan_bytes: u64 = plan.iter().map(|g| g.end - g.start).sum();
+            assert_eq!(plan_bytes, r.phases.phase(QueryPhase::Plan), "{label}");
+            assert!(
+                plan_bytes <= tail_bytes,
+                "{label}: plan bytes {plan_bytes} above the {tail_bytes} tail bytes"
+            );
+            assert_eq!(
+                r.phases.plan_split().whole_object_requests,
+                0,
+                "{label}: no whole-object plan read"
+            );
+        }
+        let expected = OBJECTS as i64 * per_object;
+        assert_eq!(count(&whole.batches), expected, "{label}");
+        assert_eq!(count(&planned.batches), expected, "{label}");
+        assert_eq!(
+            sorted_rows(&selected.batches),
+            sorted_rows(&whole_select.batches),
+            "{label}: the whole-object route's rows"
+        );
+        assert_eq!(
+            planned.blocks_scanned, whole.blocks_scanned,
+            "{label}: the plan names the whole-object route's survivors"
+        );
+        if prunes {
+            assert!(
+                planned.blocks_scanned < alone.blocks_scanned,
+                "{label}: the arm prunes past the has_word arm's {} blocks, scanned {}",
+                alone.blocks_scanned,
+                planned.blocks_scanned
+            );
+        }
+    }
+}
+
+/// Issue #5064: a `has_word` statement whose other arm needs BLOCKS bytes to
+/// decide (a `LIKE`, a `Contains` arm) still plans through the whole-object
+/// fallback, and answers as the whole-object route does.
+#[tokio::test]
+async fn has_word_with_an_arm_needing_blocks_still_plans_whole() {
+    let fx = fixture_with(mixed_record).await;
+    let sql = format!("SELECT COUNT(*) FROM logs WHERE {DISK} AND region LIKE '%eu%'");
+    let planned = run(&fx, Route::Planned, &sql).await;
+    let whole = run(&fx, Route::WholeObject, &sql).await;
+    assert_eq!(planned.plan_full_reads, OBJECTS);
+    assert!(planned.phases.plan_split().whole_object_bytes > 0);
+    assert_eq!(count(&planned.batches), OBJECTS as i64 * 10);
+    assert_eq!(count(&planned.batches), count(&whole.batches));
+}
+
+/// [`log_fetcher`] on the planned route with a `suffix`-byte probe.
+fn log_fetcher_with_suffix(fx: &Fixture, suffix: u64) -> LogSegmentFetcher {
+    let backend: Arc<dyn ObjectStoreBackend> = Arc::clone(&fx.store) as Arc<dyn ObjectStoreBackend>;
+    let threshold = fx
+        .snapshot
+        .segments
+        .iter()
+        .map(|s| s.object_size)
+        .min()
+        .expect("segments")
+        / 2;
+    LogSegmentFetcher::new(Arc::clone(&backend))
+        .with_block_range(
+            BlockRangeFetcher::new(backend)
+                .with_suffix_len(suffix)
+                .with_coalesce_gap(COALESCE_GAP),
+        )
+        .with_block_range_threshold(threshold)
+}
+
+/// One scan's plan-phase figures: the statement's own split (the scan's
+/// [`PhaseAccounting`] wire counter), the fetcher-wide per-phase delta, the
+/// data-object GETs in issue order, and the scan's accounting.
+struct SplitRun {
+    statement: PlanWireSplit,
+    phases: PhaseWireByteCounts,
+    gets: Vec<Get>,
+    accounting: PhaseAccounting,
+}
+
+async fn split_run(
+    fx: &Fixture,
+    suffix: u64,
+    content: Vec<Predicate>,
+    prune: Vec<Predicate>,
+) -> SplitRun {
+    let fetcher = log_fetcher_with_suffix(fx, suffix);
+    let wire = fetcher.phase_wire_byte_counter();
+    let accounting = PhaseAccounting::new();
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(
+        LogsScanExec::new(
+            TENANT,
+            fetcher,
+            &fx.snapshot.segments,
+            PARTITIONS,
+            i64::MIN,
+            i64::MAX,
+            Arc::new(content),
+            Arc::new(prune),
+            Arc::new(Vec::new()),
+            Some(&vec![LOG_COL_TS]),
+            accounting.clone(),
+            logs_schema_with_declared(&[]),
+            Arc::new(Vec::new()),
+        )
+        .expect("scan"),
+    );
+    fx.store.take();
+    let before = wire.snapshot();
+    collect(exec, Arc::new(TaskContext::default()))
+        .await
+        .expect("collect");
+    let phases = wire.snapshot().saturating_sub(&before);
+    let gets: Vec<Get> = fx
+        .store
+        .take()
+        .into_iter()
+        .filter(|g| fx.layouts.contains_key(&g.key))
+        .collect();
+    SplitRun {
+        statement: accounting.wire_bytes().snapshot().plan_split(),
+        phases,
+        gets,
+        accounting,
+    }
+}
+
+/// The split the plan GETs make, from the layouts alone: a suffix probe is a
+/// tail read; a GET reaching into BLOCKS is a whole-object read; any other
+/// GET's bytes inside a `wanted` section are tail bytes and the rest are
+/// bridged.
+fn layout_split(fx: &Fixture, plan: &[Get], wanted: &[u32]) -> PlanWireSplit {
+    let mut s = PlanWireSplit::default();
+    for g in plan {
+        let l = &fx.layouts[&g.key];
+        let len = g.end - g.start;
+        if g.suffix {
+            s.tail_bytes += len;
+            s.tail_requests += 1;
+        } else if g.start < l.blocks.1 && l.blocks.0 < g.end {
+            s.whole_object_bytes += len;
+            s.whole_object_requests += 1;
+        } else {
+            let inside: u64 = wanted
+                .iter()
+                .filter_map(|k| l.sections.get(k))
+                .map(|&(o, n)| g.end.min(o + n).saturating_sub(g.start.max(o)))
+                .sum();
+            s.tail_bytes += inside;
+            s.tail_requests += 1;
+            if inside < len {
+                s.bridged_bytes += len - inside;
+                s.bridged_requests += 1;
+            }
+        }
+    }
+    s
+}
+
+/// Issue #5064: the plan phase's wire bytes split into tail-section,
+/// whole-object and bridged bytes, each pinned to what the layouts say the
+/// plan GETs hold, and summing to the plan phase's wire bytes.
+///
+/// The probe starts one byte inside every object's SKIP_IDX, so a `has_word`
+/// plan misses BLOOM and SKIP_IDX and reads them as one coalesced run that
+/// bridges POSTINGS, which lies between them and which no arm wants. A
+/// prune-only attribute equality with no `has_word` arm still plans through
+/// the whole-object fallback, so its BLOCKS reads are whole-object bytes. An
+/// attribution that booked the bridged POSTINGS bytes as tail bytes, or
+/// booked the fallback's reads as tail reads, fails the exact figures.
+#[tokio::test]
+async fn plan_bytes_split_into_tail_whole_and_bridged() {
+    let fx = fixture().await;
+    let suffix = fx
+        .layouts
+        .values()
+        .map(|l| l.size - l.sections[&kind::SKIP_IDX].0)
+        .min()
+        .expect("objects")
+        - 1;
+    let mut gaps = 0u64;
+    for (k, l) in &fx.layouts {
+        let (bloom_start, bloom_len) = l.sections[&kind::BLOOM];
+        let (postings_start, postings_len) = l.sections[&kind::POSTINGS];
+        let skip_start = l.sections[&kind::SKIP_IDX].0;
+        assert_eq!(
+            postings_start,
+            bloom_start + bloom_len,
+            "{k}: BLOOM, POSTINGS"
+        );
+        assert_eq!(
+            skip_start,
+            postings_start + postings_len,
+            "{k}: then SKIP_IDX"
+        );
+        assert!(
+            postings_len > 0 && postings_len <= COALESCE_GAP,
+            "{k}: POSTINGS ({postings_len} B) is bridged under the {COALESCE_GAP} B gap"
+        );
+        gaps += postings_len;
+    }
+
+    // `has_word` alone: tail and bridged bytes, no whole-object byte.
+    let words = split_run(&fx, suffix, vec![word(FieldSel::Body, "error")], vec![]).await;
+    let plan_requests = words.phases.phase_requests(QueryPhase::Plan);
+    let plan = &words.gets[..plan_requests as usize];
+    let expected = layout_split(&fx, plan, &PLAN_SECTIONS);
+    eprintln!("has_word plan split: {expected:?}");
+    assert_eq!(words.phases.plan_split(), expected, "the fetcher's split");
+    assert_eq!(words.statement, expected, "the statement's own split");
+    assert_eq!(
+        expected.bridged_bytes, gaps,
+        "every object's POSTINGS, bridged"
+    );
+    assert_eq!(expected.bridged_requests, OBJECTS as u64);
+    assert_eq!(
+        (expected.whole_object_bytes, expected.whole_object_requests),
+        (0, 0)
+    );
+    assert_eq!(expected.total_bytes(), words.phases.phase(QueryPhase::Plan));
+    assert_eq!(
+        expected.tail_requests + expected.whole_object_requests,
+        plan_requests
+    );
+
+    // A prune-only attribute equality: the whole-object fallback.
+    let zone = Predicate::Equals {
+        field: FieldSel::Attr("zone".to_string()),
+        value: AttrValue::Str("a".to_string()),
+    };
+    let fallback = split_run(&fx, suffix, vec![], vec![zone]).await;
+    let plan_requests = fallback.phases.phase_requests(QueryPhase::Plan);
+    let plan = &fallback.gets[..plan_requests as usize];
+    let every_section: Vec<u32> = fx
+        .layouts
+        .values()
+        .flat_map(|l| l.sections.keys().copied())
+        .collect::<BTreeSet<u32>>()
+        .into_iter()
+        .collect();
+    let expected = layout_split(&fx, plan, &every_section);
+    eprintln!("fallback plan split: {expected:?}");
+    assert_eq!(
+        fallback.phases.plan_split(),
+        expected,
+        "the fetcher's split"
+    );
+    assert_eq!(fallback.statement, expected, "the statement's own split");
+    assert!(expected.whole_object_bytes > 0, "{expected:?}");
+    assert_eq!(
+        expected.total_bytes(),
+        fallback.phases.phase(QueryPhase::Plan)
+    );
+    assert_eq!(
+        expected.tail_requests + expected.whole_object_requests,
+        plan_requests
+    );
+
+    // The surface a reader is sent to: the logs entry of `stats.signals`.
+    let entries = ravel_sql::stats_json::signals_json(&[SignalStats {
+        table: "logs",
+        segments: OBJECTS,
+        segments_pruned: 0,
+        phases: words.accounting.snapshot(),
+        plan_wire: words.statement,
+        budgets: None,
+        key_index: None,
+    }]);
+    let rendered = &entries[0]["planWire"];
+    let words_split = words.statement;
+    for (key, value) in [
+        ("tailWireBytes", words_split.tail_bytes),
+        ("tailGetRequests", words_split.tail_requests),
+        ("wholeObjectWireBytes", words_split.whole_object_bytes),
+        ("wholeObjectGetRequests", words_split.whole_object_requests),
+        ("bridgedWireBytes", words_split.bridged_bytes),
+        ("bridgedGetRequests", words_split.bridged_requests),
+    ] {
+        assert_eq!(rendered[key], value, "planWire.{key}");
+    }
 }

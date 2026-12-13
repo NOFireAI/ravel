@@ -3285,7 +3285,10 @@ impl LogsScanExec {
     pub(crate) fn row_fetch_source(&self) -> RowFetchSource {
         RowFetchSource {
             tenant_hash: self.tenant_hash,
-            fetcher: self.fetcher.clone(),
+            fetcher: self
+                .fetcher
+                .clone()
+                .with_wire_tee(self.phase_accounting.wire_bytes()),
             segments: Arc::clone(&self.segments),
             ts_min: self.ts_min,
             ts_max: self.ts_max,
@@ -3786,7 +3789,10 @@ impl ExecutionPlan for LogsScanExec {
             .register(context.memory_pool());
 
         let ctx = Arc::new(PartitionCtx {
-            fetcher: self.fetcher.clone(),
+            fetcher: self
+                .fetcher
+                .clone()
+                .with_wire_tee(self.phase_accounting.wire_bytes()),
             tenant_hash: self.tenant_hash,
             query,
             columns: self.columns.clone(),

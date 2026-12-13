@@ -140,8 +140,8 @@ use ravel_promql::{LabelMatcher, MatchOp};
 use ravel_query::erasure::{ErasurePredicate, snapshot_pending_erasure_predicates};
 use ravel_query::io_shape::{IoShapeCounts, PlanClass, QueryIoShape, count_unfolded_segments};
 use ravel_query::{
-    EngineConfig, LogSegmentFetcher, PhaseAccounting, PhaseAccountingSnapshot, QueryError,
-    RequestBudget, RequestBudgets, SegmentAdmission, SegmentFetcher, admit,
+    EngineConfig, LogSegmentFetcher, PhaseAccounting, PhaseAccountingSnapshot, PlanWireSplit,
+    QueryError, RequestBudget, RequestBudgets, SegmentAdmission, SegmentFetcher, admit,
     request_budget_exceeded, resolved_fold_lag,
 };
 use ravel_types::accounting::{
@@ -1765,6 +1765,11 @@ pub struct SignalStats {
     pub segments_pruned: u64,
     /// This table's cost, split by phase like [`SqlOutcome::phase_accounting`].
     pub phases: PhaseAccountingSnapshot,
+    /// This table's plan-phase wire bytes and GETs split into tail-section,
+    /// whole-object and bridged reads (issue #5064), as its logs scans'
+    /// fetchers recorded them. All zero for a table with no logs scan: only
+    /// the logs scan records the split.
+    pub plan_wire: PlanWireSplit,
     /// The byte and store-request budgets this table's scan checked the
     /// statement total against, and how many checks it ran (issue #1409).
     /// `None` when no scan of this table was built with a budget.
@@ -1815,6 +1820,7 @@ fn signal_stats(
             segments: lane.segments,
             segments_pruned: lane.segments_pruned,
             phases: view.lane(lane.signal).snapshot(),
+            plan_wire: view.lane(lane.signal).wire_bytes().snapshot().plan_split(),
             budgets: view.enforced_budgets(lane.signal),
             key_index: match lane.signal {
                 TargetSignal::Spans => spans_key_index,

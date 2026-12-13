@@ -190,7 +190,13 @@ impl From<QueryPhase> for GetPhase {
 /// all; they stay on `QueryAccounting::cache_bytes`, which is a different
 /// quantity from every figure in this type.
 #[derive(Debug, Clone, Default)]
-pub struct PhaseWireByteCounter(Arc<PhaseWireByteInner>);
+pub struct PhaseWireByteCounter {
+    inner: Arc<PhaseWireByteInner>,
+    /// A second set of totals every record also lands in
+    /// ([`teed`](Self::teed)): one statement's own share of a counter many
+    /// statements share.
+    tee: Option<Arc<PhaseWireByteInner>>,
+}
 
 #[derive(Debug, Default)]
 struct PhaseWireByteInner {
@@ -201,6 +207,117 @@ struct PhaseWireByteInner {
     /// (issue #857: a per-phase byte split whose request counts stay pooled
     /// cannot say whether a phase is few large reads or many small ones).
     requests: [AtomicU64; QueryPhase::ALL.len()],
+    /// The [`QueryPhase::Plan`] slot split by read kind (issue #5064), in
+    /// [`PlanWireSplit`]'s field order.
+    plan_split: [AtomicU64; 6],
+}
+
+impl PhaseWireByteInner {
+    fn record(&self, phase: QueryPhase, bytes: u64, read: PlanRead) {
+        self.phases[phase.index()].fetch_add(bytes, Ordering::Relaxed);
+        self.requests[phase.index()].fetch_add(1, Ordering::Relaxed);
+        if phase != QueryPhase::Plan {
+            return;
+        }
+        let wanted = read.wanted.map_or(bytes, |w| w.min(bytes));
+        let bridged = bytes - wanted;
+        let (byte_slot, request_slot) = match read.class {
+            PlanReadClass::Tail => (0, 1),
+            PlanReadClass::WholeObject => (2, 3),
+        };
+        self.plan_split[byte_slot].fetch_add(wanted, Ordering::Relaxed);
+        self.plan_split[request_slot].fetch_add(1, Ordering::Relaxed);
+        if bridged > 0 {
+            self.plan_split[4].fetch_add(bridged, Ordering::Relaxed);
+            self.plan_split[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Which kind of plan-phase read a GET is (issue #5064).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanReadClass {
+    /// A tail-section read: the suffix probe, the footer chase, FOOTER,
+    /// FIELD_DIR, STREAM_DIR, PAGE_DIR, SKIP_IDX, BLOOM or POSTINGS.
+    Tail,
+    /// A read of block data or of the whole object: the whole-object plan
+    /// fallback.
+    WholeObject,
+}
+
+/// How one plan-phase GET's wire bytes split (issue #5064): its
+/// [`PlanReadClass`], and how many of its bytes the read wanted. The rest are
+/// bytes the fetch policy's coalescing bridged between wanted ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanRead {
+    /// The read's kind.
+    pub class: PlanReadClass,
+    /// The wanted bytes inside the GET's range; `None` when every byte is.
+    pub wanted: Option<u64>,
+}
+
+impl PlanRead {
+    /// A tail-section read whose every byte is wanted.
+    pub const TAIL: PlanRead = PlanRead {
+        class: PlanReadClass::Tail,
+        wanted: None,
+    };
+
+    /// A block or whole-object read whose every byte is wanted.
+    pub const WHOLE_OBJECT: PlanRead = PlanRead {
+        class: PlanReadClass::WholeObject,
+        wanted: None,
+    };
+}
+
+/// The plan phase's wire bytes and GETs split by read kind (issue #5064).
+/// Every plan-phase GET lands in exactly one of `tail` and `whole_object`, so
+/// `tail_requests + whole_object_requests` is the plan phase's GET count, and
+/// `tail_bytes + whole_object_bytes + bridged_bytes` is its wire-byte figure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanWireSplit {
+    /// Wanted bytes of tail-section GETs ([`PlanReadClass::Tail`]).
+    pub tail_bytes: u64,
+    /// Tail-section GETs.
+    pub tail_requests: u64,
+    /// Wanted bytes of block and whole-object GETs
+    /// ([`PlanReadClass::WholeObject`]).
+    pub whole_object_bytes: u64,
+    /// Block and whole-object GETs.
+    pub whole_object_requests: u64,
+    /// Bytes coalescing bridged between wanted ranges, of either kind.
+    pub bridged_bytes: u64,
+    /// The GETs that bridged any bytes, counted within the two GET figures
+    /// above as well.
+    pub bridged_requests: u64,
+}
+
+impl PlanWireSplit {
+    /// `tail_bytes + whole_object_bytes + bridged_bytes`: the plan phase's
+    /// wire bytes.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.tail_bytes
+            .saturating_add(self.whole_object_bytes)
+            .saturating_add(self.bridged_bytes)
+    }
+
+    fn saturating_sub(&self, earlier: &PlanWireSplit) -> PlanWireSplit {
+        PlanWireSplit {
+            tail_bytes: self.tail_bytes.saturating_sub(earlier.tail_bytes),
+            tail_requests: self.tail_requests.saturating_sub(earlier.tail_requests),
+            whole_object_bytes: self
+                .whole_object_bytes
+                .saturating_sub(earlier.whole_object_bytes),
+            whole_object_requests: self
+                .whole_object_requests
+                .saturating_sub(earlier.whole_object_requests),
+            bridged_bytes: self.bridged_bytes.saturating_sub(earlier.bridged_bytes),
+            bridged_requests: self
+                .bridged_requests
+                .saturating_sub(earlier.bridged_requests),
+        }
+    }
 }
 
 impl PhaseWireByteCounter {
@@ -214,22 +331,57 @@ impl PhaseWireByteCounter {
     /// bytes are recorded onto a `QueryAccounting` handle, so the two channels
     /// cannot drift: every byte this counter holds is also in that handle's
     /// GET total, and the per-phase figures sum back to it.
+    ///
+    /// A [`QueryPhase::Plan`] GET recorded here is a tail-section read whose
+    /// every byte is wanted ([`PlanRead::TAIL`]); [`record_read`](Self::record_read)
+    /// names another kind.
     pub fn record(&self, phase: QueryPhase, bytes: u64) {
-        self.0.phases[phase.index()].fetch_add(bytes, Ordering::Relaxed);
+        self.record_read(phase, bytes, PlanRead::TAIL);
+    }
+
+    /// [`record`](Self::record) for a GET whose plan-phase kind is `read`
+    /// (issue #5064). `read` is consulted only when `phase` is
+    /// [`QueryPhase::Plan`].
+    pub fn record_read(&self, phase: QueryPhase, bytes: u64, read: PlanRead) {
         // One call here is one store GET (the fetch sites call once per
         // request), so the request count rides the same call and cannot
         // drift from the byte charge.
-        self.0.requests[phase.index()].fetch_add(1, Ordering::Relaxed);
+        self.inner.record(phase, bytes, read);
+        if let Some(tee) = &self.tee {
+            tee.record(phase, bytes, read);
+        }
+    }
+
+    /// A counter that records into this one and into `statement`'s own
+    /// totals as well, so one statement's share of a counter many statements
+    /// share is read from `statement` without a before-and-after difference
+    /// that concurrent statements would move.
+    #[must_use]
+    pub fn teed(&self, statement: &PhaseWireByteCounter) -> PhaseWireByteCounter {
+        PhaseWireByteCounter {
+            inner: Arc::clone(&self.inner),
+            tee: Some(Arc::clone(&statement.inner)),
+        }
     }
 
     /// Point-in-time copy of every phase's total.
     #[must_use]
     pub fn snapshot(&self) -> PhaseWireByteCounts {
+        let inner = &self.inner;
         let mut out = PhaseWireByteCounts::default();
         for phase in QueryPhase::ALL {
-            out.phases[phase.index()] = self.0.phases[phase.index()].load(Ordering::Relaxed);
-            out.requests[phase.index()] = self.0.requests[phase.index()].load(Ordering::Relaxed);
+            out.phases[phase.index()] = inner.phases[phase.index()].load(Ordering::Relaxed);
+            out.requests[phase.index()] = inner.requests[phase.index()].load(Ordering::Relaxed);
         }
+        let split = |i: usize| inner.plan_split[i].load(Ordering::Relaxed);
+        out.plan_split = PlanWireSplit {
+            tail_bytes: split(0),
+            tail_requests: split(1),
+            whole_object_bytes: split(2),
+            whole_object_requests: split(3),
+            bridged_bytes: split(4),
+            bridged_requests: split(5),
+        };
         out
     }
 }
@@ -244,6 +396,8 @@ pub struct PhaseWireByteCounts {
     phases: [u64; QueryPhase::ALL.len()],
     /// GET request count per phase, same indexing (issue #857).
     requests: [u64; QueryPhase::ALL.len()],
+    /// The plan phase's figures split by read kind (issue #5064).
+    plan_split: PlanWireSplit,
 }
 
 impl PhaseWireByteCounts {
@@ -272,7 +426,17 @@ impl PhaseWireByteCounts {
             out.requests[phase.index()] =
                 self.requests[phase.index()].saturating_sub(earlier.requests[phase.index()]);
         }
+        out.plan_split = self.plan_split.saturating_sub(&earlier.plan_split);
         out
+    }
+
+    /// The [`QueryPhase::Plan`] figures split into tail-section, whole-object
+    /// and bridged bytes (issue #5064). Its bytes sum to
+    /// `self.phase(QueryPhase::Plan)` and its two GET figures to
+    /// `self.phase_requests(QueryPhase::Plan)`.
+    #[must_use]
+    pub fn plan_split(&self) -> PlanWireSplit {
+        self.plan_split
     }
 
     /// Wire bytes across every phase.
@@ -323,6 +487,10 @@ pub struct PhaseAccounting {
     /// time to (ADR-4802 decision 1). `None` runs no phase timer and reads no
     /// clock.
     timings: Option<Arc<QueryTimings>>,
+    /// This attempt's own share of the wire bytes its fetchers record (issue
+    /// #5064): a fetcher [`teed`](PhaseWireByteCounter::teed) to it records
+    /// here as well as into its own shared counter.
+    wire: PhaseWireByteCounter,
 }
 
 impl PhaseAccounting {
@@ -365,7 +533,15 @@ impl PhaseAccounting {
             decoded_cache: Arc::default(),
             dictionary_probe: Arc::default(),
             timings: None,
+            wire: PhaseWireByteCounter::default(),
         }
+    }
+
+    /// This attempt's own wire-byte counter (issue #5064). Clones share it.
+    /// Only reads through a fetcher teed to it land here.
+    #[must_use]
+    pub fn wire_bytes(&self) -> &PhaseWireByteCounter {
+        &self.wire
     }
 
     /// This handle, charging per-phase time to `timings`. Clones share it.

@@ -41,7 +41,7 @@ use ravel_object_store::{
     Capabilities, DelimitedList, Etag, GetOutcome, GetRange, ListPage, ObjectMeta,
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
 };
-use ravel_query::{BlockRangeFetcher, LogQuery, LogSegmentFetcher, ProbePhase};
+use ravel_query::{BlockRangeFetcher, LogQuery, LogSegmentFetcher, ProbePhase, StreamAttrEquals};
 use ravel_types::TenantHash;
 use ravel_types::accounting::QueryAccounting;
 use uuid::Uuid;
@@ -822,6 +822,59 @@ async fn any_has_word_plan_reads_only_the_tail() {
         words: vec!["2".to_string()],
     });
     assert!(!attr.plan_has_word_only());
+}
+
+/// ADR-5009 decision 1, 2026-12-13 amendment: a `has_word` arm with a
+/// stream-attribute equality plans from the tail alone, as `has_word` alone
+/// does. The SQL logs scan pushes no stream-attribute arm, so this is the
+/// fetcher's own surface. The plan names the whole-object route's survivors:
+/// block 3 when the stream matches, none when no stream does.
+#[tokio::test]
+async fn has_word_with_a_stream_attribute_plans_from_the_tail() {
+    let bytes = build_object();
+    let total = bytes.len() as u64;
+    let tail = tail_len(&bytes);
+    let seg = seg_ref(total);
+    let recording = Arc::new(RangeRecordingStore {
+        inner: store_with_object(bytes).await,
+        gets: Mutex::new(Vec::new()),
+    });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let fetcher = ranged_fetcher(store, tail);
+    let acc = QueryAccounting::new();
+    for (service, expected) in [("svc", vec![3usize]), ("other", vec![])] {
+        let query = LogQuery::new(i64::MIN, i64::MAX)
+            .with_content(Predicate::HasWord {
+                field: FieldSel::Body,
+                word: "3".to_string(),
+            })
+            .with_stream_attr(StreamAttrEquals::new(
+                "service.name",
+                AttrValue::Str(service.to_string()),
+            ));
+        assert!(!query.plan_has_word_only(), "{service}");
+        assert!(query.plan_from_tail_sections(), "{service}");
+        assert!(fetcher.plans_from_blooms(&seg, &query), "{service}");
+        let keyed = fetcher
+            .plan_segment_keyed(&seg, TENANT, &query, &acc, &acc)
+            .await
+            .expect("plan");
+        assert_eq!(
+            recording.take(),
+            vec![(total - tail, total)],
+            "{service}: the plan reads the tail probe and nothing else"
+        );
+        let (survivors, _dirs, _stats, footer, whole) = keyed.plan.expect("relevant");
+        assert!(footer.is_some() && whole.is_none(), "{service}");
+        assert_eq!(survivors, expected, "{service}");
+        let (reference, ..) = fetcher
+            .plan_segment(&seg, TENANT, &query, &acc)
+            .await
+            .expect("plan")
+            .expect("relevant");
+        recording.take();
+        assert_eq!(survivors, reference, "{service}: the whole-object route's");
+    }
 }
 
 /// [`ravel_query::CarriedPlanSections`] is bound to the object and tenant its

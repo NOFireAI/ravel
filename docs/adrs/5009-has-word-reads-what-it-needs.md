@@ -79,8 +79,9 @@ of it again.** A count needs body plus BLOOM, 6.2 GB. Q01 reads 24.0 GB.
 
 1. **A content-only plan reads directories and blooms, not objects.** A
    statement whose block predicate is `has_word` arms only (decision 3 adds
-   the OR form) plans each segment above the whole-object bound through the
-   bloom-guided keyed plan path:
+   the OR form; the mixed-arm plan amendment below widens this to other arms
+   tail sections decide) plans each segment above the whole-object bound
+   through the bloom-guided keyed plan path:
    - It reads the suffix, FOOTER, FIELD_DIR, PAGE_DIR, SKIP_IDX and BLOOM.
    - It runs the reader's own block prune on them, and reads no BLOCKS bytes.
    - It carries the footer and directories to that segment's scan open, so
@@ -188,3 +189,47 @@ Wave 1 is T1 (ravel-query and ravel-sql) and T2 (ravel-logseg and
 ravel-codec), on disjoint crates. No task touches durability, the commit
 protocol or a format, so none is high risk. Wave 2 is T3, which edits
 ravel-logseg after T2. T4 follows.
+
+## Amendment (2026-12-13): the mixed-arm plan, and the plan-byte split (issue #5064)
+
+<!-- amendment-applies: sections="Decision" pointer="mixed-arm plan amendment" -->
+
+Decision 1 planned from tail sections only a statement whose block predicate
+is `has_word` arms alone. A `has_word` statement that also carried a numeric
+range, an attribute or declared-column equality, a stream-attribute equality
+or a KEY_IDX arm whose probe pruned nothing still read every object whole in
+the plan phase, although the reader prunes each of those arms from tail
+sections too. Issue #5057 also found plan bytes it could not attribute, since
+the plan phase reported one wire-byte figure.
+
+1. **The bloom-guided plan serves `has_word` beside arms tail sections
+   decide.** `LogQuery::plan_from_tail_sections` admits a content list of
+   `has_word` arms (decision 1's and decision 3's shapes) with any of:
+   - prune arms the skip index decides (`NumRange`, `NumNotEq`);
+   - prune arms POSTINGS decides (`Equals` on an attribute, which a declared
+     Str or Bytes column's `=` also builds);
+   - stream-attribute arms, resolved through STREAM_DIR;
+   - KEY_IDX arms. The KEY_IDX probe still runs first; a probe that prunes
+     nothing now leaves the segment on the tail-section plan instead of the
+     whole-object read.
+
+   The plan places every tail section those arms need (POSTINGS beside
+   BLOOM for an equality, through `FilterSections::for_query`) and runs the
+   reader's own prune on them, as for `has_word` alone. A statement with
+   any other content arm beside `has_word` (a `LIKE`, whose `Contains` arm
+   the reader decides only from BLOCKS bytes) keeps the whole-object plan
+   read. `LogQuery::plan_has_word_only` keeps its narrower meaning.
+2. **Plan-phase wire bytes are split by read kind.** Every plan-phase GET is
+   booked as a tail-section read (the suffix probe, the footer chase, FOOTER,
+   the four directories, BLOOM, POSTINGS) or a whole-object read (block data
+   or the whole object). The bytes the fetch policy's coalescing bridges
+   between wanted ranges are booked apart from both. The three byte figures
+   sum to the plan phase's wire bytes. The SQL response reports them per
+   signal table as `stats.signals[].planWire`, beside that entry's `phases`
+   (docs/query-engine.md).
+
+Tests: `logs_has_word_plan_bytes::mixed_has_word_plans_with_zero_whole_object_reads`,
+`has_word_with_an_arm_needing_blocks_still_plans_whole` and
+`plan_bytes_split_into_tail_whole_and_bridged` (crates/ravel-sql/tests), and
+`log_footer_carry::has_word_with_a_stream_attribute_plans_from_the_tail`
+(crates/ravel-query/tests). No persistent format changes.

@@ -75,7 +75,8 @@ pub use log_fetcher::{
     derive_suffix_len, log_key_in_set, log_key_set,
 };
 pub use phase_accounting::{
-    PhaseAccounting, PhaseAccountingSnapshot, PhaseWireByteCounter, PhaseWireByteCounts, QueryPhase,
+    PhaseAccounting, PhaseAccountingSnapshot, PhaseWireByteCounter, PhaseWireByteCounts, PlanRead,
+    PlanReadClass, PlanWireSplit, QueryPhase,
 };
 pub use query_admission::{
     QueryAdmissionController, QueryConcurrencyLimit, QueryPermit, QueryRejected,
