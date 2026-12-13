@@ -1316,8 +1316,12 @@ mod tests {
         assert_eq!(single(&c, 2), (1, 4_096));
     }
 
-    /// The fixture's terms, by global block (0 and 1 in the first object, 2
-    /// in the second), with each block's distinct-row count:
+    /// The census unit here is one index over both fixture objects
+    /// ([`CensusUnit::Single`]): they are one compaction output, shard 0 hour 0
+    /// of the fixture tenant, so the single-unit figures are that output's.
+    ///
+    /// The fixture's terms, by block (0 and 1 in the first object, 2 in the
+    /// second), with each block's distinct-row count:
     ///
     /// disk 0:1 1:1 2:1; error 0:2 1:1; full 0:1; istanbul 1:1 2:1;
     /// ok 0:1 1:1 2:1; retry 0:1 2:1.
@@ -1336,6 +1340,8 @@ mod tests {
     #[test]
     fn exact_layer_bytes_on_fixture() {
         let c = fixture_census();
+        assert_eq!(c.unit, CensusUnit::Single);
+        assert_eq!(c.units.len(), 1);
         assert_eq!(c.rows, 8);
         assert_eq!(c.blocks, 3);
         assert_eq!(c.distinct_terms, 6);
@@ -1644,6 +1650,119 @@ mod tests {
         assert_eq!(c.layers.block_postings, 5 + 2);
         assert_eq!(lookup(&enc, 40, b"rare"), Some((vec![3, 10], vec![1, 1])));
         assert_eq!(single(&c, 0), (2, 2));
+    }
+
+    const H0: OutputKey = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: 0,
+    };
+    const H1: OutputKey = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: 1,
+    };
+    const S1: OutputKey = OutputKey {
+        shard: 1,
+        ingest_hour_bucket: 0,
+    };
+
+    /// Two hours of shard 0, one object each, sharing the term `shared`.
+    fn two_hours() -> (Vec<u8>, Vec<u8>) {
+        (
+            rlog_object(&["alpha shared", "beta", "alpha"], 1_000, 1).unwrap(),
+            rlog_object(&["shared gamma"], 9_000, 2).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_term_in_two_outputs_is_in_both_dictionaries() {
+        let (x, y) = two_hours();
+        let grouped = census_outputs(
+            &[(H0, "x", &x[..]), (H1, "y", &y[..])],
+            indexing(&["shared"]),
+        )
+        .unwrap();
+        let alone_x = census(&[("x", &x[..])], indexing(&["shared"])).unwrap();
+        let alone_y = census(&[("y", &y[..])], indexing(&["shared"])).unwrap();
+        let tenant_wide = census(&[("x", &x[..]), ("y", &y[..])], indexing(&["shared"])).unwrap();
+
+        assert_eq!(grouped.unit, CensusUnit::CompactionOutput);
+        // alpha, beta, shared; gamma, shared: `shared` counted in each output.
+        assert_eq!((alone_x.distinct_terms, alone_y.distinct_terms), (3, 2));
+        assert_eq!(grouped.distinct_terms, 5);
+        assert_eq!(tenant_wide.distinct_terms, 4);
+        // Each output's dictionary is encoded on its own and the tenant's is
+        // their sum, not the one dictionary holding `shared` once.
+        // The zstd-encoded dictionaries as zstd level 3 encodes them.
+        assert_eq!(alone_x.layers.dictionary, 59);
+        assert_eq!(alone_y.layers.dictionary, 50);
+        assert_eq!(grouped.layers.dictionary, 109);
+        assert_eq!(tenant_wide.layers.dictionary, 69);
+        // Metadata carries the tokenizer id and layer lengths once per output:
+        // 29 + 33 per object, twice, where one index pays 29 + 2 * 33.
+        assert_eq!(grouped.layers.metadata, 2 * (29 + 33));
+        assert_eq!(tenant_wide.layers.metadata, 29 + 2 * 33);
+        assert_eq!(
+            grouped.layers.base(),
+            alone_x.layers.base() + alone_y.layers.base()
+        );
+        assert_eq!((grouped.rows, grouped.blocks), (4, 2));
+        // The query sums over outputs: one block and row in each.
+        assert_eq!(single(&grouped, 0), (2, 2));
+        let keys: Vec<Option<OutputKey>> = grouped.units.iter().map(|u| u.output).collect();
+        assert_eq!(keys, [Some(H0), Some(H1)]);
+        assert_eq!(grouped.encoded, None);
+    }
+
+    #[test]
+    fn peak_is_the_largest_outputs_not_the_sum() {
+        let (x, y) = two_hours();
+        let bodies: Vec<String> = (0..30).map(|i| format!("big{i} tail{}", i % 7)).collect();
+        let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let big = rlog_object(&refs, 20_000, 3).unwrap();
+        let grouped = census_outputs(
+            &[(H0, "x", &x[..]), (S1, "big", &big[..]), (H1, "y", &y[..])],
+            indexing(&[]),
+        )
+        .unwrap();
+        let peaks: Vec<u64> = [&x, &big, &y]
+            .iter()
+            .map(|o| {
+                census(&[("o", &o[..])], indexing(&[]))
+                    .unwrap()
+                    .peak_tracked_bytes
+            })
+            .collect();
+        let largest = *peaks.iter().max().unwrap();
+        assert_eq!(largest, peaks[1], "the 30-row output is the largest");
+        assert_eq!(grouped.peak_tracked_bytes, largest);
+        assert_eq!(grouped.peak_tracked_bytes_sum(), peaks.iter().sum::<u64>());
+        assert!(grouped.peak_tracked_bytes < grouped.peak_tracked_bytes_sum());
+        let l = grouped.largest_unit().unwrap();
+        assert_eq!((l.output, l.objects, l.rows), (Some(S1), 1, 30));
+        assert_eq!(grouped.units.len(), 3);
+    }
+
+    #[test]
+    fn snapshot_order_across_outputs_does_not_change_a_byte() {
+        let (x, y) = two_hours();
+        let x2 = rlog_object(&["alpha delta"], 5_000, 4).unwrap();
+        let z = rlog_object(&["shared zeta"], 7_000, 5).unwrap();
+        // x before x2 inside shard 0 hour 0 in every order: the order inside
+        // an output is the snapshot's and is kept.
+        let orders: [[(OutputKey, &str, &[u8]); 4]; 3] = [
+            [(H0, "x", &x), (H0, "x2", &x2), (H1, "y", &y), (S1, "z", &z)],
+            [(S1, "z", &z), (H1, "y", &y), (H0, "x", &x), (H0, "x2", &x2)],
+            [(H1, "y", &y), (H0, "x", &x), (S1, "z", &z), (H0, "x2", &x2)],
+        ];
+        let first = census_outputs(&orders[0], indexing(&["shared"])).unwrap();
+        for order in &orders[1..] {
+            assert_eq!(census_outputs(order, indexing(&["shared"])).unwrap(), first);
+        }
+        let keys: Vec<Option<OutputKey>> = first.units.iter().map(|u| u.output).collect();
+        // Shard first, then hour: shard 1 hour 0 sorts after shard 0 hour 1.
+        assert_eq!(keys, [Some(H0), Some(H1), Some(S1)]);
+        let objects: Vec<&str> = first.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(objects, ["x", "x2", "y", "z"]);
     }
 
     #[test]
