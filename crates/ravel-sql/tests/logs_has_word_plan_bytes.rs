@@ -1628,7 +1628,7 @@ async fn mixed_has_word_plans_with_zero_whole_object_reads() {
             1,
         ),
         (
-            "stream-attribute equality",
+            "resource-attribute equality (POSTINGS)",
             "has_word(body, 'disk') AND attrs['service.name'] = 'api'",
             true,
             20,

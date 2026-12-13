@@ -2873,8 +2873,10 @@ impl LogSegmentFetcher {
     /// overlaps the query window, whatever the projection break-even; every
     /// other segment, and every query with no arm, is planned by
     /// `plan_segment` over the query without its arms, with nothing
-    /// restricted, except a `has_word`-only query
-    /// ([`plans_from_blooms`](Self::plans_from_blooms)) on an object above
+    /// restricted, except a query the tail sections decide
+    /// ([`plans_from_blooms`](Self::plans_from_blooms): `has_word` arms, alone
+    /// or beside numeric, attribute-equality, stream-attribute or key arms) on
+    /// an object above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound) whose span
     /// is ordered and overlaps the window (ADR-5009 decision 1). That one is
     /// planned from the footer probe, the four directories and BLOOM, with no
@@ -2891,10 +2893,11 @@ impl LogSegmentFetcher {
     /// the rest. At or under that bound a present set restricts nothing: the
     /// object is still read whole, the cheaper read of an object the key is
     /// in. A probe that prunes nothing (no KEY_IDX section, every arm
-    /// declined, or a corrupt section), and a present set at or under the
-    /// bound, hand the footer probe to `plan_segment`'s route, which then
-    /// issues every read it issues for the query without arms except that
-    /// probe.
+    /// declined, or a corrupt section) takes the tail plan when the query's
+    /// other arms are tail-decided; otherwise it, and a present set at or
+    /// under the bound, hand the footer probe to `plan_segment`'s route,
+    /// which then issues every read it issues for the query without arms
+    /// except that probe.
     pub async fn plan_segment_keyed(
         &self,
         seg_ref: &SegmentRef,
