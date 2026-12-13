@@ -930,8 +930,9 @@ the gate below.
 A `--term WORD` adds one `query` line: the blocks and rows the index gives for
 the word when it is one token, and `not counted` when it tokenizes to nothing
 or to more than one token. Each repeat GETs every object once and runs the
-three passes on those bytes, so a run moves `--repeat` times the tenant's live
-bytes over the wire.
+passes on those bytes (decode, decode and tokenize, index, and row sets unless
+`--row-sets false`), so a run moves `--repeat` times the tenant's live bytes
+over the wire.
 
 The JSON report (`--out`, default `token_census.json`) holds the stamp, the
 figures (each with its `noisy` flag), whether row sets were built, the
