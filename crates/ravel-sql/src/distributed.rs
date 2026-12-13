@@ -738,6 +738,7 @@ fn slice_refusal(status: &tonic::Status) -> Option<SqlError> {
         return Some(SqlError::Shared {
             class: ErrorClass::BudgetExceeded,
             message: message.to_string(),
+            detail: message.to_string(),
         });
     }
     None

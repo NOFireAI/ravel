@@ -337,6 +337,40 @@ async fn a_non_not_found_store_fault_does_not_retry() {
     assert!(!err.client_message().contains("disk on fire"));
 }
 
+/// The same store fault under a `GROUP BY` reaches the caller through
+/// DataFusion's repartition exchange, which hands every output partition one
+/// `Arc`ed error. The text for the server log still names the cause, and the
+/// client's does not (issue #4174).
+#[tokio::test]
+async fn a_store_fault_behind_an_exchange_keeps_its_cause_for_the_log_only() {
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(
+            Op::Get,
+            ScriptedFault::Permanent("disk on fire".to_string()),
+        )
+        .with_key_contains(".rseg"),
+    );
+    let (_store, fixture) = faulted_fixture(plan).await;
+
+    let err = fixture
+        .executor
+        .execute(
+            tenant_id("acme").hash(),
+            &request("SELECT ts, count(value) AS n FROM samples GROUP BY ts"),
+        )
+        .await
+        .expect_err("a permanent store fault must surface");
+
+    assert!(
+        matches!(err, SqlError::Shared { .. }),
+        "the fault must cross the exchange, got {err:?}"
+    );
+    let logged = err.to_string();
+    assert!(logged.contains("disk on fire"), "{logged}");
+    assert!(logged.contains(".rseg"), "{logged}");
+    assert_eq!(err.client_message(), ravel_sql::MSG_UNAVAILABLE);
+}
+
 /// The healthy path resolves exactly once. This is the observable half of
 /// "no retry after emission": nothing re-resolves when nothing vanished.
 #[tokio::test]

@@ -7611,6 +7611,7 @@ fn classify_shared(err: &DataFusionError) -> Option<SqlError> {
                 SqlError::Shared {
                     class: sql.class(),
                     message: sql.client_message(),
+                    detail: sql.to_string(),
                 }
             })
         }
@@ -9688,6 +9689,35 @@ pub(crate) mod tests {
         assert_eq!(recovered.client_message(), want_message);
         assert!(recovered.client_message().contains("20"));
         assert!(recovered.client_message().contains("10"));
+    }
+
+    /// Issue #4174: a storage fault that crosses a `Shared` boundary, once or
+    /// twice, logs the text it would have logged unshared, and a client still
+    /// reads only the fixed message.
+    ///
+    /// FLIP: `#[error("{message}")]` on `SqlError::Shared` (error.rs) fails the
+    /// `Display` assertion with the client message.
+    #[test]
+    fn a_shared_storage_error_keeps_its_cause_for_the_log_only() {
+        const KEY: &str = "t/deadbeefcafef00d/logs/l0/0/writer-7.rseg";
+        const CAUSE: &str = "cache single-flight leader lost; https://s3.internal/prod-telemetry";
+        let inner = SqlError::LogFetch(ravel_query::LogFetchError::Store {
+            key: KEY.to_string(),
+            source: ravel_object_store::StoreError::Transient(CAUSE.to_string()),
+        });
+        let want_log = inner.to_string();
+        assert!(want_log.contains(KEY) && want_log.contains(CAUSE));
+
+        let once = take_sql_error(DataFusionError::Shared(Arc::new(inner.into())))
+            .expect("recovered from one boundary");
+        assert!(matches!(once, SqlError::Shared { .. }), "{once:?}");
+        assert_eq!(once.to_string(), want_log);
+        assert_eq!(once.client_message(), crate::MSG_UNAVAILABLE);
+
+        let twice = take_sql_error(DataFusionError::Shared(Arc::new(once.into())))
+            .expect("recovered from two boundaries");
+        assert_eq!(twice.to_string(), want_log);
+        assert_eq!(twice.client_message(), crate::MSG_UNAVAILABLE);
     }
 
     /// Issue #4655: the class a budget refusal carries across a `Shared`

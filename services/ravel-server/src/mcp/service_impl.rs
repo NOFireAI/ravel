@@ -1303,6 +1303,67 @@ pub(super) mod tests {
         );
     }
 
+    /// A storage fault rebuilt behind a DataFusion `Shared` boundary logs its
+    /// cause once per request, and the HTTP body, the ES|QL body and the MCP
+    /// failure are byte-equal to the ones the same fault gives unshared (issue
+    /// #4174).
+    ///
+    /// FLIP: `self.to_string()` in the `Shared` arm of
+    /// `SqlError::client_message` (ravel-sql) fails the HTTP body assertion with
+    /// the detail.
+    /// FLIP: logging `%message` as the error in `ServiceError::from_sql` fails
+    /// the log assertion.
+    #[tokio::test]
+    async fn a_shared_storage_error_logs_its_cause_and_leaks_none_of_it() {
+        use axum::response::IntoResponse as _;
+        use ravel_sql::SqlError;
+
+        async fn body(error: ServiceError) -> (u16, String) {
+            let response = crate::service::ApiError::from(error).into_response();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body bytes");
+            (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+        }
+
+        let tenant = TenantHash([0xAB; 16]);
+        let unshared = || {
+            SqlError::LogFetch(ravel_query::LogFetchError::Store {
+                key: "t/deadbeefcafef00d/logs/l0/0/writer-7.rseg".to_string(),
+                source: ravel_object_store::StoreError::Transient(
+                    "leader lost; https://s3.internal/prod-telemetry".to_string(),
+                ),
+            })
+        };
+        let planted = unshared().to_string();
+        let shared = || SqlError::Shared {
+            class: unshared().class(),
+            message: unshared().client_message(),
+            detail: planted.clone(),
+        };
+        let want_body = body(ServiceError::from_sql(unshared(), tenant)).await;
+        assert_eq!(want_body.0, 503);
+        assert_no_fragment(&want_body.1, &planted);
+
+        let (error, log) = capture_warn(|| ServiceError::from_sql(shared(), tenant));
+        assert_eq!(body(error).await, want_body);
+        assert_logged_once(&log, &planted, tenant);
+        let mcp = failure(ServiceError::from_sql(shared(), tenant));
+        assert_eq!(mcp.class, FailureClass::Unavailable);
+        assert_eq!(mcp.message, ravel_sql::MSG_UNAVAILABLE);
+
+        #[cfg(feature = "esql")]
+        {
+            let (error, log) = capture_warn(|| {
+                let error = ravel_sql::esql::EsqlError::Execution(shared());
+                ServiceError::from_esql(error, "FROM logs", tenant)
+            });
+            assert_eq!(body(error).await, want_body);
+            assert_logged_once(&log, &planted, tenant);
+        }
+    }
+
     /// The full internal error reaches the server log once, with the tenant
     /// hash, even though the caller is told only the fixed message. The detail
     /// the caller never sees must be present for the operator.

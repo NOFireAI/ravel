@@ -860,6 +860,22 @@ mod tests {
         assert_eq!(plan.counter, None);
     }
 
+    /// A storage fault rebuilt behind a DataFusion `Shared` boundary reaches
+    /// the caller as its fixed message only (issue #4174).
+    ///
+    /// FLIP: `error.to_string()` in [`sql_failure`] fails the message
+    /// assertion with the detail.
+    #[test]
+    fn sql_failure_never_carries_a_shared_errors_detail() {
+        let shared = sql_failure(&SqlError::Shared {
+            class: ErrorClass::Unavailable,
+            message: ravel_sql::MSG_UNAVAILABLE.to_string(),
+            detail: "object store error reading t/deadbeef/logs/l0/0/w.rseg".to_string(),
+        });
+        assert_eq!(shared.class, FailureClass::Unavailable);
+        assert_eq!(shared.message, ravel_sql::MSG_UNAVAILABLE);
+    }
+
     /// The Parquet exemption in [`refuses`] is the one ADR-1374's 2026-11-02
     /// amendment records: the amendment, its marker, both citations it rests
     /// on, and the index row that names it.
