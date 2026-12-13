@@ -1812,9 +1812,9 @@ struct BlockMetrics {
     rowpath_batches: Count,
     /// Relevant segments whose plan phase had to read the whole object rather
     /// than counting survivors from the skip index (#761). Two causes: a
-    /// predicate the skip index cannot decide (a `has_word`/text content arm,
-    /// which only bloom prunes and only at decode; an attribute-equality
-    /// POSTINGS prune; a stream filter), or an object at or below the larger
+    /// predicate the tail sections cannot decide (a `Contains` or other
+    /// non-`has_word` content arm; `has_word` beside such an arm), or an
+    /// object at or below the larger
     /// of the block-range threshold and the projection break-even, which the
     /// fetch reads whole in one GET regardless.
     /// Published once by partition 0, so a report can tell a fully-skip-planned
