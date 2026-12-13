@@ -1026,7 +1026,7 @@ The second risk is size, and it is the one that can kill the step. ADR-5060
 gates the pack at 8% of live bytes with "every layer a format would enable"
 counted (`:173-174`). The census stores a row set as 13-bit offsets up to
 512 rows and as an 8,192-bit bitset above that, uncompressed
-(`crates/ravel-bench/src/token_census.rs:30-35`, `:62-65`). A block of
+(`crates/ravel-bench/src/token_census.rs:31-35`, `:59-61`). A block of
 templated log lines has many words that each occur in most rows; at 1 KiB
 per such word, 100 words is 100 KiB against the block's roughly 112 KB of
 stored bytes (13.68 GB over 122 thousand blocks). So uncompressed row sets
@@ -1109,6 +1109,165 @@ tens to a few thousand terms per prefix, and a dictionary under 300 MB,
 which a cold full scan reads in under 0.2 s. A dictionary over 1 GB (bodies
 that carry ids or numbers as tokens) puts Q19, Q26 and Q27 above 1 s each
 and takes most of S9's margin away.
+
+### 3.2 The cache policy and the hot figure
+
+Hot is 0.97 of cold in this run because nothing a statement reads from a
+data object survives to its next try. The targets' hot figure is 0.67 of
+their cold one. This section says what Ravel's caches would hold, what each
+policy is predicted to give, and what ADR-4991 would have to say.
+
+**What exists, and what the run turned off.**
+
+| cache | flag, default | holds | in this run |
+|---|---|---|---|
+| read cache | `--cache-max-bytes`, 25% of the memory budget (`services/ravel-server/src/config.rs:3671-3675`) | raw stored bytes of a data object, keyed by tenant, content hash, offset and length (`crates/ravel-cache/src/key.rs:113-117`); RAM, or RAM over disk with `--cache-dir` (`services/ravel-server/src/store.rs:69-79`) | off: `0` builds no cache (`store.rs:64`) |
+| decoded cache | `--decoded-cache-max-bytes`, 0 (`config.rs:3855-3859`) | one decoded column of one block (`crates/ravel-logseg/src/decoded_cache.rs:4-7`, key at `:113-118`); RAM only; read and filled by the columnar scan (`crates/ravel-logseg/src/reader.rs:1724-1727`, `:1772-1775`) | off |
+| catalog caches | on by default | HEAD for 30 s (`crates/ravel-catalog/src/config.rs:425`), snapshot parts, commit and compaction records | on |
+
+Three facts about the read cache decide everything below.
+
+- Every logs read goes through it when it exists: a whole object as one
+  entry keyed `(0, object size)` (`crates/ravel-query/src/log_fetcher.rs:4033-4039`),
+  up to the 64 MiB entry cap (`services/ravel-server/src/store.rs:23`); a
+  ranged run under its own extent (`:6617-6619`); and the plan's tail
+  sections (`:7038-7041`, `:6661-6664`).
+- There is no cache of footers, directories or blooms apart from it. So
+  `--cache-max-bytes 0` turns off Ravel's per-object metadata cache together
+  with its data cache. What stays on in this run is the catalog only.
+- A whole-object read admits no per-chunk entries (`:8926-8930`), so a
+  statement that reads an object whole and one that reads ranges of it hold
+  the same bytes twice under different keys. A mix of the 57 statements
+  needs more cache than the 13.7 GB of live bytes.
+
+There is no result cache and no plan cache on the SQL path (a search for
+either name in `crates/` and `services/` finds only metric names and tests).
+
+**What the caches would hold for these statements, on 64 GiB.**
+
+- The tail sections a `has_word` plan reads: 0.45 GB for the tenant. Any
+  setting holds them.
+- The data objects: 13.7 GB once, more with both read shapes. The derived
+  default of 25% of the memory budget is close to that, so the fit would
+  depend on eviction order; 32 GiB in RAM, or a `--cache-dir` on the local
+  NVMe, holds it with room.
+- The decoded `body`: about 85 GB for the tenant, which does not fit. A
+  decoded cache on this box holds at most a third of the bodies while taking
+  memory from the read cache, and it does not save a fetch ("the pages are
+  still fetched", `services/ravel-server/src/config.rs:3852-3854`). It is
+  not a lever for statements that touch most blocks, which is most of this
+  benchmark.
+
+### S10. A metadata cache tier, with ADR-4991 amended
+
+**What changes.** An admission scope for the read cache that admits only
+extents outside BLOCKS (the suffix probe, FOOTER, FIELD_DIR, PAGE_DIR,
+SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS, KEY_IDX) and never a BLOCKS range or
+a whole-object read. Files: a flag in `services/ravel-server/src/config.rs`
+and `services/ravel-server/src/store.rs:63` (`build_cache`); the admission
+points in `crates/ravel-query/src/log_fetcher.rs` (`:7038-7041` and
+`:6661-6664` admit, the whole-object and BLOCKS paths at `:4033-4039` and
+`:6617-6619` do not); the adapter's `start`; the kit's `judge`; and a dated
+amendment to ADR-4991.
+
+**Must ADR-4991 be amended? Yes, and it can be without giving up what the
+leak check is for.**
+
+- Decision 3 is titled "data off, metadata on" and gives as its reason that
+  the published method "kept split metadata and marks and dropped data
+  caches" (docs/adrs/4991-searchbench-on-s3.md:104-108). The flags it fixes
+  are stricter than its title: they drop Ravel's footers, directories and
+  blooms too, because those live in the data-object cache. The amendment
+  states the scope by what is cached, not by a flag value: tail sections
+  yes, BLOCKS bytes no.
+- The leak check's purpose is that a hot figure was not served row data
+  from a cache. Keep exactly that assertion, on the bytes it is about: a hot
+  try whose BLOCKS bytes are more than 10% below its cold try's is a leak.
+- Do not exempt the `plan` phase wholesale. `plan` also carries the
+  whole-object plan fallback
+  (`crates/ravel-query/src/phase_accounting.rs:166-169`), which is row data.
+  Exempting the phase would let a cached whole-object plan read pass as
+  metadata, which is the leak the check exists to catch. The amendment
+  therefore needs the plan-byte attribution ADR-5060 decision 2.1 already
+  authorises (tail-section bytes apart from whole-object plan bytes), and
+  exempts tail-section bytes only, as it exempts `resolve` today.
+- Add the opposite assertion, so the new setting is measured and not
+  assumed: with the metadata scope on, a hot try's tail-section wire bytes
+  are at most 5% of its cold try's. A run where the metadata cache did not
+  work then fails instead of reporting a slow hot figure.
+- Whether S8's packs count as metadata is an owner decision for the same
+  amendment. They are index, not row data, but they are not directories
+  either. The table in 3.1 gives the hot figure both ways: 1.13 s and 0.80 s
+  with packs uncached, 0.91 s and 0.59 s with them cached.
+
+**Statements moved (predicted, hot only).** The plan pass costs 0.36 to
+0.41 s cold and 0.38 s hot today (Q77 hot 0.66 s less Q82 hot 0.28 s). With
+the tails cached, the 0.45 GB transfer and the round trips go and the bloom
+probing stays: `-0.30 s` on the hot try of each class H statement and of
+Q77, Q78, Q79 and Q83 (Q77 0.66 to 0.36, Q01 7.00 to 6.70). After S8, a
+statement answered from a cached pack is the hot floor plus set arithmetic:
+0.40 s for counts and boolean counts, 0.45 s for prefix counts and LIMIT
+shapes, 0.70 to 0.80 s where a column is still read, and the cold figure
+less 0.35 s for a phrase, whose bodies are row data and are still fetched.
+
+**Predicted geomean after it:** cold unchanged. Hot 6.60 s today (from
+7.07 s); 2.43 s after every scan step; 0.91 s after S8; 0.59 s after S9.
+
+**Risk.** No format change. The risk is to the method: a hot column that is
+no longer "everything off" must say what was cached and assert it, or the
+figure cannot be compared with anything.
+
+**Size.** 5 days, plus the amendment.
+
+**Stage 0.** One session on the kept tenant with the server started by
+hand, once with the adapter's flags and once with `--cache-max-bytes` at
+32 GiB. Run Q77, Q01, Q11 and Q81, three tries each after a restart.
+Expected with the cache on: Q77's hot `plan` wire bytes 0 and its hot time
+between 0.33 and 0.40 s, which is what S10 gives every plan-only statement;
+Q01's hot time between 5.3 and 6.0 s, which is S11's prediction. If Q77 hot
+stays above 0.55 s with zero plan bytes, the plan pass is CPU and S10 is
+worth a third of its prediction.
+
+### S11. The data cache on
+
+**What changes.** Only the adapter's `start` flags: `--cache-max-bytes` at
+32 GiB or a `--cache-dir` on the NVMe. It is a different method from the
+published one, which has data caches off
+(docs/adrs/4991-searchbench-on-s3.md:45-46), so it is a second, labelled
+column and never the headline, and the leak check is inverted for that run.
+
+**Statements moved (predicted, hot only, today's code).** A repeat of a
+statement finds every plan and scan read in the cache, so the fetch goes and
+the matching stays.
+
+| class | arithmetic | hot today s | predicted hot s |
+|---|---|---|---|
+| H | `0.28 + 0.10 + 8.72 * S / 15` | Q05 3.13, Q01 7.00, Q08 9.46 | 1.42, 5.71, 7.90 |
+| F with a plan pass | hot floor + bloom probing | 0.66 to 0.85 | 0.38 |
+| W, LIMIT only | the plan reads 12.9 GB from memory, taken as 1.5 s | 7.65 to 7.77 | 1.5 |
+| W with a scan | `1.5 + 8.72 * S / 15` | Q31 12.54; Q73 20.14 | 5.87; 13.45 |
+| R, U | CPU-bound already | 11.8 to 53.1 | unchanged |
+
+With a read cache present the scan also changes shape: objects are striped
+across partitions (`crates/ravel-sql/src/logs_scan/mod.rs:2612-2617`), so a
+hot try does not run the plan its cold try ran. That may help class H
+beyond the table; it was not modelled.
+
+**Predicted geomean after it:** cold unchanged; hot 4.84 s today. After S8,
+S9 and S10 it adds little: 0.59 s to 0.52 s.
+
+**Why it does not reach 0.89 s.** The data cache removes bytes. Class H is
+within a factor of 1.2 to 1.35 of its matching CPU and class R is CPU
+already, so 43 of the 57 statements keep most of their time. The hot target
+needs the statements to stop matching bodies (S8, S9), and then needs the
+hot try not to re-read what planned it (S10).
+
+**Risk.** The method, as above. Memory: 32 GiB of cache beside the decode
+working set on a 64 GiB box.
+
+**Size.** No code. One query round.
+
+**Stage 0.** The same session as S10's.
 
 ## 4. Recommended first epics
 
