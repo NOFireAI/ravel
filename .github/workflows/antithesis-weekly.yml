@@ -90,6 +90,27 @@ jobs:
     env:
       WORKLOAD: antithesis/ingest-durability
     steps:
+      # Before the build, which is what the 180-minute timeout is for: an unset
+      # secret or variable fails the job in seconds.
+      - name: Check the launch secrets and variables are set
+        env:
+          ANTITHESIS_API_KEY: ${{ secrets.ANTITHESIS_API_KEY }}
+          ANTITHESIS_GITHUB_TOKEN: ${{ secrets.ANTITHESIS_GITHUB_TOKEN }}
+          ANTITHESIS_REGISTRY_KEY: ${{ secrets.ANTITHESIS_REGISTRY_KEY }}
+          ANTITHESIS_TENANT: ${{ vars.ANTITHESIS_TENANT }}
+          ANTITHESIS_REPOSITORY: ${{ vars.ANTITHESIS_REPOSITORY }}
+        run: |
+          missing=""
+          [ -n "$ANTITHESIS_API_KEY" ] || missing="$missing secrets.ANTITHESIS_API_KEY"
+          [ -n "$ANTITHESIS_GITHUB_TOKEN" ] || missing="$missing secrets.ANTITHESIS_GITHUB_TOKEN"
+          [ -n "$ANTITHESIS_REGISTRY_KEY" ] || missing="$missing secrets.ANTITHESIS_REGISTRY_KEY"
+          [ -n "$ANTITHESIS_TENANT" ] || missing="$missing vars.ANTITHESIS_TENANT"
+          [ -n "$ANTITHESIS_REPOSITORY" ] || missing="$missing vars.ANTITHESIS_REPOSITORY"
+          if [ -n "$missing" ]; then
+            echo "not set in the repository settings:$missing" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
