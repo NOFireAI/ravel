@@ -58,7 +58,7 @@ use crate::config::EngineConfigError;
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, ReadCache, bound_runs, gate_not_run};
 use crate::key_index_route::{KeySet, KeySetError, LeafRangeReader, LeafReadError};
-use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, QueryPhase};
+use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, PlanWireSplit, QueryPhase};
 use crate::reserved_bytes::attach_reservation;
 use crate::span_fetcher::{KeyIndexPruning, key_idx_frame_decompressed_len};
 use bytes::Bytes;
@@ -86,7 +86,9 @@ use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{Etag, GetOutcome, GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::catalog::v1::SnapshotKeyIndexLeafRef;
 use ravel_types::TenantHash;
-use ravel_types::accounting::{AccessIntent, AccountedOp, QueryAccounting};
+use ravel_types::accounting::{
+    AccessIntent, AccountedOp, QueryAccounting, QueryAccountingSnapshot,
+};
 use ravel_types::logstream::canonical_attr_bytes;
 use tracing::Instrument;
 
@@ -2532,12 +2534,13 @@ impl LogSegmentFetcher {
     ) -> Result<SegmentPlan, LogFetchError> {
         self.plan_segment_primed(seg_ref, tenant_hash, query, None, caller_accounting)
             .await
+            .map(|(plan, _)| plan)
     }
 
     /// [`plan_segment`](Self::plan_segment), replaying `primed`'s footer probe
     /// instead of issuing it: the route a keyed plan hands an object it could
     /// not prune with KEY_IDX, so that object is read exactly as it is with no
-    /// key.
+    /// key. Also returns the plan's wire bytes split by what they read.
     async fn plan_segment_primed(
         &self,
         seg_ref: &SegmentRef,
@@ -2545,10 +2548,13 @@ impl LogSegmentFetcher {
         query: &LogQuery,
         primed: Option<&PrimedProbe>,
         caller_accounting: &QueryAccounting,
-    ) -> Result<SegmentPlan, LogFetchError> {
+    ) -> Result<(SegmentPlan, PlanWireSplit), LogFetchError> {
         let phase = PhaseAccounting::new();
         phase.set_access_intent(caller_accounting.access_intent());
         let accounting = phase.plan();
+        // The ranged reads' stats, for the wire split; `None` after a
+        // whole-object read or no read at all.
+        let mut reads: Option<BlockRangeStats> = None;
         let result = async {
             // Fast path (#693): a query with no block-level predicate whose ts
             // window fully CONTAINS the segment's span prunes nothing -- every block
@@ -2580,9 +2586,10 @@ impl LogSegmentFetcher {
                 && query.ts_min_ns <= seg_ref.min_event_ts_ns
                 && seg_ref.max_event_ts_ns <= query.ts_max_ns
             {
-                let (indices, dirs, stats, footer) = self
+                let (indices, dirs, stats, footer, fetch) = self
                     .plan_segment_fast(seg_ref, tenant_hash, primed, accounting)
                     .await?;
+                reads = Some(fetch);
                 // Footer-carrying branch: no block byte is read here, so the
                 // touch is the scan that follows a nonzero survivor count.
                 // No whole-object bytes to carry either: this branch reads
@@ -2650,6 +2657,7 @@ impl LogSegmentFetcher {
                 // this plan phase. A nonzero value here is the extra request a
                 // too-small derivation costs.
                 self.record_probe_misses(&fetch_span, &stats, ProbePhase::Plan);
+                reads = Some(stats);
                 accounting.add_decompressed_bytes(dirs.open_decompressed_bytes());
 
                 let refs: Vec<&Predicate> = query.prune.iter().collect();
@@ -2716,7 +2724,7 @@ impl LogSegmentFetcher {
             // pay a second wire GET for them -- the amplification #761 could not
             // remove from this plan read no longer forces a second one at scan time.
             let all = ColumnSelection::all();
-            let Some((bytes, blocks_read)) = self
+            let Some((bytes, blocks_read, fetch)) = self
                 .tenant_bytes_with_footer(
                     seg_ref,
                     tenant_hash,
@@ -2735,6 +2743,7 @@ impl LogSegmentFetcher {
             else {
                 return Ok(None);
             };
+            reads = fetch;
             let key = &seg_ref.data_object_key;
             let span = decode_span();
             // ADR-2414 decision A1: capture the directories this open decoded
@@ -2789,7 +2798,12 @@ impl LogSegmentFetcher {
         let result = self
             .settle_version_refusal(seg_ref, QueryPhase::Plan, accounting, result)
             .await;
-        caller_accounting.merge_snapshot(&phase.snapshot().pooled());
+        let snapshot = phase.snapshot();
+        caller_accounting.merge_snapshot(&snapshot.pooled());
+        let wire = match &reads {
+            Some(stats) => stats.plan_wire_split(&snapshot.plan),
+            None => BlockRangeStats::whole_object_plan_split(&snapshot.plan),
+        };
         // ADR-0996 decision 3: record this data object as touched, once, at the
         // plan-then-stripe designated-recorder point. `plan_segment` runs once
         // per segment -- `ravel_sql::logs_scan` awaits the shared plan pass
@@ -2840,9 +2854,10 @@ impl LogSegmentFetcher {
             caller_accounting.add_segments_opened(1);
         }
         result.map(|opt| {
-            opt.map(|(indices, dirs, stats, footer, _, carried)| {
+            let plan = opt.map(|(indices, dirs, stats, footer, _, carried)| {
                 (indices, dirs, stats, footer, carried)
-            })
+            });
+            (plan, wire)
         })
     }
 
@@ -2933,11 +2948,13 @@ impl LogSegmentFetcher {
         plan_accounting: &QueryAccounting,
         key_index_accounting: &QueryAccounting,
     ) -> Result<KeyedSegmentPlan, LogFetchError> {
-        let unkeyed = |primed: Option<PrimedProbe>| async move {
+        // `probed` is the split of the footer probe `primed` replays, which
+        // this call already read and charged.
+        let unkeyed = |primed: Option<PrimedProbe>, probed: PlanWireSplit| async move {
             let mut bare = query.clone();
             bare.key_equals.clear();
             bare.key_in = None;
-            let plan = self
+            let (plan, wire) = self
                 .plan_segment_primed(
                     seg_ref,
                     tenant_hash,
@@ -2951,6 +2968,7 @@ impl LogSegmentFetcher {
                 key_blocks: None,
                 key_index: KeyIndexPruning::default(),
                 sections: None,
+                plan_wire: probed.saturating_add(&wire),
             })
         };
         let keys = match known {
@@ -2968,7 +2986,7 @@ impl LogSegmentFetcher {
             || seg_ref.min_event_ts_ns > seg_ref.max_event_ts_ns
             || !Self::ts_range_relevant(seg_ref, query.ts_min_ns, query.ts_max_ns)
         {
-            return unkeyed(None).await;
+            return unkeyed(None, PlanWireSplit::default()).await;
         }
         let phase = PhaseAccounting::new();
         phase.set_access_intent(plan_accounting.access_intent());
@@ -3001,7 +3019,10 @@ impl LogSegmentFetcher {
         key_index_accounting.merge_snapshot(snapshot.phase(QueryPhase::KeyIndex));
         let (fetch, planned) = match result? {
             // The unkeyed route reports the probe's reads on its own span.
-            KeyedPlanRead::Unkeyed { primed } => return unkeyed(Some(primed)).await,
+            KeyedPlanRead::Unkeyed { primed } => {
+                let probed = BlockRangeStats::default().plan_wire_split(&snapshot.plan);
+                return unkeyed(Some(primed), probed).await;
+            }
             KeyedPlanRead::Absent { fetch } => (fetch, None),
             KeyedPlanRead::Planned {
                 footer,
@@ -3024,6 +3045,7 @@ impl LogSegmentFetcher {
         fetch_span.record("s3_requests", requests);
         fetch_span.record("s3_bytes", fetch.block_bytes_fetched);
         self.record_probe_misses(&fetch_span, &fetch, ProbePhase::Plan);
+        let plan_wire = fetch.plan_wire_split(&snapshot.plan);
         let Some((footer, dirs, survivors, stats, set, sections)) = planned else {
             return Ok(KeyedSegmentPlan {
                 plan: None,
@@ -3033,6 +3055,7 @@ impl LogSegmentFetcher {
                     blocks_pruned: 0,
                 },
                 sections: None,
+                plan_wire,
             });
         };
         // ADR-5009 decision 1: the reader's own survivors, restricted by no
@@ -3046,6 +3069,7 @@ impl LogSegmentFetcher {
                 key_blocks: None,
                 key_index: KeyIndexPruning::default(),
                 sections: sections.map(|boxed| *boxed),
+                plan_wire,
             });
         };
         let kept: Vec<usize> = survivors
@@ -3066,6 +3090,7 @@ impl LogSegmentFetcher {
             key_blocks: Some(kept),
             key_index,
             sections: None,
+            plan_wire,
         })
     }
 
@@ -3252,6 +3277,7 @@ impl LogSegmentFetcher {
             Arc<SegmentDirectories>,
             ScanStats,
             footer::LogFooter,
+            BlockRangeStats,
         ),
         LogFetchError,
     > {
@@ -3311,7 +3337,7 @@ impl LogSegmentFetcher {
         // Every block survives (the fast path's containment check proved it),
         // so the raw whole-object block index equals the ordinal position.
         let raw_indices: Vec<usize> = (0..n).collect();
-        Ok((raw_indices, dirs, plan_stats, footer))
+        Ok((raw_indices, dirs, plan_stats, footer, stats))
     }
 
     /// Report this segment's exact per-block record counts and per-numeric-column
@@ -3658,7 +3684,7 @@ impl LogSegmentFetcher {
                 query,
                 resolved: &resolved,
             });
-        let Some((bytes, _blocks_read)) = self
+        let Some((bytes, _blocks_read, _)) = self
             .tenant_bytes_with_footer(
                 seg_ref,
                 tenant_hash,
@@ -3757,21 +3783,23 @@ impl LogSegmentFetcher {
         phase: ProbePhase,
         accounting: &QueryAccounting,
     ) -> Result<Option<(LogObjectBytes, Option<u64>)>, LogFetchError> {
-        self.tenant_bytes_with_footer(
-            seg_ref,
-            tenant_hash,
-            query,
-            columns,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            phase,
-            accounting,
-        )
-        .await
+        Ok(self
+            .tenant_bytes_with_footer(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                phase,
+                accounting,
+            )
+            .await?
+            .map(|(bytes, blocks_read, _)| (bytes, blocks_read)))
     }
 
     /// [`tenant_bytes`](Self::tenant_bytes), optionally carrying a plan-phase
@@ -3842,7 +3870,7 @@ impl LogSegmentFetcher {
         primed: Option<&PrimedProbe>,
         phase: ProbePhase,
         accounting: &QueryAccounting,
-    ) -> Result<Option<(LogObjectBytes, Option<u64>)>, LogFetchError> {
+    ) -> Result<Option<(LogObjectBytes, Option<u64>, Option<BlockRangeStats>)>, LogFetchError> {
         if !Self::ts_range_relevant(seg_ref, query.ts_min_ns, query.ts_max_ns) {
             return Ok(None);
         }
@@ -3861,7 +3889,7 @@ impl LogSegmentFetcher {
                 });
             }
             accounting.add_bytes_reused(carried.bytes.len() as u64);
-            return Ok(Some((carried.bytes, None)));
+            return Ok(Some((carried.bytes, None, None)));
         }
 
         // #913: which phase this read's metadata GETs and its BLOCKS-section
@@ -3937,7 +3965,7 @@ impl LogSegmentFetcher {
             } else {
                 Some(stats.candidate_blocks)
             };
-            return Ok(Some((bytes, blocks_read)));
+            return Ok(Some((bytes, blocks_read, Some(stats))));
         }
 
         // Whole-object (below-threshold) read: the entire object is in the buffer,
@@ -3945,6 +3973,7 @@ impl LogSegmentFetcher {
         Ok(Some((
             self.whole_object_bytes(seg_ref, tenant_hash, phases.blocks, accounting)
                 .await?,
+            None,
             None,
         )))
     }
@@ -4926,6 +4955,65 @@ pub struct BlockRangeStats {
     /// one per section: the missed tail sections are adjacent in the object and
     /// are fetched as one coalesced range.
     pub probe_misses: u64,
+    /// Live GETs that read block data: the GETs behind
+    /// [`block_bytes_fetched`](Self::block_bytes_fetched), a whole-object or
+    /// covering GET included.
+    pub data_gets: u64,
+    /// Bytes of live BLOCKS-range GETs that no wanted block or page range
+    /// asked for: the gaps coalescing bridged (issue #5064). Counted inside
+    /// [`block_bytes_fetched`](Self::block_bytes_fetched) too.
+    pub block_bridged_bytes: u64,
+    /// Bytes of live tail-section GETs that no wanted section asked for: the
+    /// gaps coalescing bridged between sections (issue #5064).
+    pub tail_bridged_bytes: u64,
+    /// Live GETs that carried any bridged byte.
+    pub bridged_gets: u64,
+}
+
+impl BlockRangeStats {
+    /// The [`PlanWireSplit`] of a plan read whose GETs `plan` counts and whose
+    /// fetches these stats describe (issue #5064): whole-object bytes are the
+    /// block-data bytes less their bridged gaps, bridged bytes are both kinds
+    /// of gap, and tail-section bytes are the rest of `plan`'s GET bytes,
+    /// which are the probe, footer chase and section reads.
+    #[must_use]
+    pub fn plan_wire_split(&self, plan: &QueryAccountingSnapshot) -> PlanWireSplit {
+        let total = plan.s3_bytes(AccountedOp::Get);
+        let gets = plan.s3_requests(AccountedOp::Get);
+        let whole = self
+            .block_bytes_fetched
+            .saturating_sub(self.block_bridged_bytes);
+        let bridged = self
+            .block_bridged_bytes
+            .saturating_add(self.tail_bridged_bytes);
+        PlanWireSplit {
+            tail_section_bytes: total.saturating_sub(whole).saturating_sub(bridged),
+            tail_section_gets: gets.saturating_sub(self.data_gets),
+            whole_object_bytes: whole,
+            whole_object_gets: self.data_gets,
+            bridged_bytes: bridged,
+            bridged_gets: self.bridged_gets,
+        }
+    }
+
+    /// Count `gap` bridged bytes of one live tail-section GET.
+    fn add_tail_bridged(&mut self, gap: u64) {
+        if gap > 0 {
+            self.tail_bridged_bytes = self.tail_bridged_bytes.saturating_add(gap);
+            self.bridged_gets += 1;
+        }
+    }
+
+    /// The [`PlanWireSplit`] of a plan read that was one whole-object read
+    /// with no tail-section GET: every GET `plan` counts is whole-object.
+    #[must_use]
+    pub fn whole_object_plan_split(plan: &QueryAccountingSnapshot) -> PlanWireSplit {
+        PlanWireSplit {
+            whole_object_bytes: plan.s3_bytes(AccountedOp::Get),
+            whole_object_gets: plan.s3_requests(AccountedOp::Get),
+            ..PlanWireSplit::default()
+        }
+    }
 }
 
 /// The query phase a tail-section probe miss is charged to (#883).
@@ -5487,11 +5575,17 @@ pub struct KeyedSegmentPlan {
     pub key_blocks: Option<Vec<usize>>,
     /// What the probe pruned.
     pub key_index: KeyIndexPruning,
-    /// The tail bytes a `has_word`-only plan read (ADR-5009 decision 1), not
-    /// yet reserved: a caller that keeps them for the scan of this segment
-    /// reserves them with [`LogSegmentFetcher::reserve_carried_sections`].
-    /// `None` on every other route.
+    /// The tail bytes a tail-section plan with no key restriction read
+    /// (ADR-5009 decision 1), not yet reserved: a caller that keeps them for
+    /// the scan of this segment reserves them with
+    /// [`LogSegmentFetcher::reserve_carried_sections`]. `None` on every other
+    /// route.
     pub sections: Option<PlanSections>,
+    /// This plan's wire bytes split by what they read (issue #5064). The
+    /// same GETs are on the plan accounting handle the call was given; the
+    /// caller adds the split to its [`PhaseAccounting`] with
+    /// [`PhaseAccounting::add_plan_wire`].
+    pub plan_wire: PlanWireSplit,
 }
 
 /// The object regions a `has_word`-only plan read already holds (ADR-5009
@@ -5572,8 +5666,10 @@ pub(crate) enum PlanKeys<'a> {
     Probe,
     /// A tier-2 `Blocks` answer: no KEY_IDX byte is read.
     Known(&'a [u32]),
-    /// No key restriction: a `has_word`-only query (ADR-5009 decision 1),
-    /// planned from the directories and BLOOM, whose tail bytes are carried.
+    /// No key restriction: a tail-decided query with no KEY_IDX arm
+    /// ([`LogQuery::plan_from_tail_sections`], ADR-5009 decision 1), planned
+    /// from the directories and the filter sections its arms need, whose tail
+    /// bytes are carried.
     Unrestricted,
 }
 
@@ -5590,9 +5686,10 @@ pub(crate) enum KeyedPlanRead {
         survivors: Vec<usize>,
         stats: ScanStats,
         fetch: BlockRangeStats,
-        /// `None` under [`PlanKeys::Unrestricted`].
+        /// `None` under [`PlanKeys::Unrestricted`], and for a tail-decided
+        /// query whose KEY_IDX probe pruned nothing.
         key_blocks: Option<Vec<u32>>,
-        /// The tail regions to carry, under [`PlanKeys::Unrestricted`] only.
+        /// The tail regions to carry, exactly when `key_blocks` is `None`.
         sections: Option<Box<PlanSections>>,
     },
     /// The probe pruned nothing (no KEY_IDX section, every arm declined, or
@@ -7063,6 +7160,11 @@ impl BlockRangeFetcher {
                 .await?;
             if live {
                 stats.metadata_gets += 1;
+                stats.add_tail_bridged(bridged_in_run(
+                    run.abs_start,
+                    run.len,
+                    missing.iter().map(|e| (e.abs_start, e.abs_end())),
+                ));
             }
             resident.push((run.abs_start, bytes));
         }
@@ -8076,6 +8178,7 @@ impl BlockRangeFetcher {
             stats.probe_gets = 1;
             stats.whole_object = true;
             stats.block_bytes_fetched = got.data.len() as u64;
+            stats.data_gets = 1;
             return Ok((got.data.into(), stats));
         }
 
@@ -8113,6 +8216,7 @@ impl BlockRangeFetcher {
                 stats.probe_gets = 1;
                 stats.block_range_gets = live_gets.saturating_sub(1);
                 stats.block_bytes_fetched = live_bytes;
+                stats.data_gets = live_gets;
             }
             stats.whole_object = true;
             return Ok((bytes, stats));
@@ -8407,6 +8511,7 @@ impl BlockRangeFetcher {
             if live_gets > 0 {
                 stats.block_range_gets = live_gets;
                 stats.block_bytes_fetched = live_bytes;
+                stats.data_gets = live_gets;
             }
             stats.whole_object = true;
             // Still admit per-block cache entries so a later partition's fetch of
@@ -8983,6 +9088,7 @@ impl BlockRangeFetcher {
         if live_gets > 0 {
             stats.block_range_gets = live_gets;
             stats.block_bytes_fetched = live_bytes;
+            stats.data_gets = live_gets;
         }
         stats.whole_object = true;
         // No per-block cache admission from the whole object here, unlike
@@ -9292,8 +9398,18 @@ impl BlockRangeFetcher {
             match served {
                 ReadOutcome::Fetched => {
                     stats.block_range_gets += 1;
+                    stats.data_gets += 1;
                     stats.block_bytes_fetched =
                         stats.block_bytes_fetched.saturating_add(bytes.len() as u64);
+                    let gap = bridged_in_run(
+                        start,
+                        bytes.len() as u64,
+                        wanted.iter().map(|w| (w.abs_start, w.abs_end())),
+                    );
+                    if gap > 0 {
+                        stats.block_bridged_bytes = stats.block_bridged_bytes.saturating_add(gap);
+                        stats.bridged_gets += 1;
+                    }
                 }
                 ReadOutcome::Hit => stats.block_cache_hits += 1,
                 // No GET by this call and a query-accounting miss: neither.
@@ -9346,6 +9462,11 @@ impl BlockRangeFetcher {
                 .await?;
             if live {
                 stats.metadata_gets += 1;
+                stats.add_tail_bridged(bridged_in_run(
+                    run.abs_start,
+                    run.len,
+                    missing.iter().map(|e| (e.abs_start, e.abs_end())),
+                ));
             }
         }
         Ok(())
@@ -9720,10 +9841,24 @@ impl BlockRangeFetcher {
         }))
         .await;
         self.hold_placement(asm, placed);
-        for outcome in outcomes {
+        for (extent, outcome) in runs.iter().zip(outcomes) {
             let run = outcome?;
             stats.block_range_gets += run.gets;
+            stats.data_gets += run.gets;
             stats.block_bytes_fetched = stats.block_bytes_fetched.saturating_add(run.bytes);
+            // Only a GET of the whole run spans its gaps; a follower's
+            // per-block GETs bridge nothing.
+            if run.gets == 1 && run.bytes == extent.len {
+                let gap = bridged_in_run(
+                    extent.abs_start,
+                    extent.len,
+                    missing.iter().map(|e| (e.abs_start, e.abs_end())),
+                );
+                if gap > 0 {
+                    stats.block_bridged_bytes = stats.block_bridged_bytes.saturating_add(gap);
+                    stats.bridged_gets += 1;
+                }
+            }
             for (start, bytes) in run.blocks {
                 asm.place(key, start, bytes)?;
             }
@@ -10226,6 +10361,28 @@ fn chunk_run_cap(level: &SegmentLevel) -> usize {
         SegmentLevel::L0 => MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT,
         SegmentLevel::L1 { .. } => usize::MAX,
     }
+}
+
+/// The bytes of the run `[start, start + len)` that no `wanted` range covers:
+/// the gaps one coalesced GET bridged (issue #5064). Overlapping wanted
+/// ranges are counted once.
+fn bridged_in_run(start: u64, len: u64, wanted: impl Iterator<Item = (u64, u64)>) -> u64 {
+    let end = start.saturating_add(len);
+    let mut inside: Vec<(u64, u64)> = wanted
+        .map(|(s, e)| (s.max(start), e.min(end)))
+        .filter(|(s, e)| s < e)
+        .collect();
+    inside.sort_unstable();
+    let mut covered = 0u64;
+    let mut reach = start;
+    for (s, e) in inside {
+        let s = s.max(reach);
+        if e > s {
+            covered += e - s;
+            reach = e;
+        }
+    }
+    len.saturating_sub(covered)
 }
 
 /// [`coalesce_extents`] over plain byte extents: the same rule (sort by start,
