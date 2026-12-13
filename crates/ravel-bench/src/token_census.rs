@@ -1357,7 +1357,10 @@ mod tests {
         assert_eq!(empty.layers.counts, 0);
         assert_eq!(single(&empty, 0), (0, 0));
         let f = figures(&empty, 0, &[0.0], &[0.0], &[0.0], Some(&[0.0]));
-        assert!(!complete(&f, true), "no live bytes leaves every share missing");
+        assert!(
+            !complete(&f, true),
+            "no live bytes leaves every share missing"
+        );
         assert_eq!(figure(&f, "base_index_share"), None);
         assert_eq!(figure(&f, "build_cpu_us_per_row"), None);
 
@@ -1666,6 +1669,9 @@ mod tests {
         let json = serde_json::to_value(&f[f.len() - 2]).unwrap();
         assert_eq!(json["noisy"], serde_json::Value::Bool(true));
         assert_eq!(json["value"].as_f64(), Some(-125000.0));
+        let json = serde_json::to_value(&f[f.len() - 1]).unwrap();
+        assert_eq!(json["noisy"], serde_json::Value::Bool(true));
+        assert!(json["value"].is_null(), "{json}");
         // Zero is a cost, not noise.
         let f = figures(&c, 10_000, &[1.0], &[1.0], &[1.0], Some(&[1.0]));
         assert!(f.iter().all(|x| !x.noisy));

@@ -10,7 +10,7 @@
 
 use std::process::Command;
 
-use ravel_bench::token_census::FIGURES;
+use ravel_bench::token_census::{self, FIGURES};
 
 const CPU_PER_ROW: [&str; 3] = [
     "build_cpu_us_per_row_incl_tokenize",
@@ -116,6 +116,7 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report written"))
             .expect("report is JSON");
     assert_eq!(report["complete"], serde_json::Value::Bool(true));
+    assert_eq!(report["row_sets"], serde_json::Value::Bool(true));
     assert_eq!(report["refused"], serde_json::Value::Null);
     let s = &report["stamp"];
     assert_eq!(
@@ -163,5 +164,47 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         }
     }
     assert_eq!(report["decision"].as_str(), Some(verdict));
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[test]
+fn row_sets_off_leaves_out_their_figures_and_still_decides() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_cli_off_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args([
+            "--fixture",
+            "--decide",
+            "--repeat",
+            "3",
+            "--row-sets",
+            "false",
+        ])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    let names: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("figure "))
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(names, token_census::figure_names(false), "{stdout}");
+    assert!(!stdout.contains("row_set_"), "{stdout}");
+    assert!(
+        stdout.contains("\nfigure base_index_bytes 359\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\ndecide STOP base_index_share=0.147433 "),
+        "{stdout}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report written"))
+            .expect("report is JSON");
+    assert_eq!(report["row_sets"], serde_json::Value::Bool(false));
+    assert_eq!(report["complete"], serde_json::Value::Bool(true));
     let _ = std::fs::remove_file(&out_path);
 }
