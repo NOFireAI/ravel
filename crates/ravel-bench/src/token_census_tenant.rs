@@ -201,8 +201,8 @@ pub struct FixtureLayout {
 /// - a provisioning record at 1 shard, resharded to 2 from hour 1;
 /// - hour 0, shard 0: the two objects of [`fixture_objects`] as L0;
 /// - hour 1, shard 0: two L0 objects and a compaction record over both whose
-///   one L1 part holds their rows;
-/// - hour 1, shard 1: one L0 object;
+///   one L1 part holds their rows, all with event times before the epoch;
+/// - hour 1, shard 1: one L0 object with event times in 2191;
 /// - one pending erasure request;
 ///
 /// then folds at [`FIXTURE_NOW_NS`], which seals hour 0 only.
@@ -236,10 +236,13 @@ pub async fn publish_fixture(
         served.push(obj);
     }
 
-    let hour1 = NS_PER_HOUR + 1_000;
+    // Hour 1's event times lie outside [0, now]: the compacted rows before
+    // the epoch, the shard-1 rows in 2191.
+    let before_epoch = -NS_PER_HOUR;
+    let far_future = 7_000_000_000 * 1_000_000_000;
     let inputs: [&[&str]; 2] = [&["warn cache miss", "cache hit"], &["warn cache evict"]];
     let mut records = Vec::new();
-    let mut ts = hour1;
+    let mut ts = before_epoch;
     for (i, bodies) in inputs.iter().enumerate() {
         let seq = i as u64 + 3;
         let bytes = rlog_object(bodies, ts, seq)?;
@@ -249,12 +252,13 @@ pub async fn publish_fixture(
         superseded.push(obj);
     }
     let merged: Vec<&str> = inputs.iter().flat_map(|b| b.iter().copied()).collect();
-    let part_bytes = rlog_object(&merged, hour1, 100)?;
-    served.push(put_compaction(s, tenant, &records, hour1, merged.len() as u64, part_bytes).await?);
+    let part_bytes = rlog_object(&merged, before_epoch, 100)?;
+    let rows = merged.len() as u64;
+    served.push(put_compaction(s, tenant, &records, before_epoch, rows, part_bytes).await?);
 
     let shard1: &[&str] = &["shard one error", "timeout"];
-    let bytes = rlog_object(shard1, hour1 + 10_000, 5)?;
-    let (_, obj) = put_l0(s, tenant, 1, 1, 5, hour1 + 10_000, 2, bytes).await?;
+    let bytes = rlog_object(shard1, far_future, 5)?;
+    let (_, obj) = put_l0(s, tenant, 1, 1, 5, far_future, 2, bytes).await?;
     served.push(obj);
 
     put_erasure_request(s, tenant).await?;

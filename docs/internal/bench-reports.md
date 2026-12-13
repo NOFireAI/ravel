@@ -799,13 +799,24 @@ listed four "findings outside the experiments"; this list corrects them.
 Issue #5062 (ADR-5060 decision 1). It measures what an exact token index over
 log bodies would cost for one tenant before any index format exists. It is
 report-only: no production path calls it, it writes nothing to the tenant's
-store (`--fixture` publishes its two objects to an in-memory store of its own),
-and the index it builds exists only in memory. Issue #5071 runs it against real
-tenants.
+store (`--fixture` publishes and folds its fixture tenant in an in-memory store
+of its own), and the index it builds exists only in memory. Issue #5071 runs it
+against real tenants.
 
-The binary resolves the tenant's logs snapshot through ravel-catalog over
-`[0, now]`, so it reads only the objects the snapshot serves and never a
-superseded L0 object, GETs each object whole, and decodes the body column of
+The binary resolves the tenant's logs snapshot through ravel-catalog with
+provisioning enforcement on, as the server and the CLI fold build their
+catalog, so the tenant's shard-generation history decides which shards each
+hour scans; without it a resolve scans one implicit generation and drops every
+shard past it. A tenant with a provisioning record needs no `--shard-count`, and
+one that disagrees with the record's current generation is refused; a tenant
+with no record is refused unless `--shard-count` names its count. The resolve
+covers every event time (`i64::MIN` to `i64::MAX`), so no segment is left out
+for its event times; the ingest hours listed run from hour 0 to the hour of
+now plus the catalog's clock skew allowance (`Catalog::window_hour_bounds`), so
+an object whose ingest hour is later than that is not read. It reads only the objects the snapshot
+serves and never a superseded L0 object
+(`token_census_tenant::fixture_serves_shard_one_and_the_part_and_no_superseded_l0`),
+GETs each object whole, and decodes the body column of
 every block (with `ts` and `stream_ref`, which every scan decodes) and no other
 column. From the bodies it builds one index shared by every object
 (`crates/ravel-bench/src/token_census.rs`), with one global block numbering
@@ -835,8 +846,36 @@ Invalid UTF-8 bodies yield no token, as in `ravel_codec::tokenizer`.
 
 ### Figures
 
-One stamp line (git HEAD, `uname -m`, nproc, total memory, tenant hash, object
-count, live bytes), then one `figure <name> <value>` line per figure:
+One stamp line, then one `figure <name> <value>` line per figure. The stamp
+carries git HEAD, `uname -m`, nproc, total memory and the tenant hash, and the
+state the run measured:
+
+- `shard_count`: the largest shard count of any generation the resolve
+  scanned under; `shard_generations`, how many generations it held; and
+  `shard_source`, `record` or `flag` (`--shard-count`, for a tenant with no
+  provisioning record).
+- `watermark_hour`: HEAD's fold watermark, read after the resolve, or `none`
+  when the tenant's logs were never folded. Hours at or below it were served
+  from folded parts, later hours from a listing.
+- `pending_erasure`: the pending erasure requests the snapshot carries. The
+  census does not apply them, so its rows, terms and bytes include rows a
+  pending request would filter from a query.
+- `objects`, `objects_l0`, `objects_l1`: served objects, by level.
+- `live_bytes`: the served objects' summed sizes.
+
+The JSON report's `stamp` holds the same fields. The fixture tenant
+(`token_census_tenant::publish_fixture`) is resharded from 1 shard to 2 at
+hour 1; it holds two L0 objects in hour 0, folded; in hour 1, a compaction of
+two L0 objects into one L1 part on shard 0, with event times before the epoch,
+and one L0 object on shard 1 with event times in 2191; and one pending erasure
+request that matches nothing. A resolve over `[0, now]` would serve neither of
+hour 1's live objects. On the fixture the stamp
+reads `shard_count=2 shard_generations=2 shard_source=record watermark_hour=0
+pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2435`
+(`token_census_cli`); the two L0 objects the fixture's compaction supersedes
+(1,107 bytes) are not counted.
+
+The figures:
 
 - `live_bytes`, `rows`, `blocks`: the served objects' summed sizes from the
   snapshot, and the rows and blocks decoded.
@@ -850,25 +889,38 @@ count, live bytes), then one `figure <name> <value>` line per figure:
   (term, block) pairs.
 - `peak_tracked_bytes`: the most bytes the builder's own structures held at
   once, from their capacities. It is an accounting, not the process RSS.
-- `decode_cpu_s_median`, `index_cpu_s_median`, `build_cpu_us_per_row`: process
-  CPU time of a decode pass with indexing off and of the same decode with
-  indexing on plus the encode of every layer, each the median over `--repeat`
-  passes (default 5), and the difference of the medians per row. The CPU
-  clock is read around each object's decode and index work and around the
-  encode, never around a GET. The index pass tokenizes; the decode pass does
-  not, so the tokenizer's CPU is inside `build_cpu_us_per_row`.
+- `decode_cpu_s_median`, `tokenize_cpu_s_median`, `index_cpu_s_median`:
+  process CPU time of three passes over the same bytes, each the median over
+  `--repeat` passes (default 5): decode only; decode plus the tokenizer over
+  every body with the index structures off; and decode with indexing on plus
+  the encode of every layer. The CPU clock is read around each object's work
+  in each pass and around the encode, never around a GET, and the order of the
+  three passes rotates per repeat.
+- `build_cpu_us_per_row_incl_tokenize`: index minus decode medians, per row.
+  It holds the tokenizer's CPU.
+- `build_cpu_us_per_row`: index minus tokenize medians, per row. The gate
+  reads this one: ADR-5060 decision 1, as issue #5062 cites it, measures the
+  CPU an index adds over the same encode without it, and its decision 3
+  builds the index from the token stream the bloom builder already produces,
+  so tokenizing is not a cost the index adds.
+
+Both CPU figures are differences of medians and noise can push either below
+zero. A negative or non-finite one is refused: the run prints `refused:`, takes
+no decision, writes `refused` into the JSON report, and exits 1
+(`token_census::tests::gate_refuses_a_negative_or_non_finite_cpu_figure`).
 
 A `--term WORD` adds one `query` line: the blocks and rows the index gives for
 the word when it is one token, and `not counted` when it tokenizes to nothing
-or to more than one token. Each pass GETs every object once and runs both
-the decode and the index work on those bytes, so a run moves `--repeat` times
-the tenant's live bytes over the wire.
+or to more than one token. Each repeat GETs every object once and runs the
+three passes on those bytes, so a run moves `--repeat` times the tenant's live
+bytes over the wire.
 
 The JSON report (`--out`, default `token_census.json`) holds the stamp, the
-figures, the query answers and each object's key and blake3. The exit code is
-0 when every figure is present exactly once with a value, and 1 otherwise or
-on any error; a tenant with no live bytes or no rows leaves the shares or the
-CPU figure missing and exits 1.
+figures, the decision, the refusal if any, the query answers and each object's
+key and blake3. The exit code is 0 when every figure is present exactly once
+with a value and no CPU figure is refused, and 1 otherwise or on any error; a
+tenant with no live bytes or no rows leaves the shares or the CPU figures
+missing and exits 1.
 
 ### The gate
 
@@ -880,9 +932,9 @@ decision 1). Row sets count against the same cap in ADR-5060 but are not part
 of `base_index_share`; read them from their own figures.
 
 ```sh
-RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> --shard-count <n> \
+RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> \
     --decide --term error --out tenant.json
-token_census --fixture --decide    # the built-in two-object fixture
+token_census --fixture --decide    # the built-in fixture tenant
 ```
 
 ## Selective investigations (benchmarks/investigations)

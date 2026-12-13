@@ -1,6 +1,8 @@
 //! The token_census binary's stdout and JSON report on its built-in fixture:
-//! every figure line appears exactly once, the `--decide` line and the query
-//! lines appear, and the report carries the same figures.
+//! the stamp names the fixture's shards, fold watermark, pending erasure and
+//! served objects by level; every figure line appears exactly once; live
+//! bytes, rows, blocks and the decision are the served set's; and the report
+//! carries the same stamp and figures.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::process::Command;
@@ -38,7 +40,7 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     assert!(
         stamp.contains(
             " shard_count=2 shard_generations=2 shard_source=record watermark_hour=0 \
-             pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2428 "
+             pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2435 "
         ),
         "{stamp}"
     );
@@ -53,11 +55,11 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         FIGURES.len()
     );
     for want in [
-        "figure live_bytes 2428",
+        "figure live_bytes 2435",
         "figure rows 13",
         "figure blocks 5",
         "figure base_index_bytes 359",
-        "figure base_index_share 0.147858",
+        "figure base_index_share 0.147433",
         "figure distinct_terms 14",
         "figure distinct_term_blocks 22",
         "figure layer_bytes.block_postings 14",
@@ -72,11 +74,11 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     assert!(!stdout.contains("refused:"), "{stdout}");
     let decide: Vec<&&str> = lines.iter().filter(|l| l.starts_with("decide ")).collect();
     assert_eq!(decide.len(), 1, "{stdout}");
-    // A share of 0.147858 is past the 0.12 stop bound whatever the CPU.
+    // A share of 0.147433 is past the 0.12 stop bound whatever the CPU.
     let verdict = decide[0].split_whitespace().nth(1).unwrap();
     assert_eq!(verdict, "STOP", "{stdout}");
     assert!(
-        decide[0].starts_with("decide STOP base_index_share=0.147858 build_cpu_us_per_row="),
+        decide[0].starts_with("decide STOP base_index_share=0.147433 build_cpu_us_per_row="),
         "{stdout}"
     );
 
@@ -107,7 +109,7 @@ fn fixture_run_prints_every_figure_once_and_decides() {
             Some(4),
             Some(3),
             Some(1),
-            Some(2428)
+            Some(2435)
         ),
         "{s}"
     );

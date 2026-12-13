@@ -108,7 +108,7 @@ async fn fixture_serves_shard_one_and_the_part_and_no_superseded_l0() {
     // live_bytes, rows and blocks are the served set's, exactly.
     let served_bytes: u64 = layout.served.iter().map(|o| o.size).sum();
     assert_eq!(served.live_bytes(), served_bytes);
-    assert_eq!(served.live_bytes(), 2428);
+    assert_eq!(served.live_bytes(), 2435);
     let keys: Vec<String> = got.iter().map(|o| o.key.clone()).collect();
     assert_eq!(rows_blocks(store.as_ref(), &keys).await, (13, 5));
 
@@ -118,7 +118,7 @@ async fn fixture_serves_shard_one_and_the_part_and_no_superseded_l0() {
     all.extend(layout.superseded.clone());
     assert_eq!(listed, sorted(all));
     let listed_bytes: u64 = listed.iter().map(|o| o.size).sum();
-    assert_eq!(listed_bytes, 2428 + 563 + 544);
+    assert_eq!(listed_bytes, 2435 + 563 + 544);
     let listed_keys: Vec<String> = listed.iter().map(|o| o.key.clone()).collect();
     assert_eq!(rows_blocks(store.as_ref(), &listed_keys).await, (16, 7));
     for s in &layout.superseded {
