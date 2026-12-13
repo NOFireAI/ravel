@@ -61,8 +61,8 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError,
 };
 use ravel_query::{
-    BlockRangeFetcher, EngineConfig, LogFetchError, LogSegmentFetcher, PhaseAccounting,
-    PhaseWireByteCounts, PlanWireSplit, QueryPhase, SegmentFetcher,
+    BlockRangeFetcher, EngineConfig, LogFetchError, LogQuery, LogSegmentFetcher, PhaseAccounting,
+    PhaseWireByteCounter, PhaseWireByteCounts, PlanWireSplit, QueryPhase, SegmentFetcher,
 };
 use ravel_sql::{
     DeclaredColumn, DeclaredType, LOG_COL_TS, LogsScanExec, SignalStats, SpanSegmentFetcher,
@@ -174,6 +174,9 @@ fn mixed_record(n: usize, b: usize, i: usize) -> LogRecord {
     r
 }
 
+/// The attributes the mixed fixture's objects index in POSTINGS.
+const MIXED_INDEXED: &[&str] = &["region", "zone"];
+
 /// `region`, declared `Str`, so `region LIKE '%eu%'` is a `Contains` arm and
 /// `region = 'eu-west'` a POSTINGS equality; `status`, declared `I64`, so
 /// `status >= 300` is a skip-index range; `zone` stays undeclared, so
@@ -193,6 +196,7 @@ async fn write_object_with(
     store: &dyn ObjectStoreBackend,
     n: usize,
     record: fn(usize, usize, usize) -> LogRecord,
+    indexed: &[&str],
 ) -> (SegmentRef, Vec<u8>) {
     let records: Vec<LogRecord> = (0..BLOCKS_PER_OBJECT)
         .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| record(n, b, i)))
@@ -210,7 +214,8 @@ async fn write_object_with(
             writer_epoch: 1,
             writer_seq: n as u64 + 1,
         },
-    );
+    )
+    .with_indexed_fields(indexed.iter().map(|f| (*f).to_string()).collect());
     for r in &records {
         w.push(r.clone()).expect("push");
     }
@@ -460,15 +465,15 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    fixture_with(record).await
+    fixture_with(record, &[]).await
 }
 
-async fn fixture_with(record: fn(usize, usize, usize) -> LogRecord) -> Fixture {
+async fn fixture_with(record: fn(usize, usize, usize) -> LogRecord, indexed: &[&str]) -> Fixture {
     let inner = Arc::new(MemoryStore::new());
     let mut segments = Vec::new();
     let mut layouts = BTreeMap::new();
     for n in 0..OBJECTS {
-        let (seg, bytes) = write_object_with(inner.as_ref(), n, record).await;
+        let (seg, bytes) = write_object_with(inner.as_ref(), n, record, indexed).await;
         layouts.insert(seg.data_object_key.clone(), Layout::new(&bytes));
         segments.push(seg);
     }
@@ -1585,8 +1590,7 @@ const DISK: &str = "has_word(body, 'disk')";
 /// survivors instead.
 #[tokio::test]
 async fn mixed_has_word_plans_with_zero_whole_object_reads() {
-    let fx = fixture_with(mixed_record).await;
-    let tail_bytes: u64 = fx.layouts.values().map(Layout::tail).sum();
+    let fx = fixture_with(mixed_record, MIXED_INDEXED).await;
     let alone = run(
         &fx,
         Route::Planned,
@@ -1594,10 +1598,16 @@ async fn mixed_has_word_plans_with_zero_whole_object_reads() {
     )
     .await;
     assert_eq!(count(&alone.batches), OBJECTS as i64 * 20);
-    for (label, arm, per_object, prunes) in [
-        ("numeric range", "status >= 300", 10, true),
-        ("declared-column equality", "region = 'eu-west'", 10, true),
-        ("attribute equality", "attrs['zone'] = 'a'", 20, false),
+    for (label, arm, per_object, prunes, postings) in [
+        ("numeric range", "status >= 300", 10, true, false),
+        (
+            "declared-column equality",
+            "region = 'eu-west'",
+            10,
+            true,
+            true,
+        ),
+        ("attribute equality", "attrs['zone'] = 'a'", 20, false, true),
     ] {
         let count_sql = format!("SELECT COUNT(*) FROM logs WHERE {DISK} AND {arm}");
         let select_sql = format!("SELECT ts, body FROM logs WHERE {DISK} AND {arm}");
@@ -1619,9 +1629,32 @@ async fn mixed_has_word_plans_with_zero_whole_object_reads() {
             }
             let plan_bytes: u64 = plan.iter().map(|g| g.end - g.start).sum();
             assert_eq!(plan_bytes, r.phases.phase(QueryPhase::Plan), "{label}");
-            assert!(
-                plan_bytes <= tail_bytes,
-                "{label}: plan bytes {plan_bytes} above the {tail_bytes} tail bytes"
+            // The probe, then each section the plan places that the probe
+            // does not wholly hold: the `has_word` plan's sections, and
+            // POSTINGS for an equality.
+            let suffix = fx.suffix();
+            let expected: u64 = fx
+                .layouts
+                .values()
+                .map(|l| {
+                    let probe_start = l.size - suffix;
+                    let postings = if postings {
+                        l.sections.get(&kind::POSTINGS)
+                    } else {
+                        None
+                    };
+                    suffix
+                        + l.plan_sections
+                            .iter()
+                            .chain(postings)
+                            .filter(|(start, _)| *start < probe_start)
+                            .map(|(_, len)| len)
+                            .sum::<u64>()
+                })
+                .sum();
+            assert_eq!(
+                plan_bytes, expected,
+                "{label}: the tail sections the arms need"
             );
             assert_eq!(
                 r.phases.plan_split().whole_object_requests,
@@ -1657,7 +1690,7 @@ async fn mixed_has_word_plans_with_zero_whole_object_reads() {
 /// fallback, and answers as the whole-object route does.
 #[tokio::test]
 async fn has_word_with_an_arm_needing_blocks_still_plans_whole() {
-    let fx = fixture_with(mixed_record).await;
+    let fx = fixture_with(mixed_record, MIXED_INDEXED).await;
     let sql = format!("SELECT COUNT(*) FROM logs WHERE {DISK} AND region LIKE '%eu%'");
     let planned = run(&fx, Route::Planned, &sql).await;
     let whole = run(&fx, Route::WholeObject, &sql).await;
@@ -1667,8 +1700,9 @@ async fn has_word_with_an_arm_needing_blocks_still_plans_whole() {
     assert_eq!(count(&planned.batches), count(&whole.batches));
 }
 
-/// [`log_fetcher`] on the planned route with a `suffix`-byte probe.
-fn log_fetcher_with_suffix(fx: &Fixture, suffix: u64) -> LogSegmentFetcher {
+/// [`log_fetcher`] on the planned route with a `suffix`-byte probe and a
+/// `gap`-byte coalescing gap.
+fn log_fetcher_with_suffix(fx: &Fixture, suffix: u64, gap: u64) -> LogSegmentFetcher {
     let backend: Arc<dyn ObjectStoreBackend> = Arc::clone(&fx.store) as Arc<dyn ObjectStoreBackend>;
     let threshold = fx
         .snapshot
@@ -1682,7 +1716,7 @@ fn log_fetcher_with_suffix(fx: &Fixture, suffix: u64) -> LogSegmentFetcher {
         .with_block_range(
             BlockRangeFetcher::new(backend)
                 .with_suffix_len(suffix)
-                .with_coalesce_gap(COALESCE_GAP),
+                .with_coalesce_gap(gap),
         )
         .with_block_range_threshold(threshold)
 }
@@ -1699,11 +1733,10 @@ struct SplitRun {
 
 async fn split_run(
     fx: &Fixture,
-    suffix: u64,
+    fetcher: LogSegmentFetcher,
     content: Vec<Predicate>,
     prune: Vec<Predicate>,
 ) -> SplitRun {
-    let fetcher = log_fetcher_with_suffix(fx, suffix);
     let wire = fetcher.phase_wire_byte_counter();
     let accounting = PhaseAccounting::new();
     let exec: Arc<dyn ExecutionPlan> = Arc::new(
@@ -1746,8 +1779,8 @@ async fn split_run(
 
 /// The split the plan GETs make, from the layouts alone: a suffix probe is a
 /// tail read; a GET reaching into BLOCKS is a whole-object read; any other
-/// GET's bytes inside a `wanted` section are tail bytes and the rest are
-/// bridged.
+/// GET's bytes inside a `wanted` section or the footer and trailer are tail
+/// bytes and the rest are bridged.
 fn layout_split(fx: &Fixture, plan: &[Get], wanted: &[u32]) -> PlanWireSplit {
     let mut s = PlanWireSplit::default();
     for g in plan {
@@ -1760,9 +1793,11 @@ fn layout_split(fx: &Fixture, plan: &[Get], wanted: &[u32]) -> PlanWireSplit {
             s.whole_object_bytes += len;
             s.whole_object_requests += 1;
         } else {
+            let footer = (l.sections_end, l.size - l.sections_end);
             let inside: u64 = wanted
                 .iter()
                 .filter_map(|k| l.sections.get(k))
+                .chain(std::iter::once(&footer))
                 .map(|&(o, n)| g.end.min(o + n).saturating_sub(g.start.max(o)))
                 .sum();
             s.tail_bytes += inside;
@@ -1780,100 +1815,177 @@ fn layout_split(fx: &Fixture, plan: &[Get], wanted: &[u32]) -> PlanWireSplit {
 /// whole-object and bridged bytes, each pinned to what the layouts say the
 /// plan GETs hold, and summing to the plan phase's wire bytes.
 ///
-/// The probe starts one byte inside every object's SKIP_IDX, so a `has_word`
-/// plan misses BLOOM and SKIP_IDX and reads them as one coalesced run that
-/// bridges POSTINGS, which lies between them and which no arm wants. A
-/// prune-only attribute equality with no `has_word` arm still plans through
-/// the whole-object fallback, so its BLOCKS reads are whole-object bytes. An
-/// attribution that booked the bridged POSTINGS bytes as tail bytes, or
-/// booked the fallback's reads as tail reads, fails the exact figures.
+/// The probe holds the footer and trailer alone, so every plan reads the
+/// sections it places in coalesced runs after it. Three statements over the
+/// mixed fixture, whose objects order their tail POSTINGS, BLOOM, SKIP_IDX,
+/// PAGE_DIR, STREAM_DIR, FIELD_DIR:
+///
+/// - `has_word` alone: tail bytes only, the runs holding exactly the
+///   sections the plan places;
+/// - a prune-only POSTINGS equality, read whole by the plan fallback: its
+///   tail reads are tail bytes, its whole-object GET whole-object bytes;
+/// - the same statement planned on the tier-2 routed path
+///   (`plan_segment_routed`), which places POSTINGS, SKIP_IDX and PAGE_DIR
+///   in one run that bridges BLOOM, which no arm of it wants.
+///
+/// An attribution that booked the bridged BLOOM bytes as tail bytes, or the
+/// fallback's reads as tail reads, fails the exact figures.
 #[tokio::test]
 async fn plan_bytes_split_into_tail_whole_and_bridged() {
-    let fx = fixture().await;
+    let fx = fixture_with(mixed_record, MIXED_INDEXED).await;
     let suffix = fx
         .layouts
         .values()
-        .map(|l| l.size - l.sections[&kind::SKIP_IDX].0)
+        .map(|l| l.size - l.sections_end)
         .min()
-        .expect("objects")
-        - 1;
-    let mut gaps = 0u64;
+        .expect("objects");
+    let gap = 1 << 20;
+    let mut bloom = 0u64;
     for (k, l) in &fx.layouts {
-        let (bloom_start, bloom_len) = l.sections[&kind::BLOOM];
         let (postings_start, postings_len) = l.sections[&kind::POSTINGS];
+        let (bloom_start, bloom_len) = l.sections[&kind::BLOOM];
         let skip_start = l.sections[&kind::SKIP_IDX].0;
         assert_eq!(
-            postings_start,
-            bloom_start + bloom_len,
-            "{k}: BLOOM, POSTINGS"
+            bloom_start,
+            postings_start + postings_len,
+            "{k}: POSTINGS, BLOOM"
+        );
+        assert_eq!(skip_start, bloom_start + bloom_len, "{k}: then SKIP_IDX");
+        assert!(bloom_len < gap, "{k}: BLOOM fits the gap");
+        bloom += bloom_len;
+    }
+    let check = |label: &str, run: &SplitRun, wanted: &[u32]| -> PlanWireSplit {
+        let plan_requests = run.phases.phase_requests(QueryPhase::Plan);
+        let plan = &run.gets[..plan_requests as usize];
+        let expected = layout_split(&fx, plan, wanted);
+        eprintln!("[{label}] plan split: {expected:?}");
+        assert_eq!(
+            run.phases.plan_split(),
+            expected,
+            "{label}: the fetcher's split"
         );
         assert_eq!(
-            skip_start,
-            postings_start + postings_len,
-            "{k}: then SKIP_IDX"
+            run.statement, expected,
+            "{label}: the statement's own split"
         );
-        assert!(
-            postings_len > 0 && postings_len <= COALESCE_GAP,
-            "{k}: POSTINGS ({postings_len} B) is bridged under the {COALESCE_GAP} B gap"
+        assert_eq!(
+            expected.total_bytes(),
+            run.phases.phase(QueryPhase::Plan),
+            "{label}: the three byte figures sum to the plan's wire bytes"
         );
-        gaps += postings_len;
-    }
-
-    // `has_word` alone: tail and bridged bytes, no whole-object byte.
-    let words = split_run(&fx, suffix, vec![word(FieldSel::Body, "error")], vec![]).await;
-    let plan_requests = words.phases.phase_requests(QueryPhase::Plan);
-    let plan = &words.gets[..plan_requests as usize];
-    let expected = layout_split(&fx, plan, &PLAN_SECTIONS);
-    eprintln!("has_word plan split: {expected:?}");
-    assert_eq!(words.phases.plan_split(), expected, "the fetcher's split");
-    assert_eq!(words.statement, expected, "the statement's own split");
-    assert_eq!(
-        expected.bridged_bytes, gaps,
-        "every object's POSTINGS, bridged"
-    );
-    assert_eq!(expected.bridged_requests, OBJECTS as u64);
-    assert_eq!(
-        (expected.whole_object_bytes, expected.whole_object_requests),
-        (0, 0)
-    );
-    assert_eq!(expected.total_bytes(), words.phases.phase(QueryPhase::Plan));
-    assert_eq!(
-        expected.tail_requests + expected.whole_object_requests,
-        plan_requests
-    );
-
-    // A prune-only attribute equality: the whole-object fallback.
-    let zone = Predicate::Equals {
-        field: FieldSel::Attr("zone".to_string()),
-        value: AttrValue::Str("a".to_string()),
+        assert_eq!(
+            expected.tail_requests + expected.whole_object_requests,
+            plan_requests,
+            "{label}: every plan GET is tail or whole-object"
+        );
+        expected
     };
-    let fallback = split_run(&fx, suffix, vec![], vec![zone]).await;
-    let plan_requests = fallback.phases.phase_requests(QueryPhase::Plan);
-    let plan = &fallback.gets[..plan_requests as usize];
-    let every_section: Vec<u32> = fx
+    let region = || Predicate::Equals {
+        field: FieldSel::Attr("region".to_string()),
+        value: AttrValue::Str("eu-west".to_string()),
+    };
+    // The fallback places every directory and POSTINGS, not BLOOM.
+    let fallback_sections = [
+        kind::STREAM_DIR,
+        kind::FIELD_DIR,
+        kind::SKIP_IDX,
+        kind::PAGE_DIR,
+        kind::POSTINGS,
+    ];
+
+    let words = split_run(
+        &fx,
+        log_fetcher_with_suffix(&fx, suffix, gap),
+        vec![word(FieldSel::Body, "error")],
+        vec![],
+    )
+    .await;
+    let split = check("has_word", &words, &PLAN_SECTIONS);
+    let placed: u64 = fx
         .layouts
         .values()
-        .flat_map(|l| l.sections.keys().copied())
-        .collect::<BTreeSet<u32>>()
-        .into_iter()
-        .collect();
-    let expected = layout_split(&fx, plan, &every_section);
-    eprintln!("fallback plan split: {expected:?}");
+        .map(|l| PLAN_SECTIONS.iter().map(|k| l.sections[k].1).sum::<u64>())
+        .sum();
     assert_eq!(
-        fallback.phases.plan_split(),
-        expected,
-        "the fetcher's split"
+        split,
+        PlanWireSplit {
+            tail_bytes: OBJECTS as u64 * suffix + placed,
+            tail_requests: 3 * OBJECTS as u64,
+            ..PlanWireSplit::default()
+        },
+        "has_word: the probe, then the BLOOM-to-PAGE_DIR run and the STREAM_DIR-to-FIELD_DIR run"
     );
-    assert_eq!(fallback.statement, expected, "the statement's own split");
-    assert!(expected.whole_object_bytes > 0, "{expected:?}");
+
+    let whole = split_run(
+        &fx,
+        log_fetcher_with_suffix(&fx, suffix, gap),
+        vec![],
+        vec![region()],
+    )
+    .await;
+    let split = check("whole-object fallback", &whole, &fallback_sections);
+    let sizes: u64 = fx.layouts.values().map(|l| l.size).sum();
     assert_eq!(
-        expected.total_bytes(),
-        fallback.phases.phase(QueryPhase::Plan)
+        (
+            split.whole_object_bytes,
+            split.whole_object_requests,
+            split.bridged_bytes,
+            split.bridged_requests,
+        ),
+        (sizes, OBJECTS as u64, 0, 0),
+        "whole-object fallback: one whole-object GET per object, nothing bridged"
     );
+
+    // The tier-2 routed plan (`plan_segment_routed`, which the logs scan
+    // calls for a segment the key-index router answered with a block set) of
+    // the same statement places SKIP_IDX, PAGE_DIR and POSTINGS, not BLOOM:
+    // one run per object from POSTINGS to PAGE_DIR, bridging BLOOM.
+    let fetcher = log_fetcher_with_suffix(&fx, suffix, gap);
+    let wire = fetcher.phase_wire_byte_counter();
+    let statement = PhaseWireByteCounter::new();
+    let fetcher = fetcher.with_wire_tee(&statement);
+    let query = LogQuery::new(i64::MIN, i64::MAX).with_prune(region());
+    let blocks: Vec<u32> = (0..BLOCKS_PER_OBJECT as u32).collect();
+    let accounting = QueryAccounting::new();
+    fx.store.take();
+    let before = wire.snapshot();
+    for seg in &fx.snapshot.segments {
+        let keyed = fetcher
+            .plan_segment_routed(seg, TENANT, &query, &blocks, &accounting, &accounting)
+            .await
+            .expect("routed plan");
+        assert!(keyed.plan.is_some(), "{}", seg.data_object_key);
+    }
+    let routed = SplitRun {
+        statement: statement.snapshot().plan_split(),
+        phases: wire.snapshot().saturating_sub(&before),
+        gets: fx.store.take(),
+        accounting: PhaseAccounting::new(),
+    };
+    let split = check("routed", &routed, &fallback_sections);
     assert_eq!(
-        expected.tail_requests + expected.whole_object_requests,
-        plan_requests
+        split,
+        PlanWireSplit {
+            tail_bytes: split.tail_bytes,
+            tail_requests: 3 * OBJECTS as u64,
+            bridged_bytes: bloom,
+            bridged_requests: OBJECTS as u64,
+            ..PlanWireSplit::default()
+        },
+        "routed: the probe, the POSTINGS-to-PAGE_DIR run bridging every object's BLOOM, \
+         and the STREAM_DIR-to-FIELD_DIR run"
     );
+    let placed: u64 = fx
+        .layouts
+        .values()
+        .map(|l| {
+            fallback_sections
+                .iter()
+                .map(|k| l.sections[k].1)
+                .sum::<u64>()
+        })
+        .sum();
+    assert_eq!(split.tail_bytes, OBJECTS as u64 * suffix + placed, "routed");
 
     // The surface a reader is sent to: the logs entry of `stats.signals`.
     let entries = ravel_sql::stats_json::signals_json(&[SignalStats {
