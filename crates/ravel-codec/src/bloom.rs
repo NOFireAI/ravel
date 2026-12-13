@@ -222,7 +222,10 @@ fn get_bit(bits: &[u8], bit: u64) -> bool {
 pub struct StagingCounts {
     /// `insert_text` and `insert_text_str` calls.
     pub texts: u64,
-    /// Of `texts`, those the value front cache answered without tokenizing.
+    /// Of `texts`, those that staged nothing because the value front cache
+    /// held the value with every key the call stages. A call that finds its
+    /// value cached without the exact bytes stages those, and is not counted
+    /// here although it does not tokenize either.
     pub texts_skipped: u64,
     /// `insert` calls, from callers and from `insert_text`.
     pub keys: u64,
@@ -280,12 +283,14 @@ pub struct StagingCounts {
 /// `recent_values`, 256 slots of recently staged text values (see
 /// [`BloomBuilder::insert_text`]). Each slot is a [`RecentSlot`] of 72 bytes
 /// (a 4-byte column id, a length byte, a flag byte and 64 key bytes), so the
-/// two add exactly `(512 + 256) * 72 = 55,296` bytes per builder, whatever
-/// the key count. They are allocated on the first insert and freed when
-/// `finish` starts, so the per-key peak above is unchanged. The struct itself
-/// grows by two `Vec` headers and the six `u64` of [`StagingCounts`],
-/// `2 * 24 + 48 = 96` bytes. The staging phase's bound therefore grows by
-/// a fixed 55,392 bytes, whatever the key count. A key slot only ever holds
+/// two add at most `(512 + 256) * 72 = 55,296` bytes per builder, whatever
+/// the key count. `recent_keys` is allocated on the first key, and
+/// `recent_values` on the first text value, of at most [`RECENT_MAX`] bytes;
+/// longer ones bypass the caches. Both are freed when `finish` starts, so the
+/// per-key peak above is unchanged. The struct itself grows by two `Vec`
+/// headers and the six `u64` of [`StagingCounts`], `2 * 24 + 48 = 96` bytes.
+/// The staging phase's bound therefore grows by 55,392 bytes, whatever the key
+/// count. A key slot only ever holds
 /// a key already in `staged`; a value slot holds a value whose token keys
 /// are in `staged`, flagged with whether its exact bytes are too. A hit
 /// compares the full bytes, so a cache can skip only work that would stage
@@ -304,10 +309,11 @@ pub struct BloomBuilder {
     /// Distinct `(column_id, token)` keys.
     staged: StagedKeys,
     /// Keys known to be in `staged`, `1 << RECENT_KEY_BITS` slots once the
-    /// first key arrives.
+    /// first key of at most [`RECENT_MAX`] bytes arrives.
     recent_keys: Vec<RecentSlot>,
-    /// Text values whose keys are all in `staged`, `1 << RECENT_VALUE_BITS`
-    /// slots once the first value arrives.
+    /// Text values whose token keys are all in `staged`,
+    /// `1 << RECENT_VALUE_BITS` slots once the first value of at most
+    /// [`RECENT_MAX`] bytes arrives.
     recent_values: Vec<RecentSlot>,
     counts: StagingCounts,
 }
@@ -1419,7 +1425,12 @@ mod front_cache_tests {
         assert_eq!(mine, oracle);
         let mut builder = BloomBuilder::new(17);
         apply_new(&mut builder, &ops);
-        assert_eq!(builder.staging_counts().texts_skipped, 0);
+        let counts = builder.staging_counts();
+        assert_eq!(
+            (counts.texts_skipped, counts.keys),
+            (0, 3),
+            "not counted as skipped, and its two tokens are not staged again"
+        );
         let entry = builder.finish();
         assert!(
             BloomView::parse(&entry)
@@ -1463,7 +1474,14 @@ mod front_cache_tests {
                 * std::mem::size_of::<RecentSlot>()
         };
         let mut builder = BloomBuilder::new(0);
-        assert_eq!(cache_bytes(&builder), 0, "nothing until the first insert");
+        builder.insert(1, &[b'k'; RECENT_MAX + 1]);
+        assert_eq!(cache_bytes(&builder), 0, "a longer key allocates neither");
+        builder.insert_text(1, &[b'v'; RECENT_MAX + 1], EXACT_MAX);
+        assert_eq!(
+            cache_bytes(&builder),
+            512 * 72,
+            "a longer value allocates only the key cache, for its token"
+        );
         builder.insert_text(1, b"first value", EXACT_MAX);
         assert_eq!(cache_bytes(&builder), 55_296);
         for i in 0..20_000u32 {
