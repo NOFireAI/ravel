@@ -3,9 +3,15 @@
 //! exists. Report-only: nothing in production calls this module, and nothing it
 //! encodes is written anywhere.
 //!
-//! Given RLOG objects, the census decodes the body column of every block and
-//! builds, in memory, one index shared by all of them, then encodes each layer
-//! for real and reports its encoded length:
+//! The unit is one compaction output (ADR-5060 decision 3: one derived object
+//! per compaction output): the served objects of one `(shard,
+//! ingest_hour_bucket)` pair, [`OutputKey`]. For each unit the census decodes
+//! the body column of every block and builds, in memory, one index over that
+//! unit's objects, then encodes each layer for real and reports its encoded
+//! length. A tenant's figures are the sum over its units ([`Census::combine`]),
+//! so a term held by two outputs is counted in both dictionaries; peak memory
+//! is the largest unit's. Block numbering, locators and the dictionary are per
+//! unit:
 //!
 //! - **dictionary**: every distinct body token, sorted, front coded in blocks
 //!   of [`DICT_BLOCK_TERMS`] terms, each block zstd compressed at
@@ -14,7 +20,7 @@
 //!   count and the lengths of its block postings and counts, and a block's
 //!   header carries the layer offsets of its first term, so a term's postings
 //!   are located from the dictionary alone.
-//! - **block postings**: per term, its blocks over one global block numbering
+//! - **block postings**: per term, its blocks over the unit's block numbering
 //!   (objects in the order given, blocks ascending). A bitset of every block
 //!   when the term is in more than 1/[`BITSET_DIVISOR`] of the blocks, else
 //!   the first block and then each gap minus one, bit packed in runs of
@@ -22,7 +28,7 @@
 //! - **counts**: per term per block, the number of distinct rows of the block
 //!   whose body holds the term, minus one, bit packed the same way. Not
 //!   compressed.
-//! - **locators**: per global block, its object ordinal, block ordinal, row
+//! - **locators**: per block of the unit, its object ordinal, block ordinal, row
 //!   count, and the offset (into BLOCKS) and stored length of its body pages
 //!   as PAGE_DIR records them; zstd compressed.
 //! - **metadata**: the tokenizer id, each object's blake3 and block count, and
@@ -38,7 +44,7 @@
 //! row that counted it, so a row holding a token twice counts once and no
 //! cache stands between a token and its count.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ravel_codec::tokenizer::for_each_token_bytes;
 use ravel_logseg::record::COL_BODY;
@@ -215,15 +221,132 @@ pub struct Census {
     pub distinct_term_blocks: u64,
     /// The most bytes the builder's own structures held at once, from their
     /// capacities; an accounting, not the process RSS.
+    /// Over several units, the largest unit's: units are built one at a time.
     pub peak_tracked_bytes: u64,
     pub queries: Vec<QueryAnswer>,
+    /// One unit's layers; `None` for a census combined over several units.
     pub encoded: Option<EncodedLayers>,
+    /// What one index covers.
+    pub unit: CensusUnit,
+    /// Each unit the census built, in build order.
+    pub units: Vec<UnitFigures>,
 }
 
 impl Census {
     pub fn row_set(&self, class: RowSetClass) -> RowSetFigures {
         self.row_sets[class.index()]
     }
+
+    /// The unit whose builder held the most bytes, the first such in build
+    /// order on a tie.
+    pub fn largest_unit(&self) -> Option<&UnitFigures> {
+        self.units.iter().rev().max_by_key(|u| u.peak_tracked_bytes)
+    }
+
+    /// Every unit's peak, summed: what one builder over all of them would have
+    /// held at least, and what the census never holds at once.
+    pub fn peak_tracked_bytes_sum(&self) -> u64 {
+        self.units.iter().map(|u| u.peak_tracked_bytes).sum()
+    }
+
+    /// The census of a tenant whose compaction outputs are `outputs`, each
+    /// built alone, in the order given: every layer, row-set, row, block, term
+    /// and query figure summed, the objects and units concatenated, and the
+    /// peak the largest output's.
+    pub fn combine(outputs: Vec<(OutputKey, Census)>) -> Census {
+        let mut total = Census {
+            unit: CensusUnit::CompactionOutput,
+            ..Census::default()
+        };
+        for (key, c) in outputs {
+            total.rows += c.rows;
+            total.blocks += c.blocks;
+            total.layers.dictionary += c.layers.dictionary;
+            total.layers.block_postings += c.layers.block_postings;
+            total.layers.counts += c.layers.counts;
+            total.layers.locators += c.layers.locators;
+            total.layers.metadata += c.layers.metadata;
+            for (t, r) in total.row_sets.iter_mut().zip(c.row_sets) {
+                t.bytes += r.bytes;
+                t.pairs += r.pairs;
+            }
+            total.distinct_terms += c.distinct_terms;
+            total.distinct_term_blocks += c.distinct_term_blocks;
+            total.peak_tracked_bytes = total.peak_tracked_bytes.max(c.peak_tracked_bytes);
+            if total.queries.is_empty() {
+                total.queries = c.queries;
+            } else {
+                for (t, q) in total.queries.iter_mut().zip(c.queries) {
+                    if let (
+                        QueryAnswer::Single { blocks, rows, .. },
+                        QueryAnswer::Single {
+                            blocks: b, rows: r, ..
+                        },
+                    ) = (t, q)
+                    {
+                        *blocks += b;
+                        *rows += r;
+                    }
+                }
+            }
+            total.objects.extend(c.objects);
+            total.units.extend(c.units.into_iter().map(|u| UnitFigures {
+                output: Some(key),
+                ..u
+            }));
+        }
+        total
+    }
+}
+
+/// What one index covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CensusUnit {
+    /// Every object given, in one index: [`census`].
+    #[default]
+    Single,
+    /// One index per compaction output: [`census_outputs`], and the tenant
+    /// binary.
+    CompactionOutput,
+}
+
+impl CensusUnit {
+    pub fn name(self) -> &'static str {
+        match self {
+            CensusUnit::Single => "single",
+            CensusUnit::CompactionOutput => "compaction_output",
+        }
+    }
+}
+
+/// A compaction output: the objects of one shard and ingest hour. Orders by
+/// shard, then hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OutputKey {
+    pub shard: u32,
+    pub ingest_hour_bucket: u32,
+}
+
+/// One unit's own figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitFigures {
+    /// `None` for a [`CensusUnit::Single`] census.
+    pub output: Option<OutputKey>,
+    pub objects: u64,
+    pub rows: u64,
+    pub blocks: u64,
+    pub peak_tracked_bytes: u64,
+}
+
+/// `items` grouped by compaction output: groups by shard, then hour, and the
+/// order of `items` inside a group.
+pub fn group_by_output<T>(items: &[T], key: impl Fn(&T) -> OutputKey) -> Vec<(OutputKey, Vec<&T>)> {
+    let mut groups: BTreeMap<OutputKey, Vec<&T>> = BTreeMap::new();
+    for item in items {
+        groups.entry(key(item)).or_default().push(item);
+    }
+    groups.into_iter().collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,7 +607,17 @@ impl CensusBuilder {
         self.peak = self.peak.max(self.tracked() + extra);
     }
 
-    /// Encodes every layer and returns the census.
+    fn unit_figures(&self) -> UnitFigures {
+        UnitFigures {
+            output: None,
+            objects: self.objects.len() as u64,
+            rows: self.rows,
+            blocks: self.locators.len() as u64,
+            peak_tracked_bytes: self.peak,
+        }
+    }
+
+    /// Encodes every layer and returns the census of this one unit.
     pub fn finish(mut self) -> Result<Census, String> {
         let blocks = self.locators.len() as u64;
         let mut census = Census {
@@ -493,6 +626,7 @@ impl CensusBuilder {
             ..Census::default()
         };
         if !self.cfg.indexing {
+            census.units = vec![self.unit_figures()];
             census.objects = self.objects;
             return Ok(census);
         }
@@ -656,6 +790,7 @@ impl CensusBuilder {
             .collect();
         self.note_peak(order_bytes + encoded_capacity(&out));
         census.peak_tracked_bytes = self.peak;
+        census.units = vec![self.unit_figures()];
         census.objects = self.objects;
         if self.cfg.keep_encoded {
             census.encoded = Some(out);
@@ -783,7 +918,8 @@ fn body_extent(page_dir: &ravel_logseg::page_dir::PageDir, block: usize) -> Opti
     Some(extent.unwrap_or((0, 0)))
 }
 
-/// A census over `objects` (`(key, bytes)`), in order.
+/// A census over `objects` (`(key, bytes)`), in order, as one unit: one index
+/// over all of them ([`CensusUnit::Single`]).
 pub fn census(objects: &[(&str, &[u8])], config: CensusConfig) -> Result<Census, String> {
     let cfg = RlogConfig::default();
     let mut builder = CensusBuilder::new(config);
@@ -791,6 +927,21 @@ pub fn census(objects: &[(&str, &[u8])], config: CensusConfig) -> Result<Census,
         census_object(&mut builder, key, bytes, &cfg)?;
     }
     builder.finish()
+}
+
+/// A census over `objects` (`(output, key, bytes)`) with one index per
+/// compaction output ([`CensusUnit::CompactionOutput`]): outputs in
+/// [`group_by_output`] order, each built and finished before the next begins.
+pub fn census_outputs(
+    objects: &[(OutputKey, &str, &[u8])],
+    config: CensusConfig,
+) -> Result<Census, String> {
+    let mut outputs = Vec::new();
+    for (key, group) in group_by_output(objects, |o| o.0) {
+        let input: Vec<(&str, &[u8])> = group.iter().map(|o| (o.1, o.2)).collect();
+        outputs.push((key, census(&input, config.clone())?));
+    }
+    Ok(Census::combine(outputs))
 }
 
 /// The ADR-5060 decision 1 gate for one corpus.

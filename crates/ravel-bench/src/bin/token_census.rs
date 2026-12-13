@@ -6,7 +6,11 @@
 //! The tenant's logs snapshot is resolved through ravel-catalog with
 //! provisioning enforcement over every event time, so the tenant's shard
 //! generations decide the shards and only served objects (no superseded L0)
-//! are read. Each object is read whole once per repeat. Prints one stamp line,
+//! are read. The unit is the compaction output: the served objects of one
+//! `(shard, ingest_hour_bucket)` pair get their own index, outputs ordered by
+//! shard then hour, and one output's builders are finished and dropped before
+//! the next starts. Tenant figures sum over outputs; peak memory is the
+//! largest output's. Each object is read whole once per repeat. Prints one stamp line,
 //! one `figure` line per figure and one `query` line per `--term`, and writes a
 //! JSON report.
 //!
@@ -21,12 +25,13 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use ravel_bench::token_census::{
-    self, Census, CensusBuilder, CensusConfig, Figure, QueryAnswer, complete, figure_line, figures,
-    gate,
+    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, QueryAnswer, complete,
+    figure_line, figures, gate,
 };
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
 };
+use ravel_catalog::SegmentRef;
 use ravel_logseg::RlogConfig;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::S3Store;
@@ -96,6 +101,16 @@ struct Stamp {
     objects_l0: usize,
     objects_l1: usize,
     live_bytes: u64,
+    /// One index per compaction output.
+    unit: CensusUnit,
+    /// Compaction outputs, each its own index.
+    groups: usize,
+    /// Rows and objects of the output whose index held the most bytes, the
+    /// one `peak_tracked_bytes` reports.
+    largest_group_rows: u64,
+    largest_group_objects: u64,
+    /// Every output's peak summed; the run never holds it at once.
+    peak_tracked_bytes_sum: u64,
     profile: &'static str,
     cpu_clock: &'static str,
 }
@@ -111,6 +126,7 @@ struct Report<'a> {
     refused: Option<&'a str>,
     queries: &'a [QueryAnswer],
     objects: &'a [token_census::ObjectEntry],
+    groups: &'a [token_census::UnitFigures],
 }
 
 const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
@@ -178,120 +194,23 @@ async fn run(args: &Args) -> Result<bool, String> {
     let served: Served =
         resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count).await?;
     let live_bytes = served.live_bytes();
-    let segments = &served.segments;
+    let outputs = served.outputs();
 
-    let (git, arch, nproc, mem_total_kib) = token_census::host();
-    let stamp = Stamp {
-        git,
-        arch,
-        nproc,
-        mem_total_kib,
-        tenant: tenant.to_hex(),
-        shard_count: served.shard_count,
-        shard_generations: served.shard_generations,
-        shard_source: served.shard_source,
-        watermark_hour: served.watermark_hour,
-        pending_erasure: served.pending_erasure,
-        objects: segments.len(),
-        objects_l0: served.objects_l0,
-        objects_l1: served.objects_l1,
-        live_bytes,
-        profile: if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        },
-        cpu_clock: CPU_CLOCK,
-    };
-    println!(
-        "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
-         shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
-         objects_l0={} objects_l1={} live_bytes={} profile={}",
-        stamp.git,
-        stamp.arch,
-        stamp.nproc,
-        stamp.mem_total_kib,
-        stamp.tenant,
-        stamp.shard_count,
-        stamp.shard_generations,
-        stamp.shard_source.name(),
-        opt(stamp.watermark_hour),
-        stamp.pending_erasure,
-        stamp.objects,
-        stamp.objects_l0,
-        stamp.objects_l1,
-        stamp.live_bytes,
-        stamp.profile
-    );
-
-    let cfg = RlogConfig::default();
-    let index_cfg = |row_sets: bool| CensusConfig {
-        indexing: true,
-        tokenize: false,
-        row_sets,
-        keep_encoded: false,
-        query_terms: args.terms.clone(),
-    };
     // Sides: decode only, decode and tokenize, base index, and, with row
     // sets on, the index with row sets.
     let sides = if args.row_sets { 4 } else { 3 };
     let mut cpu: [Vec<f64>; 4] = Default::default();
     let mut kept: Option<Census> = None;
     for pass in 0..args.repeat {
-        let mut builders = vec![
-            CensusBuilder::new(CensusConfig::default()),
-            CensusBuilder::new(CensusConfig {
-                tokenize: true,
-                ..CensusConfig::default()
-            }),
-            CensusBuilder::new(index_cfg(false)),
-        ];
-        if args.row_sets {
-            builders.push(CensusBuilder::new(index_cfg(true)));
-        }
         let mut spent = [0.0f64; 4];
-        for seg in segments {
-            let key = &seg.data_object_key;
-            let got = store
-                .get(key, GetRange::Full)
-                .await
-                .map_err(|e| format!("get {key}: {e}"))?;
-            if got.data.len() as u64 != seg.object_size {
-                return Err(format!(
-                    "{key}: read {} bytes, the snapshot names {}",
-                    got.data.len(),
-                    seg.object_size
-                ));
-            }
-            // Rotate which pass meets the bytes first, so none always runs on
-            // a cold cache.
-            for step in 0..sides {
-                let side = (pass + step) % sides;
-                let t0 = process_cpu_s();
-                token_census::census_object(&mut builders[side], key, &got.data, &cfg)?;
-                spent[side] += process_cpu_s() - t0;
-            }
+        let mut built = Vec::with_capacity(outputs.len());
+        // One output at a time: its builders and object bytes are dropped
+        // before the next output starts, so memory is bounded by the largest.
+        for (key, segs) in &outputs {
+            let census = census_output(store.as_ref(), segs, args, pass, &mut spent).await?;
+            built.push((*key, census));
         }
-        let mut done = Vec::with_capacity(sides);
-        for (side, b) in builders.into_iter().enumerate() {
-            let t0 = process_cpu_s();
-            done.push(b.finish()?);
-            spent[side] += process_cpu_s() - t0;
-        }
-        let row_set_pass = if args.row_sets { done.pop() } else { None };
-        let mut census = done.pop().ok_or("no index pass")?;
-        for base in &done {
-            if base.rows != census.rows || base.blocks != census.blocks {
-                return Err("the baseline and index passes saw different rows".into());
-            }
-        }
-        if let Some(rs) = row_set_pass {
-            if rs.layers != census.layers || rs.distinct_term_blocks != census.distinct_term_blocks
-            {
-                return Err("the index passes with and without row sets differ".into());
-            }
-            census.row_sets = rs.row_sets;
-        }
+        let census = Census::combine(built);
         if let Some(prev) = &kept
             && (prev.layers != census.layers
                 || prev.row_sets != census.row_sets
@@ -306,6 +225,62 @@ async fn run(args: &Args) -> Result<bool, String> {
     }
     let census = kept.ok_or("no pass ran")?;
     let [decode_cpu, tokenize_cpu, index_cpu, row_set_cpu] = &cpu;
+
+    let (git, arch, nproc, mem_total_kib) = token_census::host();
+    let largest = census.largest_unit();
+    let stamp = Stamp {
+        git,
+        arch,
+        nproc,
+        mem_total_kib,
+        tenant: tenant.to_hex(),
+        shard_count: served.shard_count,
+        shard_generations: served.shard_generations,
+        shard_source: served.shard_source,
+        watermark_hour: served.watermark_hour,
+        pending_erasure: served.pending_erasure,
+        objects: served.segments.len(),
+        objects_l0: served.objects_l0,
+        objects_l1: served.objects_l1,
+        live_bytes,
+        unit: census.unit,
+        groups: census.units.len(),
+        largest_group_rows: largest.map_or(0, |u| u.rows),
+        largest_group_objects: largest.map_or(0, |u| u.objects),
+        peak_tracked_bytes_sum: census.peak_tracked_bytes_sum(),
+        profile: if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        cpu_clock: CPU_CLOCK,
+    };
+    println!(
+        "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
+         shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
+         objects_l0={} objects_l1={} live_bytes={} unit={} groups={} largest_group_rows={} \
+         largest_group_objects={} peak_tracked_bytes_sum={} profile={}",
+        stamp.git,
+        stamp.arch,
+        stamp.nproc,
+        stamp.mem_total_kib,
+        stamp.tenant,
+        stamp.shard_count,
+        stamp.shard_generations,
+        stamp.shard_source.name(),
+        opt(stamp.watermark_hour),
+        stamp.pending_erasure,
+        stamp.objects,
+        stamp.objects_l0,
+        stamp.objects_l1,
+        stamp.live_bytes,
+        stamp.unit.name(),
+        stamp.groups,
+        stamp.largest_group_rows,
+        stamp.largest_group_objects,
+        stamp.peak_tracked_bytes_sum,
+        stamp.profile
+    );
 
     let figs = figures(
         &census,
@@ -359,6 +334,7 @@ async fn run(args: &Args) -> Result<bool, String> {
         refused: refused.as_deref(),
         queries: &census.queries,
         objects: &census.objects,
+        groups: &census.units,
     };
     let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
     std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
@@ -366,6 +342,81 @@ async fn run(args: &Args) -> Result<bool, String> {
         println!("incomplete: a figure is missing or repeated");
     }
     Ok(ok && refused.is_none())
+}
+
+/// One compaction output's census in pass `pass`: every side's builder over
+/// `segs`, each object GET once and its bytes dropped before the next, the
+/// builders finished and dropped before returning. Adds each side's CPU to
+/// `spent`; returns the base index census with the row-set pass's row sets.
+async fn census_output(
+    store: &dyn ObjectStoreBackend,
+    segs: &[&SegmentRef],
+    args: &Args,
+    pass: usize,
+    spent: &mut [f64; 4],
+) -> Result<Census, String> {
+    let cfg = RlogConfig::default();
+    let index_cfg = |row_sets: bool| CensusConfig {
+        indexing: true,
+        tokenize: false,
+        row_sets,
+        keep_encoded: false,
+        query_terms: args.terms.clone(),
+    };
+    let sides = if args.row_sets { 4 } else { 3 };
+    let mut builders = vec![
+        CensusBuilder::new(CensusConfig::default()),
+        CensusBuilder::new(CensusConfig {
+            tokenize: true,
+            ..CensusConfig::default()
+        }),
+        CensusBuilder::new(index_cfg(false)),
+    ];
+    if args.row_sets {
+        builders.push(CensusBuilder::new(index_cfg(true)));
+    }
+    for seg in segs {
+        let key = &seg.data_object_key;
+        let got = store
+            .get(key, GetRange::Full)
+            .await
+            .map_err(|e| format!("get {key}: {e}"))?;
+        if got.data.len() as u64 != seg.object_size {
+            return Err(format!(
+                "{key}: read {} bytes, the snapshot names {}",
+                got.data.len(),
+                seg.object_size
+            ));
+        }
+        // Rotate which pass meets the bytes first, so none always runs on a
+        // cold cache.
+        for step in 0..sides {
+            let side = (pass + step) % sides;
+            let t0 = process_cpu_s();
+            token_census::census_object(&mut builders[side], key, &got.data, &cfg)?;
+            spent[side] += process_cpu_s() - t0;
+        }
+    }
+    let mut done = Vec::with_capacity(sides);
+    for (side, b) in builders.into_iter().enumerate() {
+        let t0 = process_cpu_s();
+        done.push(b.finish()?);
+        spent[side] += process_cpu_s() - t0;
+    }
+    let row_set_pass = if args.row_sets { done.pop() } else { None };
+    let mut census = done.pop().ok_or("no index pass")?;
+    for base in &done {
+        if base.rows != census.rows || base.blocks != census.blocks {
+            return Err("the baseline and index passes saw different rows".into());
+        }
+    }
+    if let Some(rs) = row_set_pass {
+        if rs.layers != census.layers || rs.distinct_term_blocks != census.distinct_term_blocks {
+            return Err("the index passes with and without row sets differ".into());
+        }
+        census.row_sets = rs.row_sets;
+    }
+    Ok(census)
 }
 
 fn query_line(q: &QueryAnswer) -> String {
