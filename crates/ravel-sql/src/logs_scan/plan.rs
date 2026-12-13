@@ -193,7 +193,7 @@ impl PlannedBlocks {
 /// when the last handle drops.
 pub(super) struct CarriedDirs {
     pub(super) dirs: Arc<SegmentDirectories>,
-    /// The tail regions a `has_word`-only plan read holds (ADR-5009 decision
+    /// The tail regions a tail-section plan read holds (ADR-5009 decision
     /// 1), placed by every subset open of the segment so none reads them
     /// again. `None` on every other plan route.
     pub(super) sections: Option<ravel_query::CarriedPlanSections>,
@@ -779,7 +779,7 @@ fn reserve_giving_way<R, C, E>(
 /// bytes the rest of the pass has not yet caught up to consuming. See this
 /// module's doc, "Whole-object fallback carry, and its memory bound".
 ///
-/// The tail bytes a `has_word`-only plan read offers (ADR-5009 decision 1,
+/// The tail bytes a tail-section plan read offers (ADR-5009 decision 1,
 /// [`ravel_query::PlanSections`]) are bounded the same way, by a count of
 /// their own: the first `plan_concurrency` segments with a surviving block to
 /// complete with them keep them, reserved here only after the segment's
