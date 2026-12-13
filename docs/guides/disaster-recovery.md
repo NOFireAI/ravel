@@ -627,9 +627,8 @@ compaction reasoning, and the sweeper's re-verify LIST.
    still served, but those hours are never compacted. The plan outcome is the
    ordinary `BelowMinInputs { count: 0 }`; the cause shows in a warning per
    late record per pass, in `ravel_maintain_late_commit_records_total`, and in
-   `late_commit_records` from `ravel-cli maintain status --hour`. A copied
-   bucket of 114,255 commit records compacted 0 units in 19.5 hours this way.
-   Do not restore by copy when you can promote; if you must copy, plan for
+   `late_commit_records` from `ravel-cli maintain status --hour`. Do not
+   restore by copy when you can promote; if you must copy, plan for
    step 3.3's fence-off run over every sealed hour, with its erasure check.
 3. **Reconcile to a consistency point.** This step repairs the lack of
    ordering in replication, with three shipped tools:
@@ -654,14 +653,15 @@ compaction reasoning, and the sweeper's re-verify LIST.
       [operations/maintenance.md](operations/maintenance.md#commit-records-that-land-after-the-seal)).
       **Check completed erasure requests first.** A fence-off compaction
       copies a late record's rows into L1, where the rewrite of an already
-      completed erasure request never reaches them, so once the record's keep
-      ends those rows are served again. Before the run, list the tenant's
-      requests (`ravel-cli erase status --tenant <name> --signal <signal>`)
-      and, after it, resubmit every completed request whose window overlaps
-      the affected hours, from your own record of its matchers and window:
-      `erase status` prints them only for pending requests. If you have no
-      record of a completed request's matchers, keep the fence on for that
-      tenant and leave those hours uncompacted.
+      completed erasure request never reaches them. Once the sweep reclaims
+      the late record, the request's `.dreq` is deleted and those rows are
+      served again. Before the run, list the tenant's requests
+      (`ravel-cli erase status --tenant <name> --signal <signal>`) and,
+      after it, resubmit every completed request with `ravel-cli erase
+      submit`, from your own record of its matchers and window: `erase
+      status` prints them only for pending requests. If you have no record
+      of a completed request's matchers, keep the fence on for that tenant
+      and leave those hours uncompacted.
    4. Run `ravel-cli catalog verify`. It classifies catalog staleness.
       Catalog objects are derived. The fold rebuilds them over the reconciled
       commit-record set.
@@ -715,9 +715,10 @@ compaction reasoning, and the sweeper's re-verify LIST.
       then locked as it lands. On a promoted replica, set `D` on it before the
       first process starts. A default retention applies only to objects
       written after it is set, so the objects already in the replica keep
-      whatever retention replication gave them: check one current and one
-      noncurrent version per protected prefix family with the commands of
-      item 6, and treat any that carries none as a blocking finding.
+      whatever retention replication gave them: check one data object, and
+      one current and one noncurrent version per protected prefix family,
+      with the commands of item 6, and treat any that carries none as a
+      blocking finding.
 
    A server started with `--require-bucket-protection` refuses a bucket
    without Object Lock or the multipart-abort rule. It does so only when its
@@ -897,8 +898,8 @@ real rehearsal, not from estimation. The definitions are:
   acknowledged under strict ack, minus the samples the canary check reads back
   from bucket B. The seeded corpus carries one sample per export, so the
   acknowledged count is the number of exports that returned a commit token.
-  The canary check fails on any difference, more samples as well as fewer. For a
-  quiesced client-side mirror the expected value is exactly 0: `seed.sh`
+  The canary check fails on any difference, more samples as well as fewer. For
+  a quiesced client-side mirror the expected value is exactly 0: `seed.sh`
   stops its writer before `replicate.sh` copies bucket A with
   `aws s3 cp --recursive`, so every acknowledged sample is already in A when
   the copy starts. Measuring replication lag needs bucket replication and a
