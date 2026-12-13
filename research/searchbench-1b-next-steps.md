@@ -251,6 +251,177 @@ Three things stand out.
   bytes need. It is the slowest statement in the common set by a factor of
   1.7.
 
+### 1.3 The code path of each class
+
+All paths are at `65270fe`.
+
+**Every statement: the fixed path.**
+
+| step | code | object-store I/O per statement |
+|---|---|---|
+| route, authentication, admission | `services/ravel-server/src/sql.rs:205`, `:244-245`; `services/ravel-server/src/service/mod.rs:739` | none |
+| validation and complexity guard | `crates/ravel-sql/src/executor.rs:2611-2612` | none |
+| declared columns | `crates/ravel-sql/src/executor.rs:2891-2893`; served from a 60 s cache, `services/ravel-server/src/declared_columns.rs:94`, refreshed at `:458` | one GET per 60 s |
+| snapshot resolve | `crates/ravel-sql/src/executor.rs:2938-2941` into `crates/ravel-catalog/src/catalog.rs` | below |
+| shard-generation history | read "fresh and uncached on every resolve" when provisioning is enforced, `crates/ravel-catalog/src/catalog.rs:1264-1265` | one GET |
+| catalog HEAD | 30 s TTL, `crates/ravel-catalog/src/config.rs:425`; `crates/ravel-catalog/src/snapshot_resolve.rs:730-737` | one GET per 30 s |
+| pending-erasure LIST | "One LIST of `t/<th>/<sig>/del/` per resolve", `crates/ravel-catalog/src/catalog.rs:3296` | one LIST |
+| unfolded-commit LISTs | one bounded LIST per shard above the folded watermark, `crates/ravel-catalog/src/catalog.rs:3794-3797`, issued together (`:3835-3846`, joined with the erasure LIST at `:3264`) | 0 or 8 LISTs |
+| query audit | awaited before the response, `services/ravel-server/src/service/mod.rs:761-771`, but `--audit-mode` defaults to `off` (`services/ravel-server/src/config.rs:1641-1647`) and the adapter does not set it | none in this run |
+
+The LIST column of the table is explained by the fourth and fifth rows. The
+listed hours end at the clock, not at the query window:
+`window_end_ns = now_ns + clock_skew_allowance`
+(`crates/ravel-catalog/src/catalog.rs:3776`). While that hour is at or below
+the folded HEAD's watermark hour, the listing suffix is empty and only the
+erasure LIST runs (`crates/ravel-catalog/src/catalog.rs:3236-3243`): 1 LIST,
+as Q01 to Q16 show. Once the clock plus the 5-minute allowance crosses into
+the next hour, every statement lists all 8 shards: 9 LISTs, as Q17 onward
+show. The 8 LISTs are concurrent, so they cost one round trip, not eight.
+The table cannot say how long that round trip is, because the statements on
+each side of the change differ (open question 7).
+
+**Class H.**
+
+- Pushdown. A single `has_word`, an AND of them, and an OR of them on one
+  column become reader predicates and are reported exact:
+  `crates/ravel-sql/src/logs_pushdown.rs:624-630` (the OR as one
+  `AnyHasWord`), `:655-658` (one call), `:461-465` (exactness), reported by
+  `crates/ravel-sql/src/logs_provider.rs:587-592`.
+- Plan pass. A statement whose block predicate is `has_word` arms only
+  (`crates/ravel-query/src/log_fetcher.rs:447-452`) on an object above the
+  whole-object plan bound (`:3029-3030`) is planned from the object's tail:
+  the suffix probe, then the directories and BLOOM, and no BLOCKS byte
+  (docs/query-engine.md:1012-1019). The bound is 18,900,000 bytes under the
+  default policy (`crates/ravel-query/src/config.rs:1116`, from
+  `crates/ravel-query/src/log_fetcher.rs:1867-1869` and
+  `crates/ravel-query/src/config.rs:637-640`). Every partition waits for the
+  whole pass (`crates/ravel-sql/src/logs_scan/plan.rs:747-749`), which runs
+  `target_partitions` objects at a time (`:880-881`).
+- Block prune. A block survives when every token of a word passes its bloom
+  (`crates/ravel-logseg/src/reader.rs:1191-1193`). The bloom is sized for
+  about 1% false positives (`crates/ravel-codec/src/bloom.rs:22-27`). It can
+  drop a block; it cannot prove that a block matches, and it holds no counts.
+- Scan fetch. The scan asks for the pages of the surviving blocks and bridges
+  any gap up to one request cost: 6,300,000 bytes under the default
+  cost-based policy (`crates/ravel-query/src/log_fetcher.rs:6397-6400`;
+  `crates/ravel-query/src/config.rs:371-374`; the profile's 70 ms and 90 MB/s
+  at `crates/ravel-types/src/cost_profile.rs:176-177`). When the bridged runs
+  cover 75% of BLOCKS it reads the object whole (`:8847-8850`, threshold at
+  `:4802`). Pages are stored by row group of 32 blocks, column-major inside
+  the group (docs/log-segment-format.md:515-520;
+  `crates/ravel-logseg/src/writer.rs:107`). So `body` is one chunk per row
+  group, and the other columns' chunks between two `body` chunks are smaller
+  than the 6.3 MB gap. That is why a statement that needs only `body` of 44%
+  of the blocks moves 9.6 GB of a 13.7 GB tenant in which `body` is 41% of
+  the bytes (5.79 of 14.07 GB,
+  docs/adrs/5009-has-word-reads-what-it-needs.md:16-19).
+- Decode and match. Selected columns are `ts`, `stream_ref` and, for the
+  predicate, `body` (`crates/ravel-sql/src/logs_scan/mod.rs:692-698`,
+  `:741-743`; `ts` is "always decoded", `:637-638`). Pages are zstd level 3
+  (`crates/ravel-logseg/src/writer.rs:102`) and a plain page is copied once
+  after decompression (`crates/ravel-logseg/src/block.rs:2179`). The match
+  runs in place on the decoded cells
+  (`crates/ravel-logseg/src/reader.rs:2808-2810`) through a streaming
+  tokenizer that stops at the first match
+  (`crates/ravel-logseg/src/phrase.rs:101-110`;
+  `crates/ravel-codec/src/tokenizer.rs:79-104`). Separate AND arms each
+  tokenize the surviving rows again (`crates/ravel-logseg/src/reader.rs:2670-2675`).
+  For a `count(*)` no `body` array is built.
+- Parallelism. A block's decode and match is one job on the read gate
+  (`crates/ravel-sql/src/logs_scan/scan.rs:1016-1024`), which has 15 permits
+  on 16 cores (`crates/ravel-cpu-gate/src/lib.rs:54-56`). GET permits are
+  `2 * cores = 32` (`services/ravel-server/src/config.rs:5726`, `:6573-6574`)
+  and SQL partitions default to the same number
+  (`crates/ravel-query/src/config.rs:884-886`). The shard count plays no part
+  in read parallelism; with the caches off the unit of work is one object
+  (`crates/ravel-sql/src/logs_scan/mod.rs:2612-2617`).
+- No count shortcut. An answer from metadata requires an empty content
+  predicate (`crates/ravel-sql/src/logs_scan/mod.rs:2807-2808`), and the
+  reader's only "whole block matches" proof covers time and stream arms, not
+  words (`crates/ravel-logseg/src/reader.rs:2522`, `:2546`).
+- Q28 and Q29. `NOT has_word` has no pushed form
+  (`crates/ravel-sql/src/logs_pushdown.rs:660-662` handles only `LIKE` there;
+  the test at `:1451` pins that a NOT pushes nothing). The positive arm is
+  pushed and planned from blooms; the NOT is a filter above the scan, which
+  keeps `body` in the projection and builds it as an Arrow string array
+  (`crates/ravel-sql/src/logs_scan/batch.rs:3444-3453`).
+- Q69, Q70, Q71, Q75 (`ORDER BY ts DESC LIMIT 100`). A TopK publishes a
+  threshold the scan can skip blocks by only when its leading key is
+  ascending (`crates/ravel-sql/src/logs_scan/threshold.rs:113-118`). A
+  descending TopK reads and sorts every matching row. Late materialization
+  does not apply either: it needs the projection to be more than 8 columns
+  wider than the sort needs (`crates/ravel-sql/src/late_materialization.rs:383`),
+  and these select 4.
+
+**Class R.**
+
+- `regexp_like` is the SQL engine library's builtin, admitted by name
+  (`crates/ravel-sql/src/session.rs:365`). `handle_leaf` has no arm for it
+  (`crates/ravel-sql/src/logs_pushdown.rs:624-665`), so it is a filter above
+  the scan with no block predicate.
+- With no block predicate and every object inside the time window, the scan
+  takes the whole-segment fast path and has no plan pass
+  (`crates/ravel-sql/src/logs_scan/mod.rs:3215-3236`).
+- The filter keeps `body` in the projection, so every body of every block is
+  copied into an Arrow string array with a UTF-8 check per cell
+  (`crates/ravel-sql/src/logs_scan/batch.rs:3444-3453`, `:3238-3239`) in
+  batches of 8,192 rows (`crates/ravel-sql/src/logs_scan/mod.rs:489`), after
+  the decode's own copy (`crates/ravel-logseg/src/block.rs:2179`). Each body
+  byte is therefore written three times before the regex reads it.
+- Ravel's code adds no literal pre-filter for a body regex. A search of
+  `crates/ravel-sql/src` and `crates/ravel-logseg/src` for a regex or literal
+  search on the logs path finds only `memchr::memmem` for the `Contains`
+  predicate (`crates/ravel-logseg/src/reader.rs:14`), which serves `LIKE` on
+  declared string columns, not `body`. What the regex library does inside
+  the builtin was not read.
+- A LIMIT is not pushed below an inexact filter; the scan gets a hint that
+  never truncates (`crates/ravel-sql/src/logs_scan/limit_hint.rs:10-19`).
+  Q82 is fast because the engine stops pulling batches after 100 rows.
+
+**Class W.**
+
+- `"service.name" = 'x'` on a declared string column becomes a key-equality
+  arm and a prune-only `Equals` arm
+  (`crates/ravel-sql/src/logs_pushdown.rs:690-692`, `:715-717`, `:828-851`).
+  The SQL scan never turns it into a stream filter: it adds content, prune
+  and key arms only (`crates/ravel-sql/src/logs_scan/mod.rs:3764-3768`),
+  although `service.name` is part of the stream identity and STREAM_DIR sits
+  in the object's tail.
+- Either arm makes `plan_has_word_only` false
+  (`crates/ravel-query/src/log_fetcher.rs:449-452`), so the plan goes the
+  keyed route with a KEY_IDX probe (`:2906-2913`).
+- When the probe finds no usable KEY_IDX, the plan is redone without the key
+  arm (`:7279-7285`, `:2886-2897`). What is left is an `Equals` prune arm,
+  which is neither predicate-free nor skip-index-decidable (`:2527-2531`,
+  `:2567-2570`), so it lands in the fallback that reads the object with
+  every column selected (`:2648-2652`, `:2668-2674`), which for a 49 MB
+  object is a whole-object GET.
+- The benchmark tenant's objects have no KEY_IDX for `service.name`, as far
+  as the adapter shows: `load` declares the typed columns after compaction
+  and after the fold (`benchmarks/searchbench/ravel/load:65-73`), it declares
+  no key index, and a KEY_IDX section is written at flush from the
+  declaration in force then
+  (`crates/ravel-ingest/src/log_shard.rs:1059-1061`, `:1129-1130`).
+- Only the first `plan_concurrency` whole objects are carried to the scan
+  (`crates/ravel-sql/src/logs_scan/plan.rs:766-773`, `:941`). The rest are
+  fetched again, which is the second 12.4 GB of Q73.
+- A LIMIT does not shorten the plan pass, because every partition waits for
+  all of it (`crates/ravel-sql/src/logs_scan/plan.rs:747-749`). That is why
+  Q76, Q80 and Q81 read 12.9 GB to return 100 rows.
+
+**Class U.**
+
+- An OR whose arms are ANDs has no pushed form: `any_has_word_predicate`
+  accepts only an OR of bare `has_word` calls
+  (`crates/ravel-sql/src/logs_pushdown.rs:1299-1302`), and the test at
+  `:1450` pins that the shape pushes nothing.
+- So Q09 runs as class R does (fast path, whole objects, `body` built as
+  Arrow), and then evaluates the `has_word` function once per call site per
+  batch, each call tokenizing every body it is given
+  (`crates/ravel-sql/src/logs_udf.rs:149`, `:163`). Q09 has 12 call sites.
+  There are no blooms in play: all 122 thousand blocks are decoded.
+
 ## 2. Arithmetic of the targets, cold and hot
 
 ## 3. Candidate steps, ranked
