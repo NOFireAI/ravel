@@ -1036,6 +1036,19 @@ same rows, so their row sets are identical, and a block has few distinct
 row sets. Stored once each they are predicted under 10% of live bytes. That
 figure decides S8 and the census does not report it yet.
 
+The prediction stands against a measurement and a standing decision, and
+both have to be answered in S8's ADR. A row-granular full-text sidecar was
+measured once at 52% and 58% of object bytes on two public log corpora in
+8 MB objects, and was rejected on size
+(docs/adrs/5060-token-index-plane-restore-provenance-and-io-budgets.md:105-112).
+And ADR-0049 and ADR-0849 reject row-granular postings "because the scan
+re-evaluates predicates anyway", a rejection ADR-5060 keeps "for candidate
+selection" (`:116-120`). S8 as written here uses row sets for exactly that:
+to select candidate rows and, for boolean counts, to answer without the
+scan. So S8 is not an extension of ADR-5060. It asks the owner to reopen a
+rejected alternative, on the evidence that the block-granular index alone is
+predicted at 2.61 s on this benchmark against a 1.34 s target.
+
 **Size.** About 50 days across three waves (the ADR and format procedure;
 readers and protection; the builder and the planner), after the census gate.
 
@@ -1403,7 +1416,7 @@ the adapter.
 | # | measurement | expected (predicted) | if it misses |
 |---|---|---|---|
 | 1 | Q81 cold, `stats.phases[]` | `plan` wire bytes 12.9 GB (band 12.5 to 13.3); `plan_full_reads` within 10% of the object count; no KEY_IDX bytes | the class W reading in section 1.3 is wrong; re-derive S1 before any task |
-| 2 | Q76 cold and hot, same fields | the same plan bytes on both tries; wall 8.3 s (band 7.8 to 8.8) | the plan read is being cached or carried somewhere this report did not find |
+| 2 | Q76 cold and hot, same fields | the same plan bytes on both tries; wall 8.31 s cold and 7.74 s hot as in the run (band 7.3 to 8.8) | the plan read is being cached or carried somewhere this report did not find |
 | 3 | `perf` on Q16, whole server, cold try | self time: regex automaton 45% or more; Arrow string building, `memcpy` and UTF-8 checks 15% or more; zstd 25% or less; CPU busy 85% or more | regex under 25%: S4 is worth less than half its prediction and leaves the epic |
 | 4 | Q09's plan (EXPLAIN) and CPU busy | a filter above the scan with 12 `has_word` call sites; every block scanned; CPU busy 90% or more | Q09 is bound by something else; S3 keeps only Q28 and Q29 |
 | 5 | Q28 against Q01, Q29 against Q06, three cold tries each | Q28 slower by 1.05 s (band 0.7 to 1.4), Q29 by 1.35 s (band 0.9 to 1.8), at equal wire bytes | the extra is not the filter above the scan |
@@ -1443,7 +1456,7 @@ is a measurement task, and it runs now.
 
 | # | measurement | expected (predicted) | if it misses |
 |---|---|---|---|
-| 1 | `token_census --decide` with row sets on the kept tenant | base index share 3% to 10% of live bytes; build cost at or under ADR-5060's 2.5 microseconds per row | ADR-5060's gate fails as written; no epic |
+| 1 | `token_census --decide` with row sets on the kept tenant | base index share 3% to 10% of live bytes, against a go bound of 8% and a stop bound of 12% (`crates/ravel-bench/src/token_census.rs:805-808`); build cost at or under the go bound of 2.5 microseconds per row | a stop: no epic. Between the bounds: experimental only under ADR-5060, and the owner decides |
 | 2 | new figure: distinct row sets per block, and their bytes with each stored once | under 10% of live bytes; uncompressed per-term row sets 30% to 150% | over 25% stored once: row sets need another representation or an amended gate before B is an epic; a pack with counts only is worth 2.61 s, not 1.26 s |
 | 3 | `--term error` | blocks within 1% below the 53,445 the blooms keep; rows equal to Q01's count in the run | the census tokenizer and the reader's disagree; fix before any figure is used |
 | 4 | dictionary encoded bytes; terms with prefixes `charg`, `ord`, `conn`; terms ending `tion`; terms containing `nnec` | dictionary under 300 MB; tens to a few thousand terms per prefix | over 1 GB: Q19, Q26 and Q27 stay above 1 s and S9's margin goes |
@@ -1451,7 +1464,11 @@ is a measurement task, and it runs now.
 | 6 | offline, from SKIP_IDX and the census: for Q54 and Q61, the candidate blocks whose pages a narrowed read would fetch, and their bytes | under 1 GB each | the GROUP BY rows of S8's table (0.90 and 1.00 s) are too low; recompute the 1.26 s |
 
 Item 2 is the one figure in this report that can remove the route to the
-cold target, and nothing in the tree reports it today.
+cold target, and nothing in the tree reports it today. It also has a
+decision attached that a measurement cannot make: row sets used to select
+candidate rows are an alternative ADR-0049 and ADR-0849 rejected and
+ADR-5060 kept rejected (see S8, Risk). Epic B's ADR has to reopen that, and
+the stage 0 figures are the case for doing so.
 
 ### 4.3 Epic C, hot: a metadata cache tier, with ADR-4991 amended
 
