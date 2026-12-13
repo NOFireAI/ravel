@@ -1887,8 +1887,8 @@ impl HistHour {
                     None => prev.clone(),
                     Some(c) => {
                         let scale = c.scale.min(prev.scale);
-                        let mut c = c.copy_to_scale(scale);
-                        c.add_assign(&prev.copy_to_scale(scale));
+                        let mut c = c.copy_to_scale(scale).expect("one schema family");
+                        c.add_assign(&prev.copy_to_scale(scale).expect("one schema family"));
                         c
                     }
                 });
@@ -2086,8 +2086,8 @@ fn instant_hist(
     let mut result = last.clone();
     if !(is_rate && (mismatch || last.detect_reset(previous))) {
         let scale = previous.scale.min(last.scale);
-        result = result.copy_to_scale(scale);
-        result.sub_assign(&previous.copy_to_scale(scale));
+        result = result.copy_to_scale(scale).expect("one schema family");
+        result.sub_assign(&previous.copy_to_scale(scale).expect("one schema family"));
     }
     result.counter_reset_hint = ResetHint::Gauge;
     if is_rate {
@@ -2120,16 +2120,24 @@ fn windowed_rate(f: Hist, hours: &[HistHour], w: Window, how: Combine) -> Option
     let mut reduced = if how == Combine::Reassociate {
         telescoped_hist(hours, scale)?
     } else {
-        let mut reduced = last.1.copy_to_scale(scale);
-        reduced.sub_assign(&first.1.copy_to_scale(scale));
+        let mut reduced = last.1.copy_to_scale(scale).expect("one schema family");
+        reduced.sub_assign(&first.1.copy_to_scale(scale).expect("one schema family"));
         let mut once: Option<FloatHistogram> = None;
         for (k, h) in hours.iter().enumerate() {
             if !is_counter {
                 break;
             }
-            let boundary = (k > 0 && h.first.1.detect_reset(&hours[k - 1].last.1))
-                .then(|| hours[k - 1].last.1.copy_to_scale(scale));
-            let in_hour = h.correction.as_ref().map(|c| c.copy_to_scale(scale));
+            let boundary = (k > 0 && h.first.1.detect_reset(&hours[k - 1].last.1)).then(|| {
+                hours[k - 1]
+                    .last
+                    .1
+                    .copy_to_scale(scale)
+                    .expect("one schema family")
+            });
+            let in_hour = h
+                .correction
+                .as_ref()
+                .map(|c| c.copy_to_scale(scale).expect("one schema family"));
             for c in boundary.into_iter().chain(in_hour) {
                 if how == Combine::CorrectionsOnce {
                     once = Some(add_to(once, c));
@@ -2159,20 +2167,20 @@ fn windowed_rate(f: Hist, hours: &[HistHour], w: Window, how: Combine) -> Option
 fn telescoped_hist(hours: &[HistHour], scale: i32) -> Option<FloatHistogram> {
     let mut total = None;
     for (k, h) in hours.iter().enumerate() {
-        let mut inc = h.last.1.copy_to_scale(scale);
-        inc.sub_assign(&h.first.1.copy_to_scale(scale));
+        let mut inc = h.last.1.copy_to_scale(scale).expect("one schema family");
+        inc.sub_assign(&h.first.1.copy_to_scale(scale).expect("one schema family"));
         if k > 0 {
             let prev = &hours[k - 1].last.1;
             if h.first.1.detect_reset(prev) {
-                inc.add_assign(&h.first.1.copy_to_scale(scale));
+                inc.add_assign(&h.first.1.copy_to_scale(scale).expect("one schema family"));
             } else {
-                let mut gap = h.first.1.copy_to_scale(scale);
-                gap.sub_assign(&prev.copy_to_scale(scale));
+                let mut gap = h.first.1.copy_to_scale(scale).expect("one schema family");
+                gap.sub_assign(&prev.copy_to_scale(scale).expect("one schema family"));
                 inc.add_assign(&gap);
             }
         }
         if let Some(c) = &h.correction {
-            inc.add_assign(&c.copy_to_scale(scale));
+            inc.add_assign(&c.copy_to_scale(scale).expect("one schema family"));
         }
         total = Some(add_to(total, inc));
     }
