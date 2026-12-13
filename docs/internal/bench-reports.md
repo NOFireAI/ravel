@@ -818,9 +818,20 @@ serves and never a superseded L0 object
 (`token_census_tenant::fixture_serves_shard_one_and_the_part_and_no_superseded_l0`),
 GETs each object whole, and decodes the body column of
 every block (with `ts` and `stream_ref`, which every scan decodes) and no other
-column. From the bodies it builds one index shared by every object
-(`crates/ravel-bench/src/token_census.rs`), with one global block numbering
-(objects in snapshot order, blocks ascending), and encodes every layer:
+column.
+
+The census unit is the compaction output, as ADR-5060 decision 3 fixes a
+term pack at one derived object per compaction output: the served objects of
+one `(shard, ingest_hour_bucket)` pair. The binary groups the snapshot by that
+pair, in shard order, then hour, then snapshot order inside a pair
+(`token_census::tests::snapshot_order_across_outputs_does_not_change_a_byte`),
+and builds one index per output (`crates/ravel-bench/src/token_census.rs`),
+with its own dictionary and its own block numbering (the output's objects in
+snapshot order, blocks ascending). One output's builders and object bytes are
+dropped before the next output starts, so memory is bounded by the largest
+output, not the tenant. A term held by two outputs is in both dictionaries
+(`token_census::tests::a_term_in_two_outputs_is_in_both_dictionaries`). Each
+output encodes every layer:
 
 | layer | encoding | compressed |
 |---|---|---|
@@ -835,8 +846,8 @@ them) and measured apart: per term per block, the rows holding
 the term as 13-bit offsets when there are at most 512, else a bitset over the
 block's rows, not compressed. The timed index pass builds the base layers only;
 row sets are built and timed in a pass of their own. Their bytes are reported by the number of blocks
-holding the term, tested in this order: 1 block, 2 to 16, more than 1/16 of all
-blocks, and 17 up to 1/16. A block of more than 8,192 rows fails the run,
+of one output holding the term, tested in this order: 1 block, 2 to 16, more
+than 1/16 of the output's blocks, and 17 up to 1/16. A block of more than 8,192 rows fails the run,
 because a 13-bit offset cannot name its rows.
 
 Counting reads the tokenizer's output directly, with a per-term marker of the
@@ -864,8 +875,14 @@ state the run measured:
   pending request would filter from a query.
 - `objects`, `objects_l0`, `objects_l1`: served objects, by level.
 - `live_bytes`: the served objects' summed sizes.
+- `unit`: `compaction_output`, one index per output; `groups`, the number of
+  outputs; `largest_group_rows` and `largest_group_objects`, the rows and
+  objects of the output whose index held the most bytes (the one
+  `peak_tracked_bytes` reports); and `peak_tracked_bytes_sum`, every output's
+  peak summed, which the run never holds at once.
 
-The JSON report's `stamp` holds the same fields. The fixture tenant
+The JSON report's `stamp` holds the same fields, and its `groups` array holds
+each output's shard, hour, objects, rows, blocks and peak. The fixture tenant
 (`token_census_tenant::publish_fixture`) is resharded from 1 shard to 2 at
 hour 1; it holds two L0 objects in hour 0, folded; in hour 1, a compaction of
 two L0 objects into one L1 part on shard 0, with event times before the epoch,
@@ -873,11 +890,15 @@ and one L0 object on shard 1 with event times in 2191; and one pending erasure
 request that matches nothing. A resolve over `[0, now]` would serve neither of
 hour 1's live objects. On the fixture the stamp
 reads `shard_count=2 shard_generations=2 shard_source=record watermark_hour=0
-pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2435`
-(`token_census_cli`); the two L0 objects the fixture's compaction supersedes
-(1,107 bytes) are not counted.
+pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2435
+unit=compaction_output groups=3 largest_group_rows=8 largest_group_objects=2
+peak_tracked_bytes_sum=4443` (`token_census_cli`); the two L0 objects the
+fixture's compaction supersedes (1,107 bytes) are not counted.
 
-The figures:
+The figures are the tenant's: each byte, row-set, row, block and term figure
+is the sum over outputs, and each CPU figure the sum of every output's work
+in that pass. `peak_tracked_bytes` is the largest output's. The share
+denominator is still the tenant's `live_bytes`.
 
 - `live_bytes`, `rows`, `blocks`: the served objects' summed sizes from the
   snapshot, and the rows and blocks decoded.
@@ -897,10 +918,12 @@ The figures:
 the figures it leaves out are not reported missing
 (`token_census::tests::figures_are_complete_exactly_once`).
 - `distinct_terms`, `distinct_term_blocks`: distinct terms and distinct
-  (term, block) pairs.
+  (term, block) pairs of each output, summed, so a term in two outputs counts
+  twice.
 - `peak_tracked_bytes`: the most bytes the base index pass's own structures
-  held at once, from their capacities, with no row set built. It is an
-  accounting, not the process RSS.
+  held at once for any one output, from their capacities, with no row set
+  built (`token_census::tests::peak_is_the_largest_outputs_not_the_sum`). It is
+  an accounting, not the process RSS.
 - `decode_cpu_s_median`, `tokenize_cpu_s_median`, `index_cpu_s_median`:
   process CPU time of three passes over the same bytes, each the median over
   `--repeat` passes (default 5): decode only; decode plus the tokenizer over

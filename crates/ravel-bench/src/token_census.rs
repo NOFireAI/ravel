@@ -88,9 +88,9 @@ pub struct CensusConfig {
     pub query_terms: Vec<String>,
 }
 
-/// A term frequency class, by the number of blocks holding the term. Classes
-/// are tested in the order listed, so on a corpus of fewer than 272 blocks the
-/// third class is empty.
+/// A term frequency class, by the number of one unit's blocks holding the
+/// term. Classes are tested in the order listed, so in a unit of fewer than 272
+/// blocks the third class is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowSetClass {
@@ -98,9 +98,9 @@ pub enum RowSetClass {
     Df1,
     /// 2 to 16 blocks.
     Df2To16,
-    /// 17 blocks up to 1/16 of all blocks.
+    /// 17 blocks up to 1/16 of the unit's blocks.
     Df17To1_16,
-    /// More than 1/16 of all blocks.
+    /// More than 1/16 of the unit's blocks.
     DfAbove1_16,
 }
 
