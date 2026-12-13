@@ -656,12 +656,12 @@ compaction reasoning, and the sweeper's re-verify LIST.
       copies a late record's rows into L1, where the rewrite of an already
       completed erasure request never reaches them, so once the record's keep
       ends those rows are served again. Before the run, list the tenant's
-      requests (`ravel-cli erase status --tenant <name> --signal <signal>`) and, after
-      it, resubmit every completed request whose window overlaps the affected
-      hours, from your own record of its matchers and window: `erase status`
-      prints them only for pending requests. If you have no record of a completed
-      request's matchers, keep the fence on for that tenant and leave those
-      hours uncompacted.
+      requests (`ravel-cli erase status --tenant <name> --signal <signal>`)
+      and, after it, resubmit every completed request whose window overlaps
+      the affected hours, from your own record of its matchers and window:
+      `erase status` prints them only for pending requests. If you have no
+      record of a completed request's matchers, keep the fence on for that
+      tenant and leave those hours uncompacted.
    4. Run `ravel-cli catalog verify`. It classifies catalog staleness.
       Catalog objects are derived. The fold rebuilds them over the reconciled
       commit-record set.
@@ -710,9 +710,14 @@ compaction reasoning, and the sweeper's re-verify LIST.
    6. At levels 0 and 1, make sure that one current and one noncurrent
       version per protected prefix family carries retention. Use the commands
       in the platform-CLI verification checklist.
-   7. At level 2, set the bucket default retention `D` on the restore bucket
-      before the restore copy. Every restored object is then locked as it
-      lands.
+   7. At level 2, on the copy path, set the bucket default retention `D` on
+      the restore bucket before the restore copy. Every restored object is
+      then locked as it lands. On a promoted replica, set `D` on it before the
+      first process starts. A default retention applies only to objects
+      written after it is set, so the objects already in the replica keep
+      whatever retention replication gave them: check one current and one
+      noncurrent version per protected prefix family with the commands of
+      item 6, and treat any that carries none as a blocking finding.
 
    A server started with `--require-bucket-protection` refuses a bucket
    without Object Lock or the multipart-abort rule. It does so only when its
@@ -899,10 +904,10 @@ real rehearsal, not from estimation. The definitions are:
   the copy starts. Measuring replication lag needs bucket replication and a
   live writer during the disaster, and the harness uses neither. Because the
   harness restores by copy, bucket B is the re-stamped case of step 2: every
-  sealed hour in it is late, so a rehearsal proves read completeness only. It
-  runs `maintain verify-custody`, `commit reconstruct` and the catalog fold and
-  verify, but no compaction pass, so it says nothing about compaction or
-  erasure on a restored bucket.
+  sealed hour in it is late. The harness runs `maintain verify-custody`,
+  `commit reconstruct` and the catalog fold and verify, but no compaction
+  pass, so a rehearsal checks reads, custody and the catalog of a restored
+  bucket and says nothing about compaction or erasure on it.
 
 ## Rehearsal record
 
