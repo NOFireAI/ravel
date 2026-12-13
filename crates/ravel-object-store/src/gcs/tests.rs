@@ -271,11 +271,16 @@ async fn attempts_and_observed_store_time_are_recorded() {
     assert_eq!(attempts(StoreOp::Put), 2, "the 503 and the retry");
     assert_eq!(calls(StoreOp::Put), 1);
     assert_eq!(attempts(StoreOp::Get), 1);
-    assert_eq!(attempts(StoreOp::Head), 1);
+    assert_eq!(
+        attempts(StoreOp::Head),
+        2,
+        "the XML HEAD and the JSON timeCreated read"
+    );
+    assert_eq!(calls(StoreOp::Head), 1);
     assert_eq!(attempts(StoreOp::List), 1);
     assert_eq!(attempts(StoreOp::ListDelimited), 1);
     assert_eq!(attempts(StoreOp::Delete), 1);
-    assert_eq!(fake.requests().len(), 7, "every attempt counted, no more");
+    assert_eq!(fake.requests().len(), 8, "every attempt counted, no more");
 }
 
 #[tokio::test]
@@ -506,7 +511,7 @@ async fn listing_asks_for_only_the_fields_it_reads_and_the_fake_cuts_to_them() {
     assert_eq!(
         lists[0].query_param("fields"),
         Some(
-            "items(name,generation,size,updated,etag,md5Hash,componentCount),prefixes,\
+            "items(name,generation,size,timeCreated,etag,md5Hash,componentCount),prefixes,\
              nextPageToken"
         )
     );
@@ -534,6 +539,194 @@ async fn listing_asks_for_only_the_fields_it_reads_and_the_fake_cuts_to_them() {
         .await
         .expect("send");
     assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+const WRITTEN_AT: i64 = 1_790_000_000;
+const PATCHED_AT: i64 = 1_790_003_600;
+
+#[tokio::test]
+async fn stamp_is_time_created_across_metadata_update() {
+    let fake = fake().await;
+    let store = store(&fake);
+    fake.set_date_unix_secs(WRITTEN_AT);
+    let written = store
+        .put("s/k", Bytes::from_static(b"v"), PutOptions::default())
+        .await
+        .expect("put");
+    fake.set_date_unix_secs(PATCHED_AT);
+    assert!(fake.patch_metadata("s/k"));
+    assert_eq!(
+        fake.times_of("s/k"),
+        Some((WRITTEN_AT, PATCHED_AT)),
+        "the patch moved updated and left timeCreated"
+    );
+
+    let page = store.list("s/", None).await.expect("list");
+    assert_eq!(page.objects.len(), 1);
+    let listed = &page.objects[0];
+    assert_eq!(listed.last_modified_unix_ms, WRITTEN_AT * 1000);
+    assert_eq!(
+        listed.version, written.version,
+        "a patch is no new generation"
+    );
+    let delimited = store.list_delimited("s/").await.expect("delimited");
+    assert_eq!(
+        delimited.objects[0].last_modified_unix_ms,
+        WRITTEN_AT * 1000
+    );
+
+    let head = store.head("s/k").await.expect("head");
+    assert_eq!(head.last_modified_unix_ms, WRITTEN_AT * 1000);
+    let (pinned, _) = store.pin_of("s/k").await.expect("pin_of");
+    assert_eq!(pinned.last_modified_unix_ms, WRITTEN_AT * 1000);
+}
+
+#[tokio::test]
+async fn a_copy_is_stamped_with_its_own_creation_time() {
+    let fake = fake().await;
+    let store = store(&fake);
+    fake.set_date_unix_secs(WRITTEN_AT);
+    store
+        .put("c/source", Bytes::from_static(b"v"), PutOptions::default())
+        .await
+        .expect("put");
+    fake.set_date_unix_secs(PATCHED_AT);
+    fake.copy_object("c/source", "c/target").expect("copied");
+
+    let page = store.list("c/", None).await.expect("list");
+    let stamps: Vec<(&str, i64)> = page
+        .objects
+        .iter()
+        .map(|meta| (meta.key.as_str(), meta.last_modified_unix_ms))
+        .collect();
+    assert_eq!(
+        stamps,
+        [
+            ("c/source", WRITTEN_AT * 1000),
+            ("c/target", PATCHED_AT * 1000)
+        ]
+    );
+    let head = store.head("c/target").await.expect("head");
+    assert_eq!(head.last_modified_unix_ms, PATCHED_AT * 1000);
+}
+
+#[tokio::test]
+async fn head_reads_the_heads_generation_creation_time_from_the_json_api() {
+    let fake = fake().await;
+    let store = store(&fake);
+    let written = store
+        .put("h/k", Bytes::from_static(b"v"), PutOptions::default())
+        .await
+        .expect("put");
+    fake.clear_requests();
+    store.head("h/k").await.expect("head");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0].method, "HEAD");
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(
+        requests[1].path,
+        format!("/storage/v1/b/{BUCKET}/o/h%2Fk"),
+        "{requests:?}"
+    );
+    assert_eq!(requests[1].query_param("fields"), Some("timeCreated"));
+    assert_eq!(
+        requests[1].query_param("generation"),
+        Some(written.version.0.as_str())
+    );
+}
+
+#[tokio::test]
+async fn head_repeats_when_the_generation_is_replaced_before_its_stamp_read() {
+    let fake = fake().await;
+    let store = store(&fake);
+    store
+        .put("r/k", Bytes::from_static(b"v"), PutOptions::default())
+        .await
+        .expect("put");
+
+    fake.rewrite_before_next_json_gets(1);
+    fake.clear_requests();
+    let head = store.head("r/k").await.expect("head");
+    assert_eq!(fake.requests().len(), 4, "two HEAD-and-stamp rounds");
+    assert_eq!(
+        head.version.0,
+        fake.generation_of("r/k").expect("stored").to_string(),
+        "the meta is the replacing generation's"
+    );
+
+    fake.rewrite_before_next_json_gets(3);
+    fake.clear_requests();
+    let refused = store.head("r/k").await;
+    assert!(
+        matches!(&refused, Err(StoreError::Transient(m)) if m.contains("replaced")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fake.requests().len(),
+        7,
+        "three rounds, then the HEAD that tells a replacement from a delete"
+    );
+}
+
+#[tokio::test]
+async fn head_of_an_object_deleted_before_its_stamp_read_is_not_found_on_every_round() {
+    for rewrites in 0..3 {
+        let fake = fake().await;
+        let store = store(&fake);
+        store
+            .put("d/k", Bytes::from_static(b"v"), PutOptions::default())
+            .await
+            .expect("put");
+
+        fake.rewrite_before_next_json_gets(rewrites);
+        fake.delete_before_a_later_json_get();
+        fake.clear_requests();
+        let deleted = store.head("d/k").await;
+        assert!(
+            matches!(deleted, Err(StoreError::NotFound)),
+            "deleted on round {}: {deleted:?}",
+            rewrites + 1
+        );
+        let requests = fake.requests();
+        assert_eq!(
+            requests.len() as u64,
+            2 * (rewrites + 1) + 1,
+            "{requests:?}"
+        );
+        assert_eq!(requests.last().map(|r| r.method.as_str()), Some("HEAD"));
+        assert!(fake.generation_of("d/k").is_none(), "the fake deleted it");
+    }
+}
+
+#[tokio::test]
+async fn a_cas_version_overwrite_moves_the_head_and_listed_stamps() {
+    let fake = fake().await;
+    let store = store(&fake);
+    fake.set_date_unix_secs(WRITTEN_AT);
+    let first = store
+        .put("o/k", Bytes::from_static(b"v1"), PutOptions::default())
+        .await
+        .expect("put");
+    fake.set_date_unix_secs(PATCHED_AT);
+    let second = store
+        .put("o/k", Bytes::from_static(b"v2"), cas(&first.version))
+        .await
+        .expect("overwrite");
+    assert_ne!(second.version, first.version, "a new generation");
+
+    let head = store.head("o/k").await.expect("head");
+    assert_eq!(head.version, second.version);
+    assert_eq!(head.last_modified_unix_ms, PATCHED_AT * 1000);
+    let page = store.list("o/", None).await.expect("list");
+    assert_eq!(page.objects.len(), 1);
+    assert_eq!(page.objects[0].version, second.version);
+    assert_eq!(page.objects[0].last_modified_unix_ms, PATCHED_AT * 1000);
+    let delimited = store.list_delimited("o/").await.expect("delimited");
+    assert_eq!(
+        delimited.objects[0].last_modified_unix_ms,
+        PATCHED_AT * 1000
+    );
 }
 
 /// The production path: a listing client holding a credential provider sends

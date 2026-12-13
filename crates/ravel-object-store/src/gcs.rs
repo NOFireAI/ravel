@@ -169,6 +169,11 @@ const GCS_AUTHORITY: &str = "storage.googleapis.com";
 /// `object_store`'s default GCS base URL, which the listing client uses too.
 const GCS_BASE_URL: &str = "https://storage.googleapis.com";
 
+/// HEAD-and-stamp rounds one `head` makes before one more HEAD decides
+/// between `NotFound` (deleted) and reporting the object as changing too fast
+/// to read.
+const HEAD_STAMP_ATTEMPTS: usize = 3;
+
 /// How to reach one GCS bucket.
 #[derive(Debug, Clone)]
 pub struct GcsConfig {
@@ -402,22 +407,44 @@ impl GcsStore {
         })
     }
 
+    /// One XML HEAD, then one JSON `objects.get` for the HEAD's generation
+    /// with `fields=timeCreated`: the XML API's `Last-Modified` is the
+    /// update time, which a metadata patch moves, so the stamp is read from
+    /// the JSON API as a listing's is. A generation replaced between the two
+    /// requests repeats both, at most [`HEAD_STAMP_ATTEMPTS`] times. A
+    /// JSON 404 is either a replacement or a delete, so after the last round
+    /// one more HEAD tells them apart: a deleted object is `NotFound` on
+    /// every round.
     async fn head_inner(&self, key: &str) -> Result<(ObjectMeta, Pin), StoreError> {
         let path = path_of(key)?;
-        let meta = self.store.head(&path).await.map_err(map_error_common)?;
-        let etag = etag_of(key, meta.e_tag)?;
-        let generation = generation_of(key, meta.version)?;
-        let pin = Pin::from_store(etag.clone(), Some(generation.clone()));
-        Ok((
-            ObjectMeta {
-                key: meta.location.to_string(),
-                size: meta.size,
-                etag: Etag(etag),
-                version: Version(generation),
-                last_modified_unix_ms: meta.last_modified.timestamp_millis(),
-            },
-            pin,
-        ))
+        for _ in 0..HEAD_STAMP_ATTEMPTS {
+            let meta = self.store.head(&path).await.map_err(map_error_common)?;
+            let name = meta.location.to_string();
+            let etag = etag_of(key, meta.e_tag)?;
+            let generation = generation_of(key, meta.version)?;
+            let last_modified_unix_ms = match self.lister.time_created_ms(&name, &generation).await
+            {
+                Ok(ms) => ms,
+                Err(StoreError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            let pin = Pin::from_store(etag.clone(), Some(generation.clone()));
+            return Ok((
+                ObjectMeta {
+                    key: name,
+                    size: meta.size,
+                    etag: Etag(etag),
+                    version: Version(generation),
+                    last_modified_unix_ms,
+                },
+                pin,
+            ));
+        }
+        self.store.head(&path).await.map_err(map_error_common)?;
+        Err(StoreError::Transient(format!(
+            "head {key:?}: the object was replaced between its HEAD and its creation-time read \
+             {HEAD_STAMP_ATTEMPTS} times"
+        )))
     }
 }
 
