@@ -4599,7 +4599,7 @@ Each entry has exactly four fields, rendered by `stats_json::signals_json`:
 
 On `/api/v1/sql`, the `plan` entry of `stats.phases` and of each table's
 `phases` carries six more fields, the plan's RLOG wire bytes split by what
-they read (`ravel_query::PlanWireSplit`, issue #5064). The PromQL rendering
+they read (`ravel_query::PlanWireSplit`, ADR-5009's 2026-12-13 amendment). The PromQL rendering
 does not carry them.
 
 - `tailSectionWireBytes` and `tailSectionGetRequests`: the suffix probe, the
