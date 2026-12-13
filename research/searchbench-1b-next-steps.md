@@ -1269,6 +1269,71 @@ working set on a 64 GiB box.
 
 **Stage 0.** The same session as S10's.
 
+### 3.3 The considerations the task names, and where each landed
+
+| consideration | finding | step |
+|---|---|---|
+| scan and decode throughput per core | a pushed `has_word` scans about 5.5 M rows per core-second (183 ns per row, from ADR-5060's 80 core-s); a regex above the scan about 3.2 M (313 ns per row, from 88% busy over 22.2 s). Both predicted from the previous tenant's CPU figures | S6, S4 |
+| parallelism across 16 cores and 8 shards | shards play no part in a read. 32 partitions, 32 GET permits, 15 decode permits; with the caches off one object is decoded on one thread (section 1.3) | S7 |
+| S3 fetch concurrency and request size | the plateau is 10.4 to 12.4 Gbit/s and the marginal rate 13.2 Gbit/s, so the network holds at most `15 / 10.4 = 1.44` times. Whole objects are one GET of about 49 MB; the plan's GETs average 0.8 MB | S7, S5 |
+| whole-body columns fetched when less would do | every `body` statement moves all columns (the 6.3 MB bridge against 1.95 MB between `body` chunks); a count also fetches `ts`; a `service.name` plan fetches everything | S5, S1 |
+| a pre-filter or an index instead of `body` | none exists for regex; the bloom drops blocks and cannot count | S4, S6, S8 |
+| regex and LIKE cost, literal pre-filters | the regex runs above the scan on a copied Arrow array with no literal pre-filter of Ravel's own | S4, S9 |
+| count-only fast paths | none applies to a text predicate today (`crates/ravel-sql/src/logs_scan/mod.rs:2807-2808`; `crates/ravel-logseg/src/reader.rs:2546`). Block statistics hold time and stream bounds, numeric min and max, and no token counts (`crates/ravel-logseg/src/skip_index.rs:36-45`) | S8 |
+| TopK | ascending only (`crates/ravel-sql/src/logs_scan/threshold.rs:113-118`) | S2 |
+| LIMIT | reaches the scan only under exact filters; under any filter the plan pass runs to the end first (`crates/ravel-sql/src/logs_scan/plan.rs:747-749`) | S3, S4, S12 below |
+| the per-query fixed floor | 0.39 s cold, 0.28 s hot. It is 29% of the cold target's 1.34 s and 31% of the hot target's 0.89 s. By the code it is one generation-history GET, the HEAD read every 30 s, and one to nine concurrent LISTs, before any data read | open questions 7 and 8 |
+| the cache policy | section 3.2 | S10, S11 |
+| the method and the adapter | below | S1, S9 |
+
+**S12, a small step outside the table: stop the plan pass early under a
+pushed LIMIT.** Q77, Q78, Q79 and Q83 plan every object, 0.45 GB in about
+570 GETs, to return 100 rows that the first few objects hold. With exact
+filters the scan already stops at the limit
+(`crates/ravel-sql/src/logs_scan/scan.rs:1999-2001`); the plan pass does not
+(`crates/ravel-sql/src/logs_scan/plan.rs:747-749`). Planning objects in
+waves until the limit is met takes those four from 0.75 to 0.93 s to about
+0.45 s (floor plus one wave; predicted), and Q76, Q80 and Q81 with them
+after S1. Alone: `(0.45 / 0.80)^(4 / 57) = 0.96`, 6.99 s cold. After S1,
+seven statements: 0.93 times. About 5 days. No format change. Its answers
+are a legitimate subset only for a LIMIT with no ORDER BY, which is the
+shape ADR-4991's amendment already treats as variable from try to try.
+
+**What the method and the adapter cost that is not the read path.**
+
+- *The declaration order.* `load` declares the typed columns after
+  compaction, and declares no key index
+  (`benchmarks/searchbench/ravel/load:65-73`). The eight class W statements
+  then plan by reading 12.9 GB each. That is 17% of the log-sum, and it is
+  the adapter's order of steps that selects the slow path. It is still a
+  defect of the read path that an undeclared tenant pays it (S1's engine
+  route).
+- *The regex translation.* Eleven statements that are token-level by
+  definition run as whole-body regexes because there is no token-level
+  operator to translate to. That is 30% of the log-sum (S9).
+- *Q09's expansion.* "At least two of four" is written as six ANDs under an
+  OR, twelve `has_word` call sites. No other spelling is pushed either, so
+  the fix is in the engine (S3).
+- *`severity_num >= 13`.* A range on a fixed column is not pushed: declared
+  resolution refuses fixed names (`crates/ravel-sql/src/logs_pushdown.rs:761-763`).
+  Q69 therefore keeps a filter above the scan and takes 9.38 s where Q64
+  takes 8.74 s for the same 12,153 MB. One statement, 0.64 s.
+- *The time windows prune nothing.* The corpus spans 00:00:00 to 00:29:24
+  (docs/adrs/4991-searchbench-on-s3.md:23), inside both the 30-minute and
+  the 6-hour windows. That is the benchmark's design and costs Ravel only
+  the `ts` it still fetches (S5).
+- *Stream identity per pod.* ADR-5008 spread each service over every shard
+  and object to fix the load. A consequence for reads is that no object can
+  be pruned by service ("segments pruned" is 0 on every row), and a
+  service's blocks are scattered through each object, so the bridge reads
+  the whole object for a 43% service (Q73's 12.4 GB scan). A tenant
+  clustering key exists (`services/ravel-cli/src/main.rs:510`, ADR-2135)
+  and was not evaluated here (open question 9).
+- *Not a cost.* The timing is curl's round trip
+  (`benchmarks/searchbench/ravel/README.md:112-113`), results are at most
+  100 rows or a few groups, and the audit pipeline is off by default. The
+  restart before a cold try costs about 0.1 s (Q82: 0.39 s against 0.28 s).
+
 ## 4. Recommended first epics
 
 ## 5. Open questions only a measurement on the box can answer
