@@ -4604,7 +4604,9 @@ does not carry them.
 
 - `tailSectionWireBytes` and `tailSectionGetRequests`: the suffix probe, the
   footer read, and the FOOTER, FIELD_DIR, STREAM_DIR, PAGE_DIR, SKIP_IDX,
-  BLOOM, POSTINGS and KEY_IDX section reads, counting only the wanted bytes.
+  BLOOM and POSTINGS section reads, counting only the wanted bytes. KEY_IDX
+  probes are charged to the `keyIndex` phase, not here; only KEY_IDX bytes
+  that happen to fall inside the suffix probe are counted in this figure.
 - `wholeObjectWireBytes` and `wholeObjectGetRequests`: the plan's data reads,
   whether one GET of the whole object or the ranged BLOCKS reads of a plan
   that reads data (the Contains-and-prune fallback, for example), counting

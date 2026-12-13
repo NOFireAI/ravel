@@ -234,8 +234,6 @@ plan and its carry stay as decision 1 describes them.
 
 Consequences: `plan_full_reads` stops counting the shapes in item 1. A
 benchmark or test that used one of them as its whole-object fallback vehicle
-changes it to a `Contains` shape. The ravel-sql fallback tests already use
-`Contains`. ravel-bench's `cache_flag_cuts_store_gets_within_a_run` uses
-`has_word` beside an `attrs['service.name']` equality as its fallback vehicle
-and pins the fallback's GETs, so it needs the same change. That is a
-follow-up, since this change does not edit ravel-bench.
+changes it to a `Contains` shape. The ravel-sql fallback tests and
+ravel-bench's whole-object vehicle (`PROBE_MISS_SQL`, `has_word` beside a
+`LIKE` on a declared column) use one.
