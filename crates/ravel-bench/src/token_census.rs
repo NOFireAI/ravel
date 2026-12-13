@@ -3,9 +3,15 @@
 //! exists. Report-only: nothing in production calls this module, and nothing it
 //! encodes is written anywhere.
 //!
-//! Given RLOG objects, the census decodes the body column of every block and
-//! builds, in memory, one index shared by all of them, then encodes each layer
-//! for real and reports its encoded length:
+//! The unit is one compaction output (ADR-5060 decision 3: one derived object
+//! per compaction output): the served objects of one `(shard,
+//! ingest_hour_bucket)` pair, [`OutputKey`]. For each unit the census decodes
+//! the body column of every block and builds, in memory, one index over that
+//! unit's objects, then encodes each layer for real and reports its encoded
+//! length. A tenant's figures are the sum over its units ([`Census::combine`]),
+//! so a term held by two outputs is counted in both dictionaries; peak memory
+//! is the largest unit's. Block numbering, locators and the dictionary are per
+//! unit:
 //!
 //! - **dictionary**: every distinct body token, sorted, front coded in blocks
 //!   of [`DICT_BLOCK_TERMS`] terms, each block zstd compressed at
@@ -14,7 +20,7 @@
 //!   count and the lengths of its block postings and counts, and a block's
 //!   header carries the layer offsets of its first term, so a term's postings
 //!   are located from the dictionary alone.
-//! - **block postings**: per term, its blocks over one global block numbering
+//! - **block postings**: per term, its blocks over the unit's block numbering
 //!   (objects in the order given, blocks ascending). A bitset of every block
 //!   when the term is in more than 1/[`BITSET_DIVISOR`] of the blocks, else
 //!   the first block and then each gap minus one, bit packed in runs of
@@ -22,7 +28,7 @@
 //! - **counts**: per term per block, the number of distinct rows of the block
 //!   whose body holds the term, minus one, bit packed the same way. Not
 //!   compressed.
-//! - **locators**: per global block, its object ordinal, block ordinal, row
+//! - **locators**: per block of the unit, its object ordinal, block ordinal, row
 //!   count, and the offset (into BLOCKS) and stored length of its body pages
 //!   as PAGE_DIR records them; zstd compressed.
 //! - **metadata**: the tokenizer id, each object's blake3 and block count, and
@@ -38,7 +44,7 @@
 //! row that counted it, so a row holding a token twice counts once and no
 //! cache stands between a token and its count.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ravel_codec::tokenizer::for_each_token_bytes;
 use ravel_logseg::record::COL_BODY;
@@ -82,9 +88,9 @@ pub struct CensusConfig {
     pub query_terms: Vec<String>,
 }
 
-/// A term frequency class, by the number of blocks holding the term. Classes
-/// are tested in the order listed, so on a corpus of fewer than 272 blocks the
-/// third class is empty.
+/// A term frequency class, by the number of one unit's blocks holding the
+/// term. Classes are tested in the order listed, so in a unit of fewer than 272
+/// blocks the third class is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RowSetClass {
@@ -92,9 +98,9 @@ pub enum RowSetClass {
     Df1,
     /// 2 to 16 blocks.
     Df2To16,
-    /// 17 blocks up to 1/16 of all blocks.
+    /// 17 blocks up to 1/16 of the unit's blocks.
     Df17To1_16,
-    /// More than 1/16 of all blocks.
+    /// More than 1/16 of the unit's blocks.
     DfAbove1_16,
 }
 
@@ -215,15 +221,132 @@ pub struct Census {
     pub distinct_term_blocks: u64,
     /// The most bytes the builder's own structures held at once, from their
     /// capacities; an accounting, not the process RSS.
+    /// Over several units, the largest unit's: units are built one at a time.
     pub peak_tracked_bytes: u64,
     pub queries: Vec<QueryAnswer>,
+    /// One unit's layers; `None` for a census combined over several units.
     pub encoded: Option<EncodedLayers>,
+    /// What one index covers.
+    pub unit: CensusUnit,
+    /// Each unit the census built, in build order.
+    pub units: Vec<UnitFigures>,
 }
 
 impl Census {
     pub fn row_set(&self, class: RowSetClass) -> RowSetFigures {
         self.row_sets[class.index()]
     }
+
+    /// The unit whose builder held the most bytes, the first such in build
+    /// order on a tie.
+    pub fn largest_unit(&self) -> Option<&UnitFigures> {
+        self.units.iter().rev().max_by_key(|u| u.peak_tracked_bytes)
+    }
+
+    /// Every unit's peak, summed: what one builder over all of them would have
+    /// held at least, and what the census never holds at once.
+    pub fn peak_tracked_bytes_sum(&self) -> u64 {
+        self.units.iter().map(|u| u.peak_tracked_bytes).sum()
+    }
+
+    /// The census of a tenant whose compaction outputs are `outputs`, each
+    /// built alone, in the order given: every layer, row-set, row, block, term
+    /// and query figure summed, the objects and units concatenated, and the
+    /// peak the largest output's.
+    pub fn combine(outputs: Vec<(OutputKey, Census)>) -> Census {
+        let mut total = Census {
+            unit: CensusUnit::CompactionOutput,
+            ..Census::default()
+        };
+        for (key, c) in outputs {
+            total.rows += c.rows;
+            total.blocks += c.blocks;
+            total.layers.dictionary += c.layers.dictionary;
+            total.layers.block_postings += c.layers.block_postings;
+            total.layers.counts += c.layers.counts;
+            total.layers.locators += c.layers.locators;
+            total.layers.metadata += c.layers.metadata;
+            for (t, r) in total.row_sets.iter_mut().zip(c.row_sets) {
+                t.bytes += r.bytes;
+                t.pairs += r.pairs;
+            }
+            total.distinct_terms += c.distinct_terms;
+            total.distinct_term_blocks += c.distinct_term_blocks;
+            total.peak_tracked_bytes = total.peak_tracked_bytes.max(c.peak_tracked_bytes);
+            if total.queries.is_empty() {
+                total.queries = c.queries;
+            } else {
+                for (t, q) in total.queries.iter_mut().zip(c.queries) {
+                    if let (
+                        QueryAnswer::Single { blocks, rows, .. },
+                        QueryAnswer::Single {
+                            blocks: b, rows: r, ..
+                        },
+                    ) = (t, q)
+                    {
+                        *blocks += b;
+                        *rows += r;
+                    }
+                }
+            }
+            total.objects.extend(c.objects);
+            total.units.extend(c.units.into_iter().map(|u| UnitFigures {
+                output: Some(key),
+                ..u
+            }));
+        }
+        total
+    }
+}
+
+/// What one index covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CensusUnit {
+    /// Every object given, in one index: [`census`].
+    #[default]
+    Single,
+    /// One index per compaction output: [`census_outputs`], and the tenant
+    /// binary.
+    CompactionOutput,
+}
+
+impl CensusUnit {
+    pub fn name(self) -> &'static str {
+        match self {
+            CensusUnit::Single => "single",
+            CensusUnit::CompactionOutput => "compaction_output",
+        }
+    }
+}
+
+/// A compaction output: the objects of one shard and ingest hour. Orders by
+/// shard, then hour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OutputKey {
+    pub shard: u32,
+    pub ingest_hour_bucket: u32,
+}
+
+/// One unit's own figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitFigures {
+    /// `None` for a [`CensusUnit::Single`] census.
+    pub output: Option<OutputKey>,
+    pub objects: u64,
+    pub rows: u64,
+    pub blocks: u64,
+    pub peak_tracked_bytes: u64,
+}
+
+/// `items` grouped by compaction output: groups by shard, then hour, and the
+/// order of `items` inside a group.
+pub fn group_by_output<T>(items: &[T], key: impl Fn(&T) -> OutputKey) -> Vec<(OutputKey, Vec<&T>)> {
+    let mut groups: BTreeMap<OutputKey, Vec<&T>> = BTreeMap::new();
+    for item in items {
+        groups.entry(key(item)).or_default().push(item);
+    }
+    groups.into_iter().collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,7 +607,17 @@ impl CensusBuilder {
         self.peak = self.peak.max(self.tracked() + extra);
     }
 
-    /// Encodes every layer and returns the census.
+    fn unit_figures(&self) -> UnitFigures {
+        UnitFigures {
+            output: None,
+            objects: self.objects.len() as u64,
+            rows: self.rows,
+            blocks: self.locators.len() as u64,
+            peak_tracked_bytes: self.peak,
+        }
+    }
+
+    /// Encodes every layer and returns the census of this one unit.
     pub fn finish(mut self) -> Result<Census, String> {
         let blocks = self.locators.len() as u64;
         let mut census = Census {
@@ -493,6 +626,7 @@ impl CensusBuilder {
             ..Census::default()
         };
         if !self.cfg.indexing {
+            census.units = vec![self.unit_figures()];
             census.objects = self.objects;
             return Ok(census);
         }
@@ -656,6 +790,7 @@ impl CensusBuilder {
             .collect();
         self.note_peak(order_bytes + encoded_capacity(&out));
         census.peak_tracked_bytes = self.peak;
+        census.units = vec![self.unit_figures()];
         census.objects = self.objects;
         if self.cfg.keep_encoded {
             census.encoded = Some(out);
@@ -783,7 +918,8 @@ fn body_extent(page_dir: &ravel_logseg::page_dir::PageDir, block: usize) -> Opti
     Some(extent.unwrap_or((0, 0)))
 }
 
-/// A census over `objects` (`(key, bytes)`), in order.
+/// A census over `objects` (`(key, bytes)`), in order, as one unit: one index
+/// over all of them ([`CensusUnit::Single`]).
 pub fn census(objects: &[(&str, &[u8])], config: CensusConfig) -> Result<Census, String> {
     let cfg = RlogConfig::default();
     let mut builder = CensusBuilder::new(config);
@@ -791,6 +927,21 @@ pub fn census(objects: &[(&str, &[u8])], config: CensusConfig) -> Result<Census,
         census_object(&mut builder, key, bytes, &cfg)?;
     }
     builder.finish()
+}
+
+/// A census over `objects` (`(output, key, bytes)`) with one index per
+/// compaction output ([`CensusUnit::CompactionOutput`]): outputs in
+/// [`group_by_output`] order, each built and finished before the next begins.
+pub fn census_outputs(
+    objects: &[(OutputKey, &str, &[u8])],
+    config: CensusConfig,
+) -> Result<Census, String> {
+    let mut outputs = Vec::new();
+    for (key, group) in group_by_output(objects, |o| o.0) {
+        let input: Vec<(&str, &[u8])> = group.iter().map(|o| (o.1, o.2)).collect();
+        outputs.push((key, census(&input, config.clone())?));
+    }
+    Ok(Census::combine(outputs))
 }
 
 /// The ADR-5060 decision 1 gate for one corpus.
@@ -1165,8 +1316,12 @@ mod tests {
         assert_eq!(single(&c, 2), (1, 4_096));
     }
 
-    /// The fixture's terms, by global block (0 and 1 in the first object, 2
-    /// in the second), with each block's distinct-row count:
+    /// The census unit here is one index over both fixture objects
+    /// ([`CensusUnit::Single`]): they are one compaction output, shard 0 hour 0
+    /// of the fixture tenant, so the single-unit figures are that output's.
+    ///
+    /// The fixture's terms, by block (0 and 1 in the first object, 2 in the
+    /// second), with each block's distinct-row count:
     ///
     /// disk 0:1 1:1 2:1; error 0:2 1:1; full 0:1; istanbul 1:1 2:1;
     /// ok 0:1 1:1 2:1; retry 0:1 2:1.
@@ -1185,6 +1340,8 @@ mod tests {
     #[test]
     fn exact_layer_bytes_on_fixture() {
         let c = fixture_census();
+        assert_eq!(c.unit, CensusUnit::Single);
+        assert_eq!(c.units.len(), 1);
         assert_eq!(c.rows, 8);
         assert_eq!(c.blocks, 3);
         assert_eq!(c.distinct_terms, 6);
@@ -1493,6 +1650,119 @@ mod tests {
         assert_eq!(c.layers.block_postings, 5 + 2);
         assert_eq!(lookup(&enc, 40, b"rare"), Some((vec![3, 10], vec![1, 1])));
         assert_eq!(single(&c, 0), (2, 2));
+    }
+
+    const H0: OutputKey = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: 0,
+    };
+    const H1: OutputKey = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: 1,
+    };
+    const S1: OutputKey = OutputKey {
+        shard: 1,
+        ingest_hour_bucket: 0,
+    };
+
+    /// Two hours of shard 0, one object each, sharing the term `shared`.
+    fn two_hours() -> (Vec<u8>, Vec<u8>) {
+        (
+            rlog_object(&["alpha shared", "beta", "alpha"], 1_000, 1).unwrap(),
+            rlog_object(&["shared gamma"], 9_000, 2).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_term_in_two_outputs_is_in_both_dictionaries() {
+        let (x, y) = two_hours();
+        let grouped = census_outputs(
+            &[(H0, "x", &x[..]), (H1, "y", &y[..])],
+            indexing(&["shared"]),
+        )
+        .unwrap();
+        let alone_x = census(&[("x", &x[..])], indexing(&["shared"])).unwrap();
+        let alone_y = census(&[("y", &y[..])], indexing(&["shared"])).unwrap();
+        let tenant_wide = census(&[("x", &x[..]), ("y", &y[..])], indexing(&["shared"])).unwrap();
+
+        assert_eq!(grouped.unit, CensusUnit::CompactionOutput);
+        // alpha, beta, shared; gamma, shared: `shared` counted in each output.
+        assert_eq!((alone_x.distinct_terms, alone_y.distinct_terms), (3, 2));
+        assert_eq!(grouped.distinct_terms, 5);
+        assert_eq!(tenant_wide.distinct_terms, 4);
+        // Each output's dictionary is encoded on its own and the tenant's is
+        // their sum, not the one dictionary holding `shared` once.
+        // The zstd-encoded dictionaries as zstd level 3 encodes them.
+        assert_eq!(alone_x.layers.dictionary, 59);
+        assert_eq!(alone_y.layers.dictionary, 50);
+        assert_eq!(grouped.layers.dictionary, 109);
+        assert_eq!(tenant_wide.layers.dictionary, 69);
+        // Metadata carries the tokenizer id and layer lengths once per output:
+        // 29 + 33 per object, twice, where one index pays 29 + 2 * 33.
+        assert_eq!(grouped.layers.metadata, 2 * (29 + 33));
+        assert_eq!(tenant_wide.layers.metadata, 29 + 2 * 33);
+        assert_eq!(
+            grouped.layers.base(),
+            alone_x.layers.base() + alone_y.layers.base()
+        );
+        assert_eq!((grouped.rows, grouped.blocks), (4, 2));
+        // The query sums over outputs: one block and row in each.
+        assert_eq!(single(&grouped, 0), (2, 2));
+        let keys: Vec<Option<OutputKey>> = grouped.units.iter().map(|u| u.output).collect();
+        assert_eq!(keys, [Some(H0), Some(H1)]);
+        assert_eq!(grouped.encoded, None);
+    }
+
+    #[test]
+    fn peak_is_the_largest_outputs_not_the_sum() {
+        let (x, y) = two_hours();
+        let bodies: Vec<String> = (0..30).map(|i| format!("big{i} tail{}", i % 7)).collect();
+        let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let big = rlog_object(&refs, 20_000, 3).unwrap();
+        let grouped = census_outputs(
+            &[(H0, "x", &x[..]), (S1, "big", &big[..]), (H1, "y", &y[..])],
+            indexing(&[]),
+        )
+        .unwrap();
+        let peaks: Vec<u64> = [&x, &big, &y]
+            .iter()
+            .map(|o| {
+                census(&[("o", &o[..])], indexing(&[]))
+                    .unwrap()
+                    .peak_tracked_bytes
+            })
+            .collect();
+        let largest = *peaks.iter().max().unwrap();
+        assert_eq!(largest, peaks[1], "the 30-row output is the largest");
+        assert_eq!(grouped.peak_tracked_bytes, largest);
+        assert_eq!(grouped.peak_tracked_bytes_sum(), peaks.iter().sum::<u64>());
+        assert!(grouped.peak_tracked_bytes < grouped.peak_tracked_bytes_sum());
+        let l = grouped.largest_unit().unwrap();
+        assert_eq!((l.output, l.objects, l.rows), (Some(S1), 1, 30));
+        assert_eq!(grouped.units.len(), 3);
+    }
+
+    #[test]
+    fn snapshot_order_across_outputs_does_not_change_a_byte() {
+        let (x, y) = two_hours();
+        let x2 = rlog_object(&["alpha delta"], 5_000, 4).unwrap();
+        let z = rlog_object(&["shared zeta"], 7_000, 5).unwrap();
+        // x before x2 inside shard 0 hour 0 in every order: the order inside
+        // an output is the snapshot's and is kept.
+        let orders: [[(OutputKey, &str, &[u8]); 4]; 3] = [
+            [(H0, "x", &x), (H0, "x2", &x2), (H1, "y", &y), (S1, "z", &z)],
+            [(S1, "z", &z), (H1, "y", &y), (H0, "x", &x), (H0, "x2", &x2)],
+            [(H1, "y", &y), (H0, "x", &x), (S1, "z", &z), (H0, "x2", &x2)],
+        ];
+        let first = census_outputs(&orders[0], indexing(&["shared"])).unwrap();
+        for order in &orders[1..] {
+            assert_eq!(census_outputs(order, indexing(&["shared"])).unwrap(), first);
+        }
+        let keys: Vec<Option<OutputKey>> = first.units.iter().map(|u| u.output).collect();
+        // Shard first, then hour: shard 1 hour 0 sorts after shard 0 hour 1.
+        assert_eq!(keys, [Some(H0), Some(H1), Some(S1)]);
+        let objects: Vec<&str> = first.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(objects, ["x", "x2", "y", "z"]);
     }
 
     #[test]

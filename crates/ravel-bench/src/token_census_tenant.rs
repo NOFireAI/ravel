@@ -1,5 +1,6 @@
 //! The tenant side of the token census (issue #5062): which objects a census
-//! reads, and the built-in fixture tenant it can read instead of a real one.
+//! reads, how they group into compaction outputs (the census unit), and the
+//! built-in fixture tenant it can read instead of a real one.
 //!
 //! The objects come from one logs resolve through ravel-catalog with
 //! provisioning enforcement on, so the tenant's own shard-generation history
@@ -27,7 +28,7 @@ use ravel_types::{Signal, TenantHash, TimeRange};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::token_census::{fixture_objects, rlog_object};
+use crate::token_census::{OutputKey, fixture_objects, group_by_output, rlog_object};
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
 
@@ -79,6 +80,20 @@ pub struct Served {
 impl Served {
     pub fn live_bytes(&self) -> u64 {
         self.segments.iter().map(|s| s.object_size).sum()
+    }
+
+    /// The served objects by compaction output, the census unit: by shard,
+    /// then ingest hour, and snapshot order inside an output.
+    pub fn outputs(&self) -> Vec<(OutputKey, Vec<&SegmentRef>)> {
+        group_by_output(&self.segments, output_key)
+    }
+}
+
+/// The compaction output `seg` belongs to.
+pub fn output_key(seg: &SegmentRef) -> OutputKey {
+    OutputKey {
+        shard: seg.shard,
+        ingest_hour_bucket: seg.ingest_hour_bucket,
     }
 }
 

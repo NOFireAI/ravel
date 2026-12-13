@@ -1,6 +1,7 @@
 //! The token_census binary's stdout and JSON report on its built-in fixture:
-//! the stamp names the fixture's shards, fold watermark, pending erasure and
-//! served objects by level; every figure line appears exactly once; live
+//! the stamp names the fixture's shards, fold watermark, pending erasure,
+//! served objects by level and the census unit (one index per compaction
+//! output, three on the fixture); every figure line appears exactly once; live
 //! bytes, rows, blocks and the decision are the served set's; and the report
 //! carries the same stamp and figures. The CPU figures are timings, so the
 //! test asserts only that each is printed once, finite or marked noisy, and
@@ -49,7 +50,9 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     assert!(
         stamp.contains(
             " shard_count=2 shard_generations=2 shard_source=record watermark_hour=0 \
-             pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2435 "
+             pending_erasure=1 objects=4 objects_l0=3 objects_l1=1 live_bytes=2435 \
+             unit=compaction_output groups=3 largest_group_rows=8 largest_group_objects=2 \
+             peak_tracked_bytes_sum=4443 "
         ),
         "{stamp}"
     );
@@ -83,18 +86,30 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         "figure live_bytes 2435",
         "figure rows 13",
         "figure blocks 5",
-        "figure base_index_bytes 359",
-        "figure base_index_share 0.147433",
-        "figure distinct_terms 14",
+        // Three compaction outputs, each its own index: A and B (shard 0,
+        // hour 0), the L1 part (shard 0, hour 1) and the shard-1 L0 (hour
+        // 1). Every figure is the sum over the three. `error` is in the first
+        // and third outputs, so it is in two dictionaries: 6 + 5 + 4 = 15
+        // terms where one tenant-wide index holds 14.
+        "figure base_index_bytes 534",
+        "figure base_index_share 0.219302",
+        "figure distinct_terms 15",
         "figure distinct_term_blocks 22",
-        "figure layer_bytes.block_postings 14",
-        "figure layer_bytes.counts 17",
-        "figure layer_bytes.metadata 161",
-        // The base index pass's own accounting: it builds no row set (2,875
-        // when it does, from the row-set buffer).
-        "figure peak_tracked_bytes 2867",
-        "figure row_set_bytes.df_1 23",
-        "figure row_set_bytes.df_2_16 28",
+        "figure layer_bytes.dictionary 230",
+        // A 1-byte bitset per term per output: 6 + 5 + 4.
+        "figure layer_bytes.block_postings 15",
+        // 7 + 7 (cache in 3 rows and warn in 2 pack at widths 2 and 1) + 4.
+        "figure layer_bytes.counts 18",
+        "figure layer_bytes.locators 52",
+        // Per output 29 bytes plus 33 per object: 95 + 62 + 62.
+        "figure layer_bytes.metadata 219",
+        // The largest output's base index pass (A and B), not the sum over
+        // the three (peak_tracked_bytes_sum in the stamp); it builds no row
+        // set.
+        "figure peak_tracked_bytes 1686",
+        // Each single-block output's terms are df 1 there: 2 + 15 + 8.
+        "figure row_set_bytes.df_1 25",
+        "figure row_set_bytes.df_2_16 26",
         // "error" in both blocks of A and in the shard-1 object.
         "query \"ERROR\" token=\"error\" blocks=3 rows=4",
         "query \"  \" tokenizes to nothing; not counted",
@@ -104,11 +119,11 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     assert!(!stdout.contains("refused:"), "{stdout}");
     let decide: Vec<&&str> = lines.iter().filter(|l| l.starts_with("decide ")).collect();
     assert_eq!(decide.len(), 1, "{stdout}");
-    // A share of 0.147433 is past the 0.12 stop bound whatever the CPU.
+    // A share of 0.219302 is past the 0.12 stop bound whatever the CPU.
     let verdict = decide[0].split_whitespace().nth(1).unwrap();
     assert_eq!(verdict, "STOP", "{stdout}");
     assert!(
-        decide[0].starts_with("decide STOP base_index_share=0.147433 build_cpu_us_per_row="),
+        decide[0].starts_with("decide STOP base_index_share=0.219302 build_cpu_us_per_row="),
         "{stdout}"
     );
 
@@ -140,10 +155,55 @@ fn fixture_run_prints_every_figure_once_and_decides() {
             Some(4),
             Some(3),
             Some(1),
-            Some(2435)
+            Some(2435),
         ),
         "{s}"
     );
+    assert_eq!(
+        (
+            s["unit"].as_str(),
+            s["groups"].as_u64(),
+            s["largest_group_rows"].as_u64(),
+            s["largest_group_objects"].as_u64(),
+            s["peak_tracked_bytes_sum"].as_u64(),
+        ),
+        (
+            Some("compaction_output"),
+            Some(3),
+            Some(8),
+            Some(2),
+            Some(4443),
+        ),
+        "{s}"
+    );
+    // One entry per output, by shard then hour; their peaks sum to the
+    // stamp's and the largest is the figure.
+    let groups: Vec<(u64, u64, u64, u64, u64)> = report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["output"]["shard"].as_u64().unwrap(),
+                g["output"]["ingest_hour_bucket"].as_u64().unwrap(),
+                g["objects"].as_u64().unwrap(),
+                g["rows"].as_u64().unwrap(),
+                g["blocks"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        vec![(0, 0, 2, 8, 3), (0, 1, 1, 3, 1), (1, 1, 1, 2, 1)]
+    );
+    let peaks: Vec<u64> = report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["peak_tracked_bytes"].as_u64().unwrap())
+        .collect();
+    assert_eq!(peaks.iter().sum::<u64>(), 4443);
+    assert_eq!(peaks.iter().max(), Some(&1686));
     let names: Vec<&str> = report["figures"]
         .as_array()
         .unwrap()
@@ -194,11 +254,11 @@ fn row_sets_off_leaves_out_their_figures_and_still_decides() {
     assert_eq!(names, token_census::figure_names(false), "{stdout}");
     assert!(!stdout.contains("row_set_"), "{stdout}");
     assert!(
-        stdout.contains("\nfigure base_index_bytes 359\n"),
+        stdout.contains("\nfigure base_index_bytes 534\n"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("\ndecide STOP base_index_share=0.147433 "),
+        stdout.contains("\ndecide STOP base_index_share=0.219302 "),
         "{stdout}"
     );
     let report: serde_json::Value =

@@ -105,6 +105,31 @@ async fn fixture_serves_shard_one_and_the_part_and_no_superseded_l0() {
     assert_eq!(served.pending_erasure, 1);
     assert_eq!((served.objects_l0, served.objects_l1), (3, 1));
 
+    // The census unit: three compaction outputs, by shard then hour, the
+    // two hour-0 L0 in one output and each hour-1 object in its own.
+    let outputs: Vec<(u32, u32, Vec<SegmentLevel>)> = served
+        .outputs()
+        .into_iter()
+        .map(|(k, segs)| {
+            (
+                k.shard,
+                k.ingest_hour_bucket,
+                segs.iter().map(|s| s.level.clone()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(
+        outputs
+            .iter()
+            .map(|(s, h, l)| (*s, *h, l.len()))
+            .collect::<Vec<_>>(),
+        vec![(0, 0, 2), (0, 1, 1), (1, 1, 1)]
+    );
+    assert!(outputs[0].2.iter().all(|l| *l == SegmentLevel::L0));
+    assert!(matches!(outputs[1].2[0], SegmentLevel::L1 { .. }));
+    assert_eq!(outputs[2].2[0], SegmentLevel::L0);
+
     // live_bytes, rows and blocks are the served set's, exactly.
     let served_bytes: u64 = layout.served.iter().map(|o| o.size).sum();
     assert_eq!(served.live_bytes(), served_bytes);
