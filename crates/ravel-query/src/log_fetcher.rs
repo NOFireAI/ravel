@@ -420,20 +420,6 @@ impl LogQuery {
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
     #[must_use]
     pub fn plan_has_word_only(&self) -> bool {
-        fn has_word_only(p: &Predicate) -> bool {
-            match p {
-                Predicate::HasWord {
-                    field: FieldSel::Body | FieldSel::SeverityText,
-                    ..
-                }
-                | Predicate::AnyHasWord {
-                    field: FieldSel::Body | FieldSel::SeverityText,
-                    ..
-                } => true,
-                Predicate::And(arms) => !arms.is_empty() && arms.iter().all(has_word_only),
-                _ => false,
-            }
-        }
         let Self {
             ts_min_ns: _,
             ts_max_ns: _,
@@ -450,6 +436,70 @@ impl LogQuery {
             && stream_attrs.is_empty()
             && key_equals.is_empty()
             && key_in.is_none()
+    }
+
+    /// Whether a plan pass can name this query's surviving blocks from tail
+    /// sections alone (ADR-5009 decision 1 and its 2026-12-13 amendment): the
+    /// content list holds one or more `has_word` arms as
+    /// [`plan_has_word_only`](Self::plan_has_word_only) defines them and
+    /// nothing else, and every prune-only arm is one the skip index or
+    /// POSTINGS decides: a [`Predicate::NumRange`], a [`Predicate::NumNotEq`]
+    /// or an [`Predicate::Equals`] on an attribute (a declared `Str`/`Bytes`
+    /// column's equality, or `attrs['k'] = 'v'`). Stream-attribute arms
+    /// (resolved through STREAM_DIR) and KEY_IDX arms are allowed.
+    ///
+    /// For such a query `RlogReader::scan_blocks` reads SKIP_IDX, PAGE_DIR,
+    /// STREAM_DIR, FIELD_DIR, BLOOM and, for an attribute equality, POSTINGS,
+    /// and no BLOCKS byte, so the plan places those sections
+    /// ([`FilterSections::for_query`]) and runs that prune on them. A content
+    /// arm of any other kind (a `Contains`, an `Equals` on the body) keeps the
+    /// whole-object plan.
+    ///
+    /// Destructures `Self` by name for the reason
+    /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
+    #[must_use]
+    pub fn plan_from_tail_sections(&self) -> bool {
+        fn tail_decided(p: &Predicate) -> bool {
+            matches!(
+                p,
+                Predicate::NumRange { .. }
+                    | Predicate::NumNotEq { .. }
+                    | Predicate::Equals {
+                        field: FieldSel::Attr(_),
+                        ..
+                    }
+            )
+        }
+        let Self {
+            ts_min_ns: _,
+            ts_max_ns: _,
+            // Resolved through STREAM_DIR into a `StreamIn` arm.
+            stream_attrs: _,
+            content,
+            prune,
+            erasure: _,
+            // Probed in KEY_IDX before the directories are read.
+            key_equals: _,
+            key_in: _,
+        } = self;
+        !content.is_empty() && content.iter().all(has_word_only) && prune.iter().all(tail_decided)
+    }
+}
+
+/// Whether `p` is a `has_word` arm on `body` or `severity_text`, or an
+/// And-flattened list of them.
+fn has_word_only(p: &Predicate) -> bool {
+    match p {
+        Predicate::HasWord {
+            field: FieldSel::Body | FieldSel::SeverityText,
+            ..
+        }
+        | Predicate::AnyHasWord {
+            field: FieldSel::Body | FieldSel::SeverityText,
+            ..
+        } => true,
+        Predicate::And(arms) => !arms.is_empty() && arms.iter().all(has_word_only),
+        _ => false,
     }
 }
 
@@ -2905,6 +2955,7 @@ impl LogSegmentFetcher {
         };
         let keys = match known {
             Some(blocks) => PlanKeys::Known(blocks),
+            None if query.has_key_arms() => PlanKeys::Probe,
             None if self.plans_from_blooms(seg_ref, query) => PlanKeys::Unrestricted,
             None => PlanKeys::Probe,
         };
@@ -3019,14 +3070,19 @@ impl LogSegmentFetcher {
     }
 
     /// Whether [`plan_segment_keyed`](Self::plan_segment_keyed) plans
-    /// `seg_ref` from its directories and BLOOM rather than reading it whole
-    /// (ADR-5009 decision 1): the query's block predicate is `has_word` arms
-    /// only ([`LogQuery::plan_has_word_only`]) and the object is above
+    /// `seg_ref` from its tail sections rather than reading it whole
+    /// (ADR-5009 decision 1 and its 2026-12-13 amendment): the query's block
+    /// predicate is `has_word` arms with only tail-decided prune, stream and
+    /// KEY_IDX arms beside them ([`LogQuery::plan_from_tail_sections`]) and
+    /// the object is above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound). The caller
-    /// still requires an ordered span that overlaps the query window.
+    /// still requires an ordered span that overlaps the query window. A query
+    /// with KEY_IDX arms probes KEY_IDX first; unless an arm is absent it then
+    /// plans from the tail sections, restricted to the probe's block set when
+    /// the probe names one.
     #[must_use]
     pub fn plans_from_blooms(&self, seg_ref: &SegmentRef, query: &LogQuery) -> bool {
-        query.plan_has_word_only() && seg_ref.object_size > self.plan_whole_object_bound()
+        query.plan_from_tail_sections() && seg_ref.object_size > self.plan_whole_object_bound()
     }
 
     /// Whether [`probe_segment_keyed`](Self::probe_segment_keyed) reads
@@ -7271,11 +7327,15 @@ impl BlockRangeFetcher {
                 .await?
             }
         };
-        let unrestricted = matches!(keys, PlanKeys::Unrestricted);
+        let tail_plan = plan_present && query.plan_from_tail_sections();
         let key_blocks = match probe {
-            _ if unrestricted => None,
+            _ if matches!(keys, PlanKeys::Unrestricted) => None,
             Some(KeyProbe::Absent) => return Ok(KeyedPlanRead::Absent { fetch: stats }),
             Some(KeyProbe::Present(blocks)) if plan_present => Some(blocks),
+            // A probe that pruned nothing leaves a tail-decided query
+            // (ADR-5009 decision 1, 2026-12-13 amendment) to the plan below,
+            // with no key restriction, rather than the whole-object fallback.
+            Some(KeyProbe::Declined) if tail_plan => None,
             Some(KeyProbe::Present(_) | KeyProbe::Declined) | None => {
                 return Ok(KeyedPlanRead::Unkeyed {
                     primed: PrimedProbe {
@@ -7285,6 +7345,8 @@ impl BlockRangeFetcher {
                 });
             }
         };
+        // No key restriction: the plan's tail bytes are offered to the scan.
+        let unrestricted = key_blocks.is_none();
 
         // `plan_skip_decidable` without its at-least-one-arm rule, which is a
         // cost choice: with no content, stream or POSTINGS arm the reader's
