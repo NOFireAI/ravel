@@ -52,7 +52,7 @@ five classes by the code path they take (section 1.3 has the evidence):
 
 | class | statements | n | cold geomean s | hot geomean s | share of the log-sum |
 |---|---|---|---|---|---|
-| H: `has_word` planned from blooms, then scanned | Q01-Q08 less Q09, Q10-Q12, Q14, Q15, Q28-Q30, Q32, Q54-Q57, Q60-Q65, Q67, Q69-Q71, Q75 | 32 | 6.01 | 5.91 | 50.7% |
+| H: `has_word` planned from blooms, then scanned | Q01-Q08, Q10-Q12, Q14, Q15, Q28-Q30, Q32, Q54-Q57, Q60-Q65, Q67, Q69-Q71, Q75 | 32 | 6.01 | 5.91 | 50.7% |
 | R: body regex evaluated above the scan | Q16-Q21, Q25-Q27, Q58, Q74 | 11 | 21.71 | 21.81 | 29.9% |
 | W: `"service.name" = ...`, planned by reading every object whole | Q31, Q66, Q68, Q72, Q73, Q76, Q80, Q81 | 8 | 11.73 | 11.17 | 17.4% |
 | U: boolean `has_word` shape with no pushed form | Q09 | 1 | 53.23 | 53.12 | 3.5% |
@@ -161,13 +161,95 @@ Three things stand out.
 
    The slope is 1 / 0.604 = 1.66 GB/s, which is 13.2 Gbit/s: each extra
    gigabyte costs what it costs to move it at 88% of the rated ceiling. The
-   intercept, 1.46 s, is what a `has_word` statement pays before bytes: it is
-   2.6 times the 0.57 s mean of the three F statements that run the same
-   plan and stop (Q77, Q79 and Q83 less the 0.39 s floor is 0.36 to
-   0.41 s of plan). Section 1.2 splits the intercept.
+   intercept, 1.46 s, is what a `has_word` statement pays whatever its
+   bytes. Section 1.2 splits it.
 3. **The same 13,682 MB takes 12.1 s to 53.2 s.** Q27, Q26, Q16, Q19 and Q09
    read the same bytes in the same 691 GETs. The spread is CPU above the
    fetch, not the fetch.
+
+### 1.2 What binds each class
+
+**Class F: the per-statement floor (5 statements, 0.39 to 0.93 s).**
+
+- Q82 is the floor: 0.39 s cold, 0.28 s hot, 50 GETs, 64 MB, 9 LISTs. It is a
+  regex with a LIMIT and no ORDER BY, so it has no plan pass and stops at the
+  first 100 rows.
+- Q77, Q79 and Q83 add the `has_word` plan pass and nothing else: 570 to
+  577 GETs, 444 to 465 MB, 0.75 to 0.80 s. The plan pass therefore costs 0.36
+  to 0.41 s (0.75 - 0.39, 0.80 - 0.39). It is bound by round trips, not bytes:
+  570 GETs through a plan concurrency of 32 is 18 sequential rounds, so a
+  round is 20 to 23 ms, while 444 MB at the 1.66 GB/s slope would take
+  0.27 s if nothing else limited it.
+- Class F is bound by request latency and by fixed work. No byte or CPU step
+  moves it.
+
+**Class H: bytes, with CPU close behind (32 statements, 3.16 to 9.73 s).**
+
+- The fit above holds across the class: `1.50 + 0.611 * GB` over all 32.
+- The intercept, 1.46 s, is the 0.39 s floor, plus 0.36 to 0.41 s of plan
+  pass, plus about 0.7 s that the table does not attribute. The code suggests
+  what the 0.7 s is: with the caches off each object is one unit owned by one
+  partition (`crates/ravel-sql/src/logs_scan/mod.rs:2612-2617`), and a
+  partition decodes one block at a time
+  (`crates/ravel-sql/src/logs_scan/scan.rs:2470-2488`), so a statement cannot
+  end before its slowest object has been fetched and then matched on one
+  thread. For a 49 MB object that is 49 MB at the cost profile's 90 MB/s per
+  connection (`crates/ravel-types/src/cost_profile.rs:177`), 0.54 s, before
+  any matching. This is a reading of the code, not a measurement (open
+  question 3).
+- CPU is not far behind the bytes. ADR-5060 derived about 80 core-seconds for
+  Q01's matching and decompression from CPU sampling on the previous tenant
+  (docs/adrs/5060-token-index-plane-restore-provenance-and-io-budgets.md:30-33),
+  over 53,445 blocks, which is 437.8 M rows and 183 ns per row scanned. The
+  read gate allows `cores - 1 = 15` decode jobs
+  (`crates/ravel-cpu-gate/src/lib.rs:54-56`). If the 80 core-seconds still
+  holds, Q01's CPU alone needs 80 / 15 = 5.3 s of its 7.21 s, and the gate is
+  74% busy (80 / 7.21 / 15). So a step that removes bytes and leaves the
+  matching alone buys at most about 7.21 / (0.75 + 5.3) = 1.2 times on Q01
+  (predicted). Whether that still holds at `a5714c4af` is open question 1,
+  and it decides the value of every bytes-only step.
+- Two members pay a visible CPU extra over their twins for a filter that
+  stays above the scan: Q28 (Q01 plus `NOT has_word`) is 8.26 s against 7.21 s
+  for the same 9,627 MB, and Q29 is 9.55 s against Q06's 8.20 s for the same
+  11,116 MB.
+
+**Class R: CPU (11 statements, 12.1 to 31.4 s).**
+
+- Every member moves the whole tenant, 13,674 to 13,682 MB. On the H line
+  those bytes cost `1.46 + 0.604 * 13.68 = 9.7 s`. Q27, a four-letter
+  literal, takes 12.1 s. The anchored patterns take 22.2 to 23.5 s, the
+  suffix 15.5 s, and the pattern with two Unicode classes 31.4 s.
+- So 12.5 s of Q16's 22.2 s, and 21.7 s of Q19's 31.4 s, is regex and
+  materialisation CPU above a fetch that could have finished in 9.7 s. Their
+  effective throughput is 3.5 to 4.9 Gbit/s, a third of the plateau.
+- ADR-5009 measured this statement shape at 88% CPU busy on the previous
+  tenant (docs/adrs/5009-has-word-reads-what-it-needs.md:27). At that level
+  Q16 spends about `22.2 * 16 * 0.88 = 313` core-seconds, 313 ns per row,
+  against 183 ns per row for a pushed `has_word`.
+- Q82 is the same regex with a LIMIT and no ORDER BY, and it is the fastest
+  statement in the run. The regex is slow only when it must see every row.
+
+**Class W: bytes that only the plan reads (8 statements, 8.3 to 20.8 s).**
+
+- Q76, Q80 and Q81 return 100 rows after moving 12,913 MB in 609 GETs. That
+  is the plan pass reading every object above the plan bound whole. They are
+  the cleanest network measurement in the run: 12.2 to 12.4 Gbit/s.
+- The other five add a scan on top of the same 12,913 MB. Subtracting gives
+  the scan's own bytes: Q68 3,932 MB, Q72 5,866 MB, Q31 5,964 MB, Q66
+  5,976 MB, Q73 12,381 MB. Q31, Q66, Q68 and Q72 sit on the H line for their
+  total bytes (Q31: `1.46 + 0.604 * 18.88 = 12.9 s` against 13.10 s
+  measured). So between 68% and 77% of their bytes, and about the same share
+  of their time, is the plan read (12,913 / 18,877 = 68%; 12,913 / 16,845 =
+  77%).
+- Q73 is 4.0 s over the line (`1.46 + 0.604 * 25.29 = 16.7 s` against
+  20.75 s). It has no text predicate; it sorts every row of one service to
+  keep 100, and builds four columns including `body` for each of them.
+
+**Class U: CPU (Q09, 53.2 s).**
+
+- Q09 moves the same 13,682 MB as class R and takes 45.9 s longer than the
+  bytes need. It is the slowest statement in the common set by a factor of
+  1.7.
 
 ## 2. Arithmetic of the targets, cold and hot
 
