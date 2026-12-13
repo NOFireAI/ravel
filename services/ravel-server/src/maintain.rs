@@ -5640,6 +5640,7 @@ pub(crate) fn test_membership() -> MaintainMembership {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::invariant_test_support::{capturing, evaluations, scoped_mutant};
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
@@ -13798,44 +13799,6 @@ mod tests {
 
     const REFRESH_FAILURE_SWEEPS_NOTHING: &str = "gc: a failed hold refresh sweeps nothing";
 
-    /// Selects mutant `name` on this thread until the returned guard drops;
-    /// `None` outside the invariants build, where no mutant is compiled in.
-    fn scoped_lifecycle_mutant(name: &'static str) -> Option<Box<dyn std::any::Any>> {
-        let guard: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = Default::default();
-        let _ = name;
-        ravel_invariant::inv_sometimes!(
-            {
-                let scoped = ravel_invariant::mutant::scoped(name).expect("a registered mutant");
-                *guard.borrow_mut() = Some(Box::new(scoped) as Box<dyn std::any::Any>);
-                true
-            },
-            "ravel-server maintain test: a mutant is scoped",
-            ""
-        );
-        guard.into_inner()
-    }
-
-    /// `(condition, details)` of every captured evaluation of `message` whose
-    /// details mention `needle`; empty outside the invariants build.
-    fn captured(message: &'static str, needle: &str) -> Vec<(bool, String)> {
-        let found = std::cell::RefCell::new(Vec::new());
-        let _ = (message, needle);
-        ravel_invariant::inv_sometimes!(
-            {
-                found.borrow_mut().extend(
-                    ravel_invariant::capture::evaluations_of(message)
-                        .into_iter()
-                        .filter(|e| e.details.contains(needle))
-                        .map(|e| (e.condition, e.details)),
-                );
-                true
-            },
-            "ravel-server maintain test: evaluations are read",
-            ""
-        );
-        found.into_inner()
-    }
-
     /// What [`tick_with_deletable_work_under_a_failed_refresh`] observed.
     struct FailedRefreshTick {
         /// Superseded data objects deleted, summed over the three ticks.
@@ -13957,7 +13920,7 @@ mod tests {
             refresh_faults: store
                 .fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient),
             refresh_failures: safety.legal_hold_refresh_failures(),
-            evaluations: captured(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
+            evaluations: evaluations(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
         }
     }
 
@@ -13980,7 +13943,7 @@ mod tests {
             observed.superseded_data_deleted, 0,
             "a failed hold refresh deletes nothing, though both inputs are deletable"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             let on_failed_refresh = observed
                 .evaluations
                 .iter()
@@ -14023,7 +13986,7 @@ mod tests {
             observed.superseded_data_deleted, 1,
             "the failed batch keeps its input, the healthy one deletes its own"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             assert!(
                 observed.evaluations.iter().all(|(held, _)| *held),
                 "RefreshFailureNeverSweeps holds per batch: {:?}",
@@ -14038,7 +14001,7 @@ mod tests {
     /// deletes the two inputs, and the property evaluates false.
     #[tokio::test]
     async fn refresh_failure_is_no_hold_mutant_makes_refresh_failure_never_sweeps_false() {
-        let Some(_mutant) = scoped_lifecycle_mutant("lifecycle/refresh-failure-is-no-hold") else {
+        let Some(_mutant) = scoped_mutant("lifecycle/refresh-failure-is-no-hold") else {
             return;
         };
         let observed = tick_with_deletable_work_under_a_failed_refresh("refresh-mutant").await;
@@ -14050,6 +14013,9 @@ mod tests {
             observed.superseded_data_deleted, 2,
             "the mutant sweeps both inputs under the failed refresh"
         );
+        if !capturing() {
+            return;
+        }
         assert!(
             observed.evaluations.iter().any(|(held, _)| !held),
             "RefreshFailureNeverSweeps must evaluate false under the mutant: {:?}",
@@ -14156,7 +14122,7 @@ mod tests {
             surviving,
             refresh_faults: store
                 .fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient),
-            evaluations: captured(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
+            evaluations: evaluations(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
         }
     }
 
@@ -14175,7 +14141,7 @@ mod tests {
             observed.surviving, 3,
             "the commit record, data object and tombstone survive"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             let on_failed_refresh = observed
                 .evaluations
                 .iter()
@@ -14200,7 +14166,7 @@ mod tests {
     /// the sweep's deletes, and the property evaluates false.
     #[tokio::test]
     async fn refresh_failure_is_no_hold_mutant_trips_on_a_retention_sweep() {
-        let Some(_mutant) = scoped_lifecycle_mutant("lifecycle/refresh-failure-is-no-hold") else {
+        let Some(_mutant) = scoped_mutant("lifecycle/refresh-failure-is-no-hold") else {
             return;
         };
         let observed = retention_tick_under_a_failed_refresh("retention-refresh-mutant").await;
@@ -14213,6 +14179,9 @@ mod tests {
             "the sweep deletes the commit record, the data object and the tombstone"
         );
         assert_eq!(observed.surviving, 0, "the bucket is gone");
+        if !capturing() {
+            return;
+        }
         assert!(
             observed.evaluations.iter().any(|(held, _)| !held),
             "RefreshFailureNeverSweeps must evaluate false under the mutant: {:?}",

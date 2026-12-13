@@ -558,6 +558,9 @@ run_feature_lanes() {
   if [[ ${want_invariants_services} -eq 1 ]]; then
     run_feature_lane ravel-invariant/capture,ravel-invariant/antithesis-mutants \
       -p ravel-server -p ravel-cli
+    # Mutants can run even when the test has no recorded evaluations to read.
+    run_lane_tests -p ravel-server --lib \
+      --features ravel-invariant/antithesis,ravel-invariant/antithesis-mutants
   fi
 
   # ravel-cli's `sql explain` subcommand (issue #2881) and its tests compile
@@ -602,7 +605,7 @@ run_feature_lanes() {
 #   - every feature a lane line gives a non-edited crate goes on the one
 #     `cargo check` of the rest of the closure.
 # Commands are kept as space-joined words: no lane argument contains a space.
-executor_ci_only_test_features="ravel-invariant/antithesis"
+executor_ci_only_test_features="ravel-invariant/antithesis ravel-invariant/antithesis,ravel-invariant/antithesis-mutants"
 
 executor_test_cmd() {
   if [[ ${have_nextest} -eq 1 ]]; then

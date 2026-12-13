@@ -62,6 +62,8 @@ pub mod ingest_concurrency;
 pub mod ingest_decode;
 pub mod ingest_hold;
 pub mod ingest_mode;
+#[cfg(test)]
+mod invariant_test_support;
 pub mod ipcrypt;
 pub mod lifecycle_refresh;
 mod listen;

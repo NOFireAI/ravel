@@ -39,7 +39,9 @@ connection, a pushed-but-broken main).
   `ravel-invariant`, `ravel-commit`, `ravel-ingest`, `ravel-catalog`,
   `ravel-maintain` or `ravel-fleet` is in the closure, and the
   `invariants-services` lane, the capture and mutants clippy and tests for
-  `ravel-server` and `ravel-cli`, when either of those is. In workspace
+  `ravel-server` and `ravel-cli`, when either of those is. That lane also runs
+  the server library tests with Antithesis and mutants enabled and capture
+  off. The executor tier leaves this separate run to CI. In workspace
   mode it also runs `scripts/gates-sdk.sh` (node 22;
   `RAVEL_GATES_SKIP_SDK=1` skips it).
   That is `--tier merge`, the default and the merge gate.
