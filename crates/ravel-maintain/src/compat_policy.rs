@@ -1188,6 +1188,7 @@ mod tests {
     /// the run began or is the one the run owes.
     #[tokio::test]
     async fn a_never_seen_view_refuses_a_fenced_bucket_past_the_horizon() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         let clock = ManualClock::at(T0);
         let policy = policy(store.clone(), clock.clone()).await;
@@ -1224,6 +1225,7 @@ mod tests {
     /// read `sys/compat` is exempt.
     #[tokio::test]
     async fn a_view_that_read_no_record_refuses_an_unfenced_bucket_past_the_horizon() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         let clock = ManualClock::at(T0);
         let policy = policy(store.clone(), clock.clone()).await;
@@ -1253,6 +1255,7 @@ mod tests {
     /// and an unfenced bucket alike.
     #[tokio::test]
     async fn a_seen_view_refuses_past_the_horizon_fenced_or_not() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         let clock = ManualClock::at(T0);
         let rseg = u32::from(ravel_segment::SegmentVersion::CURRENT.number());

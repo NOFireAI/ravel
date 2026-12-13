@@ -18007,6 +18007,7 @@ mod tests {
         /// block GET, and publishes nothing.
         #[tokio::test]
         async fn a_many_stream_cursor_plan_is_refused_before_any_block_get() {
+            let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
             let inputs = geometry_inputs(60);
             let config = cursor_forced();
             let store = ProbeStore::new();
@@ -18081,6 +18082,7 @@ mod tests {
         /// out the lease, and is refused the same way.
         #[tokio::test]
         async fn a_geometry_refusal_releases_the_claim() {
+            let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
             let inputs = geometry_inputs(60);
             let store = ProbeStore::new();
             seed_inputs(&store, &inputs).await;
@@ -19145,6 +19147,7 @@ mod tests {
         /// worker.
         #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
         async fn a_deadline_every_level2_worker_reaches_counts_the_unit_once() {
+            let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
             let probe = ProbeStore::new();
             let keys = seed_inputs(&probe, &two_level_inputs()).await;
             let per_input = level1_per_input(&probe, &keys).await;
@@ -20529,6 +20532,7 @@ mod tests {
         /// D0 refusal stands, unchanged.
         #[tokio::test]
         async fn with_no_scratch_dir_the_d0_refusal_stands() {
+            let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
             let probe = ProbeStore::new();
             let keys = seed_inputs(&probe, &two_level_inputs()).await;
             let per_input = level1_per_input(&probe, &keys).await;
@@ -20561,6 +20565,7 @@ mod tests {
         /// with the floor and in two with it off.
         #[tokio::test]
         async fn a_tiny_many_stream_cursor_bucket_compacts_under_the_floor() {
+            let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
             let inputs = blocked(wide_inputs(2, 20, 1), 20);
             let floored = |config: CompactorConfig| CompactorConfig {
                 geometry_floor_decoded_rows: MIN_GEOMETRY_PREDICTED_DECODED_ROWS,

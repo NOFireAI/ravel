@@ -3082,6 +3082,7 @@ mod tests {
         use crate::compat_policy::test_support::{ManualClock, T0};
         use ravel_catalog::compat::{COMPAT_VIEW_HORIZON_NS, CompatRefusal, FAMILY_RSEG};
 
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         let clock = ManualClock::at(T0);
         let config = ceiling_outer_run(store.clone(), clock.clone()).await;

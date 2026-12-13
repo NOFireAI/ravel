@@ -1073,6 +1073,7 @@ mod tests {
     /// refuses the audit batch before either PUT, counted.
     #[tokio::test]
     async fn an_audit_batch_refuses_an_unwritable_rlog_version_before_any_put() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         // 7: above the window with or without `format-drill`.
         write_compat(store.as_ref(), vec![family(FAMILY_RLOG, 7)], NS_PER_HOUR).await;

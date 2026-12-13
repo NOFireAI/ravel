@@ -1343,6 +1343,7 @@ async fn f9_scatter_refuses_a_range_worker_over_the_ceiling() {
 /// once, and the run is abandoned with nothing published.
 #[tokio::test]
 async fn f1_scatter_refuses_an_estimate_past_the_lifetime() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
     let fixture = f1();
     let rows = unit_rows(&fixture);
     let base = f1_config(&fixture).await;
@@ -1487,6 +1488,7 @@ impl Clock for SpillTripClock {
 /// widened unit and publishes.
 #[tokio::test]
 async fn f1_share_route_abandoned_after_the_spill_is_widened_next() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
     let fixture = f1();
     let rows = unit_rows(&fixture);
     assert_eq!(rows, 2_400);

@@ -188,6 +188,7 @@ mod tests {
         use crate::error::MaintainError;
         use ravel_catalog::compat::{CompatRefusal, FAMILY_RLOG};
 
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         // 7: above the RLOG window with or without `format-drill`.
         write_compat(

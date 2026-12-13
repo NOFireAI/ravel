@@ -3811,6 +3811,7 @@ mod pacing_tests {
     /// every part first; the control run shows this fixture PUTs parts.
     #[tokio::test]
     async fn deadline_crossed_after_the_plan_puts_no_part() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let control = counting_store();
         seed_bucket(&control, SHARD, 3, 50, 4).await;
         let (outcome, _) = compact_tripped(&control, CompactorConfig::default(), never).await;
@@ -3847,6 +3848,7 @@ mod pacing_tests {
     /// `before_part_put`.
     #[tokio::test]
     async fn deadline_crossed_mid_merge_puts_no_part() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = counting_store();
         seed_bucket(&store, SHARD, 3, 50, 4).await;
         let before = compaction_deadline_abandoned_total(DeadlineAbandonReason::BeforePartPut);
@@ -3869,6 +3871,7 @@ mod pacing_tests {
     /// the runs (`scratch_read_bytes` > 0).
     #[tokio::test]
     async fn deadline_crossed_between_levels_runs_no_level_two() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let dir = fresh_scratch("control");
         let control = counting_store();
         seed_two_level(&control).await;
@@ -4612,6 +4615,7 @@ mod pacing_tests {
     /// default hour, publishes.
     #[tokio::test]
     async fn estimate_after_plan_stops_the_unit_before_level_one() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let run = |lifetime_ns: i64, name: &'static str| async move {
             let dir = fresh_scratch(name);
             let store = counting_store();
@@ -4766,6 +4770,7 @@ mod pacing_tests {
     /// second tick.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn admission_defers_units_that_would_overrun_and_runs_them_later() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let (store, gate) = admission_fixture(500).await;
         let clock = FixedClock::new(sealed_now_ns());
         let pacing = Arc::new(
@@ -5090,6 +5095,7 @@ mod pacing_tests {
     /// slot is free, every hour is listed, read and compacted.
     #[tokio::test]
     async fn a_deferred_unit_stops_its_shards_maintain_pass() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = RecordingStore::default();
         seed_pending_hours(&store).await;
         let clock = FixedClock::new(pending_sealed_now_ns());
@@ -5217,6 +5223,7 @@ mod pacing_tests {
     /// next pass lists and compacts, and the cursor then passes every hour.
     #[tokio::test]
     async fn the_deferred_older_hour_runs_first_when_the_slot_frees() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = RecordingStore::default();
         seed_pending_hours(&store).await;
         let clock = FixedClock::new(pending_sealed_now_ns());
@@ -5803,6 +5810,7 @@ mod pacing_tests {
     /// without the route.
     #[test]
     fn share_route_holds_a_first_attempt_on_the_share_when_no_count_fits() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
         let plan = share_plan();
         let shape = run_c_shape();
@@ -5885,6 +5893,7 @@ mod pacing_tests {
     /// fits.
     #[test]
     fn without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         for (route, scratch) in [(false, true), (true, false), (false, false)] {
             let clock = FixedClock::new(0);
             let pacing = Arc::new(share_pacing(
@@ -5914,6 +5923,7 @@ mod pacing_tests {
     /// held on the share.
     #[test]
     fn a_route_refusal_prices_the_next_attempt_without_the_route() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
         let pacing = Arc::new(share_pacing(
             &clock,
@@ -5963,6 +5973,7 @@ mod pacing_tests {
     /// `share_route`.
     #[test]
     fn a_lifetime_abandon_of_a_share_run_records_nothing() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
         let pacing = Arc::new(share_pacing(
             &clock,
@@ -6016,6 +6027,7 @@ mod pacing_tests {
     /// next attempt is planned `share_route` on 2 cores again.
     #[test]
     fn a_share_route_abandon_is_kept_until_the_bucket_is_forgotten() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
         let pacing = Arc::new(share_pacing(
             &clock,
@@ -6073,6 +6085,7 @@ mod pacing_tests {
     /// cores with reason `deadline_widening`.
     #[test]
     fn a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
         let pacing = Arc::new(share_pacing(
             &clock,
@@ -6333,6 +6346,7 @@ mod pacing_tests {
     /// widened.
     #[tokio::test]
     async fn a_share_route_unit_abandoned_in_a_one_level_merge_is_widened_next() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let (first, second, pacing) = share_route_abandon_then_widened(
             "share-route-one-level",
             blocks_read,
@@ -6350,6 +6364,7 @@ mod pacing_tests {
     /// and counted as widened.
     #[tokio::test]
     async fn a_share_route_unit_abandoned_at_publish_is_widened_next() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         fn part_put(report: &RunRequestReport) -> bool {
             report.part_put.requests > 0
         }
@@ -6429,6 +6444,7 @@ mod pacing_tests {
     /// would not (a budget of 1 byte, where a `k = 2` grant holds 0).
     #[test]
     fn a_deadline_widened_unit_runs_alone() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
         let pacing = Arc::new(share_pacing(
             &clock,
@@ -6640,6 +6656,7 @@ mod pacing_tests {
     /// on 4, so it runs on 4, alone, and publishes.
     #[tokio::test]
     async fn a_deadline_widened_unit_logs_its_cores_and_estimates() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let log = super::tests::Captured::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()

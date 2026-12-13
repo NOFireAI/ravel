@@ -1035,6 +1035,7 @@ mod tests {
         use crate::error::MaintainError;
         use ravel_catalog::compat::{CompatRefusal, FAMILY_COMMIT_RECORD};
 
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
         write_compat(
             store.as_ref(),
