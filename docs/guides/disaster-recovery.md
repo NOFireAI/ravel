@@ -621,7 +621,7 @@ compaction reasoning, and the sweeper's re-verify LIST.
    bit-identical to its original, and the skew between them is presence or
    absence. Copying the replica to a fresh bucket is different: the copy is
    a new object with a new store stamp (`LastModified`; on GCS the new
-   object's creation time), so every commit record of every sealed hour
+   object's `updated` time), so every commit record of every sealed hour
    lands after its hour's late-commit cutoff. The fence then leaves all of
    them out of compaction, migration and the raw-L0 erasure rewrite. They are
    still served, but those hours are never compacted. The plan outcome is the
@@ -654,14 +654,15 @@ compaction reasoning, and the sweeper's re-verify LIST.
       [operations/maintenance.md](operations/maintenance.md#commit-records-that-land-after-the-seal)).
       **Check completed erasure requests first.** A fence-off compaction
       copies a late record's rows into L1, where the rewrite of an already
-      completed erasure request never reaches them, so once the record's keep
-      ends those rows are served again. Before the run, list the tenant's
-      requests (`ravel-cli erase status --tenant <name> --signal <signal>`)
-      and, after it, resubmit every completed request whose window overlaps
-      the affected hours, from your own record of its matchers and window:
-      `erase status` prints them only for pending requests. If you have no
-      record of a completed request's matchers, keep the fence on for that
-      tenant and leave those hours uncompacted.
+      completed erasure request never reaches them. Once the sweep reclaims
+      the late record, the request's `.dreq` is deleted and those rows are
+      served again. Before the run, list the tenant's requests
+      (`ravel-cli erase status --tenant <name> --signal <signal>`) and,
+      after it, resubmit every completed request with `ravel-cli erase
+      submit`, from your own record of its matchers and window: `erase
+      status` prints them only for pending requests. If you have no record
+      of a completed request's matchers, keep the fence on for that tenant
+      and leave those hours uncompacted.
    4. Run `ravel-cli catalog verify`. It classifies catalog staleness.
       Catalog objects are derived. The fold rebuilds them over the reconciled
       commit-record set.
@@ -715,9 +716,10 @@ compaction reasoning, and the sweeper's re-verify LIST.
       then locked as it lands. On a promoted replica, set `D` on it before the
       first process starts. A default retention applies only to objects
       written after it is set, so the objects already in the replica keep
-      whatever retention replication gave them: check one current and one
-      noncurrent version per protected prefix family with the commands of
-      item 6, and treat any that carries none as a blocking finding.
+      whatever retention replication gave them: check one data object, and
+      one current and one noncurrent version per protected prefix family,
+      with the commands of item 6, and treat any that carries none as a
+      blocking finding.
 
    A server started with `--require-bucket-protection` refuses a bucket
    without Object Lock or the multipart-abort rule. It does so only when its
@@ -897,8 +899,8 @@ real rehearsal, not from estimation. The definitions are:
   acknowledged under strict ack, minus the samples the canary check reads back
   from bucket B. The seeded corpus carries one sample per export, so the
   acknowledged count is the number of exports that returned a commit token.
-  The canary check fails on any difference, more samples as well as fewer. For a
-  quiesced client-side mirror the expected value is exactly 0: `seed.sh`
+  The canary check fails on any difference, more samples as well as fewer. For
+  a quiesced client-side mirror the expected value is exactly 0: `seed.sh`
   stops its writer before `replicate.sh` copies bucket A with
   `aws s3 cp --recursive`, so every acknowledged sample is already in A when
   the copy starts. Measuring replication lag needs bucket replication and a
