@@ -8,7 +8,9 @@
 //!
 //! F1 and F2 run an L8 cross of the range quantum, zstd level, spill and
 //! range workers, window budget, group memory and typed attribute
-//! aggregates, and the route builds every unit. F3 runs a stream past the
+//! aggregates, and the route builds every unit. F1 with one spill worker and
+//! one group of all its inputs has every input after the first read ahead,
+//! with one block read per input. F3 runs a stream past the
 //! quantum. Every unit the route builds logs its window plan's figures
 //! equal to its build's. F2 under a small window budget and F4 to F8 must
 //! fall back: a carry past the budget, a sort descriptor, a column
@@ -786,6 +788,69 @@ async fn f1_scatter_publishes_the_two_level_bytes_across_settings() {
     let base = f1_config(&fixture).await;
     let carried = cross("scatter-f1", &fixture, &base, 16384, None).await;
     assert_eq!(carried, 0, "F1's windows each take whole fragments");
+}
+
+/// F1 with the spill pinned to one worker and one group of all 60 inputs,
+/// each of one row group, at the default `input_read_concurrency` of 32:
+/// the worker admits every input of the group before its first decode
+/// starts, so 59 inputs are ahead of its current one, it issues one block
+/// read per input, the route's line repeats the spill's read figures, and
+/// the route publishes the two-level merge's bytes.
+#[tokio::test]
+async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes() {
+    let fixture = f1();
+    let inputs = fixture.len() as u64;
+    assert_eq!(inputs, 60);
+    let config = f1_config(&fixture).await;
+    assert_eq!(config.input_read_concurrency, 32);
+    let knobs = Knobs {
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(1),
+            group_memory_bytes: Some(u64::MAX),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let name = "scatter-f1-read-ahead";
+    let pair = differential(name, &fixture, &config, knobs, Expect::Scatter).await;
+    let spill = pair
+        .candidate
+        .run
+        .line("scatter spill wrote the unit's rows");
+    let built = pair.candidate.run.line("scatter route built the unit");
+    assert_eq!(
+        ["inputs", "groups", "workers"].map(|field| log_field(&spill, field)),
+        [inputs, 1, 1],
+        "{spill}"
+    );
+    assert_eq!(
+        log_field(&spill, "read_ahead_inputs_max"),
+        inputs - 1,
+        "{spill}"
+    );
+    let ahead = log_field(&spill, "read_ahead_bytes_peak");
+    let stored = stored_bytes(&fixture).await;
+    assert!(ahead > 0 && ahead < stored, "{stored} stored: {spill}");
+    assert!(
+        log_field(&spill, "fetch_wait_ns") <= log_field(&spill, "spill_wall_ns"),
+        "{spill}"
+    );
+    for (route, spilled) in [
+        ("spill_wall_ns", "spill_wall_ns"),
+        ("spill_fetch_wait_ns", "fetch_wait_ns"),
+        ("read_ahead_inputs_max", "read_ahead_inputs_max"),
+        ("read_ahead_bytes_peak", "read_ahead_bytes_peak"),
+    ] {
+        assert_eq!(
+            log_field(&built, route),
+            log_field(&spill, spilled),
+            "{route}: {built}\n{spill}"
+        );
+    }
+    assert_eq!(
+        pair.candidate.run.report.block_read.requests, inputs,
+        "one block read per input"
+    );
 }
 
 /// F2 through the L8 cross. Under one-byte group memory the low window
