@@ -410,9 +410,9 @@ use ravel_query::key_index_route::{
     route, route_with_max_parts,
 };
 use ravel_query::{
-    CarriedWholeObject, ColumnarBlockOutcome, KeyEquals, KeyIn, KeyIndexPruning, LogFetchError,
-    LogLeafRangeReader, LogQuery, LogSegmentFetcher, LogSegmentScan, PhaseAccounting, ProbePhase,
-    RowBlockOutcome, log_key_in_set, log_key_set,
+    BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, KeyEquals, KeyIn, KeyIndexPruning,
+    LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher, LogSegmentScan,
+    PhaseAccounting, ProbePhase, RowBlockOutcome, log_key_in_set, log_key_set,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::QueryAccounting;

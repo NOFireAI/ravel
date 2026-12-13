@@ -71,7 +71,7 @@ use async_trait::async_trait;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::catalog::TableProvider;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::logical_expr::{Expr, col, ident, lit};
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use ravel_cache::{Cache, CacheLimits};
@@ -151,6 +151,10 @@ const MARKER_RARE: &str = "MARKERSOLE";
 /// keeps one block per segment (q37); `code <= 1` keeps two (q20); `code <= 4`
 /// keeps five of six, above the coverage crossover.
 const CODE_COL: &str = "code";
+
+/// The resource attribute every record's stream carries, declared `Str` so a
+/// `LIKE` on it pushes as a `Contains` arm.
+const SERVICE_COL: &str = "service.name";
 
 fn identity(seq: u64) -> ObjectIdentity {
     ObjectIdentity {
@@ -689,7 +693,10 @@ fn provider(
         fetcher,
         PhaseAccounting::pooled_over(&acc),
     )
-    .with_declared_columns(vec![DeclaredColumn::new(CODE_COL, DeclaredType::I64)])
+    .with_declared_columns(vec![
+        DeclaredColumn::new(CODE_COL, DeclaredType::I64),
+        DeclaredColumn::new(SERVICE_COL, DeclaredType::Str),
+    ])
 }
 
 fn find_scan(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
@@ -731,14 +738,16 @@ fn code_le(v: i64) -> Expr {
     col(CODE_COL).lt_eq(lit(v))
 }
 
-/// `has_word(marker) AND code <= 5`: the `code` arm keeps every block of
-/// these fixtures, so the survivors and rows are `has_word(marker)`'s, but the
-/// statement is not `has_word`-only, so its plan keeps the whole-object
-/// fallback (ADR-5009 decision 1 routes only `has_word`-only statements
-/// through the directories and BLOOM). The tests of that fallback's carry
-/// (issue #835) use it.
-fn has_word_with_numeric_arm(marker: &str) -> Vec<Expr> {
-    vec![has_word(marker), code_le((BLOCKS_PER_SEG - 1) as i64)]
+/// `has_word(marker) AND "service.name" LIKE '%svc%'`: every record's stream
+/// carries the resource `service.name = svc`, so the `Contains` arm keeps
+/// every row and the survivors and rows are `has_word(marker)`'s. No tail
+/// section decides a `Contains` arm, so the statement keeps the whole-object
+/// plan fallback (ADR-5009 decision 1 and its 2026-12-13 amendment plan from
+/// tail sections only `has_word` arms with tail-decided arms beside them,
+/// such as `code <= 5`). The tests of that fallback's carry (issue #835) use
+/// it.
+fn has_word_with_contains_arm(marker: &str) -> Vec<Expr> {
+    vec![has_word(marker), ident(SERVICE_COL).like(lit("%svc%"))]
 }
 
 /// Plan-phase bytes of a `has_word`-only statement over [`build_snapshot`]
@@ -1176,7 +1185,7 @@ async fn selective_numeric_reads_only_surviving_blocks() {
 /// probe of its own because the plan's footer, directories and tail bytes are
 /// carried. Before, this test pinned a whole-object plan read per segment
 /// (695,969 bytes, `plan_full_reads == SEGMENTS`); the same figures are still
-/// pinned here for `has_word` with a numeric arm, which keeps that fallback.
+/// pinned here for `has_word` with a `Contains` arm, which keeps that fallback.
 #[tokio::test]
 async fn text_predicate_falls_back_to_full_object_read() {
     let cache = 64 << 20;
@@ -1227,8 +1236,8 @@ async fn text_predicate_falls_back_to_full_object_read() {
     // this figure carried before #835 were the scan open's, not the plan's:
     // the carry short-circuits that open, so the read goes with it.
     let mixed = measure(
-        "text_fallback (has_word and code)",
-        &has_word_with_numeric_arm(MARKER_FEW),
+        "text_fallback (has_word and LIKE)",
+        &has_word_with_contains_arm(MARKER_FEW),
         cache,
     )
     .await;
@@ -1363,7 +1372,7 @@ async fn selective_third_no_partition_multiplication_under_cache_pressure() {
 ///
 /// Since ADR-5009 decision 1 a `has_word`-only statement reads no whole
 /// object, so this test measures the fallback's carry with
-/// [`has_word_with_numeric_arm`], which keeps it, and pins the `has_word`-only
+/// [`has_word_with_contains_arm`], which keeps it, and pins the `has_word`-only
 /// statement's figures beside it: the same GETs and bytes with a small cache
 /// and with none, and no whole-object GET in either.
 #[tokio::test]
@@ -1372,14 +1381,14 @@ async fn text_predicate_no_second_wire_read_regardless_of_cache() {
     // entries would not survive to be reused by the scan.
     let small = measure_opt(
         "text_fallback (small cache)",
-        &has_word_with_numeric_arm(MARKER_FEW),
+        &has_word_with_contains_arm(MARKER_FEW),
         Some(128 << 10),
         PARTS,
     )
     .await;
     let uncached = measure_opt(
         "text_fallback (no cache)",
-        &has_word_with_numeric_arm(MARKER_FEW),
+        &has_word_with_contains_arm(MARKER_FEW),
         None,
         PARTS,
     )
@@ -1595,7 +1604,7 @@ async fn text_predicate_prunes_most_scan_adds_no_gets() {
 ///
 /// Since ADR-5009 decision 1 a `has_word`-only statement is planned from the
 /// directories and BLOOM and carries no whole object, so the budget is
-/// measured with [`has_word_with_numeric_arm`] (same survivors and rows), and
+/// measured with [`has_word_with_contains_arm`] (same survivors and rows), and
 /// the `has_word`-only statement is pinned beside it: the same cap keeps the
 /// tail bytes of `BUDGET` segments and no more.
 #[tokio::test]
@@ -1614,7 +1623,7 @@ async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
          same stored size"
     );
 
-    // `has_word_with_numeric_arm`: a `has_word`-only statement reads no
+    // `has_word_with_contains_arm`: a `has_word`-only statement reads no
     // whole object since ADR-5009 decision 1 (pinned below), and this budget
     // is measured on the fallback that remains.
     let only = measure_with_snapshot(
@@ -1651,7 +1660,7 @@ async fn plan_carry_peak_bytes_bounded_by_plan_concurrency() {
 
     let s = measure_with_snapshot(
         "text_fallback (budgeted carry)",
-        &has_word_with_numeric_arm(MARKER_FEW),
+        &has_word_with_contains_arm(MARKER_FEW),
         None,
         BUDGET,
         base,
@@ -2061,7 +2070,7 @@ async fn fewer_sub_break_even_segments_than_partitions_keep_the_plan() {
 /// and 2) are carried.
 ///
 /// Since ADR-5009 decision 1 a `has_word`-only statement carries no whole
-/// object, so the budget is measured with [`has_word_with_numeric_arm`] (same
+/// object, so the budget is measured with [`has_word_with_contains_arm`] (same
 /// survivors and rows), and the `has_word`-only statement is pinned beside it.
 #[tokio::test]
 async fn plan_carry_skips_zero_survivor_segment_budget() {
@@ -2078,7 +2087,7 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
          the exact same stored size"
     );
 
-    // `has_word_with_numeric_arm`: a `has_word`-only statement reads no
+    // `has_word_with_contains_arm`: a `has_word`-only statement reads no
     // whole object since ADR-5009 decision 1 (pinned below), so the budget
     // is measured on the fallback that remains.
     let only = measure_with_snapshot(
@@ -2117,7 +2126,7 @@ async fn plan_carry_skips_zero_survivor_segment_budget() {
 
     let s = measure_with_snapshot(
         "text_fallback (zero-survivor budget skip)",
-        &has_word_with_numeric_arm(MARKER_FEW),
+        &has_word_with_contains_arm(MARKER_FEW),
         None,
         BUDGET,
         base,

@@ -36,12 +36,20 @@ use crate::{
 /// One entry per [`QueryPhase`], in [`QueryPhase::ALL`] order, each phase
 /// exactly once: a phase added to the enum cannot be silently dropped from
 /// this response.
+///
+/// The `plan` entry also carries the plan's RLOG wire bytes split by what
+/// they read (issue #5064, [`ravel_query::PlanWireSplit`]):
+/// `tailSectionWireBytes`/`tailSectionGetRequests`,
+/// `wholeObjectWireBytes`/`wholeObjectGetRequests`, and `bridgedWireBytes`
+/// with `bridgedGetRequests`, the GETs among the others that bridged a gap.
+/// The three byte figures sum to the plan's RLOG plan-read bytes, which are
+/// its `s3GetWireBytes` unless the statement also loaded a logs `.cstat`.
 pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
     QueryPhase::ALL
         .iter()
         .map(|phase| {
             let s = snapshot.phase(*phase);
-            json!({
+            let mut entry = json!({
                 "phase": phase.name(),
                 "s3GetRequests": s.s3_requests(AccountedOp::Get),
                 "s3GetWireBytes": s.s3_bytes(AccountedOp::Get),
@@ -54,7 +62,23 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
                 "reusedRegionBytes": s.bytes_reused,
                 "segmentsOpened": s.segments_opened,
                 "seriesMatched": s.series_matched,
-            })
+            });
+            if *phase == QueryPhase::Plan
+                && let Some(fields) = entry.as_object_mut()
+            {
+                let split = &snapshot.plan_wire;
+                for (key, value) in [
+                    ("tailSectionWireBytes", split.tail_section_bytes),
+                    ("tailSectionGetRequests", split.tail_section_gets),
+                    ("wholeObjectWireBytes", split.whole_object_bytes),
+                    ("wholeObjectGetRequests", split.whole_object_gets),
+                    ("bridgedWireBytes", split.bridged_bytes),
+                    ("bridgedGetRequests", split.bridged_gets),
+                ] {
+                    fields.insert(key.into(), value.into());
+                }
+            }
+            entry
         })
         .collect()
 }
@@ -460,7 +484,9 @@ mod tests {
     /// exactly: a renamed, added, or dropped key here would otherwise ship
     /// silently, since the two renderings are independently maintained.
     /// Exact set equality, not a per-key `contains`, so a stray extra key
-    /// fails this the same way a missing one does.
+    /// fails this the same way a missing one does. The `plan` entry alone
+    /// adds the six plan wire split keys, which the PromQL rendering does not
+    /// carry: its plan reads no RLOG object.
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
@@ -482,11 +508,24 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let mut plan_expected = expected.clone();
+        plan_expected.extend([
+            "tailSectionWireBytes",
+            "tailSectionGetRequests",
+            "wholeObjectWireBytes",
+            "wholeObjectGetRequests",
+            "bridgedWireBytes",
+            "bridgedGetRequests",
+        ]);
         for entry in &entries {
             let object = entry.as_object().expect("phase entry renders an object");
             let keys: std::collections::BTreeSet<&str> =
                 object.keys().map(String::as_str).collect();
-            assert_eq!(keys, expected);
+            if object["phase"] == "plan" {
+                assert_eq!(keys, plan_expected);
+            } else {
+                assert_eq!(keys, expected);
+            }
         }
     }
 

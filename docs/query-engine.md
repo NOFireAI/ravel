@@ -1009,14 +1009,29 @@ is resolved against the object's own FIELD_DIR
   and `plan_segment_block_stats` do, so no plan-phase GET on the query path is
   invisible to a trace over the statement that took it.
 
-A statement whose block predicate is `has_word` arms only (ADR-5009 decision
-1: one or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
-included, an `OR` of them on one column counting as one arm, with no other content arm, no prune arm, no stream filter and no
-KEY_IDX arm; `LogQuery::plan_has_word_only`) is planned from the object's tail
-above `plan_whole_object_bound`. `plan_segment_keyed` reads the suffix probe,
-then whichever of SKIP_IDX, PAGE_DIR, STREAM_DIR, FIELD_DIR and BLOOM the probe
-missed, and no BLOCKS byte; the survivors are the reader's own prune
-(`RlogReader::scan_blocks`: the skip step, then the per-block BLOOM check) over
+A statement whose content arms are all `has_word` arms and whose other arms
+the tail sections decide is planned from the object's tail above
+`plan_whole_object_bound` (ADR-5009 decision 1 and its 2026-12-13 tail-plan
+amendment; `LogQuery::plan_from_tail_sections`). The content list holds one
+or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
+included, an `OR` of them on one column counting as one arm, and no other
+content arm. Beside them the statement may hold:
+
+- prune arms the skip index or POSTINGS decides: an I64/F64/Bool range
+  (`NumRange`), a not-equal (`NumNotEq`), and an attribute equality
+  (`attrs['k']='v'`, or `=` on a declared Str/Bytes column, both an `Equals`
+  on an attribute);
+- a stream-attribute filter (`LogQuery.stream_attrs`, which SQL does not
+  build: a resource attribute equality in SQL is the attribute equality
+  above);
+- KEY_IDX equality or `IN` arms.
+
+`plan_segment_keyed` reads the suffix probe, then whichever of SKIP_IDX,
+PAGE_DIR, STREAM_DIR, FIELD_DIR and BLOOM the probe missed, plus POSTINGS when
+a prune arm is an attribute equality, and no BLOCKS byte. A tail section the
+probe holds only part of is read whole again. The survivors are the reader's
+own prune (`RlogReader::scan_blocks`: the skip step with the numeric arms,
+then POSTINGS, then the per-block BLOOM check) over
 those sections. The footer and the four decoded directories are carried to
 every subset open of the segment. The tail bytes the plan read (the probe's
 extents, and BLOOM when the probe did not hold it: `ravel_query::PlanSections`)
@@ -1037,14 +1052,19 @@ scan's ranged read, which locates blocks through SKIP_IDX and would place it
 scan or counted in `data_objects_touched`. A segment at or under the bound, a
 segment whose catalog span is unordered, and every other predicate shape, is
 planned as before. `crates/ravel-sql/tests/logs_has_word_plan_bytes.rs` pins
-the plan and scan reads.
+the plan and scan reads; its
+`mixed_has_word_plans_with_zero_whole_object_reads` runs a `has_word` arm
+beside a numeric range, a not-equal, a declared-column equality and an
+`attrs['service.name']` equality through the SQL logs scan and pins zero
+whole-object plan reads, the plan bytes, and the same rows and blocks scanned
+as the whole-object route.
 
 Every other predicate the skip index cannot decide still reads the whole
 object in the plan phase above the bound and is counted in the
 `plan_full_reads` metric, so a report can see which statements still pay it:
-a `has_word` arm beside a `LIKE` (`Contains`) arm, a prune arm (an
-`attrs['k']='v'` POSTINGS equality, a declared-column comparison) or a stream
-filter; an `attrs['k']='v'` equality on its own; and a stream filter. A
+a `has_word` arm beside a `LIKE` (`Contains`) arm, whose match needs the
+decoded BLOCKS cells (with or without prune arms beside it); an
+`attrs['k']='v'` equality on its own; and a stream filter on its own. A
 `LogQuery` built directly with a lone `has_word` on an attribute
 (`FieldSel::Attr`) does too. SQL never builds one: `has_word` over any column
 but `body` or `severity_text` pushes no arm and stays a residual filter above
@@ -1061,7 +1081,12 @@ probes KEY_IDX, drops the segment when a key is absent, and when the probe
 names a present block set on an object above `plan_whole_object_bound` it
 plans from the directories and BLOOM restricted to that set, reading no BLOCKS
 byte and carrying no tail bytes. A probe that prunes nothing (no KEY_IDX
-section, or every arm declined) falls back to the whole-object plan read.
+section, or every arm declined) plans from the tail sections unrestricted, as
+the statement would without its key arm, and carries its tail bytes
+(`has_word_with_stream_or_key_arm_plans_from_the_tail` in
+`crates/ravel-query/tests/log_footer_carry.rs`). The same arms beside a
+`Contains` arm still fall back to the whole-object plan read when the probe
+prunes nothing.
 
 A content list of only `Contains` arms (`col LIKE '%lit%'` on a declared Str
 column) no longer takes that fallback above the bound (ADR-4203 decision 1).
@@ -1126,7 +1151,7 @@ it whole.
 That plan-phase whole-object read is carried forward into the scan
 (`ravel_query::CarriedWholeObject`) for the first `plan_concurrency`
 segments whose plan completes: those objects cross the wire once. A
-`has_word`-only statement above the bound reads no whole object, so it has
+statement planned from the tail sections above the bound reads no whole object, so it has
 nothing of this kind to carry: its scan reuses the carried footer and
 directories, and the tail bytes described above where the segment kept them,
 and fetches the survivors' pages. Every
@@ -1136,7 +1161,7 @@ than the cache pays the double read for those segments. The peak retained
 whole-object bytes are bounded by the plan fan-out times object size, not by
 corpus size.
 
-The tail bytes of a `has_word`-only plan are bounded the same way, by a count
+The tail bytes of a tail-section plan are bounded the same way, by a count
 of their own: the first `plan_concurrency` segments with a surviving block to
 complete their plan keep them, and every later segment carries its footer and
 directories alone. A kept tail is the footer probe's extents (the suffix probe,
@@ -4571,6 +4596,31 @@ Each entry has exactly four fields, rendered by `stats_json::signals_json`:
   rendered by the same `phase_costs_json`. ADR-2904 decision 7 lists four
   phases; the entry carries `keyIndex` and `fetch` too because the same
   decision asks for the same per-phase shape.
+
+On `/api/v1/sql`, the `plan` entry of `stats.phases` and of each table's
+`phases` carries six more fields, the plan's RLOG wire bytes split by what
+they read (`ravel_query::PlanWireSplit`, ADR-5009's 2026-12-13 amendment). The PromQL rendering
+does not carry them.
+
+- `tailSectionWireBytes` and `tailSectionGetRequests`: the suffix probe, the
+  footer read, and the FOOTER, FIELD_DIR, STREAM_DIR, PAGE_DIR, SKIP_IDX,
+  BLOOM, POSTINGS and KEY_IDX section reads, counting only the wanted bytes.
+- `wholeObjectWireBytes` and `wholeObjectGetRequests`: the plan's data reads,
+  whether one GET of the whole object or the ranged BLOCKS reads of a plan
+  that reads data (the Contains-and-prune fallback, for example), counting
+  only the wanted bytes.
+- `bridgedWireBytes`: bytes a coalesced GET read between two wanted extents.
+  This is the run's length less the union of the extents it was issued for,
+  booked here and in neither bucket above, in both tail and data runs.
+- `bridgedGetRequests`: the GETs that bridged a gap. Each one is also counted
+  in one of the GET figures above, so this figure is not added to them.
+
+The three byte figures sum to the plan's RLOG plan-read GET bytes. That sum
+is the entry's `s3GetWireBytes` unless the statement also loaded a logs
+`.cstat`, which the split does not count. A tail-section plan reports
+`wholeObjectWireBytes` 0. `logs_has_word_plan_bytes::plan_bytes_split_into_tail_whole_and_bridged`
+pins the exact split per bucket on a tail-section plan and on a fallback
+plan, and the six keys on the fallback plan's rendered `plan` entry.
 
 Every table's reads record into an accounting handle of its own, Parquet
 tables share one more, and a statement handle takes the charge that belongs
