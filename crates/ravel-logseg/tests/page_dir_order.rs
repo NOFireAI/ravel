@@ -7,10 +7,17 @@
 //! rewrites PAGE_DIR's chunk offsets, recomputes every checksum the format
 //! defines over the bytes that changed (the BLOCKS and PAGE_DIR section crcs
 //! and the footer crc; page and block crcs cover bytes that do not change),
-//! and asserts that every public read entry point returns the same rows, the
-//! same bloom verdicts and the same prune results as on the original object.
+//! and asserts that the read entry points that resolve a page through PAGE_DIR
+//! return the same rows, the same bloom verdicts and the same prune results as
+//! on the original object. Not compared here: `column_chunk_range`,
+//! `from_source_reusing`, the decoded-cache path, `next_block_ts_bounds` and
+//! `skip_next_block`, `stream_ts_bounds`, `stream_runs`, `gatherer`,
+//! `gather_runs` and `key_index::probe_ranged`.
 //! Two deliberately wrong rewrites show the readers refuse an object whose
-//! PAGE_DIR was not rewritten or whose section crc was not recomputed.
+//! PAGE_DIR was not rewritten or whose PAGE_DIR section crc was not
+//! recomputed. A stale BLOCKS section crc is accepted and reads identically
+//! through the compared entry points, which do not verify it
+//! (docs/log-segment-format.md).
 #![allow(clippy::expect_used)]
 
 use std::sync::OnceLock;
@@ -155,12 +162,14 @@ fn body_last(dir: &PageDir) -> Vec<ChunkKey> {
 #[derive(Clone, Copy)]
 struct Rewrite {
     page_dir: bool,
-    checksums: bool,
+    page_dir_crc: bool,
+    blocks_crc: bool,
 }
 
 const CORRECT: Rewrite = Rewrite {
     page_dir: true,
-    checksums: true,
+    page_dir_crc: true,
+    blocks_crc: true,
 };
 
 /// Moves BLOCKS' column chunks into `order` and rebuilds the object around
@@ -242,13 +251,13 @@ fn permute(object: &[u8], order: &[ChunkKey], how: Rewrite) -> Vec<u8> {
         if s.kind == kind::PAGE_DIR {
             s.len = pd_stored.len() as u64;
             s.uncomp_len = pd_uncomp;
-            if how.checksums {
+            if how.page_dir_crc {
                 s.crc32c = crc32c::crc32c(&pd_stored);
             }
         } else if s.offset >= pd_end as u64 {
             s.offset = (s.offset as i64 + delta) as u64;
         }
-        if s.kind == kind::BLOCKS && how.checksums {
+        if s.kind == kind::BLOCKS && how.blocks_crc {
             s.crc32c = crc32c::crc32c(&new_blocks);
         }
     }
@@ -806,7 +815,7 @@ fn permutation_without_page_dir_rewrite_is_refused() {
             &body_last(&dir),
             Rewrite {
                 page_dir: false,
-                checksums: true,
+                ..CORRECT
             },
         );
         // The directories still open: PAGE_DIR is untouched and consistent.
@@ -835,18 +844,28 @@ fn permutation_without_page_dir_rewrite_is_refused() {
     }
 }
 
+/// Whether `object`'s footer entry for `section_kind` still matches the
+/// section's stored bytes.
+fn section_crc_matches(object: &[u8], section_kind: u32) -> bool {
+    let ftr = open(object).expect("open footer");
+    let s = ftr.section(section_kind).expect("section");
+    crc32c::crc32c(slice(object, s.offset, s.offset + s.len)) == s.crc32c
+}
+
 #[test]
-fn permutation_without_checksum_recompute_is_refused() {
+fn permutation_with_stale_page_dir_crc_is_refused() {
     for object in fixtures() {
         let dir = page_dir_of(object);
         let stale = permute(
             object,
             &body_last(&dir),
             Rewrite {
-                page_dir: true,
-                checksums: false,
+                page_dir_crc: false,
+                ..CORRECT
             },
         );
+        assert!(!section_crc_matches(&stale, kind::PAGE_DIR));
+        assert!(section_crc_matches(&stale, kind::BLOCKS));
         match reader(&stale).map(|_| ()) {
             Err(LogSegError::Corrupted(m)) => assert_eq!(m, "section crc mismatch"),
             other => panic!("expected a section crc refusal, got {other:?}"),
@@ -855,6 +874,30 @@ fn permutation_without_checksum_recompute_is_refused() {
             Err(LogSegError::Corrupted(m)) => assert_eq!(m, "section crc mismatch"),
             other => panic!("expected a section crc refusal, got {other:?}"),
         }
+    }
+}
+
+/// The writer stores a BLOCKS `Section.crc32c`, but `RlogReader::scan` does
+/// not verify it: BLOCKS is read by page and by block, and the per-page and
+/// per-block crcs are the checks on its bytes (docs/log-segment-format.md, the
+/// paragraph after the checksum table). A permutation that leaves the BLOCKS
+/// section crc stale reads exactly like one that recomputes it through every
+/// entry point `assert_same_reads` compares.
+#[test]
+fn permutation_with_stale_blocks_crc_reads_identically() {
+    for (i, object) in fixtures().iter().enumerate() {
+        let dir = page_dir_of(object);
+        let stale = permute(
+            object,
+            &body_last(&dir),
+            Rewrite {
+                blocks_crc: false,
+                ..CORRECT
+            },
+        );
+        assert!(!section_crc_matches(&stale, kind::BLOCKS));
+        assert!(section_crc_matches(&stale, kind::PAGE_DIR));
+        assert_same_reads(object, &stale, &format!("fixture {i} stale BLOCKS crc"));
     }
 }
 
