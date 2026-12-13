@@ -33,7 +33,7 @@ pub(super) struct PlanCounts {
     /// [`BlockMetrics::plan_full_reads`] for the two causes).
     pub(super) full_reads: usize,
     /// The global time-ordered publication order ([`global_order`]) when the
-    /// scan feeds a confirmed ascending `ts` TopK and stripes blocks; `None`
+    /// scan feeds a confirmed `ts` TopK and stripes blocks; `None`
     /// otherwise. [`Self::publish`] follows it instead of the visit order.
     global: Option<Vec<GlobalUnit>>,
     /// What the tier-1 KEY_IDX probe pruned over every planned segment
@@ -117,8 +117,11 @@ struct PlannedBlocks {
     /// released.
     groups: Vec<Vec<usize>>,
     /// Per entry of `groups`, its [`group_key`]: the order [`global_order`]
-    /// sorts the group in.
+    /// sorts the group in under an ascending TopK.
     group_min_ts: Vec<i64>,
+    /// Per entry of `groups`, its [`group_max_key`]: the order
+    /// [`global_order`] sorts the group in under a descending TopK.
+    group_max_ts: Vec<i64>,
     /// Per entry of `groups`, the sum of its blocks' skip-index
     /// `record_count`: the rows a unit holding that group stands for
     /// ([`OwnedSeg::rows`]).
@@ -153,9 +156,11 @@ impl PlannedBlocks {
     ) -> Self {
         let groups = row_groups(dealt.unwrap_or(&indices), dirs.page_dir());
         let l0 = &dirs.skip_index().l0;
-        let group_min_ts = groups
+        let bounds = |block: usize| l0.get(block).map(|e| (e.min_ts, e.max_ts));
+        let group_min_ts = groups.iter().map(|group| group_key(group, bounds)).collect();
+        let group_max_ts = groups
             .iter()
-            .map(|group| group_key(group, |block| l0.get(block).map(|e| (e.min_ts, e.max_ts))))
+            .map(|group| group_max_key(group, bounds))
             .collect();
         let group_rows = groups
             .iter()
@@ -171,6 +176,7 @@ impl PlannedBlocks {
             indices: Arc::new(indices),
             groups,
             group_min_ts,
+            group_max_ts,
             group_rows,
             carried: CarrySlot::new(
                 CarriedDirs {
@@ -331,9 +337,9 @@ pub(super) type CountsFuture = Pin<Box<dyn Future<Output = DFResult<Arc<PlanCoun
 /// can be retried by a later poll. The tier-2 router's answer is resolved
 /// through `routes` and kept whatever it was, so a retried plan pass does not
 /// route again and the statement's routing figures and process totals move
-/// once. `by_min_ts` is whether the scan feeds a confirmed ascending `ts`
-/// TopK ([`LogsScanExec::active_topk`]); with `stripe_blocks` it selects
-/// [`global_order`].
+/// once. `topk` is the direction of the confirmed `ts` TopK the scan feeds
+/// ([`LogsScanExec::active_topk`]), if any; with `stripe_blocks` it selects
+/// [`global_order`] in that direction.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_counts_future(
     cell: Arc<OnceCell<Arc<PlanCounts>>>,
@@ -342,7 +348,7 @@ pub(super) fn plan_counts_future(
     segments: Arc<Vec<SegmentRef>>,
     plan_concurrency: usize,
     stripe_blocks: bool,
-    by_min_ts: bool,
+    topk: Option<TopKDirection>,
     plan_init_elapsed: Time,
 ) -> CountsFuture {
     Box::pin(async move {
@@ -357,7 +363,7 @@ pub(super) fn plan_counts_future(
                     &segments,
                     plan_concurrency,
                     stripe_blocks,
-                    by_min_ts,
+                    topk,
                 )
                 .await;
                 plan_init_elapsed.add_elapsed(started);
@@ -519,7 +525,7 @@ async fn compute_fast_path_verdict(
         KeyIndexPruning::default(),
         segments,
         false,
-        false,
+        None,
     );
     counts.deferred = Some(verdict);
     counts.probed = footer_opened;
@@ -798,7 +804,7 @@ async fn compute_plan_counts(
     segments: &[SegmentRef],
     plan_concurrency: usize,
     stripe_blocks: bool,
-    by_min_ts: bool,
+    topk: Option<TopKDirection>,
 ) -> DFResult<Arc<PlanCounts>> {
     // Not-yet-polled futures, one per segment tagged with its snapshot
     // position, so `buffer_unordered` decides how many run at once and the
@@ -1053,7 +1059,7 @@ async fn compute_plan_counts(
         key_index,
         segments,
         stripe_blocks,
-        by_min_ts,
+        topk,
     );
     counts.deferred = deferred;
     counts.probed = probed;
@@ -1087,7 +1093,7 @@ fn run_len(groups: usize, partitions: usize) -> usize {
 impl PlanCounts {
     /// The plan of `segments`, publishing in [`global_order`] when the scan
     /// stripes blocks (`stripe_blocks`, a read cache is wired) and feeds a
-    /// confirmed ascending `ts` TopK (`by_min_ts`), and in visit order
+    /// confirmed `ts` TopK (`topk`, in its direction), and in visit order
     /// otherwise.
     fn assemble(
         segs: Vec<Option<PlannedUnit>>,
@@ -1096,10 +1102,11 @@ impl PlanCounts {
         key_index: KeyIndexPruning,
         segments: &[SegmentRef],
         stripe_blocks: bool,
-        by_min_ts: bool,
+        topk: Option<TopKDirection>,
     ) -> Self {
-        let global =
-            (stripe_blocks && by_min_ts).then(|| global_order(&segs, &unplanned, segments));
+        let global = topk
+            .filter(|_| stripe_blocks)
+            .map(|direction| global_order(&segs, &unplanned, segments, direction));
         PlanCounts {
             segs,
             unplanned,
@@ -1176,8 +1183,8 @@ impl PlanCounts {
     /// publication order, as `(snapshot segment index, blocks)` (ADR-0102
     /// decision 1):
     ///
-    /// - Under [`global_order`] (a read cache with a confirmed ascending `ts`
-    ///   TopK, at any partition count), the dealt runs of [`global_runs`].
+    /// - Under [`global_order`] (a read cache with a confirmed `ts` TopK, at
+    ///   any partition count), the dealt runs of [`global_runs`].
     /// - With `stripe_blocks` otherwise (a read cache and more than one
     ///   partition), segments in `order` (see [`visit_order`]), each planned
     ///   one of `G` surviving row groups as runs of [`run_len`]`(G,
@@ -1456,9 +1463,24 @@ fn group_key(group: &[usize], bounds: impl Fn(usize) -> Option<(i64, i64)>) -> i
         .unwrap_or(i64::MIN)
 }
 
+/// The order key of a row group whose blocks are `group` under a descending
+/// TopK: the largest stored maximum `ts` of its blocks, the mirror of
+/// [`group_key`]. A block with no bounds or with inverted ones keys the group
+/// `i64::MAX`, so the group sorts ahead of every group it might follow.
+fn group_max_key(group: &[usize], bounds: impl Fn(usize) -> Option<(i64, i64)>) -> i64 {
+    group
+        .iter()
+        .map(|&block| match bounds(block) {
+            Some((min, max)) if min <= max => max,
+            _ => i64::MAX,
+        })
+        .max()
+        .unwrap_or(i64::MAX)
+}
+
 /// One unit of [`global_order`]: a row group of a planned segment (`group` is
 /// its position into the segment's [`PlannedBlocks::groups`]), or an unplanned
-/// segment (`group` is `None`). Fields are in sort order.
+/// segment (`group` is `None`). Fields are in ascending sort order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct GlobalUnit {
     key: i64,
@@ -1466,26 +1488,40 @@ pub(super) struct GlobalUnit {
     pub(super) group: Option<usize>,
 }
 
-/// The publication order under a confirmed ascending `ts` TopK on the striped
-/// path (ADR-2677 decision 6, issue #2694): every surviving row group of every
-/// planned segment, and every unplanned segment as one unit, sorted ascending
-/// by `(key, snapshot segment index, group position)`. A row group's key is
-/// its [`group_key`]; an unplanned segment's is its `min_event_ts_ns`.
-/// Partitions take the units with the smallest minimum `ts` first, across all
-/// segments, so the TopK heap fills from the earliest blocks and the threshold
-/// skip passes over the rest, which ordering whole segments by their minimum
-/// cannot do when every segment spans most of the time range.
+/// The publication order under a confirmed `ts` TopK on the striped path
+/// (ADR-2677 decision 6, issue #2694): every surviving row group of every
+/// planned segment, and every unplanned segment as one unit.
+///
+/// - Ascending: sorted ascending by `(key, snapshot segment index, group
+///   position)`, where a row group's key is its [`group_key`] and an
+///   unplanned segment's its `min_event_ts_ns`. Partitions take the units
+///   with the smallest minimum `ts` first.
+/// - Descending (issue #5067): sorted by descending key, then ascending
+///   snapshot segment index and group position, where a row group's key is
+///   its [`group_max_key`] and an unplanned segment's its `max_event_ts_ns`.
+///   Partitions take the units with the largest maximum `ts` first.
+///
+/// Either way the TopK heap fills from the blocks most likely to stay in it,
+/// across all segments, and the threshold skip passes over the rest, which
+/// ordering whole segments cannot do when every segment spans most of the
+/// time range.
 pub(super) fn global_order(
     segs: &[Option<PlannedUnit>],
     unplanned: &[bool],
     segments: &[SegmentRef],
+    direction: TopKDirection,
 ) -> Vec<GlobalUnit> {
+    let descending = direction == TopKDirection::Descending;
     let mut units = Vec::new();
     for (seg_idx, plan) in segs.iter().enumerate() {
         if unplanned.get(seg_idx).copied().unwrap_or(false) {
             if let Some(seg) = segments.get(seg_idx) {
                 units.push(GlobalUnit {
-                    key: seg.min_event_ts_ns,
+                    key: if descending {
+                        seg.max_event_ts_ns
+                    } else {
+                        seg.min_event_ts_ns
+                    },
                     seg: seg_idx,
                     group: None,
                 });
@@ -1495,7 +1531,12 @@ pub(super) fn global_order(
         let Some(planned) = plan.as_ref().and_then(|p| p.planned.as_ref()) else {
             continue;
         };
-        for (pos, &key) in planned.group_min_ts.iter().enumerate() {
+        let keys = if descending {
+            &planned.group_max_ts
+        } else {
+            &planned.group_min_ts
+        };
+        for (pos, &key) in keys.iter().enumerate() {
             units.push(GlobalUnit {
                 key,
                 seg: seg_idx,
@@ -1503,7 +1544,11 @@ pub(super) fn global_order(
             });
         }
     }
-    units.sort_unstable();
+    if descending {
+        units.sort_unstable_by_key(|u| (std::cmp::Reverse(u.key), u.seg, u.group));
+    } else {
+        units.sort_unstable();
+    }
     units
 }
 
@@ -1664,8 +1709,9 @@ pub(super) fn owned_whole_segments(
 
 /// The order a scan deals its segments to partitions in, as snapshot indices.
 ///
-/// Snapshot order without a confirmed TopK threshold. With one (ADR-2677
-/// decision 6, [`LogsScanExec::active_topk`]),
+/// Snapshot order without a confirmed TopK threshold. With an ascending one
+/// (ADR-2677 decision 6, [`LogsScanExec::active_topk`]; a descending one is
+/// ordered by [`topk_visit_order`]),
 /// ascending `min_event_ts_ns`, ties broken by snapshot index: each partition
 /// then opens its smallest-minimum segment first, so the TopK heap fills from
 /// the rows most likely to stay in it and the threshold tightens before the
@@ -1685,17 +1731,17 @@ pub(super) fn visit_order(segments: &[SegmentRef], by_min_ts: bool) -> Vec<usize
     order
 }
 
-/// The publication order of the planned route: [`visit_order`], reversed
-/// when `alternation` says this execution of the scan runs backwards
-/// (issue #3192). Each segment's runs stay contiguous and in group order,
-/// since [`PlanCounts::units`] cuts them per segment in whatever order it
-/// is handed.
+/// The publication order of the planned route: [`topk_visit_order`] in the
+/// direction of the confirmed TopK `topk`, reversed when `alternation` says
+/// this execution of the scan runs backwards (issue #3192). Each segment's
+/// runs stay contiguous and in group order, since [`PlanCounts::units`] cuts
+/// them per segment in whatever order it is handed.
 pub(super) fn publication_order(
     segments: &[SegmentRef],
-    by_min_ts: bool,
+    topk: Option<TopKDirection>,
     alternation: Option<&Alternation>,
 ) -> Vec<usize> {
-    let mut order = visit_order(segments, by_min_ts);
+    let mut order = topk_visit_order(segments, topk);
     if alternation.is_some_and(Alternation::reversed) {
         order.reverse();
     }
@@ -2020,7 +2066,7 @@ mod unit_queue_tests {
             KeyIndexPruning::default(),
             refs,
             stripe,
-            by_min_ts,
+            by_min_ts.then_some(TopKDirection::Ascending),
         )
     }
 
@@ -2934,7 +2980,7 @@ mod unit_queue_tests {
             "a cached scan with no TopK or fetch alternates"
         );
         let publish = || -> Vec<Unit> {
-            let order = publication_order(refs, false, alternation.as_ref());
+            let order = publication_order(refs, None, alternation.as_ref());
             counts
                 .publish(refs, &order, stripe, n)
                 .iter()
@@ -3116,7 +3162,11 @@ mod unit_queue_tests {
                     alternation.is_none(),
                     "wired {wired} cache {cache} topk {topk} fetch {fetch:?}"
                 );
-                let order = publication_order(&refs, topk, alternation.as_ref());
+                let order = publication_order(
+                    &refs,
+                    topk.then_some(TopKDirection::Ascending),
+                    alternation.as_ref(),
+                );
                 let units: Vec<Unit> = counts
                     .publish(&refs, &order, cache, GROUPS)
                     .iter()
@@ -3660,7 +3710,7 @@ mod carried_directory_reservation_tests {
         );
 
         let skipping = ctx();
-        let counts = compute_plan_counts(&skipping, &RoutesCell::new(), &segments, 2, true, false)
+        let counts = compute_plan_counts(&skipping, &RoutesCell::new(), &segments, 2, true, None)
             .await
             .expect("plan counts");
         assert!(counts.is_unplanned(0) && counts.is_unplanned(1));
@@ -3679,7 +3729,7 @@ mod carried_directory_reservation_tests {
         );
 
         let planning = ctx();
-        let counts = compute_plan_counts(&planning, &RoutesCell::new(), &segments, 3, true, false)
+        let counts = compute_plan_counts(&planning, &RoutesCell::new(), &segments, 3, true, None)
             .await
             .expect("plan counts");
         let mut expected = 0u64;
@@ -3784,7 +3834,7 @@ mod carried_directory_reservation_tests {
             .with_block_range_threshold(1)
             .with_projection_break_even_bytes(Some(1)));
         assert_eq!(above.fetcher.plan_whole_object_bound(), 1);
-        let counts = compute_plan_counts(&above, &routed(routes()), &segments, 2, true, false)
+        let counts = compute_plan_counts(&above, &routed(routes()), &segments, 2, true, None)
             .await
             .expect("plan counts");
         assert!(counts.segs[0].is_none() && !counts.is_unplanned(0));
@@ -3810,7 +3860,7 @@ mod carried_directory_reservation_tests {
 
         let sub_bound = ctx(LogSegmentFetcher::new(store.clone()));
         assert!(segments.iter().all(|s| !sub_bound.fetcher.plans_segment(s)));
-        let counts = compute_plan_counts(&sub_bound, &routed(routes()), &segments, 2, true, false)
+        let counts = compute_plan_counts(&sub_bound, &routed(routes()), &segments, 2, true, None)
             .await
             .expect("plan counts");
         assert!(counts.segs[0].is_none() && !counts.is_unplanned(0));
@@ -3900,7 +3950,7 @@ mod carried_directory_reservation_tests {
                 Arc::new(segments.clone()),
                 4,
                 true,
-                false,
+                None,
                 Time::new(),
             )
         };
@@ -3994,7 +4044,7 @@ mod carried_directory_reservation_tests {
             key_index_route: None,
         };
         assert_eq!(budget.reserved(), 0);
-        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 4, true, false)
+        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 4, true, None)
             .await
             .expect("plan counts");
         assert_eq!(
@@ -4063,7 +4113,7 @@ mod carried_directory_reservation_tests {
             &segments,
             1,
             true,
-            false,
+            None,
         )
         .await;
         assert!(
@@ -4078,7 +4128,7 @@ mod carried_directory_reservation_tests {
             &segments,
             1,
             true,
-            false,
+            None,
         )
         .await
         .err()
@@ -4142,7 +4192,7 @@ mod carried_directory_reservation_tests {
             serve_deferred: Default::default(),
             key_index_route: None,
         };
-        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 2, true, false)
+        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 2, true, None)
             .await
             .expect("plan counts");
         let planned = counts.planned(0).expect("planned");
@@ -4578,7 +4628,7 @@ mod carried_directory_reservation_tests {
         .expect("scan")
         .with_topk(Some(TopKThreshold {
             filter,
-            confirmed: true,
+            confirmed: Some(TopKDirection::Ascending),
         }));
         let task_ctx = Arc::new(TaskContext::default());
         let mut first = exec.execute(0, Arc::clone(&task_ctx)).expect("execute");
@@ -4705,7 +4755,7 @@ mod carried_directory_reservation_tests {
         .expect("scan")
         .with_topk(Some(TopKThreshold {
             filter,
-            confirmed: true,
+            confirmed: Some(TopKDirection::Ascending),
         }));
         let batches: Vec<RecordBatch> = exec
             .execute(0, Arc::new(TaskContext::default()))
