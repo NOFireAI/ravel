@@ -26,15 +26,24 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, Stats, StatsAlloc};
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-/// Bodies of the ingest shape's kind: ASCII words and ids, one non-ASCII value
-/// (the Unicode tokenizer path), and one past the exact-insert cap.
-const TEXTS: [&str; 5] = [
+/// Bodies of the ingest shape's kind: two past the exact-insert cap, which
+/// skip the value front cache, then short ones that go through it.
+///
+/// The cache picks a slot from a value's column, length and first and last 8
+/// bytes. The ASCII pair and the non-ASCII pair (the Unicode tokenizer path)
+/// each agree on all of those, so each value evicts its partner and every
+/// insert of it is tokenized. Only `"short"` is answered by the cache.
+const TEXTS: [&str; 7] = [
     "GET /api/v1/orders/48213 completed in 12ms status=200 region=us-east-1",
     "connection reset by peer while reading response header from upstream",
     "user 7f3a9c2e retried checkout after timeout",
+    "user 7f3a41d8 retried checkout after timeout",
     "Größe überschritten: İstanbul café naïve",
+    "Größe überschritten: İstanbul kafé naïve",
     "short",
 ];
+/// Of [`TEXTS`], those that go through the value front cache.
+const SHORT_TEXTS: u64 = 5;
 const COLUMN: u32 = 4;
 /// Passes over [`TEXTS`] under the counter, per window.
 const MEASURED: usize = 1_000;
@@ -64,7 +73,7 @@ fn quietest(counts: &[Stats]) -> Stats {
 #[test]
 fn bloom_text_insert_allocates_nothing_per_token() {
     let token_count: usize = TEXTS.iter().map(|t| tokens(t).len()).sum();
-    assert_eq!(token_count, 36, "the shape inserts a fixed token set");
+    assert_eq!(token_count, 47, "the shape inserts a fixed token set");
 
     // Stage every key first: the bloom's own staging of a new key is a
     // one-off allocation per distinct key, not a per-token one.
@@ -73,6 +82,7 @@ fn bloom_text_insert_allocates_nothing_per_token() {
         insert_text(&mut builder, COLUMN, text.as_bytes());
     }
 
+    let before = builder.staging_counts();
     let counts = windows(|| {
         for _ in 0..MEASURED {
             for text in TEXTS {
@@ -80,7 +90,19 @@ fn bloom_text_insert_allocates_nothing_per_token() {
             }
         }
     });
+    let after = builder.staging_counts();
     let stats = quietest(&counts);
+
+    let passes = (WINDOWS * MEASURED) as u64;
+    assert_eq!(
+        (
+            after.texts - before.texts,
+            after.texts_skipped - before.texts_skipped
+        ),
+        (passes * SHORT_TEXTS, passes),
+        "the value front cache answers one text per pass; the rest are tokenized"
+    );
+    assert_eq!(after.staged, before.staged, "no new key under the counter");
 
     assert_eq!(
         stats.allocations,
