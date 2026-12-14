@@ -1343,6 +1343,21 @@ pub struct Cli {
     )]
     pub maintain_cpu_share: f64,
 
+    /// Bound the CPU-bound steps of a logs or audit compaction unit that the
+    /// scatter route builds to the unit's cores (issue #3853). The spill's
+    /// input decodes and group pushes, and the build's entry listings,
+    /// scratch reads, window steps, part encodes and part read-backs, each
+    /// hold one permit of as many as the unit has cores, and the window step
+    /// runs on the blocking pool, not on an async worker thread. Off by
+    /// default: with the budget on, the build of the unit it was sized on is
+    /// predicted, not measured, to take 393 to 459 s where it took 263 s,
+    /// and unit admission does not price that. The unit's "scatter route
+    /// built the unit" line reports `cpu_budget_cores` (0 when off),
+    /// `cpu_peak_running`, `cpu_wait_ns` and `cpu_busy_ns`. A unit the
+    /// two-level merge builds takes no budget.
+    #[arg(long)]
+    pub maintain_unit_cpu_budget: bool,
+
     /// Seconds without an ingest request after which compaction units
     /// started later may use the whole machine (`--mode all`; issue #3853).
     /// Every request that asks the in-flight ingest limit for a permit
@@ -10120,6 +10135,7 @@ impl Cli {
                  workers from the whole machine while this process ingests"
             );
         }
+        config.rlog_unit_cpu_budget = self.maintain_unit_cpu_budget;
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -20158,6 +20174,23 @@ mod tests {
             (3, 8, "share"),
             "the default share plans 3 of 8 cores"
         );
+    }
+
+    /// Issue #3853: the unit CPU budget is off unless
+    /// `--maintain-unit-cpu-budget` is given, in `--mode all` and in `--mode
+    /// maintain`, and the flag reaches the compactor's config.
+    #[test]
+    fn maintain_unit_cpu_budget_is_off_unless_the_flag_is_given() {
+        for mode in ["all", "maintain"] {
+            let off = compactor(&["--mode", mode]).expect("resolve");
+            assert!(!off.rlog_unit_cpu_budget, "--mode {mode}");
+            let on = compactor(&["--mode", mode, "--maintain-unit-cpu-budget"]).expect("resolve");
+            assert!(on.rlog_unit_cpu_budget, "--mode {mode}");
+        }
+        assert!(!cli(&[]).maintain_unit_cpu_budget);
+        let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-budget", "true"])
+            .expect_err("the flag takes no value");
+        assert!(err.to_string().contains("unexpected argument"), "{err}");
     }
 
     /// Issue #3853: under the default `all` share of 3 of 8 cores a

@@ -1920,6 +1920,7 @@ mod tests {
                 true,
                 &meta.declared_accum,
                 None,
+                None,
             )
             .await
             .map_err(|e| e.to_string())?;

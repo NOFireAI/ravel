@@ -47,6 +47,19 @@
 //! build. A caller that does set a bound owns that fallback and has to
 //! decide it before the first part is PUT: this stage reports the error as
 //! it meets it, which can be after earlier streams' parts landed.
+//!
+//! # The unit CPU budget
+//!
+//! Under [`ScatterBuildPlan::cpu`] with a budget (ADR-3853, unit CPU budget
+//! amendment) each of these steps holds one of the unit's permits while it
+//! runs: a range worker's entry listing, a window's scratch read, a window
+//! step
+//! ([`WindowWork::emit`]: order, append and cut), a part's encode and a
+//! part's read-back in `finalize_part`. The window step then runs on the
+//! blocking pool; with no budget it runs on the range worker's own task.
+//! Either way it is the same step, and it stops at the first batch whose
+//! cut closes a part, so the closed parts are queued behind the worker's
+//! encoding parts before the rows after them are cut.
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -80,6 +93,7 @@ use crate::rlog_scatter_order::{
 use crate::rlog_scratch_extent::{
     ChunkEntry, ExtentError, ExtentReader, FullKey, Piece, ScratchFragment,
 };
+use crate::unit_cpu::{UnitCpu, UnitCpuError};
 use ravel_cpu_gate::ReadSite;
 
 /// Rows at which the build takes the batch it is appending into and hands it
@@ -170,6 +184,13 @@ pub(super) struct ScatterBuildPlan {
     /// The most runs one window may hold open at once
     /// ([`ScatterOrderConfig::max_open_heads`]).
     pub(super) max_open_heads: usize,
+    /// The unit's CPU budget, or none. With one, each range worker's scratch
+    /// reads and window steps run on the blocking pool under one of its
+    /// permits ([`cpu_step`]), and a part encode takes a permit before it
+    /// asks the read gate and holds it until the encode is over. With none,
+    /// the reads run on the blocking pool, the window step on the range
+    /// worker's own task and the encode through the read gate alone.
+    pub(super) cpu: UnitCpu,
     /// Holds the first encode behind later ones ([`EncodeHold`]).
     #[cfg(test)]
     pub(super) encode_hold: Option<Arc<EncodeHold>>,
@@ -393,6 +414,42 @@ where
         Ok(done) => done,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(e) => Err(invariant(format!("scatter build scratch task: {e}"))),
+    }
+}
+
+/// Where a range worker's step runs when the unit has no CPU budget.
+#[derive(Debug, Clone, Copy)]
+enum Unbudgeted {
+    /// On tokio's blocking pool ([`blocking`]): a scratch read.
+    Blocking,
+    /// On the range worker's own task: the window step.
+    Inline,
+}
+
+fn cpu_error(e: UnitCpuError) -> ScatterBuildError {
+    invariant(format!("scatter build step: {e}"))
+}
+
+/// Run the CPU-bound step `job` of a range worker. With a unit CPU budget it
+/// waits for a permit and runs on tokio's blocking pool under it, logging to
+/// the caller's tracing dispatcher, and a panic in it resumes here. With
+/// none it runs where `unbudgeted` says.
+async fn cpu_step<R, F>(
+    cpu: &UnitCpu,
+    unbudgeted: Unbudgeted,
+    job: F,
+) -> Result<R, ScatterBuildError>
+where
+    F: FnOnce() -> Result<R, ScatterBuildError> + Send + 'static,
+    R: Send + 'static,
+{
+    let job = cpu.probed(false, job);
+    match cpu.permit().await.map_err(cpu_error)? {
+        Some(permit) => permit.run(job).await.map_err(cpu_error)?,
+        None => match unbudgeted {
+            Unbudgeted::Blocking => blocking(job).await,
+            Unbudgeted::Inline => job(),
+        },
     }
 }
 
@@ -793,9 +850,11 @@ fn window_cost(
 /// One window's load: entries from `next` on until the window charges held
 /// ([`Held::charge`]) reach `budget` with `carried` already held, at least
 /// one. Returns the entries back, the first one still unloaded, the
-/// fragments, and the time spent in reads and in building keys.
+/// fragments, and the time spent in reads and in building keys. The load is
+/// one [`cpu_step`] under `cpu`.
 #[allow(clippy::too_many_arguments)]
 async fn load_window(
+    cpu: &UnitCpu,
     readers: Arc<[ExtentReader]>,
     costs: Option<Arc<FragmentCosts>>,
     pending: Vec<(usize, ChunkEntry)>,
@@ -806,7 +865,7 @@ async fn load_window(
     id: LogStreamId,
     w: i64,
 ) -> Result<(Vec<(usize, ChunkEntry)>, usize, Vec<Held>, u64, u64), ScatterBuildError> {
-    blocking(move || {
+    cpu_step(cpu, Unbudgeted::Blocking, move || {
         let mut next = next;
         let mut held = Vec::new();
         let mut bytes = carried;
@@ -1332,8 +1391,16 @@ struct Landing<'a> {
     parts: Vec<BuiltPart>,
     encode_ns: Arc<AtomicU64>,
     encode_totals: Arc<std::sync::Mutex<EncodeStats>>,
+    cpu: &'a UnitCpu,
     #[cfg(test)]
     hold: Option<Arc<EncodeHold>>,
+    /// Whether this worker has yet to spawn its first encode, and that
+    /// encode's signal that it is inside its body: under a step probe the
+    /// worker waits for it before it goes on.
+    #[cfg(test)]
+    first_encode: bool,
+    #[cfg(test)]
+    first_entered: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Landing<'_> {
@@ -1356,6 +1423,11 @@ impl Landing<'_> {
             declared_accum: part.declared_accum,
             charged: part.estimate,
         });
+        #[cfg(test)]
+        if let Some(entered) = self.first_entered.take() {
+            // An encode that failed before its body dropped the sender.
+            let _ = entered.await;
+        }
         let waiting = self.builders.saturating_sub(1).max(1);
         while self.pending.len() > waiting {
             self.land_oldest().await?;
@@ -1364,9 +1436,12 @@ impl Landing<'_> {
     }
 
     /// Encode `writer` on its own task, through the read gate, sized by the
-    /// part's memory estimate.
+    /// part's memory estimate. Under a unit CPU budget the task takes a
+    /// permit before it asks the gate and gives it back once the gate has
+    /// returned, so no more of the unit's encodes are at the gate than the
+    /// budget has permits.
     fn spawn_encode(
-        &self,
+        &mut self,
         writer: RlogWriter,
         part_index: u32,
         size: u64,
@@ -1375,11 +1450,21 @@ impl Landing<'_> {
         let input_set_hash = *self.input_set_hash;
         let encode_ns = Arc::clone(&self.encode_ns);
         let encode_totals = Arc::clone(&self.encode_totals);
+        let cpu = self.cpu.clone();
         #[cfg(test)]
         let hold = self
             .hold
             .clone()
             .map(|h| (h.spawned.fetch_add(1, Ordering::SeqCst), h));
+        #[cfg(test)]
+        let probe = cpu.probe().map(|probe| {
+            let entered = std::mem::replace(&mut self.first_encode, false).then(|| {
+                let (entered, wait) = tokio::sync::oneshot::channel();
+                self.first_entered = Some(wait);
+                entered
+            });
+            (probe, entered)
+        });
         tokio::spawn(
             async move {
                 #[cfg(test)]
@@ -1389,8 +1474,24 @@ impl Landing<'_> {
                     permit.forget();
                     tokio::time::sleep(EncodeHold::LINGER).await;
                 }
+                let unit = cpu
+                    .permit()
+                    .await
+                    .map_err(|e| MaintainError::Invariant(format!("scatter build encode: {e}")))?;
                 let encoded = gate
                     .run(ReadSite::Compaction, size, move || {
+                        let _busy = cpu.busy();
+                        // A worker's first encode says it is inside, then is
+                        // held there when the probe holds it.
+                        #[cfg(test)]
+                        let _inside = probe.map(|(probe, entered)| {
+                            let inside = probe.enter(entered.is_some());
+                            if let Some(entered) = entered {
+                                let _ = entered.send(());
+                            }
+                            inside.hold();
+                            inside
+                        });
                         let started = std::time::Instant::now();
                         let encoded = writer
                             .finish_compacted_with_encode_stats(
@@ -1409,6 +1510,7 @@ impl Landing<'_> {
                         })
                     })
                     .await?;
+                drop(unit);
                 #[cfg(test)]
                 if let Some((ordinal, h)) = &hold {
                     h.finished
@@ -1440,6 +1542,7 @@ impl Landing<'_> {
             retain_bytes: self.retain_bytes,
             tracker: self.tracker,
             stop: Some(self.stop),
+            cpu: Some(self.cpu),
         };
         let built = landing.land(part).await?;
         self.parts.push(built);
@@ -1510,22 +1613,81 @@ fn run_form_counts(batch: &RunLogBatch) -> (u64, u64) {
     (cells, named.iter().filter(|n| **n).count() as u64)
 }
 
-/// One range worker's emission state: the batch being appended, the cutter
-/// and the landing.
-struct Emitter<'a> {
+/// One range worker's window charges on its tracker, owned so the window
+/// step takes them to the thread it runs on: the decoded bytes of the
+/// fragments held and the pass rows of the batch being cut. Each method
+/// makes the tracker call [`MergeCharges`] makes under the same name, and
+/// the drop releases what is still charged.
+struct WindowCharges {
+    tracker: Option<MergeMemoryTracker>,
+    decoded: u64,
+    pass_rows: u64,
+}
+
+impl WindowCharges {
+    fn new(tracker: Option<&MergeMemoryTracker>) -> Self {
+        WindowCharges {
+            tracker: tracker.cloned(),
+            decoded: 0,
+            pass_rows: 0,
+        }
+    }
+
+    fn decoded(&mut self, bytes: u64) {
+        if let Some(t) = &self.tracker {
+            t.block_decoded(0, bytes);
+            self.decoded = self.decoded.saturating_add(bytes);
+        }
+    }
+
+    fn release_decoded(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.decoded);
+        if let Some(t) = &self.tracker {
+            t.block_released(bytes);
+        }
+        self.decoded -= bytes;
+    }
+
+    fn add_pass_rows(&mut self, bytes: u64) {
+        if let Some(t) = &self.tracker {
+            t.add_pass_row_bytes(bytes);
+            self.pass_rows = self.pass_rows.saturating_add(bytes);
+        }
+    }
+
+    fn release_pass_rows(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.pass_rows);
+        if let Some(t) = &self.tracker {
+            t.release_pass_row_bytes(bytes);
+        }
+        self.pass_rows -= bytes;
+    }
+}
+
+impl Drop for WindowCharges {
+    fn drop(&mut self) {
+        if let Some(t) = &self.tracker {
+            t.block_released(self.decoded);
+            t.release_pass_row_bytes(self.pass_rows);
+        }
+    }
+}
+
+/// What a window's rows go into: the batch being appended, the cutter, the
+/// worker's charges and its counts.
+struct WindowOut {
     builder: RunBatchBuilder,
     cutter: PartCutter,
-    landing: Landing<'a>,
-    charges: MergeCharges<'a>,
-    tracker: Option<&'a MergeMemoryTracker>,
+    charges: WindowCharges,
     stats: ScatterBuildStats,
 }
 
-impl Emitter<'_> {
-    /// Take the batch being appended, if it holds rows, and cut it.
-    async fn take_and_push(&mut self) -> Result<(), ScatterBuildError> {
+impl WindowOut {
+    /// Take the batch being appended, if it holds rows, and cut it. Returns
+    /// whether a batch was cut.
+    fn take_and_push(&mut self) -> Result<bool, ScatterBuildError> {
         if self.builder.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let started = std::time::Instant::now();
         let batch = self.builder.take()?;
@@ -1541,16 +1703,176 @@ impl Emitter<'_> {
         self.charges.release_pass_rows(heap);
         pushed?;
         self.stats.batches += 1;
-        self.drain().await
+        Ok(true)
+    }
+
+    /// Charge the open part to the tracker's writer term.
+    fn charge_open_part(&self) {
+        if let Some(t) = &self.charges.tracker {
+            t.set_writer_bytes(self.cutter.open_estimate());
+        }
+    }
+}
+
+/// One window's emission: every held row below `bound` (every held row when
+/// `None`) of stream `stream`, ordered under `config`. `resume` is the
+/// window's order once made and its first group not yet appended, set when a
+/// step stops at a part close.
+struct WindowEmit {
+    bound: Option<OrderKey>,
+    config: ScatterOrderConfig,
+    stream: u32,
+    resume: Option<(WindowOrder, usize)>,
+}
+
+/// What a range worker's window step owns while it runs, so the step can run
+/// on another thread than the worker's: the fragments the stream holds and
+/// where their rows go.
+struct WindowWork {
+    held: Vec<Held>,
+    out: WindowOut,
+}
+
+impl WindowWork {
+    /// Run `emit` until a part closes or the window ends: order the window
+    /// (once), append its rows in that order, and cut the batch at
+    /// [`EMIT_BATCH_ROWS`] rows. A cut that closes no part charges the open
+    /// part and goes on. A cut that closes one stops the step, which returns
+    /// the emission still to run, so the caller queues the part before the
+    /// rows after it are cut. At the window's end the spent fragments are
+    /// released and the last batch cut, and nothing is left to run.
+    ///
+    /// Returns what is left of `emit`, and whether a batch was cut since the
+    /// open part was last charged.
+    fn emit(
+        &mut self,
+        mut emit: WindowEmit,
+    ) -> Result<(Option<WindowEmit>, bool), ScatterBuildError> {
+        let WindowWork { held, out } = self;
+        let (order, mut at) = match emit.resume.take() {
+            Some(resume) => resume,
+            None => {
+                let started = std::time::Instant::now();
+                let order = order_window(held, emit.bound, emit.config, emit.stream)?;
+                out.stats.order_ns += elapsed_ns(started);
+                out.stats.absorb_order(&order.stats);
+                (order, 0)
+            }
+        };
+        {
+            // A source's maps hold for one built batch, and a step stops
+            // only just after a batch was taken, so the sources of a resumed
+            // window start where the ones before them would have.
+            let mut sources: Vec<Option<RunAppendSource<'_>>> = held.iter().map(|_| None).collect();
+            while let Some((h, rows)) = order.groups.get(at) {
+                let started = std::time::Instant::now();
+                let (Some(slot), Some(f)) = (sources.get_mut(*h), held.get(*h)) else {
+                    return Err(invariant(format!("order group of fragment {h} not held")));
+                };
+                let src = match slot {
+                    Some(src) => src,
+                    None => slot.insert(RunAppendSource::new(&f.frag.batch)?),
+                };
+                out.builder.append_row_runs(src, rows)?;
+                out.stats.append_ns += elapsed_ns(started);
+                at += 1;
+                if out.builder.num_rows() >= EMIT_BATCH_ROWS && out.take_and_push()? {
+                    if out.cutter.closed.is_empty() {
+                        out.charge_open_part();
+                    } else {
+                        emit.resume = Some((order, at));
+                        return Ok((Some(emit), true));
+                    }
+                }
+            }
+        }
+        for &(h, r, cut) in &order.cuts {
+            if let Some(run) = held.get_mut(h).and_then(|f| f.runs.get_mut(r)) {
+                run.next = cut;
+            }
+        }
+        let charges = &mut out.charges;
+        held.retain(|h| {
+            if h.done() {
+                charges.release_decoded(h.charge());
+                false
+            } else {
+                true
+            }
+        });
+        // Taken once the window's spent fragments are released, so the batch
+        // holds at most what one window emitted.
+        let cut = out.take_and_push()?;
+        Ok((None, cut))
+    }
+}
+
+/// One range worker's emission state: its window work and the landing.
+struct Emitter<'a> {
+    cpu: &'a UnitCpu,
+    /// `None` only while a window step has it.
+    work: Option<WindowWork>,
+    landing: Landing<'a>,
+    tracker: Option<&'a MergeMemoryTracker>,
+}
+
+fn lost_window_work() -> ScatterBuildError {
+    invariant("scatter build worker lost its window work".to_string())
+}
+
+impl Emitter<'_> {
+    fn work(&mut self) -> Result<&mut WindowWork, ScatterBuildError> {
+        self.work.as_mut().ok_or_else(lost_window_work)
+    }
+
+    /// Emit one window: run its step ([`WindowWork::emit`]) as a
+    /// [`cpu_step`] until nothing of it is left, queueing the parts each
+    /// step closed before the next one runs.
+    async fn emit_window(&mut self, emit: WindowEmit) -> Result<(), ScatterBuildError> {
+        let mut left = Some(emit);
+        while let Some(emit) = left.take() {
+            let mut work = self.work.take().ok_or_else(lost_window_work)?;
+            let (work, rest, cut) = cpu_step(self.cpu, Unbudgeted::Inline, move || {
+                let (rest, cut) = work.emit(emit)?;
+                Ok((work, rest, cut))
+            })
+            .await?;
+            self.work = Some(work);
+            if cut {
+                self.drain().await?;
+            }
+            left = rest;
+        }
+        Ok(())
+    }
+
+    /// Take the batch being appended, if it holds rows, and cut it, as a
+    /// [`cpu_step`].
+    async fn take_and_push(&mut self) -> Result<(), ScatterBuildError> {
+        if self.work()?.out.builder.is_empty() {
+            return Ok(());
+        }
+        let mut work = self.work.take().ok_or_else(lost_window_work)?;
+        let (work, cut) = cpu_step(self.cpu, Unbudgeted::Inline, move || {
+            let cut = work.out.take_and_push()?;
+            Ok((work, cut))
+        })
+        .await?;
+        self.work = Some(work);
+        if cut {
+            self.drain().await?;
+        }
+        Ok(())
     }
 
     /// Charge the open part and queue every part the cutter closed.
     async fn drain(&mut self) -> Result<(), ScatterBuildError> {
-        let closed = self.cutter.take_closed();
+        let out = &mut self.work.as_mut().ok_or_else(lost_window_work)?.out;
+        let closed = out.cutter.take_closed();
         // The open part is charged before the closed ones queue, so a closed
         // part's rows are not also charged as the open part's.
         if let Some(t) = self.tracker {
-            t.set_writer_bytes(self.cutter.open_estimate());
+            t.set_writer_bytes(out.cutter.open_estimate());
         }
         for part in closed {
             self.landing.queue(part).await?;
@@ -1589,7 +1911,10 @@ async fn build_worker_ranges(
         let readers = Arc::clone(work.readers);
         let streams = streams.clone();
         let stream_records = work.stream_records.to_vec();
-        blocking(move || list_entries(&readers, streams, &stream_records, w)).await?
+        cpu_step(&plan.cpu, Unbudgeted::Blocking, move || {
+            list_entries(&readers, streams, &stream_records, w)
+        })
+        .await?
     };
     let mut renewal = RenewalSpacing::new(lease_renewal_spacing(config, largest, largest).1);
     let order_config = ScatterOrderConfig {
@@ -1598,8 +1923,16 @@ async fn build_worker_ranges(
     };
     let budget = plan.window_budget_bytes;
     let mut emit = Emitter {
-        builder: RunBatchBuilder::new(),
-        cutter: PartCutter::new(output, config.rlog_memory_target_bytes(), cutter, first),
+        cpu: &plan.cpu,
+        work: Some(WindowWork {
+            held: Vec::new(),
+            out: WindowOut {
+                builder: RunBatchBuilder::new(),
+                cutter: PartCutter::new(output, config.rlog_memory_target_bytes(), cutter, first),
+                charges: WindowCharges::new(tracker),
+                stats: ScatterBuildStats::default(),
+            },
+        }),
         landing: Landing {
             store: work.store,
             bucket: work.bucket,
@@ -1614,12 +1947,15 @@ async fn build_worker_ranges(
             parts: Vec::new(),
             encode_ns: Arc::new(AtomicU64::new(0)),
             encode_totals: Arc::default(),
+            cpu: &plan.cpu,
             #[cfg(test)]
             hold: plan.encode_hold.clone(),
+            #[cfg(test)]
+            first_encode: true,
+            #[cfg(test)]
+            first_entered: None,
         },
-        charges: MergeCharges::new(tracker),
         tracker,
-        stats: ScatterBuildStats::default(),
     };
     let assigned_count = assigned.len() as u64;
     for r in assigned {
@@ -1632,7 +1968,7 @@ async fn build_worker_ranges(
                 work.ranges.len()
             )));
         };
-        let open = emit.cutter.range.range;
+        let open = emit.work()?.out.cutter.range.range;
         if open != r as u64 {
             return Err(invariant(format!(
                 "scatter build range {r} starts while the cut holds range {open} open"
@@ -1657,9 +1993,10 @@ async fn build_worker_ranges(
             )
             .await?;
             emit.take_and_push().await?;
-            emit.cutter.end_stream()?;
+            let out = &mut emit.work()?.out;
+            out.cutter.end_stream()?;
+            out.stats.streams += 1;
             emit.drain().await?;
-            emit.stats.streams += 1;
             for (reader, k) in work.scratch.finish_stream(work.readers, ordinal)? {
                 let readers = Arc::clone(work.readers);
                 let scratch = Arc::clone(work.scratch);
@@ -1667,21 +2004,20 @@ async fn build_worker_ranges(
             }
         }
     }
-    let cut = emit.cutter.range.ranges();
+    let cutter = &mut emit.work()?.out.cutter;
+    let cut = cutter.range.ranges();
     if cut != assigned_count {
         return Err(invariant(format!(
             "scatter build worker cut {cut} ranges from its records, assigned {assigned_count}"
         )));
     }
-    emit.cutter.finish()?;
+    cutter.finish()?;
     emit.drain().await?;
-    let Emitter {
-        landing,
-        mut stats,
-        charges,
-        ..
-    } = emit;
-    drop(charges);
+    let Emitter { landing, work, .. } = emit;
+    let work = work.ok_or_else(lost_window_work)?;
+    let mut stats = work.out.stats;
+    // Dropped before the landing finishes, which releases the charges.
+    drop(work);
     let encode_ns = Arc::clone(&landing.encode_ns);
     let encode_totals = Arc::clone(&landing.encode_totals);
     let parts = landing.finish().await?;
@@ -1711,14 +2047,14 @@ async fn build_stream(
         return Ok(());
     };
     let mut next = 0usize;
-    let mut held: Vec<Held> = Vec::new();
     loop {
         if work.stop.is_stopped() {
             return Err(work.stop.halted());
         }
         if next < pending.len() {
-            let carried = window_bytes(&held);
+            let carried = window_bytes(&emit.work()?.held);
             let (back, after, loaded, read_ns, key_ns) = load_window(
+                &work.plan.cpu,
                 Arc::clone(work.readers),
                 work.plan.costs.clone(),
                 pending,
@@ -1732,69 +2068,39 @@ async fn build_stream(
             .await?;
             pending = back;
             next = after;
-            emit.stats.windows += 1;
-            emit.stats.read_ns += read_ns;
-            emit.stats.order_ns += key_ns;
+            let WindowWork { held, out } = emit.work()?;
+            let WindowOut { charges, stats, .. } = out;
+            stats.windows += 1;
+            stats.read_ns += read_ns;
+            stats.order_ns += key_ns;
             for h in loaded {
-                emit.charges.decoded(0, h.charge());
-                emit.stats.largest_fragment_bytes =
-                    emit.stats.largest_fragment_bytes.max(h.charge());
-                emit.stats.smallest_fragment_bytes = if emit.stats.fragments_loaded == 0 {
+                charges.decoded(h.charge());
+                stats.largest_fragment_bytes = stats.largest_fragment_bytes.max(h.charge());
+                stats.smallest_fragment_bytes = if stats.fragments_loaded == 0 {
                     h.charge()
                 } else {
-                    emit.stats.smallest_fragment_bytes.min(h.charge())
+                    stats.smallest_fragment_bytes.min(h.charge())
                 };
                 if h.resident > h.recorded {
-                    emit.stats.fragments_past_recorded += 1;
+                    stats.fragments_past_recorded += 1;
                 }
-                emit.stats.fragments_loaded += 1;
-                emit.stats.rows += h.keys.len() as u64;
+                stats.fragments_loaded += 1;
+                stats.rows += h.keys.len() as u64;
                 held.push(h);
                 renewal.tick(config, work.store).await?;
             }
-            let holding = window_bytes(&held);
-            emit.stats.peak_held_bytes = emit.stats.peak_held_bytes.max(holding);
+            let holding = window_bytes(held);
+            stats.peak_held_bytes = stats.peak_held_bytes.max(holding);
         }
         let bound = pending.get(next).map(|(_, e)| entry_lower_bound(e, w));
-        let started = std::time::Instant::now();
-        let order = order_window(&held, bound, order_config, ordinal)?;
-        emit.stats.order_ns += elapsed_ns(started);
-        emit.stats.absorb_order(&order.stats);
-        {
-            let mut sources: Vec<Option<RunAppendSource<'_>>> = held.iter().map(|_| None).collect();
-            for (h, rows) in &order.groups {
-                let started = std::time::Instant::now();
-                let (Some(slot), Some(f)) = (sources.get_mut(*h), held.get(*h)) else {
-                    return Err(invariant(format!("order group of fragment {h} not held")));
-                };
-                let src = match slot {
-                    Some(src) => src,
-                    None => slot.insert(RunAppendSource::new(&f.frag.batch)?),
-                };
-                emit.builder.append_row_runs(src, rows)?;
-                emit.stats.append_ns += elapsed_ns(started);
-                if emit.builder.num_rows() >= EMIT_BATCH_ROWS {
-                    emit.take_and_push().await?;
-                }
-            }
-        }
-        for &(h, r, cut) in &order.cuts {
-            if let Some(run) = held.get_mut(h).and_then(|f| f.runs.get_mut(r)) {
-                run.next = cut;
-            }
-        }
-        let charges = &mut emit.charges;
-        held.retain(|h| {
-            if h.done() {
-                charges.release_decoded(h.charge());
-                false
-            } else {
-                true
-            }
-        });
-        // Taken once the window's spent fragments are released, so the batch
-        // holds at most what one window emitted.
-        emit.take_and_push().await?;
+        emit.emit_window(WindowEmit {
+            bound,
+            config: order_config,
+            stream: ordinal,
+            resume: None,
+        })
+        .await?;
+        let WindowWork { held, out } = emit.work()?;
         if next >= pending.len() {
             if !held.is_empty() {
                 return Err(invariant(format!(
@@ -1803,8 +2109,8 @@ async fn build_stream(
             }
             return Ok(());
         }
-        let carried = window_bytes(&held);
-        emit.stats.peak_carried_bytes = emit.stats.peak_carried_bytes.max(carried);
+        let carried = window_bytes(held);
+        out.stats.peak_carried_bytes = out.stats.peak_carried_bytes.max(carried);
         if carried > budget {
             return Err(ScatterBuildError::CarryOverBudget {
                 stream: ordinal,
@@ -2107,10 +2413,15 @@ mod tests {
     use ravel_types::declared_stats::DeclaredStatType;
     use ravel_types::{Signal, TenantHash};
 
+    use ravel_cpu_gate::{CpuGateConfig, InstantClock, ReadGate};
+
     use super::super::{PartSink, estimate_record};
     use super::*;
     use crate::config::MergeLiveBytes;
+    use crate::read_gate::MaintainReadGate;
     use crate::rlog_scratch_extent::{ByteAllowance, ExtentConfig, ExtentWriter, Piece, StreamKey};
+    use crate::unit_cpu::UnitCpuSnapshot;
+    use crate::unit_cpu::probe::{PROBE_PANIC, StepProbe};
 
     const HOUR: i64 = 3_600_000_000_000;
     const T0: i64 = 472_222 * HOUR;
@@ -2636,6 +2947,7 @@ mod tests {
             costs: None,
             width_ns: case.w,
             max_open_heads: MAX_OPEN_HEADS,
+            cpu: UnitCpu::off(),
             encode_hold: None,
         }
     }
@@ -3397,6 +3709,436 @@ mod tests {
         assert!(at(1).expect("part 1") < first, "{finished:?}");
         assert!(at(2).expect("part 2") < first, "{finished:?}");
         assert_same(&reference, &built.parts, "held encode");
+    }
+
+    /// The unit the CPU budget tests build: the cross's 14 streams cut at a
+    /// ninth of their rows, with a memory target of an eighteenth of their
+    /// estimate and a window budget of 8 fragments.
+    struct CpuFixture {
+        fx: Fixture,
+        quantum: u64,
+        memory_target: u64,
+        window_budget: u64,
+    }
+
+    fn cpu_fixture() -> CpuFixture {
+        let fx = fixture(&Spec::cross(67));
+        let window_budget = {
+            let unit = UnitDir::new();
+            8 * largest_heap(&spill(&fx, &unit.0, 3))
+        };
+        CpuFixture {
+            quantum: fx.total() / 9,
+            memory_target: fx.estimate() / 18,
+            window_budget,
+            fx,
+        }
+    }
+
+    /// What one build of a [`CpuFixture`] runs under: its budget or none, a
+    /// probe reading the read gate's running count as each step enters, and
+    /// that gate, which has a permit for every encode three range workers
+    /// can have in flight and no inline floor, so every encode is a gate job.
+    struct CpuSetup {
+        cpu: UnitCpu,
+        probe: Arc<StepProbe>,
+        gate: Arc<ReadGate>,
+    }
+
+    fn cpu_setup(budget: Option<usize>, probe: StepProbe) -> CpuSetup {
+        let gate = Arc::new(ReadGate::new(
+            CpuGateConfig {
+                inline_floor_bytes: 0,
+                ..CpuGateConfig::with_permits(16)
+            },
+            Arc::new(InstantClock::new()),
+        ));
+        let sampled = Arc::clone(&gate);
+        let probe = Arc::new(probe.sampling(move || sampled.running()));
+        let cpu = match budget {
+            Some(cores) => UnitCpu::for_unit(cores),
+            None => UnitCpu::off(),
+        };
+        CpuSetup {
+            cpu: cpu.with_probe(Arc::clone(&probe)),
+            probe,
+            gate,
+        }
+    }
+
+    /// Build `f` with `workers` range workers of 3 encode tasks under `setup`.
+    async fn cpu_build(
+        f: &CpuFixture,
+        setup: &CpuSetup,
+        workers: usize,
+        max_open_heads: usize,
+    ) -> Result<ScatterBuild, ScatterBuildError> {
+        let config = CompactorConfig {
+            read_gate: MaintainReadGate::new(Arc::clone(&setup.gate)),
+            ..config(f.memory_target, f.quantum, false)
+        };
+        let plan = ScatterBuildPlan {
+            cpu: setup.cpu.clone(),
+            max_open_heads,
+            ..plan(&Case {
+                w: 1,
+                workers,
+                budget: f.window_budget,
+                encode: 3,
+            })
+        };
+        let unit = UnitDir::new();
+        let readers = spill(&f.fx, &unit.0, 3);
+        scatter_path(
+            &f.fx,
+            readers,
+            &unit.0,
+            &plan,
+            &config,
+            &MemoryStore::new(),
+            true,
+        )
+        .await
+    }
+
+    /// How many of `parts` each of `workers` range workers built: a worker
+    /// numbers its parts from the first index of its first range.
+    fn parts_per_worker(f: &CpuFixture, workers: usize, parts: &[BuiltPart]) -> Vec<usize> {
+        let records = f.fx.stream_records();
+        let ranges = level2_ranges(&records, f.quantum);
+        let windows = RangeWindows::new(f.fx.total(), f.quantum, part_keys()).expect("windows");
+        let firsts: Vec<u64> = (0..workers)
+            .map(|w| {
+                let assigned = level2_assignment(ranges.len(), workers, w);
+                let streams = level2_streams(&ranges, &assigned);
+                windows.first(records[..streams.start].iter().sum())
+            })
+            .collect();
+        (0..workers)
+            .map(|w| {
+                let end = firsts.get(w + 1).copied().unwrap_or(u64::MAX);
+                parts
+                    .iter()
+                    .filter(|p| (firsts[w]..end).contains(&u64::from(p.part.part_index)))
+                    .count()
+            })
+            .collect()
+    }
+
+    /// Wait for every permit of `setup`'s budget to be back. A build that
+    /// failed aborts its encode tasks, and an aborted task gives its permit
+    /// up when the runtime drops it.
+    async fn permits_back(setup: &CpuSetup) {
+        let Some(budget) = setup.cpu.budget() else {
+            return;
+        };
+        let cores = budget.snapshot().cores;
+        for _ in 0..6000 {
+            if budget.free_permits() == cores && budget.running() == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!(
+            "{} of {cores} permits free, {} running",
+            budget.free_permits(),
+            budget.running()
+        );
+    }
+
+    /// Three range workers of three encode tasks under a budget of 3, each
+    /// worker's first encode held inside its body: the three hold every
+    /// permit, the next step a worker asks for waits, and the probe, which
+    /// counts inside the steps themselves, sees 3 at once and never 4. The
+    /// same build with no budget runs a fourth step beside the three held
+    /// encodes, which is what shows the probe measures the overshoot. Both
+    /// publish the row path's parts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_budget_of_three_runs_three_steps_at_once_and_no_budget_runs_more() {
+        let f = cpu_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+
+        let on = cpu_setup(Some(3), StepProbe::holding(3));
+        let built = cpu_build(&f, &on, 3, MAX_OPEN_HEADS)
+            .await
+            .expect("budgeted build");
+        let per_worker = parts_per_worker(&f, 3, &built.parts);
+        assert!(
+            built.parts.len() >= 6 && per_worker.iter().all(|n| *n >= 2),
+            "each worker needs a step after its first encode: {per_worker:?}"
+        );
+        let seen = on.probe.report();
+        assert!(!seen.timed_out, "the held encodes were not released");
+        assert_eq!(seen.peak, 3, "steps at once under a budget of 3: {seen:?}");
+        let cpu = on.cpu.snapshot();
+        assert_eq!((cpu.cores, cpu.peak_running), (3, 3), "{cpu:?}");
+        assert!(cpu.busy_ns > 0, "{cpu:?}");
+        permits_back(&on).await;
+        assert_same(&reference, &built.parts, "budget 3");
+
+        let off = cpu_setup(None, StepProbe::holding(3));
+        let unbudgeted = cpu_build(&f, &off, 3, MAX_OPEN_HEADS)
+            .await
+            .expect("build with no budget");
+        let seen_off = off.probe.report();
+        assert!(!seen_off.timed_out, "the held encodes were not released");
+        assert!(
+            seen_off.peak > 3,
+            "steps at once with no budget: {seen_off:?}"
+        );
+        assert_eq!(off.cpu.snapshot(), UnitCpuSnapshot::default());
+        assert_eq!(seen_off.entered, seen.entered, "both run the same steps");
+        assert_same(&reference, &unbudgeted.parts, "no budget");
+        println!(
+            "steps at once: {} under a budget of 3, {} with none",
+            seen.peak, seen_off.peak
+        );
+    }
+
+    /// Under a budget of 2 the read gate runs no third job of the unit: its
+    /// running count, read as each step enters, peaks at 2 with two encodes
+    /// held inside their gate jobs. Every part is two gate jobs at the
+    /// compaction site, its encode and its read-back. With no budget and
+    /// three encodes held, the gate runs all three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_read_gate_runs_no_more_of_a_units_encodes_than_its_budget() {
+        let f = cpu_fixture();
+        let on = cpu_setup(Some(2), StepProbe::holding(2));
+        let built = cpu_build(&f, &on, 3, MAX_OPEN_HEADS)
+            .await
+            .expect("budgeted build");
+        let seen = on.probe.report();
+        assert!(!seen.timed_out, "the held encodes were not released");
+        assert_eq!(
+            (seen.sampled_peak, seen.peak),
+            (2, 2),
+            "gate jobs and steps at once under a budget of 2: {seen:?}"
+        );
+        assert_eq!(on.cpu.snapshot().peak_running, 2);
+        let gate = on.gate.snapshot();
+        let compaction = gate
+            .sites
+            .iter()
+            .find(|s| s.site == ReadSite::Compaction)
+            .expect("compaction site");
+        assert_eq!(
+            (compaction.jobs, compaction.inline, gate.running),
+            (2 * built.parts.len() as u64, 0, 0),
+            "{gate:?}"
+        );
+
+        let off = cpu_setup(None, StepProbe::holding(3));
+        cpu_build(&f, &off, 3, MAX_OPEN_HEADS)
+            .await
+            .expect("build with no budget");
+        let seen_off = off.probe.report();
+        assert!(!seen_off.timed_out, "the held encodes were not released");
+        assert!(
+            seen_off.sampled_peak > 2,
+            "gate jobs at once with no budget: {seen_off:?}"
+        );
+        println!(
+            "gate jobs at once: {} under a budget of 2, {} with none",
+            seen.sampled_peak, seen_off.sampled_peak
+        );
+    }
+
+    /// A budget of 1 runs one step at a time, and budgets of 1 and 3 publish
+    /// byte for byte what no budget publishes, which is the row path's
+    /// parts, from the same steps, windows, batches and fragments.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_budget_of_one_runs_one_step_at_a_time_and_builds_the_same_parts() {
+        let f = cpu_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+        assert!(reference.len() >= 6, "{} parts", reference.len());
+        let counts = |s: &ScatterBuildStats| (s.rows, s.windows, s.batches, s.fragments_loaded);
+
+        let off = cpu_setup(None, StepProbe::counting());
+        let unbudgeted = cpu_build(&f, &off, 3, MAX_OPEN_HEADS)
+            .await
+            .expect("build with no budget");
+        assert_same(&reference, &unbudgeted.parts, "no budget");
+        let steps = off.probe.report().entered;
+
+        for cores in [3usize, 1] {
+            let what = format!("budget {cores}");
+            let on = cpu_setup(Some(cores), StepProbe::counting());
+            let built = cpu_build(&f, &on, 3, MAX_OPEN_HEADS)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_same(&reference, &built.parts, &what);
+            assert_same(&unbudgeted.parts, &built.parts, &what);
+            assert_eq!(counts(&built.stats), counts(&unbudgeted.stats), "{what}");
+            let seen = on.probe.report();
+            let cpu = on.cpu.snapshot();
+            assert_eq!(seen.entered, steps, "{what}: the same steps");
+            assert_eq!(cpu.cores, cores, "{what}");
+            assert!(
+                seen.peak <= cores && cpu.peak_running <= cores as u64,
+                "{what}: {seen:?} {cpu:?}"
+            );
+            if cores == 1 {
+                assert_eq!((seen.peak, cpu.peak_running), (1, 1), "{what}");
+            }
+            assert!(cpu.busy_ns > 0, "{what}: {cpu:?}");
+            permits_back(&on).await;
+        }
+    }
+
+    /// One stream of 20,000 rows held in a single window, with parts of
+    /// about a ninth of the unit: the window's step cuts a batch at every
+    /// 8,192 rows, each of those cuts closes parts, and the step stops there
+    /// and takes the window up again at the next order group. With no
+    /// budget and under budgets of 3 and 1 the build publishes the row
+    /// path's parts, and runs more window steps than it has windows.
+    ///
+    /// The runtime has one thread, the test's, which runs the range worker.
+    /// With no budget every window step runs on it and no other step does;
+    /// under a budget no step runs on it.
+    #[tokio::test]
+    async fn a_window_step_stopped_by_a_part_close_resumes_where_it_stopped() {
+        let fx = fixture(&Spec {
+            seed: 71,
+            streams: 3,
+            max_rows: 64,
+            big: Some((1, 20_000)),
+            single: None,
+            max_inputs: INPUTS,
+            interleave: 4,
+            max_frag: 4096,
+            spread: 12,
+            readers: 3,
+            reader_range: 5,
+        });
+        let f = CpuFixture {
+            quantum: fx.total(),
+            memory_target: fx.estimate() / 9,
+            window_budget: fx.estimate().saturating_mul(64),
+            fx,
+        };
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+        assert!(reference.len() >= 6, "{} parts", reference.len());
+        for budget in [None, Some(3), Some(1)] {
+            let what = format!("budget {budget:?}");
+            let setup = cpu_setup(budget, StepProbe::counting());
+            let built = cpu_build(&f, &setup, 1, MAX_OPEN_HEADS)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_same(&reference, &built.parts, &what);
+            let stats = &built.stats;
+            assert_eq!(
+                (stats.streams, stats.windows, stats.rows),
+                (3, 3, f.fx.total()),
+                "{what}: one window a stream"
+            );
+            // Every step but a window step is counted by something else: the
+            // one worker's entry listing, a read per window, and an encode
+            // and a read-back per part.
+            let seen = setup.probe.report();
+            let steps = seen.entered;
+            let window_steps = steps - 1 - stats.windows - 2 * built.parts.len() as u64;
+            assert!(
+                stats.batches >= stats.windows + 2 && window_steps >= stats.windows + 2,
+                "{what}: {window_steps} window steps of {steps} steps, {} batches, {} windows",
+                stats.batches,
+                stats.windows
+            );
+            let on_the_workers_thread = if budget.is_some() { 0 } else { window_steps };
+            assert_eq!(
+                seen.home_steps, on_the_workers_thread,
+                "{what}: steps on the range worker's thread, of {window_steps} window steps"
+            );
+            println!(
+                "{what}: {window_steps} window steps over {} windows, {} batches, {} parts, \
+                 {} steps on the range worker's thread",
+                stats.windows,
+                stats.batches,
+                built.parts.len(),
+                seen.home_steps
+            );
+            permits_back(&setup).await;
+        }
+    }
+
+    /// A window step that fails (one open head, where the fixture's runs
+    /// overlap) fails the build with the error it fails with under no
+    /// budget. An entry listing, a scratch read or a window step that panics
+    /// panics the build with the same payload, and an encode that panics
+    /// fails it with the
+    /// read gate's error. Every permit is back in each case, with one range
+    /// worker and with three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_or_panicking_step_fails_the_build_and_gives_its_permit_back() {
+        use futures::FutureExt;
+
+        let f = cpu_fixture();
+        for workers in [1, 3] {
+            let mut errors = Vec::new();
+            for budget in [None, Some(3)] {
+                let setup = cpu_setup(budget, StepProbe::counting());
+                let err = cpu_build(&f, &setup, workers, 1)
+                    .await
+                    .err()
+                    .expect("one open head is refused");
+                assert!(
+                    matches!(err, ScatterBuildError::Order { .. }),
+                    "{workers} workers, budget {budget:?}: {err}"
+                );
+                errors.push(err.to_string());
+                permits_back(&setup).await;
+            }
+            // Which worker's stream is refused first is a race between the
+            // workers, so only one worker reports the same stream each time.
+            if workers == 1 {
+                assert_eq!(errors[0], errors[1]);
+            }
+
+            // A worker's steps enter in order: its entry listing, its first
+            // scratch read, its first window step, and only then an encode.
+            // So the first three steps of a build are never an encode, the
+            // first is an entry listing, and with one worker the next two
+            // are the read and the window step.
+            for nth in [1, 2, 3] {
+                for budget in [None, Some(3)] {
+                    let setup = cpu_setup(budget, StepProbe::panicking_at(nth));
+                    let build = cpu_build(&f, &setup, workers, MAX_OPEN_HEADS);
+                    let payload = std::panic::AssertUnwindSafe(build)
+                        .catch_unwind()
+                        .await
+                        .err()
+                        .expect("the build panics");
+                    assert_eq!(
+                        payload.downcast_ref::<String>().map(String::as_str),
+                        Some(PROBE_PANIC),
+                        "{workers} workers, step {nth}, budget {budget:?}"
+                    );
+                    permits_back(&setup).await;
+                }
+            }
+
+            // A panicking encode is a read gate job the gate reports as an
+            // error, with a budget and without.
+            let mut errors = Vec::new();
+            for budget in [None, Some(3)] {
+                let setup = cpu_setup(budget, StepProbe::panicking_at_first_holdable());
+                let err = cpu_build(&f, &setup, workers, MAX_OPEN_HEADS)
+                    .await
+                    .err()
+                    .expect("a panicked encode fails the build");
+                assert!(
+                    matches!(
+                        err,
+                        ScatterBuildError::Maintain(MaintainError::GateJob(
+                            ravel_cpu_gate::CpuGateError::Panicked
+                        ))
+                    ),
+                    "{workers} workers, budget {budget:?}: {err}"
+                );
+                errors.push(err.to_string());
+                permits_back(&setup).await;
+            }
+            assert_eq!(errors[0], errors[1], "{workers} workers");
+        }
     }
 
     const PROBE_ROWS: u64 = 1_999_600;

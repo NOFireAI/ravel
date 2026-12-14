@@ -154,6 +154,7 @@ visible:
 |---|---|---|
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build is predicted, not measured, to take longer, and unit admission does not price that. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -1247,6 +1248,48 @@ segment's build starts and once at each section boundary: 22 reads for a
 segment, 6 more for each of its blocks, and 2 more when the segment carries
 a POSTINGS section. No read is per row. The two-level merge's lines do not
 carry these fields.
+
+**The unit CPU budget (off by default).** The worker counts above bound how
+many workers a unit starts, not how many threads it keeps busy. Each range
+worker reads its windows, orders and cuts them, and keeps its own closed
+segments encoding, so a unit planned on 3 cores can use more than 3. One unit
+of 68,539,087 rows, planned at 3 range workers and 3 encode tasks on a share
+of 3 cores, used about 5.2 cores over a 263 s build, and ingest at 140,000
+and at 160,000 log lines/s on that 8-core node dropped lines during every
+unit's build (measured 2026-12-14).
+
+`--maintain-unit-cpu-budget` gives each unit the route builds as many
+permits as its core share. Each CPU-bound step holds one permit while it
+runs and waits when none is free: in the spill, each input's decode and each
+group's push to scratch; in the build, each range worker's entry listing, each
+window's scratch read, each window step (order, append and cut), each
+segment's encode and each segment's read-back before its PUT. With the flag,
+the window step also runs on the blocking pool instead of on an async worker
+thread. Store requests, opening and finishing a scratch extent and the
+spill's read-ahead hold no permit, and neither does a unit the two-level
+merge builds. The first input of a worker's next group, when the worker
+fetched it ahead (read-ahead in the spill, below), is fetched with no permit
+and decoded under one, like any other input. A segment's encode takes its
+permit before the encode section times above start, so those times leave out
+the wait for a permit. The segments published are the same bytes with the
+flag and without it.
+
+The flag is off by default because a budgeted build takes longer and nothing
+prices that yet. The build of the unit above is predicted, not measured, at
+393 to 459 s under a budget of 3, against the 263 s it took. The route model
+of the compaction lifetime section below was measured without the budget, so
+unit admission and the route's `estimate_over_lifetime` check are expected to
+price a budgeted unit short. No run has measured a budgeted build or ingest
+beside one. The steps run at the priority they ran at before.
+
+The `scatter route built the unit` line reports the budget:
+
+| Field | Meaning |
+|---|---|
+| `cpu_budget_cores` | The unit's permits, its core share. 0 with the flag off, and then the three fields below are 0 too. |
+| `cpu_peak_running` | The most permits held at once, at most `cpu_budget_cores`. |
+| `cpu_wait_ns` | The time steps waited for a permit, summed over the steps. Near zero, no step waited for a core. |
+| `cpu_busy_ns` | The time the steps ran, summed over the steps. It leaves out the wait for a permit, for a blocking thread and for the read gate. |
 
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the

@@ -83,6 +83,7 @@ use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
 use crate::scratch_root::ScratchRoot;
+use crate::unit_cpu::UnitCpu;
 
 /// Why the scatter route declined a unit, which the two-level merge then
 /// builds. Every variant is decided before the route's first part PUT.
@@ -455,6 +456,10 @@ struct RoutePlan {
     window_budget_bytes: u64,
     worker_share_bytes: u64,
     range_bound: WorkerBound,
+    /// The unit's CPU budget of `share` permits under
+    /// [`CompactorConfig::rlog_unit_cpu_budget`], else none. The spill and
+    /// the build take their permits from this one budget.
+    cpu: UnitCpu,
 }
 
 impl RoutePlan {
@@ -519,6 +524,11 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
+        let cpu = if config.rlog_unit_cpu_budget {
+            UnitCpu::for_unit(share)
+        } else {
+            UnitCpu::off()
+        };
         Ok(RoutePlan {
             share,
             spill: SpillParams {
@@ -527,6 +537,7 @@ impl RoutePlan {
                 column_pair_cap: tuning
                     .column_pair_cap
                     .unwrap_or(RlogConfig::default().max_dynamic_columns),
+                cpu: cpu.clone(),
                 ..SpillParams::for_unit(config)
             },
             spill_bound,
@@ -539,6 +550,7 @@ impl RoutePlan {
                 .unwrap_or(build.window_budget_bytes),
             worker_share_bytes: build.worker_share_bytes,
             range_bound: build.bound,
+            cpu,
         })
     }
 }
@@ -886,6 +898,7 @@ pub(super) async fn scatter_merge(
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
+            let cpu = plan.cpu.snapshot();
             tracing::info!(
                 signal = ?unit.bucket.signal,
                 shard = unit.bucket.shard,
@@ -939,6 +952,10 @@ pub(super) async fn scatter_merge(
                 bloom_probes = stats.encode.bloom.probes,
                 bloom_staged = stats.encode.bloom.staged,
                 bloom_hashed = stats.encode.bloom.hashed,
+                cpu_budget_cores = cpu.cores,
+                cpu_peak_running = cpu.peak_running,
+                cpu_wait_ns = cpu.wait_ns,
+                cpu_busy_ns = cpu.busy_ns,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
@@ -1059,6 +1076,7 @@ async fn run_in_unit(
         costs: Some(Arc::new(spilled.fragment_costs)),
         width_ns: 1,
         max_open_heads: usize::MAX,
+        cpu: plan.cpu.clone(),
         #[cfg(test)]
         encode_hold: None,
     };
