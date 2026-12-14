@@ -93,9 +93,10 @@ json.dump({"start": start, "end": end}, open(sys.argv[3], "w"))
 ' "$load_start" "$load_end" "$state/window.json" || sb_die "cannot write $state/window.json"
 window="$state/window.json"
 
-# A running server reads a new declaration only after its staleness horizon
-# (60 s by default), and a new process resolves it at startup: restart, then
-# prove the declaration with a statement naming every declared column.
+# Restart so that a freshly started process resolves the folded catalog and
+# the declaration from the store, then prove both are visible with a
+# statement naming every declared column; the count check below runs against
+# that process.
 t="$(now)"
 # load-cpu-usage reads the live server, and the driver takes its change across
 # ./load: carry the retiring server's CPU forward so the restart loses none of
