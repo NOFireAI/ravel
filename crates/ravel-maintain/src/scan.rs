@@ -303,7 +303,10 @@ pub struct MaintainReport {
     pub head_tail_hours: Vec<u32>,
     /// L0 commit records this pass found sealed but still below
     /// `min_compaction_inputs` ([`CompactionOutcome::BelowMinInputs`]'s own
-    /// `count`), summed over every such bucket. These records sit live and
+    /// `count`), summed over every such bucket, less any bucket whose every
+    /// listed commit record is late (ADR-4561): those are fenced, not waiting
+    /// on a flush, and count 0 as an `AllInputsLate` bucket does. These
+    /// records sit live and
     /// unswept until either a later flush pushes their bucket over the
     /// threshold or retention expires the bucket outright; this is the only
     /// L0-record count compaction exposes without an extra listing, so it is
@@ -2259,6 +2262,9 @@ pub async fn scan_and_maintain_with_memo(
             RewriteBound::Read(&mut bound_read)
         };
         let mut swept_objects = 0usize;
+        // Whether the compaction plan's own listing found every commit record
+        // late: such a bucket's records are fenced, not pending a flush.
+        let mut plan_all_late = false;
         let (retention_outcome, observed_expiry, compaction, acquisition, refused) =
             if claim_deferred || geometry_refused {
                 let (outcome, expiry) = retention_sweep_bucket_observed(
@@ -2275,18 +2281,21 @@ pub async fn scan_and_maintain_with_memo(
                 .await?;
                 (outcome, expiry, None, None, None)
             } else {
-                maintain_bucket_observed(
-                    &mut reach,
-                    store,
-                    clock,
-                    config,
-                    retention_window_ns,
-                    lease,
-                    &bucket,
-                    rewrite_bound,
-                    &mut swept_objects,
-                )
-                .await?
+                let (observed, all_late) =
+                    crate::late_commit::observe_compaction_all_late(maintain_bucket_observed(
+                        &mut reach,
+                        store,
+                        clock,
+                        config,
+                        retention_window_ns,
+                        lease,
+                        &bucket,
+                        rewrite_bound,
+                        &mut swept_objects,
+                    ))
+                    .await;
+                plan_all_late = all_late;
+                observed?
             };
         shard_deferred = matches!(
             compaction,
@@ -2371,7 +2380,9 @@ pub async fn scan_and_maintain_with_memo(
                 )) => report.geometry_unsupported += 1,
                 Some(ClaimedCompaction::Ran(CompactionOutcome::BelowMinInputs { count })) => {
                     report.already_done += 1;
-                    report.l0_records_pending += count;
+                    if !plan_all_late {
+                        report.l0_records_pending += count;
+                    }
                 }
                 Some(ClaimedCompaction::Ran(CompactionOutcome::AllInputsLate { .. })) => {
                     crate::late_commit::count_all_inputs_late(signal);
@@ -2446,11 +2457,15 @@ pub async fn scan_and_maintain_with_memo(
                 // Carry this evaluation's below-threshold population on the
                 // entry so the ticks that skip the bucket can still add it.
                 match ran {
-                    Some(CompactionOutcome::BelowMinInputs { count }) => {
+                    Some(CompactionOutcome::BelowMinInputs { count }) if !plan_all_late => {
                         memo.set_l0_records_pending(&key, count);
                     }
-                    // The pass counts no pending record for it either.
-                    Some(CompactionOutcome::AllInputsLate { .. }) => {
+                    // The pass counts no pending record for either all-late
+                    // shape.
+                    Some(
+                        CompactionOutcome::BelowMinInputs { .. }
+                        | CompactionOutcome::AllInputsLate { .. },
+                    ) => {
                         memo.set_l0_records_pending(&key, 0);
                     }
                     _ => {}
