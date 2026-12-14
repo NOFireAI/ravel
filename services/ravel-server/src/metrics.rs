@@ -6254,6 +6254,16 @@ pub struct MaintenanceSafetySignalSnapshot {
     /// and a per-cycle maximum over this process's units, rendered in seconds as
     /// `ravel_maintain_retention_lag_seconds`.
     pub retention_lag_ns: i64,
+    /// Buckets of this signal the most recent completed maintenance cycle
+    /// left waiting for compaction (issue #3853), summed over the units this
+    /// process scanned. A gauge, rendered as
+    /// `ravel_maintain_compaction_backlog_buckets`.
+    pub compaction_backlog_buckets: u64,
+    /// How long the oldest of those buckets had been plannable when its
+    /// unit's pass ended, in nanoseconds: a per-cycle maximum over the units,
+    /// `0` with no backlog. Rendered in seconds as
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`.
+    pub compaction_backlog_oldest_age_ns: i64,
     /// Units of this signal whose retention/compaction scan failed, or that a
     /// failed provisioning or shard-generation read skipped, in the most
     /// recent completed maintenance cycle (issue #2073). A gauge, rendered as
@@ -6546,6 +6556,9 @@ impl MaintenanceSafetySnapshot {
                     l0_records_pending: metrics.l0_records_pending(signal),
                     bytes_reclaimed: metrics.bytes_reclaimed(signal),
                     retention_lag_ns: metrics.retention_lag_ns(signal),
+                    compaction_backlog_buckets: metrics.compaction_backlog_buckets(signal),
+                    compaction_backlog_oldest_age_ns: metrics
+                        .compaction_backlog_oldest_age_ns(signal),
                     units_scan_failed: metrics.units_scan_failed(signal),
                     erasure_oldest_pending_age_ns: metrics.erasure_oldest_pending_age_ns(signal),
                     erasure_requests_past_deadline: metrics.erasure_requests_past_deadline(signal),
@@ -7361,6 +7374,55 @@ fn render_maintain_safety_family(
             "ravel_maintain_retention_lag_seconds",
             &labels(mode, signal.signal),
             signal.retention_lag_ns as f64 / 1e9,
+        );
+    }
+
+    // How far compaction is behind (issue #3853), beside the retention lag.
+    write_header(
+        out,
+        "ravel_maintain_compaction_backlog_buckets",
+        "Shard-hour buckets this process's most recent completed maintenance cycle left waiting \
+         for compaction, by signal: a count of buckets, summed over the units this process \
+         scanned. Counted: a bucket past the instant a pass may plan it whose compaction \
+         admission deferred, whose run abandoned at max_compaction_lifetime or on a changed \
+         record set, or whose claim another attempt holds or took; and an hour not read because \
+         admission deferred an earlier hour of its shard, unless this process holds it as done \
+         or refused. \
+         Not counted: a bucket not sealed yet, compacted in that cycle, already compacted, below \
+         min_compaction_inputs, with every input late, held for an input outside the reader \
+         window or an unknown section kind, refused for its geometry or a reader bound, or \
+         expired under retention. A gauge taken from each pass's own outcomes, with no store \
+         request of its own; a unit whose scan failed contributes nothing. Per process: sum \
+         across maintain replicas for the fleet.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_compaction_backlog_buckets",
+            &labels(mode, signal.signal),
+            signal.compaction_backlog_buckets,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_compaction_backlog_oldest_age_seconds",
+        "Seconds the oldest bucket counted by ravel_maintain_compaction_backlog_buckets had been \
+         plannable when its unit's pass ended, by signal: that pass's clock minus the instant a \
+         pass may first plan the bucket, which is the end of its ingest hour plus \
+         max_flush_lifetime plus clock_skew_allowance, and under the late-commit fence that sum \
+         truncated to a whole second plus 60 seconds. 0 when the backlog is empty. A gauge and a \
+         per-cycle maximum over this process's units: it names the single oldest bucket, not a \
+         sum.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample_f64(
+            out,
+            "ravel_maintain_compaction_backlog_oldest_age_seconds",
+            &labels(mode, signal.signal),
+            signal.compaction_backlog_oldest_age_ns as f64 / 1e9,
         );
     }
 
@@ -17369,6 +17431,8 @@ mod tests {
                     l0_records_pending: 8,
                     bytes_reclaimed: 4096,
                     retention_lag_ns: 90_000_000_000,
+                    compaction_backlog_buckets: 13,
+                    compaction_backlog_oldest_age_ns: 4_020_000_000_000,
                     units_scan_failed: 2,
                     erasure_oldest_pending_age_ns: 0,
                     erasure_requests_past_deadline: 0,
@@ -17401,6 +17465,8 @@ mod tests {
                     l0_records_pending: 0,
                     bytes_reclaimed: 0,
                     retention_lag_ns: 0,
+                    compaction_backlog_buckets: 0,
+                    compaction_backlog_oldest_age_ns: 0,
                     units_scan_failed: 0,
                     erasure_oldest_pending_age_ns: 0,
                     erasure_requests_past_deadline: 0,
@@ -19272,6 +19338,8 @@ mod tests {
                 l0_records_pending: 1,
                 bytes_reclaimed: 1,
                 retention_lag_ns: 1,
+                compaction_backlog_buckets: 1,
+                compaction_backlog_oldest_age_ns: 1,
                 units_scan_failed: 1,
                 erasure_oldest_pending_age_ns: 1,
                 erasure_requests_past_deadline: 1,
@@ -19341,6 +19409,8 @@ mod tests {
                 || line.starts_with("ravel_maintain_l0_records_pending")
                 || line.starts_with("ravel_maintain_bytes_reclaimed_total")
                 || line.starts_with("ravel_maintain_retention_lag_seconds")
+                || line.starts_with("ravel_maintain_compaction_backlog_buckets")
+                || line.starts_with("ravel_maintain_compaction_backlog_oldest_age_seconds")
                 || line.starts_with("ravel_maintain_units_scan_failed")
                 || line.starts_with("ravel_maintain_erasure_oldest_pending_request_age_seconds")
                 || line.starts_with("ravel_maintain_erasure_requests_past_deadline")
@@ -19813,6 +19883,45 @@ mod tests {
             &[
                 (Signal::Metrics, "84600"),
                 (Signal::Logs, "1.5"),
+                (Signal::Spans, "0"),
+            ],
+        );
+    }
+
+    /// `ravel_maintain_compaction_backlog_buckets` and
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds` (issue #3853):
+    /// gauges, one header each in every mode, one `{mode, signal}` sample per
+    /// maintained signal, the age converted from the snapshot's nanoseconds to
+    /// seconds.
+    #[test]
+    fn compaction_backlog_families_pin_name_type_labels_and_unit() {
+        let snapshot = safety_snapshot_with(|s| {
+            (
+                s.compaction_backlog_buckets,
+                s.compaction_backlog_oldest_age_ns,
+            ) = match s.signal {
+                Signal::Logs => (6, 4_164_400_000_000),
+                Signal::Metrics => (3, 11_220_000_000_000),
+                _ => (0, 0),
+            };
+        });
+        assert_safety_family_renders(
+            &snapshot,
+            "ravel_maintain_compaction_backlog_buckets",
+            "gauge",
+            &[
+                (Signal::Metrics, "3"),
+                (Signal::Logs, "6"),
+                (Signal::Spans, "0"),
+            ],
+        );
+        assert_safety_family_renders(
+            &snapshot,
+            "ravel_maintain_compaction_backlog_oldest_age_seconds",
+            "gauge",
+            &[
+                (Signal::Metrics, "11220"),
+                (Signal::Logs, "4164.4"),
                 (Signal::Spans, "0"),
             ],
         );

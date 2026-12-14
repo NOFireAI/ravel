@@ -19,7 +19,7 @@ use ravel_object_store::ObjectStoreBackend;
 use ravel_types::Signal;
 
 use crate::bucket::Bucket;
-use crate::config::{CompactorConfig, LateCommitFence};
+use crate::config::{CompactorConfig, LATE_COMMIT_SETTLE_NS, LateCommitFence};
 use crate::read::BucketListing;
 
 #[derive(Default)]
@@ -96,6 +96,23 @@ pub(crate) fn may_list_to_plan(bucket: &Bucket, now_ns: i64, config: &CompactorC
     match config.late_commit_fence {
         LateCommitFence::Off => bucket.is_sealed(now_ns, config),
         LateCommitFence::Enforce => bucket.is_plannable(now_ns, None, config),
+    }
+}
+
+/// The instant from which a pass may LIST `bucket` to plan from it, by its own
+/// clock alone: [`may_list_to_plan`] holds for a `now_ns` at or after it and
+/// for none before. With the fence off that is the seal instant, the end of
+/// the ingest hour plus [`CompactorConfig::seal_margin_ns`]. Under
+/// [`LateCommitFence::Enforce`] it is [`Bucket::late_commit_cutoff_ns`], the
+/// seal instant truncated down to a whole second, plus
+/// [`LATE_COMMIT_SETTLE_NS`]; a pass can still find the bucket not sealed
+/// after it, while the store's clock is behind ([`fence_planning_listing`]).
+pub fn plannable_from_ns(bucket: &Bucket, config: &CompactorConfig) -> i64 {
+    match config.late_commit_fence {
+        LateCommitFence::Off => bucket.end_ns().saturating_add(config.seal_margin_ns()),
+        LateCommitFence::Enforce => bucket
+            .late_commit_cutoff_ns(config)
+            .saturating_add(LATE_COMMIT_SETTLE_NS),
     }
 }
 
@@ -290,4 +307,42 @@ fn first_late<'a>(planned: &BucketListing, inputs: &[&'a str]) -> Option<&'a str
             .binary_search_by(|late| late.as_str().cmp(key))
             .is_ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ravel_types::TenantId;
+
+    use super::*;
+
+    const NS_PER_HOUR: i64 = 3_600_000_000_000;
+    const HOUR: u32 = 495_000;
+
+    /// `plannable_from_ns` is the boundary of `may_list_to_plan` under both
+    /// fence modes, at the exact figure each rule gives: one nanosecond before
+    /// it a pass may not plan the bucket, and at it the pass may. The skew
+    /// allowance carries a quarter second, so the enforced cutoff's
+    /// truncation to a whole second shows.
+    #[test]
+    fn plannable_from_is_the_first_instant_a_pass_may_plan() {
+        let bucket = Bucket::new(TenantId::new("backlog").hash(), Signal::Logs, 3, HOUR);
+        let hour_end_ns = (i64::from(HOUR) + 1) * NS_PER_HOUR;
+        for (fence, past_hour_end_ns) in [
+            // 300 s flush lifetime + 30.25 s skew.
+            (LateCommitFence::Off, 330_250_000_000),
+            // The same sum truncated to 330 s, plus the 60 s settle.
+            (LateCommitFence::Enforce, 390_000_000_000),
+        ] {
+            let config = CompactorConfig {
+                max_flush_lifetime_ns: 300_000_000_000,
+                clock_skew_allowance_ns: 30_250_000_000,
+                late_commit_fence: fence,
+                ..CompactorConfig::default()
+            };
+            let from = plannable_from_ns(&bucket, &config);
+            assert_eq!(from, hour_end_ns + past_hour_end_ns, "{fence:?}");
+            assert!(!may_list_to_plan(&bucket, from - 1, &config), "{fence:?}");
+            assert!(may_list_to_plan(&bucket, from, &config), "{fence:?}");
+        }
+    }
 }

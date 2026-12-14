@@ -293,6 +293,20 @@ pub struct MaintenanceSafetyMetrics {
     /// this process observed, so a later unit with a smaller lag must not lower
     /// it and units must not add together.
     retention_lag_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The published per-signal compaction backlog (issue #3853), paired with
+    /// `compaction_backlog_buckets_accum` as `l0_records_pending` is paired
+    /// with its accumulator: a sum over the cycle's units. Backs
+    /// `ravel_maintain_compaction_backlog_buckets`.
+    compaction_backlog_buckets: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's backlog count.
+    compaction_backlog_buckets_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published age of the oldest bucket in that backlog, paired with
+    /// `compaction_backlog_oldest_age_ns_accum` as `retention_lag_ns` is
+    /// paired with its accumulator: a maximum over the cycle's units. Backs
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`.
+    compaction_backlog_oldest_age_ns: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The in-progress cycle's oldest backlog age.
+    compaction_backlog_oldest_age_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
     /// The published count of units whose retention/compaction scan failed, or
     /// that a failed provisioning or shard-generation read skipped, in the most
     /// recent completed cycle (issue #2073), paired with
@@ -897,6 +911,27 @@ impl MaintenanceSafetyMetrics {
         self.retention_lag_ns[signal_index(signal)].load(Ordering::Relaxed)
     }
 
+    /// Buckets of `signal` this process's most recent completed maintenance
+    /// cycle left waiting for compaction
+    /// ([`MaintainReport::compaction_backlog_buckets`], which lists what is
+    /// counted), summed over every unit the cycle scanned. A gauge published
+    /// like [`l0_records_pending`](Self::l0_records_pending); a unit whose
+    /// scan failed contributes nothing. Backs
+    /// `ravel_maintain_compaction_backlog_buckets` (issue #3853).
+    pub fn compaction_backlog_buckets(&self, signal: Signal) -> u64 {
+        self.compaction_backlog_buckets[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
+    /// How long the oldest bucket under
+    /// [`compaction_backlog_buckets`](Self::compaction_backlog_buckets) had
+    /// been plannable when its unit's pass ended, in nanoseconds
+    /// ([`MaintainReport::compaction_backlog_oldest_age_ns`]): the per-cycle
+    /// MAXIMUM over this process's units, `0` when no unit reported a
+    /// backlog. Backs `ravel_maintain_compaction_backlog_oldest_age_seconds`.
+    pub fn compaction_backlog_oldest_age_ns(&self, signal: Signal) -> i64 {
+        self.compaction_backlog_oldest_age_ns[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
     /// The age, in nanoseconds, of the oldest erasure request of `signal` that
     /// this process's most recent completed maintenance cycle left pending:
     /// the clock read once after the completion step, less the request's
@@ -1170,6 +1205,12 @@ impl MaintenanceSafetyMetrics {
         // single oldest still-present expired bucket, so a later unit with a
         // smaller lag must not lower it and two units must not add together.
         self.retention_lag_ns_accum[index].fetch_max(report.retention_lag_ns, Ordering::Relaxed);
+        // The compaction backlog sums across units; its oldest age takes the
+        // maximum, since it names one bucket.
+        self.compaction_backlog_buckets_accum[index]
+            .fetch_add(report.compaction_backlog_buckets as u64, Ordering::Relaxed);
+        self.compaction_backlog_oldest_age_ns_accum[index]
+            .fetch_max(report.compaction_backlog_oldest_age_ns, Ordering::Relaxed);
         // Claim counters (ADR-1029 decision 3, issue #1035): plain running
         // totals, unlike the two accumulators above, so they need no
         // begin/publish pairing and are visible on the next scrape.
@@ -1189,8 +1230,9 @@ impl MaintenanceSafetyMetrics {
 
     /// [`begin_scan_cycle`](Self::begin_scan_cycle) for a pass at `scope`. At
     /// [`PassScope::Scan`] it clears only the accumulators the retention and
-    /// compaction scan feeds (L0 pending, retention lag, units whose scan
-    /// failed). The erasure and catalog-hold accumulators, which only the
+    /// compaction scan feeds (L0 pending, retention lag, the compaction
+    /// backlog and its oldest age, units whose scan failed). The erasure and
+    /// catalog-hold accumulators, which only the
     /// interval work feeds, keep the last full pass's totals, so the
     /// [`publish_scan_cycle`](Self::publish_scan_cycle) closing a scan pass
     /// republishes those totals instead of zeroing the gauges.
@@ -1199,6 +1241,12 @@ impl MaintenanceSafetyMetrics {
             accum.store(0, Ordering::Relaxed);
         }
         for accum in &self.retention_lag_ns_accum {
+            accum.store(0, Ordering::Relaxed);
+        }
+        for accum in &self.compaction_backlog_buckets_accum {
+            accum.store(0, Ordering::Relaxed);
+        }
+        for accum in &self.compaction_backlog_oldest_age_ns_accum {
             accum.store(0, Ordering::Relaxed);
         }
         for accum in &self.units_scan_failed_accum {
@@ -1253,6 +1301,20 @@ impl MaintenanceSafetyMetrics {
             .units_scan_failed
             .iter()
             .zip(self.units_scan_failed_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in self
+            .compaction_backlog_buckets
+            .iter()
+            .zip(self.compaction_backlog_buckets_accum.iter())
+        {
+            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (published, accum) in self
+            .compaction_backlog_oldest_age_ns
+            .iter()
+            .zip(self.compaction_backlog_oldest_age_ns_accum.iter())
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -2709,6 +2771,10 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
         total.l0_records_pending += report.l0_records_pending;
         total.lag_bound_gets += report.lag_bound_gets;
         total.retention_lag_ns = total.retention_lag_ns.max(report.retention_lag_ns);
+        total.compaction_backlog_buckets += report.compaction_backlog_buckets;
+        total.compaction_backlog_oldest_age_ns = total
+            .compaction_backlog_oldest_age_ns
+            .max(report.compaction_backlog_oldest_age_ns);
         total.retention_objects_deleted += report.retention_objects_deleted;
     }
 
@@ -3471,6 +3537,10 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                         claims_acquired = report.claims_acquired,
                         claims_stolen = report.claims_stolen,
                         lag_bound_gets = report.lag_bound_gets,
+                        // Buckets left waiting for compaction and how long the
+                        // oldest has been plannable (issue #3853).
+                        compaction_backlog_buckets = report.compaction_backlog_buckets,
+                        compaction_backlog_oldest_age_ns = report.compaction_backlog_oldest_age_ns,
                         // Expired buckets waiting on their unnamed-since
                         // marker (ADR-1133), and this pass's marker writes.
                         blocked_by_pinned_window = report.blocked_by_pinned_window,
@@ -3493,6 +3563,10 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                     total.l0_records_pending += report.l0_records_pending;
                     total.lag_bound_gets += report.lag_bound_gets;
                     total.retention_lag_ns = total.retention_lag_ns.max(report.retention_lag_ns);
+                    total.compaction_backlog_buckets += report.compaction_backlog_buckets;
+                    total.compaction_backlog_oldest_age_ns = total
+                        .compaction_backlog_oldest_age_ns
+                        .max(report.compaction_backlog_oldest_age_ns);
                     total.retention_objects_deleted += report.retention_objects_deleted;
                     deleted += report.retention_objects_deleted;
                 }
@@ -13506,6 +13580,63 @@ mod tests {
             30_000_000_000,
             "a later, smaller cycle maximum replaces the old one"
         );
+    }
+
+    /// The compaction backlog publishes the per-cycle SUM of its units' bucket
+    /// counts and the per-cycle MAXIMUM of their oldest ages, in seconds, reads
+    /// the previous complete values mid-cycle, and falls to 0 after a cycle
+    /// with no backlog (issue #3853). Two metrics units at 3 buckets, 11,220 s
+    /// and 2 buckets, 4,020 s publish 5 and 11,220.
+    #[test]
+    fn compaction_backlog_publishes_the_cycle_sum_and_the_oldest_age() {
+        let safety = MaintenanceSafetyMetrics::default();
+        let backlog = |safety: &MaintenanceSafetyMetrics, signal| {
+            (
+                safety.compaction_backlog_buckets(signal),
+                safety.compaction_backlog_oldest_age_ns(signal),
+            )
+        };
+
+        safety.begin_scan_cycle();
+        for (buckets, age_ns) in [(3, 11_220_000_000_000), (2, 4_020_000_000_000)] {
+            safety.record_scan(
+                Signal::Metrics,
+                &MaintainReport {
+                    compaction_backlog_buckets: buckets,
+                    compaction_backlog_oldest_age_ns: age_ns,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            backlog(&safety, Signal::Metrics),
+            (0, 0),
+            "mid-cycle, before publish, the gauges hold the previous complete values"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog(&safety, Signal::Metrics),
+            (5, 11_220_000_000_000),
+            "the count sums the units and the age is the older unit's"
+        );
+        assert_eq!(backlog(&safety, Signal::Logs), (0, 0));
+
+        let body = rendered_metrics(&safety);
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 5\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 11220\n",
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"logs\"} 0\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"logs\"} 0\n",
+        ] {
+            assert!(body.contains(sample), "missing {sample:?}:\n{body}");
+        }
+
+        // A scan-scope cycle clears both, and a cycle with nothing waiting
+        // publishes 0 and 0.
+        safety.begin_scan_cycle_scoped(PassScope::Scan);
+        safety.record_scan(Signal::Metrics, &MaintainReport::default());
+        safety.publish_scan_cycle();
+        assert_eq!(backlog(&safety, Signal::Metrics), (0, 0));
     }
 
     /// One tick over a tenant with two metrics shards: shard 0's commit listing

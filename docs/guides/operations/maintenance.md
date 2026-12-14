@@ -2246,6 +2246,73 @@ Safe responses:
   matchers, keep the fence on: the buckets stay uncompacted, which costs
   read performance, not correctness.
 
+### Whether compaction keeps up
+
+Two gauges on `/metrics` say how far compaction is behind. Each process that
+runs maintenance sets them, by signal, when a maintenance cycle completes:
+
+- `ravel_maintain_compaction_backlog_buckets{signal}` is the number of
+  shard-hour buckets the cycle left waiting for compaction.
+- `ravel_maintain_compaction_backlog_oldest_age_seconds{signal}` is how many
+  seconds the oldest of those buckets had been plannable when its shard's
+  pass ended. It is 0 when the backlog is empty.
+
+A bucket becomes plannable at the end of its ingest hour plus
+`max_flush_lifetime` plus `clock_skew_allowance`. Under the late-commit fence,
+which is on by default, that instant is truncated to a whole second and the
+60 s settle allowance is added. With 1 h and 5 m for the two margins that is
+1 h 6 m after the hour ends, or 1 h 5 m with `--late-commit-fence off`. The
+age is the pass's clock minus that instant.
+
+Read them like this: a backlog above the signal's shard count for longer than
+an hour, or an oldest age above 3,600 s, means compaction is not keeping up.
+A shard that takes writes gains one bucket an hour, so more waiting buckets
+than shards, or a bucket still waiting an hour after it became plannable,
+means hours arrive faster than they are merged.
+
+The count comes from what each pass already found. A pass issues no store
+request for it. A bucket past its plannable instant is counted when:
+
+- admission deferred its unit
+  (`ravel_maintain_compaction_admission_deferred_total`). The later hours of
+  that shard, which the pass does not read behind a deferred one, count too,
+  each once it is plannable, unless the process already holds the hour as
+  done or refused;
+- its run was abandoned without publishing, at a deadline check
+  (`ravel_maintain_compaction_deadline_abandoned_total`) or because its
+  record set changed under the run;
+- another attempt holds its claim, or took the claim mid-merge
+  (`ravel_maintain_claims_skipped_total`,
+  `ravel_maintain_claims_lost_total`).
+
+A bucket is not counted when it is not sealed yet, when the pass compacted
+it, when it is already compacted, holds a rewrite record or a tombstone, is
+below `min_compaction_inputs` (see `ravel_maintain_l0_records_pending`), or
+has every commit record late. It is not counted when it is held for an input
+outside the reader window or with unknown section kinds, or refused for its
+merge geometry, its scratch, a reader bound, the format floor or the
+`sys/compat` write policy: more compaction time does not clear those. An
+expired bucket is retention's, not compaction's.
+
+Limits:
+
+- The gauges move only when a cycle completes. A cycle that is still merging
+  shows the previous cycle's values, so read them beside
+  `ravel_maintain_last_cycle_completed_timestamp_seconds`.
+- The age is taken when the shard's pass ends, not at scrape time.
+- A bucket the pass did not read is counted on what the process last knew. A
+  unit deferred again before its reads, and a bucket on a claim hold, stay
+  counted until a pass reads them, even if another process has published
+  the bucket. An hour behind a deferred one is counted without its state
+  being read.
+- A unit whose scan failed adds nothing; see
+  `ravel_maintain_units_scan_failed`.
+- Both are per process. Across maintain replicas, sum the bucket counts and
+  take the largest age.
+
+`ravel-cli maintain backlog`, below, reads the store instead and reports
+rows for one tenant.
+
 ### Measuring the compaction backlog
 
 `ravel-cli maintain backlog --tenant <t>` reports, for each (shard, ingest
@@ -2318,6 +2385,11 @@ the late-commit fence left out of the plan, so a bucket whose every record
 is late adds 0. It is zero for a bucket
 the compactor would compact this tick, and for an unsealed bucket. `maintain backlog` counts rows for one tenant in every hour,
 whatever the threshold, and splits them by state.
+
+It also differs from the two gauges under
+[Whether compaction keeps up](#whether-compaction-keeps-up). Those count
+buckets, not rows, over every tenant and shard one maintenance process
+scanned, from what its passes found, and they cost no store request.
 
 Three commit records of 5, 7 and 11 rows, one compaction record naming the
 first two, 90 s after the hour sealed. The third record is stranded: the

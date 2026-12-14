@@ -5250,6 +5250,153 @@ mod pacing_tests {
         }
     }
 
+    /// The default seal margin: 1 h of flush lifetime plus 5 min of skew.
+    const SEAL_MARGIN_NS: i64 = 65 * 60 * 1_000_000_000;
+
+    /// When pending hour `h` becomes plannable under the default config.
+    fn pending_plannable_ns(h: u32) -> i64 {
+        (i64::from(HOUR + h) + 1) * NS_PER_HOUR + SEAL_MARGIN_NS
+    }
+
+    fn backlog_of(report: &crate::scan::MaintainReport) -> (usize, i64) {
+        (
+            report.compaction_backlog_buckets,
+            report.compaction_backlog_oldest_age_ns,
+        )
+    }
+
+    /// Issue #3853: a pass admission stopped reports what it left waiting.
+    /// With the only slot taken, the first of 6 pending hours is deferred and
+    /// the 5 behind it are not read. One nanosecond before the last hour's
+    /// plannable instant the backlog is 5 buckets, the oldest plannable for
+    /// 5 h less that nanosecond; at the instant it is 6 and exactly 5 h. Once
+    /// the oldest hour is published, a pass that prices its deferral again
+    /// before reading it still counts it, and a process that reads it reports
+    /// 5 buckets and the next-oldest age, 4 h.
+    #[tokio::test]
+    async fn a_deferred_shard_reports_its_waiting_hours_as_backlog() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        seed_pending_hours(&store).await;
+        let clock = FixedClock::new(pending_plannable_ns(PENDING_HOURS - 1) - 1);
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+        let _slot = take_the_slot(&pacing, &config);
+
+        let before_last = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(
+            backlog_of(&before_last),
+            (5, 5 * NS_PER_HOUR - 1),
+            "the last hour is not plannable yet"
+        );
+
+        clock.set(pending_plannable_ns(PENDING_HOURS - 1));
+        let all_six = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&all_six), (6, 5 * NS_PER_HOUR));
+
+        let oldest = Bucket::new(tenant_hash(), Signal::Logs, SHARD, HOUR);
+        let published = compact_bucket(&store, &clock, &CompactorConfig::default(), &oldest)
+            .await
+            .expect("compact the oldest hour");
+        assert!(
+            matches!(
+                published,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{published:?}"
+        );
+
+        let unread = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(
+            backlog_of(&unread),
+            (6, 5 * NS_PER_HOUR),
+            "deferred again before its reads, the published hour is still counted"
+        );
+
+        let restarted = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let restarted_config = one_slot_config(&restarted);
+        let _restarted_slot = take_the_slot(&restarted, &restarted_config);
+        let read = maintain_pass(&store, &clock, &restarted_config, &mut memo).await;
+        assert_eq!(read.already_done, 1, "the published hour is read");
+        assert_eq!(
+            backlog_of(&read),
+            (5, 4 * NS_PER_HOUR),
+            "one bucket fewer, and the next-oldest hour's age"
+        );
+    }
+
+    /// An hour the pass does not read behind a deferred one is left out of
+    /// the backlog when the memo holds it as done. Hour 3 is compacted and
+    /// memoized while it is the shard's only hour; hour 0 then arrives and is
+    /// deferred, so the backlog is that one bucket, plannable for 3 h 30 min.
+    #[tokio::test]
+    async fn an_unread_hour_the_memo_holds_as_done_is_not_backlog() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        let seed_hour = |h: u32| {
+            let store = &store;
+            async move {
+                for i in 0..2u32 {
+                    let records: Vec<LogRecord> = (0..50u32)
+                        .map(|k| record(k % 4, 1_000 + i64::from(k), &format!("h{h} in{i} k{k}")))
+                        .collect();
+                    seed_input_at(
+                        store,
+                        SHARD,
+                        HOUR + h,
+                        h * 10 + i,
+                        &records,
+                        RlogConfig::default(),
+                    )
+                    .await;
+                }
+            }
+        };
+        seed_hour(3).await;
+        // Half an hour past hour 3's plannable instant: a head-zone hour, which
+        // every pass evaluates whatever the memo holds.
+        let clock = FixedClock::new(pending_plannable_ns(3) + NS_PER_HOUR / 2);
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        assert_eq!(
+            crate::scan::classify_zone(HOUR + 3, clock.now_ns(), &config, None),
+            crate::scan::Zone::Head
+        );
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+
+        let compacting = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(compacting.compacted, 1);
+        assert_eq!(backlog_of(&compacting), (0, 0), "published this pass");
+        let settled = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&settled), (0, 0));
+        assert_eq!(
+            memo.terminal_state(tenant_hash(), Signal::Logs, SHARD, HOUR + 3),
+            Some(crate::scan::TerminalState::Compacted)
+        );
+
+        seed_hour(0).await;
+        let _slot = take_the_slot(&pacing, &config);
+        let deferred = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert!(!compacted_at(&store, HOUR).await);
+        assert_eq!(
+            backlog_of(&deferred),
+            (1, 3 * NS_PER_HOUR + NS_PER_HOUR / 2)
+        );
+    }
+
     async fn compacted_at(store: &dyn ObjectStoreBackend, hour: u32) -> bool {
         let bucket = Bucket::new(tenant_hash(), Signal::Logs, SHARD, hour);
         let listing = list_bucket_with_ledger(store, &bucket, None)
