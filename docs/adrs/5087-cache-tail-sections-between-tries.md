@@ -80,7 +80,8 @@ FOOTER, FIELD_DIR, PAGE_DIR, SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS and
 KEY_IDX. It never admits a BLOCKS range, a whole-object read, or the
 per-block entries a whole-object read would otherwise admit. A lookup under
 `tail` behaves as today: a cache hit serves the bytes, a miss fetches them.
-`--cache-max-bytes` still bounds the cache.
+`--cache-max-bytes` still bounds the cache. (The suffix-probe amendment
+below states how the probe and combined reads are classed as shipped.)
 
 `--cache-admit tail` with `--cache-max-bytes 0` is refused at startup,
 because it would cache nothing and the operator plainly meant something
@@ -224,3 +225,34 @@ worth more after the epics that cut scan time: the research report predicts
 
 T1 is the reachability task: its test drives the scope through the server's
 SQL logs scan as built by `build_cache`, not a unit-level cache.
+
+## Amendment (2026-12-14): the suffix-probe amendment, admission by byte range as T1 shipped
+
+<!-- amendment-applies: sections="1. A tail-only admission scope for the read cache" pointer="suffix-probe amendment" -->
+
+Decision 1 lists the suffix probe among the extents `tail` admits. As
+shipped in #5117 (T1), admission is decided by byte range against the
+object's BLOCKS section, not by which read or section kind fetched the
+bytes:
+
+- **The suffix probe**, and a footer chase, is admitted only when its byte
+  range shares no byte with BLOCKS, as the footer that same read returned
+  locates BLOCKS. An object whose tail sections are shorter than the probe
+  window therefore gets no tail caching: each statement that probes it
+  fetches the probe again (issue #5115). The probe window is sized per
+  object and is never smaller than 128 KiB (`LOG_SUFFIX_FLOOR_BYTES`,
+  crates/ravel-query/src/log_fetcher.rs). On the kept `otel_logs_1b`
+  tenant, 56 of its 395 objects have tails under 128 KiB, from the stage 0
+  `ravel-cli rlog footprint` (issue #5115), so at least those 56 get no
+  tail caching.
+- **Whole-section and coalesced reads** are classed by their byte range
+  against BLOCKS. A read that spans any BLOCKS byte is not admitted, and a
+  malformed footer whose section overlaps BLOCKS admits nothing from it.
+- **Refusal.** `--cache-admit tail` is refused at startup whenever the read
+  cache size resolves to 0, which includes `--mode gateway` with no
+  `--cache-max-bytes`, not only an explicit `--cache-max-bytes 0`. It is
+  also refused with `--disable-cache`.
+
+The Consequences bands are unchanged by this amendment. They stay predicted
+until T4, which re-registers them against the measured state before it
+runs.

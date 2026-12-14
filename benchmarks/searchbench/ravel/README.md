@@ -56,9 +56,16 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   under `sys/qualify/`.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
-  --cache-max-bytes 0 --decoded-cache-max-bytes 0`, then
-  `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no `--cache-dir`, and it leaves the
-  catalog cache at its default. The server runs with the state directory as its working
+  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`,
+  then `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no `--cache-dir`, and it leaves
+  the catalog cache at its default. The 1 GiB read cache admits only the tail
+  sections of log data objects (trailer, footer, FIELD_DIR, PAGE_DIR,
+  SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS and KEY_IDX), never a BLOCKS byte or
+  a whole-object read, and no decoded block is cached, so a hot try is served
+  metadata, not row data, from memory (ADR-5087; ADR-4991 decision 3 as
+  amended). An object whose tail is shorter than the server's suffix probe
+  (128 to 256 KiB, sized per object) gets no tail caching (#5115). The server
+  runs with the state directory as its working
   directory. `start` returns once `check` passes. It fails if the server exits
   first or `RAVEL_SB_START_TIMEOUT` passes. A server this state directory
   already runs is left alone. The bearer token is random, made on the first
