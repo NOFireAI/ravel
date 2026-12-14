@@ -21,6 +21,7 @@ use ravel_logseg::page_dir::{PageDir, PageEntry};
 use ravel_logseg::record::{COL_OBSERVED_TS, COL_STREAM_REF, COL_TS};
 use ravel_logseg::rlog_codec::{
     decode_gcd_i64, encode_column_ref, encode_gcd_i64, i64_candidates, string_candidates,
+    string_shape, string_shape_if_dict,
 };
 use ravel_logseg::varint::{put_ivarint, put_uvarint};
 use ravel_logseg::{
@@ -898,7 +899,42 @@ fn mutate(bytes: &[u8], kind: u8, at: usize, bit: u8, splice: &[u8]) -> Vec<u8> 
     m
 }
 
+/// A string page as runs of equal values: each element is a value and how
+/// many rows repeat it. Values come from a small alphabet whose members are
+/// prefixes of one another, or are random bytes, so pages range from one
+/// long run to all distinct.
+fn arb_string_runs() -> impl Strategy<Value = Vec<(Vec<u8>, usize)>> {
+    proptest::collection::vec(
+        (
+            prop_oneof![
+                3 => proptest::collection::vec(0u8..2, 0..3),
+                1 => proptest::collection::vec(any::<u8>(), 0..6),
+            ],
+            1usize..6,
+        ),
+        0..40,
+    )
+}
+
 proptest! {
+    /// The `Estimated` shape check returns a shape exactly when at most half
+    /// of a non-empty page's values are distinct, and that shape is
+    /// `string_shape`'s, on clustered and on unclustered pages alike.
+    #[test]
+    fn shape_if_dict_is_string_shape_or_none(runs in arb_string_runs()) {
+        let values: Vec<&[u8]> = runs
+            .iter()
+            .flat_map(|(v, n)| std::iter::repeat_n(v.as_slice(), *n))
+            .collect();
+        let full = string_shape(&values);
+        let dict = !values.is_empty() && full.sorted.len() * 2 <= values.len();
+        let got = string_shape_if_dict(&values);
+        prop_assert_eq!(got.is_some(), dict);
+        if let Some(shape) = got {
+            prop_assert_eq!(shape, full);
+        }
+    }
+
     /// Tag 10 round-trips every page it applies to, through the codec and
     /// through the reader's block decode; tag 11 decodes to a copy of `ts`. Any
     /// flip, truncation or splice of either page decodes to exactly `count`
