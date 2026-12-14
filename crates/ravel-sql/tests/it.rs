@@ -104,6 +104,8 @@ mod logs_empty_string_compare;
 mod logs_fast_path_projection_routing;
 #[path = "logs_has_word_plan_bytes.rs"]
 mod logs_has_word_plan_bytes;
+#[path = "logs_has_word_tree.rs"]
+mod logs_has_word_tree;
 #[path = "logs_i64_equality_row_filter.rs"]
 mod logs_i64_equality_row_filter;
 #[path = "logs_key_idx_reader_rule.rs"]
