@@ -456,9 +456,14 @@ fn phase(value: &Value, name: &str, field: &str) -> u64 {
 
 /// Every key the cache's disk tier holds, as `(content_hash, offset, len)`,
 /// read from the entry file names (`<tenant>-<content>-<offset>-<len>.rvc`).
+/// None when the namespace directory does not exist: nothing was admitted.
 fn admitted_keys(cache_dir: &Path) -> Vec<([u8; 32], u64, u64)> {
     let mut keys = Vec::new();
-    for shard in std::fs::read_dir(cache_dir.join("store")).expect("store namespace") {
+    let shards = match std::fs::read_dir(cache_dir.join("store")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return keys,
+        shards => shards.expect("store namespace"),
+    };
+    for shard in shards {
         let shard = shard.expect("shard entry").path();
         if !shard.is_dir() {
             continue;
@@ -529,6 +534,18 @@ async fn cache_admit_tail_serves_tails_and_never_blocks() {
             object.blocks
         );
     }
+    // Precondition: every probe window has one length. The objects whose scan
+    // is served its window from the cache, rather than carried from the plan,
+    // can differ between the runs (issue #5145), so the scan's cache-served
+    // figure compares across runs only when the windows are equal.
+    let windows: BTreeSet<u64> = objects
+        .values()
+        .map(|o| {
+            let (start, end) = o.probe();
+            end - start
+        })
+        .collect();
+    assert_eq!(windows.len(), 1, "probe windows {windows:?}");
 
     let first = post_sql(&app, HAS_WORD).await;
     let second = post_sql(&app, HAS_WORD).await;
