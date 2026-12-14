@@ -2248,17 +2248,17 @@ async fn the_memo_replans_an_all_inputs_late_bucket_at_the_reverify_interval() {
         .await
         .expect("maintenance pass");
         assert_eq!(
+            all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
+            counted,
+            "pass {pass}: bucket counter"
+        );
+        assert_eq!(
             report.skipped_terminal,
             usize::from(!planned),
             "pass {pass}: skipped by the memo"
         );
         assert_eq!(report.already_done, usize::from(planned), "pass {pass}");
         assert_eq!(report.l0_records_pending, 0, "pass {pass}");
-        assert_eq!(
-            all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
-            counted,
-            "pass {pass}: bucket counter"
-        );
         let lines = log.drain();
         assert_eq!(
             lines.at("WARN", ALL_LATE_LINE).len(),
