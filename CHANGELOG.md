@@ -33,9 +33,11 @@ it starts on this release:
   or if `--gc-protection-horizon` or `--gc-grace` differ from the bucket's
   `sys/gc`. Fix the flag, or set `--disable-maintenance`.
 - A `--mode gateway`, `--mode query` or `--disable-maintenance` process now
-  refuses to start with `--maintain-scratch-dir` or
-  `--maintain-scratch-max-bytes`, as it refuses `--maintain-key-file`. Drop
-  them there in the same change as the upgrade.
+  refuses to start with `--maintain-scratch-dir`,
+  `--maintain-scratch-max-bytes`, `--no-maintain-scratch-dir`,
+  `--maintain-rlog-scatter` or `--no-maintain-rlog-scatter`, as it refuses
+  `--maintain-key-file`. Drop them there in the same change as the upgrade;
+  the opt-outs below apply only to a process that maintains.
 
 See the entries under Changed.
 
@@ -45,7 +47,12 @@ See the entries under Changed.
 - While a `--mode all` process ingests, its compaction units use at most
   `--maintain-cpu-share` of the usable cores, default 0.375 rounded up (3 of
   8, 2 of 4, 6 of 16; only 8 cores were measured), so compaction there is
-  slower while ingest is active. `--maintain-cpu-share 1.0` restores the old
+  slower while ingest is active. The exception is a large logs or audit
+  unit that the admission model says cannot finish on the share's cores:
+  it runs alone on the least cores above the share at which it fits, up to
+  the whole machine, counted by
+  `ravel_maintain_compaction_deadline_widened_total`. Size a host for that
+  case, not for the share alone. `--maintain-cpu-share 1.0` restores the old
   behaviour. Startup refuses `--maintain-ingest-idle-secs 0`, and a share
   below 1.0 given with `--no-maintain-unit-admission`.
 - Unit admission is on by default: a logs or audit unit whose grant is not
