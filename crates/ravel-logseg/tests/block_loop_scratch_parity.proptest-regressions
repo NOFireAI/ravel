@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bdba024bc53bd1c9aba469f8f73a828536403905f7fcd9274dee4d23b1161f11 # shrinks to (Case { block_rows: 1, blocks: [BlockSpec { columns: [false, false, false, false, false, false], trace: false, span: false }, BlockSpec { columns: [false, false, false, false, false, false], trace: false, span: false }], rows: [RowSpec { values: [0, 0, 0, 0, 0, 0], present: [false, false, false, false, false, false], body: 0 }, RowSpec { values: [0, 0, 0, 0, 0, 0], present: [false, false, false, false, false, false], body: 0 }], max_dynamic_columns: 2, group_target_blocks: 1, page_choice: Exhaustive, dict: [false, false, false, false] }, 0)
+cc dbc92245b3fbbae2fdb7dd4c8212eb61f29a2e2d3e7bf3424b0e4e50eeab0d10 # shrinks to (Case { block_rows: 1, blocks: [BlockSpec { columns: [false, true, false, false, false, false], trace: false, span: false }, BlockSpec { columns: [false, false, false, false, false, false], trace: false, span: false }, BlockSpec { columns: [false, true, false, false, false, false], trace: false, span: false }], rows: [RowSpec { values: [0, 1, 0, 0, 0, 0], present: [false, true, false, false, false, false], body: 0 }, RowSpec { values: [0, 0, 0, 0, 0, 0], present: [false, false, false, false, false, false], body: 0 }, RowSpec { values: [1, 1, 3, 3, 2, 1], present: [true, true, true, true, false, true], body: 5 }], max_dynamic_columns: 4, group_target_blocks: 2, page_choice: Estimated, dict: [false, true, true, false] }, 1)
