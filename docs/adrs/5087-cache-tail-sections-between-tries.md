@@ -290,9 +290,11 @@ ships after #5121 and #5132, three things change.
   that reads 6,000,000 cold and 0 hot, pools to 0.048 and passes the 5%
   bound. The judge reports `hot_tail_section_ratio_plan`,
   `hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex`, each
-  bounded at 5% on a 1B run. A phase whose cold sum is 0 is not applicable,
-  neither a pass nor a failure; a run where every phase's cold sum is 0 fails
-  as not computable. The pooled ratio is printed as a report line and is
+  bounded at 5% on a 1B run. A phase whose cold and hot sums are both 0 is
+  not applicable, neither a pass nor a failure; a phase whose cold sum is 0
+  while its hot sum is not fails as not computable, since the hot tries read
+  tail bytes the cold tries did not; a run where every phase's cold sum is 0
+  fails as not computable. The pooled ratio is printed as a report line and is
   never judged.
 - **The known remaining gaps.** Issue #5133 tracks tail sections the judge
   still counts as data: the fetch phase's tail reads and a suffix probe the
