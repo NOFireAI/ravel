@@ -826,13 +826,18 @@ partition:
   (`i64::MAX` for a group with no bound), then ascending segment index and
   group position, and an unplanned segment is keyed by its own maximum;
   `global_runs` deals unit `i` to partition `i % n`, merges a
-  partition's consecutive groups of one segment in ascending position
-  (descending, under a descending TopK) into one run whose groups are read
-  in block order, and publishes each run at the position of its first
-  group. No
+  partition's consecutive groups of one segment in ascending position into
+  one run whose groups are read in block order, and publishes each run at
+  the position of its first group. Under a descending TopK it merges
+  nothing: every surviving row group is its own unit, published newest
+  first. A run is read in ascending block order, so a merged run of a
+  time-ordered segment would drain its oldest row group first and the
+  heap's floor would stay below that segment's newer groups; one unit per
+  group lets the floor rise inside the newest segment, at the deliberate
+  cost of one segment open per surviving row group. No
   `ceil(G / n)` cut applies, and a segment is opened once per dealt run
   (`topk_units_match_main_global_deal_with_dealt_run_merge`,
-  `descending_topk_units_merge_dealt_runs_of_descending_position`). The queue hands
+  `descending_topk_units_publish_every_row_group_alone`). The queue hands
   units out in that order, so the earliest-`ts` groups (the latest, under a
   descending TopK) are taken first whichever partition asks and the TopK's threshold skip can cut off the rest
   (`topk_units_are_published_in_global_deal_order`). Otherwise the queue
@@ -7435,7 +7440,11 @@ current expression and uses it twice:
   `global_order` orders every segment's groups by minimum or maximum as
   above and the unit queue hands the global deal's runs out in that order,
   as described under "Row-group runs are units, taken whole" above. Within
-  a unit, blocks are drained in block order in both directions.
+  a unit, blocks are drained in block order in both directions. Under a
+  descending TopK each row group is its own unit, so a segment is opened
+  once per surviving row group rather than once per dealt run: the trade
+  that lets the floor rise inside the newest segment instead of after it
+  (`descending_topk_floor_rises_inside_the_newest_segment`).
 - Before decoding each block, the scan skips every block at the cursor
   whose skip-index minimum `ts` is strictly above a ceiling `t`, or whose
   skip-index maximum is strictly below a floor `t`. No column of a skipped

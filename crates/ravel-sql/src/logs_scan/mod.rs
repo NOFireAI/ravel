@@ -28,11 +28,15 @@
 //!   descending, for a descending one (issue #5067), an unplanned segment by
 //!   its own minimum or maximum ([`global_order`]), and dealt as ADR-2677
 //!   decision 6 deals them: unit `i` to queue `i % n`, a queue's consecutive
-//!   row groups of one segment in ascending position (in descending position
-//!   under a descending TopK) merged into one run read in block order, and
-//!   the runs published in the order of their first row group
-//!   ([`global_runs`]). The row groups nearest the TopK's end are taken first,
-//!   so its threshold tightens early. Without that TopK and without
+//!   row groups of one segment in ascending position merged into one run
+//!   read in block order, and the runs published in the order of their first
+//!   row group ([`global_runs`]). Under a descending TopK every row group is
+//!   its own unit instead, published newest first: a run is read in
+//!   ascending block order, so a merged run would drain a segment's oldest
+//!   row group first. That costs one segment open per surviving row group,
+//!   the deliberate trade for a floor that rises inside the newest segment.
+//!   The row groups nearest the TopK's end are taken first, so its threshold
+//!   tightens early. Without that TopK and without
 //!   a pushed fetch, a repeated scan publishes its segments in reverse on
 //!   alternate executions, counted in the executor's [`ScanExecutions`]
 //!   (ADR-0102's #3192 amendment, [`Alternation`]), so each execution reads
