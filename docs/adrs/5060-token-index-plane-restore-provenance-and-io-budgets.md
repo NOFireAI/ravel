@@ -314,7 +314,8 @@ body page of `P`.
 
 1. A plan whose every listed commit record is late returns a distinct outcome
    `AllInputsLate { count }`, logs one warning per bucket per pass, and a
-   shipped alert rule fires within one pass. The fence stays on.
+   shipped alert rule fires within one pass. The fence stays on. (See the
+   compaction minimum amendment below for the one exception to the warning.)
 2. GCS listings report the object's `timeCreated` as the store stamp. This
    stops metadata edits from re-stamping a record. It does not recover a
    copied object's source stamp: a copy creates a new object.
@@ -437,3 +438,16 @@ Each gets a dated amendment section in the named ADR, per
   Rollback for each is a revert; none writes data a revert cannot read.
 - A failed gate stops its branch only. The evidence, the fallback and what
   would justify revisiting it are recorded on the epic.
+
+## Amendment (2026-12-14, #5150): the compaction minimum on the all-late warn
+
+<!-- amendment-applies: sections="Decision" pointer="compaction minimum amendment" -->
+
+Decision 5.1's "one warning per bucket per pass" holds for every bucket with
+late records, with one exception the implementation added: a compaction plan
+for a bucket whose every record is late but fewer than
+`min_compaction_inputs` logs only the per-record debug lines and reports
+`BelowMinInputs`, because that bucket would not compact on time either. The
+migration and erasure rewrite passes keep the all-late warn for every
+all-late bucket. ADR-4561's all-inputs-late amendment, item 2, states the
+same rule.
