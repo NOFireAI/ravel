@@ -120,6 +120,9 @@ pub fn may_judge_completion(
     }
 }
 
+/// The `pass` name the compaction pass gives [`fence_planning_listing`].
+pub(crate) const COMPACTION_PASS: &str = "compaction";
+
 /// Apply the fence to `listing`, the LIST a pass will plan from, taken at
 /// `now_ns` by the pass's clock. Returns `false` when the store's clock, read
 /// now that the LIST has returned, is not yet past the cutoff plus the settle
@@ -158,12 +161,17 @@ pub(crate) fn fence_planning_listing(
     }
     let cutoff_ns = bucket.late_commit_cutoff_ns(config);
     listing.classify_late(cutoff_ns);
-    if pass == "compaction" {
+    // Only the compaction pass plans against min_compaction_inputs, so only its
+    // all-late warn is gated on it.
+    let all_late_warn_minimum = if pass == COMPACTION_PASS {
         let all_late = all_late(listing);
         // Outside an observing scope there is no one to tell.
         let _ = COMPACTION_PLAN_ALL_LATE.try_with(|flag| flag.set(all_late));
-    }
-    report_left_out(bucket, listing, config.min_compaction_inputs, pass);
+        Some(config.min_compaction_inputs)
+    } else {
+        None
+    };
+    report_left_out(bucket, listing, all_late_warn_minimum, pass);
     true
 }
 
@@ -184,7 +192,7 @@ fn all_late(listing: &BucketListing) -> bool {
 fn report_left_out(
     bucket: &Bucket,
     listing: &BucketListing,
-    min_compaction_inputs: usize,
+    all_late_warn_minimum: Option<usize>,
     pass: &'static str,
 ) {
     let late = &listing.late_commit_keys;
@@ -219,7 +227,7 @@ fn report_left_out(
     if all_late(listing) {
         // Too few to compact on time either: the bucket is below the minimum,
         // not stranded by the fence, and the debug lines above cover it.
-        if late.len() < min_compaction_inputs {
+        if all_late_warn_minimum.is_some_and(|minimum| late.len() < minimum) {
             return;
         }
         tracing::warn!(
