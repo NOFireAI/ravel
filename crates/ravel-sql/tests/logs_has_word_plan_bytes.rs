@@ -53,7 +53,7 @@ use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT, COL_TS};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
-    read_section, stream_attrs_bytes,
+    WordTree, read_section, stream_attrs_bytes,
 };
 use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
@@ -702,7 +702,65 @@ fn or_content() -> Predicate {
     }
 }
 
-const SHAPES: [Shape; 5] = [
+/// Searchbench Q09's shape, an OR of ANDs of `has_word` (issue #5097): only
+/// block 6 (`error timeout disk`, 10 rows) holds both words of a pair. Blocks
+/// 4 (`error connection`), 7 (`connection timeout`) and 2 (`disk`) each hold
+/// words of some pair but no whole pair, so the bloom proves the tree false
+/// there.
+const Q09_PREDICATE: &str = "(has_word(body, 'error') AND has_word(body, 'timeout')) \
+     OR (has_word(body, 'connection') AND has_word(body, 'disk')) \
+     OR (has_word(body, 'disk') AND has_word(body, 'timeout'))";
+
+fn leaf(w: &str) -> WordTree {
+    WordTree::Leaf(w.to_string())
+}
+
+fn not(t: WordTree) -> WordTree {
+    WordTree::Not(Box::new(t))
+}
+
+fn q09_tree() -> WordTree {
+    WordTree::Or(vec![
+        WordTree::And(vec![leaf("error"), leaf("timeout")]),
+        WordTree::And(vec![leaf("connection"), leaf("disk")]),
+        WordTree::And(vec![leaf("disk"), leaf("timeout")]),
+    ])
+}
+
+fn q09_content() -> Predicate {
+    Predicate::HasWordTree {
+        field: FieldSel::Body,
+        tree: q09_tree(),
+    }
+}
+
+/// Q28's shape: `error` (blocks 4 and 6) without `disk` (blocks 2 and 6).
+fn q28_content() -> Predicate {
+    Predicate::And(vec![
+        word(FieldSel::Body, "error"),
+        Predicate::HasWordTree {
+            field: FieldSel::Body,
+            tree: not(leaf("disk")),
+        },
+    ])
+}
+
+/// Q29's shape: `error` or `connection` (blocks 4, 6 and 7) without
+/// `timeout` (blocks 6 and 7).
+fn q29_content() -> Predicate {
+    Predicate::And(vec![
+        Predicate::AnyHasWord {
+            field: FieldSel::Body,
+            words: vec!["error".to_string(), "connection".to_string()],
+        },
+        Predicate::HasWordTree {
+            field: FieldSel::Body,
+            tree: not(leaf("timeout")),
+        },
+    ])
+}
+
+const SHAPES: [Shape; 8] = [
     Shape {
         label: "one word",
         predicate: "has_word(body, 'error')",
@@ -747,6 +805,30 @@ const SHAPES: [Shape; 5] = [
         column: COL_BODY,
         holders: &[2, 6, 7],
         rows_per_object: 25,
+    },
+    Shape {
+        label: "OR of ANDs (Q09)",
+        predicate: Q09_PREDICATE,
+        content: q09_content,
+        column: COL_BODY,
+        holders: &[6],
+        rows_per_object: 10,
+    },
+    Shape {
+        label: "word AND NOT word (Q28)",
+        predicate: "has_word(body, 'error') AND NOT has_word(body, 'disk')",
+        content: q28_content,
+        column: COL_BODY,
+        holders: &[4],
+        rows_per_object: 10,
+    },
+    Shape {
+        label: "OR AND NOT word (Q29)",
+        predicate: "(has_word(body, 'error') OR has_word(body, 'connection')) AND NOT has_word(body, 'timeout')",
+        content: q29_content,
+        column: COL_BODY,
+        holders: &[4],
+        rows_per_object: 10,
     },
 ];
 
@@ -1876,4 +1958,92 @@ async fn plan_bytes_split_into_tail_whole_and_bridged() {
             );
         }
     }
+}
+
+/// Issue #5097 (ADR-5086 decision 3): searchbench Q09's shape, an OR of ANDs
+/// of `has_word` on the body, is pushed whole as one `HasWordTree` arm and
+/// reported `Exact`, and it takes the bloom-guided plan on six objects over
+/// two partitions: every plan wire byte is a tail-section byte (the probe
+/// plus the plan sections it misses), none is whole-object or bridged, no
+/// plan read falls back to the whole object, and the scan decodes exactly the
+/// reader's bloom survivors, block 6 of each object and at most a false
+/// positive or two, where every block holds some word of the tree.
+#[tokio::test]
+async fn q09_shape_is_pushed_exact_and_plans_from_the_tail() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::logical_expr::TableProviderFilterPushDown;
+    use datafusion::prelude::{col, lit};
+    let fx = fixture().await;
+    let hw = |w: &str| ravel_sql::has_word_udf().call(vec![col("body"), lit(w)]);
+    let q09 = hw("error")
+        .and(hw("timeout"))
+        .or(hw("connection").and(hw("disk")))
+        .or(hw("disk").and(hw("timeout")));
+
+    let provider = LogsTableProvider::new(
+        fx.snapshot.clone(),
+        TENANT,
+        bridging_fetcher(&fx),
+        PhaseAccounting::new(),
+    )
+    .with_declared_columns(declared());
+    assert_eq!(
+        provider
+            .supports_filters_pushdown(&[&q09])
+            .expect("pushdown"),
+        vec![TableProviderFilterPushDown::Exact],
+        "the tree is pushed Exact"
+    );
+
+    // The plan split: tail sections only.
+    let suffix = fx.suffix();
+    let tail: u64 = fx.layouts.values().map(|l| l.plan_bytes(suffix)).sum();
+    let (phases, _, full_reads) = split_run(&fx, std::slice::from_ref(&q09)).await;
+    assert_eq!(full_reads, 0, "no whole-object plan fallback");
+    let split = phases.plan_wire;
+    assert_eq!(
+        (
+            split.tail_section_bytes,
+            split.whole_object_bytes,
+            split.bridged_bytes
+        ),
+        (tail, 0, 0),
+        "every plan byte is a tail-section byte"
+    );
+    assert_eq!(
+        (split.whole_object_gets, split.bridged_gets),
+        (0, 0),
+        "no whole-object or bridged plan GET"
+    );
+    assert_eq!(
+        split.tail_section_gets,
+        phases.plan.s3_requests(AccountedOp::Get)
+    );
+    assert_eq!(split.total_bytes(), phases.plan.s3_bytes(AccountedOp::Get));
+
+    // Through the SQL session: the reader's survivors are decoded, and the
+    // count is block 6's ten rows per object.
+    let counted = run(
+        &fx,
+        Route::Planned,
+        &format!("SELECT COUNT(*) FROM logs WHERE {Q09_PREDICATE}"),
+    )
+    .await;
+    let survivors: usize = fx
+        .layouts
+        .values()
+        .map(|l| {
+            let s = l.survivors(&q09_content());
+            assert!(s.contains(&6), "block 6 holds a pair");
+            s.len()
+        })
+        .sum();
+    assert_eq!(counted.blocks_total, OBJECTS * BLOCKS_PER_OBJECT);
+    assert_eq!(counted.blocks_scanned, survivors);
+    assert!(
+        survivors * 4 < OBJECTS * BLOCKS_PER_OBJECT,
+        "bloom keeps {survivors} blocks, under a quarter"
+    );
+    assert_eq!(counted.plan_full_reads, 0);
+    assert_eq!(count(&counted.batches), OBJECTS as i64 * 10);
 }
