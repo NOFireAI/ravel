@@ -523,9 +523,10 @@ groups:
       - alert: RavelMaintainAllInputsLateBuckets
         # One maintenance pass at the defaults: --maintain-interval-secs 300
         # (default_value_t in services/ravel-server/src/config.rs) plus up to
-        # 10% jitter. Every pass re-plans such a bucket and counts it again,
-        # so the 15m window holds at least two passes and for: 5m, one
-        # default interval, fires within one pass of the first increase.
+        # 10% jitter. Every pass re-plans such a bucket and counts it again.
+        # At the default interval the 15m window holds at least two passes,
+        # and for: 5m, one default interval, fires within one pass of the
+        # first increase.
         expr: |
           increase(ravel_maintain_all_inputs_late_buckets_total[15m]) > 0
         for: 5m

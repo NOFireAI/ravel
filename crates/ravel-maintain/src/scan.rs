@@ -2068,7 +2068,7 @@ fn classify_terminal(
                 // Every commit record is late (ADR-5060 decision 5.1): kept
                 // off the memo so every pass re-plans it, reports it once and
                 // counts it, which keeps the alert on it firing. The cost is
-                // one bucket LIST per pass.
+                // listing the bucket on every pass.
                 Some(CompactionOutcome::AllInputsLate { .. }) => None,
                 // Just compacted this tick: re-verify next tick to reach the stable
                 // AlreadyCompacted state before memoizing it.

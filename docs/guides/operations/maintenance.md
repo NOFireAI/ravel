@@ -2153,7 +2153,7 @@ What you see:
 - `ravel_maintain_all_inputs_late_buckets_total{signal}` rises by one for
   the bucket on every pass. The loop plans such a bucket again on every pass
   rather than remembering it as done, so the counter keeps rising while the
-  bucket stays as it is, at the cost of one LIST of the bucket per pass.
+  bucket stays as it is, at the cost of listing the bucket on every pass.
 - The shipped alert `RavelMaintainAllInputsLateBuckets` fires when that
   counter increases. Its `for:` is 5 minutes, one pass at the default
   `--maintain-interval-secs` of 300.
