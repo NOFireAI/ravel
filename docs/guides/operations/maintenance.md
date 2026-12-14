@@ -2139,10 +2139,10 @@ buckets stay uncompacted, which costs read performance, not correctness.
 
 When a bucket lists at least one commit record and every one of them is
 late, its compaction reports the outcome `AllInputsLate` with the number of
-late records (ADR-5060 decision 5.1). A bucket that is merely small still
-reports `BelowMinInputs`. With the fence on, such a bucket does not compact.
-That is the fence working as designed (ADR-4561): the records are still
-served, kept by the sweep, held by a legal hold and expired by retention.
+late records. A bucket that is merely small still reports
+`BelowMinInputs`. With the fence on, such a bucket does not compact. That is
+the late-commit fence working as designed: the records are still served,
+kept by the sweep, held by a legal hold and expired by retention.
 
 What you see:
 
