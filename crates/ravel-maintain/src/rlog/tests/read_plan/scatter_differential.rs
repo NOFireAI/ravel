@@ -991,6 +991,121 @@ async fn f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of
     );
 }
 
+/// A clock at the sealed now until `store` has completed a delayed PUT, then
+/// one nanosecond past the lifetime.
+struct FirstPutTripClock {
+    store: Arc<scatter_build::slow_puts::SlowPuts>,
+    lifetime_ns: i64,
+}
+
+impl Clock for FirstPutTripClock {
+    fn now_ns(&self) -> i64 {
+        if self.store.completed().is_empty() {
+            sealed_now_ns()
+        } else {
+            sealed_now_ns() + self.lifetime_ns + 1
+        }
+    }
+}
+
+/// F1 through the route under one range worker, with each part's PUT taking
+/// a fixed delay on a paused clock and the run's deadline passing as the
+/// first PUT completes. The parts whose encodes had ended by then were
+/// already PUT; every part task after them meets the check before its PUT
+/// past the lifetime. The run is abandoned with nothing published, logs one
+/// abandon line and counts `before_part_put` once, and PUT some parts and
+/// not all.
+#[tokio::test(start_paused = true)]
+async fn f1_scatter_past_its_deadline_before_a_part_put_abandons_once() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let fixture = f1();
+    let base = f1_config(&fixture).await;
+    let settings = Settings {
+        range_workers: 1,
+        ..l8(1, [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS], 16384)
+    };
+    let config = settings.apply(&base);
+    let name = "scatter-f1-put-deadline";
+    let oracle = leg(
+        &fixture,
+        &CompactorConfig {
+            rlog_scatter_route: false,
+            ..config.clone()
+        },
+        fresh_scratch(&format!("{name}-off")),
+        settings.knobs(),
+    )
+    .await;
+    let (part_keys, _) = published(&oracle.store).await;
+    let parts = part_keys.len() as u64;
+
+    let delay = std::time::Duration::from_millis(10);
+    let inner = MemoryStore::new();
+    seed_fixture(&inner, &fixture).await;
+    let store = Arc::new(scatter_build::slow_puts::SlowPuts::new(
+        inner,
+        part_keys.iter().map(|k| (k.clone(), delay)).collect(),
+    ));
+    let clock = Arc::new(FirstPutTripClock {
+        store: Arc::clone(&store),
+        lifetime_ns: config.max_compaction_lifetime_ns,
+    });
+    let pacing = crate::compact::UnitPacing::new(clock)
+        .with_admission(crate::compact::DEFAULT_ADMISSION_SAFETY_FRACTION, Some(CORES));
+    let on = CompactorConfig {
+        rlog_scatter_route: true,
+        unit_pacing: Some(Arc::new(pacing)),
+        // Admission grants the unit this budget as its ceiling, so the unit
+        // stays one D0 sends to two levels.
+        merge_cursor_budget_bytes: config.merge_resident_ceiling_bytes.expect("ceiling"),
+        ..config
+    };
+    let reason = crate::compact::DeadlineAbandonReason::BeforePartPut;
+    let before = crate::compact::compaction_deadline_abandoned_total(reason);
+    let dir = fresh_scratch(&format!("{name}-on"));
+    let (outcome, run, _) = run_leg_on(store.as_ref(), &on, &dir, settings.knobs()).await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: crate::PublishOutcome::Abandoned,
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    let abandon = run.line("compaction abandoned: the run can no longer publish");
+    assert!(abandon.contains("reason=\"before_part_put\""), "{abandon}");
+    assert_eq!(
+        crate::compact::compaction_deadline_abandoned_total(reason) - before,
+        1
+    );
+    assert!(
+        run.log.contains("scatter spill wrote the unit's rows"),
+        "the route held the unit: {}",
+        run.log
+    );
+    let put = store.completed().len() as u64;
+    assert!(put >= 1 && put < parts, "{put} of {parts} parts PUT");
+    assert_eq!(run.report.part_put.requests, put, "{:?}", run.report);
+    let prefix =
+        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR).expect("prefix");
+    let records = list_all(&store.inner, &prefix)
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                keys::partition_bucket_entry(&m.key),
+                Ok(keys::BucketEntry::CompactionRecord(_))
+            )
+        })
+        .count();
+    assert_eq!(records, 0, "nothing was published");
+    assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
+}
+
 /// F2 through the L8 cross. Under one-byte group memory the low window
 /// budget carries late rows from one window into the next. F2's spill
 /// writes about 3 times its stored bytes whenever a group holds one or two
