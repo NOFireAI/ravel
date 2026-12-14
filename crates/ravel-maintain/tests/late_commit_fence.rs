@@ -2182,12 +2182,12 @@ async fn an_empty_bucket_is_below_min_inputs() {
     assert_eq!(outcome, CompactionOutcome::BelowMinInputs { count: 0 });
 }
 
-/// The maintain loop keeps an `AllInputsLate` bucket off its memo: an
-/// interior-zone bucket the memo would otherwise skip until its next
-/// re-verify is planned, warned about and counted on every pass, so the
-/// alert on the counter keeps firing while the bucket stays as it is.
+/// The maintain loop memoizes an `AllInputsLate` bucket like any terminal
+/// outcome: an interior-zone bucket is planned, warned about and counted on
+/// the first pass, skipped by the passes inside the interior re-verify
+/// interval, and planned and counted again on the first pass after it.
 #[tokio::test]
-async fn the_memo_never_skips_an_all_inputs_late_bucket() {
+async fn the_memo_replans_an_all_inputs_late_bucket_at_the_reverify_interval() {
     let _serial = SERIAL.lock().await;
     let log = Captured::default();
     let _guard = log.install();
@@ -2216,10 +2216,24 @@ async fn the_memo_never_skips_an_all_inputs_late_bucket() {
     }
     log.drain();
 
-    let mut memo = MaintainMemo::with_default_interval();
+    let mut memo = MaintainMemo::new(config.interior_reverify_ns);
     let buckets_before = all_inputs_late_buckets_total(Signal::Metrics);
-    for pass in 1..=3u64 {
-        clock.set(now_ns + i64::try_from(pass).expect("pass") * 5 * 60 * NS_PER_SECOND);
+    let pass_ns = 5 * 60 * NS_PER_SECOND;
+    let first_ns = now_ns + pass_ns;
+    // (pass time, planned, bucket counter delta after the pass)
+    let passes = [
+        (first_ns, true, 1u64),
+        (first_ns + pass_ns, false, 1),
+        (first_ns + 2 * pass_ns, false, 1),
+        (first_ns + config.interior_reverify_ns, true, 2),
+    ];
+    for (pass, &(at_ns, planned, counted)) in passes.iter().enumerate() {
+        assert_eq!(
+            ravel_maintain::scan::classify_zone(HOUR, at_ns, &config, None),
+            ravel_maintain::scan::Zone::Interior,
+            "pass {pass} stays interior"
+        );
+        clock.set(at_ns);
         let report = ravel_maintain::scan::scan_and_maintain_with_memo(
             &mut memo,
             &store,
@@ -2233,14 +2247,67 @@ async fn the_memo_never_skips_an_all_inputs_late_bucket() {
         )
         .await
         .expect("maintenance pass");
-        assert_eq!(report.skipped_terminal, 0, "pass {pass}");
-        assert_eq!(report.already_done, 1, "pass {pass}");
+        assert_eq!(
+            report.skipped_terminal,
+            usize::from(!planned),
+            "pass {pass}: skipped by the memo"
+        );
+        assert_eq!(report.already_done, usize::from(planned), "pass {pass}");
+        assert_eq!(report.l0_records_pending, 0, "pass {pass}");
         assert_eq!(
             all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
-            pass,
-            "pass {pass} counts the bucket"
+            counted,
+            "pass {pass}: bucket counter"
         );
         let lines = log.drain();
-        assert_eq!(lines.at("WARN", ALL_LATE_LINE).len(), 1, "pass {pass}");
+        assert_eq!(
+            lines.at("WARN", ALL_LATE_LINE).len(),
+            usize::from(planned),
+            "pass {pass}: one warn line per plan"
+        );
+    }
+}
+
+/// `AllInputsLate` needs as many late records as `min_compaction_inputs`
+/// (default 2): one late record is too few to compact on time, so the
+/// bucket stays `BelowMinInputs { count: 1 }` and no maintenance pass
+/// counts it; two late records are `AllInputsLate { count: 2 }`.
+#[tokio::test]
+async fn all_inputs_late_needs_the_minimum_of_late_records() {
+    let _serial = SERIAL.lock().await;
+    let clock = FixedClock::new(sealed_now_ns());
+    let config = fenced(FENCE, CompactorConfig::default());
+    assert_eq!(config.min_compaction_inputs, 2, "the default minimum");
+    let b = base_ns();
+
+    for (late, expected, counted) in [
+        (1u32, CompactionOutcome::BelowMinInputs { count: 1 }, 0u64),
+        (2, CompactionOutcome::AllInputsLate { count: 2 }, 1),
+    ] {
+        let store = MemoryStore::new();
+        for n in 1..=late {
+            let spec = input(
+                u128::from(n),
+                u64::from(n),
+                vec![raw_series(
+                    "copied",
+                    &[("k", "a")],
+                    &[(b + i64::from(n) * 1_000, f64::from(n))],
+                )],
+            );
+            seed_at(&store, &store, restamped_ms(i64::from(n)), &spec).await;
+        }
+        let outcome = compact_bucket(&store, &clock, &config, &bucket())
+            .await
+            .expect("compaction");
+        assert_eq!(outcome, expected, "{late} late record(s)");
+
+        let buckets_before = all_inputs_late_buckets_total(Signal::Metrics);
+        maintain_pass(&store, &clock, &config).await;
+        assert_eq!(
+            all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
+            counted,
+            "{late} late record(s): bucket counter"
+        );
     }
 }
