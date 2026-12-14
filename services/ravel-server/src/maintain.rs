@@ -11427,8 +11427,7 @@ mod tests {
         shard: u32,
         hour: u32,
     ) {
-        let key =
-            keys::retention_tombstone_key(tenant, Signal::Metrics, shard, hour).expect("key");
+        let key = keys::retention_tombstone_key(tenant, Signal::Metrics, shard, hour).expect("key");
         let tombstone = ravel_proto::commit::v1::RetentionTombstone {
             format_version: record::FORMAT_VERSION,
             tenant_hash: tenant.0.to_vec(),
@@ -11516,8 +11515,7 @@ mod tests {
     /// the completion lists the bucket to find them.
     #[tokio::test]
     async fn completion_lists_a_bucket_tombstoned_after_its_rewrite() {
-        let (store, tenant, request_id, clock, mut memo) =
-            rewritten_then_tombstoned(0x5144).await;
+        let (store, tenant, request_id, clock, mut memo) = rewritten_then_tombstoned(0x5144).await;
         erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
         let (completion, _) = read_completion(store.as_ref(), &tenant, request_id).await;
         assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
@@ -11528,8 +11526,7 @@ mod tests {
     /// the full list.
     #[tokio::test]
     async fn completion_withholds_the_done_while_a_bucket_head_is_unreadable() {
-        let (store, tenant, request_id, clock, mut memo) =
-            rewritten_then_tombstoned(0x5145).await;
+        let (store, tenant, request_id, clock, mut memo) = rewritten_then_tombstoned(0x5145).await;
         let rewrite_prefix = format!(
             "{}rw.",
             keys::commit_shard_hour_prefix(&tenant, Signal::Metrics, 0, 1).expect("prefix")
@@ -11537,8 +11534,11 @@ mod tests {
         let faulted = FaultStore::new(
             Arc::clone(&store),
             FaultPlan::empty().with_rule(
-                Rule::new(Op::Get, ScriptedFault::Transient("rewrite record down".into()))
-                    .with_key_contains(rewrite_prefix),
+                Rule::new(
+                    Op::Get,
+                    ScriptedFault::Transient("rewrite record down".into()),
+                )
+                .with_key_contains(rewrite_prefix),
             ),
         );
         erasure_tick(&faulted, &clock, &tenant, 1, &mut memo).await;
@@ -11781,8 +11781,9 @@ mod tests {
         let tenant = TenantId::new("acme").hash();
         let r = Uuid::from_u128(0x514d).to_string();
         let (_, record) = chain_record(&tenant, &[("w", 1)], "", &[(&r, 1)]);
-        let misplaced = keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 1, "00000000000000aa")
-            .expect("key");
+        let misplaced =
+            keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 1, "00000000000000aa")
+                .expect("key");
         put_chain_record(&store, &misplaced, &record).await;
         let bucket = Bucket::new(tenant, Signal::Metrics, 0, 1);
         let mut cache = std::collections::HashMap::new();
@@ -11798,8 +11799,9 @@ mod tests {
         .expect_err("a record at a key it does not reconstruct is refused");
         assert!(err.to_string().contains("does not match its key"), "{err}");
 
-        let elsewhere = keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 2, "00000000000000bb")
-            .expect("key");
+        let elsewhere =
+            keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 2, "00000000000000bb")
+                .expect("key");
         let err = erasure_rewrite_chains(
             &store,
             &[BucketRewriteHeads {
@@ -11810,7 +11812,10 @@ mod tests {
         )
         .await
         .expect_err("a head outside the bucket is refused");
-        assert!(err.to_string().contains("is not a rewrite record of"), "{err}");
+        assert!(
+            err.to_string().contains("is not a rewrite record of"),
+            "{err}"
+        );
     }
 
     /// Submit one erasure request exactly as `ravel-cli erase submit` does: a
