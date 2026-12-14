@@ -1892,6 +1892,19 @@ fn catalog_error_finding(err: &ravel_catalog::CatalogError, findings: &mut Findi
     }
 }
 
+/// Whether an object whose stored event range is `[min_ns, max_ns]` lies wholly
+/// outside `request`'s event window, so none of its rows can match. Overlap is
+/// the rewrite's own rule, [`ravel_maintain::erasure_rewrite::bucket_may_overlap`]:
+/// a zero bound is no limit on that side, and a window with both bounds zero
+/// covers everything. Stored bounds of 0/0, or a min above the max, say
+/// nothing about the rows, so such an object is never cleared here.
+fn outside_window(min_ns: i64, max_ns: i64, request: &ErasureRequest) -> bool {
+    if (min_ns == 0 && max_ns == 0) || min_ns > max_ns {
+        return false;
+    }
+    !ravel_maintain::erasure_rewrite::bucket_may_overlap(min_ns, max_ns, request)
+}
+
 /// Check (b): resolve every ingest hour the way the server's query path does
 /// (provisioning enforced) and clear each served object, or name it.
 #[allow(clippy::too_many_arguments)]
@@ -1917,6 +1930,12 @@ async fn verify_served_set(
         outside_window: 0,
         findings: Findings::default(),
     };
+    // Every served object is first checked against the superseded set, so a
+    // read that left that set short leaves this check short too.
+    check
+        .findings
+        .could_not_read
+        .extend(superseded.could_not_read.iter().cloned());
     let now_hour = u32::try_from(now_ns.div_euclid(VERIFY_NS_PER_HOUR)).unwrap_or(u32::MAX);
     let shard_count = match crate::maintain::resolve_shard_count(
         store.as_ref(),
@@ -1988,10 +2007,6 @@ async fn verify_served_set(
             .requested_unix_ns
             .saturating_add(CompactorConfig::default().clock_skew_allowance_ns)
     });
-    let window = request
-        .filter(|r| r.window_start_ns != 0 || r.window_end_ns != 0)
-        .map(|r| (r.window_start_ns, r.window_end_ns));
-
     for segment in &snapshot.segments {
         check.objects_checked += 1;
         let id = object_id_of_segment(segment);
@@ -2008,8 +2023,8 @@ async fn verify_served_set(
             check.after_request += 1;
             continue;
         }
-        if window.is_some_and(|(start, end)| {
-            segment.max_event_ts_ns < start || segment.min_event_ts_ns >= end
+        if request.is_some_and(|r| {
+            outside_window(segment.min_event_ts_ns, segment.max_event_ts_ns, r)
         }) {
             check.outside_window += 1;
             continue;
@@ -2059,8 +2074,50 @@ async fn verify_served_set(
     check
 }
 
+/// The shards HEAD speaks for: its recorded shard count and the highest
+/// shard any entry it names sits in.
+#[derive(Debug, Default)]
+struct HeadShards {
+    shard_count: u32,
+    max_entry_shard: Option<u32>,
+}
+
+/// Why the shard count the served-set resolve ran with is too low, when
+/// HEAD or the completion names a shard at or above it. A resolve over too
+/// few shards never visits the rest, so its answer cannot verify.
+fn shard_count_gap(
+    used: u32,
+    completion: &ErasureCompletion,
+    head: &HeadShards,
+) -> Option<String> {
+    if let Some(shard) = completion
+        .bucket_drops
+        .iter()
+        .map(|d| d.shard)
+        .filter(|s| *s >= used)
+        .max()
+    {
+        return Some(format!(
+            "the resolve ran over {used} shard(s), but the completion names shard {shard}"
+        ));
+    }
+    if head.shard_count > used {
+        return Some(format!(
+            "the resolve ran over {used} shard(s), but HEAD records a shard count of {}",
+            head.shard_count
+        ));
+    }
+    if let Some(shard) = head.max_entry_shard.filter(|s| *s >= used) {
+        return Some(format!(
+            "the resolve ran over {used} shard(s), but HEAD names an entry in shard {shard}"
+        ));
+    }
+    None
+}
+
 /// Check (c): read HEAD and every part it names, and name each entry for an
-/// object the request's rewrites superseded.
+/// object the request's rewrites superseded. Also returns the shards HEAD
+/// speaks for, which the served-set check is cross-checked against.
 async fn verify_head(
     store: &dyn ObjectStoreBackend,
     cache: &mut RecordCache,
@@ -2068,7 +2125,8 @@ async fn verify_head(
     signal: Signal,
     request_id: Uuid,
     superseded: &Superseded,
-) -> HeadCheck {
+) -> (HeadCheck, HeadShards) {
+    let mut shards = HeadShards::default();
     let mut check = HeadCheck {
         verdict: Verdict::Unknown,
         head_present: None,
@@ -2094,7 +2152,7 @@ async fn verify_head(
                     "HEAD names another tenant or signal",
                 ));
                 check.verdict = check.findings.verdict();
-                return check;
+                return (check, shards);
             }
             Err(err) => {
                 check.head_present = Some(true);
@@ -2103,14 +2161,14 @@ async fn verify_head(
                     format!("HEAD does not decode: {err}"),
                 ));
                 check.verdict = check.findings.verdict();
-                return check;
+                return (check, shards);
             }
         },
         Err(StoreError::NotFound) => {
             // No HEAD names nothing, whatever the gather could not enumerate.
             check.head_present = Some(false);
             check.verdict = Verdict::Verified;
-            return check;
+            return (check, shards);
         }
         Err(err) => {
             check
@@ -2118,10 +2176,11 @@ async fn verify_head(
                 .could_not_read
                 .push(Finding::keyed(head_key, format!("failed to read: {err}")));
             check.verdict = check.findings.verdict();
-            return check;
+            return (check, shards);
         }
     };
     check.head_present = Some(true);
+    shards.shard_count = head.shard_count;
     check
         .findings
         .could_not_read
@@ -2168,6 +2227,7 @@ async fn verify_head(
         check.parts_read += 1;
         for entry in &part.entries {
             check.entries_checked += 1;
+            shards.max_entry_shard = shards.max_entry_shard.max(Some(entry.shard));
             let Some(id) = object_id_of_entry(entry) else {
                 check.findings.unknown.push(Finding::keyed(
                     part_ref.key.clone(),
@@ -2237,7 +2297,7 @@ async fn verify_head(
         }
     }
     check.verdict = check.findings.verdict();
-    check
+    (check, shards)
 }
 
 /// `erase verify`: report what HEAD and the served set establish today for one
@@ -2293,7 +2353,7 @@ pub async fn verify(
                 request_id,
             )
             .await;
-            let served_set = verify_served_set(
+            let mut served_set = verify_served_set(
                 &store,
                 &mut cache,
                 tenant,
@@ -2307,7 +2367,7 @@ pub async fn verify(
                 now_ns,
             )
             .await;
-            let head = verify_head(
+            let (head, head_shards) = verify_head(
                 store.as_ref(),
                 &mut cache,
                 &tenant_hash,
@@ -2316,6 +2376,13 @@ pub async fn verify(
                 &superseded,
             )
             .await;
+            if let Some(gap) = served_set
+                .shard_count
+                .and_then(|used| shard_count_gap(used, done, &head_shards))
+            {
+                served_set.findings.unknown.push(Finding::unkeyed(gap));
+                served_set.verdict = served_set.findings.verdict();
+            }
             (served_set, head)
         }
         None => (not_run_served, not_run_head),
