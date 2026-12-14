@@ -171,6 +171,7 @@ use crate::metadata_agg::MetadataOnlyAggregate;
 use crate::minmax::{total_order_max_udaf, total_order_min_udaf};
 use crate::parquet::ParquetSession;
 use crate::provider::RavelTableProvider;
+use crate::regexp_like_udf::regexp_like_udf;
 use crate::regexp_replace_udf::regexp_replace_udf;
 use crate::spans_provider::SpansTableProvider;
 use crate::sum::checked_sum_udaf;
@@ -1218,6 +1219,10 @@ fn build_session_inner(
     // other argument shape runs the built-in. It stays in `ADMITTED_SCALARS`,
     // so the scalar loop above keeps the built-in until this line replaces it.
     ctx.register_udf(regexp_replace_udf());
+    // Replace the built-in regexp_like the same way, so a pattern is compiled
+    // once per statement instead of once per batch (ADR-5086 decision 1). It
+    // stays in `ADMITTED_SCALARS` for the same reason.
+    ctx.register_udf(regexp_like_udf());
     // The table-function registry (ADR-0097 decision 2), enumerated like the
     // others rather than removed by hardcoded name. `with_default_features()`
     // (inside `new_with_config_rt` above) registers `range`/`generate_series`
@@ -3012,6 +3017,303 @@ mod tests {
                 ours.iter().map(|b| b.num_rows()).sum::<usize>() > 0,
                 "{sql}"
             );
+        }
+    }
+
+    /// `regexp_like` in a Ravel session resolves to
+    /// [`crate::regexp_like_udf::RegexpLikeUdf`] (ADR-5086 decision 1): its
+    /// answers and error presence match DataFusion's built-in under the same
+    /// config, a scalar pattern compiles once per statement however many
+    /// batches the scan yields, and a per-row pattern once per distinct value.
+    mod regexp_like_matches_builtin_and_compiles_once {
+        use std::sync::{Arc, LazyLock};
+
+        use datafusion::arrow::array::{ArrayRef, RecordBatch, StringViewArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::util::pretty::pretty_format_batches;
+        use datafusion::datasource::MemTable;
+        use datafusion::execution::FunctionRegistry;
+        use datafusion::prelude::SessionContext;
+        use proptest::prelude::*;
+        use ravel_object_store::memory::MemoryStore;
+
+        use super::{
+            SpillDecision, SqlConfig, build_session, logs_table, no_capabilities, test_pool,
+        };
+        use crate::regexp_like_udf::RegexpLikeUdf;
+
+        const Q16: &str = r"(^|[^\p{Alphabetic}\p{N}])charg";
+
+        fn ravel_ctx() -> SessionContext {
+            let store: Arc<dyn ravel_object_store::ObjectStoreBackend> =
+                Arc::new(MemoryStore::new());
+            build_session(
+                &SqlConfig::default(),
+                test_pool(),
+                logs_table(&store),
+                false,
+                SpillDecision::Disabled,
+                &no_capabilities(),
+            )
+            .expect("logs session builds")
+        }
+
+        /// A context with the same config whose `regexp_like` is DataFusion's
+        /// built-in, taken from its function registry.
+        fn builtin_ctx(ravel: &SessionContext) -> SessionContext {
+            let ctx = SessionContext::new_with_config(ravel.copied_config());
+            ctx.register_udf(datafusion::functions::regex::regexp_like().as_ref().clone());
+            ctx
+        }
+
+        /// (compiles, invocations) of the session's `regexp_like`.
+        fn counts(ctx: &SessionContext) -> (usize, usize) {
+            let udf = ctx.udf("regexp_like").expect("regexp_like registered");
+            let ours = udf
+                .inner()
+                .downcast_ref::<RegexpLikeUdf>()
+                .expect("regexp_like is the Ravel UDF");
+            (ours.compile_count(), ours.invocation_count())
+        }
+
+        /// The statement's rows as a table, or `None` when it fails to plan or
+        /// to run.
+        async fn run(ctx: &SessionContext, sql: &str) -> Option<String> {
+            let batches = ctx.sql(sql).await.ok()?.collect().await.ok()?;
+            Some(
+                pretty_format_batches(&batches)
+                    .expect("formats")
+                    .to_string(),
+            )
+        }
+
+        fn runtime() -> &'static tokio::runtime::Runtime {
+            static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .build()
+                    .expect("runtime builds")
+            });
+            &RUNTIME
+        }
+
+        fn literal(value: Option<&str>) -> String {
+            match value {
+                Some(value) => format!("'{}'", value.replace('\'', "''")),
+                None => "NULL".to_owned(),
+            }
+        }
+
+        const PATTERNS: &[&str] = &[
+            Q16,
+            r"c[\p{Alphabetic}\p{N}]che([^\p{Alphabetic}\p{N}]|$)",
+            r"^a[bc]",
+            r"é$",
+            r"\p{Greek}+",
+            r"σ",
+            "abc",
+            "^abc$",
+            ".*",
+            "",
+            "(",
+            "[",
+        ];
+        const FLAGS: &[&str] = &["", "i", "i", "s", "im", "g", "z"];
+        const TYPES: &[&str] = &["Utf8", "LargeUtf8", "Utf8View"];
+
+        #[derive(Debug, Clone)]
+        struct Row {
+            value: Option<String>,
+            pattern: Option<&'static str>,
+            flags: Option<&'static str>,
+        }
+
+        fn row() -> impl Strategy<Value = Row> {
+            (
+                prop::option::weighted(
+                    0.85,
+                    prop_oneof![
+                        "[abcAB ]{0,6}",
+                        "[aéÉΣσς ,0-9]{0,6}",
+                        prop::sample::select(vec![
+                            "Charge it",
+                            "xcharg",
+                            "a,ÉCHARGE",
+                            "cache",
+                            "c4che!",
+                            "ABc",
+                            "ΣΑΣ",
+                            "zÉ",
+                        ])
+                        .prop_map(str::to_owned),
+                    ],
+                ),
+                prop::option::weighted(0.85, prop::sample::select(PATTERNS)),
+                prop::option::weighted(0.85, prop::sample::select(FLAGS)),
+            )
+                .prop_map(|(value, pattern, flags)| Row {
+                    value,
+                    pattern,
+                    flags,
+                })
+        }
+
+        /// The argument list of one generated call. The first row's pattern
+        /// and flags double as the literal ones.
+        fn call(shape: u8, rows: &[Row]) -> String {
+            let first = &rows[0];
+            match shape {
+                0 => format!("v, {}", literal(first.pattern)),
+                1 => format!("v, {}, {}", literal(first.pattern), literal(first.flags)),
+                2 => "v, p".to_owned(),
+                3 => "v, p, f".to_owned(),
+                4 => format!("{}, p, f", literal(first.value.as_deref())),
+                _ => format!("v, {}, f", literal(first.pattern)),
+            }
+        }
+
+        fn statement(type_name: &str, shape: u8, filter: bool, rows: &[Row]) -> String {
+            let values: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    format!(
+                        "({}, {}, {})",
+                        literal(row.value.as_deref()),
+                        literal(row.pattern),
+                        literal(row.flags)
+                    )
+                })
+                .collect();
+            let table = format!(
+                "(SELECT arrow_cast(column1, '{type_name}') AS v, \
+                 arrow_cast(column2, '{type_name}') AS p, \
+                 arrow_cast(column3, '{type_name}') AS f \
+                 FROM (VALUES {})) AS t",
+                values.join(", ")
+            );
+            let call = call(shape, rows);
+            if filter {
+                format!("SELECT count(*) AS c FROM {table} WHERE regexp_like({call})")
+            } else {
+                format!("SELECT regexp_like({call}) AS m FROM {table}")
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1024))]
+
+            /// Answers and error presence match the built-in on generated
+            /// bodies, patterns and flags, NULLs in each, for every argument
+            /// shape and each string type.
+            #[test]
+            fn differential(
+                rows in prop::collection::vec(row(), 1..6),
+                type_name in prop::sample::select(TYPES),
+                shape in 0u8..6,
+                filter in prop::bool::ANY,
+            ) {
+                let sql = statement(type_name, shape, filter, &rows);
+                let ours_ctx = ravel_ctx();
+                let theirs_ctx = builtin_ctx(&ours_ctx);
+                let (ours, theirs) = runtime().block_on(async {
+                    (run(&ours_ctx, &sql).await, run(&theirs_ctx, &sql).await)
+                });
+                prop_assert_eq!(ours, theirs, "{}", sql);
+            }
+        }
+
+        /// The same pattern with and without `i` in one statement: a cache
+        /// keyed on the pattern alone answers both calls alike.
+        #[test]
+        fn flags_are_part_of_the_cache_key() {
+            let ours_ctx = ravel_ctx();
+            let theirs_ctx = builtin_ctx(&ours_ctx);
+            let sql = "SELECT regexp_like(v, 'a[bc]') AS s, regexp_like(v, 'a[bc]', 'i') AS i \
+                       FROM (SELECT column1 AS v FROM (VALUES ('ABC'), ('abc'), ('xyz'))) AS t";
+            let (ours, theirs) = runtime()
+                .block_on(async { (run(&ours_ctx, sql).await, run(&theirs_ctx, sql).await) });
+            let ours = ours.expect("runs");
+            assert_eq!(Some(ours.clone()), theirs);
+            assert!(ours.contains("| false | true  |"), "{ours}");
+            assert_eq!(counts(&ours_ctx).0, 2);
+        }
+
+        fn many_batches(ctx: &SessionContext, batches: usize, patterns: &[&str]) {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("body", DataType::Utf8View, true),
+                Field::new("pat", DataType::Utf8View, true),
+            ]));
+            let parts: Vec<RecordBatch> = (0..batches)
+                .map(|i| {
+                    let body: ArrayRef = Arc::new(StringViewArray::from(vec![
+                        Some(format!("a,Charge {i}")),
+                        Some(format!("discharge{i}")),
+                        None,
+                    ]));
+                    let pat: ArrayRef = Arc::new(StringViewArray::from(vec![
+                        Some(patterns[i % patterns.len()]),
+                        Some(patterns[(i + 1) % patterns.len()]),
+                        Some(patterns[0]),
+                    ]));
+                    RecordBatch::try_new(Arc::clone(&schema), vec![body, pat])
+                        .expect("batch builds")
+                })
+                .collect();
+            let table = MemTable::try_new(schema, vec![parts]).expect("table builds");
+            ctx.register_table("many", Arc::new(table))
+                .expect("table registers");
+        }
+
+        /// Q16's predicate over a scan of 1,200 batches compiles its pattern
+        /// once. The built-in compiles once per batch.
+        #[test]
+        fn scalar_pattern_compiles_once_across_1000_batches() {
+            let ctx = ravel_ctx();
+            many_batches(&ctx, 1_200, &["x"]);
+            let sql =
+                format!("SELECT count(*) AS c FROM many WHERE regexp_like(body, '{Q16}', 'i')");
+            let out = runtime().block_on(run(&ctx, &sql)).expect("runs");
+            assert!(out.contains("| 1200 |"), "{out}");
+            let (compiles, invocations) = counts(&ctx);
+            assert!(invocations >= 1_000, "{invocations} invocations");
+            assert_eq!(compiles, 1);
+        }
+
+        /// A per-row pattern compiles once per distinct (pattern, flags).
+        #[test]
+        fn per_row_patterns_compile_once_each() {
+            let ctx = ravel_ctx();
+            many_batches(&ctx, 1_200, &["charg", "(?i)CHARG", r"\d+$"]);
+            let theirs_ctx = builtin_ctx(&ctx);
+            many_batches(&theirs_ctx, 1_200, &["charg", "(?i)CHARG", r"\d+$"]);
+            for sql in [
+                "SELECT count(*) AS c FROM many WHERE regexp_like(body, pat)",
+                "SELECT count(*) AS c FROM many WHERE regexp_like(body, pat, 'i')",
+            ] {
+                let (ours, theirs) = runtime()
+                    .block_on(async { (run(&ctx, sql).await, run(&theirs_ctx, sql).await) });
+                assert!(ours.is_some(), "{sql}");
+                assert_eq!(ours, theirs, "{sql}");
+            }
+            let (compiles, invocations) = counts(&ctx);
+            assert!(invocations >= 2_000, "{invocations} invocations");
+            assert_eq!(compiles, 6);
+        }
+
+        /// A literal pattern the built-in's rewrite lowers to `LIKE` still
+        /// lowers, so the logs reader keeps its `LIKE` pushdown, and the UDF
+        /// is never invoked for it.
+        #[test]
+        fn lowerable_literal_patterns_still_lower() {
+            let ctx = ravel_ctx();
+            let sql = "EXPLAIN SELECT count(*) FROM (SELECT column1 AS v FROM (VALUES ('xabc'))) AS t \
+                       WHERE regexp_like(v, 'abc')";
+            let plan = runtime().block_on(run(&ctx, sql)).expect("explains");
+            assert!(plan.contains("LIKE"), "{plan}");
+            assert!(!plan.contains("regexp_like"), "{plan}");
+            let invalid = "SELECT regexp_like(v, '(') FROM (SELECT column1 AS v FROM (VALUES ('a'))) AS t \
+                           WHERE false";
+            assert_eq!(runtime().block_on(run(&ctx, invalid)), None);
         }
     }
 }
