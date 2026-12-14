@@ -447,6 +447,13 @@ for r in (1, 2, 3):
                 if opts.get("notail") == tag:
                     line["s3GetWireBytes"] -= tail
                     del line["planTailSectionWireBytes"]
+                # badtail=TAG badval=JSON, badresolve=TAG badval=JSON: that
+                # key on TAG's cold try in round 1 holds the JSON value.
+                if r == 1 and k == 0:
+                    for opt, key in (("badtail", "planTailSectionWireBytes"),
+                                     ("badresolve", "resolveS3GetWireBytes")):
+                        if opts.get(opt) == tag:
+                            line[key] = json.loads(opts["badval"])
                 stats.append(line)
     json.dump({"system": "Ravel", "dataset": "otel_logs_1b", "load_time": 6000,
                "data_size": 50000000000, "result": result, "query_tags": tags},
@@ -548,6 +555,14 @@ judge_case "judge reports the not-computable ratio as missing, not 0" 1 '^MISSIN
 # left out of the leak check; it counts 0 tail-section bytes.
 judge_case "judge leak-checks a stats line with no tail-section key as 0 tail bytes" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 notail=Q07
 judge_case "judge reads a stats line with no tail-section key without an error" 0 '^PASS +hot_cache_leaks +0 ' notail=Q07
+# Catches: a stats-line validation that checks resolveS3GetWireBytes but not
+# planTailSectionWireBytes. A negative tail figure then inflates the line's
+# data bytes, and a non-integer one is summed as a float or crashes the judge.
+BADKEYS_LINE='^ERROR +round 1 stats line [0-9]+: s3GetRequests, s3GetWireBytes, resolveS3GetWireBytes and planTailSectionWireBytes must be non-negative integers$'
+judge_case "judge refuses a stats line whose resolveS3GetWireBytes is negative" 1 "$BADKEYS_LINE" badresolve=Q07 badval=-1
+judge_case "judge refuses a stats line whose planTailSectionWireBytes is negative" 1 "$BADKEYS_LINE" badtail=Q07 badval=-1
+judge_case "judge refuses a stats line whose planTailSectionWireBytes is not an integer" 1 "$BADKEYS_LINE" badtail=Q07 'badval=1.5'
+judge_case "judge refuses a stats line whose planTailSectionWireBytes is a string" 1 "$BADKEYS_LINE" badtail=Q07 'badval="300000"'
 # Catches: an answered common-set statement with no S3 figures left out of the
 # GET sum silently, or timed-out statements (which write no stats line)
 # counted as missing.

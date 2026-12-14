@@ -31,10 +31,12 @@ fi
   printf '%s=%s\n' "$(cat "$state/token")" "$RAVEL_SB_TENANT" >"$state/tenant-tokens"
 ) || sb_die "cannot write $state/tenant-tokens"
 
+# The read cache admits data-object tail sections only, never BLOCKS bytes or
+# whole objects, and no decoded block is cached (ADR-5087, ADR-4991 decision 3).
 flags=(--store s3 --tenant-hash-unkeyed --shards "$RAVEL_SB_SHARDS"
   --tenant-token-file "$state/tenant-tokens"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
-  --cache-max-bytes 0 --decoded-cache-max-bytes 0)
+  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0)
 extra=()
 if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
   read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
