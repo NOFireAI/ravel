@@ -84,16 +84,14 @@ git fetch "${remote}" main --quiet || {
     exit 2
 }
 
-pr_branch() {
-    gh pr view "$1" --repo "${repo}" --json headRefName --jq .headRefName 2>/dev/null
-}
-
 # A pull request's diff, as a patch-id. Empty output means it could not be
 # computed, which the caller must not read as "no match".
+#
+# The head comes from refs/pull/<n>/head, which GitHub serves for every pull
+# request. The head branch name would not do: a fork pull request's branch is
+# not under refs/heads on this remote.
 patch_id_of() {
-    _br="$(pr_branch "$1")" || return 1
-    [ -n "${_br}" ] || return 1
-    git fetch "${remote}" "refs/heads/${_br}:refs/remotes/${remote}/_dupchk_$1" \
+    git fetch "${remote}" "refs/pull/$1/head:refs/remotes/${remote}/_dupchk_$1" \
         --quiet --force 2>/dev/null || return 1
     _base="$(git merge-base "${remote}/main" "${remote}/_dupchk_$1" 2>/dev/null)" || return 1
     git diff "${_base}" "${remote}/_dupchk_$1" 2>/dev/null | git patch-id --stable | cut -d' ' -f1
@@ -188,15 +186,14 @@ for other in ${others}; do
         continue
     fi
     # An empty other_id means the diff could not be COMPUTED, not that it did
-    # not match: a fork PR's head is not under refs/heads on this remote, and a
-    # merged PR's branch may be gone. Staying quiet would downgrade a true
-    # duplicate from the blocker signal to the advisory one with nothing to say
-    # why, which is the same could-not-ask/asked-and-got-nothing collapse the
-    # mine_id path above refuses to make.
+    # not match: the fetch of its head failed. Staying quiet would downgrade a
+    # true duplicate from the blocker signal to the advisory one with nothing to
+    # say why, which is the same could-not-ask/asked-and-got-nothing collapse
+    # the mine_id path above refuses to make.
     if [ -z "${other_id}" ]; then
-        echo "check-duplicate-work: NOTE: could not resolve #${other}'s diff (a fork" >&2
-        echo "    PR's head, or a deleted branch), so it was compared on file paths" >&2
-        echo "    only. A true duplicate would read as OVERLAP here, not IDENTICAL." >&2
+        echo "check-duplicate-work: NOTE: could not resolve #${other}'s diff (its" >&2
+        echo "    refs/pull head could not be fetched), so it was compared on file" >&2
+        echo "    paths only. A true duplicate would read as OVERLAP here, not IDENTICAL." >&2
     fi
     # Temp files rather than process substitution: this runs under /bin/sh,
     # where `<(...)` is a syntax error rather than a portability nicety.
