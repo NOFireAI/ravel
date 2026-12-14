@@ -543,7 +543,7 @@ mod topk_threshold_tests {
         assert!(!floor.excludes(T, T - 1), "inverted bounds prove nothing");
         assert!(
             !floor.excludes(i64::MAX, i64::MIN),
-            "a block with no rows keeps the writer's inverted seed bounds"
+            "inverted bounds at the extremes prove nothing"
         );
     }
 
@@ -726,7 +726,10 @@ mod tests {
             trace_id: None,
             span_id: None,
             flags: 0,
-            attrs: Vec::new(),
+            attrs: vec![(
+                "service.name".to_string(),
+                AttrValue::Str(format!("svc{stream}")),
+            )],
         }
     }
 
@@ -922,7 +925,11 @@ mod tests {
             TenantHash(TENANT),
             fetcher,
             PhaseAccounting::pooled_over(&accounting),
-        );
+        )
+        .with_declared_columns(vec![crate::DeclaredColumn::new(
+            "service.name",
+            crate::DeclaredType::Str,
+        )]);
         let ctx = session(provider, route.partitions(), skip);
         let sql = sql.replace("{where}", route.predicate());
         let plan = ctx
@@ -1051,6 +1058,34 @@ mod tests {
             "{sql}"
         );
         assert!(!run.explain.contains("topk_threshold"), "{}", run.explain);
+    }
+
+    /// The searchbench Q73 shape: a service equality, a `ts` window, four
+    /// projected columns and `ORDER BY ts DESC LIMIT k`, with the TopK's
+    /// default `NULLS FIRST`. The window holds every fixture row, so the skip
+    /// is the acceptance fixture's; with `ts` the only key, the fourth row is
+    /// either row at offset 13.
+    #[tokio::test]
+    async fn q73_shape_confirms_descending_and_skips() {
+        let segments = tied_segments();
+        let sql = "SELECT ts, \"service.name\", severity_text, body FROM logs \
+                   WHERE \"service.name\" = 'svc0' \
+                   AND ts BETWEEN TIMESTAMP '2023-11-14 22:13:20' AND TIMESTAMP '2023-11-14 22:13:21' \
+                   ORDER BY ts DESC LIMIT 4";
+        let run = same_rows(&segments, sql, Route::Fast).await;
+        assert_bodies_in_order(&run.rows, &["b16", "b15", "b14"]);
+        assert!(run.rows.contains("22:13:20.000000013 |"), "{}", run.rows);
+        assert!(
+            run.explain.contains("topk_threshold=ts DESC"),
+            "{}",
+            run.explain
+        );
+        assert_eq!(
+            (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
+            (1, 1, 2),
+            "{}",
+            run.explain
+        );
     }
 
     /// Three segments of two streams, six records per stream, `ts` offset

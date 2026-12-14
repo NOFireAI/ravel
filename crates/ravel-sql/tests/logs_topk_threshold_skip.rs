@@ -817,20 +817,19 @@ async fn striped_row_groups_match() {
 #[tokio::test]
 async fn unservable_ts_filters_keep_snapshot_order_and_prefetch() {
     let snapshot_order: Vec<String> = (0..SEGMENTS).map(|s| format!("logs/seg{s}.rlog")).collect();
-    for sql in ["SELECT ts, body FROM logs ORDER BY ts ASC NULLS FIRST LIMIT 10"] {
-        let (oracle, run) = oracle_and_skipping(sql, Setup::new()).await;
-        assert_eq!(oracle.first_gets, snapshot_order, "{sql}: the oracle");
-        assert_eq!(run.first_gets, snapshot_order, "{sql}: the visit order");
-        let share = oracle.scan_metric("prefetch_share");
-        assert!(share >= 2, "{sql}: the oracle prefetches, share {share}");
-        assert_eq!(run.scan_metric("prefetch_share"), share, "{sql}: prefetch");
-        assert!(!run.explain.contains("topk_threshold=ts"), "{sql}");
-        assert_eq!(
-            (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
-            (0, 0, TOTAL_BLOCKS),
-            "{sql}"
-        );
-    }
+    let sql = "SELECT ts, body FROM logs ORDER BY ts ASC NULLS FIRST LIMIT 10";
+    let (oracle, run) = oracle_and_skipping(sql, Setup::new()).await;
+    assert_eq!(oracle.first_gets, snapshot_order, "{sql}: the oracle");
+    assert_eq!(run.first_gets, snapshot_order, "{sql}: the visit order");
+    let share = oracle.scan_metric("prefetch_share");
+    assert!(share >= 2, "{sql}: the oracle prefetches, share {share}");
+    assert_eq!(run.scan_metric("prefetch_share"), share, "{sql}: prefetch");
+    assert!(!run.explain.contains("topk_threshold=ts"), "{sql}");
+    assert_eq!(
+        (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
+        (0, 0, TOTAL_BLOCKS),
+        "{sql}"
+    );
 
     let run = same_rows(
         "SELECT ts, body FROM logs ORDER BY ts LIMIT 10",
