@@ -747,7 +747,10 @@ pub enum CacheAdmission {
     /// the footer, the directories (FIELD_DIR, PAGE_DIR, SKIP_IDX,
     /// STREAM_DIR), BLOOM, POSTINGS and KEY_IDX. A BLOCKS range, a
     /// whole-object read, the per-block entries cut from one, and a combined
-    /// read that spans BLOCKS bytes are fetched without being admitted.
+    /// read that spans BLOCKS bytes are fetched without being admitted. A
+    /// read other than one whole section is admitted only when its range
+    /// shares no byte with BLOCKS as the parsed footer locates it, so a
+    /// suffix probe that reaches into BLOCKS is not admitted.
     Tail,
 }
 

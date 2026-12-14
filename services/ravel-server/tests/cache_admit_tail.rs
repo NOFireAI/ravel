@@ -6,15 +6,17 @@
 //!
 //! The fixture: six RLOG objects of sixteen blocks in four row groups, more
 //! objects than the two SQL partitions, every object above the plan's
-//! whole-object bound. The cache has a disk tier, whose file names carry every
+//! whole-object bound. A short-tail object's suffix probe reaches into
+//! BLOCKS; a long-tail object's BLOOM outgrows the probe, so its probe lies
+//! after BLOCKS. The cache has a disk tier, whose file names carry every
 //! admitted key's offset and length, so the test can list what was admitted.
 //!
 //! A `has_word` statement plans each object from its tail sections and scans
 //! BLOCKS ranges; an equality on the undeclared `zone` attribute makes the
 //! plan read BLOCKS bytes itself. Each runs twice. Under `tail` the second
-//! `has_word` run is served its tail extents from the cache and still fetches
-//! every BLOCKS byte, and the second equality run fetches every plan BLOCKS
-//! byte again.
+//! `has_word` run is served its long-tail objects' tail extents from the cache,
+//! fetches each short-tail object's probe again and still fetches every BLOCKS
+//! byte, and the second equality run fetches every plan BLOCKS byte again.
 
 #![cfg(feature = "sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -91,8 +93,8 @@ fn filler(seed: u64, words: usize) -> String {
 /// Filler words per row of an object whose tail sections are shorter than
 /// its suffix probe, so the probe reaches into BLOCKS.
 const SHORT_TAIL_WORDS: usize = 12;
-/// Filler words per row of an object whose BLOOM alone outgrows its suffix
-/// probe, so the probe lies after BLOCKS.
+/// Filler words per row of an object whose tail sections outgrow its suffix
+/// probe, so the probe lies after BLOCKS (each test asserts it).
 const LONG_TAIL_WORDS: usize = 120;
 
 /// Row `i` of block `b` of object `n`, `words` filler words long: `timeout`
@@ -389,7 +391,10 @@ fn assert_no_key_reaches_blocks(cache_dir: &Path, objects: &BTreeMap<[u8; 32], P
         let own: Vec<&([u8; 32], u64, u64)> = keys.iter().filter(|(h, _, _)| h == hash).collect();
         let (start, end) = object.probe();
         if !object.reaches_blocks(start, end - start) {
-            assert!(!own.is_empty(), "a long-tail object has tail extents admitted");
+            assert!(
+                !own.is_empty(),
+                "a long-tail object has tail extents admitted"
+            );
         }
         for (_, offset, len) in own {
             assert!(

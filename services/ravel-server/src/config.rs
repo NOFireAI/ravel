@@ -3920,12 +3920,14 @@ pub struct CacheArgs {
     /// later statement cannot be served those reads from the cache. Lookups
     /// are unchanged: a resident extent is served and a missing one is
     /// fetched.
-    /// The suffix probe is admitted whole, so on an object whose tail is
-    /// shorter than the probe the probe's cache entry also holds the last
-    /// BLOCKS bytes its window reaches. RLOG reads only; the samples and
-    /// spans fetchers admit as under `all`. `tail` is refused at startup with
-    /// `--cache-max-bytes 0` or `--disable-cache`, which leave no cache to
-    /// admit into. Read at startup only.
+    /// A read other than one whole section is admitted only when its byte
+    /// range shares no byte with BLOCKS as the object's parsed footer locates
+    /// it, so each statement that probes an object whose tail is shorter
+    /// than the probe fetches that probe again.
+    /// The startup warm-up reads no logs part whole under `tail`. RLOG reads
+    /// only; the samples and spans fetchers admit as under `all`. `tail` is
+    /// refused at startup with `--cache-max-bytes 0` or `--disable-cache`,
+    /// which leave no cache to admit into. Read at startup only.
     #[arg(long, value_enum, value_name = "SCOPE", default_value_t = CacheAdmitArg::All)]
     pub cache_admit: CacheAdmitArg,
 

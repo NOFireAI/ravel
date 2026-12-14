@@ -4246,8 +4246,7 @@ mod tests {
             let store = Arc::new(RecordsGets::new(memory, Duration::from_secs(5)));
             let dyn_store: Arc<dyn ObjectStoreBackend> = store.clone();
             let (parts, _) =
-                most_recent_parts(&catalog_for(dyn_store.clone()), tenant, Signal::Logs, now)
-                    .await;
+                most_recent_parts(&catalog_for(dyn_store.clone()), tenant, Signal::Logs, now).await;
             assert_eq!(parts.len(), 2);
             let engine = EngineConfig {
                 logs_cache_admission: admission,

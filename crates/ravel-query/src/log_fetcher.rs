@@ -1256,7 +1256,8 @@ impl LogSegmentFetcher {
     /// fetcher's whole-object funnel and on its block-range path. Under
     /// [`CacheAdmission::Tail`] a whole-object read, a BLOCKS range and a
     /// combined read spanning BLOCKS bytes are looked up but never admitted;
-    /// the probe, footer and every other section still are. Inert without a
+    /// the footer and every other section still are, and the suffix probe is
+    /// when the footer shows it shares no byte with BLOCKS. Inert without a
     /// cache.
     #[must_use]
     pub fn with_cache_admission(mut self, admission: CacheAdmission) -> Self {
