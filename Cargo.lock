@@ -5036,6 +5036,8 @@ dependencies = [
  "ravel-memory",
  "ravel-proto",
  "ravel-types",
+ "regex",
+ "regex-syntax",
  "stats_alloc",
  "thiserror",
  "tracing",
