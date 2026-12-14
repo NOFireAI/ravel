@@ -335,6 +335,27 @@ impl LateCommitFenceArg {
     }
 }
 
+/// The `--cache-admit` values (ADR-5087 decision 1), the CLI-facing mirror of
+/// [`ravel_query::CacheAdmission`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CacheAdmitArg {
+    /// Admit every read the logs fetcher routes through the cache.
+    #[default]
+    All,
+    /// Admit only extents outside a log data object's BLOCKS section.
+    Tail,
+}
+
+impl CacheAdmitArg {
+    /// The engine-level admission scope this flag value selects.
+    pub fn admission(self) -> ravel_query::CacheAdmission {
+        match self {
+            CacheAdmitArg::All => ravel_query::CacheAdmission::All,
+            CacheAdmitArg::Tail => ravel_query::CacheAdmission::Tail,
+        }
+    }
+}
+
 /// The `--logs-fetch-policy` values (ADR-0996 decision 2). The CLI-facing
 /// mirror of [`ravel_query::LogsFetchPolicy`], which lives in a crate that does
 /// not depend on clap. The spellings clap derives from these variant names are
@@ -3889,6 +3910,25 @@ pub struct CacheArgs {
     )]
     pub cache_bulk_share: f64,
 
+    /// Which reads of a log data object the query read cache admits: `all` (the default) or `tail`, which admits only extents outside the BLOCKS section and never a BLOCKS range or a whole-object read.
+    ///
+    /// Under `tail` (ADR-5087 decision 1) the cache admits the suffix probe,
+    /// the footer and trailer, FIELD_DIR, PAGE_DIR, SKIP_IDX, STREAM_DIR,
+    /// BLOOM, POSTINGS and KEY_IDX. It does not admit a BLOCKS range, a
+    /// whole-object read, the per-block entries a whole-object read would
+    /// otherwise admit, or a combined read that spans BLOCKS bytes, so a
+    /// later statement cannot be served those reads from the cache. Lookups
+    /// are unchanged: a resident extent is served and a missing one is
+    /// fetched.
+    /// The suffix probe is admitted whole, so on an object whose tail is
+    /// shorter than the probe the probe's cache entry also holds the last
+    /// BLOCKS bytes its window reaches. RLOG reads only; the samples and
+    /// spans fetchers admit as under `all`. `tail` is refused at startup with
+    /// `--cache-max-bytes 0` or `--disable-cache`, which leave no cache to
+    /// admit into. Read at startup only.
+    #[arg(long, value_enum, value_name = "SCOPE", default_value_t = CacheAdmitArg::All)]
+    pub cache_admit: CacheAdmitArg,
+
     /// Read bytes, a positive count, at or above which a filtered `logs` statement sent as SQL text reads as a bulk scan from its next execution, unless it is a KEY_IDX key lookup; raised to `--cache-max-bytes` when that is larger; default unset, which leaves only the predicate-free rule `--cache-bulk-share` describes.
     ///
     /// Set, a statement is also a bulk scan (ADR-3072's size trigger
@@ -5149,6 +5189,11 @@ pub struct QueryBudgets {
     /// `EngineConfig::logs_max_fetch_run_bytes` and from there
     /// `LogSegmentFetcher::with_max_fetch_run_bytes`.
     pub logs_max_fetch_run_bytes: u64,
+    /// Which log-object reads the query read cache admits, from
+    /// `--cache-admit` (ADR-5087 decision 1). Reaches
+    /// `EngineConfig::logs_cache_admission` and from there
+    /// `LogSegmentFetcher::with_cache_admission`.
+    pub cache_admission: ravel_query::CacheAdmission,
     /// The column-statistics cache ceiling,
     /// [`ResolvedPerformanceDefaults::column_stats_cache_max_bytes`]
     /// (ADR-1413 decision 5). Reaches
@@ -5240,6 +5285,7 @@ impl Default for QueryBudgets {
             logs_fetch_policy_source: LOGS_FETCH_POLICY_SOURCE_DEFAULT,
             store_cost_profile: StoreCostProfile::reference(),
             logs_max_fetch_run_bytes: ravel_query::DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
+            cache_admission: ravel_query::CacheAdmission::All,
             column_stats_cache_max_bytes: ravel_catalog::DEFAULT_COLUMN_STATS_CACHE_MAX_BYTES,
             record_cache_max_bytes_per_tenant: None,
             record_cache_max_bytes: None,
@@ -5346,6 +5392,7 @@ impl QueryBudgets {
             logs_projection_break_even_bytes: resolved.projection_break_even_bytes,
             logs_fetch_policy: self.logs_fetch_policy,
             logs_max_fetch_run_bytes: self.logs_max_fetch_run_bytes,
+            logs_cache_admission: self.cache_admission,
             ..base
         };
         config.validate()?;
@@ -9324,6 +9371,7 @@ impl Cli {
             logs_fetch_policy_source,
             store_cost_profile: self.resolve_store_cost_profile()?,
             logs_max_fetch_run_bytes: self.query.logs_max_fetch_run_bytes,
+            cache_admission: self.cache.cache_admit.admission(),
             column_stats_cache_max_bytes: resolved.column_stats_cache_max_bytes,
             record_cache_max_bytes_per_tenant: self.cache.catalog_record_cache_max_bytes_per_tenant,
             record_cache_max_bytes: resolved.record_cache_max_bytes,
@@ -10450,6 +10498,25 @@ impl Cli {
             );
         }
 
+        // ADR-5087 decision 1: a tail-only scope over a cache that does not
+        // exist caches nothing, which is not what the operator asked for.
+        if self.cache.cache_admit == CacheAdmitArg::Tail {
+            if self.cache.disable_cache {
+                anyhow::bail!(
+                    "--cache-admit tail was set with --disable-cache: with the read cache off \
+                     there is nothing to admit tail sections into. Drop --disable-cache and \
+                     set a positive --cache-max-bytes, or drop --cache-admit tail."
+                );
+            }
+            if self.cache.cache_max_bytes == Some(0) {
+                anyhow::bail!(
+                    "--cache-admit tail was set with --cache-max-bytes 0: a zero-byte read \
+                     cache is no cache, so there is nothing to admit tail sections into. Set a \
+                     positive --cache-max-bytes, or drop --cache-admit tail."
+                );
+            }
+        }
+
         // ADR-3513, process-wide budget amendment: the process budget applies
         // only where something reads the record caches, and never beside
         // --disable-cache, which holds them at the flat floor.
@@ -11218,6 +11285,17 @@ impl Cli {
                 None
             },
         })
+    }
+
+    /// Logs the `--cache-admit` scope (ADR-5087 decision 1) at INFO, after
+    /// [`ResolvedPerformanceDefaults::emit`] has logged the cache sizes, so the
+    /// read cache's settings read together at startup.
+    pub fn emit_cache_admission(&self) {
+        tracing::info!(
+            setting = "cache_admit",
+            value = self.cache.cache_admit.admission().name(),
+            "read cache admission scope resolved"
+        );
     }
 
     /// The six performance settings this process will run with, resolved
@@ -12899,6 +12977,70 @@ mod tests {
         cli(&["--disable-cache"])
             .validate()
             .expect("--disable-cache alone validates");
+    }
+
+    /// ADR-5087 decision 1: `--cache-admit tail` with a zero-byte read cache
+    /// or with the cache off is refused at startup, naming both flags; the
+    /// default `all` with either still starts, and `tail` with a sized cache
+    /// starts and reaches the engine config.
+    #[test]
+    fn cache_admit_tail_with_zero_bytes_is_refused() {
+        let err = cli(&["--cache-admit", "tail", "--cache-max-bytes", "0"])
+            .validate()
+            .expect_err("tail with a zero-byte cache must refuse startup");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("--cache-admit tail was set with --cache-max-bytes 0"),
+            "names both flags: {message}"
+        );
+        let err = cli(&["--cache-admit", "tail", "--disable-cache"])
+            .validate()
+            .expect_err("tail with the cache off must refuse startup");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("--cache-admit tail was set with --disable-cache"),
+            "names both flags: {message}"
+        );
+
+        cli(&["--cache-max-bytes", "0"])
+            .validate()
+            .expect("the default scope with a zero-byte cache validates");
+        cli(&["--cache-admit", "all", "--disable-cache"])
+            .validate()
+            .expect("all with the cache off validates");
+        let tail = cli(&["--cache-admit", "tail", "--cache-max-bytes", "1048576"]);
+        tail.validate().expect("tail with a sized cache validates");
+        assert_eq!(
+            engine_from(&tail).logs_cache_admission,
+            ravel_query::CacheAdmission::Tail
+        );
+        assert_eq!(
+            engine_from(&cli(&[])).logs_cache_admission,
+            ravel_query::CacheAdmission::All,
+            "unset, the scope is all"
+        );
+    }
+
+    /// The startup line `main` emits for `--cache-admit` names the setting
+    /// and the resolved scope.
+    #[test]
+    fn cache_admit_startup_line_names_the_resolved_scope() {
+        for (argv, value) in [(&["--cache-admit", "tail"][..], "tail"), (&[][..], "all")] {
+            let (captured, guard) = capture_events(tracing::Level::INFO);
+            cli(argv).emit_cache_admission();
+            drop(guard);
+            let lines = captured.lock();
+            let matching: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("setting=\"cache_admit\""))
+                .collect();
+            assert_eq!(matching.len(), 1, "exactly one line: {lines:?}");
+            assert!(
+                matching[0].contains(&format!("value=\"{value}\"")),
+                "{argv:?}: {}",
+                matching[0]
+            );
+        }
     }
 
     /// Startup refuses the budget in `--mode gateway`, which reads no record
