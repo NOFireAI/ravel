@@ -281,6 +281,40 @@ want_sha="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
 check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
 "$ADAPTER/stop"
+# ADR-5087 decision 2: the read cache holds tail sections only. tail_cache_argv
+# FILE passes when the argv in FILE (one argument per line) sets each cache
+# flag once: --cache-admit tail, a positive --cache-max-bytes (the server
+# refuses tail with a zero cache) and --decoded-cache-max-bytes 0, with no
+# --disable-cache.
+tail_cache_argv() {
+  awk '
+    prev == "--cache-max-bytes" { cmb = $0; ncmb++ }
+    prev == "--cache-admit" { adm = $0; nadm++ }
+    prev == "--decoded-cache-max-bytes" { dec = $0; ndec++ }
+    $0 == "--disable-cache" { dis++ }
+    { prev = $0 }
+    END {
+      exit !(ncmb == 1 && nadm == 1 && ndec == 1 && dis == 0 \
+        && cmb ~ /^[0-9]+$/ && cmb !~ /^0+$/ && adm == "tail" && dec == "0")
+    }' "$1"
+}
+printf -- '--cache-max-bytes\n0\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-off"
+check "start cache flags: the check refuses caches off" eval '! tail_cache_argv "$TMP/argv-off"'
+printf -- '--cache-max-bytes\n0\n--cache-admit\ntail\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-zero"
+check "start cache flags: the check refuses tail with --cache-max-bytes 0" eval '! tail_cache_argv "$TMP/argv-zero"'
+printf -- '--cache-max-bytes\n1073741824\n--cache-admit\nall\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-all"
+check "start cache flags: the check refuses --cache-admit all" eval '! tail_cache_argv "$TMP/argv-all"'
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s"\nexec sleep 30\n' "$TMP/argv-start" >"$TMP/srvbin/argv-server"
+chmod +x "$TMP/srvbin/argv-server"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
+check "start: passes --cache-admit tail, a non-zero --cache-max-bytes and --decoded-cache-max-bytes 0" \
+  tail_cache_argv "$TMP/argv-start"
+check "start: stamps --cache-admit tail in the flag list" grep -q 'cache-admit\\ tail' "$STATE/stamps.log"
+"$ADAPTER/stop"
 # An executable it cannot read passes start's -x check and fails only the hash.
 # Root reads any file, so the case needs an unprivileged user (CI's runner).
 if [ "$(id -u)" != 0 ]; then
