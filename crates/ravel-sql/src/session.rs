@@ -3076,15 +3076,27 @@ mod tests {
             (ours.compile_count(), ours.invocation_count())
         }
 
-        /// The statement's rows as a table, or `None` when it fails to plan or
-        /// to run.
-        async fn run(ctx: &SessionContext, sql: &str) -> Option<String> {
-            let batches = ctx.sql(sql).await.ok()?.collect().await.ok()?;
-            Some(
-                pretty_format_batches(&batches)
-                    .expect("formats")
-                    .to_string(),
-            )
+        /// The stage a statement failed at.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Failure {
+            /// Parsing or logical planning (`SessionContext::sql`).
+            Sql,
+            /// Optimization and physical planning, where the simplifier runs.
+            Plan,
+            /// Execution, where the function is invoked per batch.
+            Run,
+        }
+
+        /// The statement's rows as a table, or the stage it failed at.
+        async fn run(ctx: &SessionContext, sql: &str) -> Result<String, Failure> {
+            let df = ctx.sql(sql).await.map_err(|_| Failure::Sql)?;
+            let plan = df.create_physical_plan().await.map_err(|_| Failure::Plan)?;
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .map_err(|_| Failure::Run)?;
+            Ok(pretty_format_batches(&batches)
+                .expect("formats")
+                .to_string())
         }
 
         fn runtime() -> &'static tokio::runtime::Runtime {
@@ -3165,7 +3177,8 @@ mod tests {
                 2 => "v, p".to_owned(),
                 3 => "v, p, f".to_owned(),
                 4 => format!("{}, p, f", literal(first.value.as_deref())),
-                _ => format!("v, {}, f", literal(first.pattern)),
+                5 => format!("v, {}, f", literal(first.pattern)),
+                _ => format!("v, p, {}", literal(first.flags)),
             }
         }
 
@@ -3199,9 +3212,10 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
 
-            /// Answers and error presence match the built-in on generated
-            /// bodies, patterns and flags, NULLs in each, for every argument
-            /// shape, in a projection and in a filter, and each string type.
+            /// Answers, and the stage an error surfaces at (planning or
+            /// execution), match the built-in on generated bodies, patterns
+            /// and flags, NULLs in each, for every argument shape, in a
+            /// projection and in a filter, and each string type.
             #[test]
             fn differential(
                 rows in prop::collection::vec(row(), 1..6),
@@ -3209,7 +3223,7 @@ mod tests {
             ) {
                 let ours_ctx = ravel_ctx();
                 let theirs_ctx = builtin_ctx(&ours_ctx);
-                for shape in 0u8..6 {
+                for shape in 0u8..7 {
                     for filter in [false, true] {
                         let sql = statement(type_name, shape, filter, &rows);
                         let (ours, theirs) = runtime().block_on(async {
@@ -3232,7 +3246,7 @@ mod tests {
             let (ours, theirs) = runtime()
                 .block_on(async { (run(&ours_ctx, sql).await, run(&theirs_ctx, sql).await) });
             let ours = ours.expect("runs");
-            assert_eq!(Some(ours.clone()), theirs);
+            assert_eq!(Ok(ours.clone()), theirs);
             assert!(ours.contains("| false | true  |"), "{ours}");
             assert_eq!(counts(&ours_ctx).0, 2);
         }
@@ -3291,7 +3305,7 @@ mod tests {
             ] {
                 let (ours, theirs) = runtime()
                     .block_on(async { (run(&ctx, sql).await, run(&theirs_ctx, sql).await) });
-                assert!(ours.is_some(), "{sql}");
+                assert!(ours.is_ok(), "{sql}");
                 assert_eq!(ours, theirs, "{sql}");
             }
             let (compiles, invocations) = counts(&ctx);
@@ -3312,7 +3326,31 @@ mod tests {
             assert!(!plan.contains("regexp_like"), "{plan}");
             let invalid = "SELECT regexp_like(v, '(') FROM (SELECT column1 AS v FROM (VALUES ('a'))) AS t \
                            WHERE false";
-            assert_eq!(runtime().block_on(run(&ctx, invalid)), None);
+            assert_eq!(runtime().block_on(run(&ctx, invalid)), Err(Failure::Plan));
+        }
+
+        /// A pattern the regex parser accepts and `Regex::new` rejects (over
+        /// the compiled size limit) fails at execution in both, not at
+        /// planning. The error text differs: the built-in's operator path
+        /// reports its kernel, the function reports the compile error.
+        #[test]
+        fn too_big_pattern_fails_at_execution_in_both() {
+            let ours_ctx = ravel_ctx();
+            let theirs_ctx = builtin_ctx(&ours_ctx);
+            assert!(matches!(
+                regex::Regex::new(r"\w{1000}{1000}"),
+                Err(regex::Error::CompiledTooBig(_))
+            ));
+            for call in [r"v, '\w{1000}{1000}'",r"v, '\w{1000}{1000}', 'i'"] {
+                let sql = format!(
+                    "SELECT regexp_like({call}) AS m \
+                     FROM (SELECT column1 AS v FROM (VALUES ('a'))) AS t"
+                );
+                let (ours, theirs) = runtime()
+                    .block_on(async { (run(&ours_ctx, &sql).await, run(&theirs_ctx, &sql).await) });
+                assert_eq!(ours, Err(Failure::Run), "{sql}");
+                assert_eq!(theirs, Err(Failure::Run), "{sql}");
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 //! `regexp_like(str, regexp[, flags])`, registered in place of DataFusion's
-//! built-in so a pattern is compiled once per session instead of once per
-//! record batch (ADR-5086 decision 1, issue #5095).
+//! built-in so a pattern is compiled once per SQL session instead of once per
+//! record batch, for up to 64 distinct (pattern, flags) keys (ADR-5086
+//! decision 1, issue #5095).
 //!
 //! DataFusion 55.2's built-in, and the `~` / `~*` operators its `simplify`
 //! rewrites a two-argument or `'i'`-flagged call into, compile a scalar pattern
@@ -9,16 +10,23 @@
 //! a cache owned by the UDF instance, keyed by the pattern with its flags
 //! embedded, which is the exact string the built-in compiles
 //! (`tests::flags_are_part_of_the_cache_key`). `build_session_inner`, behind
-//! both session builders, registers one instance per session, and the executor
-//! builds its sessions per statement, so the cache never outlives a statement
-//! (`session::tests::regexp_like_matches_builtin_and_compiles_once`).
+//! both session builders, registers one instance per session, so the cache
+//! lives as long as the session: a statement that rebuilds its session (a
+//! bucket retry) compiles again, and a 65th distinct key clears the cache
+//! (`tests::cache_is_bounded`). Every batch matches through the one cached
+//! `Arc<Regex>`, whose internal search-cache pool is shared across threads, so
+//! the lazy DFA stays warm across batches
+//! (`tests::cached_regex_is_shared_across_batches`).
 //!
 //! Evaluation is a port of the built-in's: the same argument shapes, the same
 //! flag embedding (`(?flags)pattern`), the same refusal of the `g` flag, the
 //! same null handling (a NULL value or pattern gives NULL, a NULL flags
-//! argument means no flags), the same "empty pattern matches everything" rule
-//! and the same error text for a pattern that does not compile. Arguments that
-//! are not `Utf8`, `LargeUtf8` or `Utf8View` are passed to the built-in.
+//! argument means no flags) and the same "empty pattern matches everything"
+//! rule. A pattern that does not compile is an error in both, at the same
+//! point (plan time or run time); the text is the built-in function's, which
+//! differs from the built-in's regex operator path for a pattern the parser
+//! accepts and `Regex::new` rejects, such as one over the size limit. Arguments
+//! that are not `Utf8`, `LargeUtf8` or `Utf8View` are passed to the built-in.
 //!
 //! Planning follows the built-in too: where the built-in's `simplify` rewrites
 //! the call into a regex operator, [`RegexpLikeUdf`] runs DataFusion's
@@ -69,6 +77,10 @@ pub(crate) struct RegexpLikeUdf {
     cache: Mutex<HashMap<String, Arc<Regex>>>,
     compiles: AtomicUsize,
     invocations: AtomicUsize,
+    /// Address of every regex a match ran through, to pin that batches share
+    /// the cached instance.
+    #[cfg(test)]
+    used: Mutex<Vec<usize>>,
 }
 
 impl RegexpLikeUdf {
@@ -78,8 +90,21 @@ impl RegexpLikeUdf {
             cache: Mutex::new(HashMap::new()),
             compiles: AtomicUsize::new(0),
             invocations: AtomicUsize::new(0),
+            #[cfg(test)]
+            used: Mutex::new(Vec::new()),
         }
     }
+
+    #[cfg(test)]
+    fn note_use(&self, re: &Regex) {
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::ptr::from_ref(re).addr());
+    }
+
+    #[cfg(not(test))]
+    fn note_use(&self, _re: &Regex) {}
 
     /// The cached regex for `pattern` (flags already embedded), compiling it on
     /// a miss. A pattern that does not compile returns the compile error's
@@ -108,6 +133,24 @@ impl RegexpLikeUdf {
     #[cfg(test)]
     pub(crate) fn invocation_count(&self) -> usize {
         self.invocations.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn used_addresses(&self) -> Vec<usize> {
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Address of the cached regex for `pattern` (flags embedded).
+    #[cfg(test)]
+    fn cached_address(&self, pattern: &str) -> Option<usize> {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(pattern)
+            .map(|re| Arc::as_ptr(re).addr())
     }
 
     #[cfg(test)]
@@ -291,11 +334,13 @@ impl RegexpLikeUdf {
             return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
         };
         let pattern = full_pattern(pattern, flags);
-        let matched = pattern.is_empty()
-            || self
+        let matched = pattern.is_empty() || {
+            let re = self
                 .compiled(&pattern)
-                .map_err(DataFusionError::Execution)?
-                .is_match(value);
+                .map_err(DataFusionError::Execution)?;
+            self.note_use(&re);
+            re.is_match(value)
+        };
         Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(matched))))
     }
 
@@ -318,9 +363,7 @@ impl RegexpLikeUdf {
             let re = self
                 .compiled(&pattern)
                 .map_err(|msg| DataFusionError::from(ArrowError::ComputeError(msg)))?;
-            // A clone shares the compiled program but gets its own search-cache
-            // pool, so concurrent partitions do not contend on one pool per row.
-            let re = Regex::clone(&re);
+            self.note_use(&re);
             match values.data_type() {
                 DataType::Utf8 => append_matches(&mut result, values.as_string::<i32>(), &re),
                 DataType::LargeUtf8 => {
@@ -370,7 +413,7 @@ impl RegexpLikeUdf {
         let nulls = NullBuffer::union(values.nulls(), args[1].nulls());
         // Per invocation, in front of the shared cache, so a row does not take
         // the cache lock.
-        let mut local: HashMap<String, Regex> = HashMap::new();
+        let mut local: HashMap<String, Arc<Regex>> = HashMap::new();
         let mut result = BooleanBufferBuilder::new(value_rows.len());
         for (row, (value, pattern)) in value_rows.iter().zip(&patterns).enumerate() {
             let (Some(value), Some(pattern)) = (value, pattern) else {
@@ -389,9 +432,10 @@ impl RegexpLikeUdf {
                     let re = self
                         .compiled(miss.key())
                         .map_err(|msg| DataFusionError::from(ArrowError::ComputeError(msg)))?;
-                    miss.insert(Regex::clone(&re))
+                    miss.insert(re)
                 }
             };
+            self.note_use(re);
             result.append(re.is_match(value));
         }
         Ok(Arc::new(BooleanArray::new(result.finish(), nulls)))
@@ -638,6 +682,37 @@ mod tests {
             assert_same(&udf, &args);
         }
         assert_eq!(inner.compile_count(), 1);
+    }
+
+    /// Every batch matches through the cached `Arc<Regex>` itself, not a
+    /// per-batch clone, whose fresh search-cache pool would warm up again.
+    #[test]
+    fn cached_regex_is_shared_across_batches() {
+        let (udf, inner) = ravel();
+        for batch in 0..4 {
+            let rows = [Some("ABC"), Some("xyz"), None];
+            call(&udf, &scalar_args(batch % 3, &rows, "a[bc]", Some("i"))).expect("matches");
+            call(
+                &udf,
+                &[
+                    ColumnarValue::Array(string_array(batch % 3, &rows)),
+                    ColumnarValue::Array(string_array(batch % 3, &[Some("b+"), Some("y"), None])),
+                ],
+            )
+            .expect("matches");
+        }
+        let scalar = inner.cached_address("(?i)a[bc]").expect("cached");
+        let per_row = [
+            inner.cached_address("b+").expect("cached"),
+            inner.cached_address("y").expect("cached"),
+        ];
+        let used = inner.used_addresses();
+        assert_eq!(used.len(), 4 * 3, "{used:?}");
+        assert_eq!(used.iter().filter(|addr| **addr == scalar).count(), 4);
+        for addr in per_row {
+            assert_eq!(used.iter().filter(|used| **used == addr).count(), 4);
+        }
+        assert_eq!(inner.compile_count(), 3);
     }
 
     #[test]
