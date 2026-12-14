@@ -3916,18 +3916,21 @@ pub struct CacheArgs {
     /// the footer and trailer, FIELD_DIR, PAGE_DIR, SKIP_IDX, STREAM_DIR,
     /// BLOOM, POSTINGS and KEY_IDX. It does not admit a BLOCKS range, a
     /// whole-object read, the per-block entries a whole-object read would
-    /// otherwise admit, or a combined read that spans BLOCKS bytes, so a
-    /// later statement cannot be served those reads from the cache. Lookups
+    /// otherwise admit, or a combined read that spans BLOCKS bytes. Lookups
     /// are unchanged: a resident extent is served and a missing one is
-    /// fetched.
-    /// A read other than one whole section is admitted only when its byte
+    /// fetched. The scope governs what is admitted from startup on, not what
+    /// is already resident: a `--cache-dir` disk tier filled under `all`
+    /// keeps its unexpired entries across a restart and still serves them
+    /// under `tail`, so use an empty or fresh `--cache-dir` with `tail`.
+    /// A read, a whole section included, is admitted only when its byte
     /// range shares no byte with BLOCKS as the object's parsed footer locates
     /// it, so each statement that probes an object whose tail is shorter
     /// than the probe fetches that probe again.
     /// The startup warm-up reads no logs part whole under `tail`. RLOG reads
     /// only; the samples and spans fetchers admit as under `all`. `tail` is
-    /// refused at startup with `--cache-max-bytes 0` or `--disable-cache`,
-    /// which leave no cache to admit into. Read at startup only.
+    /// refused at startup with `--disable-cache`, or when the read cache size
+    /// resolves to 0 (`--cache-max-bytes 0`, or `--mode gateway` with that
+    /// flag unset), which leave no cache to admit into. Read at startup only.
     #[arg(long, value_enum, value_name = "SCOPE", default_value_t = CacheAdmitArg::All)]
     pub cache_admit: CacheAdmitArg,
 
@@ -10501,22 +10504,14 @@ impl Cli {
         }
 
         // ADR-5087 decision 1: a tail-only scope over a cache that does not
-        // exist caches nothing, which is not what the operator asked for.
-        if self.cache.cache_admit == CacheAdmitArg::Tail {
-            if self.cache.disable_cache {
-                anyhow::bail!(
-                    "--cache-admit tail was set with --disable-cache: with the read cache off \
-                     there is nothing to admit tail sections into. Drop --disable-cache and \
-                     set a positive --cache-max-bytes, or drop --cache-admit tail."
-                );
-            }
-            if self.cache.cache_max_bytes == Some(0) {
-                anyhow::bail!(
-                    "--cache-admit tail was set with --cache-max-bytes 0: a zero-byte read \
-                     cache is no cache, so there is nothing to admit tail sections into. Set a \
-                     positive --cache-max-bytes, or drop --cache-admit tail."
-                );
-            }
+        // exist caches nothing, which is not what the operator asked for. A
+        // zero resolved size is refused in `resolve_performance`, which knows it.
+        if self.cache.cache_admit == CacheAdmitArg::Tail && self.cache.disable_cache {
+            anyhow::bail!(
+                "--cache-admit tail was set with --disable-cache: with the read cache off \
+                 there is nothing to admit tail sections into. Drop --disable-cache and \
+                 set a positive --cache-max-bytes, or drop --cache-admit tail."
+            );
         }
 
         // ADR-3513, process-wide budget amendment: the process budget applies
@@ -11325,7 +11320,34 @@ impl Cli {
         let resolved = resolve_performance_defaults(host, self.performance_flags()?);
         resolved.check_memory_budget_minimum(host)?;
         resolved.check_memory_budget()?;
+        self.check_cache_admission_size(&resolved)?;
         Ok(resolved)
+    }
+
+    /// ADR-5087 decision 1: refuses `--cache-admit tail` when the resolved
+    /// fetcher cache size is 0, the size at which `store::build_cache` builds
+    /// no cache. `--cache-max-bytes 0` sets it, and so does `--mode gateway`
+    /// with the flag unset, since that mode carves no memory budget.
+    fn check_cache_admission_size(
+        &self,
+        resolved: &ResolvedPerformanceDefaults,
+    ) -> anyhow::Result<()> {
+        if self.cache.cache_admit != CacheAdmitArg::Tail || resolved.cache_max_bytes != 0 {
+            return Ok(());
+        }
+        if resolved.sources.cache_max_bytes == PERF_SOURCE_FLAG {
+            anyhow::bail!(
+                "--cache-admit tail was set with --cache-max-bytes 0: a zero-byte read \
+                 cache is no cache, so there is nothing to admit tail sections into. Set a \
+                 positive --cache-max-bytes, or drop --cache-admit tail."
+            );
+        }
+        anyhow::bail!(
+            "--cache-admit tail was set but the read cache size resolved to 0 (source: {}), \
+             so no read cache is built and there is nothing to admit tail sections into. \
+             Set a positive --cache-max-bytes, or drop --cache-admit tail.",
+            resolved.sources.cache_max_bytes
+        );
     }
 
     /// Resolve `--gc-max-flush-lifetime` (or its compiled-in default) to
@@ -12987,8 +13009,11 @@ mod tests {
     /// starts and reaches the engine config.
     #[test]
     fn cache_admit_tail_with_zero_bytes_is_refused() {
-        let err = cli(&["--cache-admit", "tail", "--cache-max-bytes", "0"])
-            .validate()
+        let zero = cli(&["--cache-admit", "tail", "--cache-max-bytes", "0"]);
+        zero.validate()
+            .expect("the size is checked once it is resolved");
+        let err = zero
+            .resolve_performance(reference_host())
             .expect_err("tail with a zero-byte cache must refuse startup");
         let message = err.to_string();
         assert!(
@@ -13004,14 +13029,18 @@ mod tests {
             "names both flags: {message}"
         );
 
-        cli(&["--cache-max-bytes", "0"])
-            .validate()
-            .expect("the default scope with a zero-byte cache validates");
+        resolved_from(&cli(&["--cache-max-bytes", "0"]));
         cli(&["--cache-admit", "all", "--disable-cache"])
             .validate()
             .expect("all with the cache off validates");
         let tail = cli(&["--cache-admit", "tail", "--cache-max-bytes", "1048576"]);
         tail.validate().expect("tail with a sized cache validates");
+        assert_eq!(resolved_from(&tail).cache_max_bytes, 1_048_576);
+        assert_eq!(
+            resolved_from(&cli(&["--cache-admit", "tail"])).cache_max_bytes,
+            7_516_192_768,
+            "tail with the derived size resolves on the reference host"
+        );
         assert_eq!(
             engine_from(&tail).logs_cache_admission,
             ravel_query::CacheAdmission::Tail
@@ -13021,6 +13050,43 @@ mod tests {
             ravel_query::CacheAdmission::All,
             "unset, the scope is all"
         );
+    }
+
+    /// The zero-size refusal follows the RESOLVED fetcher cache size, the
+    /// figure `store::build_cache` builds no cache at, not the literal flag:
+    /// `--mode gateway` with `--cache-max-bytes` unset derives 0, so `tail`
+    /// is refused there too, naming the source; the same mode with a sized
+    /// flag, and the default scope, start.
+    ///
+    /// FLIP: refusing on the literal `--cache-max-bytes 0` only lets the
+    /// derived 0 through.
+    #[test]
+    fn cache_admit_tail_is_refused_on_a_derived_zero_size() {
+        let gateway = cli(&["--mode", "gateway", "--cache-admit", "tail"]);
+        gateway.validate().expect("flags validate");
+        let err = gateway
+            .resolve_performance(reference_host())
+            .expect_err("tail over a derived zero-byte cache must refuse startup");
+        let message = err.to_string();
+        assert!(
+            message.starts_with(
+                "--cache-admit tail was set but the read cache size resolved to 0 \
+                 (source: not-applicable)"
+            ),
+            "names the flag and the source: {message}"
+        );
+
+        let all = resolved_from(&cli(&["--mode", "gateway"]));
+        assert_eq!(all.cache_max_bytes, 0, "the gateway derives no cache");
+        let sized = resolved_from(&cli(&[
+            "--mode",
+            "gateway",
+            "--cache-admit",
+            "tail",
+            "--cache-max-bytes",
+            "1048576",
+        ]));
+        assert_eq!(sized.cache_max_bytes, 1_048_576);
     }
 
     /// The startup line `main` emits for `--cache-admit` names the setting
