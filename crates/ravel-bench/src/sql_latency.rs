@@ -4389,7 +4389,9 @@ mod tests {
             .await
             .expect("append generation 1 provisioning record");
 
-        // Objects on shard 3 land only after resharding raises the ceiling to 4.
+        // Write shard 3 after generation 0 adoption: `validate_or_adopt` refuses
+        // `shard_count: 2` with `AdoptionWouldHideData` if shard 3 already has
+        // objects.
         write_shard_objects(&store, &tenant, 3, 3).await;
 
         let cfg = tenant_cfg(&store, "resharded-tenant", None, 0);
@@ -4398,6 +4400,82 @@ mod tests {
             report.dataset.object_count, 6,
             "run_tenant scans the shard ceiling (4), not generation 0 (2)"
         );
+
+        let override_ok = run_tenant(&tenant_cfg(&store, "resharded-tenant", Some(4), 0))
+            .await
+            .expect("matching --shards 4 ceiling succeeds");
+        assert_eq!(
+            override_ok.dataset.object_count, 6,
+            "matching --shards override scans all 6 objects across 4 shards"
+        );
+
+        let err = run_tenant(&tenant_cfg(&store, "resharded-tenant", Some(2), 0))
+            .await
+            .expect_err("--shards 2 disagrees with ceiling 4");
+        match err.downcast_ref::<TenantLaneError>() {
+            Some(TenantLaneError::ShardCountDisagreement {
+                requested, ceiling, ..
+            }) => {
+                assert_eq!((*requested, *ceiling), (2, 4));
+            }
+            other => panic!("expected ShardCountDisagreement, got {other:?}"),
+        }
+    }
+
+    /// A resharded tenant whose shard count later decreases (generation 0 at
+    /// 4, generation 1 at 2 with `activation_hour = 1`) keeps a monotonic
+    /// `shard_ceiling` of 4 at `NOW_NS` (`now_hour == 4`, past the 3-hour
+    /// `DEFAULT_SCAN_SLACK_HOURS` window where `scan_count` drops to 2), so
+    /// earlier objects on shard 3 remain scanned.
+    #[tokio::test]
+    async fn tenant_lane_resharded_decrease_keeps_monotonic_shard_ceiling() {
+        let store = empty_store();
+        let tenant = TenantId::new("resharded-down-tenant");
+        let th = tenant.hash();
+        write_shard_objects(&store, &tenant, 0, 2).await;
+        write_shard_objects(&store, &tenant, 3, 3).await;
+
+        validate_or_adopt(
+            store.as_ref(),
+            &th,
+            Signal::Logs,
+            4,
+            0,
+            AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("write generation 0 provisioning record");
+        // `activation_hour = 1` retires generation 0 past the 3-hour slack
+        // window at `NOW_NS` (`now_hour == 4`), distinguishing `shard_ceiling`
+        // (4) from both `scan_count` and the newest active generation (2).
+        append_generation(store.as_ref(), &th, Signal::Logs, 2, 1, 0)
+            .await
+            .expect("append generation 1 provisioning record");
+
+        let report = run_tenant(&tenant_cfg(&store, "resharded-down-tenant", None, 0))
+            .await
+            .expect("tenant lane runs");
+        assert_eq!(
+            report.dataset.object_count, 5,
+            "monotonic shard_ceiling (4) still scans shard 3 after decrease to 2"
+        );
+
+        let override_ok = run_tenant(&tenant_cfg(&store, "resharded-down-tenant", Some(4), 0))
+            .await
+            .expect("matching --shards 4 ceiling succeeds");
+        assert_eq!(override_ok.dataset.object_count, 5);
+
+        let err = run_tenant(&tenant_cfg(&store, "resharded-down-tenant", Some(2), 0))
+            .await
+            .expect_err("--shards 2 disagrees with monotonic ceiling 4");
+        match err.downcast_ref::<TenantLaneError>() {
+            Some(TenantLaneError::ShardCountDisagreement {
+                requested, ceiling, ..
+            }) => {
+                assert_eq!((*requested, *ceiling), (2, 4));
+            }
+            other => panic!("expected ShardCountDisagreement, got {other:?}"),
+        }
     }
 
     /// A resolve that finds zero objects is a fail-closed error naming what it
