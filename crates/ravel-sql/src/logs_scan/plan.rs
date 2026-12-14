@@ -34,8 +34,9 @@ pub(super) struct PlanCounts {
     pub(super) full_reads: usize,
     /// The global time-ordered publication order ([`global_order`]) when the
     /// scan feeds a confirmed `ts` TopK and stripes blocks; `None`
-    /// otherwise. [`Self::publish`] follows it instead of the visit order.
-    global: Option<Vec<GlobalUnit>>,
+    /// otherwise, with the TopK's direction. [`Self::publish`] follows it
+    /// instead of the visit order.
+    global: Option<(TopKDirection, Vec<GlobalUnit>)>,
     /// What the tier-1 KEY_IDX probe pruned over every planned segment
     /// (ADR-2707 decision 5), published once by partition 0.
     pub(super) key_index: KeyIndexPruning,
@@ -1107,9 +1108,12 @@ impl PlanCounts {
         stripe_blocks: bool,
         topk: Option<TopKDirection>,
     ) -> Self {
-        let global = topk
-            .filter(|_| stripe_blocks)
-            .map(|direction| global_order(&segs, &unplanned, segments, direction));
+        let global = topk.filter(|_| stripe_blocks).map(|direction| {
+            (
+                direction,
+                global_order(&segs, &unplanned, segments, direction),
+            )
+        });
         PlanCounts {
             segs,
             unplanned,
@@ -1204,8 +1208,8 @@ impl PlanCounts {
         stripe_blocks: bool,
         partitions: usize,
     ) -> Vec<(usize, UnitBlocks)> {
-        if let Some(global) = &self.global {
-            return global_runs(global, partitions);
+        if let Some((direction, global)) = &self.global {
+            return global_runs(global, partitions, *direction);
         }
         let mut units = Vec::new();
         for &seg_idx in order {
@@ -1558,11 +1562,24 @@ pub(super) fn global_order(
 /// [`global_order`] dealt as runs, as the per-partition deal of ADR-2677
 /// decision 6 dealt it: unit `i` goes to queue `i % partitions`, and extends
 /// the last run of that queue when the run holds row groups of the same
-/// segment ending at a smaller group position, since an open drains its
-/// blocks in block order; any other unit starts a new run, so a run is read in
-/// its global order. Runs are published in the global order of their first
-/// unit, which keeps every queue's runs in that queue's order.
-pub(super) fn global_runs(global: &[GlobalUnit], partitions: usize) -> Vec<(usize, UnitBlocks)> {
+/// segment ending at a smaller group position (a larger one under a
+/// descending TopK, whose global order visits a time-ordered segment's groups
+/// last to first); any other unit starts a new run. Runs are published in the
+/// global order of their first unit, which keeps every queue's runs in that
+/// queue's order.
+///
+/// A run's positions are ascending, since an open drains its blocks in block
+/// order and the ranged read binary-searches the blocks it owns. A descending
+/// run is therefore read in reverse of its global order; that changes when the
+/// TopK's threshold tightens, not which rows reach the TopK, because a block
+/// is skipped only when none of its rows can enter the heap (a tie is read)
+/// and the heap keeps the same rows whatever order they arrive in.
+pub(super) fn global_runs(
+    global: &[GlobalUnit],
+    partitions: usize,
+    direction: TopKDirection,
+) -> Vec<(usize, UnitBlocks)> {
+    let descending = direction == TopKDirection::Descending;
     let n = partitions.max(1);
     // Per queue, the index into `units` of its last run.
     let mut last: Vec<Option<usize>> = vec![None; n];
@@ -1573,7 +1590,10 @@ pub(super) fn global_runs(global: &[GlobalUnit], partitions: usize) -> Vec<(usiz
         };
         let extended = match (unit.group, tail.and_then(|at| units.get_mut(at))) {
             (Some(pos), Some((seg, UnitBlocks::Groups(positions))))
-                if *seg == unit.seg && positions.last().is_some_and(|&p| p < pos) =>
+                if *seg == unit.seg
+                    && positions
+                        .last()
+                        .is_some_and(|&p| if descending { p > pos } else { p < pos }) =>
             {
                 positions.push(pos);
                 true
@@ -1589,6 +1609,13 @@ pub(super) fn global_runs(global: &[GlobalUnit], partitions: usize) -> Vec<(usiz
                     None => UnitBlocks::Unplanned,
                 },
             ));
+        }
+    }
+    if descending {
+        for (_, blocks) in &mut units {
+            if let UnitBlocks::Groups(positions) = blocks {
+                positions.reverse();
+            }
         }
     }
     units
@@ -2031,14 +2058,17 @@ mod unit_queue_tests {
         budget: &Arc<ravel_memory::MemoryBudget>,
         bytes: u64,
     ) -> Option<PlannedUnit> {
-        planned_seg_in(dirs(), indices, keys, budget, bytes)
+        planned_seg_in(dirs(), indices, keys, None, budget, bytes)
     }
 
-    /// [`planned_seg`] over the object whose directories are `dirs`.
+    /// [`planned_seg`] over the object whose directories are `dirs`, with its
+    /// descending group keys ([`PlannedBlocks::group_max_ts`]) replaced by
+    /// `max_keys` when given.
     fn planned_seg_in(
         dirs: Arc<SegmentDirectories>,
         indices: Vec<usize>,
         keys: Option<Vec<i64>>,
+        max_keys: Option<Vec<i64>>,
         budget: &Arc<ravel_memory::MemoryBudget>,
         bytes: u64,
     ) -> Option<PlannedUnit> {
@@ -2047,6 +2077,10 @@ mod unit_queue_tests {
         if let Some(keys) = keys {
             assert_eq!(keys.len(), planned.groups.len());
             planned.group_min_ts = keys;
+        }
+        if let Some(max_keys) = max_keys {
+            assert_eq!(max_keys.len(), planned.groups.len());
+            planned.group_max_ts = max_keys;
         }
         Some(PlannedUnit {
             planned: Some(planned),
@@ -2303,6 +2337,45 @@ mod unit_queue_tests {
         assert_eq!(group_key(&[1, 7], bounds), i64::MIN, "inverted bounds");
         assert_eq!(group_key(&[9, 100], bounds), i64::MIN, "absent bounds");
         assert_eq!(group_key(&[], bounds), i64::MIN, "no blocks");
+    }
+
+    /// The descending mirror of
+    /// [`group_keys_are_the_least_block_minimum_and_boundless_blocks_lead`]:
+    /// a group's [`group_max_key`] is the greatest maximum of its blocks, not
+    /// its last block's; inverted bounds, absent bounds and an empty group key
+    /// it `i64::MAX`, so it is published ahead of every other unit under a
+    /// descending TopK.
+    ///
+    /// Fails against keying a group by its last block (`[1, 3]` would key 4),
+    /// against taking an inverted block's `max` at face value (`[1, 7]` would
+    /// key 6), against leaving bound-less blocks out of the maximum
+    /// (`[9, 100]` would key 9), and against an empty group keying
+    /// `i64::MIN`.
+    #[test]
+    fn group_max_keys_are_the_greatest_block_maximum_and_boundless_blocks_lead() {
+        let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        let planned = PlannedBlocks::new(
+            vec![1, 2, 3, 4, 9, 100],
+            dirs(),
+            budget.reserve(0).expect("reserve"),
+        );
+        assert_eq!(
+            planned.groups,
+            vec![vec![1, 2, 3], vec![4], vec![9], vec![100]]
+        );
+        assert_eq!(planned.group_max_ts, vec![3, 4, 9, i64::MAX]);
+
+        let bounds = |block: usize| match block {
+            1 => Some((5, 6)),
+            3 => Some((2, 4)),
+            7 => Some((8, 2)),
+            9 => Some((9, 9)),
+            _ => None,
+        };
+        assert_eq!(group_max_key(&[1, 3], bounds), 6, "the greatest maximum");
+        assert_eq!(group_max_key(&[1, 7], bounds), i64::MAX, "inverted bounds");
+        assert_eq!(group_max_key(&[9, 100], bounds), i64::MAX, "absent bounds");
+        assert_eq!(group_max_key(&[], bounds), i64::MAX, "no blocks");
     }
 
     /// An unplanned segment is one unit keyed by its `min_event_ts_ns`, so it
@@ -2726,6 +2799,118 @@ mod unit_queue_tests {
                         "{name}, {n} partitions: segment {seg} opens once per dealt run"
                     );
                 }
+            }
+        }
+    }
+
+    /// Under a read cache and a confirmed descending `ts` TopK the dealt runs
+    /// merge as the ascending ones do: three time-disjoint segments whose
+    /// groups' maxima rise with their position (segment 0 at 0, 1, 2; segment
+    /// 1 at 10, 11, 12; segment 2 at 20, 21) are visited last group first,
+    /// and a queue's consecutive groups of one segment in descending position
+    /// form one run, published with its positions ascending. Over one
+    /// partition each segment is opened once, not once per row group.
+    ///
+    /// Fails against the ascending-only merge condition (one partition would
+    /// publish eight single-group units and open segments 0 and 1 three times
+    /// each), and against a merge that keeps a descending run in its global
+    /// order (`[2, 1, 0]`: the published unit's block indices would descend,
+    /// and the ranged read binary-searches them as an ascending list).
+    #[test]
+    fn descending_topk_units_merge_dealt_runs_of_descending_position() {
+        let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        let g = |positions: &[usize]| UnitBlocks::Groups(positions.to_vec());
+        let cases = [
+            (
+                1,
+                vec![(2, g(&[0, 1])), (1, g(&[0, 1, 2])), (0, g(&[0, 1, 2]))],
+                [1, 1, 1],
+            ),
+            (
+                2,
+                vec![
+                    (2, g(&[1])),
+                    (2, g(&[0])),
+                    (1, g(&[0, 2])),
+                    (1, g(&[1])),
+                    (0, g(&[0, 2])),
+                    (0, g(&[1])),
+                ],
+                [2, 2, 2],
+            ),
+            (
+                4,
+                vec![
+                    (2, g(&[1])),
+                    (2, g(&[0])),
+                    (1, g(&[2])),
+                    (1, g(&[1])),
+                    (1, g(&[0])),
+                    (0, g(&[2])),
+                    (0, g(&[1])),
+                    (0, g(&[0])),
+                ],
+                [3, 3, 2],
+            ),
+        ];
+        for (n, expected, opens) in cases {
+            let segs = vec![
+                planned_seg_in(
+                    dirs(),
+                    (0..BLOCKS).collect(),
+                    Some(vec![0, 1, 2]),
+                    Some(vec![0, 1, 2]),
+                    &budget,
+                    0,
+                ),
+                planned_seg_in(
+                    dirs(),
+                    (0..BLOCKS).collect(),
+                    Some(vec![10, 11, 12]),
+                    Some(vec![10, 11, 12]),
+                    &budget,
+                    0,
+                ),
+                planned_seg_in(
+                    dirs(),
+                    (0..8).collect(),
+                    Some(vec![20, 21]),
+                    Some(vec![20, 21]),
+                    &budget,
+                    0,
+                ),
+            ];
+            let refs: Vec<SegmentRef> = [0, 10, 20]
+                .iter()
+                .enumerate()
+                .map(|(s, &min)| seg_ref_at(&format!("seg{s}"), min))
+                .collect();
+            let counts = PlanCounts::assemble(
+                segs,
+                vec![false; 3],
+                0,
+                KeyIndexPruning::default(),
+                &refs,
+                true,
+                Some(TopKDirection::Descending),
+            );
+            let units = counts.units(&[], true, n);
+            assert_eq!(units, expected, "{n} partitions");
+            let published = counts.publish(&refs, &visit_order(&refs, true), true, n);
+            for (seg, &want) in opens.iter().enumerate() {
+                assert_eq!(
+                    published.iter().filter(|o| o.ordinal == seg).count(),
+                    want,
+                    "{n} partitions: segment {seg} opens once per dealt run"
+                );
+            }
+            for o in &published {
+                assert!(
+                    o.indices.windows(2).all(|w| w[0] < w[1]),
+                    "{n} partitions: segment {} unit indices {:?} ascend",
+                    o.ordinal,
+                    o.indices
+                );
             }
         }
     }
@@ -3476,6 +3661,7 @@ mod unit_queue_tests {
                         dirs.clone(),
                         blocks.iter().copied().collect(),
                         Some(keys[..blocks.len()].to_vec()),
+                        None,
                         &budget,
                         1,
                     )

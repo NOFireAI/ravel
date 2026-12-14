@@ -2512,7 +2512,7 @@ impl LogsScanExec {
         let topk = self.topk.as_ref()?;
         let ts_nullable = self
             .full_schema
-            .field_with_name("ts")
+            .field_with_name(TS_COLUMN)
             .map_or(true, |field| field.is_nullable());
         let direction = topk
             .expression_id()
