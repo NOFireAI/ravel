@@ -27,6 +27,17 @@ pub(super) struct PartitionCtx {
 }
 
 impl PartitionCtx {
+    /// [`Self::fetcher`] for the plan pass's reads, whose GETs are counted on
+    /// the plan handle: its re-fetch scope charges the plan entry, where
+    /// [`Self::fetcher`]'s charges the scan entry its opens' scan handle
+    /// counts (issue #5093). A KEY_IDX read is charged to the key-index entry
+    /// through either.
+    pub(super) fn plan_fetcher(&self) -> LogSegmentFetcher {
+        self.fetcher
+            .clone()
+            .with_refetch_entry(ravel_query::QueryPhase::Plan)
+    }
+
     /// Attaches the process decoded-column cache, when the fetcher has one, to
     /// a scan this partition opened (ADR-3326). The scan's columnar exit then
     /// reads and fills it under the statement's access intent, and serves its
@@ -3039,6 +3050,71 @@ mod fast_path_prefetch_tests {
             metric_total(plan.as_ref(), "segments_opened"),
             accounting.scan().snapshot(),
         )
+    }
+
+    /// Issue #5093: a partition's GETs reach the statement's re-fetch
+    /// tracker. A one-partition scan reading each segment whole executed
+    /// twice: the first execution reads each object once and re-fetches
+    /// nothing, and the second reads only bytes the first already read, so
+    /// every byte and every GET of the second execution is a re-fetch, all of
+    /// it `samePartition`: one partition of one scan issued all of it.
+    ///
+    /// Fails against a partition fetcher without the statement's re-fetch
+    /// scope (every figure stays zero), and against a tracker that counts
+    /// every GET as a re-fetch (the first execution's figures are nonzero).
+    #[tokio::test]
+    async fn a_reexecuted_partition_refetches_everything_it_reads() {
+        use ravel_query::RefetchCause;
+        use ravel_types::accounting::AccountedOp;
+
+        let (store, segments) = fixture(None).await;
+        let accounting = PhaseAccounting::new();
+        let whole = LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>);
+        let plan = exec_with(whole, &segments, 1, accounting.clone());
+        let run = || async {
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .expect("execute")
+                .map(|b| b.expect("batch"))
+                .collect()
+                .await;
+            timestamps(&batches)
+        };
+        let first = run().await;
+        let after_first = accounting.snapshot();
+        let second = run().await;
+        assert_eq!(first, second, "the second execution reads every row again");
+        let after_second = accounting.snapshot();
+
+        let pooled = |s: &ravel_query::PhaseAccountingSnapshot| {
+            let p = s.pooled();
+            (
+                p.s3_requests(AccountedOp::Get),
+                p.s3_bytes(AccountedOp::Get),
+            )
+        };
+        let refetched = |s: &ravel_query::PhaseAccountingSnapshot| {
+            let gets: u64 = ravel_query::QueryPhase::ALL
+                .iter()
+                .map(|p| s.refetch.phase_gets(*p))
+                .sum();
+            (gets, s.refetch.total_bytes())
+        };
+        let causes = |s: &ravel_query::PhaseAccountingSnapshot| {
+            RefetchCause::ALL.map(|c| s.refetch.cause_bytes(c))
+        };
+        let (gets_1, bytes_1) = pooled(&after_first);
+        let (gets_2, bytes_2) = pooled(&after_second);
+        assert!(gets_1 > 0, "the first execution issues GETs");
+        assert!(gets_2 > gets_1, "the second execution issues GETs");
+        assert_eq!(gets_1, segments.len() as u64, "one whole-object GET each");
+        assert_eq!(refetched(&after_first), (0, 0));
+        assert_eq!(causes(&after_first), [0, 0, 0]);
+        let (refetch_gets_2, refetch_bytes_2) = refetched(&after_second);
+        assert_eq!(refetch_gets_2, gets_2 - gets_1);
+        assert_eq!(refetch_bytes_2, bytes_2 - bytes_1);
+        assert_eq!(causes(&after_second), [0, 0, bytes_2 - bytes_1]);
+        assert_eq!(after_second.refetch.unattributed_gets, 0);
     }
 
     /// With the first segment's GETs held, the second segment opens

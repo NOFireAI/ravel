@@ -122,6 +122,8 @@ mod logs_partition_topk;
 mod logs_plan_concurrency;
 #[path = "logs_provider.rs"]
 mod logs_provider;
+#[path = "logs_refetch_accounting.rs"]
+mod logs_refetch_accounting;
 #[path = "logs_request_cost_knob_routing.rs"]
 mod logs_request_cost_knob_routing;
 #[path = "logs_scan_fetch_pushdown.rs"]

@@ -420,7 +420,8 @@ use ravel_query::key_index_route::{
 use ravel_query::{
     BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, KeyEquals, KeyIn, KeyIndexPruning,
     LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher, LogSegmentScan,
-    PhaseAccounting, ProbePhase, RowBlockOutcome, log_key_in_set, log_key_set,
+    PhaseAccounting, ProbePhase, QueryPhase, RefetchPartition, RowBlockOutcome, log_key_in_set,
+    log_key_set,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::QueryAccounting;
@@ -1637,7 +1638,15 @@ pub struct LogsScanExec {
     /// decision 4), set by [`Self::with_key_index_route`]. `None` leaves every
     /// segment to its object's KEY_IDX.
     key_index_route: Option<Arc<LogsKeyIndexRoute>>,
+    /// This plan node's id in the re-fetch tracker's partition key
+    /// ([`RefetchPartition::scan`], issue #5093), unique in the process and
+    /// shared with its siblings, so partition 0 of two scans in one statement
+    /// are two partitions.
+    refetch_scan: u64,
 }
+
+/// The next [`LogsScanExec::refetch_scan`].
+static NEXT_REFETCH_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What the tier-2 router needs beyond a logs scan's segments (ADR-3692
 /// decision 4).
@@ -2586,6 +2595,7 @@ impl LogsScanExec {
             reversed: Arc::clone(&self.reversed),
             budget: self.budget.clone(),
             key_index_route: self.key_index_route.clone(),
+            refetch_scan: self.refetch_scan,
         }
     }
 
@@ -2771,6 +2781,7 @@ impl LogsScanExec {
             scan_executions: None,
             reversed: Arc::new(std::sync::OnceLock::new()),
             key_index_route: None,
+            refetch_scan: NEXT_REFETCH_SCAN.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -3311,7 +3322,10 @@ impl LogsScanExec {
     pub(crate) fn row_fetch_source(&self) -> RowFetchSource {
         RowFetchSource {
             tenant_hash: self.tenant_hash,
-            fetcher: self.fetcher.clone(),
+            fetcher: self
+                .fetcher
+                .clone()
+                .with_refetch_scope(self.phase_accounting.refetch_scope(QueryPhase::Fetch, None)),
             segments: Arc::clone(&self.segments),
             ts_min: self.ts_min,
             ts_max: self.ts_max,
@@ -3812,7 +3826,16 @@ impl ExecutionPlan for LogsScanExec {
             .register(context.memory_pool());
 
         let ctx = Arc::new(PartitionCtx {
-            fetcher: self.fetcher.clone(),
+            fetcher: self
+                .fetcher
+                .clone()
+                .with_refetch_scope(self.phase_accounting.refetch_scope(
+                    QueryPhase::Scan,
+                    Some(RefetchPartition {
+                        scan: self.refetch_scan,
+                        partition,
+                    }),
+                )),
             tenant_hash: self.tenant_hash,
             query,
             columns: self.columns.clone(),
