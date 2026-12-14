@@ -19,6 +19,7 @@ use crate::block::{
     CachedColumn, ColumnIdSet, ColumnPlan, DecodedBlock, I64Column, PageCounters, StrColumn,
     read_block_pages_with_shared_dicts,
 };
+use crate::body_match::BodyMatch;
 use crate::columnar::ColumnarBlockView;
 use crate::columns::ColumnSelection;
 use crate::decoded_cache::{DecodedCacheAttach, DecodedEntry};
@@ -865,13 +866,20 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
 
         let compiled = compile_arms(&self.stream_dir, &self.field_dir, &arms);
         let deferred = contains_columns(&compiled);
+        // A body arm reads an undecoded body as empty, so the body is always
+        // decoded for one.
+        let body_arm = compiled.iter().any(|a| matches!(a, Arm::Body(_)));
         Ok(BlockScan {
             stream_dir: self.stream_dir.clone(),
             field_dir: self.field_dir.clone(),
             plans: self.plans(),
-            columns: columns
-                .resolve(&self.field_dir)
-                .map(|s| s.into_iter().collect()),
+            columns: columns.resolve(&self.field_dir).map(|s| {
+                let mut set: ColumnIdSet = s.into_iter().collect();
+                if body_arm {
+                    set.insert(COL_BODY);
+                }
+                set
+            }),
             arms: compiled,
             deferred,
             blocks,
@@ -1064,7 +1072,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                 Predicate::HasWordTree { field, tree } => {
                     if let Some(cid) = covered_column(field) {
                         let tree = BloomTree::new(tree);
-                        if !matches!(tree, BloomTree::Unknown) {
+                        if tree.can_prune() {
                             out.push(BloomArm::Tree(cid, tree));
                         }
                     }
@@ -1074,6 +1082,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                 | Predicate::StreamIn(_)
                 | Predicate::Equals { .. }
                 | Predicate::Contains { .. }
+                | Predicate::BodyMatch(_)
                 | Predicate::NumRange { .. }
                 | Predicate::NumNotEq { .. } => {}
             }
@@ -1323,6 +1332,7 @@ impl FilterSectionReads {
             Predicate::TsRange { .. }
             | Predicate::StreamIn(_)
             | Predicate::Contains { .. }
+            | Predicate::BodyMatch(_)
             | Predicate::NumRange { .. }
             | Predicate::NumNotEq { .. } => {}
         }
@@ -1342,13 +1352,13 @@ fn postings_shaped(arm: &Predicate) -> bool {
 }
 
 /// Whether `arm` has a shape [`RlogReader::bloom_arms`] can map to BLOOM:
-/// `HasWord`, `AnyHasWord` or `HasWordTree` on any field, or `Equals` on a
-/// string of at most 64 bytes.
+/// `HasWord` or `AnyHasWord` on any field, a `HasWordTree` whose
+/// [`BloomTree`] can prune (not one under a `NOT` root or a word with no
+/// tokens alone), or `Equals` on a string of at most 64 bytes.
 fn bloom_shaped(arm: &Predicate) -> bool {
     match arm {
-        Predicate::HasWord { .. }
-        | Predicate::AnyHasWord { .. }
-        | Predicate::HasWordTree { .. } => true,
+        Predicate::HasWord { .. } | Predicate::AnyHasWord { .. } => true,
+        Predicate::HasWordTree { tree, .. } => BloomTree::new(tree).can_prune(),
         Predicate::Equals {
             value: AttrValue::Str(s),
             ..
@@ -1393,6 +1403,18 @@ impl BloomTree {
             WordTree::Not(_) => BloomTree::Unknown,
             WordTree::And(children) => BloomTree::And(children.iter().map(Self::new).collect()),
             WordTree::Or(children) => BloomTree::Or(children.iter().map(Self::new).collect()),
+        }
+    }
+
+    /// Whether some block's bloom can prove the tree false: a `Leaf` can be
+    /// absent, an `And` is false when one child is, and an `Or` when every
+    /// child is (an empty `Or` always is). An `Unknown` never is.
+    fn can_prune(&self) -> bool {
+        match self {
+            BloomTree::Unknown => false,
+            BloomTree::Leaf(_) => true,
+            BloomTree::And(children) => children.iter().any(Self::can_prune),
+            BloomTree::Or(children) => children.iter().all(Self::can_prune),
         }
     }
 
@@ -2428,6 +2450,8 @@ enum Arm {
         needle: Box<ContainsNeedle>,
         negated: bool,
     },
+    /// `BodyMatch`, compiled once per statement.
+    Body(BodyMatch),
     /// An `Equals` that no row can satisfy (`body` against a non-string).
     Never,
     /// An attribute arm whose field has no FIELD_DIR column of the type the
@@ -2501,6 +2525,7 @@ fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate
                 field,
                 WordQuery::Tree(WordTreeMatcher::new(tree)),
             ),
+            Predicate::BodyMatch(m) => Arm::Body(m.clone()),
             Predicate::Equals { field, value } => match field {
                 FieldSel::Body | FieldSel::SeverityText => {
                     let col = if matches!(field, FieldSel::Body) {
@@ -2744,6 +2769,8 @@ fn block_survivors(
     for (i, arm) in live {
         match arm {
             Arm::Overflow(_) | Arm::OverflowWord { .. } if attrs_raw => deferred.push((i, arm)),
+            // The costliest kernel runs on what every cheaper arm kept.
+            Arm::Body(_) => deferred.push((i, arm)),
             _ => {
                 if sel.is_empty() {
                     break;
@@ -2765,9 +2792,9 @@ fn block_survivors(
                 ))
             })?,
             Arm::Overflow(p) => sel.retain(|row| eval(stream_dir, field_dir, p, block, row))?,
-            // Only the two overflow arms are deferred today; any other arm
-            // that lands here still filters, through its block kernel.
-            Arm::Ts { .. }
+            // Any other deferred arm filters through its block kernel.
+            Arm::Body(_)
+            | Arm::Ts { .. }
             | Arm::Stream { .. }
             | Arm::BytesEq { .. }
             | Arm::I64Eq { .. }
@@ -2914,8 +2941,63 @@ fn apply_arm(
                 Ok(())
             }
         },
+        Arm::Body(m) => body_kernel(m, index, block, memo, sel),
         Arm::Never | Arm::Overflow(_) | Arm::OverflowWord { .. } => {
             sel.clear();
+            Ok(())
+        }
+    }
+}
+
+/// Clears from `sel` the rows whose body `m` rejects. A dictionary entry is
+/// matched once, for the first selected row that uses it; an absent cell, or
+/// a block with no body column, reads as the empty string.
+fn body_kernel(
+    m: &BodyMatch,
+    index: usize,
+    block: &DecodedBlock,
+    memo: &mut DictArmMemo,
+    sel: &mut RowSelection,
+) -> Result<(), LogSegError> {
+    match block.str_column(COL_BODY) {
+        Some(StrColumn::Plain(cells)) => {
+            sel.retain(|row| m.matches_cell(cells.cell(row).unwrap_or_default()))
+        }
+        Some(StrColumn::Dict(d)) => {
+            let values = d.values();
+            let memo = dict_slot(&mut memo.words, index, values, |values| {
+                vec![None; values.len()]
+            });
+            let mut absent: Option<bool> = None;
+            sel.retain(|row| {
+                let Some(k) = d.key(row) else {
+                    return match absent {
+                        Some(hit) => Ok(hit),
+                        None => {
+                            let hit = m.matches_cell(b"")?;
+                            absent = Some(hit);
+                            Ok(hit)
+                        }
+                    };
+                };
+                let k = k as usize;
+                if let Some(hit) = memo.get(k).copied().flatten() {
+                    return Ok(hit);
+                }
+                let cell = values.entry(k).ok_or_else(|| {
+                    LogSegError::Corrupted("body dictionary key out of range".into())
+                })?;
+                let hit = m.matches_cell(cell)?;
+                if let Some(slot) = memo.get_mut(k) {
+                    *slot = Some(hit);
+                }
+                Ok(hit)
+            })
+        }
+        None => {
+            if !m.matches_cell(b"")? {
+                sel.clear();
+            }
             Ok(())
         }
     }
@@ -3592,6 +3674,9 @@ fn eval(
                 Some(bytes) => WordTreeMatcher::new(tree).matches(&bytes),
                 None => false,
             }
+        }
+        Predicate::BodyMatch(m) => {
+            m.matches_cell(&str_at(block, COL_BODY, row).unwrap_or_default())?
         }
         Predicate::Equals { field, value } => equals(field_dir, field, value, block, row)?,
         Predicate::Contains {
@@ -4548,6 +4633,12 @@ mod tests {
             needle: "x".into(),
             negated: true,
         };
+        let leaf = |w: &str| WordTree::Leaf(w.to_string());
+        let not = |t: WordTree| WordTree::Not(Box::new(t));
+        let tree = |tree: WordTree| Predicate::HasWordTree {
+            field: FieldSel::Body,
+            tree,
+        };
         let cases: Vec<(&str, Predicate, FilterSectionReads, FilterSectionReads)> = vec![
             // (name, arm, as content, as prune)
             ("And(empty)", Predicate::And(Vec::new()), none, none),
@@ -4568,6 +4659,44 @@ mod tests {
             ("Equals short Str body", body_eq, bloom, none),
             ("Contains", contains.clone(), none, none),
             ("NOT Contains", not_contains, none, none),
+            ("HasWordTree NOT root", tree(not(leaf("w"))), none, none),
+            ("HasWordTree token-less leaf", tree(leaf(" - ")), none, none),
+            (
+                "HasWordTree AND of a NOT and a token-less leaf",
+                tree(WordTree::And(vec![not(leaf("w")), leaf(" - ")])),
+                none,
+                none,
+            ),
+            (
+                "HasWordTree OR with a NOT child",
+                tree(WordTree::Or(vec![leaf("w"), not(leaf("v"))])),
+                none,
+                none,
+            ),
+            (
+                "HasWordTree AND with a NOT child",
+                tree(WordTree::And(vec![leaf("w"), not(leaf("v"))])),
+                bloom,
+                none,
+            ),
+            (
+                "HasWordTree empty OR",
+                tree(WordTree::Or(Vec::new())),
+                bloom,
+                none,
+            ),
+            (
+                "BodyMatch regex",
+                Predicate::BodyMatch(BodyMatch::regex("charg", Some("i"), false).expect("re")),
+                none,
+                none,
+            ),
+            (
+                "BodyMatch NOT LIKE",
+                Predicate::BodyMatch(BodyMatch::like("%w%", '\\', false, true).expect("like")),
+                none,
+                none,
+            ),
             (
                 "NumRange",
                 Predicate::NumRange {
@@ -4656,6 +4785,54 @@ mod tests {
             w.push(r).expect("push");
         }
         w.finish().expect("finish")
+    }
+
+    /// A body regex arm prunes no block (ADR-5086 decision 4), and only the
+    /// rows holding its required literal reach the regex. One row to a block,
+    /// and no body holds `charg` as a whole token, so a bloom prune by the
+    /// literal would drop every block.
+    #[test]
+    fn body_match_prunes_no_block_and_prechecks_rows() {
+        use crate::body_match::{PRECHECK_REJECTS, REGEX_RUNS};
+        let bodies = [
+            "charging now",
+            "recharge",
+            "no match here",
+            "CHARGED",
+            "Discharge-x",
+            "other",
+        ];
+        let recs = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| rec(1, i as i64, b))
+            .collect();
+        let obj = build(
+            RlogConfig {
+                block_target_records: 1,
+                ..RlogConfig::default()
+            },
+            recs,
+        );
+        let reader = RlogReader::new(&obj, &RlogConfig::default()).expect("open");
+        let q16 = Predicate::BodyMatch(
+            BodyMatch::regex(r"(^|[^\p{Alphabetic}\p{N}])charg", Some("i"), false).expect("re"),
+        );
+        PRECHECK_REJECTS.with(|c| c.set(0));
+        REGEX_RUNS.with(|c| c.set(0));
+        let (rows, stats) = reader.scan(&q16).expect("scan");
+        let mut got: Vec<&str> = rows.iter().map(|r| r.body.as_str()).collect();
+        got.sort_unstable();
+        assert_eq!(got, ["CHARGED", "charging now"]);
+        assert_eq!(stats.blocks_total, 6);
+        assert_eq!(stats.blocks_after_bloom, 6, "no block is pruned");
+        assert_eq!(PRECHECK_REJECTS.with(std::cell::Cell::get), 2);
+        assert_eq!(REGEX_RUNS.with(std::cell::Cell::get), 4);
+        assert_eq!(
+            FilterSectionReads::for_scan([&q16], []),
+            FilterSectionReads::default(),
+            "reads neither BLOOM nor POSTINGS"
+        );
     }
 
     /// The on-object stored bytes of a section (`[offset, offset+len)`).

@@ -1838,8 +1838,9 @@ page and by block, and verifying a whole-section crc would mean fetching
 the whole section, defeating the projection; its per-page and per-block
 crc32c are the access-path-verifiable equivalents. BLOOM is read whole by
 `scan` (one fetch of its stored bytes) when an arm can use it, a `HasWord`
-arm, an `AnyHasWord` arm, a `HasWordTree` arm or a string `Equals` of at
-most 64 bytes, and not at all otherwise; its
+arm, an `AnyHasWord` arm, a `HasWordTree` arm whose tree the bloom can
+prove false (not one under a `NOT` root or a lone word with no tokens), or
+a string `Equals` of at most 64 bytes, and not at all otherwise; its
 checksums are the
 covered-list crc and the per-entry crc above: the list crc covers every
 byte of the header that decides which columns may prune, and each entry's
@@ -1901,9 +1902,14 @@ proves absent.
   information, so absence under a `NOT` proves nothing), an `AND` is false
   when any child is, and an `OR` only when every child is. A column the
   covered list omits prunes nothing for the arm.
-- Regex/substring predicates consult blooms only when the planner can
-  extract word literals that any match must contain; otherwise only
-  time/stream/min-max pruning applies and the scan evaluates exactly.
+- A body regex, `LIKE` or `ILIKE` match (`BodyMatch`, ADR-5086 decision
+  4) consults no bloom and prunes no block: only time/stream/min-max
+  pruning applies, and the scan evaluates the match exactly on each
+  surviving row's body. Before running the regex on a row it checks the
+  literal runs every match must contain, taken from the pattern's parse
+  tree; under the `i` flag a run holds only characters whose simple case
+  folding class is entirely ASCII (so not `k` or `s`), searched ASCII
+  case-insensitively. A row missing a run is rejected without the regex.
 - A corrupt BLOOM section (one that fails to parse, including a covered-column
   list that fails its own crc) degrades to scanning without bloom pruning and
   sets `ScanStats`' `bloom_degraded`, never wrong results; an entry that fails

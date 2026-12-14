@@ -532,15 +532,17 @@ impl TableProvider for LogsTableProvider {
     /// The split follows which reader channel the extracted predicate lands in
     /// ([`crate::logs_pushdown`]):
     ///
-    /// - `ts` bounds and `has_word` arms, and a same-column AND/OR/NOT tree of
-    ///   `has_word` calls, go to the exact channel
+    /// - `ts` bounds and `has_word` arms, a same-column AND/OR/NOT tree of
+    ///   `has_word` calls, and a body regex or `LIKE` match, go to the exact
+    ///   channel
     ///   ([`LogsPushdown::ts_lo`]/[`LogsPushdown::ts_hi`],
     ///   [`LogsPushdown::content`]), which `ravel_query`'s `combined_predicate`
     ///   folds into the single `Predicate` the reader re-verifies per decoded
     ///   row: `ravel_logseg::reader`'s `eval` reads that row's own `ts` for
     ///   `Predicate::TsRange` and that row's own field text for
-    ///   `Predicate::HasWord`, `Predicate::AnyHasWord` and
-    ///   `Predicate::HasWordTree`. Nothing survives for a residual to re-check,
+    ///   `Predicate::HasWord`, `Predicate::AnyHasWord`,
+    ///   `Predicate::HasWordTree` and `Predicate::BodyMatch`. Nothing survives
+    ///   for a residual to re-check,
     ///   so the filter can be deleted from the plan. Deleting it is what lets
     ///   `LogsScanExec`'s exact leaf statistics reach DataFusion's
     ///   `AggregateStatistics` rule: a `FilterExec` above the scan would report
