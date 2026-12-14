@@ -1783,9 +1783,10 @@ impl Default for ColumnarLogBatch {
 
 /// Hashes dictionary entries, stream ids and column `(name, type)` keys for
 /// every [`AppendSource`] and [`ColumnarBatchBuilder`] in the process, so the
-/// hashes a source computes once key every builder's maps. Keyed SipHash:
-/// the keys are a tenant's (#3228).
-fn key_hash<T: std::hash::Hash>(key: T) -> u64 {
+/// hashes a source computes once key every builder's maps, and the run
+/// values and set pairs `run_batch_builder` indexes. Keyed SipHash: the keys
+/// are a tenant's (#3228).
+pub(crate) fn key_hash<T: std::hash::Hash>(key: T) -> u64 {
     use std::hash::BuildHasher;
     static HASHER: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
     HASHER
@@ -1799,7 +1800,7 @@ fn dict_hash(bytes: &[u8]) -> u64 {
 
 /// Passes a [`key_hash`] through as the map hash.
 #[derive(Default)]
-struct PrehashedHasher(u64);
+pub(crate) struct PrehashedHasher(u64);
 
 impl std::hash::Hasher for PrehashedHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -1817,7 +1818,7 @@ impl std::hash::Hasher for PrehashedHasher {
     }
 }
 
-type PrehashedMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PrehashedHasher>>;
+pub(crate) type PrehashedMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PrehashedHasher>>;
 
 static NEXT_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
