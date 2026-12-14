@@ -1256,9 +1256,9 @@ impl LogSegmentFetcher {
     /// fetcher's whole-object funnel and on its block-range path. Under
     /// [`CacheAdmission::Tail`] a whole-object read, a BLOCKS range and a
     /// combined read spanning BLOCKS bytes are looked up but never admitted;
-    /// the footer and every other section still are, and the suffix probe is
-    /// when the footer shows it shares no byte with BLOCKS. Inert without a
-    /// cache.
+    /// the footer and every other section still are when their range shares
+    /// no byte with BLOCKS, and the suffix probe is when the footer shows it
+    /// shares none. Inert without a cache.
     #[must_use]
     pub fn with_cache_admission(mut self, admission: CacheAdmission) -> Self {
         self.admission = admission;
@@ -4672,6 +4672,7 @@ impl LogSegmentFetcher {
                             .plan_section_raw(
                                 seg_ref,
                                 tenant_hash,
+                                &footer,
                                 &stream_desc,
                                 &resident,
                                 phase,
@@ -6162,12 +6163,15 @@ impl ExtentClass {
         }
     }
 
-    /// The class of a read of one whole section of kind `section_kind`.
-    fn of_section_kind(section_kind: u32) -> Self {
-        if section_kind == kind::BLOCKS {
+    /// The class of a read of one whole section `desc`: [`Data`](Self::Data)
+    /// for BLOCKS, and for any other section whose range shares a byte with
+    /// the BLOCKS section `footer` locates, since the footer's own validation
+    /// does not require sections to be disjoint; else [`Tail`](Self::Tail).
+    fn of_section(footer: &footer::LogFooter, desc: &SectionDesc) -> Self {
+        if desc.kind == kind::BLOCKS {
             ExtentClass::Data
         } else {
-            ExtentClass::Tail
+            Self::of_section_run(footer, desc.offset, desc.len)
         }
     }
 }
@@ -6419,7 +6423,8 @@ impl BlockRangeFetcher {
     /// no byte with BLOCKS. A range reaching into BLOCKS stays out, so the
     /// next statement fetches it again. A hit, a late serve and a primed
     /// replay are not admitted again; under [`CacheAdmission::All`] the read
-    /// was admitted when it was fetched and this does nothing.
+    /// was admitted when it was fetched and this does nothing. Returns whether
+    /// it offered the bytes to the cache.
     #[allow(clippy::too_many_arguments)]
     async fn settle_probe(
         &self,
@@ -6431,9 +6436,9 @@ impl BlockRangeFetcher {
         outcome: ReadOutcome,
         pin: &EtagPin,
         accounting: &QueryAccounting,
-    ) {
+    ) -> bool {
         let Some(cache) = &self.cache else {
-            return;
+            return false;
         };
         let len = bytes.len() as u64;
         if self.admission != CacheAdmission::Tail
@@ -6441,12 +6446,13 @@ impl BlockRangeFetcher {
             || pin.primed_extent(start, len).is_some()
             || ExtentClass::of_section_run(footer, start, len) != ExtentClass::Tail
         {
-            return;
+            return false;
         }
         let cache_key = CacheKey::new(tenant_hash.0, seg_ref.content_hash, start, len);
         cache
             .insert(cache_key, bytes.clone(), accounting.access_intent())
             .await;
+        true
     }
 
     /// Whether a read of `class` that crossed the network left its bytes in
@@ -7018,14 +7024,16 @@ impl BlockRangeFetcher {
     }
 
     /// Hands `asm` a reservation for bytes it places. With a cache wired and
-    /// `in_cache` set (a hit, or a miss the admission scope admits) those
-    /// bytes were offered to the cache, which has its own byte ledger, so the
-    /// reservation is marked handed off whether or not the cache admitted
-    /// them, exactly as the whole-object funnel marks its own. A hit and an
-    /// admitted miss really do put the same allocation under both ledgers; a
-    /// value the cache refused (over its single-entry cap) or a disk-tier hit
-    /// that allocated afresh is marked too, so the figure is an upper bound on
-    /// the overlap rather than an exact count of it.
+    /// `in_cache` set (a hit, a miss the admission scope admits, or a probe
+    /// [`Self::settle_probe`] admitted) those bytes were offered to the cache,
+    /// which has its own byte ledger, so the reservation is marked handed off
+    /// whether or not the cache admitted them, exactly as the whole-object
+    /// funnel marks its own. A hit and an admitted miss really do put the same
+    /// allocation under both ledgers; a value the cache refused (over its
+    /// single-entry cap), a disk-tier hit that allocated afresh, and the
+    /// fetched runs that share one reservation with a run served from the
+    /// cache are marked too, so the figure is an upper bound on the overlap
+    /// rather than an exact count of it.
     fn hold_placement(
         &self,
         asm: &mut ObjectAssembler,
@@ -7292,6 +7300,7 @@ impl BlockRangeFetcher {
             .plan_section_raw(
                 seg_ref,
                 tenant_hash,
+                &footer,
                 &skip_desc,
                 &resident,
                 phase,
@@ -7389,6 +7398,7 @@ impl BlockRangeFetcher {
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
+        footer: &footer::LogFooter,
         desc: &SectionDesc,
         resident: &[(u64, Bytes)],
         phase: QueryPhase,
@@ -7408,7 +7418,7 @@ impl BlockRangeFetcher {
                         desc.offset,
                         desc.len,
                         GetRange::Range(start, end),
-                        ExtentClass::of_section_kind(desc.kind),
+                        ExtentClass::of_section(footer, desc),
                         phase,
                         pin,
                         accounting,
@@ -8504,8 +8514,13 @@ impl BlockRangeFetcher {
             None => {
                 let suffix = self.effective_suffix_len(total_size);
                 let probe_start = total_size - suffix;
+                // Probe-class reads are placed into `asm` only once the footer
+                // they produce is parsed and `settle_probe` has decided their
+                // admission (ADR-5087 decision 1), so each reservation is
+                // marked handed off exactly when its bytes went to the cache.
+                let probe_reservation = self.reserve_fetch(suffix)?;
                 let (probe_bytes, probe_live) = self
-                    .place_extent(
+                    .cached_extent(
                         seg_ref,
                         tenant_hash,
                         probe_start,
@@ -8514,17 +8529,18 @@ impl BlockRangeFetcher {
                         ExtentClass::Probe,
                         phases.metadata,
                         &pin,
-                        &mut asm,
                         accounting,
                     )
                     .await?;
-                // Live probe-class reads, settled into the cache once the
-                // footer they produce is parsed (ADR-5087 decision 1).
-                let mut live_probes: Vec<(u64, Bytes)> = Vec::new();
                 if probe_live {
                     stats.probe_gets = 1;
-                    live_probes.push((probe_start, probe_bytes.clone()));
                 }
+                let mut probes = vec![(
+                    probe_start,
+                    probe_bytes.clone(),
+                    probe_live,
+                    probe_reservation,
+                )];
                 // Parse from the probe suffix, chasing one range if the suffix
                 // did not cover the whole footer (mirrors
                 // `SegmentFetcher::open_segment`).
@@ -8540,8 +8556,9 @@ impl BlockRangeFetcher {
                         // miss forcing a follow-up request (#883), counted
                         // against the window like the tail-section misses below.
                         stats.probe_misses += 1;
+                        let reservation = self.reserve_fetch(len)?;
                         let (bytes, live) = self
-                            .place_extent(
+                            .cached_extent(
                                 seg_ref,
                                 tenant_hash,
                                 offset,
@@ -8550,14 +8567,13 @@ impl BlockRangeFetcher {
                                 ExtentClass::Probe,
                                 phases.metadata,
                                 &pin,
-                                &mut asm,
                                 accounting,
                             )
                             .await?;
                         if live {
                             stats.probe_gets += 1;
-                            live_probes.push((offset, bytes.clone()));
                         }
+                        probes.push((offset, bytes.clone(), live, reservation));
                         match open_from_suffix(&bytes, total_size)
                             .map_err(|source| corrupt(key, source))?
                         {
@@ -8571,18 +8587,26 @@ impl BlockRangeFetcher {
                         }
                     }
                 };
-                for (start, bytes) in &live_probes {
-                    self.settle_probe(
-                        seg_ref,
-                        tenant_hash,
-                        &footer,
-                        *start,
-                        bytes,
-                        ReadOutcome::Fetched,
-                        &pin,
-                        accounting,
-                    )
-                    .await;
+                for (start, bytes, live, reservation) in probes {
+                    let settled = live
+                        && self
+                            .settle_probe(
+                                seg_ref,
+                                tenant_hash,
+                                &footer,
+                                start,
+                                &bytes,
+                                ReadOutcome::Fetched,
+                                &pin,
+                                accounting,
+                            )
+                            .await;
+                    self.hold_placement(
+                        &mut asm,
+                        reservation,
+                        !live || self.admits(ExtentClass::Probe) || settled,
+                    );
+                    asm.place(key, start, bytes)?;
                 }
                 footer
             }
@@ -8657,6 +8681,7 @@ impl BlockRangeFetcher {
         self.place_section(
             seg_ref,
             tenant_hash,
+            &footer,
             skip_desc,
             phases.metadata,
             &pin,
@@ -8851,6 +8876,7 @@ impl BlockRangeFetcher {
             self.place_section(
                 seg_ref,
                 tenant_hash,
+                &footer,
                 section,
                 phases.metadata,
                 &pin,
@@ -9516,6 +9542,7 @@ impl BlockRangeFetcher {
             self.place_section(
                 seg_ref,
                 tenant_hash,
+                footer,
                 section,
                 phases.metadata,
                 pin,
@@ -9656,7 +9683,16 @@ impl BlockRangeFetcher {
             Ok::<_, LogFetchError>((run.abs_start, bytes, served))
         }))
         .await;
-        self.hold_placement(asm, reservation, self.admits(ExtentClass::Data));
+        // A run the cache served holds the cache entry's allocation, which
+        // under the tail scope is the only way a chunk run reaches the cache.
+        let served_from_cache = outcomes
+            .iter()
+            .any(|o| matches!(o, Ok((_, _, served)) if *served != ReadOutcome::Fetched));
+        self.hold_placement(
+            asm,
+            reservation,
+            self.admits(ExtentClass::Data) || served_from_cache,
+        );
         for outcome in outcomes {
             let (start, bytes, served) = outcome?;
             match served {
@@ -9897,7 +9933,9 @@ impl BlockRangeFetcher {
         // admitted stays too, redundant with these two: on a tiered cache a
         // first-touch object writes three small entries instead of one, which
         // is accepted because later reads hit the per-section keys and the
-        // span entry ages out.
+        // span entry ages out. Each section is admitted on its own class, so
+        // under the tail scope a section reaching into BLOCKS stays out even
+        // when the span itself was fetched outside the cache.
         if missing.len() > 1
             && let Some(cache) = &self.cache
         {
@@ -9905,6 +9943,9 @@ impl BlockRangeFetcher {
             for desc in &missing {
                 let section = resident_slice(&span, desc.offset, desc.len)
                     .ok_or_else(|| corrupt_range(key))?;
+                if !self.admits(ExtentClass::of_section(footer, desc)) {
+                    continue;
+                }
                 let cache_key =
                     CacheKey::new(tenant_hash.0, seg_ref.content_hash, desc.offset, desc.len);
                 cache
@@ -9983,6 +10024,7 @@ impl BlockRangeFetcher {
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
+        footer: &footer::LogFooter,
         section: &SectionDesc,
         phase: QueryPhase,
         pin: &EtagPin,
@@ -10001,7 +10043,7 @@ impl BlockRangeFetcher {
                 section.offset,
                 section.len,
                 GetRange::Range(start, end),
-                ExtentClass::of_section_kind(section.kind),
+                ExtentClass::of_section(footer, section),
                 phase,
                 pin,
                 asm,
@@ -12418,6 +12460,88 @@ mod whole_object_get_limiter_tests {
             "the overlap clears when the buffer drops"
         );
         assert_eq!(budget.reserved(), 0, "the reservation releases with it");
+    }
+
+    /// ADR-5087 decision 1 on the below-threshold whole-object branch of
+    /// `whole_object_bytes`: under `CacheAdmission::Tail` a whole-object read
+    /// is looked up and fetched but neither it nor any per-block entry is
+    /// admitted, so a repeat fetches the object again. The two production
+    /// funnels that reach the branch run twice each; `all` on the same object
+    /// admits the whole object, which is what the scope keeps out.
+    ///
+    /// FLIP: admitting on that branch whatever the scope (dropping the
+    /// `self.admission == CacheAdmission::All` guard) leaves the whole object
+    /// in the cache after the first round.
+    #[tokio::test]
+    async fn tail_scope_admits_nothing_on_the_whole_object_branch() {
+        let bytes = build_object();
+        let size = bytes.len() as u64;
+        let backend: Arc<dyn ObjectStoreBackend> = Arc::new(store_with_object(bytes).await);
+        let limits = ravel_cache::CacheLimits::new(16 * 1024 * 1024, 100, 16 * 1024 * 1024);
+        let cache = Arc::new(ravel_cache::Cache::new(limits));
+        let fetcher = LogSegmentFetcher::new(Arc::clone(&backend))
+            .with_cache(Arc::clone(&cache))
+            .with_cache_admission(CacheAdmission::Tail);
+        assert!(
+            size <= fetcher.block_range_threshold(),
+            "the fixture must take the whole-object branch"
+        );
+        let seg = seg_ref(size);
+        let query = LogQuery::new(i64::MIN, i64::MAX);
+
+        for round in 0..2 {
+            let accounting = QueryAccounting::new();
+            let out = fetcher
+                .fetch_accounted_with_tenant(&seg, TENANT, &query, &accounting)
+                .await
+                .expect("fetch")
+                .expect("ts-relevant");
+            assert_eq!(out.records.len(), 1);
+            let snap = accounting.snapshot();
+            assert_eq!(snap.s3_requests(AccountedOp::Get), 1, "round {round}");
+            assert_eq!(snap.cache_hits, 0, "round {round}");
+            assert!(
+                cache.is_empty(),
+                "fetch round {round} admitted {} entries",
+                cache.len()
+            );
+
+            let accounting = QueryAccounting::new();
+            let scan = fetcher
+                .scan_accounted_with_tenant(
+                    &seg,
+                    TENANT,
+                    &query,
+                    &ColumnSelection::all(),
+                    &accounting,
+                )
+                .await
+                .expect("scan")
+                .expect("ts-relevant");
+            drop(scan);
+            let snap = accounting.snapshot();
+            assert_eq!(snap.s3_requests(AccountedOp::Get), 1, "round {round}");
+            assert_eq!(snap.cache_hits, 0, "round {round}");
+            assert!(
+                cache.is_empty(),
+                "scan round {round} admitted {} entries",
+                cache.len()
+            );
+        }
+
+        let cache = Arc::new(ravel_cache::Cache::new(limits));
+        let fetcher = LogSegmentFetcher::new(backend).with_cache(Arc::clone(&cache));
+        fetcher
+            .fetch_accounted_with_tenant(&seg, TENANT, &query, &QueryAccounting::new())
+            .await
+            .expect("fetch")
+            .expect("ts-relevant");
+        assert_eq!(cache.len(), 1, "all admits the whole object");
+        assert!(
+            cache
+                .peek_uncounted(&CacheKey::new(TENANT.0, CONTENT_HASH, 0, size))
+                .is_some()
+        );
     }
 
     /// A block-range read that crosses over to a covering whole-object read
@@ -19348,6 +19472,504 @@ mod block_funnel_intent_tests {
             .expect("fetch blocks");
         assert_eq!(stats.block_cache_hits, BLOCKS, "{stats:?}");
         assert_eq!(stats.block_range_gets, 0, "{stats:?}");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tail_scope_range_class_tests {
+    //! ADR-5087 decision 1 against the footer's BLOCKS range: under
+    //! `CacheAdmission::Tail` no read whose range shares a byte with BLOCKS
+    //! is admitted, whatever section kind it reads. The hand-built footer
+    //! below overlaps two non-BLOCKS sections with BLOCKS, which
+    //! `validate_sections` does not refuse, since it checks bounds and kinds
+    //! but not that sections are disjoint.
+
+    use super::*;
+    use crate::fetcher::CacheFetchError;
+    use ravel_cache::{Cache, CacheLimits};
+    use ravel_logseg::RlogWriter;
+    use ravel_logseg::footer::COMP_NONE;
+    use ravel_logseg::writer::ObjectIdentity;
+    use ravel_object_store::PutOptions;
+    use ravel_object_store::memory::MemoryStore;
+    use uuid::Uuid;
+
+    const TENANT: TenantHash = TenantHash([7u8; 16]);
+    const CONTENT_HASH: [u8; 32] = [9u8; 32];
+    const KEY: &str = "t/overlap.rlog";
+    const SIZE: u64 = 128;
+    const BLOCKS_START: u64 = 16;
+    const BLOCKS_END: u64 = 64;
+
+    fn object() -> Bytes {
+        Bytes::from((0..SIZE).map(|i| i as u8).collect::<Vec<u8>>())
+    }
+
+    fn desc(section_kind: u32, offset: u64, len: u64) -> SectionDesc {
+        let bytes = object();
+        SectionDesc {
+            kind: section_kind,
+            offset,
+            len,
+            crc32c: crc32c::crc32c(&bytes[offset as usize..(offset + len) as usize]),
+            comp: COMP_NONE,
+            uncomp_len: len,
+            prefix_len: 0,
+        }
+    }
+
+    /// STREAM_DIR `[0, 16)`, BLOCKS `[16, 64)`, BLOOM `[48, 80)` and
+    /// FIELD_DIR `[56, 72)` overlapping BLOCKS, SKIP_IDX `[80, 96)` and
+    /// PAGE_DIR `[96, 112)` clear of it, and a trailer `[112, 128)`.
+    fn overlapping_footer() -> footer::LogFooter {
+        footer::LogFooter {
+            tenant_hash: TENANT.0,
+            shard: 0,
+            writer_id: [2u8; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            min_observed_ts_ns: 0,
+            max_observed_ts_ns: 0,
+            record_count: 1,
+            block_count: 1,
+            stream_count: 1,
+            sections: vec![
+                desc(kind::STREAM_DIR, 0, 16),
+                desc(kind::BLOCKS, BLOCKS_START, BLOCKS_END - BLOCKS_START),
+                desc(kind::BLOOM, 48, 32),
+                desc(kind::FIELD_DIR, 56, 16),
+                desc(kind::SKIP_IDX, 80, 16),
+                desc(kind::PAGE_DIR, 96, 16),
+            ],
+            level: 0,
+            input_set_hash: Vec::new(),
+            part_index: 0,
+            sort_descriptor: None,
+            clustering_generation: 0,
+            unknown_section_kinds: Vec::new(),
+        }
+    }
+
+    fn section(section_kind: u32) -> SectionDesc {
+        *overlapping_footer()
+            .section(section_kind)
+            .expect("fixture section")
+    }
+
+    fn overlaps_blocks(start: u64, len: u64) -> bool {
+        start < BLOCKS_END && BLOCKS_START < start + len
+    }
+
+    fn seg_ref_sized(size: u64) -> SegmentRef {
+        SegmentRef {
+            data_object_key: KEY.to_string(),
+            object_size: size,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+            ingest_hour_bucket: 0,
+            sample_count: 1,
+            series_count: 0,
+            shard: 0,
+            content_hash: CONTENT_HASH,
+            writer_id: Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+            declared_column_stats: Default::default(),
+        }
+    }
+
+    fn limits() -> CacheLimits {
+        CacheLimits::new(16 << 20, 1024, 16 << 20)
+    }
+
+    async fn store_with(bytes: Bytes) -> Arc<dyn ObjectStoreBackend> {
+        let store = MemoryStore::new();
+        store
+            .put(KEY, bytes, PutOptions::default())
+            .await
+            .expect("put");
+        Arc::new(store)
+    }
+
+    /// A fetcher over the fixture object under `admission`, with a coalescing
+    /// gap wide enough to bridge BLOCKS.
+    async fn fixture_fetcher(
+        admission: CacheAdmission,
+    ) -> (BlockRangeFetcher, Arc<Cache<CacheFetchError>>) {
+        let cache = Arc::new(Cache::new(limits()));
+        let fetcher = BlockRangeFetcher::new(store_with(object()).await)
+            .with_cache(Arc::clone(&cache))
+            .with_cache_admission(admission)
+            .with_coalesce_gap(SIZE);
+        (fetcher, cache)
+    }
+
+    fn resident(cache: &Cache<CacheFetchError>, start: u64, len: u64) -> bool {
+        cache
+            .peek_uncounted(&CacheKey::new(TENANT.0, CONTENT_HASH, start, len))
+            .is_some()
+    }
+
+    /// A whole non-BLOCKS section is classed by its range: `Data` when it
+    /// shares a byte with BLOCKS, as FIELD_DIR and BLOOM do here. Runs,
+    /// KEY_IDX ranges and the trailer are classed the same way.
+    ///
+    /// FLIP: classing a whole section by its kind alone makes FIELD_DIR and
+    /// BLOOM `Tail`.
+    #[test]
+    fn a_section_overlapping_blocks_is_data_whatever_its_kind() {
+        let footer = overlapping_footer();
+        let mut overlapping = 0;
+        for desc in &footer.sections {
+            let expected = if desc.kind == kind::BLOCKS || overlaps_blocks(desc.offset, desc.len) {
+                ExtentClass::Data
+            } else {
+                ExtentClass::Tail
+            };
+            if desc.kind != kind::BLOCKS && expected == ExtentClass::Data {
+                overlapping += 1;
+            }
+            assert_eq!(
+                ExtentClass::of_section(&footer, desc),
+                expected,
+                "section kind {}",
+                desc.kind
+            );
+        }
+        assert_eq!(overlapping, 2, "FIELD_DIR and BLOOM overlap BLOCKS");
+
+        for (start, len, expected) in [
+            (0, 96, ExtentClass::Data),
+            (60, 10, ExtentClass::Data),
+            (0, BLOCKS_START, ExtentClass::Tail),
+            (BLOCKS_END, 1, ExtentClass::Tail),
+            (80, 32, ExtentClass::Tail),
+            (112, 16, ExtentClass::Tail),
+        ] {
+            assert_eq!(
+                ExtentClass::of_section_run(&footer, start, len),
+                expected,
+                "[{start}, {})",
+                start + len
+            );
+        }
+    }
+
+    /// `place_section` and `plan_section_raw` under `tail` admit every
+    /// non-BLOCKS section clear of BLOCKS and none that overlaps it; under
+    /// `all` they admit each one.
+    ///
+    /// FLIP: classing these reads by section kind admits FIELD_DIR and BLOOM
+    /// under `tail`.
+    #[tokio::test]
+    async fn tail_scope_admits_no_whole_section_overlapping_blocks() {
+        let footer = overlapping_footer();
+        let wanted: Vec<SectionDesc> = footer
+            .sections
+            .iter()
+            .copied()
+            .filter(|d| d.kind != kind::BLOCKS)
+            .collect();
+        for admission in [CacheAdmission::Tail, CacheAdmission::All] {
+            let (placing, placed) = fixture_fetcher(admission).await;
+            let (planning, planned) = fixture_fetcher(admission).await;
+            for desc in &wanted {
+                let mut asm = ObjectAssembler::new(&placing.assembly_gauge, SIZE);
+                placing
+                    .place_section(
+                        &seg_ref_sized(SIZE),
+                        TENANT,
+                        &footer,
+                        desc,
+                        QueryPhase::Scan,
+                        &EtagPin::default(),
+                        &mut asm,
+                        &QueryAccounting::new(),
+                        &mut BlockRangeStats::default(),
+                    )
+                    .await
+                    .expect("place section");
+                let raw = planning
+                    .plan_section_raw(
+                        &seg_ref_sized(SIZE),
+                        TENANT,
+                        &footer,
+                        desc,
+                        &[],
+                        QueryPhase::Plan,
+                        &EtagPin::default(),
+                        &QueryAccounting::new(),
+                        &mut BlockRangeStats::default(),
+                    )
+                    .await
+                    .expect("plan section");
+                assert_eq!(raw.len() as u64, desc.len);
+            }
+            for desc in &wanted {
+                let expected =
+                    admission == CacheAdmission::All || !overlaps_blocks(desc.offset, desc.len);
+                for (site, cache) in [("place_section", &placed), ("plan_section_raw", &planned)] {
+                    assert_eq!(
+                        resident(cache, desc.offset, desc.len),
+                        expected,
+                        "{admission:?} {site}: section kind {}",
+                        desc.kind
+                    );
+                }
+            }
+        }
+    }
+
+    /// `place_front_sections` fetches STREAM_DIR and FIELD_DIR in one span
+    /// `[0, 72)`, which reaches into BLOCKS. Under `tail` neither the span nor
+    /// FIELD_DIR's per-section entry is admitted, and STREAM_DIR's is.
+    ///
+    /// FLIP: admitting each section of the span without its own class, or
+    /// forcing the span's class to `Tail`, leaves a BLOCKS byte in the cache.
+    #[tokio::test]
+    async fn tail_scope_front_span_admits_only_the_section_clear_of_blocks() {
+        let footer = overlapping_footer();
+        let stream = section(kind::STREAM_DIR);
+        let field = section(kind::FIELD_DIR);
+        let span_end = field.offset + field.len;
+        for admission in [CacheAdmission::Tail, CacheAdmission::All] {
+            let (fetcher, cache) = fixture_fetcher(admission).await;
+            let mut asm = ObjectAssembler::new(&fetcher.assembly_gauge, SIZE);
+            let mut stats = BlockRangeStats::default();
+            fetcher
+                .place_front_sections(
+                    &seg_ref_sized(SIZE),
+                    TENANT,
+                    &footer,
+                    QueryPhase::Scan,
+                    &EtagPin::default(),
+                    &mut asm,
+                    &QueryAccounting::new(),
+                    &mut stats,
+                )
+                .await
+                .expect("place front sections");
+            assert_eq!(stats.metadata_gets, 1, "one span GET: {stats:?}");
+            let all = admission == CacheAdmission::All;
+            assert_eq!(resident(&cache, 0, span_end), all, "{admission:?} span");
+            assert!(
+                resident(&cache, stream.offset, stream.len),
+                "{admission:?} STREAM_DIR"
+            );
+            assert_eq!(
+                resident(&cache, field.offset, field.len),
+                all,
+                "{admission:?} FIELD_DIR"
+            );
+            assert_eq!(cache.len(), if all { 3 } else { 1 }, "{admission:?}");
+        }
+    }
+
+    /// A coalesced run of two sections on either side of BLOCKS, through
+    /// both coalescing sites, and a KEY_IDX range reaching into BLOCKS, are
+    /// not admitted under `tail`; a run and a range clear of BLOCKS are.
+    ///
+    /// FLIP: forcing the class of `ensure_tail_plan_sections`' run,
+    /// `place_sections_coalesced`'s run or `key_index_read`'s range to
+    /// `Tail` admits the bridging read.
+    #[tokio::test]
+    async fn tail_scope_admits_no_run_or_key_range_reaching_blocks() {
+        let footer = overlapping_footer();
+        let seg = seg_ref_sized(SIZE);
+        let pin = EtagPin::default();
+        let accounting = QueryAccounting::new();
+        let (bridging, clear) = (
+            [kind::STREAM_DIR, kind::SKIP_IDX],
+            [kind::SKIP_IDX, kind::PAGE_DIR],
+        );
+        let (clear_start, clear_len) = (80, 32);
+
+        for kinds in [bridging, clear] {
+            let (fetcher, cache) = fixture_fetcher(CacheAdmission::Tail).await;
+            let mut resident_runs = Vec::new();
+            let mut stats = BlockRangeStats::default();
+            fetcher
+                .ensure_tail_plan_sections(
+                    &seg,
+                    TENANT,
+                    &footer,
+                    &kinds,
+                    QueryPhase::Plan,
+                    &mut resident_runs,
+                    &pin,
+                    &accounting,
+                    &mut stats,
+                )
+                .await
+                .expect("ensure tail plan sections");
+            assert_eq!(stats.metadata_gets, 1, "one run: {stats:?}");
+            assert_eq!(
+                cache.len(),
+                usize::from(kinds == clear),
+                "ensure_tail_plan_sections {kinds:?}"
+            );
+
+            let (fetcher, cache) = fixture_fetcher(CacheAdmission::Tail).await;
+            let mut asm = ObjectAssembler::new(&fetcher.assembly_gauge, SIZE);
+            let mut stats = BlockRangeStats::default();
+            let sections: Vec<SectionDesc> = kinds.iter().map(|&k| section(k)).collect();
+            fetcher
+                .place_sections_coalesced(
+                    &seg,
+                    TENANT,
+                    &footer,
+                    &sections,
+                    QueryPhase::Scan,
+                    &pin,
+                    &mut asm,
+                    &accounting,
+                    &mut stats,
+                )
+                .await
+                .expect("place sections coalesced");
+            assert_eq!(stats.metadata_gets, 1, "one run: {stats:?}");
+            assert_eq!(
+                cache.len(),
+                usize::from(kinds == clear),
+                "place_sections_coalesced {kinds:?}"
+            );
+            if kinds == clear {
+                assert!(resident(&cache, clear_start, clear_len));
+            }
+        }
+
+        let (fetcher, cache) = fixture_fetcher(CacheAdmission::Tail).await;
+        for range in [60..70, 100..110] {
+            let bytes = fetcher
+                .key_index_read(&seg, TENANT, &footer, &[], range.clone(), &pin, &accounting)
+                .await
+                .expect("key index read");
+            assert_eq!(bytes.len() as u64, range.end - range.start);
+        }
+        assert!(!resident(&cache, 60, 10), "a KEY_IDX range into BLOCKS");
+        assert!(resident(&cache, 100, 10), "a KEY_IDX range clear of BLOCKS");
+        assert_eq!(cache.len(), 1);
+    }
+
+    /// One record, so one block, written by the production writer, with
+    /// every other section after BLOCKS.
+    fn rlog_object() -> (Bytes, u64) {
+        let identity = ObjectIdentity {
+            tenant_hash: TENANT.0,
+            shard: 0,
+            writer_id: [2u8; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+        };
+        let resource = vec![("service.name".to_string(), AttrValue::Str("svc".into()))];
+        let record = LogRecord {
+            stream_id: ravel_types::logstream::log_stream_id(&resource, "scope", "1.0", &[]),
+            stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            ts_ns: 0,
+            observed_ts_ns: 0,
+            severity_num: 9,
+            severity_text: "INFO".into(),
+            body: "hello world".into(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        };
+        let mut writer = RlogWriter::new(RlogConfig::default(), identity);
+        writer.push(record).expect("push");
+        let bytes = Bytes::from(writer.finish().expect("finish"));
+        let size = bytes.len() as u64;
+        let SuffixOutcome::Ready(footer) = open_from_suffix(&bytes, size).expect("footer") else {
+            panic!("a whole object holds its footer");
+        };
+        let blocks = *footer.section(kind::BLOCKS).expect("BLOCKS");
+        let blocks_end = blocks.offset + blocks.len;
+        assert!(
+            footer
+                .sections
+                .iter()
+                .all(|s| s.kind == kind::BLOCKS || s.offset >= blocks_end),
+            "every other section lies after BLOCKS"
+        );
+        (bytes, size - blocks_end)
+    }
+
+    /// The handoff ledger under `tail`. A probe `settle_probe` admitted is
+    /// held under the cache's ledger and the fetch's, so its reservation is
+    /// marked handed off; the BLOCKS bytes fetched outside the cache are not.
+    /// On a repeat over a cache an `all` read already filled, every byte the
+    /// read places is the cache's (the probe and the chunk runs both hit), so
+    /// every reservation is marked.
+    ///
+    /// FLIP: placing the probe before `settle_probe` decides it (its
+    /// reservation held unmarked) leaves the first overlap at 0, and marking
+    /// a chunk-run reservation by the scope alone leaves the repeat's overlap
+    /// short of what it holds.
+    #[tokio::test]
+    async fn tail_scope_marks_settled_probes_and_cache_hits_handed_off() {
+        let (bytes, tail_len) = rlog_object();
+        let size = bytes.len() as u64;
+        let seg = seg_ref_sized(size);
+        let backend = store_with(bytes).await;
+        let cache = Arc::new(Cache::new(limits()));
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(16 << 20));
+        let build = |admission| {
+            BlockRangeFetcher::new(Arc::clone(&backend))
+                .with_cache(Arc::clone(&cache))
+                .with_cache_admission(admission)
+                .with_memory_budget(Arc::clone(&budget))
+                .with_whole_object_threshold(0)
+                .with_coverage_threshold(2.0)
+                .with_suffix_len(tail_len)
+        };
+
+        let tail = build(CacheAdmission::Tail);
+        let (placed, stats) = tail
+            .fetch_object(&seg, TENANT, i64::MIN, i64::MAX, &QueryAccounting::new())
+            .await
+            .expect("first fetch");
+        assert!(!stats.whole_object, "{stats:?}");
+        assert_eq!(stats.probe_gets, 1, "{stats:?}");
+        assert_eq!(stats.metadata_gets, 0, "the probe holds every section");
+        assert!(stats.data_gets > 0, "{stats:?}");
+        assert!(resident(&cache, size - tail_len, tail_len), "probe settled");
+        assert_eq!(cache.len(), 1, "only the probe is admitted");
+        assert_eq!(
+            budget.handoff_overlap(),
+            tail_len,
+            "the settled probe, and no BLOCKS byte, is under both ledgers"
+        );
+        drop(placed);
+        assert_eq!(budget.reserved(), 0);
+
+        let (warm, _) = build(CacheAdmission::All)
+            .fetch_object(&seg, TENANT, i64::MIN, i64::MAX, &QueryAccounting::new())
+            .await
+            .expect("all fetch");
+        drop(warm);
+        assert_eq!(budget.reserved(), 0);
+
+        let (placed, stats) = tail
+            .fetch_object(&seg, TENANT, i64::MIN, i64::MAX, &QueryAccounting::new())
+            .await
+            .expect("repeat fetch");
+        assert_eq!(stats.probe_gets, 0, "{stats:?}");
+        assert_eq!(stats.data_gets, 0, "{stats:?}");
+        assert!(stats.block_cache_hits > 0, "{stats:?}");
+        let held = budget.reserved();
+        assert!(held > tail_len, "the probe and the chunk runs are held");
+        assert_eq!(
+            budget.handoff_overlap(),
+            held,
+            "every byte the repeat holds is a cache entry's"
+        );
+        drop(placed);
     }
 }
 

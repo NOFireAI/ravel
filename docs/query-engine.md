@@ -8491,14 +8491,15 @@ miss the scope does not admit is fetched from the store outside the cache's
 single-flight. So under `tail` a repeated
 statement is served its tail extents from the cache but cannot reuse any BLOCKS
 range or whole-object read from an earlier statement, and pays those bytes
-again. Under `tail` a read of one whole section is admitted by its kind, and
-any other read (the suffix probe, a footer chase, a coalesced run of sections,
-the trailer range, a KEY_IDX range) only when its byte range shares no byte
-with the BLOCKS section the object's parsed footer locates; the suffix probe
-and a footer chase are read before that footer, so a miss on either is
-fetched outside the cache and admitted after the footer is parsed, and each
-statement that probes an object whose tail is shorter than the probe fetches
-that probe again. The scope
+again. Under `tail` every read (one whole section, the suffix probe, a footer
+chase, a coalesced run of sections, the trailer range, a KEY_IDX range) is
+admitted only when its byte range shares no byte with the BLOCKS section the
+object's parsed footer locates, so a non-BLOCKS section that a malformed
+footer places over BLOCKS is not admitted either; the suffix probe and a
+footer chase are read before that footer, so a miss on either is fetched
+outside the cache and admitted after the footer is parsed, and each statement
+that probes an object whose tail is shorter than the probe fetches that probe
+again. The scope
 applies to the logs
 fetchers (the SQL logs scan, the `QueryEngine`'s logs fetcher and the startup
 warm-up's logs reads); the samples and spans fetchers and the catalog byte
