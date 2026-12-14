@@ -455,6 +455,14 @@ for r in (1, 2, 3):
                     probe = int(opts.get("probecold", 400000) if k == 0 else opts.get("probehot", 0))
                     line["s3GetWireBytes"] += probe
                     line["probeTailSectionWireBytes"] = probe
+                # keyidx=TAG|all: the keyIndex phase's bytes, keycold
+                # (default 400000) on the cold try and keyhot (default 0) on
+                # each hot try, on top of the line's bytes. Every other line
+                # carries no keyIndex key.
+                if opts.get("keyidx") in (tag, "all"):
+                    key = int(opts.get("keycold", 400000) if k == 0 else opts.get("keyhot", 0))
+                    line["s3GetWireBytes"] += key
+                    line["keyIndexS3GetWireBytes"] = key
                 # probewhole=TAG: 400000 more cold-try bytes from a probe
                 # whole-object read, which hot tries read none of.
                 if opts.get("probewhole") == tag and k == 0:
@@ -464,6 +472,7 @@ for r in (1, 2, 3):
                 if r == 1 and k == 0:
                     for opt, key in (("badtail", "planTailSectionWireBytes"),
                                      ("badprobetail", "probeTailSectionWireBytes"),
+                                     ("badkeyidx", "keyIndexS3GetWireBytes"),
                                      ("badresolve", "resolveS3GetWireBytes")):
                         if opts.get(opt) == tag:
                             line[key] = json.loads(opts["badval"])
@@ -539,10 +548,10 @@ judge_case "judge passes a hot try with zero tail-section bytes and equal data b
 # data), and a check that flags every statement's tail drop.
 judge_case "judge flags a hot try whose whole-object and tail plan bytes both dropped" 1 '^MISS +hot_cache_leaks +6 ' wholeleak=Q07
 judge_case "judge names the whole-object leak by its data bytes" 1 '^LEAK +round 1 Q07 try 2: 200000 data bytes .*cold try read 1000000 ' wholeleak=Q07
-judge_case "judge reports hot over cold tail-section bytes as 0" 0 '^PASS +hot_tail_section_ratio +0\.0000 +\[0, 0\.0500\]  ADR-5087 decision 4, predicted$'
+judge_case "judge reports hot over cold plan tail-section bytes as 0" 0 '^PASS +hot_tail_section_ratio_plan +0\.0000 +\[0, 0\.0500\]  ADR-5087 decision 4 as amended 2026-12-14 \(per-phase ratio, issue #5132\), predicted$'
 # Catches: a run whose hot tries were not served their tails from a cache
 # passing, which is what a figure judged against no band would do.
-judge_case "judge fails hot tail-section bytes at 10% of cold" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' hottail=0.1
+judge_case "judge fails hot tail-section bytes at 10% of cold" 1 '^MISS +hot_tail_section_ratio_plan +0\.1000 ' hottail=0.1
 # Catches: a cold sum of 0 reported as a ratio of 0, which the band passes.
 # Catches: tail-section bytes subtracted from the cold try only. The leaking
 # try 3 reads 500000 data bytes plus 500000 tail-section bytes, so a check
@@ -552,16 +561,16 @@ judge_case "judge counts the leak whose hot try reads tail-section bytes" 1 '^MI
 # Catches: the ratio taking the smaller hot try's tail-section bytes, or one
 # fixed try's. Tries 2 and 3 read 30000 and 0 (then 0 and 30000); the larger,
 # 10% of the cold try's 300000, fails the band either way round.
-judge_case "judge takes the larger hot try's tail-section bytes when try 2 is larger" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' tail2=30000 tail3=0
-judge_case "judge takes the larger hot try's tail-section bytes when try 3 is larger" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' tail2=0 tail3=30000
+judge_case "judge takes the larger hot try's tail-section bytes when try 2 is larger" 1 '^MISS +hot_tail_section_ratio_plan +0\.1000 ' tail2=30000 tail3=0
+judge_case "judge takes the larger hot try's tail-section bytes when try 3 is larger" 1 '^MISS +hot_tail_section_ratio_plan +0\.1000 ' tail2=0 tail3=30000
 # Catches: the ratio summed over every statement. Q85 is outside the common
 # set and reads 100 times its cold tail-section bytes on each hot try.
-judge_case "judge sums the tail-section ratio over the common set only" 0 '^PASS +hot_tail_section_ratio +0\.0000 ' bigtail=Q85
+judge_case "judge sums the tail-section ratio over the common set only" 0 '^PASS +hot_tail_section_ratio_plan +0\.0000 ' bigtail=Q85
 # Catches: a ratio rounded before the band check. 15000 of 300000 is exactly
 # the band's 0.05; 15013 is 0.050043, which rounds to 0.0500 and must still
 # fail.
-judge_case "judge passes hot tail-section bytes at exactly 5% of cold" 0 '^PASS +hot_tail_section_ratio +0\.0500 ' hottailbytes=15000
-judge_case "judge fails hot tail-section bytes just above 5% of cold, though it prints 0.0500" 1 '^MISS +hot_tail_section_ratio +0\.0500 ' hottailbytes=15013
+judge_case "judge passes hot tail-section bytes at exactly 5% of cold" 0 '^PASS +hot_tail_section_ratio_plan +0\.0500 ' hottailbytes=15000
+judge_case "judge fails hot tail-section bytes just above 5% of cold, though it prints 0.0500" 1 '^MISS +hot_tail_section_ratio_plan +0\.0500 ' hottailbytes=15013
 judge_case "judge fails a 0 cold tail-section sum as not computable" 1 '^ERROR +hot_tail_section_ratio not computable' coldtail0=1
 judge_case "judge reports the not-computable ratio as missing, not 0" 1 '^MISSING hot_tail_section_ratio' coldtail0=1
 # Catches: a stats line with no tail-section key refused as unreadable, or
@@ -571,7 +580,7 @@ judge_case "judge reads a stats line with no tail-section key without an error" 
 # Catches: a stats-line validation that checks resolveS3GetWireBytes but not
 # planTailSectionWireBytes. A negative tail figure then inflates the line's
 # data bytes, and a non-integer one is summed as a float or crashes the judge.
-BADKEYS_LINE='^ERROR +round 1 stats line [0-9]+: s3GetRequests, s3GetWireBytes, resolveS3GetWireBytes, planTailSectionWireBytes and probeTailSectionWireBytes must be non-negative integers$'
+BADKEYS_LINE='^ERROR +round 1 stats line [0-9]+: s3GetRequests, s3GetWireBytes, resolveS3GetWireBytes, planTailSectionWireBytes, probeTailSectionWireBytes and keyIndexS3GetWireBytes must be non-negative integers$'
 judge_case "judge refuses a stats line whose resolveS3GetWireBytes is negative" 1 "$BADKEYS_LINE" badresolve=Q07 badval=-1
 judge_case "judge refuses a stats line whose planTailSectionWireBytes is negative" 1 "$BADKEYS_LINE" badtail=Q07 badval=-1
 judge_case "judge refuses a stats line whose planTailSectionWireBytes is not an integer" 1 "$BADKEYS_LINE" badtail=Q07 'badval=1.5'
@@ -582,7 +591,7 @@ judge_case "judge refuses a stats line whose probeTailSectionWireBytes is not an
 judge_case "judge refuses a stats line whose probeTailSectionWireBytes is a string" 1 "$BADKEYS_LINE" badprobetail=Q07 'badval="400000"'
 # Catches: a probe tail figure larger than the line's bytes leaving negative
 # data bytes. 3000000 exceeds Q07's cold try's 1500000 wire bytes.
-judge_case "judge refuses probe tail-section bytes above the line's wire bytes" 1 '^ERROR +round 1 stats line [0-9]+: resolveS3GetWireBytes plus planTailSectionWireBytes plus probeTailSectionWireBytes exceeds s3GetWireBytes$' badprobetail=Q07 badval=3000000
+judge_case "judge refuses probe tail-section bytes above the line's wire bytes" 1 '^ERROR +round 1 stats line [0-9]+: resolveS3GetWireBytes plus planTailSectionWireBytes plus probeTailSectionWireBytes plus keyIndexS3GetWireBytes exceeds s3GetWireBytes$' badprobetail=Q07 badval=3000000
 # Catches: a leak check that counts probe tail-section bytes as data. Q07's
 # cold try reads 400000 probe tail-section bytes its hot tries are served
 # from the cache, 29% of its 1400000 data bytes under that check, so it flags
@@ -592,11 +601,41 @@ judge_case "judge passes a hot try whose only drop is probe tail-section bytes" 
 # Catches: the whole probe phase exempted. Q07's cold try also reads 400000
 # probe whole-object bytes, which are data, and its hot tries none.
 judge_case "judge flags a hot try whose probe whole-object bytes dropped" 1 '^MISS +hot_cache_leaks +6 ' probetail=Q07 probewhole=Q07
-# Catches: a ratio over plan tail-section bytes only (0.0000, which passes),
-# or one that adds probe bytes to the hot sum only (0.2000). Every common
-# statement reads 300000 plan and 300000 probe tail-section bytes cold and
-# 60000 probe bytes on each hot try: 60000 of 600000.
-judge_case "judge sums probe tail-section bytes into the hot tail-section ratio" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' probetail=all probecold=300000 probehot=60000
+# Issue #5132. Catches: a probe ratio left unjudged, or one diluted by the plan
+# phase. Every common statement reads 300000 plan and 300000 probe
+# tail-section bytes cold and 60000 probe bytes on each hot try: the probe
+# phase's 60000 of 300000 fails, though the pooled 60000 of 600000 is reported.
+judge_case "judge fails the probe tail-section ratio above 5%" 1 '^MISS +hot_tail_section_ratio_probe +0\.2000 +\[0, 0\.0500\] ' probetail=all probecold=300000 probehot=60000
+judge_case "judge reports the pooled tail-section ratio and does not judge it" 1 '^REPORT +hot_tail_section_ratio +0\.1000 +\(no band' probetail=all probecold=300000 probehot=60000
+# Catches: the tail-cache ratio judged pooled (the #5121 review). The plan
+# phase's 300000 cold bytes are read again in full on every hot try, which the
+# pooled 300000 of 6300000 (0.0476) passes beside a 6000000-byte probe phase
+# the cache served.
+judge_case "judge fails a plan phase the cache did not serve beside a larger probe phase it did" 1 '^MISS +hot_tail_section_ratio_plan +1\.0000 ' hottail=1 probetail=all probecold=6000000 probehot=0
+judge_case "judge reports the diluted pooled ratio as 0.0476" 1 '^REPORT +hot_tail_section_ratio +0\.0476 ' hottail=1 probetail=all probecold=6000000 probehot=0
+# Issue #5132. Catches: a leak check that counts keyIndex bytes as data. Q07's
+# cold try reads 400000 keyIndex bytes its hot tries are served from the
+# cache, 29% of its 1400000 data bytes under that check, so it flags all six
+# hot tries. Every other line carries no keyIndex key, so this run also
+# passes only if a missing key reads 0.
+judge_case "judge passes a hot try whose only drop is keyIndex bytes" 0 '^PASS +hot_cache_leaks +0 ' keyidx=Q07
+# Catches: the keyIndex exemption swallowing a real data drop beside it.
+judge_case "judge still flags a data drop on a statement that reads keyIndex bytes" 1 '^MISS +hot_cache_leaks +3 ' keyidx=Q07 leak=Q07
+judge_case "judge refuses a stats line whose keyIndexS3GetWireBytes is negative" 1 "$BADKEYS_LINE" badkeyidx=Q07 badval=-1
+judge_case "judge refuses a stats line whose keyIndexS3GetWireBytes is not an integer" 1 "$BADKEYS_LINE" badkeyidx=Q07 'badval=1.5'
+judge_case "judge refuses a stats line whose keyIndexS3GetWireBytes is a string" 1 "$BADKEYS_LINE" badkeyidx=Q07 'badval="400000"'
+judge_case "judge refuses keyIndex bytes above the line's wire bytes" 1 '^ERROR +round 1 stats line [0-9]+: resolveS3GetWireBytes plus planTailSectionWireBytes plus probeTailSectionWireBytes plus keyIndexS3GetWireBytes exceeds s3GetWireBytes$' badkeyidx=Q07 badval=3000000
+# Catches: a keyIndex phase whose hot tries were not served from the cache
+# passing. 30000 of 300000 on every common statement.
+judge_case "judge fails the keyIndex ratio above 5%" 1 '^MISS +hot_tail_section_ratio_keyindex +0\.1000 +\[0, 0\.0500\] ' keyidx=all keycold=300000 keyhot=30000
+judge_case "judge passes the keyIndex ratio at 0 when the cache serves it" 0 '^PASS +hot_tail_section_ratio_keyindex +0\.0000 ' keyidx=all
+# Catches: a phase with no cold bytes judged as 0 (a pass that proves nothing)
+# or failed as missing. The default fixture writes no probe or keyIndex key.
+judge_case "judge reports a probe phase with a 0 cold sum as not applicable" 0 '^N/A +hot_tail_section_ratio_probe +not applicable: the cold tries read 0 bytes in this phase'
+judge_case "judge reports a keyIndex phase with a 0 cold sum as not applicable" 0 '^N/A +hot_tail_section_ratio_keyindex +not applicable: the cold tries read 0 bytes in this phase'
+judge_case "judge reports a plan phase with a 0 cold sum as not applicable while keyIndex has bytes" 0 '^N/A +hot_tail_section_ratio_plan +not applicable' coldtail0=1 keyidx=all
+judge_case "judge fails every phase at a 0 cold sum as not computable" 1 '^ERROR +hot_tail_section_ratio not computable: .* sum to 0 in every phase' coldtail0=1
+judge_case "judge reports the per-phase ratios missing when no phase is computable" 1 '^MISSING hot_tail_section_ratio_keyindex' coldtail0=1
 # Catches: an answered common-set statement with no S3 figures left out of the
 # GET sum silently, or timed-out statements (which write no stats line)
 # counted as missing.
@@ -652,15 +691,27 @@ if [ "$code" = 1 ] && grep -qE '^MISS +hot_over_cold +0\.9447 +\[0\.9447, ' "$TM
 else
   fail "hot over cold unrounded" "exit $code; $(grep -E 'hot_over_cold|judge:' "$TMP/hoc.out")"
 fi
-# Catches: a hot_tail_section_ratio band looser than ADR-5087's 5% accepted.
-sed '/^\[band.otel_logs_1b.hot_tail_section_ratio\]/,/^max/s/^max = .*/max = 0.1/' "$KIT_SRC/prereg.toml" >"$TMP/loose.toml"
+# Catches: a per-phase tail-section ratio band looser than ADR-5087's 5%
+# accepted.
 python3 "$TMP/mkfix.py" "$TMP/loosefix"
+for phase in plan probe keyindex; do
+  sed "/^\\[band.otel_logs_1b.hot_tail_section_ratio_$phase\\]/,/^max/s/^max = .*/max = 0.1/" "$KIT_SRC/prereg.toml" >"$TMP/loose.toml"
+  code=0
+  python3 "$KIT_SRC/judge" --prereg "$TMP/loose.toml" --run-toml "$JUDGE_TOML" --out "$TMP/loosefix" >"$TMP/loose.out" 2>&1 || code=$?
+  if [ "$code" = 2 ] && grep -q "hot_tail_section_ratio_$phase\\] max 0.1 exceeds \\[meta\\] tail_cache_ratio 0.05" "$TMP/loose.out"; then
+    pass "judge refuses a hot_tail_section_ratio_$phase band above tail_cache_ratio"
+  else
+    fail "loose $phase tail band" "exit $code; $(cat "$TMP/loose.out")"
+  fi
+done
+# Catches: the pooled ratio judged again, which a large served phase dilutes.
+{ cat "$KIT_SRC/prereg.toml"; printf '\n[band.otel_logs_1b.hot_tail_section_ratio]\nmin = 0\nmax = 0.05\nsource = "test"\n'; } >"$TMP/pooled.toml"
 code=0
-python3 "$KIT_SRC/judge" --prereg "$TMP/loose.toml" --run-toml "$JUDGE_TOML" --out "$TMP/loosefix" >"$TMP/loose.out" 2>&1 || code=$?
-if [ "$code" = 2 ] && grep -q 'hot_tail_section_ratio\] max 0.1 exceeds \[meta\] tail_cache_ratio 0.05' "$TMP/loose.out"; then
-  pass "judge refuses a hot_tail_section_ratio band above tail_cache_ratio"
+python3 "$KIT_SRC/judge" --prereg "$TMP/pooled.toml" --run-toml "$JUDGE_TOML" --out "$TMP/loosefix" >"$TMP/pooled.out" 2>&1 || code=$?
+if [ "$code" = 2 ] && grep -q 'hot_tail_section_ratio\]: the pooled ratio is reported, not judged' "$TMP/pooled.out"; then
+  pass "judge refuses a band for the pooled hot_tail_section_ratio"
 else
-  fail "loose tail band" "exit $code; $(cat "$TMP/loose.out")"
+  fail "pooled tail band" "exit $code; $(cat "$TMP/pooled.out")"
 fi
 
 # --- fetch.sh --------------------------------------------------------------

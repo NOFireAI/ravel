@@ -11,13 +11,14 @@ timeout_s = 60
 # The common set the geomeans run over, as inclusive tag ranges.
 common_set = ["Q01-Q12", "Q14-Q21", "Q25-Q32", "Q54-Q58", "Q60-Q83"]
 common_count = 57
-# A hot try whose data bytes (S3 wire bytes less the resolve phase's and the
-# plan phase's tail-section bytes) fall below this fraction of its cold try's
-# is a cache leak.
+# A hot try whose data bytes (S3 wire bytes less the resolve phase's, the plan
+# and probe phases' tail-section bytes and the keyIndex phase's bytes) fall
+# below this fraction of its cold try's is a cache leak.
 leak_ratio = 0.9
-# The most the hot tries' plan tail-section bytes over the common set may be,
-# as a fraction of the cold tries' (ADR-5087 decision 4). judge refuses a
-# hot_tail_section_ratio band whose max exceeds it.
+# The most the hot tries' bytes of one exempt phase (plan tail, probe tail,
+# keyIndex) over the common set may be, as a fraction of the cold tries' same
+# phase (ADR-5087 decision 4 as amended). judge refuses a band for any
+# hot_tail_section_ratio_<phase> whose max exceeds it.
 tail_cache_ratio = 0.05
 
 [stats]
@@ -26,15 +27,19 @@ tail_cache_ratio = 0.05
 # requests and S3 GET wire bytes of that call, and the resolve phase's share of
 # those bytes, which the leak check leaves out (ADR-4991 decision 3), and the
 # plan phase's tail-section share, which the leak check also leaves out and
-# hot_tail_section_ratio sums (ADR-5087 decision 4), and the probe phase's
-# tail-section share, which both treat the same way (issue #5121). A line with
-# no tail_bytes_key or no probe_tail_bytes_key counts 0 bytes for it.
+# hot_tail_section_ratio_plan sums (ADR-5087 decision 4), the probe phase's
+# tail-section share, which the leak check leaves out and
+# hot_tail_section_ratio_probe sums (issue #5121), and the keyIndex phase's
+# share, which the leak check leaves out and hot_tail_section_ratio_keyindex
+# sums (issue #5132). A line with no tail_bytes_key, probe_tail_bytes_key or
+# keyindex_bytes_key counts 0 bytes for it.
 query_key = "tag"
 gets_key = "s3GetRequests"
 bytes_key = "s3GetWireBytes"
 resolve_bytes_key = "resolveS3GetWireBytes"
 tail_bytes_key = "planTailSectionWireBytes"
 probe_tail_bytes_key = "probeTailSectionWireBytes"
+keyindex_bytes_key = "keyIndexS3GetWireBytes"
 
 [band.otel_logs_1m.rows_loaded]
 min = 1000000
@@ -153,7 +158,17 @@ min = 0
 max = 24
 source = "ADR-4991 LIMIT leak-check amendment: Q76-Q83 are the 8 statements with a LIMIT and no ORDER BY, at most once each in each of 3 rounds"
 
-[band.otel_logs_1b.hot_tail_section_ratio]
+[band.otel_logs_1b.hot_tail_section_ratio_plan]
 min = 0
 max = 0.05
-source = "ADR-5087 decision 4, predicted"
+source = "ADR-5087 decision 4 as amended 2026-12-14 (per-phase ratio, issue #5132), predicted"
+
+[band.otel_logs_1b.hot_tail_section_ratio_probe]
+min = 0
+max = 0.05
+source = "ADR-5087 decision 4 as amended 2026-12-14 (per-phase ratio, issue #5132; probe tail sections, issue #5121), predicted"
+
+[band.otel_logs_1b.hot_tail_section_ratio_keyindex]
+min = 0
+max = 0.05
+source = "ADR-5087 decision 4 as amended 2026-12-14 (keyIndex bytes exempt, per-phase ratio, issue #5132), predicted"
