@@ -1284,12 +1284,14 @@ async fn completion_waits_for_the_served_set() {
             "once no in-scope bucket serves the subject and HEAD moved, the completion is written"
         );
         assert_eq!(store.puts_of(&done_key), 1, "exactly one .done PUT");
-        // Pass 3 reads the record as pass 2 did; the invariants build's
-        // served-set re-read runs both reads again.
+        // Pass 3 reads the record as pass 2 did, once more to fill the
+        // completion's bucket_drops, and the invariants build's served-set
+        // re-read runs both gate reads again.
         assert_eq!(
             store.gets_of(&rewrite_key) - rewrite_gets,
-            pass_one_rewrite_gets + 1 + 2 * u64::from(ravel_invariant::EVALUATES),
-            "pass 3 reads hour 0's rewrite record as pass 2 did, plus the evidence's re-read"
+            pass_one_rewrite_gets + 1 + 1 + 2 * u64::from(ravel_invariant::EVALUATES),
+            "pass 3 reads hour 0's rewrite record as pass 2 did, plus the bucket_drops read and \
+             the evidence's re-read"
         );
 
         if ravel_invariant::EVALUATES {
@@ -4636,8 +4638,9 @@ mod fold_race {
         // The figures of the pass before the first-sight condition, over this
         // fixture: pass 1 rewrites six buckets (one LIST of the shard's hours
         // and one rewrite record PUT a shard and a bucket), pass 2 writes the
-        // `.done`; the capture build's evidence lists and reads each bucket
-        // again on pass 2.
+        // `.done` after one GET of each bucket's rewrite record for its
+        // `bucket_drops`; the capture build's evidence lists and reads each
+        // bucket again on pass 2.
         let figure = |op: &str, kind: &str, n: usize| ((op.to_string(), kind.to_string()), n);
         let expected_data: [BTreeMap<(String, String), usize>; 2] = [
             BTreeMap::from([
@@ -4650,7 +4653,7 @@ mod fold_race {
                 figure("put", "c", 6),
             ]),
             BTreeMap::from([
-                figure("get", "c", 30 + 24 * evidence),
+                figure("get", "c", 30 + 6 + 24 * evidence),
                 figure("get", "del", 2),
                 figure("list", "c", 18 + 12 * evidence),
                 figure("list", "del", 2),
