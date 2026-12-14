@@ -101,8 +101,9 @@ The tail-cache ratio is judged per phase: `hot_tail_section_ratio_plan`,
 the common-set statements' larger hot try's bytes for that phase, as a
 fraction of the cold tries' same sum, so a large phase the cache served cannot
 dilute a small one it did not. A 1B run fails any of them above 0.05. A phase
-whose cold sum is 0 prints as `N/A` (not applicable: not judged, not a failure,
-not 0). The pooled `hot_tail_section_ratio` over all three phases is printed as
+whose cold and hot sums are both 0 prints as `N/A` (not applicable: not judged,
+not a failure, not 0); a phase whose cold sum is 0 but whose hot sum is not
+fails as not computable. The pooled `hot_tail_section_ratio` over all three phases is printed as
 REPORT and never judged. Any run fails when every phase's cold sum is 0, which
 leaves no ratio computable.
 
