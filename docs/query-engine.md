@@ -8521,6 +8521,45 @@ to both the RSEG/RLOG fetcher cache and the catalog byte cache: passing
 `--cache-dir` attaches a RAM-over-disk `TieredCache` to each, single-
 flighted and corruption-gated per ADR-0046 decisions 3-5.
 
+### Admission scope (`--cache-admit`, ADR-5087)
+
+`--cache-admit` sets which reads of an RLOG data object the logs fetchers
+admit into the fetcher cache. `all`, the default, admits every read described
+above. `tail` admits only extents outside the BLOCKS section: the suffix probe,
+the footer and trailer, FIELD_DIR, PAGE_DIR, SKIP_IDX, STREAM_DIR, BLOOM,
+POSTINGS and KEY_IDX. It does not admit a BLOCKS range, a whole-object read,
+the per-block entries `fetch_blocks` and `admit_blocks_from_whole` would cut
+from a probe or a whole-object read, or a coalesced section read whose range
+reaches into BLOCKS. Lookups are unchanged: a resident extent is served, and a
+miss the scope does not admit is fetched from the store outside the cache's
+single-flight. So under `tail` a repeated
+statement is served its tail extents from the cache, and a BLOCKS range or
+whole-object read that an earlier statement made under `tail` was not admitted,
+so the repeat pays those bytes again. The scope governs what is admitted from
+startup on, not what is already resident: a `--cache-dir` disk tier filled
+under `all` keeps its unexpired entries across a restart, BLOCKS ranges and
+whole-object reads included, and still serves them under `tail`. Start `tail`
+on an empty or fresh `--cache-dir` for a cache that holds no BLOCKS byte.
+Under `tail` every read (one whole section, the suffix probe, a footer chase,
+a coalesced run of sections, the trailer range, a KEY_IDX range) is admitted
+only when its byte range shares no byte with the BLOCKS section the object's
+parsed footer locates, so a non-BLOCKS section that a malformed footer places
+over BLOCKS is not admitted either; the suffix probe and a footer chase are
+read before that footer, so a miss on either is fetched outside the cache and
+admitted after the footer is parsed, and each statement that probes an object
+whose tail is shorter than the probe fetches that probe again. The scope
+applies to the logs
+fetchers (the SQL logs scan, the `QueryEngine`'s logs fetcher and the startup
+warm-up's logs reads); the samples and spans fetchers and the catalog byte
+cache admit as before. Under `tail` the startup warm-up's whole-part step
+reads no logs part, since every read it would make is a whole-object read,
+and logs the number of parts it skipped as `logs_parts_skipped_by_admission`;
+the metadata pass below still reads the footer and directories. Startup
+refuses `tail` with `--disable-cache`, or when the fetcher cache size resolves
+to 0, the size `store::build_cache` builds no cache at (`--cache-max-bytes 0`,
+or `--mode gateway` with that flag unset), and logs the resolved scope as
+`setting="cache_admit"`.
+
 ### Startup warm-up of logs metadata
 
 Before `/readyz` latches, `cache_warm::warm_cache` discovers the tenants and
