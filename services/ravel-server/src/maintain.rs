@@ -11419,6 +11419,400 @@ mod tests {
         );
     }
 
+    /// Write a retention tombstone into bucket `(shard, hour)` of the metrics
+    /// signal, as the retention sweep does.
+    async fn write_metrics_tombstone(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        shard: u32,
+        hour: u32,
+    ) {
+        let key =
+            keys::retention_tombstone_key(tenant, Signal::Metrics, shard, hour).expect("key");
+        let tombstone = ravel_proto::commit::v1::RetentionTombstone {
+            format_version: record::FORMAT_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard,
+            ingest_hour_bucket: hour,
+            retired_at_ns: TEST_ERASURE_NOW_NS,
+            retention_window_ns: 1,
+            record_count_observed: 2,
+        };
+        store
+            .put(
+                &key,
+                record::encode_tombstone(&tombstone),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put tombstone");
+    }
+
+    fn done_exists_key(tenant: &TenantHash, request_id: Uuid) -> String {
+        keys::erasure_completion_key(tenant, Signal::Metrics, request_id).expect("done key")
+    }
+
+    /// Bucket (0, 1) holding the erased subject and a bystander, one request
+    /// for the subject, and one tick: the bucket is rewritten for the request,
+    /// which is still pending, then retention-tombstoned. Listing runs at page
+    /// size 2. Returns the store, tenant, request id, clock and memo.
+    async fn rewritten_then_tombstoned(
+        request: u128,
+    ) -> (
+        Arc<MemoryStore>,
+        TenantHash,
+        Uuid,
+        ravel_maintain::FixedClock,
+        MaintainMemo,
+    ) {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            1,
+            TEST_NS_PER_HOUR + 1_000,
+            &[TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT],
+        )
+        .await;
+        let request_id = Uuid::from_u128(request);
+        submit_erasure_request(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        let (clock, _) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        assert!(
+            store
+                .get(&done_exists_key(&tenant, request_id), GetRange::Full)
+                .await
+                .is_err(),
+            "the request is still pending after the rewrite tick"
+        );
+        let named: Vec<u64> = rewrite_records_in(store.as_ref(), &tenant, 0, 1)
+            .await
+            .iter()
+            .flat_map(|r| r.drops.iter())
+            .filter(|d| d.request_id == request_id.to_string())
+            .map(|d| d.dropped_count)
+            .collect();
+        assert_eq!(named, vec![1], "the rewrite names the request with 1");
+        write_metrics_tombstone(store.as_ref(), &tenant, 0, 1).await;
+        (store, tenant, request_id, clock, memo)
+    }
+
+    /// Issue #5140: a bucket rewritten for the request and retention-
+    /// tombstoned before the request completes is listed with its exact
+    /// count. The gather does not determine a tombstoned bucket's heads, so
+    /// the completion lists the bucket to find them.
+    #[tokio::test]
+    async fn completion_lists_a_bucket_tombstoned_after_its_rewrite() {
+        let (store, tenant, request_id, clock, mut memo) =
+            rewritten_then_tombstoned(0x5144).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        let (completion, _) = read_completion(store.as_ref(), &tenant, request_id).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+    }
+
+    /// Issue #5140: a failed GET of the tombstoned bucket's rewrite record
+    /// withholds the `.done` for that tick, and the next tick writes it with
+    /// the full list.
+    #[tokio::test]
+    async fn completion_withholds_the_done_while_a_bucket_head_is_unreadable() {
+        let (store, tenant, request_id, clock, mut memo) =
+            rewritten_then_tombstoned(0x5145).await;
+        let rewrite_prefix = format!(
+            "{}rw.",
+            keys::commit_shard_hour_prefix(&tenant, Signal::Metrics, 0, 1).expect("prefix")
+        );
+        let faulted = FaultStore::new(
+            Arc::clone(&store),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Transient("rewrite record down".into()))
+                    .with_key_contains(rewrite_prefix),
+            ),
+        );
+        erasure_tick(&faulted, &clock, &tenant, 1, &mut memo).await;
+        assert_eq!(
+            faulted.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient),
+            1,
+            "the completion's GET of the rewrite record faulted"
+        );
+        assert!(
+            store
+                .get(&done_exists_key(&tenant, request_id), GetRange::Full)
+                .await
+                .is_err(),
+            "no .done while a bucket's rewrite chain could not be read"
+        );
+
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        let (completion, _) = read_completion(store.as_ref(), &tenant, request_id).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+    }
+
+    /// Issue #5140: a bucket whose rewrite record names only another request
+    /// is not listed. Request A's window is hour 1 and B's hour 2, so (0, 1)
+    /// is rewritten for A alone and (0, 2) for B alone.
+    #[tokio::test]
+    async fn completion_lists_no_bucket_rewritten_only_for_another_request() {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let both = [TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT];
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            1,
+            TEST_NS_PER_HOUR + 1_000,
+            &both,
+        )
+        .await;
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            2,
+            2 * TEST_NS_PER_HOUR + 1_000,
+            &both,
+        )
+        .await;
+        let a = Uuid::from_u128(0x5146);
+        let b = Uuid::from_u128(0x5147);
+        for (id, hour) in [(a, 1), (b, 2)] {
+            submit_windowed_erasure_request(
+                store.as_ref(),
+                &tenant,
+                Signal::Metrics,
+                id,
+                TEST_ERASED_SUBJECT,
+                TEST_ERASURE_NOW_NS,
+                (hour * TEST_NS_PER_HOUR, (hour + 1) * TEST_NS_PER_HOUR),
+            )
+            .await;
+        }
+        let (clock, now_ns) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, now_ns).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+
+        let applied = |records: &[ravel_proto::commit::v1::RewriteRecord]| -> Vec<String> {
+            records
+                .iter()
+                .flat_map(|r| r.drops.iter())
+                .map(|d| d.request_id.clone())
+                .collect()
+        };
+        assert_eq!(
+            applied(&rewrite_records_in(store.as_ref(), &tenant, 0, 1).await),
+            vec![a.to_string()]
+        );
+        assert_eq!(
+            applied(&rewrite_records_in(store.as_ref(), &tenant, 0, 2).await),
+            vec![b.to_string()]
+        );
+        let (completion, _) = read_completion(store.as_ref(), &tenant, a).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+        let (completion, _) = read_completion(store.as_ref(), &tenant, b).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 2, 1)]);
+    }
+
+    /// A valid rewrite record of metrics bucket `(0, 1)` superseding either
+    /// `inputs` or `superseded`, with `drops`, and its key.
+    fn chain_record(
+        tenant: &TenantHash,
+        inputs: &[(&str, u64)],
+        superseded: &str,
+        drops: &[(&str, u64)],
+    ) -> (String, RewriteRecord) {
+        let inputs: Vec<ravel_proto::commit::v1::CompactionInputIdentity> = inputs
+            .iter()
+            .map(
+                |(writer, seq)| ravel_proto::commit::v1::CompactionInputIdentity {
+                    writer_id: (*writer).to_string(),
+                    writer_epoch: 1,
+                    writer_seq: *seq,
+                },
+            )
+            .collect();
+        let mut applied: Vec<String> = drops.iter().map(|(id, _)| (*id).to_string()).collect();
+        applied.sort();
+        let input_set_hash = ravel_commit::erasure::compute_rewrite_input_set_hash(
+            &inputs,
+            Some(superseded),
+            &applied,
+        );
+        let record = RewriteRecord {
+            format_version: ravel_commit::erasure::FORMAT_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard: 0,
+            ingest_hour_bucket: 1,
+            inputs,
+            input_set_hash: input_set_hash.to_vec(),
+            parts: Vec::new(),
+            drops: drops
+                .iter()
+                .map(|(id, count)| ravel_proto::commit::v1::RewriteDrop {
+                    request_id: (*id).to_string(),
+                    dropped_count: *count,
+                })
+                .collect(),
+            created_unix_ns: TEST_ERASURE_NOW_NS,
+            superseded_record_key: superseded.to_string(),
+        };
+        let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
+        ravel_commit::erasure::decode_rewrite(&ravel_commit::erasure::encode_rewrite(&record))
+            .expect("the test record is valid");
+        (key, record)
+    }
+
+    async fn put_chain_record(store: &dyn ObjectStoreBackend, key: &str, record: &RewriteRecord) {
+        store
+            .put(
+                key,
+                ravel_commit::erasure::encode_rewrite(record),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put rewrite record");
+    }
+
+    /// Issue #5140: two live sibling rewrites of one bucket over the same raw
+    /// inputs both name request R with 2, and a later generation above one of
+    /// them names R with 0. R's `dropped_count` is 2: each chain's sum is 2,
+    /// and the siblings dropped the same records. S, applied only by the
+    /// later generation, gets that generation's count. Listing runs at page
+    /// size 2, through both the listed and the gathered heads.
+    #[tokio::test]
+    async fn sibling_rewrites_count_the_request_once() {
+        let store = MemoryStore::with_page_size(2);
+        let tenant = TenantId::new("acme").hash();
+        let r = Uuid::from_u128(0x5148).to_string();
+        let s = Uuid::from_u128(0x5149).to_string();
+        let t = Uuid::from_u128(0x514a).to_string();
+        let inputs = [("w", 1), ("w", 2)];
+        let (a_key, a) = chain_record(&tenant, &inputs, "", &[(&r, 2)]);
+        let (b_key, b) = chain_record(&tenant, &inputs, "", &[(&r, 2), (&t, 4)]);
+        let (c_key, c) = chain_record(&tenant, &[], &a_key, &[(&r, 0), (&s, 3)]);
+        for (key, record) in [(&a_key, &a), (&b_key, &b), (&c_key, &c)] {
+            put_chain_record(&store, key, record).await;
+        }
+        let bucket = Bucket::new(tenant, Signal::Metrics, 0, 1);
+        let mut heads = vec![b_key.clone(), c_key.clone()];
+        heads.sort();
+
+        for given in [None, Some(heads.clone())] {
+            let mut cache = std::collections::HashMap::new();
+            let chains = erasure_rewrite_chains(
+                &store,
+                &[BucketRewriteHeads {
+                    bucket,
+                    heads: given,
+                }],
+                &mut cache,
+            )
+            .await
+            .expect("chains");
+            let mut walked = chains[0].chains.clone();
+            walked.sort();
+            let mut expected = vec![vec![b_key.clone()], vec![c_key.clone(), a_key.clone()]];
+            expected.sort();
+            assert_eq!(walked, expected);
+            let drops = |id: &str| erasure_bucket_drops(Signal::Metrics, &chains, &cache, id);
+            assert_eq!(drops(&r).expect("r"), vec![bucket_drop(0, 1, 2)]);
+            assert_eq!(drops(&s).expect("s"), vec![bucket_drop(0, 1, 3)]);
+            assert_eq!(drops(&t).expect("t"), vec![bucket_drop(0, 1, 4)]);
+            assert_eq!(
+                drops(&Uuid::from_u128(0x514b).to_string()).expect("other"),
+                Vec::new()
+            );
+        }
+    }
+
+    /// Issue #5140: request ids compare in canonical spelling, as the gather
+    /// compares them: a record naming R uppercase without hyphens counts for
+    /// R, and so does R asked for in that spelling.
+    #[tokio::test]
+    async fn bucket_drops_match_a_non_canonical_request_id() {
+        let store = MemoryStore::with_page_size(2);
+        let tenant = TenantId::new("acme").hash();
+        let r = Uuid::from_u128(0x514c);
+        let odd = r.simple().to_string().to_uppercase();
+        let (key, record) = chain_record(&tenant, &[("w", 1)], "", &[(&odd, 5)]);
+        put_chain_record(&store, &key, &record).await;
+        let mut cache = std::collections::HashMap::new();
+        let chains = erasure_rewrite_chains(
+            &store,
+            &[BucketRewriteHeads {
+                bucket: Bucket::new(tenant, Signal::Metrics, 0, 1),
+                heads: None,
+            }],
+            &mut cache,
+        )
+        .await
+        .expect("chains");
+        for asked in [r.to_string(), odd.clone()] {
+            assert_eq!(
+                erasure_bucket_drops(Signal::Metrics, &chains, &cache, &asked).expect("drops"),
+                vec![bucket_drop(0, 1, 5)],
+                "asked as {asked}"
+            );
+        }
+    }
+
+    /// Issue #5140: the chain walk checks every key. A record whose own
+    /// fields name another key, and a head outside the bucket, each end the
+    /// walk as an error, which withholds the `.done`.
+    #[tokio::test]
+    async fn rewrite_chain_walk_refuses_a_key_its_record_or_bucket_does_not_match() {
+        let store = MemoryStore::with_page_size(2);
+        let tenant = TenantId::new("acme").hash();
+        let r = Uuid::from_u128(0x514d).to_string();
+        let (_, record) = chain_record(&tenant, &[("w", 1)], "", &[(&r, 1)]);
+        let misplaced = keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 1, "00000000000000aa")
+            .expect("key");
+        put_chain_record(&store, &misplaced, &record).await;
+        let bucket = Bucket::new(tenant, Signal::Metrics, 0, 1);
+        let mut cache = std::collections::HashMap::new();
+        let err = erasure_rewrite_chains(
+            &store,
+            &[BucketRewriteHeads {
+                bucket,
+                heads: None,
+            }],
+            &mut cache,
+        )
+        .await
+        .expect_err("a record at a key it does not reconstruct is refused");
+        assert!(err.to_string().contains("does not match its key"), "{err}");
+
+        let elsewhere = keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 2, "00000000000000bb")
+            .expect("key");
+        let err = erasure_rewrite_chains(
+            &store,
+            &[BucketRewriteHeads {
+                bucket,
+                heads: Some(vec![elsewhere]),
+            }],
+            &mut cache,
+        )
+        .await
+        .expect_err("a head outside the bucket is refused");
+        assert!(err.to_string().contains("is not a rewrite record of"), "{err}");
+    }
+
     /// Submit one erasure request exactly as `ravel-cli erase submit` does: a
     /// validated `ErasureRequest` written `CreateIfAbsent` to its `.dreq` key.
     /// Returns the key.
