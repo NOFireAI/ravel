@@ -5553,7 +5553,7 @@ mod pacing_tests {
         assert_eq!(pacing.plan_unit_cpu().cores, 2);
     }
 
-    /// The default share's plan on 8 cores while ingest is active: 2 cores.
+    /// The plan of a share of 0.25 on 8 cores while ingest is active: 2 cores.
     fn share_plan() -> crate::cpu_share::UnitCpuPlan {
         let clock = FixedClock::new(0);
         let plan = share_pacing(&clock, QUARTER_SHARE).plan_unit_cpu();
