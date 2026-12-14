@@ -223,10 +223,7 @@ async fn put_stale_head(store: &dyn ObjectStoreBackend, l0: &CommitRecord) {
         level: 0,
         shard: l0.shard,
         ingest_hour_bucket: l0.ingest_hour_bucket,
-        writer_id: Uuid::parse_str(&l0.writer_id)
-            .unwrap()
-            .as_bytes()
-            .to_vec(),
+        writer_id: Uuid::parse_str(&l0.writer_id).unwrap().as_bytes().to_vec(),
         writer_epoch: l0.writer_epoch,
         writer_seq: l0.writer_seq,
         content_hash: l0.content_hash.clone(),
@@ -484,6 +481,9 @@ fn erase_verify_help_documents_every_exit_code() {
         "4 failed",
         "5 pending",
         "6 could-not-read",
+        "2 for an argument error",
+        "drops name the request id",
+        "does not mean the bucket is clean",
     ] {
         assert!(help.contains(code), "help lacks {code:?}: {help}");
     }

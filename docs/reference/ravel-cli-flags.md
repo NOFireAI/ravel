@@ -525,7 +525,7 @@ Report what the catalog HEAD and the served set establish today for one erasure 
 | --- | --- | --- | --- |
 | `--json` |  |  | Print the report as one JSON document with the same fields |
 | `--request-id` |  |  |  |
-| `--shards` |  |  | The tenant's shard count for the served-set resolve. Defaults to the provisioning record's current ceiling; when both are present they must agree |
+| `--shards` |  |  | The tenant's shard count for the served-set resolve. Defaults to the provisioning record's current ceiling; when both are present they must agree. A count below a shard HEAD or the completion names makes the served-set check unknown |
 | `--signal` |  |  |  |
 | `--tenant` |  |  |  |
 

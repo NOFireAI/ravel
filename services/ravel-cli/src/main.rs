@@ -1908,15 +1908,24 @@ enum EraseCommand {
     /// evidence either way is unknown, with the reason; it is never reported
     /// verified.
     ///
-    /// Verified means HEAD and the served set agree with the completion. It
-    /// says nothing about copies outside them: backups, or a copied bucket.
+    /// A rewrite applied the request when its record's drops name the request
+    /// id; the record holds no matchers. An object was ingested after the
+    /// request when its writer-pinned ingest hour opened after the
+    /// acknowledgement plus the compactor's default clock-skew allowance.
+    ///
+    /// Verified means the served set and HEAD agree with the completion. It
+    /// does not mean the bucket is clean: superseded inputs stay until the
+    /// superseded-input sweep deletes them (longer under a legal hold), and
+    /// noncurrent object versions remain. Backups and copied or restored
+    /// buckets are outside it, and HEAD's postings and other index or
+    /// statistics objects are not checked.
     ///
     /// Exit codes: 0 verified; 3 unknown (no check failed, at least one has
     /// no evidence); 4 failed (an object the completion's rewrites
     /// superseded is still served or named by HEAD); 5 pending (a `.dreq`
     /// and no `.done`; the other checks do not run); 6 could-not-read (a
-    /// store read failed and no check failed); 1 for an error before any
-    /// check, such as an invalid request id.
+    /// store read failed and no check failed); 2 for an argument error; 1 for
+    /// any other error before a check runs, such as an invalid request id.
     Verify {
         #[arg(long)]
         tenant: String,
@@ -1926,7 +1935,8 @@ enum EraseCommand {
         request_id: String,
         /// The tenant's shard count for the served-set resolve. Defaults to
         /// the provisioning record's current ceiling; when both are present
-        /// they must agree.
+        /// they must agree. A count below a shard HEAD or the completion
+        /// names makes the served-set check unknown.
         #[arg(long)]
         shards: Option<u32>,
         /// Print the report as one JSON document with the same fields.

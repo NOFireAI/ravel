@@ -4222,11 +4222,10 @@ It runs three checks and gives each a verdict:
   path resolves a window, with provisioning enforced. A served object
   that one of the request's rewrites superseded fails the check, named by
   key. Any other served object is cleared only when it is an output of a
-  rewrite chain that applied the request, when its ingest hour opened after
-  the request was acknowledged (plus the clock-skew allowance), or when its
-  event range lies outside the request's window. Anything else, such as an
-  L0 object in scope, is `unknown`: its rows cannot be ruled out without
-  reading them.
+  rewrite chain that applied the request, when it was ingested after the
+  request, or when its event range lies outside the request's window.
+  Anything else, such as an L0 object in scope, is `unknown`: its rows
+  cannot be ruled out without reading them.
 - **head**: no entry in any snapshot part HEAD names is for an object the
   request's rewrites superseded. An absent HEAD names nothing.
 
@@ -4238,6 +4237,25 @@ rewrite there applied the request, or a record on the chain is gone or does
 not decode), a HEAD entry in that bucket that is not an output of a rewrite
 that applied the request is `unknown`.
 
+The terms the checks use:
+
+- **Applied the request**: a rewrite record's drops name the request id. The
+  record holds no matchers, so the command takes the rewrite's word for which
+  rows it dropped.
+- **Ingested after the request**: the object's ingest hour, which the writer
+  pins when it opens the flush and which its commit record and that record's
+  key carry, opened after the
+  acknowledgement time plus the clock-skew allowance. The allowance is the
+  compactor's default (5 minutes), not one read from the deployment. The
+  store's own timestamp plays no part, so a copied bucket or an edit to object
+  metadata cannot move an object out of scope.
+- **Outside the window**: the object's stored event range cannot overlap the
+  window, by the rule the rewrite itself uses. A zero bound is no limit on
+  that side: a request with only `--window-start-ns` covers every event at or
+  after it, one with only `--window-end-ns` every event before it, and one
+  with neither covers every event. An object whose stored event bounds are
+  both 0, or whose minimum is above its maximum, is never cleared this way.
+
 | Verdict | Exit code | Meaning |
 | --- | --- | --- |
 | `verified` | 0 | Every check verified. |
@@ -4246,8 +4264,9 @@ that applied the request is `unknown`.
 | `pending` | 5 | A `.dreq` exists and no `.done` does. |
 | `could-not-read` | 6 | A store read failed other than not-found, and no check failed. |
 
-An error before any check runs, such as a `--request-id` that is not a UUID,
-exits 1. `--json` prints one JSON document with the same fields as the text
+An argument error (a missing or malformed flag) exits 2, as for every
+`ravel-cli` command. Any other error before a check runs, such as a
+`--request-id` that is not a UUID, exits 1. `--json` prints one JSON document with the same fields as the text
 report.
 
 - The event window comes from the `.dreq`, which the erasure-request sweep
@@ -4255,7 +4274,15 @@ report.
   every in-scope object counts as overlapping it, so an object outside the
   original window that no rewrite covered reads `unknown`.
 - `--shards` defaults to the ceiling of the tenant's provisioning record. With
-  both, they must agree. With neither, the served-set check is `unknown`.
+  both, they must agree. With neither, the served-set check is `unknown`. A
+  resolve over too few shards never visits the rest, so the count it ran with
+  is checked against what the command already read: HEAD's shard count, the
+  shard of every HEAD entry, and the shards the completion names. If any is
+  at or above the count, the served-set check is `unknown` with that reason.
+- A failed read while collecting what the request's rewrites superseded (a
+  LIST of a completion bucket, or a GET of a rewrite record) leaves the
+  served-set check `could-not-read`, with or without a HEAD, because every
+  served object is checked against that set first.
 - Requests: a GET of the `.done` and of the `.dreq`. For a completed request
   it then reads every LIST page of each bucket the completion names, the
   rewrite records listed there and each older record down an applying
@@ -4264,10 +4291,19 @@ report.
   in a bucket whose superseded set is incomplete; then HEAD and every
   snapshot part it names. It GETs each record at most once.
 
-`verified` means HEAD and the served set agree with the completion. It does
-not mean no copy of the data exists anywhere else: a backup, a copied bucket
-or a restored one can still hold the erased rows, and the command reads none
-of them.
+`verified` means the served set and HEAD agree with the completion. It does
+not mean the bucket is clean:
+
+- The inputs the request's rewrites superseded stay in the same bucket until
+  the superseded-input sweep deletes them, and longer when a
+  [legal hold](#legal-hold) keeps them. They are no longer served, but they
+  still hold the erased rows.
+- On a versioned bucket, noncurrent versions of deleted or replaced objects
+  remain.
+- A backup, a copied bucket or a restored one can still hold the erased rows.
+  The command reads none of them.
+- HEAD's postings and the other index and statistics objects (`.npost`,
+  `.cstat`, `.kidx`) are not checked.
 
 ## Reclaiming a pre-namespacing cache directory
 

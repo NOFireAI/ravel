@@ -2023,9 +2023,9 @@ async fn verify_served_set(
             check.after_request += 1;
             continue;
         }
-        if request.is_some_and(|r| {
-            outside_window(segment.min_event_ts_ns, segment.max_event_ts_ns, r)
-        }) {
+        if request
+            .is_some_and(|r| outside_window(segment.min_event_ts_ns, segment.max_event_ts_ns, r))
+        {
             check.outside_window += 1;
             continue;
         }
@@ -2085,11 +2085,7 @@ struct HeadShards {
 /// Why the shard count the served-set resolve ran with is too low, when
 /// HEAD or the completion names a shard at or above it. A resolve over too
 /// few shards never visits the rest, so its answer cannot verify.
-fn shard_count_gap(
-    used: u32,
-    completion: &ErasureCompletion,
-    head: &HeadShards,
-) -> Option<String> {
+fn shard_count_gap(used: u32, completion: &ErasureCompletion, head: &HeadShards) -> Option<String> {
     if let Some(shard) = completion
         .bucket_drops
         .iter()
@@ -2422,8 +2418,10 @@ fn overall_verdict(request: Verdict, served_set: Verdict, head: Verdict) -> Verd
 }
 
 /// The scope line every `erase verify` text report ends with.
-pub const VERIFY_SCOPE_NOTE: &str = "verified means HEAD and the served set agree with the \
-     completion; it says nothing about copies outside them (backups, a copied bucket)";
+pub const VERIFY_SCOPE_NOTE: &str = "verified means the served set and HEAD agree with the \
+     completion; it does not mean the bucket is clean (superseded inputs stay until the \
+     superseded-input sweep, and noncurrent versions remain), and copies outside it (backups, a \
+     copied or restored bucket) are not checked";
 
 fn write_findings(out: &mut impl Write, findings: &Findings) -> std::io::Result<()> {
     for (label, list) in [
@@ -2462,8 +2460,15 @@ pub fn write_verify_report(
         report.verdict.label().to_uppercase()
     )?;
     let request = &report.request;
+    let bound = |ns: i64| {
+        if ns == 0 {
+            "unbounded".to_string()
+        } else {
+            ns.to_string()
+        }
+    };
     let window = match (request.window_start_ns, request.window_end_ns) {
-        (Some(start), Some(end)) => format!("[{start}, {end})"),
+        (Some(start), Some(end)) => format!("[{}, {})", bound(start), bound(end)),
         _ if request.dreq_present => "none (whole retained history)".to_string(),
         _ => "unknown (.dreq absent)".to_string(),
     };
@@ -3994,15 +3999,7 @@ mod verify_tests {
         seq: u64,
         event_ns: i64,
     ) -> L0 {
-        put_l0_at(
-            store,
-            SHARD,
-            hour,
-            writer,
-            seq,
-            (event_ns, event_ns + 10),
-        )
-        .await
+        put_l0_at(store, SHARD, hour, writer, seq, (event_ns, event_ns + 10)).await
     }
 
     /// [`put_l0`] in any shard, with the stored event bounds given as-is.
@@ -4769,6 +4766,13 @@ mod verify_tests {
         assert_eq!(keys_of(&served.findings.unknown), vec![fx.c.data_key]);
         assert_eq!(report.verdict, Verdict::Unknown);
         assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+        let mut text = Vec::new();
+        write_verify_report(&mut text, &report, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.contains(&format!("event window [{}, unbounded))", hour_ns(H_OLD))),
+            "{text}"
+        );
 
         // A start after every served event range clears both objects in scope.
         let (_, report) = run_with_window((hour_ns(H_OTHER) + 1_000, 0)).await;
@@ -4834,6 +4838,31 @@ mod verify_tests {
         assert_eq!(counts(served), (2, 1, 0, 0));
         assert_eq!(keys_of(&served.findings.unknown), vec![zero.data_key]);
         assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// The outside-window rule on its own: a zero bound is no limit, and
+    /// stored bounds of 0/0 or a min above the max are never outside.
+    #[test]
+    fn outside_window_treats_zero_as_unbounded_and_unusable_bounds_as_overlapping() {
+        let request = |start: i64, end: i64| ErasureRequest {
+            window_start_ns: start,
+            window_end_ns: end,
+            ..ErasureRequest::default()
+        };
+        // Start only: before the start is outside, at or after it is not.
+        assert!(outside_window(10, 99, &request(100, 0)));
+        assert!(!outside_window(10, 100, &request(100, 0)));
+        assert!(!outside_window(1_000, 2_000, &request(100, 0)));
+        // End only: at or after the end is outside, before it is not.
+        assert!(outside_window(200, 300, &request(0, 200)));
+        assert!(!outside_window(10, 199, &request(0, 200)));
+        // Both bounds, and neither.
+        assert!(outside_window(200, 300, &request(100, 200)));
+        assert!(!outside_window(150, 300, &request(100, 200)));
+        assert!(!outside_window(1, 2, &request(0, 0)));
+        // Unusable stored bounds.
+        assert!(!outside_window(0, 0, &request(100, 200)));
+        assert!(!outside_window(300, 250, &request(100, 200)));
     }
 
     /// With no provisioning record, `--shards 1` is trusted only as far as
@@ -4919,7 +4948,8 @@ mod verify_tests {
             .map(|f| f.reason.as_str())
             .collect();
         assert!(
-            reasons.contains(&"the resolve ran over 1 shard(s), but HEAD records a shard count of 2"),
+            reasons
+                .contains(&"the resolve ran over 1 shard(s), but HEAD records a shard count of 2"),
             "{reasons:?}"
         );
         assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
