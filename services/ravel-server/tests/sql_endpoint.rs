@@ -3734,10 +3734,10 @@ async fn stats_signals_is_rendered_in_the_json_response() {
 
     for (index, total) in phases.iter().enumerate() {
         let fields = total.as_object().expect("a phase entry");
-        // The phase name and thirteen figures, the two re-fetch figures
-        // among them; the plan entry also carries the six PlanWireSplit
-        // figures.
-        let expected = if total["phase"] == "plan" { 20 } else { 14 };
+        // The phase name and fourteen figures, the two re-fetch figures and
+        // the HEAD count among them; the plan entry also carries the six
+        // PlanWireSplit figures.
+        let expected = if total["phase"] == "plan" { 21 } else { 15 };
         assert_eq!(
             fields.len(),
             expected,
