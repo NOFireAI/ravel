@@ -1217,6 +1217,37 @@ encoding segments. The batch of rows between them is not tracked while it
 fills, and is handed on at the end of each window. A window can pass its
 budget by its last fragment and a segment its target by its last row.
 
+**Encode sections.** The `scatter route built the unit` line also splits
+`encode_ns` by section of the segment encode and reports what the segments'
+block bloom filters staged. It carries these fields in every build, with no
+cargo feature, and each is summed over the unit's segments. The section
+times are wall time on the encode task, as `encode_ns` is, not CPU time.
+They cover a segment's encode from the start of its build to its footer and
+trailer, so their sum is at most `encode_ns`.
+
+| Field | What it counts |
+|---|---|
+| `encode_sections_sort_group_ns` | Time merging the stream directory, gathering each row's fixed columns, building the clustering key values, sorting the rows and cutting the blocks. |
+| `encode_sections_column_build_ns` | Time assigning the dynamic columns, building `attrs_raw`, materializing each block's rows, and releasing the per-row arrays. |
+| `encode_sections_page_encode_ns` | Time staging, choosing and sealing each block's pages. The pages' zstd is counted here. |
+| `encode_sections_group_layout_ns` | Time in the row-group dictionary decision, with the sealing and zstd of its pages, and in page placement. |
+| `encode_sections_section_zstd_ns` | Time in zstd over the sections a reader fetches whole: STREAM_DIR, FIELD_DIR, SKIP_IDX and PAGE_DIR. No page's zstd is counted here. |
+| `encode_sections_bloom_ns` | Time building each block's bloom filter and encoding the BLOOM section. |
+| `encode_sections_postings_ns` | Time in the POSTINGS term pass over each block, the field table, and the section encode with its zstd. |
+| `encode_sections_skip_key_idx_ns` | Time building and encoding SKIP_IDX and encoding and placing KEY_IDX. |
+| `encode_sections_framing_ns` | Time in each block's time-range and stream-range bookkeeping, the STREAM_DIR, FIELD_DIR and PAGE_DIR encodes, the placement of every section, and the footer and trailer. |
+| `bloom_keys` | Keys offered to the block blooms: one for each word token of a text value a bloom tokenized, and one more for such a value of at most 64 bytes, which is also inserted whole. A repeat of a value that the bloom's cache of recent values still holds for the same column is not tokenized again and offers no key. |
+| `bloom_keys_cached` | Of `bloom_keys`, the keys a bloom's cache of recently staged keys answered. |
+| `bloom_probes` | Probes of the blooms' staged key sets: `bloom_keys` less `bloom_keys_cached`. |
+| `bloom_staged` | Of `bloom_probes`, the keys that were new to their block and were staged. A block has a bloom of its own, so a key that occurs in several blocks is staged once in each. |
+| `bloom_hashed` | Keys hashed when the blooms were built. A bloom hashes each key it staged once, so this equals `bloom_staged`. |
+
+To time the sections the encode reads a monotonic clock once when a
+segment's build starts and once at each section boundary: 22 reads for a
+segment, 6 more for each of its blocks, and 2 more when the segment carries
+a POSTINGS section. No read is per row. The two-level merge's lines do not
+carry these fields.
+
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the
 group memory less the largest input's fetched bytes. While the worker
