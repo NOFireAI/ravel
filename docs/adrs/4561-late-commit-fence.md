@@ -450,7 +450,13 @@ reported the ordinary `BelowMinInputs { count: 0 }`.
 2. **Log.** R8 changes: each plan that leaves late records out logs one warn
    line for the bucket, naming the tenant hash, signal, shard, hour and
    count, and logs each late record's key at debug. A bucket whose every
-   record is late gets its own warn message. The counter R8 names is
+   record is late gets its own warn message, except in the compaction pass
+   for a bucket below `min_compaction_inputs`: that bucket returns
+   `BelowMinInputs` and would not compact on time either, so its compaction
+   plan logs only the debug lines and it adds nothing to
+   `ravel_maintain_l0_records_pending` (#5150). The migration and erasure
+   rewrite passes, where the compaction minimum means nothing, keep the
+   all-late warn for every all-late bucket. The counter R8 names is
    unchanged.
 3. **Counter.** `ravel_maintain_all_inputs_late_buckets_total{mode,signal}`
    counts an `AllInputsLate` bucket each time a maintenance pass plans it.
