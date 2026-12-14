@@ -80,6 +80,10 @@ build_repo() {
     commit -qm 'chore(deps): take the thing'
 
   git -C "${dir}" checkout -q main
+  # GitHub serves each pull request's head as refs/pull/<n>/head, and the guard
+  # fetches it from there.
+  git -C "${dir}" update-ref refs/pull/101/head pr-a
+  git -C "${dir}" update-ref refs/pull/102/head pr-b
   # The guard fetches `origin`; point it at itself so the fetch is a no-op
   # that succeeds, and pre-create the remote-tracking refs it resolves.
   git -C "${dir}" remote add origin "${dir}"
@@ -87,8 +91,9 @@ build_repo() {
   git -C "${dir}" fetch origin --quiet 2>/dev/null || true
 }
 
-# A `gh` stub: branch names and file lists per PR number, and a fixed list of
-# open PRs.
+# A `gh` stub: titles and file lists per PR number, and a fixed list of open
+# PRs. It does not answer `headRefName`: the guard must not need a branch name,
+# which a fork pull request does not have on this remote.
 write_gh_stub() {
   local bin="$1" files_b="$2"
   mkdir -p "${bin}"
@@ -130,10 +135,9 @@ if [[ "\$1" == "pr" && "\$2" == "list" ]]; then
 fi
 if [[ "\$1" == "pr" && "\$2" == "view" ]]; then
   n="\$3"
-  for a in "\$@"; do case "\$a" in headRefName) want=branch;; title) want=title;; esac; done
+  want=""
+  for a in "\$@"; do case "\$a" in title) want=title;; esac; done
   case "\${want}:\${n}" in
-    branch:101) echo pr-a ;;
-    branch:102) echo pr-b ;;
     title:101)  echo 'fix(deps): bump the thing' ;;
     title:102)  echo 'chore(deps): take the thing' ;;
     *) exit 1 ;;
@@ -231,17 +235,36 @@ check_contains "capped scan: qualifies clean"     "comparison was INCOMPLETE" "$
 check_absent   "capped scan: no clean bill"       "overlaps no other open pull request" "${out}"
 check_eq       "capped scan: exits 2 not 0"       "2" "${rc}"
 
-# --- other side's diff unfetchable (fork PR, deleted branch) -> say so ---
-# The IDENTICAL branch needs the other PR's head under refs/heads on this
-# remote. A fork PR's head is not, and a deleted branch is gone, so patch_id_of
-# returns empty. That is "could not compute", not "did not match": staying
-# quiet would downgrade a real duplicate to the advisory OVERLAP signal with
-# nothing saying why. Build exactly that case by deleting pr-b from the remote
-# while the gh stub still reports its files.
+# --- fork pull requests: heads exist only under refs/pull -> still compared ---
+# A fork PR's branch is not under refs/heads on this remote; only
+# refs/pull/<n>/head is. Delete both branches so a guard that resolved heads by
+# branch name exits 2 here ("could not resolve a diff for #101").
+root="$(mktemp -d)"
+build_repo "${root}/repo" same
+write_gh_stub "${root}/bin" shared.txt
+git -C "${root}/repo" branch -D pr-a pr-b --quiet
+set +e
+out="$( cd "${root}/repo" && PATH="${root}/bin:${PATH}" sh "${SCRIPT}" 101 origin 2>&1 )"
+rc=$?
+set -e
+rm -rf "${root}"
+check_contains "fork heads: reports IDENTICAL"       "IDENTICAL: #101 and #102" "${out}"
+check_absent   "fork heads: resolves its own diff"   "could not resolve a diff" "${out}"
+check_absent   "fork heads: resolves the other diff" "could not resolve #102" "${out}"
+check_eq       "fork heads: exits 1, not 2"          "1" "${rc}"
+
+# --- other side's diff unfetchable -> say so ---
+# The IDENTICAL branch needs the other PR's head. When its refs/pull head
+# cannot be fetched, patch_id_of returns empty. That is "could not compute",
+# not "did not match": staying quiet would downgrade a real duplicate to the
+# advisory OVERLAP signal with nothing saying why. Build exactly that case by
+# deleting pr-b's head from the remote while the gh stub still reports its
+# files.
 root="$(mktemp -d)"
 build_repo "${root}/repo" same
 write_gh_stub "${root}/bin" shared.txt
 git -C "${root}/repo" branch -D pr-b --quiet
+git -C "${root}/repo" update-ref -d refs/pull/102/head
 set +e
 out="$( cd "${root}/repo" && PATH="${root}/bin:${PATH}" sh "${SCRIPT}" 101 origin 2>&1 )"
 rc=$?
