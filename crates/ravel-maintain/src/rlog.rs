@@ -3380,7 +3380,9 @@ type StoreReply<T> = tokio::sync::oneshot::Sender<std::result::Result<T, StoreEr
 /// only the decode, merge and encode work moves to the workers' threads. Once
 /// the unit stops serving, a call fails rather than reaching the store, so no
 /// worker touches the input store or the scratch after the unit's merge
-/// returns or is dropped.
+/// returns or is dropped. A clone sends on the same channel, so the unit
+/// serves until every clone is gone.
+#[derive(Clone)]
 struct StoreProxy {
     calls: tokio::sync::mpsc::UnboundedSender<StoreCall>,
     capabilities: Capabilities,
@@ -6209,17 +6211,57 @@ struct PartLanding<'a> {
     dry_run: bool,
     retain_bytes: bool,
     tracker: Option<&'a MergeMemoryTracker>,
-    /// Checked before the part's PUT; `None` outside a range worker.
+    /// Checked before the part's PUT; `None` outside a range worker. A
+    /// [`PendingEncode::Put`] part's task holds its own.
     stop: Option<&'a LevelStop>,
 }
 
+/// What a landing sequence spent waiting for its parts, on tokio's clock.
+#[derive(Debug, Clone, Copy, Default)]
+struct LandWaits {
+    /// Waiting for a part's encode to end.
+    encode: std::time::Duration,
+    /// Waiting for a part's PUT, from its encode's end.
+    put: std::time::Duration,
+}
+
+impl LandWaits {
+    fn add_encode_wait(&mut self, asked: tokio::time::Instant) {
+        let encode_wait = asked.elapsed();
+        self.encode += encode_wait;
+    }
+
+    fn add_put_wait(&mut self, asked: tokio::time::Instant) {
+        let put_wait = asked.elapsed();
+        self.put += put_wait;
+    }
+
+    /// Add the wait since `asked` for a part's task whose encode ended at
+    /// `encoded_at`: an encode that ended before the wait began cost it
+    /// nothing, and one that never ended took all of it.
+    fn add_task_wait(
+        &mut self,
+        asked: tokio::time::Instant,
+        encoded_at: Option<tokio::time::Instant>,
+    ) {
+        let task_wait = asked.elapsed();
+        let encode_wait = encoded_at.map_or(task_wait, |at| {
+            at.saturating_duration_since(asked).min(task_wait)
+        });
+        self.encode += encode_wait;
+        self.put += task_wait.saturating_sub(encode_wait);
+    }
+}
+
 impl PartLanding<'_> {
-    /// Wait for `part`'s encode and PUT it, release its in-flight charge
-    /// whether or not that succeeded, then pass the part-boundary claim
-    /// checkpoint and count the bytes the part keeps resident.
-    async fn land(&self, part: PendingPart) -> Result<BuiltPart> {
+    /// Wait for `part`'s encode and its PUT, adding both waits to `waits`,
+    /// release its in-flight charge whether or not that succeeded, then pass
+    /// the part-boundary claim checkpoint and count the bytes the part keeps
+    /// resident. A [`PendingEncode::Put`] part's PUT started when its encode
+    /// ended; any other part is PUT here.
+    async fn land(&self, part: PendingPart, waits: &mut LandWaits) -> Result<BuiltPart> {
         let charged = part.charged;
-        let landed = self.put(part).await;
+        let landed = self.put(part, waits).await;
         if let Some(t) = self.tracker {
             t.release_writer_in_flight(charged);
         }
@@ -6236,9 +6278,21 @@ impl PartLanding<'_> {
         Ok(built)
     }
 
-    async fn put(&self, part: PendingPart) -> Result<BuiltPart> {
-        let (object, stats) = part.encoded.wait().await?;
-        finalize_part(
+    async fn put(&self, part: PendingPart, waits: &mut LandWaits) -> Result<BuiltPart> {
+        let started = tokio::time::Instant::now();
+        let encoded = match part.encoded {
+            PendingEncode::Put(put) => {
+                let joined = put.task.await;
+                waits.add_task_wait(started, put.encoded_at.get().copied());
+                return PendingEncode::joined(joined);
+            }
+            PendingEncode::Ready(encoded) => Ok(encoded),
+            PendingEncode::Task(task) => PendingEncode::joined(task.await),
+        };
+        waits.add_encode_wait(started);
+        let (object, stats) = encoded?;
+        let started = tokio::time::Instant::now();
+        let built = finalize_part(
             self.store,
             self.bucket,
             self.config,
@@ -6253,7 +6307,9 @@ impl PartLanding<'_> {
             &part.declared_accum,
             self.stop,
         )
-        .await
+        .await;
+        waits.add_put_wait(started);
+        built
     }
 }
 
@@ -6263,28 +6319,43 @@ struct PendingPart {
     part_index: u32,
     first_stream_id: Option<LogStreamId>,
     last_stream_id: Option<LogStreamId>,
+    /// The part's declared-column fold; empty under [`PendingEncode::Put`],
+    /// whose task holds it.
     declared_accum: DeclaredStatAccum,
     /// The builder's record bytes, charged as writer bytes in flight until
-    /// the part is PUT.
+    /// the part has landed.
     charged: u64,
 }
 
-/// A closed part's encoded object and stats, or the task producing them.
+/// A closed part's encoded object and stats, the task producing them, or the
+/// task that encodes the part and then PUTs it.
 enum PendingEncode {
     Ready((Vec<u8>, WriteStats)),
     Task(tokio::task::JoinHandle<Result<(Vec<u8>, WriteStats)>>),
+    Put(PartPutTask),
+}
+
+/// One part's encode followed by its [`finalize_part`] on one task, so the
+/// PUT starts when the encode ends, whatever the part's place in the landing
+/// queue.
+struct PartPutTask {
+    task: tokio::task::JoinHandle<Result<BuiltPart>>,
+    /// When the task's encode ended, set before its `finalize_part` starts.
+    encoded_at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
 
 impl PendingEncode {
-    async fn wait(self) -> Result<(Vec<u8>, WriteStats)> {
+    /// Stop the task behind this part, if one is running.
+    fn abort(&self) {
         match self {
-            PendingEncode::Ready(encoded) => Ok(encoded),
-            PendingEncode::Task(task) => Self::joined(task.await),
+            PendingEncode::Ready(_) => {}
+            PendingEncode::Task(task) => task.abort(),
+            PendingEncode::Put(put) => put.task.abort(),
         }
     }
 
-    /// [`Self::wait`] on the encode in `slot`, which keeps it until it ends,
-    /// so a caller dropped while waiting leaves the task to the slot's owner.
+    /// Wait for the encode in `slot`, which keeps it until it ends, so a
+    /// caller dropped while waiting leaves the task to the slot's owner.
     async fn wait_held(slot: &mut Option<Self>) -> Result<(Vec<u8>, WriteStats)> {
         if let Some(PendingEncode::Task(task)) = slot.as_mut() {
             let joined = task.await;
@@ -6299,11 +6370,9 @@ impl PendingEncode {
         }
     }
 
-    fn joined(
-        joined: std::result::Result<Result<(Vec<u8>, WriteStats)>, tokio::task::JoinError>,
-    ) -> Result<(Vec<u8>, WriteStats)> {
+    fn joined<T>(joined: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
         match joined {
-            Ok(encoded) => encoded,
+            Ok(done) => done,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err(MaintainError::Invariant(format!("part encode task: {e}"))),
         }
@@ -6628,7 +6697,7 @@ impl PartSink<'_> {
             tracker: self.tracker,
             stop: self.stop,
         };
-        let built = landing.land(part).await?;
+        let built = landing.land(part, &mut LandWaits::default()).await?;
         self.parts.push(built);
         Ok(())
     }
@@ -6676,15 +6745,12 @@ impl Drop for PartSink<'_> {
         if let Some(t) = self.tracker {
             t.set_writer_bytes(0);
         }
-        if let Some(PendingEncode::Task(task)) = self.run.as_ref().and_then(|r| r.pending.as_ref())
-        {
-            task.abort();
+        if let Some(pending) = self.run.as_ref().and_then(|r| r.pending.as_ref()) {
+            pending.abort();
         }
         if let Some(pipeline) = self.pipeline.as_mut() {
             for part in pipeline.pending.drain(..) {
-                if let PendingEncode::Task(task) = &part.encoded {
-                    task.abort();
-                }
+                part.encoded.abort();
                 if let Some(t) = self.tracker {
                     t.release_writer_in_flight(part.charged);
                 }

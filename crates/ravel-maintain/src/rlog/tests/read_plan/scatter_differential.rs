@@ -297,6 +297,23 @@ async fn run_leg(
 ) -> (Result<CompactionOutcome>, Leg) {
     let store = MemoryStore::new();
     seed_fixture(&store, fixture).await;
+    let (outcome, run, pacing) = run_leg_on(&store, config, dir, knobs).await;
+    (outcome, Leg { store, run, pacing })
+}
+
+/// Compacts the bucket already seeded on `store` under `config` with the
+/// scratch directory `dir` and `knobs`, whatever the outcome. Returns the
+/// run and the leg's pacing, when [`Knobs::lifetime_ns`] turned admission on.
+async fn run_leg_on(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    dir: &std::path::Path,
+    knobs: Knobs,
+) -> (
+    Result<CompactionOutcome>,
+    Run,
+    Option<Arc<crate::compact::UnitPacing>>,
+) {
     let cores = knobs.cores.unwrap_or(CORES);
     let mut config = CompactorConfig {
         scratch_dir: Some(dir.to_path_buf()),
@@ -315,7 +332,7 @@ async fn run_leg(
     scatter::ROUTE_TUNING.with(|t| t.set(knobs.tuning));
     PART_KEYS_OVERRIDE.with(|o| o.set(knobs.part_keys));
     SCRATCH_NEED_PERCENT.with(|p| p.set(knobs.need_percent));
-    let (outcome, run) = compact_logged(&store, &config).await;
+    let (outcome, run) = compact_logged(store, &config).await;
     SCRATCH_NEED_PERCENT.with(|p| p.set(None));
     PART_KEYS_OVERRIDE.with(|o| o.set(None));
     scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
@@ -323,7 +340,7 @@ async fn run_leg(
     let pacing = knobs
         .lifetime_ns
         .and(config.unit_pacing.as_ref().map(Arc::clone));
-    (outcome, Leg { store, run, pacing })
+    (outcome, run, pacing)
 }
 
 /// [`run_leg`], which must publish.
@@ -851,6 +868,247 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
         pair.candidate.run.report.block_read.requests, inputs,
         "one block read per input"
     );
+}
+
+/// F1 with every published part's PUT delayed on a paused clock, part `i`
+/// by 3, 1 or 2 delays as `i % 3` is 0, 1 or 2, under one range worker, so
+/// any two PUTs out of order are that worker's: the PUTs complete out of
+/// part order, each part is PUT once, and the route publishes the two-level
+/// merge's segment keys, segment bytes and compaction record bytes. Its
+/// request lines count one part PUT per part, each of them timed.
+#[tokio::test(start_paused = true)]
+async fn f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of_order() {
+    let fixture = f1();
+    let rows = unit_rows(&fixture);
+    let base = f1_config(&fixture).await;
+    let settings = Settings {
+        range_workers: 1,
+        ..l8(1, [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS], 16384)
+    };
+    let config = settings.apply(&base);
+    let name = "scatter-f1-put-order";
+    let off = CompactorConfig {
+        rlog_scatter_route: false,
+        ..config.clone()
+    };
+    let on = CompactorConfig {
+        rlog_scatter_route: true,
+        ..config.clone()
+    };
+    let oracle = leg(
+        &fixture,
+        &off,
+        fresh_scratch(&format!("{name}-off")),
+        settings.knobs(),
+    )
+    .await;
+    assert!(
+        oracle.run.report.level1_groups > 0,
+        "the oracle ran two levels"
+    );
+    let (part_keys, oracle_out) = published(&oracle.store).await;
+    let parts = part_keys.len();
+    assert!(parts >= 4, "{parts} segments");
+
+    let delay = std::time::Duration::from_millis(10);
+    let delays = part_keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key.clone(), delay * [3, 1, 2][i % 3]))
+        .collect();
+    let inner = MemoryStore::new();
+    seed_fixture(&inner, &fixture).await;
+    let store = scatter_build::slow_puts::SlowPuts::new(inner, delays);
+    let dir = fresh_scratch(&format!("{name}-on"));
+    let (outcome, run, _) = run_leg_on(&store, &on, &dir, settings.knobs()).await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    let c = &run.report;
+    assert_eq!(
+        (c.scatter_rows, c.fallback_rows, c.fallback_reason),
+        (rows, 0, None),
+        "the route built every row"
+    );
+    let built = run.line("scatter route built the unit");
+    assert_eq!(log_field(&built, "range_workers"), 1, "{built}");
+
+    let mut order: Vec<usize> = store
+        .completed()
+        .iter()
+        .map(|k| part_keys.iter().position(|p| p == k).expect("a part's key"))
+        .collect();
+    assert!(
+        order.windows(2).any(|w| w[0] > w[1]),
+        "the PUTs completed in part order: {order:?}"
+    );
+    order.sort_unstable();
+    assert_eq!(
+        order,
+        (0..parts).collect::<Vec<_>>(),
+        "each part is PUT once"
+    );
+
+    let (got_keys, got_out) = published(&store.inner).await;
+    assert_eq!(got_keys, part_keys, "segment keys");
+    assert!(got_out.parts == oracle_out.parts, "segment bytes");
+    assert!(
+        compaction_record(&store.inner).await == compaction_record(&oracle.store).await,
+        "compaction record bytes"
+    );
+    assert!(
+        snapshot(&oracle.store).await == snapshot(&store.inner).await,
+        "every object"
+    );
+
+    let requests = run.line("compaction store requests by phase");
+    let latency = run.line("compaction store request latency by phase");
+    assert_eq!(
+        (
+            log_field(&requests, "part_put_requests"),
+            log_field(&latency, "part_put_timed_requests")
+        ),
+        (parts as u64, parts as u64),
+        "{requests}\n{latency}"
+    );
+    for field in [
+        "encode_wait_ns",
+        "put_wait_ns",
+        "window_handoff_ns",
+        "worker_wall_ns",
+    ] {
+        log_field(&built, field);
+    }
+    assert!(
+        log_field(&built, "put_wait_ns") + log_field(&built, "encode_wait_ns")
+            <= log_field(&built, "worker_wall_ns"),
+        "{built}"
+    );
+}
+
+/// A clock at the sealed now until `store` has completed a delayed PUT, then
+/// one nanosecond past the lifetime.
+struct FirstPutTripClock {
+    store: Arc<scatter_build::slow_puts::SlowPuts>,
+    lifetime_ns: i64,
+}
+
+impl Clock for FirstPutTripClock {
+    fn now_ns(&self) -> i64 {
+        if self.store.completed().is_empty() {
+            sealed_now_ns()
+        } else {
+            sealed_now_ns() + self.lifetime_ns + 1
+        }
+    }
+}
+
+/// F1 through the route under one range worker, with each part's PUT taking
+/// a fixed delay on a paused clock and the run's deadline passing as the
+/// first PUT completes. The parts whose encodes had ended by then were
+/// already PUT; every part task after them meets the check before its PUT
+/// past the lifetime. The run is abandoned with nothing published, logs one
+/// abandon line and counts `before_part_put` once, and PUT some parts and
+/// not all.
+#[tokio::test(start_paused = true)]
+async fn f1_scatter_past_its_deadline_before_a_part_put_abandons_once() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let fixture = f1();
+    let base = f1_config(&fixture).await;
+    let settings = Settings {
+        range_workers: 1,
+        ..l8(1, [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS], 16384)
+    };
+    let config = settings.apply(&base);
+    let name = "scatter-f1-put-deadline";
+    let oracle = leg(
+        &fixture,
+        &CompactorConfig {
+            rlog_scatter_route: false,
+            ..config.clone()
+        },
+        fresh_scratch(&format!("{name}-off")),
+        settings.knobs(),
+    )
+    .await;
+    let (part_keys, _) = published(&oracle.store).await;
+    let parts = part_keys.len() as u64;
+
+    let delay = std::time::Duration::from_millis(10);
+    let inner = MemoryStore::new();
+    seed_fixture(&inner, &fixture).await;
+    let store = Arc::new(scatter_build::slow_puts::SlowPuts::new(
+        inner,
+        part_keys.iter().map(|k| (k.clone(), delay)).collect(),
+    ));
+    let clock = Arc::new(FirstPutTripClock {
+        store: Arc::clone(&store),
+        lifetime_ns: config.max_compaction_lifetime_ns,
+    });
+    let pacing = crate::compact::UnitPacing::new(clock).with_admission(
+        crate::compact::DEFAULT_ADMISSION_SAFETY_FRACTION,
+        Some(CORES),
+    );
+    let on = CompactorConfig {
+        rlog_scatter_route: true,
+        unit_pacing: Some(Arc::new(pacing)),
+        // Admission grants the unit this budget as its ceiling, so the unit
+        // stays one D0 sends to two levels.
+        merge_cursor_budget_bytes: config.merge_resident_ceiling_bytes.expect("ceiling"),
+        ..config
+    };
+    let reason = crate::compact::DeadlineAbandonReason::BeforePartPut;
+    let before = crate::compact::compaction_deadline_abandoned_total(reason);
+    let dir = fresh_scratch(&format!("{name}-on"));
+    let (outcome, run, _) = run_leg_on(store.as_ref(), &on, &dir, settings.knobs()).await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: crate::PublishOutcome::Abandoned,
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    let abandon = run.line("compaction abandoned: the run can no longer publish");
+    assert!(abandon.contains("reason=\"before_part_put\""), "{abandon}");
+    assert_eq!(
+        crate::compact::compaction_deadline_abandoned_total(reason) - before,
+        1
+    );
+    assert!(
+        run.log.contains("scatter spill wrote the unit's rows"),
+        "the route held the unit: {}",
+        run.log
+    );
+    let put = store.completed().len() as u64;
+    assert!(put >= 1 && put < parts, "{put} of {parts} parts PUT");
+    assert_eq!(run.report.part_put.requests, put, "{:?}", run.report);
+    let prefix =
+        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR).expect("prefix");
+    let records = list_all(&store.inner, &prefix)
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                keys::partition_bucket_entry(&m.key),
+                Ok(keys::BucketEntry::CompactionRecord(_))
+            )
+        })
+        .count();
+    assert_eq!(records, 0, "nothing was published");
+    assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
 }
 
 /// F2 through the L8 cross. Under one-byte group memory the low window

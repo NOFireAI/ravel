@@ -923,6 +923,10 @@ pub(super) async fn scatter_merge(
                 append_ns = stats.append_ns,
                 cut_ns = stats.cut_ns,
                 encode_ns = stats.encode_ns,
+                encode_wait_ns = stats.encode_wait_ns,
+                put_wait_ns = stats.put_wait_ns,
+                window_handoff_ns = stats.window_handoff_ns,
+                worker_wall_ns = stats.worker_wall_ns,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
