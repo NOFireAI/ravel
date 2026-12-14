@@ -613,9 +613,11 @@ Each path computes its need before it reads its first block and refuses the
 unit, naming the need and the free space, when the directory cannot hold
 it:
 
-- The scatter route needs 300 percent of the unit's stored input bytes. A
-  real logs shard-hour spilled 1.62 times its stored bytes with zstd pieces
-  and is predicted, not measured, at 2.3 to 2.6 times with lz4 pieces. A
+- The scatter route needs 300 percent of the unit's stored input bytes.
+  Real logs shard-hours spilled 1.985 to 2.015 times their stored bytes
+  with lz4 pieces at the default 256 MiB group memory (measured
+  2026-12-14,
+  `benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). A
   unit the route refuses, at admission or by writing past that need, falls
   back to the two-level merge.
 - The two-level merge needs 130 percent. A unit it cannot admit either is
