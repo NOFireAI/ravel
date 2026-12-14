@@ -2075,3 +2075,48 @@ async fn a_not_rooted_tree_reads_no_bloom_bytes() {
         .collect();
     assert!(bloom_gets.is_empty(), "GETs reading BLOOM: {bloom_gets:?}");
 }
+
+/// A body regex arm (issue #5098) keeps the plan its statement takes without
+/// it: beside a `has_word` arm the plan names survivors from the tail
+/// sections, and under a ts window holding objects 0 to 2 whole there is no
+/// plan pass. The plan GETs are the same statement's without the regex, none
+/// reads an object whole, and the rows equal the whole-object route's.
+#[tokio::test]
+async fn a_body_match_keeps_the_plan_route() {
+    let fx = fixture().await;
+    let window = "ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.000000001' \
+                  AND TIMESTAMP '1970-01-01 00:00:00.000004800'";
+    for (label, without, regex) in [
+        (
+            "has_word with a regex",
+            "has_word(body, 'error')".to_string(),
+            "regexp_like(body, 'TIME', 'i')",
+        ),
+        (
+            "ts window with a regex",
+            window.to_string(),
+            "regexp_like(body, '^disk')",
+        ),
+    ] {
+        let plan_gets = |run: &Run| -> Vec<Get> {
+            let n = run.phases.phase_requests(QueryPhase::Plan) as usize;
+            let mut gets = run.gets[..n].to_vec();
+            gets.sort();
+            gets
+        };
+        let sql = format!("SELECT ts, body FROM logs WHERE {without} AND {regex}");
+        let planned = run(&fx, Route::Planned, &sql).await;
+        let reference = run(
+            &fx,
+            Route::Planned,
+            &format!("SELECT ts, body FROM logs WHERE {without}"),
+        )
+        .await;
+        assert_eq!(planned.plan_full_reads, 0, "{label}: no whole-object plan read");
+        assert_eq!(plan_gets(&planned), plan_gets(&reference), "{label}");
+        let whole = run(&fx, Route::WholeObject, &sql).await;
+        let rows = sorted_rows(&planned.batches);
+        assert!(!rows.is_empty(), "{label}");
+        assert_eq!(rows, sorted_rows(&whole.batches), "{label}");
+    }
+}

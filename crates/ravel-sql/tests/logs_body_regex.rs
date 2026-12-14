@@ -100,11 +100,23 @@ const LIKES: &[&str] = &[
 #[derive(Clone, Debug)]
 enum Shape {
     /// `regexp_like(body, p[, 'i'])`, negated with `NOT` when the flag is set.
-    RegexpLike { pattern: usize, ci: bool, negated: bool },
+    RegexpLike {
+        pattern: usize,
+        ci: bool,
+        negated: bool,
+    },
     /// `body ~ p`, `~*`, `!~`, `!~*`.
-    Operator { pattern: usize, ci: bool, negated: bool },
+    Operator {
+        pattern: usize,
+        ci: bool,
+        negated: bool,
+    },
     /// `body [NOT] LIKE p` or `[NOT] ILIKE`.
-    Like { pattern: usize, ci: bool, negated: bool },
+    Like {
+        pattern: usize,
+        ci: bool,
+        negated: bool,
+    },
 }
 
 fn quote(s: &str) -> String {
@@ -420,7 +432,8 @@ proptest! {
 /// The cases the pre-check's case folding rule and `LIKE`'s `_` decide, on
 /// fixed bodies: under `i`, `key` matches a KELVIN SIGN body and `mass` a
 /// LONG S one, which an ASCII-only literal check would reject; `_` matches
-/// exactly one character; and the searchbench Q16 pattern.
+/// exactly one character; the searchbench Q16 pattern; and `starts_with`,
+/// which reaches the scan as a `LIKE`.
 #[test]
 fn folding_and_wildcard_cases_match_unpushed() {
     let bodies: Vec<String> = [
@@ -453,6 +466,10 @@ fn folding_and_wildcard_cases_match_unpushed() {
             2,
         ),
         ("NOT regexp_like(body, '.')", 1),
+        // DataFusion's simplifier rewrites a literal `starts_with` into
+        // `LIKE 'prefix%'` with the prefix's wildcards escaped.
+        ("starts_with(body, 'a_')", 1),
+        ("starts_with(body, 'char')", 1),
     ];
     runtime().block_on(async {
         let (store, snapshot) = build(&[bodies], 2).await;
@@ -460,7 +477,12 @@ fn folding_and_wildcard_cases_match_unpushed() {
             let (pushed, unpushed) = pushed_and_unpushed(&store, &snapshot, predicate).await;
             assert!(!pushed.filtered, "pushed Exact: {predicate}");
             assert_eq!(pushed.rows, unpushed.rows, "{predicate}");
-            assert_eq!(pushed.rows.len(), *expected, "{predicate}: {:?}", pushed.rows);
+            assert_eq!(
+                pushed.rows.len(),
+                *expected,
+                "{predicate}: {:?}",
+                pushed.rows
+            );
         }
     });
 }
@@ -469,7 +491,10 @@ fn folding_and_wildcard_cases_match_unpushed() {
 /// pattern, another column, an invalid regex and the `g` flag.
 #[test]
 fn non_literal_and_other_columns_stay_filters() {
-    let bodies: Vec<String> = ["charge", "other"].iter().map(|s| (*s).to_string()).collect();
+    let bodies: Vec<String> = ["charge", "other"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     runtime().block_on(async {
         let (store, snapshot) = build(&[bodies], 1).await;
         for predicate in [
