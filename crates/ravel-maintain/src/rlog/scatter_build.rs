@@ -364,6 +364,118 @@ impl EncodeHold {
     }
 }
 
+/// A test store whose PUTs take time on tokio's clock.
+#[cfg(test)]
+pub(super) mod slow_puts {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{
+        Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
+        ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
+    };
+
+    /// A [`MemoryStore`] whose PUT of a key in `delays` takes that key's
+    /// delay on tokio's clock before it reaches the store. It records those
+    /// keys in the order their PUTs completed and the most of them it had in
+    /// flight at once. Any other PUT passes straight through, uncounted.
+    pub(in crate::rlog) struct SlowPuts {
+        pub(in crate::rlog) inner: MemoryStore,
+        delays: HashMap<String, Duration>,
+        completed: Mutex<Vec<String>>,
+        flying: AtomicUsize,
+        flying_max: AtomicUsize,
+    }
+
+    impl SlowPuts {
+        pub(in crate::rlog) fn new(inner: MemoryStore, delays: HashMap<String, Duration>) -> Self {
+            SlowPuts {
+                inner,
+                delays,
+                completed: Mutex::new(Vec::new()),
+                flying: AtomicUsize::new(0),
+                flying_max: AtomicUsize::new(0),
+            }
+        }
+
+        /// The delayed keys in the order their PUTs completed.
+        pub(in crate::rlog) fn completed(&self) -> Vec<String> {
+            self.completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        pub(in crate::rlog) fn flying_max(&self) -> usize {
+            self.flying_max.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStoreBackend for SlowPuts {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> Result<PutOutcome, StoreError> {
+            let Some(delay) = self.delays.get(key).copied() else {
+                return self.inner.put(key, data, opts).await;
+            };
+            let flying = self.flying.fetch_add(1, Ordering::SeqCst) + 1;
+            self.flying_max.fetch_max(flying, Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            self.flying.fetch_sub(1, Ordering::SeqCst);
+            let put = self.inner.put(key, data, opts).await;
+            self.completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(key.to_string());
+            put
+        }
+
+        async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+            self.inner.get(key, range).await
+        }
+
+        async fn put_multipart<'a>(
+            &'a self,
+            key: &str,
+        ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+            self.inner.put_multipart(key).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> Result<ListPage, StoreError> {
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+}
+
 /// The smallest [`OrderKey`] any row of `e` can carry under width `w`. With
 /// `w == 1` that is `e.first` itself, the entry's smallest `(ts, input,
 /// row)`. Otherwise a row's bucket is at least `e.first`'s and, in that
@@ -452,6 +564,12 @@ fn elapsed_ns(since: std::time::Instant) -> u64 {
 
 fn duration_ns(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// What a worker that waited `waited_ns` for a window's load spent outside
+/// the load's own `read_ns` and `key_ns`.
+fn window_handoff_ns(waited_ns: u64, read_ns: u64, key_ns: u64) -> u64 {
+    waited_ns.saturating_sub(read_ns.saturating_add(key_ns))
 }
 
 /// The stop token every range worker of one build shares: [`LevelStop`] for
@@ -1830,7 +1948,7 @@ async fn build_stream(
             emit.stats.read_ns += read_ns;
             emit.stats.order_ns += key_ns;
             emit.stats.window_handoff_ns +=
-                duration_ns(asked.elapsed()).saturating_sub(read_ns.saturating_add(key_ns));
+                window_handoff_ns(duration_ns(asked.elapsed()), read_ns, key_ns);
             for h in loaded {
                 emit.charges.decoded(0, h.charge());
                 emit.stats.largest_fragment_bytes =
@@ -2177,12 +2295,18 @@ mod tests {
     use ravel_logseg::{
         AttrValue, BloomScope, FieldType, LogRecord, PageChoice, stream_attrs_bytes,
     };
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, GateHandle, Occurrence, Op, Rule, ScriptedFault,
+    };
     use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{ObjectStoreBackend, StoreError};
     use ravel_types::declared_stats::DeclaredStatType;
     use ravel_types::{Signal, TenantHash};
 
     use super::super::{PartSink, estimate_record};
+    use super::slow_puts::SlowPuts;
     use super::*;
+    use crate::RequestLedger;
     use crate::config::MergeLiveBytes;
     use crate::rlog_scratch_extent::{ByteAllowance, ExtentConfig, ExtentWriter, Piece, StreamKey};
 
@@ -2777,7 +2901,7 @@ mod tests {
         unit: &Path,
         plan: &ScatterBuildPlan,
         config: &CompactorConfig,
-        store: &MemoryStore,
+        store: &dyn ObjectStoreBackend,
         dry_run: bool,
     ) -> Result<ScatterBuild, ScatterBuildError> {
         let bucket = bucket();
@@ -3471,6 +3595,290 @@ mod tests {
         assert!(at(1).expect("part 1") < first, "{finished:?}");
         assert!(at(2).expect("part 2") < first, "{finished:?}");
         assert_same(&reference, &built.parts, "held encode");
+    }
+
+    /// The unit of the part PUT tests: its fixture, the config that cuts it
+    /// into at least 5 parts, and the row path's parts.
+    struct PutUnit {
+        fx: Fixture,
+        config: CompactorConfig,
+        reference: Vec<BuiltPart>,
+    }
+
+    impl PutUnit {
+        async fn new(ledger: Option<RequestLedger>) -> Self {
+            let fx = fixture(&Spec::cross(53));
+            let config = CompactorConfig {
+                request_ledger: ledger,
+                ..config(fx.estimate() / 8, fx.total(), false)
+            };
+            let reference = row_path(&fx, 1, &config).await;
+            assert!(reference.len() >= 5, "{} parts", reference.len());
+            PutUnit {
+                fx,
+                config,
+                reference,
+            }
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.reference.iter().map(|p| p.key.clone()).collect()
+        }
+
+        /// One range worker building the unit on `store` with `encode`
+        /// builders, every part PUT for real.
+        async fn build(
+            &self,
+            store: &dyn ObjectStoreBackend,
+            encode: usize,
+            hold: Option<Arc<EncodeHold>>,
+        ) -> Result<ScatterBuild, ScatterBuildError> {
+            let unit = UnitDir::new();
+            let readers = spill(&self.fx, &unit.0, 3);
+            let plan = ScatterBuildPlan {
+                encode_hold: hold,
+                ..plan(&Case {
+                    w: 1,
+                    workers: 1,
+                    budget: 1 << 20,
+                    encode,
+                })
+            };
+            scatter_path(&self.fx, readers, &unit.0, &plan, &self.config, store, false).await
+        }
+    }
+
+    fn held_keys(gate: &GateHandle) -> Vec<String> {
+        gate.held_details().into_iter().map(|(_, _, k)| k).collect()
+    }
+
+    /// A part's PUT starts when its encode ends, not when the landing queue
+    /// overflows. Every PUT is held at the store and the worker is parked
+    /// with its second part closed and not yet queued
+    /// ([`EncodeHold::cutting`]), so its queue holds one part and never
+    /// overflows: the store then holds exactly part 0's PUT, and part 0's is
+    /// the one encode that has finished. Once the worker resumes, each part
+    /// is PUT once and the build's parts are the row path's.
+    ///
+    /// The clock is paused, so the timeout below ends the wait only when no
+    /// task of the build can run: a build that starts no PUT while its
+    /// worker is parked fails here rather than hanging.
+    #[tokio::test(start_paused = true)]
+    async fn a_parts_put_starts_at_its_encodes_end_while_the_worker_still_cuts() {
+        let unit = PutUnit::new(None).await;
+        let store = FaultStore::new(MemoryStore::new(), FaultPlan::empty());
+        let gate = store.hold(Op::Put, None, Occurrence::Always);
+        let hold = Arc::new(EncodeHold::cutting());
+        let build = unit.build(&store, 3, Some(Arc::clone(&hold)));
+        tokio::pin!(build);
+        let finished = || hold.finished.lock().expect("finished").clone();
+        let waited = tokio::select! {
+            done = &mut build => panic!(
+                "the build ended with its worker parked: ok={}", done.is_ok()
+            ),
+            waited = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                gate.wait_until_held(1),
+            ) => waited,
+        };
+        assert!(
+            waited.is_ok(),
+            "no PUT started while the worker was still cutting: PUTs held {:?}, encodes \
+             finished {:?}",
+            held_keys(&gate),
+            finished()
+        );
+        assert_eq!(held_keys(&gate), [unit.reference[0].key.clone()]);
+        assert_eq!(finished(), [0]);
+
+        hold.resume_cutting();
+        let mut put: Vec<String> = Vec::new();
+        let built = loop {
+            tokio::select! {
+                done = &mut build => break done.expect("build"),
+                () = gate.wait_until_held(1) => {
+                    for (id, _, key) in gate.held_details() {
+                        put.push(key);
+                        assert!(gate.release(id));
+                    }
+                }
+            }
+        };
+        assert_same(&unit.reference, &built.parts, "gated");
+        put.sort();
+        let mut want = unit.keys();
+        want.sort();
+        assert_eq!(put, want, "each part is PUT once");
+    }
+
+    /// With every part PUT taking `d` on a paused clock, on which cutting
+    /// and encoding take no time, one worker's PUTs overlap up to its landing
+    /// queue. With room for every part (`E = n + 1`) all `n` are in flight
+    /// at once and the build takes `d`. With `E = 1` the worker holds at
+    /// most two closed parts, so two PUTs overlap and it takes
+    /// `ceil(n / 2) * d`. A build that PUTs a part only as it lands takes
+    /// `n * d` at either setting. In both, the worker's PUT wait is its wall
+    /// time and the build's, it never waits for an encode, each part is PUT
+    /// once, and the ledger counts `n` part PUTs, each timed at `d`.
+    #[tokio::test(start_paused = true)]
+    async fn a_workers_puts_overlap_on_the_clock_up_to_its_landing_queue() {
+        let ledger = RequestLedger::new();
+        let unit = PutUnit::new(Some(ledger.clone())).await;
+        let n = unit.reference.len();
+        let d = std::time::Duration::from_millis(40);
+        let d_ns = d.as_nanos() as u64;
+        // (E, PUTs in flight at most, delays the build takes)
+        for (encode, flying, delays) in [(n + 1, n, 1), (1, 2, n.div_ceil(2) as u32)] {
+            ledger.reset_for_run();
+            let store = SlowPuts::new(
+                MemoryStore::new(),
+                unit.keys().into_iter().map(|k| (k, d)).collect(),
+            );
+            let started = tokio::time::Instant::now();
+            let built = unit.build(&store, encode, None).await.expect("build");
+            // hygiene-allow: wall-clock -- start_paused: elapsed() reads tokio's injected clock
+            assert_eq!(started.elapsed(), d * delays, "E = {encode}");
+            let want_ns = d_ns * u64::from(delays);
+            assert_eq!(
+                (
+                    built.stats.worker_wall_ns,
+                    built.stats.put_wait_ns,
+                    built.stats.encode_wait_ns
+                ),
+                (want_ns, want_ns, 0),
+                "E = {encode}"
+            );
+            assert_eq!(store.flying_max(), flying, "E = {encode}");
+            assert_same(&unit.reference, &built.parts, "delayed");
+            let mut put = store.completed();
+            put.sort();
+            let mut want = unit.keys();
+            want.sort();
+            assert_eq!(put, want, "E = {encode}: each part is PUT once");
+            let timed = ledger.latency_report().part_put;
+            assert_eq!(
+                (
+                    ledger.report().part_put.requests,
+                    timed.timed_requests,
+                    timed.latency_ns_sum,
+                    timed.latency_ns_max
+                ),
+                (n as u64, n as u64, n as u64 * d_ns, d_ns),
+                "E = {encode}"
+            );
+        }
+    }
+
+    /// Parts land in part-index order whatever order their PUTs complete
+    /// in. Part `i` of `n` takes `(n - i) * d` to PUT on a paused clock and
+    /// every part's PUT is in flight at once (`E = n + 1`), so the PUTs
+    /// complete in the reverse of part order, the last part's first: the
+    /// build still yields the row path's parts in order, after part 0's
+    /// `n * d`.
+    #[tokio::test(start_paused = true)]
+    async fn parts_land_in_part_index_order_when_puts_complete_in_reverse() {
+        let unit = PutUnit::new(None).await;
+        let n = unit.reference.len();
+        let d = std::time::Duration::from_millis(40);
+        let delays = unit
+            .keys()
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, d * (n - i) as u32))
+            .collect();
+        let store = SlowPuts::new(MemoryStore::new(), delays);
+        let started = tokio::time::Instant::now();
+        let built = unit.build(&store, n + 1, None).await.expect("build");
+        // hygiene-allow: wall-clock -- start_paused: elapsed() reads tokio's injected clock
+        assert_eq!(started.elapsed(), d * n as u32);
+        let mut reversed = unit.keys();
+        reversed.reverse();
+        assert_eq!(store.completed(), reversed);
+        assert_eq!(store.flying_max(), n);
+        assert_same(&unit.reference, &built.parts, "reversed");
+    }
+
+    /// A PUT the store refuses fails the build with the store's error, as
+    /// [`MaintainError::Store`], unretried. Part 2's PUT is refused under
+    /// `E = 3`, where two closed parts may wait behind the oldest: the parts
+    /// before it were PUT and stay in the store, part 2 is absent, and
+    /// nothing else is there but the two parts that could be queued behind
+    /// it.
+    #[tokio::test]
+    async fn a_refused_put_fails_the_build_and_leaves_the_earlier_parts_put() {
+        let unit = PutUnit::new(None).await;
+        let keys = unit.keys();
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Permanent("injected".to_string()))
+                    .with_key_contains(keys[2].clone())
+                    .with_occurrence(Occurrence::Always),
+            ),
+        );
+        let Err(err) = unit.build(&store, 3, None).await else {
+            panic!("the build must fail");
+        };
+        assert!(
+            matches!(
+                &err,
+                ScatterBuildError::Maintain(MaintainError::Store(StoreError::Permanent(m)))
+                    if m == "injected"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(store.fault_count(Op::Put, FaultKind::Permanent), 1);
+        let mut held = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            if store.inner().head(key).await.is_ok() {
+                held.push(i);
+            }
+        }
+        assert_eq!(held[..2], [0, 1], "{held:?}");
+        assert!(held[2..].iter().all(|i| [3, 4].contains(i)), "{held:?}");
+        let listed = ravel_object_store::list_all(store.inner(), "")
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), held.len(), "only parts were PUT");
+    }
+
+    /// A PUT that fails retryably is retried on the part's own task: part
+    /// 1's first attempt fails, the build still yields the row path's parts,
+    /// and the ledger counts `n + 1` part PUTs, every one timed, one of them
+    /// a retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_retryable_put_failure_is_retried_and_counted() {
+        let ledger = RequestLedger::new();
+        let unit = PutUnit::new(Some(ledger.clone())).await;
+        let n = unit.reference.len() as u64;
+        ledger.reset_for_run();
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Transient("reset".to_string()))
+                    .with_key_contains(unit.keys()[1].clone())
+                    .with_occurrence(Occurrence::Nth(1)),
+            ),
+        );
+        let built = unit.build(&store, 3, None).await.expect("build");
+        assert_eq!(store.fault_count(Op::Put, FaultKind::Transient), 1);
+        assert_same(&unit.reference, &built.parts, "retried");
+        let report = ledger.report();
+        assert_eq!(
+            (
+                report.part_put.requests,
+                report.part_put_retries,
+                ledger.latency_report().part_put.timed_requests
+            ),
+            (n + 1, 1, n + 1)
+        );
+    }
+
+    #[test]
+    fn a_windows_handoff_is_its_wait_less_its_read_and_key_time() {
+        assert_eq!(window_handoff_ns(100, 30, 20), 50);
+        assert_eq!(window_handoff_ns(40, 30, 20), 0);
+        assert_eq!(window_handoff_ns(u64::MAX, u64::MAX, 1), 0);
     }
 
     const PROBE_ROWS: u64 = 1_999_600;
