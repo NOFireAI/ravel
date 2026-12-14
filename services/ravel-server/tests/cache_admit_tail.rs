@@ -97,7 +97,7 @@ fn log_record(n: usize, b: usize, i: usize) -> LogRecord {
     )];
     let ts = ((n * BLOCKS_PER_OBJECT + b) * ROWS_PER_BLOCK + i + 1) as i64;
     let seed = ((n as u64) << 40) | ((b as u64) << 20) | i as u64;
-    let term = if b == 6 && i % 10 == 0 {
+    let term = if b == 6 && i.is_multiple_of(10) {
         "timeout "
     } else {
         ""
