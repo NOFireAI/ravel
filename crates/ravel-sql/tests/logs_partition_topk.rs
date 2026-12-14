@@ -12,9 +12,10 @@
 //! - `a_row_filtered_scan_under_a_global_topk_gets_a_partition_topk`: the q26
 //!   shape plans the inserted sort with its fetch and returns the reference
 //!   answer on three fixtures.
-//! - `other_topk_shapes_plan_as_before`: the `ORDER BY ts` shapes, an
-//!   unfiltered `ORDER BY` a `Str` column, the q13 aggregate shape and a
-//!   `FilterExec` between the coalesce and the scan get no inserted sort.
+//! - `other_topk_shapes_plan_as_before`: the `ORDER BY ts` shapes (`ASC`
+//!   and `DESC`), an unfiltered `ORDER BY` a `Str` column, the q13 aggregate
+//!   shape and a `FilterExec` between the coalesce and the scan get no
+//!   inserted sort.
 //! - `the_partition_topk_is_bounded_by_its_configured_limit`: the q26 shape
 //!   with `LIMIT` above `SqlConfig::partition_topk_max_limit` gets no inserted
 //!   sort, with `LIMIT` equal to it gets one, and with the field `None` gets
@@ -188,8 +189,9 @@ async fn a_row_filtered_scan_under_a_global_topk_gets_a_partition_topk() {
 }
 
 /// Every other TopK shape plans as it did before the rule, pinned by its
-/// EXPLAIN: `ORDER BY ts` (q25) and `ORDER BY ts, "SearchPhrase"` (q27) with
-/// the filter, whose scans carry a confirmed `ts` threshold; `ORDER BY` a
+/// EXPLAIN: `ORDER BY ts DESC`, `ORDER BY ts` (q25) and `ORDER BY ts,
+/// "SearchPhrase"` (q27) with the filter, whose scans carry a confirmed `ts`
+/// threshold (descending for the first, issue #5067); `ORDER BY` a
 /// `Str` column with no filter; the q13 shape, whose sort sits above an
 /// aggregate; and a `FilterExec` holding a `LIKE` between the coalesce and
 /// the scan. Each answer equals the reference answer.
@@ -207,7 +209,21 @@ async fn other_topk_shapes_plan_as_before() {
         provider(&store, segments, &declared()).with_row_filter_pushdown(false),
         PARTITIONS,
     );
-    let cases: [(&str, &[&str]); 5] = [
+    let cases: [(&str, &[&str]); 6] = [
+        (
+            "SELECT \"SearchPhrase\" FROM logs WHERE \"SearchPhrase\" <> '' \
+             ORDER BY ts DESC LIMIT 3",
+            &[
+                "ProjectionExec: expr=[SearchPhrase@0 as SearchPhrase]",
+                "  SortExec: TopK(fetch=3), expr=[ts@1 DESC], \
+                 preserve_partitioning=[false]",
+                "    CoalescePartitionsExec",
+                "      ProjectionExec: expr=[SearchPhrase@1 as SearchPhrase, ts@0 as ts]",
+                "        LogsScanExec: partitions=4, content=0, prune=0, \
+                 projection=[ts, SearchPhrase], row_filters=[empty_ne(SearchPhrase)], \
+                 topk_threshold=ts DESC",
+            ],
+        ),
         (
             "SELECT \"SearchPhrase\" FROM logs WHERE \"SearchPhrase\" <> '' ORDER BY ts LIMIT 3",
             &[

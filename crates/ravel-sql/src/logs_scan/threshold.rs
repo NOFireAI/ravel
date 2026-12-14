@@ -1043,6 +1043,36 @@ mod tests {
         }
     }
 
+    /// Under a descending TopK on the cached/striped route each row group is
+    /// its own unit, published newest first, so the floor rises inside the
+    /// newest segment. One segment of five one-block row groups with `ts`
+    /// offsets 0..20 (block `b` holds `4b..4b+3`): `ORDER BY ts DESC LIMIT 4`
+    /// decodes block 4, whose rows fill the heap with floor 16, and skips
+    /// blocks 3, 2, 1 and 0 (maxima 15, 11, 7, 3).
+    ///
+    /// Fails against a run that merges the segment's groups and reads them
+    /// in ascending block order, and against publishing the groups oldest
+    /// first: either fills the heap from block 0 with floor 0, which every
+    /// later block's maximum exceeds, so nothing is skipped.
+    #[tokio::test]
+    async fn descending_topk_floor_rises_inside_the_newest_segment() {
+        let segments = vec![(0..20).map(|o| record(0, o, &format!("r{o}"))).collect()];
+        let sql = "SELECT ts, body FROM logs {where}ORDER BY ts DESC LIMIT 4";
+        let run = same_rows(&segments, sql, Route::Striped).await;
+        assert_bodies_in_order(&run.rows, &["r19", "r18", "r17", "r16"]);
+        assert_eq!(
+            (run.blocks_skipped, run.blocks_scanned),
+            (4, 1),
+            "blocks skipped and decoded inside the newest segment\n{}",
+            run.explain
+        );
+        assert!(
+            run.explain.contains("topk_threshold=ts DESC"),
+            "{}",
+            run.explain
+        );
+    }
+
     /// `ORDER BY ts DESC` defaults to `NULLS FIRST`, whose filter is `ts IS
     /// NULL OR ts > t`; over the non-nullable logs `ts` the null branch is
     /// dead, so that shape and `NULLS LAST` confirm alike and skip the same

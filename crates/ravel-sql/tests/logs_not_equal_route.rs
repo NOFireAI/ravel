@@ -364,7 +364,7 @@ async fn late_materialized_topk_over_a_not_equal_scan_on_the_fast_path() {
     .await;
     let plain = execute(
         &store,
-        snapshot,
+        snapshot.clone(),
         "SELECT * FROM logs WHERE abs(status) <> 0 ORDER BY bytes DESC LIMIT 4",
     )
     .await;
@@ -406,4 +406,25 @@ async fn late_materialized_topk_over_a_not_equal_scan_on_the_fast_path() {
     // Object 3 holds ts 301..=308; its nonzero statuses sit at 303, 305, 308.
     assert_eq!(ts(&ne.batches), vec![308, 305, 303, 208]);
     assert_eq!(ts(&ne.batches), ts(&plain.batches));
+
+    // Sorted on `ts`, the scan confirms a descending threshold that can skip
+    // blocks and segments, so only the rows are compared.
+    let rows = |batches: &[RecordBatch]| {
+        datafusion::arrow::util::pretty::pretty_format_batches(batches)
+            .expect("render")
+            .to_string()
+    };
+    let ne_ts = execute(
+        &store,
+        snapshot.clone(),
+        "SELECT * FROM logs WHERE status <> 0 ORDER BY ts DESC LIMIT 4",
+    )
+    .await;
+    let plain_ts = execute(
+        &store,
+        snapshot,
+        "SELECT * FROM logs WHERE abs(status) <> 0 ORDER BY ts DESC LIMIT 4",
+    )
+    .await;
+    assert_eq!(rows(&ne_ts.batches), rows(&plain_ts.batches));
 }

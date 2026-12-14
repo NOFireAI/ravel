@@ -1560,20 +1560,21 @@ pub(super) fn global_order(
 }
 
 /// [`global_order`] dealt as runs, as the per-partition deal of ADR-2677
-/// decision 6 dealt it: unit `i` goes to queue `i % partitions`, and extends
-/// the last run of that queue when the run holds row groups of the same
-/// segment ending at a smaller group position (a larger one under a
-/// descending TopK, whose global order visits a time-ordered segment's groups
-/// last to first); any other unit starts a new run. Runs are published in the
-/// global order of their first unit, which keeps every queue's runs in that
-/// queue's order.
+/// decision 6 dealt it: unit `i` goes to queue `i % partitions`.
 ///
-/// A run's positions are ascending, since an open drains its blocks in block
-/// order and the ranged read binary-searches the blocks it owns. A descending
-/// run is therefore read in reverse of its global order; that changes when the
-/// TopK's threshold tightens, not which rows can reach the TopK, because a
-/// block is skipped only when none of its rows can enter the heap (a tie on
-/// `ts` is read), whatever order the run's blocks drain in.
+/// - Ascending: a unit extends the last run of its queue when that run holds
+///   row groups of the same segment ending at a smaller group position; any
+///   other unit starts a new run.
+/// - Descending (issue #5067): every unit is its own run. An open drains its
+///   blocks in ascending block order, which the ranged read's binary search
+///   requires, so a merged run of a time-ordered segment would drain its
+///   oldest row group first and fill the heap from rows the newer groups
+///   displace, leaving a floor too low to skip anything in that segment.
+///   Publishing each row group newest first lets the floor rise inside the
+///   newest segment, at the cost of one segment open per surviving row group.
+///
+/// Runs are published in the global order of their first unit, which keeps
+/// every queue's runs in that queue's order.
 pub(super) fn global_runs(
     global: &[GlobalUnit],
     partitions: usize,
@@ -1590,10 +1591,9 @@ pub(super) fn global_runs(
         };
         let extended = match (unit.group, tail.and_then(|at| units.get_mut(at))) {
             (Some(pos), Some((seg, UnitBlocks::Groups(positions))))
-                if *seg == unit.seg
-                    && positions
-                        .last()
-                        .is_some_and(|&p| if descending { p > pos } else { p < pos }) =>
+                if !descending
+                    && *seg == unit.seg
+                    && positions.last().is_some_and(|&p| p < pos) =>
             {
                 positions.push(pos);
                 true
@@ -1609,13 +1609,6 @@ pub(super) fn global_runs(
                     None => UnitBlocks::Unplanned,
                 },
             ));
-        }
-    }
-    if descending {
-        for (_, blocks) in &mut units {
-            if let UnitBlocks::Groups(positions) = blocks {
-                positions.reverse();
-            }
         }
     }
     units
@@ -2803,55 +2796,37 @@ mod unit_queue_tests {
         }
     }
 
-    /// Under a read cache and a confirmed descending `ts` TopK the dealt runs
-    /// merge as the ascending ones do: three time-disjoint segments whose
-    /// groups' maxima rise with their position (segment 0 at 0, 1, 2; segment
-    /// 1 at 10, 11, 12; segment 2 at 20, 21) are visited last group first,
-    /// and a queue's consecutive groups of one segment in descending position
-    /// form one run, published with its positions ascending. Over one
-    /// partition each segment is opened once, not once per row group.
+    /// Under a read cache and a confirmed descending `ts` TopK no dealt run
+    /// merges: three time-disjoint segments whose groups' maxima rise with
+    /// their position (segment 0 at 0, 1, 2; segment 1 at 10, 11, 12;
+    /// segment 2 at 20, 21) publish every row group as its own unit, newest
+    /// first, at 1, 2 and 4 partitions alike, so each segment is opened once
+    /// per surviving row group (3, 3 and 2 times).
     ///
-    /// Fails against the ascending-only merge condition (one partition would
-    /// publish eight single-group units and open segments 0 and 1 three times
-    /// each), and against a merge that keeps a descending run in its global
-    /// order (`[2, 1, 0]`: the published unit's block indices would descend,
-    /// and the ranged read binary-searches them as an ascending list).
+    /// Fails against the merged-and-reversed run (one partition would publish
+    /// `[0, 1]`, `[0, 1, 2]`, `[0, 1, 2]` and open each segment once, its
+    /// oldest row group first), and against the ascending merge condition
+    /// applied to descending order (the same list, unreversed).
     #[test]
-    fn descending_topk_units_merge_dealt_runs_of_descending_position() {
+    fn descending_topk_units_publish_every_row_group_alone() {
         let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
         let g = |positions: &[usize]| UnitBlocks::Groups(positions.to_vec());
+        let alone = || {
+            vec![
+                (2, g(&[1])),
+                (2, g(&[0])),
+                (1, g(&[2])),
+                (1, g(&[1])),
+                (1, g(&[0])),
+                (0, g(&[2])),
+                (0, g(&[1])),
+                (0, g(&[0])),
+            ]
+        };
         let cases = [
-            (
-                1,
-                vec![(2, g(&[0, 1])), (1, g(&[0, 1, 2])), (0, g(&[0, 1, 2]))],
-                [1, 1, 1],
-            ),
-            (
-                2,
-                vec![
-                    (2, g(&[1])),
-                    (2, g(&[0])),
-                    (1, g(&[0, 2])),
-                    (1, g(&[1])),
-                    (0, g(&[0, 2])),
-                    (0, g(&[1])),
-                ],
-                [2, 2, 2],
-            ),
-            (
-                4,
-                vec![
-                    (2, g(&[1])),
-                    (2, g(&[0])),
-                    (1, g(&[2])),
-                    (1, g(&[1])),
-                    (1, g(&[0])),
-                    (0, g(&[2])),
-                    (0, g(&[1])),
-                    (0, g(&[0])),
-                ],
-                [3, 3, 2],
-            ),
+            (1, alone(), [3, 3, 2]),
+            (2, alone(), [3, 3, 2]),
+            (4, alone(), [3, 3, 2]),
         ];
         for (n, expected, opens) in cases {
             let segs = vec![
@@ -2901,7 +2876,7 @@ mod unit_queue_tests {
                 assert_eq!(
                     published.iter().filter(|o| o.ordinal == seg).count(),
                     want,
-                    "{n} partitions: segment {seg} opens once per dealt run"
+                    "{n} partitions: segment {seg} opens once per surviving row group"
                 );
             }
             for o in &published {
