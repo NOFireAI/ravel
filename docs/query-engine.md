@@ -166,13 +166,14 @@ than passing the leaf's `Exact` count through. So
 that resolves purely to `ts` bounds, `has_word` content predicates (a
 single call, an `OR` of calls on one column, pushed as `AnyHasWord`, or any
 other `AND`/`OR`/`NOT` tree of calls on one column, pushed as `HasWordTree`),
-declared `str` `<>` comparisons and declared `i64` `=` comparisons against a
+body regex and `LIKE`/`ILIKE` matches against literals (pushed as
+`BodyMatch`, below), declared `str` `<>` comparisons and declared `i64` `=` comparisons against a
 non-NULL integer literal (below), which deletes it from the plan. A
 `ts` bound and a `has_word` call land in the channel the RLOG reader
 re-verifies exactly against each decoded block (`ravel_logseg`'s
 `block_survivors`, over its `Predicate::TsRange`, `Predicate::HasWord`,
-`Predicate::AnyHasWord` and `Predicate::HasWordTree` arms), so no residual is
-needed. The reader evaluates that channel a block at a time (ADR-2773
+`Predicate::AnyHasWord`, `Predicate::HasWordTree` and `Predicate::BodyMatch`
+arms), so no residual is needed. The reader evaluates that channel a block at a time (ADR-2773
 decision D2): a `ts` window or stream set whose skip-index
 bounds hold for the whole block is dropped for that block, and the remaining
 arms run over the decoded column buffers, with only an attribute arm that has
@@ -1097,6 +1098,12 @@ pushed as one `HasWordTree` arm (ADR-5086 decision 3), reported `Exact`, and
 counts as a `has_word` arm for the planning above
 (`q09_shape_is_pushed_exact_and_plans_from_the_tail`). A tree that mixes
 columns or holds any other leaf is not rewritten.
+A body regex or `LIKE` arm (`BodyMatch`, ADR-5086 decision 4) prunes no block
+and reads no filter section, so the logs scan leaves it out of the query it
+hands the plan pass (`plan_pass_query` in `logs_scan/plan.rs`) and keeps it in
+the query each segment's open evaluates: a statement plans as it would without
+the arm (`a_body_match_keeps_the_plan_route`), and the route choice reads a
+content list of only `BodyMatch` and `Contains` arms as empty.
 A `has_word` arm beside a
 KEY_IDX equality takes the keyed route below (`plan_segment_keyed`): the plan
 probes KEY_IDX, drops the segment when a key is absent, and when the probe
@@ -6705,9 +6712,36 @@ never drop a true result):
   a `NOT` never prunes), an `AND` is false when any child is, and an `OR`
   only when every child is. A tree that mixes columns or holds any other
   condition is not rewritten and stays a filter above the scan.
-  A `LIKE '%word%'` on `body` is **not** pushed, because token matching is not
-  a superset of SQL substring `LIKE`; only a declared `str` column's substring
-  `LIKE` is pushed, below.
+  A `LIKE '%word%'` on `body` is never rewritten into `has_word`, because
+  token matching is not a superset of SQL substring `LIKE`; it is pushed as
+  the body match below instead.
+- A regex or `LIKE` match on `body` against literal arguments (ADR-5086
+  decision 4): `regexp_like(body, 'p')` and `regexp_like(body, 'p',
+  'flags')`, `body ~ 'p'`, `~*`, `!~` and `!~*`, `body LIKE 'p'` (any
+  `ESCAPE` character Ravel's `like` UDF accepts), `body ILIKE 'p'`,
+  `NOT LIKE`, `NOT ILIKE` and the `NOT` of a `regexp_like` call, and
+  `starts_with(body, 'p')`, which DataFusion rewrites into a `LIKE`. Each is
+  pushed as one `Predicate::BodyMatch` arm and reported `Exact`. `body` is
+  never NULL, so a negated match is exactly the `NOT` of the match. The
+  pattern is compiled once per pushdown extraction with the `regex` crate,
+  under the flag handling of Ravel's `regexp_like` (flags embedded as
+  `(?flags)`, a `g` flag refused, an empty pattern matching every value);
+  a `LIKE` pattern becomes the equivalent regex (`%` any run of characters,
+  `_` exactly one, the escape making the next character literal), compiled
+  case-insensitively for `ILIKE` as arrow-string compiles it, so answers
+  equal the unpushed path's (`body_regex_pushdown_matches_unpushed` in
+  `crates/ravel-sql/tests/logs_body_regex.rs`). The reader matches each
+  surviving row's body cell in place, after the column kernels of the other
+  content arms, so a rejected row never becomes an Arrow string. Before running the regex it
+  checks the literal runs every match must contain (from the pattern's
+  `regex-syntax` parse tree; for `LIKE`, the literals between wildcards); a
+  row missing one is rejected without the regex. Under the `i` flag a run
+  holds only characters whose simple case folding class is entirely ASCII,
+  matched ASCII case-insensitively, so `k` and `s` (which KELVIN SIGN and
+  LONG S fold to) and any non-ASCII character end a run. A pattern with no
+  provable run is matched on every row. The arm prunes no block. A pattern
+  the reader cannot compile, a non-literal pattern or flags argument, and
+  any column but `body` stay a filter above the scan.
 - `attrs['k'] = 'v'`: an attribute equality. `extract_logs` sends it to a
   prune-only channel that drives POSTINGS block pruning (ADR-0049). The channel
   never becomes the reader's per-row filter, so it cannot drop a resource-only
