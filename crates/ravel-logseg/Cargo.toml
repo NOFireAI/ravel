@@ -47,7 +47,7 @@ foldhash = { workspace = true }
 # parser regex already builds on (0.8.11 in Cargo.lock); the reader parses the
 # same pattern with it to find the literals every match must contain.
 regex = { workspace = true }
-regex-syntax = "0.8"
+regex-syntax = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
