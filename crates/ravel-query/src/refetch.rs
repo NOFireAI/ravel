@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ravel_object_store::GetRange;
 
-use crate::phase_accounting::QueryPhase;
+use crate::phase_accounting::{ProbeWireCounter, QueryPhase, WireKind};
 
 /// The most intervals one statement's tracker stores, across every object.
 pub const REFETCH_MAX_INTERVALS: usize = 1 << 17;
@@ -367,6 +367,10 @@ pub struct RefetchScope {
     tracker: Arc<RefetchTracker>,
     entry: QueryPhase,
     partition: Option<RefetchPartition>,
+    /// The statement's probe wire split (issue #5121) every
+    /// [`QueryPhase::Probe`] GET through this scope is classified into.
+    /// `None` records none.
+    probe_wire: Option<Arc<ProbeWireCounter>>,
 }
 
 impl RefetchScope {
@@ -379,7 +383,15 @@ impl RefetchScope {
             tracker,
             entry,
             partition,
+            probe_wire: None,
         }
+    }
+
+    /// This scope also classifying every probe-labelled GET into `counter`.
+    #[must_use]
+    pub(crate) fn with_probe_wire(mut self, counter: Arc<ProbeWireCounter>) -> Self {
+        self.probe_wire = Some(counter);
+        self
     }
 
     /// The entry whose handle every call through this scope passes as its
@@ -406,6 +418,18 @@ impl RefetchScope {
             QueryPhase::KeyIndex
         } else {
             self.entry
+        }
+    }
+
+    /// Count one live GET read under `read_phase` that returned `len` bytes
+    /// of `kind` into the statement's probe wire split (issue #5121). Only a
+    /// [`QueryPhase::Probe`] GET is counted, and only on a scope built by
+    /// [`crate::PhaseAccounting::refetch_scope`].
+    pub fn record_wire_kind(&self, read_phase: QueryPhase, kind: WireKind, len: u64) {
+        if read_phase == QueryPhase::Probe
+            && let Some(counter) = &self.probe_wire
+        {
+            counter.record(kind, len);
         }
     }
 
@@ -438,7 +462,8 @@ impl RefetchScope {
     }
 }
 
-/// [`RefetchScope::record_get`] when `scope` is set.
+/// [`RefetchScope::record_get`] when `scope` is set, and, for a
+/// [`QueryPhase::Probe`] GET, the scope's probe wire split under `kind`.
 pub(crate) fn note_get(
     scope: Option<&RefetchScope>,
     key: &str,
@@ -446,9 +471,11 @@ pub(crate) fn note_get(
     len: u64,
     total_size: u64,
     read_phase: QueryPhase,
+    kind: WireKind,
 ) {
     if let Some(scope) = scope {
         scope.record_get(key, range, len, total_size, read_phase);
+        scope.record_wire_kind(read_phase, kind, len);
     }
 }
 

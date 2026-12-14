@@ -45,27 +45,32 @@ to four decimals only where it is printed. Figures:
                        their cold try's (each also printed as a LEAK line).
                        A try's data bytes are its total S3 wire bytes
                        (bytes_key) less the resolve phase's (the catalog
-                       reads a hot try is served from the catalog cache) and
+                       reads a hot try is served from the catalog cache),
                        less its plan phase's tail-section bytes (which the
-                       read cache serves on a hot try, ADR-5087 decision 4).
-                       Every other byte counts as data: the plan phase's
-                       whole-object and bridged-gap reads, any other plan
-                       read such as .cstat, and every phase other than
-                       resolve. ADR-5087 counts only the scan, probe,
+                       read cache serves on a hot try, ADR-5087 decision 4)
+                       and less its probe phase's tail-section bytes (the
+                       tail sections a scan reads live, which the read cache
+                       serves on a hot try too, issue #5121). Every other
+                       byte counts as data: the plan phase's whole-object
+                       and bridged-gap reads, any other plan read such as
+                       .cstat, the probe phase's whole-object reads and its
+                       reads charged before their footer was parsed, and
+                       every phase other than resolve. ADR-5087 counts only the scan, probe,
                        keyIndex and fetch phases and the plan phase's
                        whole-object and bridged-gap bytes. While a hot try
                        reads no more of the extra bytes than leak_ratio of
                        its cold try's (none, when a cache serves them), this
                        flags every leak that definition flags and possibly
-                       more. A stats line with no tail-section key counts 0
-                       tail-section bytes. Statements with a LIMIT and no ORDER BY are
+                       more. A stats line with no plan or no probe
+                       tail-section key counts 0 bytes for it. Statements with a LIMIT and no ORDER BY are
                        left out: which objects they read before the limit
                        is met varies from try to try, so their bytes move in
                        both directions with no cache involved
   leak_unchecked       statements the leak check left out for that reason,
                        one count per statement per round
   hot_tail_section_ratio  the sum over the common set and rounds of each
-                       statement's largest hot-try plan tail-section bytes,
+                       statement's largest hot-try tail-section bytes (plan
+                       plus probe),
                        over the same sum of its cold try's: the proof that
                        the tail cache served the hot tries. A statement with
                        fewer than two stats lines in a round is left out of
@@ -140,7 +145,8 @@ def load_prereg(path, dataset):
                 "tail_cache_ratio"):
         if key not in meta:
             raise sbkit.Refusal("%s: [meta] lacks %s" % (path, key))
-    for key in ("query_key", "gets_key", "bytes_key", "resolve_bytes_key", "tail_bytes_key"):
+    for key in ("query_key", "gets_key", "bytes_key", "resolve_bytes_key", "tail_bytes_key",
+                "probe_tail_bytes_key"):
         if key not in stats:
             raise sbkit.Refusal("%s: [stats] lacks %s" % (path, key))
     common = expand(meta["common_set"])
@@ -211,7 +217,7 @@ def read_round(j, out, n, meta, stats_keys):
     for tag, s in sorted(stmts.items()):
         if s["seen"] > 1:
             j.error("round %d: %s appears %d times" % (n, tag, s["seen"]))
-    qk, gk, bk, rk, tk = stats_keys
+    qk, gk, bk, rk, tk, ptk = stats_keys
     by_query = {}
     for tag, s in stmts.items():
         if s["cls"] == "unsupported":
@@ -233,24 +239,28 @@ def read_round(j, out, n, meta, stats_keys):
             rec = json.loads(raw)
             q = norm_tag(rec[qk]) if qk == "tag" else str(rec[qk]).strip()
             gets, nbytes, resolve = rec[gk], rec[bk], rec[rk]
-            # A server without the plan wire split writes no tail key: none
-            # of its bytes are exempt, and the line is still leak-checked.
+            # A server without the plan or probe wire split writes no such
+            # tail key: none of those bytes are exempt, and the line is still
+            # leak-checked.
             tail = rec.get(tk, 0)
+            probe_tail = rec.get(ptk, 0)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             j.error("round %d stats line %d: unreadable (%s)" % (n, ln, e))
             continue
         if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
-                   for v in (gets, nbytes, resolve, tail)):
-            j.error("round %d stats line %d: %s, %s, %s and %s must be non-negative integers"
-                    % (n, ln, gk, bk, rk, tk))
+                   for v in (gets, nbytes, resolve, tail, probe_tail)):
+            j.error("round %d stats line %d: %s, %s, %s, %s and %s must be non-negative integers"
+                    % (n, ln, gk, bk, rk, tk, ptk))
             continue
-        if resolve + tail > nbytes:
-            j.error("round %d stats line %d: %s plus %s exceeds %s" % (n, ln, rk, tk, bk))
+        if resolve + tail + probe_tail > nbytes:
+            j.error("round %d stats line %d: %s plus %s plus %s exceeds %s"
+                    % (n, ln, rk, tk, ptk, bk))
             continue
         tag = by_query.get(q)
         if tag is None:
             j.error("round %d stats line %d: its %s matches no statement" % (n, ln, qk))
             continue
+        tail += probe_tail
         stmts[tag]["stats"].append((gets, nbytes - resolve - tail, tail))
     for tag, s in sorted(stmts.items()):
         if len(s["stats"]) > len(s["tries"]):
@@ -332,8 +342,8 @@ def s3_figures(j, rounds, common, leak_ratio):
             for k, (_, hot_bytes, _) in enumerate(s["stats"][1:], 2):
                 if hot_bytes < leak_ratio * cold_bytes:
                     leaks += 1
-                    print("LEAK    round %d %s try %d: %d data bytes (S3 wire bytes less resolve and plan "
-                          "tail-section bytes), cold try read %d (below %.0f%%): a cache leak, not a valid "
+                    print("LEAK    round %d %s try %d: %d data bytes (S3 wire bytes less resolve, plan "
+                          "and probe tail-section bytes), cold try read %d (below %.0f%%): a cache leak, not a valid "
                           "hot figure" % (n, tag, k, hot_bytes, cold_bytes, leak_ratio * 100))
     j.emit("hot_cache_leaks", leaks)
     j.emit("leak_unchecked", unchecked)
@@ -346,7 +356,7 @@ def s3_figures(j, rounds, common, leak_ratio):
             cold_tail += s["stats"][0][2]
             hot_tail += max(t for _, _, t in s["stats"][1:])
     if cold_tail == 0:
-        j.error("hot_tail_section_ratio not computable: the cold tries' plan tail-section bytes over the "
+        j.error("hot_tail_section_ratio not computable: the cold tries' tail-section bytes over the "
                 "common set sum to 0 (hot tries: %d)" % hot_tail)
         return
     j.emit("hot_tail_section_ratio", hot_tail / cold_tail)
@@ -397,7 +407,8 @@ def main(argv):
     rounds = []
     for n in range(1, nrounds + 1):
         stmts = read_round(j, args.out, n, meta, (stats["query_key"], stats["gets_key"], stats["bytes_key"],
-                                                 stats["resolve_bytes_key"], stats["tail_bytes_key"]))
+                                                 stats["resolve_bytes_key"], stats["tail_bytes_key"],
+                                                 stats["probe_tail_bytes_key"]))
         if stmts is None:
             continue
         rounds.append(stmts)

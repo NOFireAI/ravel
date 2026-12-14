@@ -45,6 +45,17 @@ use crate::{
 /// The three byte figures sum to the plan's RLOG plan-read bytes, which are
 /// its `s3GetWireBytes` unless the statement also loaded a logs `.cstat`.
 ///
+/// The `probe` entry carries the probe-labelled RLOG GETs split the same way
+/// (issue #5121, [`ravel_query::ProbeWireSplit`]), under the same
+/// `tailSectionWireBytes`/`tailSectionGetRequests` and
+/// `wholeObjectWireBytes`/`wholeObjectGetRequests` names, with
+/// `otherWireBytes`/`otherGetRequests` for every other read: a BLOCKS-reaching
+/// range, and a suffix probe or footer chase shorter than the object, charged
+/// before its footer was parsed. Each GET is in exactly one of the three. On the SQL logs scan
+/// these GETs are counted in the `scan` entry's `s3GetWireBytes`, the entry
+/// whose handle the partition's reads are called with, so the probe split is
+/// not a part of the probe entry's own `s3GetWireBytes`.
+///
 /// Every entry carries `refetchWireBytes` and `refetchGetRequests` (issue
 /// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this entry's GETs
 /// fetched that the statement had already fetched for the same object, and
@@ -84,6 +95,21 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
                     ("wholeObjectGetRequests", split.whole_object_gets),
                     ("bridgedWireBytes", split.bridged_bytes),
                     ("bridgedGetRequests", split.bridged_gets),
+                ] {
+                    fields.insert(key.into(), value.into());
+                }
+            }
+            if *phase == QueryPhase::Probe
+                && let Some(fields) = entry.as_object_mut()
+            {
+                let split = &snapshot.probe_wire;
+                for (key, value) in [
+                    ("tailSectionWireBytes", split.tail_section_bytes),
+                    ("tailSectionGetRequests", split.tail_section_gets),
+                    ("wholeObjectWireBytes", split.whole_object_bytes),
+                    ("wholeObjectGetRequests", split.whole_object_gets),
+                    ("otherWireBytes", split.other_bytes),
+                    ("otherGetRequests", split.other_gets),
                 ] {
                     fields.insert(key.into(), value.into());
                 }
@@ -594,7 +620,8 @@ mod tests {
     /// carry either. Exact set
     /// equality, not a per-key `contains`, so a stray extra key fails this
     /// the same way a missing one does. The `plan` entry alone adds the six
-    /// plan wire split keys, for the same reason.
+    /// plan wire split keys, for the same reason, and the `probe` entry alone
+    /// the six probe wire split keys (issue #5121).
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
@@ -628,12 +655,23 @@ mod tests {
             "bridgedWireBytes",
             "bridgedGetRequests",
         ]);
+        let mut probe_expected = expected.clone();
+        probe_expected.extend([
+            "tailSectionWireBytes",
+            "tailSectionGetRequests",
+            "wholeObjectWireBytes",
+            "wholeObjectGetRequests",
+            "otherWireBytes",
+            "otherGetRequests",
+        ]);
         for entry in &entries {
             let object = entry.as_object().expect("phase entry renders an object");
             let keys: std::collections::BTreeSet<&str> =
                 object.keys().map(String::as_str).collect();
             if object["phase"] == "plan" {
                 assert_eq!(keys, plan_expected);
+            } else if object["phase"] == "probe" {
+                assert_eq!(keys, probe_expected);
             } else {
                 assert_eq!(keys, expected);
             }
@@ -694,6 +732,39 @@ mod tests {
                 "unattributedWireBytes": 0,
             })
         );
+    }
+
+    /// The probe wire split (issue #5121) renders on the probe entry, each key
+    /// from its own figure: one tail-section GET of 7 bytes, two whole-object
+    /// GETs of 30, one other GET of 5, and a scan-labelled GET the split
+    /// ignores. No other entry carries the probe keys.
+    #[test]
+    fn probe_wire_split_renders_on_the_probe_entry() {
+        use ravel_query::WireKind;
+        let phases = PhaseAccounting::new();
+        let scope = phases.refetch_scope(QueryPhase::Scan, None);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::TailSection, 7);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::WholeObject, 10);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::WholeObject, 20);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::Other, 5);
+        scope.record_wire_kind(QueryPhase::Scan, WireKind::TailSection, 1_000);
+        let entries = phase_costs_json(&phases.snapshot());
+        let probe = &entries[2];
+        assert_eq!(probe["phase"], "probe");
+        for (key, want) in [
+            ("tailSectionWireBytes", 7),
+            ("tailSectionGetRequests", 1),
+            ("wholeObjectWireBytes", 30),
+            ("wholeObjectGetRequests", 2),
+            ("otherWireBytes", 5),
+            ("otherGetRequests", 1),
+        ] {
+            assert_eq!(probe[key], want, "{key} in {probe}");
+        }
+        assert_eq!(entries[1]["tailSectionWireBytes"], 0, "plan keeps its own");
+        for entry in entries.iter().filter(|e| e["phase"] != "probe") {
+            assert!(entry.get("otherWireBytes").is_none(), "{entry}");
+        }
     }
 
     /// `signals_json` renders one entry per record, in the given order, each
