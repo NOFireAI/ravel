@@ -457,8 +457,8 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
     /// later scans address is read through `source`, so a sparse source must
     /// hold the footer and trailer, STREAM_DIR, FIELD_DIR, SKIP_IDX, PAGE_DIR,
     /// and the pages of every block a scan decodes, plus BLOOM for a scan
-    /// with a `HasWord` arm or an `Equals` arm on a string of at most 64
-    /// bytes, and POSTINGS (when present) for a scan with an `Equals` arm on
+    /// with a `HasWord`, `AnyHasWord` or `HasWordTree` arm or an `Equals` arm
+    /// on a string of at most 64 bytes, and POSTINGS (when present) for a scan with an `Equals` arm on
     /// an attribute it can probe. A range it does not hold fails with
     /// [`LogSegError::Unplaced`].
     ///

@@ -164,14 +164,16 @@ it, because a `FilterExec` reports its own (non-exact) statistics rather
 than passing the leaf's `Exact` count through. So
 `LogsTableProvider::supports_filters_pushdown` reports `Exact` for a filter
 that resolves purely to `ts` bounds, `has_word` content predicates (a
-single call, or an `OR` of calls on one column, pushed as `AnyHasWord`),
+single call, an `OR` of calls on one column, pushed as `AnyHasWord`, or any
+other `AND`/`OR`/`NOT` tree of calls on one column, pushed as `HasWordTree`),
 declared `str` `<>` comparisons and declared `i64` `=` comparisons against a
 non-NULL integer literal (below), which deletes it from the plan. A
 `ts` bound and a `has_word` call land in the channel the RLOG reader
 re-verifies exactly against each decoded block (`ravel_logseg`'s
-`block_survivors`, over its `Predicate::TsRange`, `Predicate::HasWord` and
-`Predicate::AnyHasWord` arms), so no residual is needed. The reader evaluates that channel a block at
-a time (ADR-2773 decision D2): a `ts` window or stream set whose skip-index
+`block_survivors`, over its `Predicate::TsRange`, `Predicate::HasWord`,
+`Predicate::AnyHasWord` and `Predicate::HasWordTree` arms), so no residual is
+needed. The reader evaluates that channel a block at a time (ADR-2773
+decision D2): a `ts` window or stream set whose skip-index
 bounds hold for the whole block is dropped for that block, and the remaining
 arms run over the decoded column buffers, with only an attribute arm that has
 no FIELD_DIR column of its type falling back to a per-row `attrs_raw` lookup. A `COUNT(*)` over a contained `ts` bound therefore takes the same
