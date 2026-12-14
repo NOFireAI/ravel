@@ -59,6 +59,9 @@ pub struct ToolContext<'a> {
     /// The process-local MAC key cursors and evidence references are minted
     /// and redeemed with (D5).
     pub cursor_key: &'a CursorKey,
+    /// Whether this deployment serves the Ravel Agents tools
+    /// ([`agents::AGENTS_TOOLS`]) beside the query catalog.
+    pub agents_served: bool,
 }
 
 /// A tool call that never reaches a result envelope.
@@ -491,6 +494,7 @@ mod tests {
             budgets: McpRequestBudgets::default()
                 .clamp(&EngineConfig::default(), &McpBudgetConfig::default()),
             cursor_key: key,
+            agents_served: false,
         }
     }
 

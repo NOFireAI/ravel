@@ -17,6 +17,7 @@ use crate::envelope::{
     AnyJson, Budget, Cell, Column, Envelope, Failure, FailureClass, NextStep, Row, Status,
 };
 
+use super::agents::AGENTS_TOOLS;
 use super::{SERVED_TOOLS, ToolContext};
 
 /// The signals a Ravel deployment answers agent queries over. Audit is a
@@ -73,6 +74,10 @@ pub fn run(args: Value, ctx: &ToolContext<'_>) -> Envelope {
 
 /// One row per capability group, each value a JSON object.
 fn capability_rows(ctx: &ToolContext<'_>) -> Vec<Row> {
+    let mut enabled = catalog_names(true);
+    if ctx.agents_served {
+        enabled.extend(AGENTS_TOOLS.map(str::to_string));
+    }
     vec![
         row(
             "protocol",
@@ -87,7 +92,7 @@ fn capability_rows(ctx: &ToolContext<'_>) -> Vec<Row> {
         row(
             "tools",
             json!({
-                "enabled": catalog_names(true),
+                "enabled": enabled,
                 "catalogued": catalog_names(false),
             }),
         ),
@@ -106,9 +111,10 @@ fn capability_rows(ctx: &ToolContext<'_>) -> Vec<Row> {
     ]
 }
 
-/// The catalog names this build serves (`served`) or merely declares.
+/// The query catalog names this build serves (`served`) or merely declares.
 ///
-/// `enabled` is what [`dispatch`](super::dispatch) will actually run;
+/// `enabled` is what [`dispatch`](super::dispatch) will actually run, plus the
+/// Ravel Agents tools on a deployment that serves them;
 /// `catalogued` is present in the catalog and answers `NotShipped`, and is
 /// empty in this build. Reporting one merged list would tell a caller it may
 /// call tools that refuse every call, which is worse than telling it nothing.
@@ -278,6 +284,23 @@ mod tests {
         assert_eq!(rows[1][1]["catalogued"], json!([]));
         assert_eq!(rows[3][1]["hash"], json!(ctx.tenant_hash.to_hex()));
         assert_eq!(rows[4][1]["enabled"], json!(["metrics", "logs", "traces"]));
+    }
+
+    /// The agents tools follow the query tools under `enabled` on a deployment
+    /// that serves them, and are never `catalogued`.
+    #[test]
+    fn capabilities_lists_the_agents_tools_when_they_are_served() {
+        let key = CursorKey::from_process_secret([3u8; CURSOR_KEY_LEN]);
+        let ctx = ToolContext {
+            agents_served: true,
+            ..test_context(&key)
+        };
+        let value = serde_json::to_value(run(json!({}), &ctx)).expect("envelope serializes");
+        let tools = &value["data"]["rows"][1][1];
+
+        let expected: Vec<&str> = SERVED_TOOLS.iter().copied().chain(AGENTS_TOOLS).collect();
+        assert_eq!(tools["enabled"], json!(expected));
+        assert_eq!(tools["catalogued"], json!([]));
     }
 
     /// The tool reports zero spend, and reports it as an exact figure rather

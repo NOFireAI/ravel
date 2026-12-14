@@ -264,6 +264,7 @@ impl ServerHandler for RavelMcp {
             self.protection_horizon_ns,
             budgets,
             self.cursor_key,
+            self.agents.is_some(),
         );
 
         // A notification stream the client did not ask for is traffic it did
@@ -552,6 +553,7 @@ fn build_tool_context<'a>(
     protection_horizon_ns: i64,
     budgets: McpEffectiveBudgets,
     cursor_key: &'a CursorKey,
+    agents_served: bool,
 ) -> ToolContext<'a> {
     let now_ns = clock.now_ns();
     ToolContext {
@@ -561,6 +563,7 @@ fn build_tool_context<'a>(
         protection_horizon_ns: now_ns.saturating_add(protection_horizon_ns),
         budgets,
         cursor_key,
+        agents_served,
     }
 }
 
@@ -636,6 +639,7 @@ mod tests {
             configured_horizon_ns,
             budgets,
             &key,
+            false,
         );
 
         assert!(
@@ -659,7 +663,7 @@ mod tests {
         let key = CursorKey::from_process_secret([0x11u8; CURSOR_KEY_LEN]);
         let budgets = McpRequestBudgets::default()
             .clamp(&EngineConfig::default(), &McpBudgetConfig::default());
-        let ctx = build_tool_context(TenantHash([0x42u8; 16]), &clock, 0, budgets, &key);
+        let ctx = build_tool_context(TenantHash([0x42u8; 16]), &clock, 0, budgets, &key, false);
 
         let envelope = ravel_mcp::tools::capabilities::run(serde_json::json!({}), &ctx);
         let value = serde_json::to_value(&envelope).expect("envelope serializes");

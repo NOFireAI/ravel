@@ -746,6 +746,7 @@ pub fn tool_context<'k>(
         protection_horizon_ns: now_ns + 30 * NS_PER_HOUR,
         budgets,
         cursor_key: key,
+        agents_served: false,
     }
 }
 
