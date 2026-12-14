@@ -99,9 +99,9 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
      (`phases.compact`); both fall inside the driver's load time.
   5. Run `catalog fold --writers-stopped`.
   6. Restart the server, then wait until a statement that names
-     `"service.name"`, `"scope.name"` and `"k8s.pod.name"` is accepted. A
-     running server reads a new declaration only after its staleness
-     horizon, 60 s by default; a new process resolves it at startup.
+     `"service.name"`, `"scope.name"` and `"k8s.pod.name"` is accepted. The
+     restart makes a freshly started process resolve the folded catalog and
+     the declaration from the store; the count check runs against it.
      Before the restart, the retiring server's CPU is added to
      `server-cpu-carry` in the state directory, and `load-cpu-usage` reports
      the live server's CPU plus that carry.

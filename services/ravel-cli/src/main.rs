@@ -1675,8 +1675,7 @@ enum TypedAttrColumnCommand {
         /// Declared columns the logs flush indexes by exact key into each
         /// RLOG's KEY_IDX section, replacing the stored list: repeat the flag
         /// or separate keys with commas. Each must be declared str, i64 or
-        /// bytes; bool is refused. Omitted, the stored list is kept. Queries
-        /// do not read the index yet.
+        /// bytes; bool is refused. Omitted, the stored list is kept.
         #[arg(long = "key-index", value_name = "KEY", value_delimiter = ',')]
         key_index: Vec<String>,
         /// Turn the column key index off. Needs no opt-in.
