@@ -2412,3 +2412,59 @@ async fn a_below_minimum_all_late_bucket_is_not_pending_and_not_warned() {
         );
     }
 }
+
+/// The memoized maintain loop carries the same figure onto the passes that
+/// skip an interior bucket: a one-late-record bucket adds 0 to
+/// `l0_records_pending` on the pass that plans it and on the pass the memo
+/// skips it, and a one-on-time-record bucket adds 1 on both.
+#[tokio::test]
+async fn the_memo_carries_zero_pending_for_a_below_minimum_all_late_bucket() {
+    let _serial = SERIAL.lock().await;
+    let config = fenced(FENCE, CompactorConfig::default());
+    let now_ns = bucket().end_ns() + 3 * NS_PER_HOUR;
+    assert_eq!(
+        ravel_maintain::scan::classify_zone(HOUR, now_ns, &config, None),
+        ravel_maintain::scan::Zone::Interior,
+        "the memo may skip this hour"
+    );
+    let b = base_ns();
+
+    for (late, pending) in [(true, 0usize), (false, 1)] {
+        let store = MemoryStore::new();
+        let spec = input(
+            1,
+            1,
+            vec![raw_series("memo", &[("k", "a")], &[(b + 1_000, 1.0)])],
+        );
+        let stamp = if late { restamped_ms(1) } else { on_time_ms() };
+        seed_at(&store, &store, stamp, &spec).await;
+        store.set_clock_ms(restamped_ms(2));
+
+        let clock = FixedClock::new(now_ns);
+        let mut memo = MaintainMemo::new(config.interior_reverify_ns);
+        for (pass, skipped) in [(0i64, 0usize), (1, 1)] {
+            clock.set(now_ns + pass * 5 * 60 * NS_PER_SECOND);
+            let report = ravel_maintain::scan::scan_and_maintain_with_memo(
+                &mut memo,
+                &store,
+                &clock,
+                &config,
+                &no_retention(&config),
+                &NoLeases,
+                tenant_hash(),
+                Signal::Metrics,
+                SHARD,
+            )
+            .await
+            .expect("maintenance pass");
+            assert_eq!(
+                report.skipped_terminal, skipped,
+                "late={late} pass {pass}: skipped by the memo"
+            );
+            assert_eq!(
+                report.l0_records_pending, pending,
+                "late={late} pass {pass}: l0_records_pending"
+            );
+        }
+    }
+}
