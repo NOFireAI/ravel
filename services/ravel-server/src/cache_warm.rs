@@ -206,6 +206,9 @@ pub struct LogsMetadataWarm {
     projection_break_even_bytes: Option<u64>,
     max_fetch_run_bytes: u64,
     cache_max_bytes: u64,
+    /// `--cache-admit`, so a warm read admits only what a statement's read of
+    /// the same extent would (ADR-5087 decision 1).
+    cache_admission: ravel_query::CacheAdmission,
 }
 
 impl LogsMetadataWarm {
@@ -219,6 +222,7 @@ impl LogsMetadataWarm {
             projection_break_even_bytes: engine.logs_projection_break_even_bytes,
             max_fetch_run_bytes: engine.logs_max_fetch_run_bytes,
             cache_max_bytes,
+            cache_admission: engine.logs_cache_admission,
         }
     }
 }
@@ -515,6 +519,7 @@ async fn warm_cache_inner(
         .with_request_cost_bytes(logs_metadata.request_cost_bytes)
         .with_projection_break_even_bytes(logs_metadata.projection_break_even_bytes)
         .with_cache(cache)
+        .with_cache_admission(logs_metadata.cache_admission)
         .with_get_limiter(get_limiter.clone())
         .with_memory_budget(memory_budget)
         .with_read_gate(read_gate);
@@ -747,7 +752,8 @@ impl LogsMetadataPass {
             .with_get_limiter(get_limiter)
             .with_memory_budget(memory_budget)
             .with_read_gate(read_gate)
-            .with_cache(cache);
+            .with_cache(cache)
+            .with_cache_admission(shape.cache_admission);
         if shape.max_fetch_run_bytes != 0 {
             fetcher = match fetcher.with_max_fetch_run_bytes(shape.max_fetch_run_bytes) {
                 Ok(fetcher) => fetcher,

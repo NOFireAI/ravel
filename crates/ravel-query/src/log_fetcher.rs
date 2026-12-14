@@ -54,6 +54,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::config::CacheAdmission;
 use crate::config::EngineConfigError;
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, ReadCache, bound_runs, gate_not_run};
@@ -1109,6 +1110,9 @@ pub struct LogSegmentFetcher {
     /// configuration (see [`ReadCache`]); every production caller builds the
     /// RAM variant.
     cache: Option<ReadCache>,
+    /// Which of this fetcher's reads `cache` admits (ADR-5087 decision 1).
+    /// Kept in sync with `block_range` by the builders.
+    admission: CacheAdmission,
     /// Object size above which a tenant-aware fetch reads only the
     /// pruning-relevant blocks through [`Self::block_range`] instead of the
     /// whole object (ADR-0107). At or below it the whole-object path in
@@ -1163,6 +1167,7 @@ impl LogSegmentFetcher {
             store: store.clone(),
             cfg: RlogConfig::default(),
             cache: None,
+            admission: CacheAdmission::All,
             block_range_threshold: DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD,
             block_range: BlockRangeFetcher::new(store)
                 .with_wire_byte_counter(wire_bytes.clone())
@@ -1245,6 +1250,26 @@ impl LogSegmentFetcher {
         self.block_range = self.block_range.with_cache(cache.clone());
         self.cache = Some(cache);
         self
+    }
+
+    /// Sets which reads the read cache admits (ADR-5087 decision 1), on this
+    /// fetcher's whole-object funnel and on its block-range path. Under
+    /// [`CacheAdmission::Tail`] a whole-object read, a BLOCKS range and a
+    /// combined read spanning BLOCKS bytes are looked up but never admitted;
+    /// the probe, footer and every other section still are. Inert without a
+    /// cache.
+    #[must_use]
+    pub fn with_cache_admission(mut self, admission: CacheAdmission) -> Self {
+        self.admission = admission;
+        self.block_range = self.block_range.with_cache_admission(admission);
+        self
+    }
+
+    /// The admission scope [`with_cache_admission`](Self::with_cache_admission)
+    /// set.
+    #[must_use]
+    pub fn cache_admission(&self) -> CacheAdmission {
+        self.admission
     }
 
     /// Overrides the object-size threshold above which the tenant-aware fetch
@@ -1803,7 +1828,8 @@ impl LogSegmentFetcher {
         let block_range = block_range
             .with_wire_byte_counter(self.wire_bytes.clone())
             .with_get_limiter(Arc::clone(&self.get_limiter))
-            .with_memory_budget(Arc::clone(&self.memory_budget));
+            .with_memory_budget(Arc::clone(&self.memory_budget))
+            .with_cache_admission(self.admission);
         self.block_range = match &self.read_gate {
             Some(gate) => block_range.with_read_gate(Arc::clone(gate)),
             None => block_range,
@@ -4086,9 +4112,29 @@ impl LogSegmentFetcher {
         // (ADR-1170 decision 2), so a refusal fails typed with zero GETs. The
         // guard travels with the returned `Bytes` (below), owned for the
         // fetched buffer's lifetime rather than released when the GET completes.
-        let reservation = self.reserve_fetch(seg_ref.object_size)?;
+        let mut reservation = self.reserve_fetch(seg_ref.object_size)?;
+        let cache_key = CacheKey::new(tenant_hash.0, seg_ref.content_hash, 0, seg_ref.object_size);
 
-        let Some(cache) = &self.cache else {
+        // Under `CacheAdmission::Tail` a whole-object read is looked up but
+        // never admitted (ADR-5087 decision 1): a hit serves, a miss takes the
+        // uncached GET below.
+        let admitting = match &self.cache {
+            Some(cache) if self.admission == CacheAdmission::All => Some(cache),
+            Some(cache) => {
+                if let Some(bytes) = cache.get(&cache_key, accounting.access_intent()).await {
+                    accounting.record_cache_hit();
+                    accounting.add_cache_bytes(bytes.len() as u64);
+                    fetch_span.record("s3_requests", 0u64);
+                    fetch_span.record("s3_bytes", 0u64);
+                    reservation.mark_handed_off();
+                    return Ok(attach_reservation(bytes, reservation).into());
+                }
+                accounting.record_cache_miss();
+                None
+            }
+            None => None,
+        };
+        let Some(cache) = admitting else {
             let got = async {
                 // Held across the GET only: dropped when this inner block
                 // returns, before this function hands the bytes to its
@@ -4122,7 +4168,6 @@ impl LogSegmentFetcher {
             return Ok(attach_reservation(got.data, reservation).into());
         };
 
-        let cache_key = CacheKey::new(tenant_hash.0, seg_ref.content_hash, 0, seg_ref.object_size);
         // One read-through call, accounted from the returned [`ReadOutcome`]:
         // a single call avoids the peek-then-`get_or_fetch` double-count on the
         // tiered tier (see [`ReadCache::get_or_fetch`]).
@@ -4156,7 +4201,6 @@ impl LogSegmentFetcher {
         // verifies nothing, so those arms are unreachable here rather than
         // wrong.
         .map_err(|err| from_cache_error(key, err))?;
-        let mut reservation = reservation;
         match outcome {
             ReadOutcome::Hit => {
                 accounting.record_cache_hit();
@@ -6099,6 +6143,45 @@ fn corrupt_range(key: &str) -> LogFetchError {
 /// boundaries, each block's `block_crc32c` is verified independently, and one
 /// cache entry per block is admitted keyed `(tenant_hash, content_hash,
 /// abs_start, block_len)`; the gap bytes between blocks are discarded.
+/// What one cache-routed read of a log data object holds, for the admission
+/// scope (ADR-5087 decision 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtentClass {
+    /// Bytes outside BLOCKS: the suffix probe, the footer and trailer, or one
+    /// or more of the other sections.
+    Tail,
+    /// A BLOCKS range, a whole-object read, or a combined read that spans
+    /// BLOCKS bytes.
+    Data,
+}
+
+impl ExtentClass {
+    /// The class of a read of `[start, start + len)` made for sections other
+    /// than BLOCKS: [`Data`](Self::Data) when the range reaches into the BLOCKS
+    /// section `footer` locates (a coalesced run bridging BLOCKS on an object
+    /// that holds directories at both ends), else [`Tail`](Self::Tail).
+    fn of_section_run(footer: &footer::LogFooter, start: u64, len: u64) -> Self {
+        let end = start.saturating_add(len);
+        match footer.section(kind::BLOCKS) {
+            Some(blocks)
+                if start < blocks.offset.saturating_add(blocks.len) && blocks.offset < end =>
+            {
+                ExtentClass::Data
+            }
+            _ => ExtentClass::Tail,
+        }
+    }
+
+    /// The class of a read of one whole section of kind `section_kind`.
+    fn of_section_kind(section_kind: u32) -> Self {
+        if section_kind == kind::BLOCKS {
+            ExtentClass::Data
+        } else {
+            ExtentClass::Tail
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BlockRangeFetcher {
     store: Arc<dyn ObjectStoreBackend>,
@@ -6107,6 +6190,10 @@ pub struct BlockRangeFetcher {
     /// section. `None` sends every GET to the store. Either tier configuration
     /// (see [`ReadCache`]); every production caller builds the RAM variant.
     cache: Option<ReadCache>,
+    /// Which extents `cache` admits (ADR-5087 decision 1): every extent under
+    /// [`CacheAdmission::All`], and only [`ExtentClass::Tail`] ones under
+    /// [`CacheAdmission::Tail`]. See [`Self::admits`].
+    admission: CacheAdmission,
     /// Suffix-probe length. `None` derives it per object from the object size
     /// ([`derive_suffix_len`], issue #883); `Some(n)` pins it, which the tests
     /// use to force an exact probe window. See [`Self::effective_suffix_len`].
@@ -6178,6 +6265,7 @@ impl BlockRangeFetcher {
             store,
             cfg: RlogConfig::default(),
             cache: None,
+            admission: CacheAdmission::All,
             suffix_len: None,
             coalesce_gap: None,
             whole_object_threshold: None,
@@ -6299,6 +6387,26 @@ impl BlockRangeFetcher {
     pub fn with_cache(mut self, cache: impl Into<ReadCache>) -> Self {
         self.cache = Some(cache.into());
         self
+    }
+
+    /// Sets which extents the read cache admits (ADR-5087 decision 1); see
+    /// [`LogSegmentFetcher::with_cache_admission`].
+    #[must_use]
+    pub fn with_cache_admission(mut self, admission: CacheAdmission) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Whether a miss on an extent of `class` is admitted into the cache.
+    fn admits(&self, class: ExtentClass) -> bool {
+        class == ExtentClass::Tail || self.admission == CacheAdmission::All
+    }
+
+    /// Whether a read of `class` that crossed the network left its bytes in
+    /// the cache, so the reservation holding them overlaps the cache's own
+    /// ledger (ADR-1170 decision 2's handoff rule).
+    fn offers(&self, class: ExtentClass) -> bool {
+        self.cache.is_some() && self.admits(class)
     }
 
     /// Pins the suffix-probe length explicitly, overriding the per-object
@@ -6473,6 +6581,7 @@ impl BlockRangeFetcher {
                     0,
                     total_size,
                     full_range,
+                    ExtentClass::Data,
                     phase,
                     pin,
                     accounting,
@@ -6480,13 +6589,14 @@ impl BlockRangeFetcher {
                 .await?;
             if live {
                 self.observe_fetch_run(total_size);
-                if self.cache.is_some() {
+                if self.offers(ExtentClass::Data) {
                     // Cache miss that just admitted these bytes: `cached_extent`'s
                     // leader-miss insert put them under the cache's own ledger too,
                     // the same overlap the whole-object funnel's `ReadOutcome::Fetched`
                     // arm marks. `live` alone cannot distinguish this from an
-                    // uncached direct GET (`cached_extent` reports `live = true`
-                    // for both), so the cache-configured check decides it here.
+                    // uncached direct GET or a miss the admission scope kept out
+                    // (`cached_extent` reports `live = true` for each), so the
+                    // cache and scope check decides it here.
                     reservation.mark_handed_off();
                 }
             } else {
@@ -6510,7 +6620,7 @@ impl BlockRangeFetcher {
         // cache entry (a hit, or `cached_extent`'s miss-path insert), the same
         // overlap the single-GET branch marks.
         let key = seg_ref.data_object_key.as_str();
-        if self.cache.is_some() {
+        if self.offers(ExtentClass::Data) {
             reservation.mark_handed_off();
         }
         let mut asm = ObjectAssembler::new(&self.assembly_gauge, total_size);
@@ -6531,6 +6641,7 @@ impl BlockRangeFetcher {
                     start,
                     len,
                     GetRange::Range(start, end),
+                    ExtentClass::Data,
                     phase,
                     pin,
                     accounting,
@@ -6722,6 +6833,7 @@ impl BlockRangeFetcher {
         start: u64,
         len: u64,
         range: GetRange,
+        class: ExtentClass,
         phase: QueryPhase,
         pin: &EtagPin,
         accounting: &QueryAccounting,
@@ -6733,6 +6845,7 @@ impl BlockRangeFetcher {
                 start,
                 len,
                 range,
+                class,
                 phase,
                 pin,
                 accounting,
@@ -6746,6 +6859,11 @@ impl BlockRangeFetcher {
     /// [`ReadOutcome::Fetched`]. With a cache the query accounting is recorded
     /// here, a hit for [`ReadOutcome::Hit`] and a miss otherwise; without one
     /// neither is recorded.
+    ///
+    /// `class` says what the extent holds. A miss on an extent the admission
+    /// scope does not admit ([`Self::admits`]) is fetched with one live GET
+    /// and not admitted, outside the cache's single-flight; its lookup is
+    /// counted as on any other extent.
     #[allow(clippy::too_many_arguments)]
     async fn cached_extent_outcome(
         &self,
@@ -6754,6 +6872,7 @@ impl BlockRangeFetcher {
         start: u64,
         len: u64,
         range: GetRange,
+        class: ExtentClass,
         phase: QueryPhase,
         pin: &EtagPin,
         accounting: &QueryAccounting,
@@ -6772,6 +6891,19 @@ impl BlockRangeFetcher {
             return Ok((got.data, ReadOutcome::Fetched));
         };
         let cache_key = CacheKey::new(tenant_hash.0, seg_ref.content_hash, start, len);
+        if !self.admits(class) {
+            if let Some(bytes) = cache.get(&cache_key, accounting.access_intent()).await {
+                accounting.record_cache_hit();
+                accounting.add_cache_bytes(bytes.len() as u64);
+                return Ok((bytes, ReadOutcome::Hit));
+            }
+            accounting.record_cache_miss();
+            let got = self
+                .store_get_pinned(key, range, phase, pin, accounting)
+                .await?;
+            check_extent_len(key, got.data.len(), len)?;
+            return Ok((got.data, ReadOutcome::Fetched));
+        }
         // One read-through call, accounted from the returned [`ReadOutcome`]: a
         // single call avoids the peek-then-`get_or_fetch` double-count on the
         // tiered tier (see [`ReadCache::get_or_fetch`]).
@@ -6813,6 +6945,7 @@ impl BlockRangeFetcher {
         start: u64,
         len: u64,
         range: GetRange,
+        class: ExtentClass,
         phase: QueryPhase,
         pin: &EtagPin,
         asm: &mut ObjectAssembler,
@@ -6826,17 +6959,19 @@ impl BlockRangeFetcher {
                 start,
                 len,
                 range,
+                class,
                 phase,
                 pin,
                 accounting,
             )
             .await?;
-        self.hold_placement(asm, reservation);
+        self.hold_placement(asm, reservation, !live || self.admits(class));
         asm.place(&seg_ref.data_object_key, start, bytes.clone())?;
         Ok((bytes, live))
     }
 
-    /// Hands `asm` a reservation for bytes it places. With a cache wired those
+    /// Hands `asm` a reservation for bytes it places. With a cache wired and
+    /// `in_cache` set (a hit, or a miss the admission scope admits) those
     /// bytes were offered to the cache, which has its own byte ledger, so the
     /// reservation is marked handed off whether or not the cache admitted
     /// them, exactly as the whole-object funnel marks its own. A hit and an
@@ -6848,8 +6983,9 @@ impl BlockRangeFetcher {
         &self,
         asm: &mut ObjectAssembler,
         mut reservation: ravel_memory::Reservation,
+        in_cache: bool,
     ) {
-        if self.cache.is_some() {
+        if self.cache.is_some() && in_cache {
             reservation.mark_handed_off();
         }
         asm.hold(reservation);
@@ -6967,6 +7103,7 @@ impl BlockRangeFetcher {
                 probe_start,
                 suffix,
                 GetRange::Suffix(suffix),
+                ExtentClass::Tail,
                 phase,
                 pin,
                 accounting,
@@ -7001,6 +7138,7 @@ impl BlockRangeFetcher {
                         offset,
                         len,
                         GetRange::Range(offset, offset + len),
+                        ExtentClass::Tail,
                         phase,
                         pin,
                         accounting,
@@ -7160,6 +7298,7 @@ impl BlockRangeFetcher {
                     run.abs_start,
                     run.len,
                     GetRange::Range(run.abs_start, run.abs_end()),
+                    ExtentClass::of_section_run(footer, run.abs_start, run.len),
                     phase,
                     pin,
                     accounting,
@@ -7209,6 +7348,7 @@ impl BlockRangeFetcher {
                         desc.offset,
                         desc.len,
                         GetRange::Range(start, end),
+                        ExtentClass::of_section_kind(desc.kind),
                         phase,
                         pin,
                         accounting,
@@ -7955,6 +8095,7 @@ impl BlockRangeFetcher {
                 range.start,
                 len,
                 GetRange::Range(range.start, range.end),
+                ExtentClass::Tail,
                 QueryPhase::KeyIndex,
                 pin,
                 accounting,
@@ -8295,6 +8436,7 @@ impl BlockRangeFetcher {
                         probe_start,
                         suffix,
                         GetRange::Suffix(suffix),
+                        ExtentClass::Tail,
                         phases.metadata,
                         &pin,
                         &mut asm,
@@ -8326,6 +8468,7 @@ impl BlockRangeFetcher {
                                 offset,
                                 len,
                                 GetRange::Range(offset, offset + len),
+                                ExtentClass::Tail,
                                 phases.metadata,
                                 &pin,
                                 &mut asm,
@@ -8567,6 +8710,7 @@ impl BlockRangeFetcher {
                         tail_start,
                         total_size - tail_start,
                         GetRange::Range(tail_start, total_size),
+                        ExtentClass::Tail,
                         phases.metadata,
                         &pin,
                         &mut asm,
@@ -8750,6 +8894,7 @@ impl BlockRangeFetcher {
                     probe_start,
                     suffix,
                     GetRange::Range(probe_start, total_size),
+                    ExtentClass::Tail,
                     phases.metadata,
                     pin,
                     &mut asm,
@@ -8780,6 +8925,7 @@ impl BlockRangeFetcher {
             self.place_sections_coalesced(
                 seg_ref,
                 tenant_hash,
+                footer,
                 &[skip_desc, page_desc],
                 phases.metadata,
                 pin,
@@ -9214,6 +9360,7 @@ impl BlockRangeFetcher {
                         tail_start,
                         total_size - tail_start,
                         GetRange::Range(tail_start, total_size),
+                        ExtentClass::Tail,
                         phases.metadata,
                         pin,
                         asm,
@@ -9398,6 +9545,7 @@ impl BlockRangeFetcher {
                     run.abs_start,
                     run.len,
                     GetRange::Range(run.abs_start, run.abs_end()),
+                    ExtentClass::Data,
                     phase,
                     pin,
                     accounting,
@@ -9406,7 +9554,7 @@ impl BlockRangeFetcher {
             Ok::<_, LogFetchError>((run.abs_start, bytes, served))
         }))
         .await;
-        self.hold_placement(asm, reservation);
+        self.hold_placement(asm, reservation, self.admits(ExtentClass::Data));
         for outcome in outcomes {
             let (start, bytes, served) = outcome?;
             match served {
@@ -9445,6 +9593,7 @@ impl BlockRangeFetcher {
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
+        footer: &footer::LogFooter,
         sections: &[SectionDesc],
         phase: QueryPhase,
         pin: &EtagPin,
@@ -9468,6 +9617,7 @@ impl BlockRangeFetcher {
                     run.abs_start,
                     run.len,
                     GetRange::Range(run.abs_start, run.abs_end()),
+                    ExtentClass::of_section_run(footer, run.abs_start, run.len),
                     phase,
                     pin,
                     asm,
@@ -9608,7 +9758,7 @@ impl BlockRangeFetcher {
                     accounting.record_cache_hit();
                     accounting.add_cache_bytes(bytes.len() as u64);
                     let reservation = self.reserve_fetch(bytes.len() as u64)?;
-                    self.hold_placement(asm, reservation);
+                    self.hold_placement(asm, reservation, true);
                     asm.place(key, desc.offset, bytes)?;
                     continue;
                 }
@@ -9627,6 +9777,7 @@ impl BlockRangeFetcher {
                 start,
                 end - start,
                 GetRange::Range(start, end),
+                ExtentClass::of_section_run(footer, start, end - start),
                 phase,
                 pin,
                 asm,
@@ -9748,6 +9899,7 @@ impl BlockRangeFetcher {
                 section.offset,
                 section.len,
                 GetRange::Range(start, end),
+                ExtentClass::of_section_kind(section.kind),
                 phase,
                 pin,
                 asm,
@@ -9790,9 +9942,12 @@ impl BlockRangeFetcher {
             if asm.covers(ext.abs_start, ext.abs_end()) {
                 let block = asm.slice(key, ext.abs_start, ext.len)?;
                 verify_block_crc(key, &block, ext)?;
-                // Copy only for the cache: without one the verified block is
-                // read in place from its placed region.
-                if let Some(cache) = &self.cache {
+                // Copy only for the cache: without one, or under a scope that
+                // admits no BLOCKS byte, the verified block is read in place
+                // from its placed region.
+                if let Some(cache) = &self.cache
+                    && self.admits(ExtentClass::Data)
+                {
                     let cache_key =
                         CacheKey::new(tenant_hash.0, seg_ref.content_hash, ext.abs_start, ext.len);
                     cache
@@ -9818,7 +9973,7 @@ impl BlockRangeFetcher {
                 accounting.add_cache_bytes(bytes.len() as u64);
                 stats.block_cache_hits += 1;
                 let reservation = self.reserve_fetch(bytes.len() as u64)?;
-                self.hold_placement(asm, reservation);
+                self.hold_placement(asm, reservation, true);
                 asm.place(key, ext.abs_start, bytes)?;
                 continue;
             }
@@ -9854,7 +10009,7 @@ impl BlockRangeFetcher {
             self.fetch_run(seg_ref, tenant_hash, pin, *run, blocks, phase, accounting)
         }))
         .await;
-        self.hold_placement(asm, placed);
+        self.hold_placement(asm, placed, self.admits(ExtentClass::Data));
         for (extent, outcome) in runs.iter().zip(outcomes) {
             let run = outcome?;
             stats.block_range_gets += run.gets;
@@ -9908,7 +10063,13 @@ impl BlockRangeFetcher {
     ) -> Result<RunOutcome, LogFetchError> {
         let key = seg_ref.data_object_key.as_str();
         let range = GetRange::Range(run.abs_start, run.abs_end());
-        let Some(cache) = &self.cache else {
+        // Under a scope that admits no BLOCKS byte the run is one uncached GET:
+        // `fetch_blocks` already looked every block up and counted its miss.
+        let admitting = self
+            .cache
+            .as_ref()
+            .filter(|_| self.admits(ExtentClass::Data));
+        let Some(cache) = admitting else {
             let got = self
                 .store_get_pinned(key, range, phase, pin, accounting)
                 .await?;
@@ -10070,6 +10231,9 @@ impl BlockRangeFetcher {
         let Some(cache) = &self.cache else {
             return;
         };
+        if !self.admits(ExtentClass::Data) {
+            return;
+        }
         for ext in extents {
             let Ok(block) = object.read(ext.abs_start, ext.len) else {
                 continue;

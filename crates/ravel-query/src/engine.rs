@@ -655,7 +655,8 @@ impl QueryEngine {
                     .with_memory_budget(memory_budget.clone())
                     .with_request_cost_bytes(config.logs_request_cost_bytes)
                     .with_projection_break_even_bytes(config.logs_projection_break_even_bytes)
-            });
+            })
+            .with_cache_admission(config.logs_cache_admission);
         QueryEngine {
             catalog,
             fetcher: SegmentFetcher::new(store)

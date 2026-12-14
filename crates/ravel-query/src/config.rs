@@ -735,6 +735,33 @@ pub enum EngineConfigError {
     ZeroMaxSamples,
 }
 
+/// Which reads of a log data object the query read cache admits (ADR-5087
+/// decision 1). Lookups do not depend on it: a resident extent is served and a
+/// missing one is fetched under either scope; only what a miss admits differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheAdmission {
+    /// Every read the logs fetcher routes through the cache is admitted.
+    #[default]
+    All,
+    /// Only extents outside the BLOCKS section are admitted: the suffix probe,
+    /// the footer, the directories (FIELD_DIR, PAGE_DIR, SKIP_IDX,
+    /// STREAM_DIR), BLOOM, POSTINGS and KEY_IDX. A BLOCKS range, a
+    /// whole-object read, the per-block entries cut from one, and a combined
+    /// read that spans BLOCKS bytes are fetched without being admitted.
+    Tail,
+}
+
+impl CacheAdmission {
+    /// The flag value naming this scope.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            CacheAdmission::All => "all",
+            CacheAdmission::Tail => "tail",
+        }
+    }
+}
+
 /// [`crate::QueryEngine`] resource limits and concurrency. Every limit is
 /// enforced as a typed error (docs/query-engine.md "never silent partial
 /// results"), never a truncation.
@@ -843,6 +870,12 @@ pub struct EngineConfig {
     /// ([`Self::validate`]): the segmented fallback divides by it. Defaults to
     /// [`DEFAULT_LOG_MAX_FETCH_RUN_BYTES`] (64 MiB).
     pub logs_max_fetch_run_bytes: u64,
+    /// Which reads of a log data object the logs fetchers admit into the
+    /// query read cache (ADR-5087 decision 1, ravel-server's
+    /// `--cache-admit`), handed to every logs fetcher through
+    /// [`crate::LogSegmentFetcher::with_cache_admission`]. Defaults to
+    /// [`CacheAdmission::All`].
+    pub logs_cache_admission: CacheAdmission,
     /// Explicit override for concurrent object-store GETs, process-wide
     /// (ADR-1195's `--store-get-concurrency`), fed to the one shared
     /// [`crate::GetLimiter`] every query-side fetcher honours. `None` falls
@@ -943,6 +976,7 @@ impl Default for EngineConfig {
             logs_fetch_policy: LogsFetchPolicy::default(),
             logs_projection_break_even_bytes: None,
             logs_max_fetch_run_bytes: DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
+            logs_cache_admission: CacheAdmission::All,
             store_get_concurrency: None,
             sql_partition_count: None,
             promql_fetch_fanout: None,
