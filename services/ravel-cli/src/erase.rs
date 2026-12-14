@@ -3828,3 +3828,748 @@ retired_epochs = [1, 2, 3, 4]
         assert_eq!(shell_word(""), "''");
     }
 }
+
+/// `erase verify` on MemoryStore fixtures (#5069). Every fixture is seeded
+/// record by record; none is copied from another bucket.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod verify_tests {
+    use super::*;
+    use bytes::Bytes;
+    use ravel_commit::publish::{self, RetryPolicy};
+    use ravel_commit::record::{self, NewCommitRecord};
+    use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotPartRef};
+    use ravel_proto::commit::v1::{
+        CompactionInputIdentity, CompactionPart, ErasureBucketDrop, RewriteDrop,
+    };
+
+    const TENANT: &str = "verify-tenant";
+    const SHARD: u32 = 0;
+    const NS: i64 = VERIFY_NS_PER_HOUR;
+    /// The hour the request's rewrite covered; its events are the window.
+    const H_OLD: u32 = 490_000;
+    /// In scope (before the acknowledgement) but outside the event window.
+    const H_OTHER: u32 = H_OLD + 1;
+    /// Opened after the acknowledgement.
+    const H_AFTER: u32 = H_OLD + 20;
+    const ACK_NS: i64 = (H_OLD as i64 + 5) * NS;
+    const NOW_NS: i64 = (H_OLD as i64 + 100) * NS;
+    const REQUEST: Uuid = Uuid::from_u128(0x5069);
+    const OTHER_REQUEST: Uuid = Uuid::from_u128(0x5070);
+
+    fn tenant_hash() -> TenantHash {
+        TenantId::new(TENANT).hash()
+    }
+
+    fn store() -> Arc<MemoryStore> {
+        Arc::new(MemoryStore::with_page_size(2))
+    }
+
+    fn window() -> (i64, i64) {
+        (i64::from(H_OLD) * NS, i64::from(H_OLD + 1) * NS)
+    }
+
+    fn hour_ns(hour: u32) -> i64 {
+        i64::from(hour) * NS
+    }
+
+    /// One published L0 object: its commit record, data object and the
+    /// identity a snapshot entry carries.
+    #[derive(Clone)]
+    struct L0 {
+        record: ravel_proto::commit::v1::CommitRecord,
+        data_key: String,
+    }
+
+    impl L0 {
+        fn identity(&self) -> CompactionInputIdentity {
+            CompactionInputIdentity {
+                writer_id: self.record.writer_id.clone(),
+                writer_epoch: self.record.writer_epoch,
+                writer_seq: self.record.writer_seq,
+            }
+        }
+
+        fn entry(&self) -> SnapshotEntry {
+            SnapshotEntry {
+                level: 0,
+                shard: self.record.shard,
+                ingest_hour_bucket: self.record.ingest_hour_bucket,
+                writer_id: Uuid::parse_str(&self.record.writer_id)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+                writer_epoch: self.record.writer_epoch,
+                writer_seq: self.record.writer_seq,
+                content_hash: self.record.content_hash.clone(),
+                object_size: self.record.object_size,
+                min_event_ts_ns: self.record.min_event_ts_ns,
+                max_event_ts_ns: self.record.max_event_ts_ns,
+                sample_count: self.record.sample_count,
+                series_count: self.record.series_count,
+                segment_format_version: self.record.segment_format_version,
+                created_unix_ns: self.record.created_unix_ns,
+                declared_column_stats: Vec::new(),
+            }
+        }
+    }
+
+    async fn put_l0(
+        store: &dyn ObjectStoreBackend,
+        hour: u32,
+        writer: u128,
+        seq: u64,
+        event_ns: i64,
+    ) -> L0 {
+        let payload = format!("l0-{writer}-{seq}").into_bytes();
+        let created = hour_ns(hour) + 1_000;
+        let record = record::build(NewCommitRecord {
+            tenant_hash: tenant_hash(),
+            signal: Signal::Metrics,
+            shard: SHARD,
+            writer_id: Uuid::from_u128(writer),
+            writer_epoch: 1,
+            writer_seq: seq,
+            object_size: payload.len() as u64,
+            content_hash: *blake3::hash(&payload).as_bytes(),
+            sample_count: 1,
+            series_count: 1,
+            min_event_ts_ns: event_ns,
+            max_event_ts_ns: event_ns + 10,
+            min_ingest_ts_ns: created,
+            max_ingest_ts_ns: created,
+            segment_format_version: 1,
+            created_unix_ns: created,
+            ingest_hour_bucket: hour,
+        })
+        .expect("valid commit record");
+        let data_key = keys::reconstruct_data_key(&record).expect("data key");
+        publish::put_data_object(store, &data_key, Bytes::from(payload))
+            .await
+            .expect("put data object");
+        publish::publish(store, &record, &RetryPolicy::default())
+            .await
+            .expect("publish");
+        L0 { record, data_key }
+    }
+
+    /// One published rewrite record with one output part.
+    struct Rewrite {
+        key: String,
+        record: RewriteRecord,
+        part_key: String,
+    }
+
+    impl Rewrite {
+        fn entry(&self) -> SnapshotEntry {
+            let part = &self.record.parts[0];
+            SnapshotEntry {
+                level: 1,
+                shard: self.record.shard,
+                ingest_hour_bucket: self.record.ingest_hour_bucket,
+                writer_id: self.record.input_set_hash.clone(),
+                writer_epoch: u64::from(part.part_index),
+                writer_seq: 0,
+                content_hash: part.content_hash.clone(),
+                object_size: part.object_size,
+                min_event_ts_ns: part.min_event_ts_ns,
+                max_event_ts_ns: part.max_event_ts_ns,
+                sample_count: part.sample_count,
+                series_count: part.series_count,
+                segment_format_version: part.segment_format_version,
+                created_unix_ns: self.record.created_unix_ns,
+                declared_column_stats: Vec::new(),
+            }
+        }
+    }
+
+    async fn put_rewrite(
+        store: &dyn ObjectStoreBackend,
+        hour: u32,
+        inputs: &[&L0],
+        superseded_record_key: Option<&str>,
+        applied: &[Uuid],
+    ) -> Rewrite {
+        let mut identities: Vec<CompactionInputIdentity> =
+            inputs.iter().map(|l0| l0.identity()).collect();
+        identities.sort_by(|a, b| {
+            (&a.writer_id, a.writer_epoch, a.writer_seq).cmp(&(
+                &b.writer_id,
+                b.writer_epoch,
+                b.writer_seq,
+            ))
+        });
+        let mut applied_ids: Vec<String> = applied.iter().map(Uuid::to_string).collect();
+        applied_ids.sort();
+        let input_set_hash =
+            erasure::compute_rewrite_input_set_hash(&identities, superseded_record_key, &applied_ids);
+        let payload = format!("rw-{}", hex::encode(&input_set_hash[..8])).into_bytes();
+        let part = CompactionPart {
+            part_index: 0,
+            first_series_id: vec![0u8; 16],
+            last_series_id: vec![0u8; 16],
+            content_hash: blake3::hash(&payload).as_bytes().to_vec(),
+            object_size: payload.len() as u64,
+            sample_count: 1,
+            series_count: 1,
+            run_count: 1,
+            min_event_ts_ns: hour_ns(hour) + 100,
+            max_event_ts_ns: hour_ns(hour) + 200,
+            segment_format_version: u32::from(ravel_segment::VERSION_V7),
+            declared_column_stats: Vec::new(),
+        };
+        let record = RewriteRecord {
+            format_version: 1,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard: SHARD,
+            ingest_hour_bucket: hour,
+            inputs: identities,
+            input_set_hash: input_set_hash.to_vec(),
+            parts: vec![part.clone()],
+            drops: applied_ids
+                .iter()
+                .map(|id| RewriteDrop {
+                    request_id: id.clone(),
+                    dropped_count: 1,
+                })
+                .collect(),
+            created_unix_ns: ACK_NS + NS,
+            superseded_record_key: superseded_record_key.unwrap_or_default().to_string(),
+        };
+        let part_key = keys::reconstruct_rewrite_part_key(&record, &part).expect("part key");
+        store
+            .put(&part_key, Bytes::from(payload), PutOptions::default())
+            .await
+            .expect("put part");
+        let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
+        store
+            .put(&key, erasure::encode_rewrite(&record), PutOptions::default())
+            .await
+            .expect("put rewrite record");
+        Rewrite {
+            key,
+            record,
+            part_key,
+        }
+    }
+
+    async fn put_dreq(store: &dyn ObjectStoreBackend, window: (i64, i64)) {
+        let record = ErasureRequest {
+            format_version: erasure::FORMAT_VERSION,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: REQUEST.to_string(),
+            created_unix_ns: ACK_NS,
+            predicate: vec![ErasurePredicateMatcher {
+                key: "user_id".to_string(),
+                value: "u123".to_string(),
+            }],
+            window_start_ns: window.0,
+            window_end_ns: window.1,
+            reason: String::new(),
+        };
+        let key = keys::erasure_request_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        store
+            .put(&key, erasure::encode_request(&record), PutOptions::default())
+            .await
+            .expect("put dreq");
+    }
+
+    async fn put_done(store: &dyn ObjectStoreBackend, buckets: &[u32]) {
+        let record = ErasureCompletion {
+            format_version: 1,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: REQUEST.to_string(),
+            predicate_hash: vec![9u8; 32],
+            bucket_drops: buckets
+                .iter()
+                .map(|hour| ErasureBucketDrop {
+                    signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+                    shard: SHARD,
+                    ingest_hour_bucket: *hour,
+                    dropped_count: 1,
+                })
+                .collect(),
+            requested_unix_ns: ACK_NS,
+            completed_unix_ns: ACK_NS + 2 * NS,
+            deferral_cause: 0,
+        };
+        let key = keys::erasure_completion_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        store
+            .put(&key, erasure::encode_completion(&record), PutOptions::default())
+            .await
+            .expect("put done");
+    }
+
+    /// Publish a HEAD with one part covering `[0, watermark]` that carries
+    /// `entries` (sorted here) and `retired_hours`.
+    async fn put_head(
+        store: &dyn ObjectStoreBackend,
+        watermark: u32,
+        mut entries: Vec<SnapshotEntry>,
+        retired_hours: Vec<u32>,
+    ) {
+        entries.sort_by(|a, b| {
+            (
+                a.ingest_hour_bucket,
+                a.shard,
+                a.writer_id.as_slice(),
+                a.writer_epoch,
+                a.writer_seq,
+            )
+                .cmp(&(
+                    b.ingest_hour_bucket,
+                    b.shard,
+                    b.writer_id.as_slice(),
+                    b.writer_epoch,
+                    b.writer_seq,
+                ))
+        });
+        let signal_code = ravel_commit::signal::to_proto(Signal::Metrics) as u32;
+        let part = ravel_catalog::encode_part(
+            tenant_hash().0,
+            signal_code,
+            1,
+            watermark,
+            &entries,
+        )
+        .expect("encode part");
+        let digest = blake3::hash(&part);
+        let part_key = format!(
+            "t/{}/catalog/{}/snap/{}.{}.csnap",
+            tenant_hash().to_hex(),
+            Signal::Metrics.key_prefix(),
+            keys::ingest_hour_string(watermark),
+            hex::encode(&digest.as_bytes()[..8])
+        );
+        store
+            .put(&part_key, Bytes::from(part.clone()), PutOptions::default())
+            .await
+            .expect("put part");
+        let mut head = SnapshotHead {
+            format_version: 1,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: signal_code,
+            shard_count: 1,
+            watermark_hour: watermark,
+            parts: vec![SnapshotPartRef {
+                key: part_key,
+                blake3: digest.as_bytes().to_vec(),
+                size: part.len() as u64,
+                entry_count: entries.len() as u64,
+                watermark_hour: watermark,
+                min_hour: 0,
+                column_stats: None,
+                key_index: Vec::new(),
+                retired_hours,
+            }],
+            folder_id: vec![1u8; 16],
+            created_unix_ns: NOW_NS,
+            postings: None,
+            shard_generation_count: 1,
+            ..Default::default()
+        };
+        head.format_version = ravel_catalog::head_format_version_for(&head);
+        let bytes = ravel_catalog::encode_head(&head).expect("encode head");
+        store
+            .put(
+                &crate::catalog::head_key(&tenant_hash(), Signal::Metrics),
+                Bytes::from(bytes),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put head");
+    }
+
+    /// The common fixture: in `H_OLD`, L0 inputs `a` and `b` (events in the
+    /// window) and a rewrite that superseded both and applied the request; in
+    /// `H_OTHER`, L0 `c` with events outside the window; in `H_AFTER`, L0 `d`
+    /// ingested after the acknowledgement with events inside the window.
+    struct Fixture {
+        a: L0,
+        b: L0,
+        c: L0,
+        d: L0,
+        rewrite: Rewrite,
+    }
+
+    async fn seed(store: &dyn ObjectStoreBackend) -> Fixture {
+        let a = put_l0(store, H_OLD, 0xA1, 1, hour_ns(H_OLD) + 10).await;
+        let b = put_l0(store, H_OLD, 0xA2, 2, hour_ns(H_OLD) + 20).await;
+        let c = put_l0(store, H_OTHER, 0xC1, 1, hour_ns(H_OTHER) + 10).await;
+        let d = put_l0(store, H_AFTER, 0xD1, 1, hour_ns(H_OLD) + 30).await;
+        let rewrite = put_rewrite(store, H_OLD, &[&a, &b], None, &[REQUEST]).await;
+        Fixture {
+            a,
+            b,
+            c,
+            d,
+            rewrite,
+        }
+    }
+
+    async fn run(store: Arc<MemoryStore>) -> VerifyReport {
+        verify(store, TENANT, SignalArg::Metrics, REQUEST, Some(1), NOW_NS).await
+    }
+
+    fn keys_of(findings: &[Finding]) -> Vec<String> {
+        let mut keys: Vec<String> = findings.iter().filter_map(|f| f.key.clone()).collect();
+        keys.sort();
+        keys
+    }
+
+    async fn store_contents(store: &MemoryStore) -> Vec<(String, Bytes)> {
+        let mut out = Vec::new();
+        for meta in list_all(store, "").await.expect("list") {
+            let got = store.get(&meta.key, GetRange::Full).await.expect("get");
+            out.push((meta.key, got.data));
+        }
+        out
+    }
+
+    /// The acceptance test of #5069: a completed request whose evidence is
+    /// missing is unknown, never verified. The `.dreq` is gone (so the window
+    /// is unknown), and the completion names `H_OLD`, where no rewrite record
+    /// applied the request. Served `a` and `c` cannot be ruled out; `d` was
+    /// ingested after the request. HEAD names `a` in the bucket whose
+    /// superseded set cannot be enumerated.
+    #[tokio::test]
+    async fn verify_reports_unknown_without_evidence() {
+        let mem = store();
+        let a = put_l0(mem.as_ref(), H_OLD, 0xA1, 1, hour_ns(H_OLD) + 10).await;
+        let c = put_l0(mem.as_ref(), H_OTHER, 0xC1, 1, hour_ns(H_OTHER) + 10).await;
+        let d = put_l0(mem.as_ref(), H_AFTER, 0xD1, 1, hour_ns(H_OLD) + 30).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(mem.as_ref(), H_OTHER, vec![a.entry(), c.entry()], Vec::new()).await;
+
+        let report = run(mem.clone()).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert_eq!(report.request.state, RequestRecordState::Completed);
+        assert!(!report.request.dreq_present);
+        assert_eq!(report.request.notes.len(), 1, "{:?}", report.request.notes);
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown);
+        assert_eq!(served.objects_checked, 3);
+        assert_eq!(served.rewritten, 0);
+        assert_eq!(served.after_request, 1);
+        assert_eq!(served.outside_window, 0);
+        assert!(served.findings.failed.is_empty());
+        let mut expected = vec![a.data_key.clone(), c.data_key.clone()];
+        expected.sort();
+        assert_eq!(keys_of(&served.findings.unknown), expected);
+        assert!(!keys_of(&served.findings.unknown).contains(&d.data_key));
+
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown);
+        assert_eq!(head.head_present, Some(true));
+        assert_eq!(head.parts_read, 1);
+        assert_eq!(head.entries_checked, 2);
+        assert_eq!(head.applying_rewrites, 0);
+        assert_eq!(head.superseded_objects, 0);
+        assert_eq!(keys_of(&head.findings.unknown), vec![a.data_key.clone()]);
+        assert!(head.findings.failed.is_empty());
+
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// A completed request whose rewrite covered every in-scope object in the
+    /// window verifies, with exact counts, with HEAD absent and then with a
+    /// HEAD folded after the rewrite. Verify writes nothing.
+    #[tokio::test]
+    async fn a_fully_rewritten_request_verifies() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+
+        let before = store_contents(&mem).await;
+        let report = run(mem.clone()).await;
+        assert_eq!(store_contents(&mem).await, before, "verify wrote to the store");
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert!(report.request.dreq_present);
+        assert_eq!(report.request.window_start_ns, Some(window().0));
+        assert_eq!(report.request.completion_buckets, 1);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(served.shard_count, Some(1));
+        assert_eq!(served.objects_checked, 3);
+        assert_eq!(served.rewritten, 1);
+        assert_eq!(served.after_request, 1);
+        assert_eq!(served.outside_window, 1);
+        assert_eq!(served.findings, Findings::default());
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Verified);
+        assert_eq!(head.head_present, Some(false));
+        assert_eq!(head.applying_rewrites, 1);
+        assert_eq!(head.superseded_objects, 2);
+        assert_eq!(report.verdict, Verdict::Verified);
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+
+        // A HEAD folded after the rewrite names its output and `c`; `d` is
+        // above the watermark and comes from the listing.
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem.clone()).await;
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(
+            (
+                served.objects_checked,
+                served.rewritten,
+                served.after_request,
+                served.outside_window
+            ),
+            (3, 1, 1, 1)
+        );
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Verified, "{head:?}");
+        assert_eq!(head.head_present, Some(true));
+        assert_eq!((head.parts_read, head.entries_checked), (1, 2));
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+        let _ = (&fx.a, &fx.b, &fx.d, &fx.rewrite.part_key);
+    }
+
+    /// A HEAD still naming the rewrite's inputs serves them below its
+    /// watermark: the served set fails naming both keys, and so does HEAD.
+    #[tokio::test]
+    async fn a_served_superseded_object_fails_naming_its_key() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.b.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        let mut superseded = vec![fx.a.data_key.clone(), fx.b.data_key.clone()];
+        superseded.sort();
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Failed);
+        assert_eq!(served.objects_checked, 4);
+        assert_eq!(keys_of(&served.findings.failed), superseded);
+        assert!(
+            served.findings.failed[0].reason.contains(&fx.rewrite.key),
+            "{:?}",
+            served.findings.failed
+        );
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Failed);
+        assert_eq!(keys_of(&head.findings.failed), superseded);
+        assert_eq!(report.verdict, Verdict::Failed);
+        assert_eq!(report.exit_code, VERIFY_EXIT_FAILED);
+    }
+
+    /// HEAD still carries an entry for a superseded input in an hour it has
+    /// retired, so no resolve serves it: the served set verifies and only the
+    /// HEAD check finds it. A verify that checked the served set alone would
+    /// report verified here.
+    #[tokio::test]
+    async fn a_head_part_naming_a_superseded_object_fails() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.c.entry()],
+            vec![H_OLD],
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(
+            (
+                served.objects_checked,
+                served.rewritten,
+                served.after_request,
+                served.outside_window
+            ),
+            (2, 0, 1, 1)
+        );
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Failed);
+        assert_eq!(head.entries_checked, 2);
+        assert_eq!(keys_of(&head.findings.failed), vec![fx.a.data_key.clone()]);
+        assert_eq!(report.verdict, Verdict::Failed);
+        assert_eq!(report.exit_code, VERIFY_EXIT_FAILED);
+    }
+
+    /// A `.dreq` with no `.done` is pending, and the other checks do not run,
+    /// even though the served set holds only the rewrite's output.
+    #[tokio::test]
+    async fn a_pending_request_reports_pending() {
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+
+        let report = run(mem.clone()).await;
+
+        assert_eq!(report.request.verdict, Verdict::Pending);
+        assert_eq!(report.request.state, RequestRecordState::Pending);
+        assert_eq!(report.served_set.verdict, Verdict::NotRun);
+        assert_eq!(report.head.verdict, Verdict::NotRun);
+        assert_eq!(report.verdict, Verdict::Pending);
+        assert_eq!(report.exit_code, VERIFY_EXIT_PENDING);
+    }
+
+    /// A `.done` with an empty body, a corrupt `.dreq` beside a valid `.done`,
+    /// and a corrupt rewrite record each report unknown, never verified.
+    #[tokio::test]
+    async fn missing_or_unparsable_records_report_unknown() {
+        let done_key = keys::erasure_completion_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        let dreq_key = keys::erasure_request_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+
+        // An empty `.done` body.
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        mem.put(&done_key, Bytes::new(), PutOptions::default())
+            .await
+            .unwrap();
+        let report = run(mem.clone()).await;
+        assert_eq!(report.request.verdict, Verdict::Unknown);
+        assert_eq!(report.request.state, RequestRecordState::Unreadable);
+        assert_eq!(keys_of(&report.request.findings.unknown), vec![done_key.clone()]);
+        assert_eq!(report.served_set.verdict, Verdict::NotRun);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // A corrupt `.dreq` beside a valid `.done`: the served set and HEAD
+        // verify, the request record does not.
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        mem.put(&dreq_key, Bytes::from_static(b"\xff\xff"), PutOptions::default())
+            .await
+            .unwrap();
+        let report = run(mem.clone()).await;
+        assert_eq!(report.request.verdict, Verdict::Unknown);
+        assert_eq!(keys_of(&report.request.findings.unknown), vec![dreq_key.clone()]);
+        assert_eq!(report.head.verdict, Verdict::Verified);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // A corrupt rewrite record: its served output cannot be cleared.
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        mem.put(&fx.rewrite.key, Bytes::from_static(b"\x01\x02"), PutOptions::default())
+            .await
+            .unwrap();
+        let report = run(mem.clone()).await;
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert_eq!(report.served_set.verdict, Verdict::Unknown, "{:?}", report.served_set);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// A served rewrite output whose own rewrite applied another request, but
+    /// whose chain reaches a rewrite that applied this one, is cleared.
+    #[tokio::test]
+    async fn a_later_rewrite_over_the_applying_one_still_verifies() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        let later = put_rewrite(mem.as_ref(), H_OLD, &[], Some(&fx.rewrite.key), &[OTHER_REQUEST]).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+
+        let report = run(mem.clone()).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!((served.objects_checked, served.rewritten), (3, 1));
+        assert_eq!(report.head.applying_rewrites, 1);
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+        let _ = later.part_key;
+    }
+
+    /// A `.done` GET that fails other than not-found is could-not-read.
+    #[tokio::test]
+    async fn a_failed_read_reports_could_not_read() {
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        let faulty = Arc::new(FaultStore::new(
+            mem.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                    .with_key_contains(".done"),
+            ),
+        ));
+        let report = verify(
+            faulty.clone(),
+            TENANT,
+            SignalArg::Metrics,
+            REQUEST,
+            Some(1),
+            NOW_NS,
+        )
+        .await;
+        assert_eq!(faulty.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(report.request.verdict, Verdict::CouldNotRead);
+        assert_eq!(report.verdict, Verdict::CouldNotRead);
+        assert_eq!(report.exit_code, VERIFY_EXIT_COULD_NOT_READ);
+    }
+
+    /// The text and `--json` forms carry the verdicts, the counts, each
+    /// failing key and the scope note.
+    #[tokio::test]
+    async fn the_report_prints_verdicts_counts_and_keys() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.b.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem.clone()).await;
+
+        let mut text = Vec::new();
+        write_verify_report(&mut text, &report, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.starts_with(&format!("erase verify {REQUEST} (tenant {TENANT} signal metrics): FAILED\n")), "{text}");
+        assert!(text.contains("  served set: failed (4 object(s) checked: 0 rewritten for the request, 1 ingested after it, 1 outside its event window; shard count 1)"), "{text}");
+        assert!(text.contains(&format!("    FAILED {}: ", fx.a.data_key)), "{text}");
+        assert!(text.contains(VERIFY_SCOPE_NOTE), "{text}");
+
+        let mut json = Vec::new();
+        write_verify_report(&mut json, &report, true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["verdict"], "failed");
+        assert_eq!(value["exit_code"], VERIFY_EXIT_FAILED);
+        assert_eq!(value["request"]["verdict"], "verified");
+        assert_eq!(value["served_set"]["objects_checked"], 4);
+        assert_eq!(value["served_set"]["failed"].as_array().unwrap().len(), 2);
+        assert_eq!(value["head"]["verdict"], "failed");
+        assert_eq!(value["head"]["superseded_objects"], 2);
+    }
+}
