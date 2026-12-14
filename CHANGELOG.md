@@ -17,6 +17,74 @@ threshold can fire later, or not fire, and one that fires below it can fire
 where it did not. No flag restores the old values. See the entry under
 Fixed.
 
+**Upgrade: `--mode all`, the default, now maintains the bucket (#3853).** A
+`ravel-server` started with no `--mode` now compacts, applies retention,
+sweeps and scrubs, as `--mode maintain` does, and costs more CPU, memory and
+object-store requests than before. Decide for each `--mode all` process before
+it starts on this release:
+
+- One that should not maintain, such as one beside a separate `--mode
+  maintain` tier, needs `--disable-maintenance`.
+- One that maintains needs a backend with the `multipart` capability and,
+  under per-role storage credentials, the Maintain grants. Processes that
+  maintain one bucket should share one `--maintain-key-file`.
+- One that maintains exits at startup if, under the default
+  `--late-commit-fence on`, `--gc-max-flush-lifetime` is not at its default,
+  or if `--gc-protection-horizon` or `--gc-grace` differ from the bucket's
+  `sys/gc`. Fix the flag, or set `--disable-maintenance`.
+- A `--mode gateway`, `--mode query` or `--disable-maintenance` process now
+  refuses to start with `--maintain-scratch-dir` or
+  `--maintain-scratch-max-bytes`, as it refuses `--maintain-key-file`. Drop
+  them there in the same change as the upgrade.
+
+See the entries under Changed.
+
+**Upgrade: compaction defaults changed wherever the maintenance loop runs
+(#3853).**
+
+- While a `--mode all` process ingests, its compaction units use at most
+  `--maintain-cpu-share` of the usable cores, default 0.375 rounded up (3 of
+  8, 2 of 4, 6 of 16; only 8 cores were measured), so compaction there is
+  slower while ingest is active. `--maintain-cpu-share 1.0` restores the old
+  behaviour. Startup refuses `--maintain-ingest-idle-secs 0`, and a share
+  below 1.0 given with `--no-maintain-unit-admission`.
+- Unit admission is on by default: a logs or audit unit whose grant is not
+  free waits for a later tick, and the later hours of its shard wait with it.
+  `--no-maintain-unit-admission` turns it off.
+- The process creates a scratch directory under `TMPDIR`, or `/tmp`, capped
+  at half the bytes available on its filesystem, and builds many-input logs
+  buckets through the one-pass scatter route, which reserves 3 times a
+  unit's stored input bytes of scratch. In a container with a writable root
+  and no volume that directory is on the container's writable layer: set
+  `--maintain-scratch-max-bytes` under the pod's ephemeral-storage limit, or
+  mount a volume. `--no-maintain-rlog-scatter` with `--no-maintain-scratch-dir`
+  restores the earlier behaviour in full.
+- The loop runs its next pass at once while compaction work is pending, so
+  it issues more object-store requests while a backlog drains. No flag
+  restores the old cadence.
+
+**Upgrade: other changes an operator or client sees.**
+
+- When the process memory budget is known, the catalog's commit-record and
+  compaction-record caches share one process-wide budget, by default 2% of
+  the memory budget, and the per-tenant cap is gone.
+  `--catalog-record-cache-max-bytes-per-tenant 45000000` restores the
+  previous per-tenant ceiling under it.
+- On GCS the store stamp is the object's `timeCreated`, and `head` sends two
+  requests where it sent one.
+- The MCP tools `ravel_query_sql`, `ravel_search_logs`, `ravel_get_trace`,
+  `ravel_explain_query`, `ravel_query_promql` and `ravel_find_labels` report
+  a budget or memory refusal as `budget_exceeded` where they reported
+  `unsupported`. `ravel_analyze_timeseries` and `ravel_describe_data` report
+  a window too wide to resolve as `budget_exceeded` where they reported
+  `unavailable`, and `ravel_analyze_timeseries` reports a stored object
+  outside the build's reader window as `unsupported` where it reported
+  `unavailable`. A client that matches on the old class must change. The
+  HTTP and Flight SQL answers are unchanged (#4655).
+- Upgrade maintain processes before ingest, as for 0.37.0: during a rolling
+  upgrade an older compactor writes the `BOOL` zero count back on the parts
+  it outputs, until they are compacted again.
+
 ## [0.37.0] - 2026-11-28
 
 **0.37.0 writes a sum and a zero count on the declared-column stamps of logs,
