@@ -10,11 +10,19 @@ in the def6 ceiling runs.
 
 ## Result
 
-Every unit the route built in the two runs wrote 1.985 to 2.015 times its
-inputs' stored bytes to scratch, at the default 256 MiB group memory. That
-is below the predicted 2.3 to 2.6 and below the route's 3 times need
-(`rlog_scatter_scratch_need_percent`, 300), so no unit was refused as
-`scratch_need`.
+| Figure | Measured | Band | Source of the band | Verdict |
+|---|---|---|---|---|
+| Scratch over stored, real shard-hour, lz4, 256 MiB groups | 1.985 to 2.015 (14 units) | 2.3 to 2.6, predicted | ADR-3853, lz4 scratch amendment (2026-12-09) | **miss, below the band** by 0.29 to 0.32 |
+| Same figure against the route's need | 1.985 to 2.015 | at most 3.0 (`rlog_scatter_scratch_need_percent`, 300; a unit past it is refused as `scratch_need`) | ADR-3853, scatter default amendment | in the band; no unit refused |
+
+The def6 pre-registration (issue #3853 comment 7703573355) registered
+ingest, CPU and backlog figures, not this one. The band of record is
+therefore the ADR's prediction, written on 2026-12-09, before these runs.
+
+The miss is low: the prediction scaled the zstd-piece factor by the
+fixture's own growth with lz4 pieces (1.40 to 1.59 times), and real hours
+grew by about 1.23 times (2.0 over 1.62). Missing low leaves the 300
+percent need with more margin than planned, and changes no decision.
 
 | Run | Ingest hour bucket | Shard | Rows | Stored bytes | Scratch bytes | Group memory | Scratch over stored |
 |---|---|---|---|---|---|---|---|
@@ -38,7 +46,9 @@ The fields are:
 - **Scratch bytes**: `scratch_bytes` on the "scatter spill wrote the unit's rows to scratch" line. These are the bytes written to the scratch extents, lz4 frames included.
 - **Group memory**: `group_memory_bytes` on the route line.
 
-Bucket 499239 is ingest hour 15Z, which the runs started partway through. Bucket 499240 is 16Z, a full hour. def6b's shard 1 for 16Z was not built before the run was stopped.
+Bucket 499239 is ingest hour 15Z, which the runs started partway through. Bucket 499240 is 16Z, a full hour. Two of the 16 units are missing from the table, and neither was refused:
+- def6b's shard 1 for 16Z was not built before the run was stopped.
+- def6a's shard 2 for 16Z was built. Its unit ran from 19:01:03Z to 19:18:12Z, which is after the server logs were pulled at about 19:16Z, so its spill and route lines are not in the pulled set.
 
 ## Stamp
 
