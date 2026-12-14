@@ -3994,12 +3994,32 @@ mod verify_tests {
         seq: u64,
         event_ns: i64,
     ) -> L0 {
+        put_l0_at(
+            store,
+            SHARD,
+            hour,
+            writer,
+            seq,
+            (event_ns, event_ns + 10),
+        )
+        .await
+    }
+
+    /// [`put_l0`] in any shard, with the stored event bounds given as-is.
+    async fn put_l0_at(
+        store: &dyn ObjectStoreBackend,
+        shard: u32,
+        hour: u32,
+        writer: u128,
+        seq: u64,
+        (min_event_ts_ns, max_event_ts_ns): (i64, i64),
+    ) -> L0 {
         let payload = format!("l0-{writer}-{seq}").into_bytes();
         let created = hour_ns(hour) + 1_000;
         let record = record::build(NewCommitRecord {
             tenant_hash: tenant_hash(),
             signal: Signal::Metrics,
-            shard: SHARD,
+            shard,
             writer_id: Uuid::from_u128(writer),
             writer_epoch: 1,
             writer_seq: seq,
@@ -4007,8 +4027,8 @@ mod verify_tests {
             content_hash: *blake3::hash(&payload).as_bytes(),
             sample_count: 1,
             series_count: 1,
-            min_event_ts_ns: event_ns,
-            max_event_ts_ns: event_ns + 10,
+            min_event_ts_ns,
+            max_event_ts_ns,
             min_ingest_ts_ns: created,
             max_ingest_ts_ns: created,
             segment_format_version: 1,
@@ -4156,6 +4176,12 @@ mod verify_tests {
     }
 
     async fn put_done(store: &dyn ObjectStoreBackend, buckets: &[u32]) {
+        let buckets: Vec<(u32, u32)> = buckets.iter().map(|hour| (SHARD, *hour)).collect();
+        put_done_in(store, &buckets).await;
+    }
+
+    /// [`put_done`] naming `(shard, hour)` buckets.
+    async fn put_done_in(store: &dyn ObjectStoreBackend, buckets: &[(u32, u32)]) {
         let record = ErasureCompletion {
             format_version: 1,
             tenant_hash: tenant_hash().0.to_vec(),
@@ -4164,9 +4190,9 @@ mod verify_tests {
             predicate_hash: vec![9u8; 32],
             bucket_drops: buckets
                 .iter()
-                .map(|hour| ErasureBucketDrop {
+                .map(|(shard, hour)| ErasureBucketDrop {
                     signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
-                    shard: SHARD,
+                    shard: *shard,
                     ingest_hour_bucket: *hour,
                     dropped_count: 1,
                 })
@@ -4191,8 +4217,19 @@ mod verify_tests {
     async fn put_head(
         store: &dyn ObjectStoreBackend,
         watermark: u32,
+        entries: Vec<SnapshotEntry>,
+        retired_hours: Vec<u32>,
+    ) {
+        put_head_with_shards(store, watermark, entries, retired_hours, 1).await;
+    }
+
+    /// [`put_head`] with HEAD's recorded shard count given.
+    async fn put_head_with_shards(
+        store: &dyn ObjectStoreBackend,
+        watermark: u32,
         mut entries: Vec<SnapshotEntry>,
         retired_hours: Vec<u32>,
+        shard_count: u32,
     ) {
         entries.sort_by(|a, b| {
             (
@@ -4229,7 +4266,7 @@ mod verify_tests {
             format_version: 1,
             tenant_hash: tenant_hash().0.to_vec(),
             signal: signal_code,
-            shard_count: 1,
+            shard_count,
             watermark_hour: watermark,
             parts: vec![SnapshotPartRef {
                 key: part_key,
@@ -4698,5 +4735,289 @@ mod verify_tests {
         assert_eq!(value["served_set"]["failed"].as_array().unwrap().len(), 2);
         assert_eq!(value["head"]["verdict"], "failed");
         assert_eq!(value["head"]["superseded_objects"], 2);
+    }
+
+    /// The served-set counts as `(objects, rewritten, after, outside)`.
+    fn counts(served: &ServedSetCheck) -> (u64, u64, u64, u64) {
+        (
+            served.objects_checked,
+            served.rewritten,
+            served.after_request,
+            served.outside_window,
+        )
+    }
+
+    /// The seeded fixture verified against a `.dreq` with `window`.
+    async fn run_with_window(window: (i64, i64)) -> (Fixture, VerifyReport) {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        let report = run(mem).await;
+        (fx, report)
+    }
+
+    /// A window with only a start bound has no end: `c`, whose events lie
+    /// after the start, overlaps it and cannot be cleared. Reading the zero
+    /// end as an end at 0 would clear `c` as outside and verify.
+    #[tokio::test]
+    async fn a_start_only_window_does_not_clear_later_objects() {
+        let (fx, report) = run_with_window((hour_ns(H_OLD), 0)).await;
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (3, 1, 1, 0));
+        assert_eq!(keys_of(&served.findings.unknown), vec![fx.c.data_key]);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // A start after every served event range clears both objects in scope.
+        let (_, report) = run_with_window((hour_ns(H_OTHER) + 1_000, 0)).await;
+        assert_eq!(report.served_set.verdict, Verdict::Verified);
+        assert_eq!(counts(&report.served_set), (3, 0, 1, 2));
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+    }
+
+    /// A window with only an end bound has no start: `c` is cleared when its
+    /// events start at or after the end, and is unknown when they start
+    /// before it.
+    #[tokio::test]
+    async fn an_end_only_window_clears_only_objects_at_or_after_its_end() {
+        let (_, report) = run_with_window((0, hour_ns(H_OTHER))).await;
+        assert_eq!(
+            report.served_set.verdict,
+            Verdict::Verified,
+            "{:?}",
+            report.served_set
+        );
+        assert_eq!(counts(&report.served_set), (3, 1, 1, 1));
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+
+        let (fx, report) = run_with_window((0, hour_ns(H_OTHER) + 15)).await;
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (3, 1, 1, 0));
+        assert_eq!(keys_of(&served.findings.unknown), vec![fx.c.data_key]);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// A `.dreq` with neither bound covers every event time: nothing is
+    /// cleared as outside the window.
+    #[tokio::test]
+    async fn a_window_with_neither_bound_clears_nothing_as_outside() {
+        let (fx, report) = run_with_window((0, 0)).await;
+        assert!(report.request.dreq_present);
+        assert_eq!(report.request.window_start_ns, None);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (3, 1, 1, 0));
+        assert_eq!(keys_of(&served.findings.unknown), vec![fx.c.data_key]);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// An in-scope L0 object whose stored event bounds are 0/0 says nothing
+    /// about its rows, so it is unknown, never cleared as outside a window
+    /// that starts after 0.
+    #[tokio::test]
+    async fn stored_zero_event_bounds_are_never_cleared_as_outside() {
+        let mem = store();
+        let a = put_l0(mem.as_ref(), H_OLD, 0xA1, 1, hour_ns(H_OLD) + 10).await;
+        let b = put_l0(mem.as_ref(), H_OLD, 0xA2, 2, hour_ns(H_OLD) + 20).await;
+        let zero = put_l0_at(mem.as_ref(), SHARD, H_OTHER, 0xC1, 1, (0, 0)).await;
+        put_rewrite(mem.as_ref(), H_OLD, &[&a, &b], None, &[REQUEST]).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+
+        let report = run(mem).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (2, 1, 0, 0));
+        assert_eq!(keys_of(&served.findings.unknown), vec![zero.data_key]);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// With no provisioning record, `--shards 1` is trusted only as far as
+    /// HEAD and the completion agree with it. A HEAD entry in shard 1, a HEAD
+    /// shard count of 2, or a completion bucket in shard 1 each mean the
+    /// resolve skipped a shard, so the served set is unknown.
+    #[tokio::test]
+    async fn a_shard_at_or_above_the_given_shard_count_does_not_verify() {
+        // HEAD names `e` in shard 1, outside the window, so HEAD's own entry
+        // clears. `f`, in shard 1 above HEAD's watermark and inside the
+        // window, is served only through a listing of shard 1, which a resolve
+        // over one shard never makes.
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        let e = put_l0_at(
+            mem.as_ref(),
+            1,
+            H_OTHER,
+            0xE1,
+            1,
+            (hour_ns(H_OTHER) + 10, hour_ns(H_OTHER) + 20),
+        )
+        .await;
+        put_l0_at(
+            mem.as_ref(),
+            1,
+            H_OTHER + 1,
+            0xF1,
+            1,
+            (hour_ns(H_OLD) + 40, hour_ns(H_OLD) + 50),
+        )
+        .await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry(), e.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem).await;
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(served.shard_count, Some(1));
+        assert_eq!(counts(served), (4, 1, 1, 2));
+        assert!(served.findings.failed.is_empty());
+        assert_eq!(served.findings.unknown.len(), 1, "{served:?}");
+        assert_eq!(
+            served.findings.unknown[0].reason,
+            "the resolve ran over 1 shard(s), but HEAD names an entry in shard 1"
+        );
+        assert_eq!(report.head.verdict, Verdict::Verified);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // HEAD records two shards.
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head_with_shards(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry()],
+            Vec::new(),
+            2,
+        )
+        .await;
+        let report = run(mem).await;
+        assert_eq!(
+            report.served_set.verdict,
+            Verdict::Unknown,
+            "{:?}",
+            report.served_set
+        );
+        // The resolve itself refuses a HEAD whose shard count differs; the
+        // cross-check names the gap as well.
+        let reasons: Vec<&str> = report
+            .served_set
+            .findings
+            .unknown
+            .iter()
+            .map(|f| f.reason.as_str())
+            .collect();
+        assert!(
+            reasons.contains(&"the resolve ran over 1 shard(s), but HEAD records a shard count of 2"),
+            "{reasons:?}"
+        );
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // The completion names a bucket in shard 1; no HEAD.
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done_in(mem.as_ref(), &[(SHARD, H_OLD), (1, H_OLD)]).await;
+        let report = run(mem).await;
+        assert_eq!(
+            report.served_set.verdict,
+            Verdict::Unknown,
+            "{:?}",
+            report.served_set
+        );
+        assert_eq!(
+            report.served_set.findings.unknown[0].reason,
+            "the resolve ran over 1 shard(s), but the completion names shard 1"
+        );
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// `run` against `mem` behind a FaultStore with `rule`; returns the
+    /// report and how many permanent faults fired on `op`.
+    async fn run_faulted(mem: Arc<MemoryStore>, rule: Rule, op: Op) -> (VerifyReport, u64) {
+        let faulty = Arc::new(FaultStore::new(mem, FaultPlan::empty().with_rule(rule)));
+        let report = verify(
+            faulty.clone(),
+            TENANT,
+            SignalArg::Metrics,
+            REQUEST,
+            Some(1),
+            NOW_NS,
+        )
+        .await;
+        (report, faulty.fault_count(op, FaultKind::Permanent))
+    }
+
+    /// With no HEAD, a failed LIST of the completion's bucket leaves the
+    /// superseded set short. Only the gather's LIST (the first under that
+    /// prefix) fails, so the resolve still runs; the served set reports the
+    /// failure and the run exits could-not-read.
+    #[tokio::test]
+    async fn a_failed_bucket_list_with_no_head_is_could_not_read() {
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        let prefix =
+            keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Metrics, SHARD, H_OLD).unwrap();
+        let rule = Rule::new(Op::List, ScriptedFault::Permanent("injected".into()))
+            .with_key_contains(prefix.clone())
+            .with_occurrence(ravel_object_store::fault::Occurrence::Nth(1));
+
+        let (report, fired) = run_faulted(mem, rule, Op::List).await;
+
+        assert_eq!(fired, 1);
+        assert_eq!(report.head.head_present, Some(false));
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::CouldNotRead, "{served:?}");
+        assert_eq!(served.objects_checked, 3);
+        assert_eq!(served.findings.could_not_read.len(), 1, "{served:?}");
+        assert!(
+            served.findings.could_not_read[0]
+                .reason
+                .starts_with(&format!("failed to list {prefix}")),
+            "{served:?}"
+        );
+        assert_eq!(report.verdict, Verdict::CouldNotRead);
+        assert_eq!(report.exit_code, VERIFY_EXIT_COULD_NOT_READ);
+    }
+
+    /// A failed GET of HEAD, and of a snapshot part HEAD names, each exit
+    /// could-not-read.
+    #[tokio::test]
+    async fn a_failed_head_or_part_get_is_could_not_read() {
+        for pattern in ["/HEAD".to_string(), ".csnap".to_string()] {
+            let mem = store();
+            let fx = seed(mem.as_ref()).await;
+            put_dreq(mem.as_ref(), window()).await;
+            put_done(mem.as_ref(), &[H_OLD]).await;
+            put_head(
+                mem.as_ref(),
+                H_OTHER,
+                vec![fx.rewrite.entry(), fx.c.entry()],
+                Vec::new(),
+            )
+            .await;
+            let rule = Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(pattern.clone());
+
+            let (report, fired) = run_faulted(mem, rule, Op::Get).await;
+
+            assert!(fired >= 1, "{pattern}: no fault fired");
+            assert_eq!(report.head.verdict, Verdict::CouldNotRead, "{pattern}");
+            assert_eq!(report.verdict, Verdict::CouldNotRead, "{pattern}");
+            assert_eq!(report.exit_code, VERIFY_EXIT_COULD_NOT_READ, "{pattern}");
+        }
     }
 }
