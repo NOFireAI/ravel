@@ -28,11 +28,11 @@
 //!   descending, for a descending one (issue #5067), an unplanned segment by
 //!   its own minimum or maximum ([`global_order`]), and dealt as ADR-2677
 //!   decision 6 deals them: unit `i` to queue `i % n`, a queue's consecutive
-//!   row groups of one segment in ascending position merged into one run, and
+//!   row groups of one segment in ascending position (in descending position
+//!   under a descending TopK) merged into one run read in block order, and
 //!   the runs published in the order of their first row group
 //!   ([`global_runs`]). The row groups nearest the TopK's end are taken first,
-//!   so its threshold tightens early, and each run is read in its global
-//!   order. Without that TopK and without
+//!   so its threshold tightens early. Without that TopK and without
 //!   a pushed fetch, a repeated scan publishes its segments in reverse on
 //!   alternate executions, counted in the executor's [`ScanExecutions`]
 //!   (ADR-0102's #3192 amendment, [`Alternation`]), so each execution reads
@@ -2512,7 +2512,7 @@ impl LogsScanExec {
         let topk = self.topk.as_ref()?;
         let ts_nullable = self
             .full_schema
-            .field_with_name("ts")
+            .field_with_name(TS_COLUMN)
             .map_or(true, |field| field.is_nullable());
         let direction = topk
             .expression_id()

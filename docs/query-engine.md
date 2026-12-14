@@ -826,10 +826,13 @@ partition:
   (`i64::MAX` for a group with no bound), then ascending segment index and
   group position, and an unplanned segment is keyed by its own maximum;
   `global_runs` deals unit `i` to partition `i % n`, merges a
-  partition's consecutive groups of one segment in ascending position into
-  one run, and publishes each run at the position of its first group. No
+  partition's consecutive groups of one segment in ascending position
+  (descending, under a descending TopK) into one run whose groups are read
+  in block order, and publishes each run at the position of its first
+  group. No
   `ceil(G / n)` cut applies, and a segment is opened once per dealt run
-  (`topk_units_match_main_global_deal_with_dealt_run_merge`). The queue hands
+  (`topk_units_match_main_global_deal_with_dealt_run_merge`,
+  `descending_topk_units_merge_dealt_runs_of_descending_position`). The queue hands
   units out in that order, so the earliest-`ts` groups (the latest, under a
   descending TopK) are taken first whichever partition asks and the TopK's threshold skip can cut off the rest
   (`topk_units_are_published_in_global_deal_order`). Otherwise the queue

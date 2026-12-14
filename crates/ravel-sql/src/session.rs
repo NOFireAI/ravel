@@ -1051,9 +1051,10 @@ fn build_session_inner(
             .with_physical_optimizer_rule(Arc::new(BucketedFinalAggregateRule::new(bucketed)));
     }
     // ADR-2677 decision 6: confirm a `logs` scan's kept TopK filter only when
-    // it is the filter of an `ORDER BY ts ASC NULLS LAST ... LIMIT k` or (issue
-    // #5067) an `ORDER BY ts DESC ... LIMIT k`, and drop it otherwise. Appended last because it must see every filter
-    // installed before it: DataFusion's post-optimization filter pushdown and
+    // it is the filter of an `ORDER BY ts ASC NULLS LAST ... LIMIT k` or
+    // (issue #5067) an `ORDER BY ts DESC ... LIMIT k`, and drop it otherwise.
+    // Appended last because it must see every filter installed before it:
+    // DataFusion's post-optimization filter pushdown and
     // `TopKLateMaterialization`'s phase-1 TopK. See
     // `crate::logs_scan::ConfirmTopKThreshold`.
     builder = builder.with_physical_optimizer_rule(Arc::new(ConfirmTopKThreshold));
