@@ -141,7 +141,8 @@ pub use gc_config::{
     validate_query_deadline, validate_query_head_cache_ttl,
 };
 pub use late_commit::{
-    late_commit_records_total, may_judge_completion, store_clock_unobserved_total,
+    all_inputs_late_buckets_total, late_commit_records_total, may_judge_completion,
+    store_clock_unobserved_total,
 };
 pub use late_writes::{LateWrite, LateWriteReport, late_write_pass};
 pub use legal_hold::{

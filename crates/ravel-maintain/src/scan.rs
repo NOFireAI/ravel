@@ -43,8 +43,8 @@ const CURSOR_TAG: u8 = 1;
 pub struct ScanReport {
     /// Buckets newly compacted this pass.
     pub compacted: usize,
-    /// Sealed buckets found already done (already-compacted, tombstoned, or
-    /// below the input threshold).
+    /// Sealed buckets found already done (already-compacted, tombstoned,
+    /// below the input threshold, or with every commit record late).
     pub already_done: usize,
     /// Buckets skipped because they are not yet sealed (scan stops there).
     pub not_sealed: usize,
@@ -196,6 +196,15 @@ pub async fn scan_and_compact(
                     highest_done = Some(hour);
                 }
             }
+            // Done for the cursor, as before ADR-5060 decision 5.1 named it,
+            // and counted apart so the stranded bucket is visible.
+            CompactionOutcome::AllInputsLate { .. } => {
+                crate::late_commit::count_all_inputs_late(signal);
+                report.already_done += 1;
+                if first_held.is_none() {
+                    highest_done = Some(hour);
+                }
+            }
         }
     }
 
@@ -219,8 +228,9 @@ pub struct MaintainReport {
     /// Buckets compacted this pass (retention left them live and they were
     /// eligible).
     pub compacted: usize,
-    /// Buckets already compacted / below the input threshold (retention left
-    /// them live, compaction found nothing to do).
+    /// Buckets already compacted, below the input threshold or with every
+    /// commit record late (retention left them live, compaction found nothing
+    /// to do).
     pub already_done: usize,
     /// Buckets skipped because not yet sealed.
     pub not_sealed: usize,
@@ -2055,6 +2065,11 @@ fn classify_terminal(
                 Some(CompactionOutcome::BelowMinInputs { .. }) => {
                     Some(TerminalState::BelowThreshold)
                 }
+                // Every commit record is late (ADR-5060 decision 5.1): kept
+                // off the memo so every pass re-plans it, reports it once and
+                // counts it, which keeps the alert on it firing. The cost is
+                // listing the bucket on every pass.
+                Some(CompactionOutcome::AllInputsLate { .. }) => None,
                 // Just compacted this tick: re-verify next tick to reach the stable
                 // AlreadyCompacted state before memoizing it.
                 Some(CompactionOutcome::Compacted { .. }) => None,
@@ -2353,6 +2368,10 @@ pub async fn scan_and_maintain_with_memo(
                 Some(ClaimedCompaction::Ran(CompactionOutcome::BelowMinInputs { count })) => {
                     report.already_done += 1;
                     report.l0_records_pending += count;
+                }
+                Some(ClaimedCompaction::Ran(CompactionOutcome::AllInputsLate { .. })) => {
+                    crate::late_commit::count_all_inputs_late(signal);
+                    report.already_done += 1;
                 }
                 Some(ClaimedCompaction::Ran(
                     CompactionOutcome::AlreadyCompacted

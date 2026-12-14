@@ -24,6 +24,7 @@ use crate::read::BucketListing;
 struct Counts {
     late_commit_records: HashMap<Signal, u64>,
     store_clock_unobserved: HashMap<Signal, u64>,
+    all_inputs_late_buckets: HashMap<Signal, u64>,
 }
 
 static COUNTS: LazyLock<Mutex<Counts>> = LazyLock::new(|| Mutex::new(Counts::default()));
@@ -50,6 +51,23 @@ pub fn store_clock_unobserved_total(signal: Signal) -> u64 {
         .get(&signal)
         .copied()
         .unwrap_or(0)
+}
+
+/// Buckets of `signal` that a maintenance pass in this process found
+/// [`crate::CompactionOutcome::AllInputsLate`] since it started (ADR-5060
+/// decision 5.1), counted once per pass that found each one.
+pub fn all_inputs_late_buckets_total(signal: Signal) -> u64 {
+    counts()
+        .all_inputs_late_buckets
+        .get(&signal)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Count one bucket a scan pass found
+/// [`crate::CompactionOutcome::AllInputsLate`].
+pub(crate) fn count_all_inputs_late(signal: Signal) {
+    *counts().all_inputs_late_buckets.entry(signal).or_insert(0) += 1;
 }
 
 /// Whether a pass may LIST `bucket` to plan from it at `now_ns`, by its own
@@ -151,7 +169,7 @@ fn report_left_out(bucket: &Bucket, listing: &BucketListing, pass: &'static str)
         .entry(bucket.signal)
         .or_insert(0) += late.len() as u64;
     for key in late {
-        tracing::warn!(
+        tracing::debug!(
             signal = ?bucket.signal,
             shard = bucket.shard,
             ingest_hour_bucket = bucket.ingest_hour_bucket,
@@ -160,6 +178,34 @@ fn report_left_out(bucket: &Bucket, listing: &BucketListing, pass: &'static str)
             cutoff_ns = listing.late_commit_cutoff_ns,
             "commit record stamped at or after its bucket's late-commit cutoff; left out of \
              this plan and still served (ADR-4561)"
+        );
+    }
+    let listed = listing.commit_keys.len();
+    if late.len() == listed {
+        tracing::warn!(
+            tenant_hash = %bucket.tenant_hash.to_hex(),
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            pass,
+            late_commit_records = late.len(),
+            cutoff_ns = listing.late_commit_cutoff_ns,
+            "every commit record of the bucket is stamped at or after its late-commit cutoff; \
+             the bucket does not compact while the fence is on, and its records are still \
+             served (ADR-4561, ADR-5060 decision 5.1)"
+        );
+    } else {
+        tracing::warn!(
+            tenant_hash = %bucket.tenant_hash.to_hex(),
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            pass,
+            late_commit_records = late.len(),
+            commit_records = listed,
+            cutoff_ns = listing.late_commit_cutoff_ns,
+            "commit records stamped at or after their bucket's late-commit cutoff; left out \
+             of this plan and still served (ADR-4561)"
         );
     }
 }
