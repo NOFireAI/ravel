@@ -1950,7 +1950,8 @@ correction's "Measured after the route was built" bullet move.
 An operator sizing the scratch the route needs, the scratch volume and
 `--maintain-scratch-max-bytes`, sizes from the lz4 factors, and for a real
 hour allows for the 1.62 rising by a similar ratio until it is measured
-again. Every factor here is above D2's 1.3, so at the default need the
+again (it has been: see the real shard-hour scratch amendment below, which
+keeps sizing at the 300 percent need). Every factor here is above D2's 1.3, so at the default need the
 route still refuses such a unit with `scratch_need` (at the 130 percent
 default this amendment had; the scatter default amendment below sets
 300).
@@ -3789,6 +3790,9 @@ refused as `scratch_need`. The 300 percent default stands:
 - it refuses the synthetic bucket's 5.213 times at 256 MiB groups, which
   then takes the two-level merge.
 
-An operator sizing the scratch volume can use about 2 times the largest
-unit's stored input bytes for real hours like these. Plan for 3 times,
-which is what the route reserves before it spills.
+The measured factor is what a unit writes, not what admission requires.
+The route admits a unit only when its 300 percent need is free, and
+otherwise refuses it as `scratch_headroom`. The scratch volume and
+`--maintain-scratch-max-bytes` are therefore still sized at 3 times the
+largest unit's stored input bytes. A volume sized at the measured 2 times
+would make the route refuse every unit at admission.
