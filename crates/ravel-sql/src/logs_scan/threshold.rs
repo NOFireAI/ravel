@@ -243,7 +243,10 @@ pub(super) fn topk_bound(topk: Option<&TopKThreshold>) -> Option<TsBound> {
 ///   non-nullable, as the logs schema declares it, so no row the scan
 ///   produces satisfies the null branch and `ts > t` bounds every row that
 ///   can still enter the heap.
-pub(super) fn confirmed_direction(options: SortOptions, ts_nullable: bool) -> Option<TopKDirection> {
+pub(super) fn confirmed_direction(
+    options: SortOptions,
+    ts_nullable: bool,
+) -> Option<TopKDirection> {
     match (options.descending, options.nulls_first) {
         (false, false) => Some(TopKDirection::Ascending),
         (false, true) => None,
@@ -257,7 +260,10 @@ pub(super) fn confirmed_direction(options: SortOptions, ts_nullable: bool) -> Op
 fn topk_filter_options(sort: &SortExec) -> Option<(u64, SortOptions)> {
     sort.fetch()?;
     let options = sort.expr().first().options;
-    let id = sort.dynamic_expressions_produced().first()?.expression_id()?;
+    let id = sort
+        .dynamic_expressions_produced()
+        .first()?
+        .expression_id()?;
     Some((id, options))
 }
 
@@ -343,7 +349,10 @@ pub(super) fn skip_excluded_blocks(scan: &mut LogSegmentScan, bound: TsBound) ->
 /// ties broken by snapshot index in both, so the heap fills from the rows
 /// most likely to stay in it. A segment's maximum covers every row it holds,
 /// a late-arriving row included.
-pub(super) fn topk_visit_order(segments: &[SegmentRef], direction: Option<TopKDirection>) -> Vec<usize> {
+pub(super) fn topk_visit_order(
+    segments: &[SegmentRef],
+    direction: Option<TopKDirection>,
+) -> Vec<usize> {
     match direction {
         Some(TopKDirection::Descending) => {
             let mut order: Vec<usize> = (0..segments.len()).collect();
@@ -515,8 +524,7 @@ mod topk_threshold_tests {
             ),
             // A null threshold under `NULLS LAST` publishes `ts IS NOT NULL`;
             // a lone `ts IS NULL` bounds nothing either.
-            datafusion::physical_expr::expressions::is_not_null(col("ts", 0))
-                .expect("is_not_null"),
+            datafusion::physical_expr::expressions::is_not_null(col("ts", 0)).expect("is_not_null"),
             ts_is_null(),
             bin(
                 is_null(col("body", 1)).expect("is_null"),
@@ -866,7 +874,11 @@ mod tests {
         out
     }
 
-    fn session(provider: crate::LogsTableProvider, partitions: usize, skip: bool) -> SessionContext {
+    fn session(
+        provider: crate::LogsTableProvider,
+        partitions: usize,
+        skip: bool,
+    ) -> SessionContext {
         let mut config = crate::SqlConfig::default();
         config.engine.fetch_concurrency = partitions;
         let tenant = crate::TenantMemoryAccountant::new(1 << 30);
@@ -910,9 +922,8 @@ mod tests {
             segments_pruned: 0,
             pending_erasure: Vec::new(),
         };
-        let mut fetcher =
-            LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>)
-                .with_block_range_threshold(0);
+        let mut fetcher = LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>)
+            .with_block_range_threshold(0);
         if matches!(route, Route::Striped | Route::StripedPair) {
             let bytes = 64 << 20;
             fetcher = fetcher.with_cache(Arc::new(ravel_cache::Cache::new(
@@ -1154,6 +1165,9 @@ mod tests {
             }
         }
         assert!(skipped["ASC"] > 0, "the ascending skip fired: {skipped:?}");
-        assert!(skipped["DESC"] > 0, "the descending skip fired: {skipped:?}");
+        assert!(
+            skipped["DESC"] > 0,
+            "the descending skip fired: {skipped:?}"
+        );
     }
 }

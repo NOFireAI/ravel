@@ -157,7 +157,10 @@ impl PlannedBlocks {
         let groups = row_groups(dealt.unwrap_or(&indices), dirs.page_dir());
         let l0 = &dirs.skip_index().l0;
         let bounds = |block: usize| l0.get(block).map(|e| (e.min_ts, e.max_ts));
-        let group_min_ts = groups.iter().map(|group| group_key(group, bounds)).collect();
+        let group_min_ts = groups
+            .iter()
+            .map(|group| group_key(group, bounds))
+            .collect();
         let group_max_ts = groups
             .iter()
             .map(|group| group_max_key(group, bounds))

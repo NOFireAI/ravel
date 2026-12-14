@@ -852,10 +852,7 @@ async fn unservable_ts_filters_keep_snapshot_order_and_prefetch() {
         Setup::new(),
     )
     .await;
-    assert_eq!(
-        run.first_gets[0], "logs/seg6.rlog",
-        "largest maximum first"
-    );
+    assert_eq!(run.first_gets[0], "logs/seg6.rlog", "largest maximum first");
     assert_eq!(run.scan_metric("prefetch_share"), 1, "no prefetch");
     assert!(
         run.explain.contains("topk_threshold=ts DESC"),
@@ -872,7 +869,11 @@ fn largest_bodies(k: usize) -> Vec<String> {
         .map(|r| (r.ts_ns, r.body))
         .collect();
     all.sort();
-    all.into_iter().rev().take(k).map(|(_, body)| body).collect()
+    all.into_iter()
+        .rev()
+        .take(k)
+        .map(|(_, body)| body)
+        .collect()
 }
 
 /// Issue #5067, the descending mirror of
