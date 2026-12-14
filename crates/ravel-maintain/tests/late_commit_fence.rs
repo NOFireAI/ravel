@@ -2013,7 +2013,11 @@ fn no_retention(config: &CompactorConfig) -> RetentionConfig {
     .expect("no retention policy")
 }
 
-async fn maintain_pass(store: &MemoryStore, clock: &FixedClock, config: &CompactorConfig) {
+async fn maintain_pass(
+    store: &MemoryStore,
+    clock: &FixedClock,
+    config: &CompactorConfig,
+) -> ravel_maintain::scan::MaintainReport {
     scan_and_maintain(
         store,
         clock,
@@ -2025,7 +2029,7 @@ async fn maintain_pass(store: &MemoryStore, clock: &FixedClock, config: &Compact
         SHARD,
     )
     .await
-    .expect("maintenance pass");
+    .expect("maintenance pass")
 }
 
 /// The acceptance test of ADR-5060 decision 5.1. Three commit records,
@@ -2308,6 +2312,103 @@ async fn all_inputs_late_needs_the_minimum_of_late_records() {
             all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
             counted,
             "{late} late record(s): bucket counter"
+        );
+    }
+}
+
+/// Issue #5150: a fenced record is not pending a flush. One maintenance pass
+/// over each bucket shape, with the default minimum of two:
+///
+/// - one late record: `BelowMinInputs { count: 1 }`, adds exactly 0 to
+///   `l0_records_pending`, logs no warn line (the record only at debug) and
+///   leaves the bucket counter alone;
+/// - two late records: `AllInputsLate { count: 2 }`, adds 0, logs one
+///   all-late warn line and adds 1 to the bucket counter (#5144);
+/// - one on-time record: `BelowMinInputs { count: 1 }`, still adds 1.
+#[tokio::test]
+async fn a_below_minimum_all_late_bucket_is_not_pending_and_not_warned() {
+    let _serial = SERIAL.lock().await;
+    let log = Captured::default();
+    let _guard = log.install();
+    let clock = FixedClock::new(sealed_now_ns());
+    let config = fenced(FENCE, CompactorConfig::default());
+    assert_eq!(config.min_compaction_inputs, 2, "the default minimum");
+    let b = base_ns();
+
+    // (late records, on-time records, outcome, pending, all-late warns,
+    // bucket counter delta)
+    let cases = [
+        (
+            1u32,
+            0u32,
+            CompactionOutcome::BelowMinInputs { count: 1 },
+            0usize,
+            0usize,
+            0u64,
+        ),
+        (2, 0, CompactionOutcome::AllInputsLate { count: 2 }, 0, 1, 1),
+        (
+            0,
+            1,
+            CompactionOutcome::BelowMinInputs { count: 1 },
+            1,
+            0,
+            0,
+        ),
+    ];
+    for (late, on_time, expected, pending, all_late_warns, counted) in cases {
+        let shape = format!("{late} late, {on_time} on time");
+        let store = MemoryStore::new();
+        let mut n = 0u32;
+        for stamp in std::iter::repeat_n(None, on_time as usize)
+            .chain((1..=late).map(|offset| Some(restamped_ms(i64::from(offset)))))
+        {
+            n += 1;
+            let spec = input(
+                u128::from(n),
+                u64::from(n),
+                vec![raw_series(
+                    "shape",
+                    &[("k", "a")],
+                    &[(b + i64::from(n) * 1_000, f64::from(n))],
+                )],
+            );
+            seed_at(&store, &store, stamp.unwrap_or_else(on_time_ms), &spec).await;
+        }
+        // Past the cutoff plus the settle allowance, so the bucket plans.
+        store.set_clock_ms(restamped_ms(i64::from(late) + 1));
+        let outcome = compact_bucket(&store, &clock, &config, &bucket())
+            .await
+            .expect("compaction");
+        assert_eq!(outcome, expected, "{shape}: the plan outcome");
+        log.drain();
+
+        let buckets_before = all_inputs_late_buckets_total(Signal::Metrics);
+        let report = maintain_pass(&store, &clock, &config).await;
+        assert_eq!(
+            report.l0_records_pending, pending,
+            "{shape}: l0_records_pending"
+        );
+        let lines = log.drain();
+        assert_eq!(
+            lines.at("WARN", ALL_LATE_LINE).len(),
+            all_late_warns,
+            "{shape}: all-late warn lines"
+        );
+        assert_eq!(
+            lines.at("WARN", "").len(),
+            all_late_warns,
+            "{shape}: warn lines of any kind"
+        );
+        assert_eq!(
+            lines.at("DEBUG", PER_KEY_LINE).len(),
+            late as usize,
+            "{shape}: each late key at debug"
+        );
+        assert_eq!(
+            all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
+            counted,
+            "{shape}: bucket counter"
         );
     }
 }
