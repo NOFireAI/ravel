@@ -12,6 +12,7 @@
 
 use std::ops::ControlFlow;
 
+use crate::record::WordTree;
 use crate::tokenizer::{for_each_token, tokens, try_for_each_token_bytes};
 
 /// Query tokens [`phrase_match`] holds on the stack. A query with more tokens
@@ -192,6 +193,170 @@ impl AnyPhraseMatcher {
             ControlFlow::Continue(())
         })
         .is_break()
+    }
+}
+
+/// Distinct leaf queries whose match states [`WordTreeMatcher::matches`]
+/// keeps on the stack. A tree with more distinct leaves allocates its states
+/// once per call.
+pub const TREE_STACK_LEAVES: usize = 32;
+
+/// A boolean tree of phrase queries ([`WordTree`]), each leaf tokenized once,
+/// matched against many values. A value matches exactly when the tree is
+/// true with each leaf read as [`phrase_match`] of its word.
+///
+/// Leaves whose words tokenize alike share one match state.
+/// [`WordTreeMatcher::matches`] tokenizes the value once and advances every
+/// unmatched leaf's state on each token, stopping as soon as the leaves
+/// matched so far decide the tree whatever the rest turn out to be.
+#[derive(Clone, Debug)]
+pub struct WordTreeMatcher {
+    leaves: Vec<PhraseMatcher>,
+    nodes: Vec<TreeNode>,
+    root: usize,
+}
+
+/// A node of a [`WordTreeMatcher`]; children are indices into its `nodes`,
+/// a leaf an index into its `leaves`.
+#[derive(Clone, Debug)]
+enum TreeNode {
+    Leaf(usize),
+    Not(usize),
+    And(Vec<usize>),
+    Or(Vec<usize>),
+}
+
+impl WordTreeMatcher {
+    /// Tokenizes each leaf's word once and precomputes its failure function.
+    pub fn new(tree: &WordTree) -> Self {
+        let mut m = Self {
+            leaves: Vec::new(),
+            nodes: Vec::new(),
+            root: 0,
+        };
+        let mut by_tokens = std::collections::HashMap::new();
+        m.root = m.compile(tree, &mut by_tokens);
+        m
+    }
+
+    fn compile(
+        &mut self,
+        tree: &WordTree,
+        by_tokens: &mut std::collections::HashMap<Vec<Vec<u8>>, usize>,
+    ) -> usize {
+        let node = match tree {
+            WordTree::Leaf(word) => {
+                let matcher = PhraseMatcher::new(word);
+                let next = self.leaves.len();
+                let leaf = *by_tokens.entry(matcher.query.clone()).or_insert(next);
+                if leaf == next {
+                    self.leaves.push(matcher);
+                }
+                TreeNode::Leaf(leaf)
+            }
+            WordTree::Not(child) => TreeNode::Not(self.compile(child, by_tokens)),
+            WordTree::And(children) => TreeNode::And(
+                children
+                    .iter()
+                    .map(|c| self.compile(c, by_tokens))
+                    .collect(),
+            ),
+            WordTree::Or(children) => TreeNode::Or(
+                children
+                    .iter()
+                    .map(|c| self.compile(c, by_tokens))
+                    .collect(),
+            ),
+        };
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    /// The number of distinct leaf queries (leaves that tokenize alike count
+    /// once).
+    pub fn distinct_leaves(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// Whether the tree is true for `value`, each leaf being whether its
+    /// word's tokens appear in `value` as a contiguous run: a leaf with no
+    /// tokens is true for every value, and any other leaf is false for a
+    /// value that is not valid UTF-8, as [`phrase_match`] says. Allocates
+    /// nothing for up to [`TREE_STACK_LEAVES`] distinct leaves.
+    pub fn matches(&self, value: &[u8]) -> bool {
+        let n = self.leaves.len();
+        if n <= TREE_STACK_LEAVES {
+            let mut states = [0usize; TREE_STACK_LEAVES];
+            let mut matched = [false; TREE_STACK_LEAVES];
+            self.run(value, &mut states[..n], &mut matched[..n])
+        } else {
+            self.run(value, &mut vec![0usize; n], &mut vec![false; n])
+        }
+    }
+
+    fn run(&self, value: &[u8], states: &mut [usize], matched: &mut [bool]) -> bool {
+        for (m, hit) in self.leaves.iter().zip(matched.iter_mut()) {
+            *hit = m.query.is_empty();
+        }
+        let pending =
+            |matched: &[bool], i: usize| matched.get(i).copied().unwrap_or(false).then_some(true);
+        if let Some(v) = self.eval(self.root, &|i| pending(&*matched, i)) {
+            return v;
+        }
+        let _ = try_for_each_token_bytes(value, |tok| {
+            let mut flipped = false;
+            for ((m, state), hit) in self
+                .leaves
+                .iter()
+                .zip(states.iter_mut())
+                .zip(matched.iter_mut())
+            {
+                if !*hit && step(&m.query, &m.fail, state, tok) {
+                    *hit = true;
+                    flipped = true;
+                }
+            }
+            if flipped && self.eval(self.root, &|i| pending(&*matched, i)).is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        self.eval(self.root, &|i| {
+            Some(matched.get(i).copied().unwrap_or(false))
+        }) == Some(true)
+    }
+
+    /// The tree's value under three-valued (Kleene) logic, `None` being
+    /// unknown: a leaf takes `leaf`'s value, `Not` negates, `And` is false
+    /// when a child is false and true when all are, `Or` the dual.
+    fn eval(&self, node: usize, leaf: &impl Fn(usize) -> Option<bool>) -> Option<bool> {
+        match self.nodes.get(node)? {
+            TreeNode::Leaf(i) => leaf(*i),
+            TreeNode::Not(c) => self.eval(*c, leaf).map(|v| !v),
+            TreeNode::And(children) => {
+                let mut all = Some(true);
+                for &c in children {
+                    match self.eval(c, leaf) {
+                        Some(false) => return Some(false),
+                        None => all = None,
+                        Some(true) => {}
+                    }
+                }
+                all
+            }
+            TreeNode::Or(children) => {
+                let mut any = Some(false);
+                for &c in children {
+                    match self.eval(c, leaf) {
+                        Some(true) => return Some(true),
+                        None => any = None,
+                        Some(false) => {}
+                    }
+                }
+                any
+            }
+        }
     }
 }
 
@@ -381,6 +546,129 @@ mod tests {
             prop_assert_eq!(AnyPhraseMatcher::new(&words).matches(&value), want);
             let reference = words.iter().any(|w| reference_phrase_match(&value, w));
             prop_assert_eq!(want, reference);
+        }
+
+        /// `WordTreeMatcher` matches a value exactly when the tree, each
+        /// leaf read as `reference_phrase_match`, is true: on ASCII,
+        /// Unicode and invalid-UTF-8 values, for trees up to depth 4 with
+        /// NOT, empty AND and OR, repeated and token-less leaves, and more
+        /// distinct leaves than the stack holds.
+        #[test]
+        fn word_tree_match_equals_tree_of_phrase_match(
+            value in body(),
+            tree in word_tree(),
+            window in (any::<proptest::sample::Index>(), 0usize..20),
+            many in any::<bool>(),
+        ) {
+            let text = String::from_utf8_lossy(&value);
+            let chars: Vec<char> = text.chars().collect();
+            let s = window.0.index(chars.len() + 1);
+            let from_body: String = chars[s..(s + window.1).min(chars.len())].iter().collect();
+            let mut tree = WordTree::Or(vec![
+                tree,
+                WordTree::And(vec![
+                    WordTree::Leaf(from_body),
+                    WordTree::Not(Box::new(WordTree::Leaf("timeout".into()))),
+                ]),
+            ]);
+            if many {
+                // Past the stack's leaf count: the states go on the heap.
+                let pad: Vec<WordTree> = (0..=TREE_STACK_LEAVES)
+                    .map(|i| WordTree::Leaf(format!("absent{i}")))
+                    .collect();
+                tree = WordTree::And(vec![WordTree::Not(Box::new(WordTree::Or(pad))), tree]);
+            }
+            let m = WordTreeMatcher::new(&tree);
+            if many {
+                prop_assert!(m.distinct_leaves() > TREE_STACK_LEAVES);
+            }
+            prop_assert_eq!(m.matches(&value), reference_tree(&value, &tree));
+        }
+    }
+
+    fn reference_tree(value: &[u8], tree: &WordTree) -> bool {
+        match tree {
+            WordTree::Leaf(w) => reference_phrase_match(value, w),
+            WordTree::And(c) => c.iter().all(|t| reference_tree(value, t)),
+            WordTree::Or(c) => c.iter().any(|t| reference_tree(value, t)),
+            WordTree::Not(c) => !reference_tree(value, c),
+        }
+    }
+
+    fn word_tree() -> impl Strategy<Value = WordTree> {
+        query()
+            .prop_map(WordTree::Leaf)
+            .prop_recursive(4, 32, 4, |inner| {
+                prop_oneof![
+                    proptest::collection::vec(inner.clone(), 0..4).prop_map(WordTree::And),
+                    proptest::collection::vec(inner.clone(), 0..4).prop_map(WordTree::Or),
+                    inner.prop_map(|t| WordTree::Not(Box::new(t))),
+                ]
+            })
+    }
+
+    fn l(w: &str) -> WordTree {
+        WordTree::Leaf(w.to_string())
+    }
+
+    fn n(t: WordTree) -> WordTree {
+        WordTree::Not(Box::new(t))
+    }
+
+    /// Hand-picked trees: NOT, AND inside OR at depth 2, phrases, a
+    /// token-less leaf and an invalid-UTF-8 value.
+    #[test]
+    fn word_tree_match_known_cases() {
+        let and = WordTree::And;
+        let or = WordTree::Or;
+        let cases: Vec<(&[u8], WordTree, bool)> = vec![
+            (
+                b"error in cache",
+                and(vec![l("error"), n(l("cache"))]),
+                false,
+            ),
+            (b"error in disk", and(vec![l("error"), n(l("cache"))]), true),
+            (b"cache only", n(l("error")), true),
+            // Q09: at least two of four.
+            (
+                b"failed charge",
+                or(vec![
+                    and(vec![l("error"), l("failed")]),
+                    and(vec![l("failed"), l("charge")]),
+                ]),
+                true,
+            ),
+            (
+                b"failed alone",
+                or(vec![
+                    and(vec![l("error"), l("failed")]),
+                    and(vec![l("failed"), l("charge")]),
+                ]),
+                false,
+            ),
+            // An AND at depth 2 is not an OR.
+            (
+                b"error",
+                or(vec![and(vec![l("error"), l("failed")]), l("absent")]),
+                false,
+            ),
+            (b"a a a b", and(vec![l("a a b"), n(l("b a"))]), true),
+            (b"a b a", and(vec![l("a b"), n(l("b a"))]), false),
+            (b"x", or(vec![]), false),
+            (b"x", and(vec![]), true),
+            (b"\xff x", l("x"), false),
+            (b"\xff x", n(l("x")), true),
+            (b"\xff x", l(" - "), true),
+            (b"\xff x", n(l(" - ")), false),
+            (b"x y", and(vec![l(""), n(l("y"))]), false),
+        ];
+        for (value, tree, want) in cases {
+            assert_eq!(reference_tree(value, &tree), want, "{value:?} {tree:?}");
+            assert_eq!(
+                WordTreeMatcher::new(&tree).matches(value),
+                want,
+                "{value:?} {tree:?}"
+            );
         }
     }
 

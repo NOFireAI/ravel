@@ -498,6 +498,18 @@ pub enum FieldSel {
     Attr(String),
 }
 
+/// The boolean tree of a [`Predicate::HasWordTree`]. An empty `And` is true
+/// and an empty `Or` false.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WordTree {
+    /// The phrase match of this word against the field, as
+    /// [`crate::phrase::phrase_match`] decides it.
+    Leaf(String),
+    And(Vec<WordTree>),
+    Or(Vec<WordTree>),
+    Not(Box<WordTree>),
+}
+
 /// A scan predicate. `And` is the only combinator; every arm prunes
 /// independently and the surviving blocks are re-evaluated exactly per row
 /// (docs/log-segment-format.md "Pruning soundness").
@@ -526,6 +538,22 @@ pub enum Predicate {
     AnyHasWord {
         field: FieldSel,
         words: Vec<String>,
+    },
+    /// A boolean tree of [`Predicate::HasWord`] on one field (ADR-5086
+    /// decision 3): a row matches when `tree` is true with each
+    /// [`WordTree::Leaf`] read as the phrase match of its word against the
+    /// field. A row whose field is absent matches nothing. The field is
+    /// tokenized once per row for every leaf
+    /// ([`crate::phrase::WordTreeMatcher`]).
+    ///
+    /// A block may hold a match unless its bloom proves the tree false: a
+    /// leaf is possibly true when every token of its word passes the bloom,
+    /// a leaf with no tokens and any `Not` subtree are unknown and so
+    /// possibly true, an `And` is false when some child is, and an `Or` only
+    /// when every child is.
+    HasWordTree {
+        field: FieldSel,
+        tree: WordTree,
     },
     Equals {
         field: FieldSel,

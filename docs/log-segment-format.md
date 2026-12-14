@@ -1838,8 +1838,8 @@ page and by block, and verifying a whole-section crc would mean fetching
 the whole section, defeating the projection; its per-page and per-block
 crc32c are the access-path-verifiable equivalents. BLOOM is read whole by
 `scan` (one fetch of its stored bytes) when an arm can use it, a `HasWord`
-arm, an `AnyHasWord` arm or a string `Equals` of at most 64 bytes, and not at
-all otherwise; its
+arm, an `AnyHasWord` arm, a `HasWordTree` arm or a string `Equals` of at
+most 64 bytes, and not at all otherwise; its
 checksums are the
 covered-list crc and the per-entry crc above: the list crc covers every
 byte of the header that decides which columns may prune, and each entry's
@@ -1894,6 +1894,13 @@ proves absent.
   Put the other way, the block survives when every token of at least one
   word probes positive. A word with no tokens, or a column the covered list
   omits, prunes nothing for the arm.
+- A boolean tree of words on one column (`HasWordTree`, ADR-5086 decision
+  3) prunes a block only when the bloom proves the tree false: a leaf word
+  is possibly true when every one of its tokens probes positive, a word
+  with no tokens and any `NOT` subtree are unknown (a bloom positive is no
+  information, so absence under a `NOT` proves nothing), an `AND` is false
+  when any child is, and an `OR` only when every child is. A column the
+  covered list omits prunes nothing for the arm.
 - Regex/substring predicates consult blooms only when the planner can
   extract word literals that any match must contain; otherwise only
   time/stream/min-max pruning applies and the scan evaluates exactly.

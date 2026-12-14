@@ -164,14 +164,16 @@ it, because a `FilterExec` reports its own (non-exact) statistics rather
 than passing the leaf's `Exact` count through. So
 `LogsTableProvider::supports_filters_pushdown` reports `Exact` for a filter
 that resolves purely to `ts` bounds, `has_word` content predicates (a
-single call, or an `OR` of calls on one column, pushed as `AnyHasWord`),
+single call, an `OR` of calls on one column, pushed as `AnyHasWord`, or any
+other `AND`/`OR`/`NOT` tree of calls on one column, pushed as `HasWordTree`),
 declared `str` `<>` comparisons and declared `i64` `=` comparisons against a
 non-NULL integer literal (below), which deletes it from the plan. A
 `ts` bound and a `has_word` call land in the channel the RLOG reader
 re-verifies exactly against each decoded block (`ravel_logseg`'s
-`block_survivors`, over its `Predicate::TsRange`, `Predicate::HasWord` and
-`Predicate::AnyHasWord` arms), so no residual is needed. The reader evaluates that channel a block at
-a time (ADR-2773 decision D2): a `ts` window or stream set whose skip-index
+`block_survivors`, over its `Predicate::TsRange`, `Predicate::HasWord`,
+`Predicate::AnyHasWord` and `Predicate::HasWordTree` arms), so no residual is
+needed. The reader evaluates that channel a block at a time (ADR-2773
+decision D2): a `ts` window or stream set whose skip-index
 bounds hold for the whole block is dropped for that block, and the remaining
 arms run over the decoded column buffers, with only an attribute arm that has
 no FIELD_DIR column of its type falling back to a per-row `attrs_raw` lookup. A `COUNT(*)` over a contained `ts` bound therefore takes the same
@@ -1026,8 +1028,9 @@ the tail sections decide is planned from the object's tail above
 `plan_whole_object_bound` (ADR-5009 decision 1 and its 2026-12-13 tail-plan
 amendment; `LogQuery::plan_from_tail_sections`). The content list holds one
 or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
-included, an `OR` of them on one column counting as one arm, and no other
-content arm. Beside them the statement may hold:
+included, an `OR` of them on one column counting as one arm, and so any
+other `AND`/`OR`/`NOT` tree of them on one column, and no other content arm.
+Beside them the statement may hold:
 
 - prune arms the skip index or POSTINGS decides: an I64/F64/Bool range
   (`NumRange`), a not-equal (`NumNotEq`), and an attribute equality
@@ -1087,6 +1090,13 @@ whose every arm is `has_word` on the same one of `body` or `severity_text` is
 pushed as one `AnyHasWord` arm (ADR-5009 decision 3), which counts as a
 `has_word` arm for the planning above: a block survives its BLOOM check when
 every token of some word passes (`or_of_has_word_prunes_blocks_and_matches_udf`).
+Any other tree of `AND`, `OR` and `NOT` whose every leaf is `has_word` on the
+same one of `body` or `severity_text` (an `OR` holding an `AND` or a `NOT`, as
+searchbench Q09's `OR` of `AND`s, or a `NOT` conjunct, as Q28's and Q29's) is
+pushed as one `HasWordTree` arm (ADR-5086 decision 3), reported `Exact`, and
+counts as a `has_word` arm for the planning above
+(`q09_shape_is_pushed_exact_and_plans_from_the_tail`). A tree that mixes
+columns or holds any other leaf is not rewritten.
 A `has_word` arm beside a
 KEY_IDX equality takes the keyed route below (`plan_segment_keyed`): the plan
 probes KEY_IDX, drops the segment when a key is absent, and when the probe
@@ -6575,6 +6585,20 @@ never drop a true result):
 - `has_word(body, 'literal')`: a word/phrase content search whose SQL
   semantics equal the RLOG reader's exact token filter, so it both pushes down
   (bloom-accelerated pruning inside the scan) and needs no residual correction.
+  The same holds for `has_word` on `severity_text`, and for a boolean
+  combination of `has_word` calls on one of the two columns: an `OR` of calls
+  is pushed as one `AnyHasWord` arm (ADR-5009 decision 3), and any other tree
+  of `AND`, `OR` and `NOT` over them (for example `(has_word(body, 'a') AND
+  has_word(body, 'b')) OR has_word(body, 'c')`, or `NOT has_word(body, 'a')`)
+  as one `HasWordTree` arm (ADR-5086 decision 3). The reader tokenizes each
+  row's value once and evaluates the whole tree from that pass; up to 32
+  distinct leaf words it allocates nothing per row. A block is pruned only
+  when its bloom proves the tree false: a leaf is possibly true when every
+  token of its word passes the bloom, a `NOT` subtree and a word with no
+  tokens are unknown (the bloom can prove a token absent, never present, so
+  a `NOT` never prunes), an `AND` is false when any child is, and an `OR`
+  only when every child is. A tree that mixes columns or holds any other
+  condition is not rewritten and stays a filter above the scan.
   A `LIKE '%word%'` on `body` is **not** pushed, because token matching is not
   a superset of SQL substring `LIKE`; only a declared `str` column's substring
   `LIKE` is pushed, below.

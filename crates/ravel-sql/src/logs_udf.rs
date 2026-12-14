@@ -28,7 +28,10 @@
 //! An OR of `has_word` calls on one column is pushed as one
 //! [`ravel_logseg::Predicate::AnyHasWord`] (crate::logs_pushdown), whose row
 //! result is the OR of the same phrase match over its words, so it agrees with
-//! the OR of these UDF calls row for row.
+//! the OR of these UDF calls row for row. Any other AND/OR/NOT tree of these
+//! calls on one column is pushed as one
+//! [`ravel_logseg::Predicate::HasWordTree`], whose leaves are the same phrase
+//! match, so it agrees with that tree of UDF calls row for row.
 
 use std::sync::Arc;
 
