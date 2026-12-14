@@ -1365,8 +1365,11 @@ async fn stats_signals_sum_to_totals_per_phase() {
         let total_fields = rendered_fields(&total[index]);
         // Fourteen figures per phase, the two re-fetch figures and the HEAD
         // count among them; the plan entry adds the six plan wire split
-        // fields.
-        let fields = if *phase == QueryPhase::Plan { 20 } else { 14 };
+        // fields, and the probe entry the six probe wire split fields.
+        let fields = match phase {
+            QueryPhase::Plan | QueryPhase::Probe => 20,
+            _ => 14,
+        };
         assert_eq!(
             total_fields.len(),
             fields,

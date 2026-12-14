@@ -388,6 +388,121 @@ impl PlanWireCounter {
     }
 }
 
+/// What one live RLOG GET read, for [`ProbeWireSplit`] (issue #5121).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireKind {
+    /// A read the object's footer, already parsed when the GET was charged,
+    /// places entirely outside BLOCKS: a tail section such as SKIP_IDX or
+    /// PAGE_DIR, or a coalesced run of them.
+    TailSection,
+    /// A GET of the whole object, or one range GET of the chunked whole-object
+    /// re-read a version refusal settles against the content hash.
+    WholeObject,
+    /// Every other read: a BLOCKS range, a range that shares any byte with
+    /// BLOCKS, and a read charged before the footer that locates BLOCKS was
+    /// parsed (the suffix probe and a footer chase).
+    Other,
+}
+
+/// The probe phase's RLOG wire bytes and GETs split by what they read (issue
+/// #5121), the probe counterpart of [`PlanWireSplit`]. Every figure is WIRE
+/// bytes of live store GETs a [`QueryPhase::Probe`] read issued; cache-served
+/// bytes are in none of them. Each GET lands in exactly one [`WireKind`], so
+/// the three byte figures sum to the probe-labelled RLOG wire bytes of the
+/// fetchers carrying a scope from [`PhaseAccounting::refetch_scope`], and the
+/// three GET figures to their GETs. A fetcher with no such scope records
+/// nothing here.
+///
+/// The bytes are counted on the accounting handle the read was called with,
+/// which on the SQL logs scan is the scan entry's (a data read's metadata
+/// GETs are labelled probe on the wire-byte counter but charged to the
+/// partition's scan handle), so this split describes bytes inside that
+/// entry's GET total.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeWireSplit {
+    pub tail_section_bytes: u64,
+    pub tail_section_gets: u64,
+    pub whole_object_bytes: u64,
+    pub whole_object_gets: u64,
+    pub other_bytes: u64,
+    pub other_gets: u64,
+}
+
+impl ProbeWireSplit {
+    /// Field-wise saturating sum.
+    #[must_use]
+    pub fn saturating_add(&self, other: &ProbeWireSplit) -> ProbeWireSplit {
+        ProbeWireSplit {
+            tail_section_bytes: self
+                .tail_section_bytes
+                .saturating_add(other.tail_section_bytes),
+            tail_section_gets: self
+                .tail_section_gets
+                .saturating_add(other.tail_section_gets),
+            whole_object_bytes: self
+                .whole_object_bytes
+                .saturating_add(other.whole_object_bytes),
+            whole_object_gets: self
+                .whole_object_gets
+                .saturating_add(other.whole_object_gets),
+            other_bytes: self.other_bytes.saturating_add(other.other_bytes),
+            other_gets: self.other_gets.saturating_add(other.other_gets),
+        }
+    }
+
+    /// The three byte figures summed: the probe wire bytes they split.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.tail_section_bytes
+            .saturating_add(self.whole_object_bytes)
+            .saturating_add(self.other_bytes)
+    }
+
+    /// The three GET figures summed.
+    #[must_use]
+    pub fn total_gets(&self) -> u64 {
+        self.tail_section_gets
+            .saturating_add(self.whole_object_gets)
+            .saturating_add(self.other_gets)
+    }
+}
+
+/// The running [`ProbeWireSplit`] of one [`PhaseAccounting`], shared by its
+/// clones and by every [`RefetchScope`] it hands out.
+#[derive(Debug, Default)]
+pub(crate) struct ProbeWireCounter {
+    tail_section_bytes: AtomicU64,
+    tail_section_gets: AtomicU64,
+    whole_object_bytes: AtomicU64,
+    whole_object_gets: AtomicU64,
+    other_bytes: AtomicU64,
+    other_gets: AtomicU64,
+}
+
+impl ProbeWireCounter {
+    /// Count one live probe GET of `kind` that returned `bytes` bytes.
+    pub(crate) fn record(&self, kind: WireKind, bytes: u64) {
+        let (byte_slot, get_slot) = match kind {
+            WireKind::TailSection => (&self.tail_section_bytes, &self.tail_section_gets),
+            WireKind::WholeObject => (&self.whole_object_bytes, &self.whole_object_gets),
+            WireKind::Other => (&self.other_bytes, &self.other_gets),
+        };
+        byte_slot.fetch_add(bytes, Ordering::Relaxed);
+        get_slot.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ProbeWireSplit {
+        ProbeWireSplit {
+            tail_section_bytes: self.tail_section_bytes.load(Ordering::Relaxed),
+            tail_section_gets: self.tail_section_gets.load(Ordering::Relaxed),
+            whole_object_bytes: self.whole_object_bytes.load(Ordering::Relaxed),
+            whole_object_gets: self.whole_object_gets.load(Ordering::Relaxed),
+            other_bytes: self.other_bytes.load(Ordering::Relaxed),
+            other_gets: self.other_gets.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Six independent [`QueryAccounting`] handles, one per [`QueryPhase`]
 /// (issue #796). Cheap to clone: each phase handle is itself an `Arc`-backed
 /// clone, exactly like `QueryAccounting`, so cloning the whole struct clones
@@ -426,6 +541,10 @@ pub struct PhaseAccounting {
     /// The plan phase's wire bytes split by what they read (issue #5064),
     /// shared by every clone.
     plan_wire: Arc<PlanWireCounter>,
+    /// The probe phase's RLOG wire bytes split by what they read (issue
+    /// #5121), shared by every clone and fed through the scopes
+    /// [`Self::refetch_scope`] hands out.
+    probe_wire: Arc<ProbeWireCounter>,
     /// The bytes and GETs this handle's statement fetched more than once for
     /// one object (issue #5093), shared by every clone. Fed only by a fetcher
     /// given a [`RefetchScope`] from [`Self::refetch_scope`].
@@ -473,6 +592,7 @@ impl PhaseAccounting {
             dictionary_probe: Arc::default(),
             timings: None,
             plan_wire: Arc::default(),
+            probe_wire: Arc::default(),
             refetch: Arc::default(),
         }
     }
@@ -499,9 +619,10 @@ impl PhaseAccounting {
     /// A scope that reports a fetcher's GETs to this handle's re-fetch
     /// tracker (issue #5093) as issued for `partition` and charged to
     /// `entry`, the phase whose handle ([`Self::phase`]) the caller passes on
-    /// every call through the fetcher. Hand it to
-    /// [`crate::LogSegmentFetcher::with_refetch_scope`] on the fetcher clone
-    /// that partition reads through.
+    /// every call through the fetcher. The same scope reports the fetcher's
+    /// probe-labelled GETs to this handle's [`ProbeWireSplit`] (issue #5121).
+    /// Hand it to [`crate::LogSegmentFetcher::with_refetch_scope`] on the
+    /// fetcher clone that partition reads through.
     #[must_use]
     pub fn refetch_scope(
         &self,
@@ -509,6 +630,7 @@ impl PhaseAccounting {
         partition: Option<RefetchPartition>,
     ) -> RefetchScope {
         RefetchScope::new(Arc::clone(&self.refetch), entry, partition)
+            .with_probe_wire(Arc::clone(&self.probe_wire))
     }
 
     /// This attempt's decoded-column cache counters.
@@ -608,6 +730,7 @@ impl PhaseAccounting {
             key_index: self.key_index.snapshot(),
             fetch: self.fetch.snapshot(),
             plan_wire: self.plan_wire.snapshot(),
+            probe_wire: self.probe_wire.snapshot(),
             refetch: self.refetch.snapshot(),
         }
     }
@@ -648,6 +771,10 @@ pub struct PhaseAccountingSnapshot {
     /// #5064). Not part of [`pooled`](Self::pooled): it splits bytes
     /// [`Self::plan`] already counts.
     pub plan_wire: PlanWireSplit,
+    /// The probe phase's RLOG wire bytes split by what they read (issue
+    /// #5121). Not part of [`pooled`](Self::pooled): it splits bytes a phase
+    /// handle already counts.
+    pub probe_wire: ProbeWireSplit,
     /// The bytes and GETs the statement fetched more than once for one object
     /// (issue #5093). Not part of [`pooled`](Self::pooled): every re-fetched
     /// byte is already in the GET bytes of the phase whose handle counted it.
