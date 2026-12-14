@@ -3041,6 +3041,67 @@ mod fast_path_prefetch_tests {
         )
     }
 
+    /// Issue #5093: a partition's GETs reach the statement's re-fetch
+    /// tracker. A one-partition scan executed twice reads, on its second
+    /// execution, only bytes its first execution already read, so every
+    /// byte and every GET of the second execution is a re-fetch, and none of
+    /// it is `OtherPartition`: one partition issued all of it.
+    ///
+    /// Fails against a partition fetcher without the statement's re-fetch
+    /// scope (every figure stays zero).
+    #[tokio::test]
+    async fn a_reexecuted_partition_refetches_everything_it_reads() {
+        use ravel_query::RefetchCause;
+        use ravel_types::accounting::AccountedOp;
+
+        let (store, segments) = fixture(None).await;
+        let accounting = PhaseAccounting::new();
+        let plan = exec(&store, &segments, 1, 4, accounting.clone());
+        let run = || async {
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .expect("execute")
+                .map(|b| b.expect("batch"))
+                .collect()
+                .await;
+            timestamps(&batches)
+        };
+        let first = run().await;
+        let after_first = accounting.snapshot();
+        let second = run().await;
+        assert_eq!(first, second, "the second execution reads every row again");
+        let after_second = accounting.snapshot();
+
+        let pooled = |s: &ravel_query::PhaseAccountingSnapshot| {
+            let p = s.pooled();
+            (
+                p.s3_requests(AccountedOp::Get),
+                p.s3_bytes(AccountedOp::Get),
+            )
+        };
+        let refetched = |s: &ravel_query::PhaseAccountingSnapshot| {
+            let gets: u64 = ravel_query::QueryPhase::ALL
+                .iter()
+                .map(|p| s.refetch.phase_gets(*p))
+                .sum();
+            (gets, s.refetch.total_bytes())
+        };
+        let (gets_1, bytes_1) = pooled(&after_first);
+        let (gets_2, bytes_2) = pooled(&after_second);
+        assert!(gets_2 > gets_1, "the second execution issues GETs");
+        let (refetch_gets_1, refetch_bytes_1) = refetched(&after_first);
+        let (refetch_gets_2, refetch_bytes_2) = refetched(&after_second);
+        assert_eq!(refetch_gets_2 - refetch_gets_1, gets_2 - gets_1);
+        assert_eq!(refetch_bytes_2 - refetch_bytes_1, bytes_2 - bytes_1);
+        assert_eq!(
+            after_second
+                .refetch
+                .cause_bytes(RefetchCause::OtherPartition),
+            0
+        );
+        assert_eq!(after_second.refetch.unattributed_gets, 0);
+    }
+
     /// With the first segment's GETs held, the second segment opens
     /// completely and the third is not issued: two opens, the share, are
     /// held at once. Released, the rows, the segments opened and the

@@ -217,6 +217,7 @@ pub(crate) fn add_phases(
         key_index: a.key_index.saturating_add(&b.key_index),
         fetch: a.fetch.saturating_add(&b.fetch),
         plan_wire: a.plan_wire.saturating_add(&b.plan_wire),
+        refetch: a.refetch.saturating_add(&b.refetch),
     }
 }
 

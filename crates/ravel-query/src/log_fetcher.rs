@@ -60,6 +60,7 @@ use crate::erasure::ErasurePredicate;
 use crate::fetcher::{MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, ReadCache, bound_runs, gate_not_run};
 use crate::key_index_route::{KeySet, KeySetError, LeafRangeReader, LeafReadError};
 use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, PlanWireSplit, QueryPhase};
+use crate::refetch::{RefetchScope, note_get};
 use crate::reserved_bytes::attach_reservation;
 use crate::span_fetcher::{KeyIndexPruning, key_idx_frame_decompressed_len};
 use bytes::Bytes;
@@ -1157,6 +1158,11 @@ pub struct LogSegmentFetcher {
     read_gate: Option<Arc<ReadGate>>,
     /// The process decoded-column cache (ADR-3326); `None` disables it.
     decoded_cache: Option<Arc<DecodedColumnCache>>,
+    /// The statement re-fetch tracker every live GET of this fetcher and its
+    /// `block_range` is reported to (issue #5093). `None`, the default,
+    /// tracks nothing; [`Self::with_refetch_scope`] sets it on a statement's
+    /// own clone.
+    refetch: Option<RefetchScope>,
 }
 
 impl LogSegmentFetcher {
@@ -1180,7 +1186,19 @@ impl LogSegmentFetcher {
             memory_budget,
             read_gate: None,
             decoded_cache: None,
+            refetch: None,
         }
+    }
+
+    /// This fetcher reporting every live GET it and its block-range fetcher
+    /// issue to `scope`'s statement re-fetch tracker (issue #5093). Set on the
+    /// clone one statement partition reads through; the shared fetcher it was
+    /// cloned from is unchanged. Changes no read, only what is counted.
+    #[must_use]
+    pub fn with_refetch_scope(mut self, scope: RefetchScope) -> Self {
+        self.block_range.refetch = Some(scope.clone());
+        self.refetch = Some(scope);
+        self
     }
 
     /// This fetcher's accumulating per-phase WIRE byte counter (#913): the
@@ -1679,6 +1697,14 @@ impl LogSegmentFetcher {
                 accounting.record_s3_request(AccountedOp::Get);
                 accounting.add_s3_bytes(AccountedOp::Get, len);
                 self.wire_bytes.record(phase, len);
+                note_get(
+                    self.refetch.as_ref(),
+                    key,
+                    &GetRange::Range(start, end),
+                    len,
+                    got.total_size,
+                    phase,
+                );
                 Ok::<_, LogFetchError>((got, reservation))
             }
         };
@@ -1826,11 +1852,12 @@ impl LogSegmentFetcher {
     /// order silently dropping it in favor of the replacement's own.
     #[must_use]
     pub fn with_block_range(mut self, block_range: BlockRangeFetcher) -> Self {
-        let block_range = block_range
+        let mut block_range = block_range
             .with_wire_byte_counter(self.wire_bytes.clone())
             .with_get_limiter(Arc::clone(&self.get_limiter))
             .with_memory_budget(Arc::clone(&self.memory_budget))
             .with_cache_admission(self.admission);
+        block_range.refetch = self.refetch.clone();
         self.block_range = match &self.read_gate {
             Some(gate) => block_range.with_read_gate(Arc::clone(gate)),
             None => block_range,
@@ -2166,6 +2193,7 @@ impl LogSegmentFetcher {
             }
             .instrument(fetch_span.clone())
             .await?;
+            let total_size = got.total_size;
             let bytes = attach_reservation(got.data, reservation);
             accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, bytes.len() as u64);
@@ -2173,6 +2201,14 @@ impl LogSegmentFetcher {
             // scan phase's (`ReadPhases::SCAN.blocks`).
             self.wire_bytes
                 .record(ReadPhases::SCAN.blocks, bytes.len() as u64);
+            note_get(
+                self.refetch.as_ref(),
+                key,
+                &GetRange::Full,
+                bytes.len() as u64,
+                total_size,
+                ReadPhases::SCAN.blocks,
+            );
             // This funnel issues exactly one whole-object GET per call.
             fetch_span.record("s3_requests", 1u64);
             fetch_span.record("s3_bytes", bytes.len() as u64);
@@ -4164,6 +4200,14 @@ impl LogSegmentFetcher {
             accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
+            note_get(
+                self.refetch.as_ref(),
+                key,
+                &GetRange::Full,
+                got.data.len() as u64,
+                got.total_size,
+                phase,
+            );
             fetch_span.record("s3_requests", 1u64);
             fetch_span.record("s3_bytes", got.data.len() as u64);
             return Ok(attach_reservation(got.data, reservation).into());
@@ -4190,6 +4234,14 @@ impl LogSegmentFetcher {
                     accounting.record_s3_request(AccountedOp::Get);
                     accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                     self.wire_bytes.record(phase, got.data.len() as u64);
+                    note_get(
+                        self.refetch.as_ref(),
+                        key,
+                        &GetRange::Full,
+                        got.data.len() as u64,
+                        got.total_size,
+                        phase,
+                    );
                     Ok(got.data)
                 })
                 .await
@@ -5568,6 +5620,14 @@ impl LogSegmentFetcher {
                 })?;
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
+            note_get(
+                self.refetch.as_ref(),
+                key,
+                &range,
+                got.data.len() as u64,
+                got.total_size,
+                phase,
+            );
             check_extent_len(key, got.data.len(), len)?;
             return Ok(attach_reservation(got.data, reservation));
         };
@@ -5585,6 +5645,14 @@ impl LogSegmentFetcher {
                     .await?;
                 accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                 self.wire_bytes.record(phase, got.data.len() as u64);
+                note_get(
+                    self.refetch.as_ref(),
+                    key,
+                    &range,
+                    got.data.len() as u64,
+                    got.total_size,
+                    phase,
+                );
                 if got.data.len() as u64 != len {
                     return Err(crate::fetcher::CacheFetchError::Corrupt {
                         key: key.to_string(),
@@ -6269,6 +6337,10 @@ pub struct BlockRangeFetcher {
     /// The read CPU gate the directory section decodes run on. `None`, the
     /// default, decodes inline.
     read_gate: Option<Arc<ReadGate>>,
+    /// The statement re-fetch tracker [`Self::store_get`] reports each live
+    /// GET to (issue #5093). Set by the owning
+    /// [`LogSegmentFetcher::with_refetch_scope`]; `None` tracks nothing.
+    refetch: Option<RefetchScope>,
 }
 
 impl BlockRangeFetcher {
@@ -6293,6 +6365,7 @@ impl BlockRangeFetcher {
             wire_bytes: PhaseWireByteCounter::new(),
             memory_budget: Arc::new(ravel_memory::MemoryBudget::unlimited()),
             read_gate: None,
+            refetch: None,
         }
     }
 
@@ -6826,6 +6899,14 @@ impl BlockRangeFetcher {
         accounting.record_s3_request(AccountedOp::Get);
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         self.wire_bytes.record(phase, got.data.len() as u64);
+        note_get(
+            self.refetch.as_ref(),
+            key,
+            &range,
+            got.data.len() as u64,
+            got.total_size,
+            phase,
+        );
         Ok(got)
     }
 
@@ -17983,6 +18064,32 @@ mod owned_block_plan_tests {
         fixture_over(object, Some(0), BLOCKS, None).await
     }
 
+    /// [`front_directory_order_fixture`] with `pad` zero bytes between
+    /// STREAM_DIR and FIELD_DIR, so the two front sections are apart, and a
+    /// coalescing gap of `pad`, so one front GET reads both and bridges the
+    /// pad.
+    async fn front_pair_gap_fixture(pad: usize) -> Fixture {
+        let current = fixture_with(false).await.object;
+        let mut f = footer::open(&current).expect("footer");
+        let rank = |k: u32| match k {
+            kind::STREAM_DIR => 0,
+            kind::FIELD_DIR => 1,
+            _ => 2,
+        };
+        f.sections.sort_by_key(|d| (rank(d.kind), d.offset));
+        let mut object = Vec::new();
+        for d in &mut f.sections {
+            if d.kind == kind::FIELD_DIR {
+                object.resize(object.len() + pad, 0);
+            }
+            let start = d.offset as usize;
+            d.offset = object.len() as u64;
+            object.extend_from_slice(&current[start..start + d.len as usize]);
+        }
+        footer::write_footer_and_trailer(&mut object, &f);
+        fixture_over(object, Some(pad as u64), BLOCKS, None).await
+    }
+
     async fn fixture_over(
         object: Vec<u8>,
         coalesce_gap: Option<u64>,
@@ -18238,6 +18345,126 @@ mod owned_block_plan_tests {
         .await;
         assert_eq!(front_placed(&without.0), [true, true]);
         assert_eq!(without.1.metadata_gets, 1, "one GET for the front pair");
+    }
+
+    /// A plan of an object holding STREAM_DIR and FIELD_DIR at the front with
+    /// a gap between them reads the pair in one GET that bridges the gap, and
+    /// the plan's wire split (`bridgedWireBytes`, `bridgedGetRequests` in
+    /// `stats.phases`) carries exactly the gap and that one GET, folded in
+    /// from the front read by `plan_directories_after_probe` (issue #5064).
+    /// The three byte figures still sum to the plan's GET bytes.
+    ///
+    /// Fails against the fold without its two bridged fields (bridged bytes 0
+    /// and bridged GETs 0, the pad counted as tail-section bytes).
+    #[tokio::test]
+    async fn a_front_directory_gap_is_bridged_in_the_plan_wire_split() {
+        const PAD: u64 = 64;
+        let fx = front_pair_gap_fixture(PAD as usize).await;
+        let parsed = footer::open(&fx.object).expect("footer");
+        let stream = parsed.section(kind::STREAM_DIR).expect("STREAM_DIR");
+        let field = parsed.section(kind::FIELD_DIR).expect("FIELD_DIR");
+        assert_eq!(stream.offset, 0);
+        assert_eq!(field.offset, stream.len + PAD, "the pad sits between them");
+
+        let plan_acc = QueryAccounting::new();
+        let keyed = fx
+            .fetcher
+            .plan_segment_keyed(
+                &fx.seg,
+                TENANT,
+                &LogQuery::new(i64::MIN, i64::MAX),
+                &plan_acc,
+                &QueryAccounting::new(),
+            )
+            .await
+            .expect("plan");
+        let plan = plan_acc.snapshot();
+        let split = keyed.plan_wire;
+        assert_eq!(split.bridged_bytes, PAD);
+        assert_eq!(split.bridged_gets, 1);
+        assert_eq!(
+            plan.s3_requests(AccountedOp::Get),
+            2,
+            "the suffix probe and one front GET"
+        );
+        assert_eq!(split.tail_section_gets, 2);
+        assert_eq!(split.whole_object_bytes, 0);
+        assert_eq!(split.total_bytes(), plan.s3_bytes(AccountedOp::Get));
+        assert_eq!(
+            split.tail_section_bytes,
+            plan.s3_bytes(AccountedOp::Get) - PAD
+        );
+    }
+
+    /// Issue #5093 on the ranged path: a plan of the front-gap object, then a
+    /// partition's open of one row group without the plan's directories,
+    /// through one statement's re-fetch scope. The open's suffix probe and
+    /// its front-pair GET read again exactly the bytes the plan read, so the
+    /// probe phase re-fetches the plan's GET bytes in two GETs, all of it
+    /// `OtherPhase`; the block reads re-fetch nothing.
+    #[tokio::test]
+    async fn an_open_after_its_plan_refetches_the_plans_bytes() {
+        let fx = front_pair_gap_fixture(64).await;
+        let statement = PhaseAccounting::new();
+        let fetcher = fx
+            .fetcher
+            .clone()
+            .with_refetch_scope(statement.refetch_scope(Some(0)));
+        fetcher
+            .plan_segment_keyed(
+                &fx.seg,
+                TENANT,
+                &LogQuery::new(i64::MIN, i64::MAX),
+                statement.plan(),
+                statement.key_index(),
+            )
+            .await
+            .expect("plan");
+        let owned = [4usize, 5, 6, 7];
+        fetcher
+            .block_range
+            .fetch_object_with_footer_subset(
+                &fx.seg,
+                TENANT,
+                i64::MIN,
+                i64::MAX,
+                &[],
+                &ColumnSelection::fixed_only(),
+                None,
+                ReadPhases::SCAN,
+                Some(OwnedBlocks {
+                    blocks: &owned,
+                    survivors: &EVERY_BLOCK,
+                    dirs: None,
+                }),
+                None,
+                None,
+                FilterSections::ALL,
+                statement.probe(),
+            )
+            .await
+            .expect("open");
+        let snap = statement.snapshot();
+        let plan_bytes = snap.plan.s3_bytes(AccountedOp::Get);
+        // The open's one handle counts all three of its GETs; the tracker
+        // charges each to its read phase, metadata to probe and blocks to
+        // scan.
+        assert_eq!(
+            snap.probe.s3_requests(AccountedOp::Get),
+            3,
+            "the suffix probe, the front pair and one block run"
+        );
+        let refetch = snap.refetch;
+        assert_eq!(refetch.phase_bytes(QueryPhase::Probe), plan_bytes);
+        assert_eq!(refetch.phase_gets(QueryPhase::Probe), 2);
+        assert_eq!(refetch.phase_bytes(QueryPhase::Scan), 0);
+        assert_eq!(refetch.phase_bytes(QueryPhase::Plan), 0);
+        assert_eq!(
+            refetch.cause_bytes(crate::RefetchCause::OtherPhase),
+            plan_bytes
+        );
+        assert_eq!(refetch.total_bytes(), plan_bytes);
+        assert_eq!(refetch.unattributed_gets, 0);
     }
 
     /// A stream-attribute filter resolves against the carried STREAM_DIR: on an
@@ -20291,5 +20518,168 @@ mod tests {
         assert_eq!(answer, Some(KeyProbe::Present(blocks_of(&present))));
         assert_eq!(blocks_of(&present), (0..13).collect::<Vec<u32>>());
         assert_eq!(gets, 2, "the prefix and one read of the bucket area");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod refetch_whole_object_tests {
+    //! Issue #5093 on the whole-object path: a statement's re-fetch figures
+    //! for objects at or below the whole-object bound, with and without a read
+    //! cache, through the public plan and scan entry points.
+
+    use super::*;
+    use ravel_catalog::SegmentLevel;
+    use ravel_logseg::writer::ObjectIdentity;
+    use ravel_logseg::{RlogWriter, stream_attrs_bytes};
+    use ravel_object_store::PutOptions;
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_types::logstream::log_stream_id;
+    use uuid::Uuid;
+
+    use crate::{PhaseAccountingSnapshot, RefetchCause};
+
+    const TENANT: TenantHash = TenantHash([5u8; 16]);
+    const PLANNED: &str = "t/planned.rlog";
+    const SHARED: &str = "t/shared.rlog";
+
+    fn object() -> Vec<u8> {
+        let identity = ObjectIdentity {
+            tenant_hash: [5u8; 16],
+            shard: 0,
+            writer_id: [4u8; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+        };
+        let resource = vec![("service.name".to_string(), AttrValue::Str("svc".into()))];
+        let mut w = RlogWriter::new(RlogConfig::default(), identity);
+        w.push(LogRecord {
+            stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
+            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            ts_ns: 0,
+            observed_ts_ns: 0,
+            severity_num: 9,
+            severity_text: "INFO".into(),
+            body: "hello world".into(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        })
+        .expect("push");
+        w.finish().expect("finish")
+    }
+
+    fn seg_ref(key: &str, content_hash: u8, size: u64) -> SegmentRef {
+        SegmentRef {
+            data_object_key: key.to_string(),
+            object_size: size,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+            ingest_hour_bucket: 0,
+            sample_count: 1,
+            series_count: 0,
+            shard: 0,
+            content_hash: [content_hash; 32],
+            writer_id: Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: u32::from(footer::VERSION),
+            declared_column_stats: Default::default(),
+        }
+    }
+
+    /// Runs the fixed read sequence over two objects and returns the
+    /// statement's figures and the object size. `PLANNED` is planned and then
+    /// scanned on partition 0; `SHARED` is scanned on partition 0, then
+    /// partition 1, then partition 0 again.
+    async fn run(cached: bool) -> (PhaseAccountingSnapshot, u64) {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        assert!(
+            size < DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD,
+            "whole-object path"
+        );
+        let store = Arc::new(MemoryStore::new());
+        for key in [PLANNED, SHARED] {
+            store
+                .put(key, Bytes::from(bytes.clone()), PutOptions::default())
+                .await
+                .expect("put");
+        }
+        let mut fetcher = LogSegmentFetcher::new(store);
+        if cached {
+            fetcher = fetcher.with_cache(Arc::new(ravel_cache::Cache::new(
+                ravel_cache::CacheLimits::new(16 * 1024 * 1024, 100, 16 * 1024 * 1024),
+            )));
+        }
+        let statement = PhaseAccounting::new();
+        let p0 = fetcher
+            .clone()
+            .with_refetch_scope(statement.refetch_scope(Some(0)));
+        let p1 = fetcher
+            .clone()
+            .with_refetch_scope(statement.refetch_scope(Some(1)));
+        let query = LogQuery::new(i64::MIN, i64::MAX);
+        let all = ColumnSelection::all();
+        let planned = seg_ref(PLANNED, 1, size);
+        let shared = seg_ref(SHARED, 2, size);
+
+        p0.plan_segment(&planned, TENANT, &query, statement.plan())
+            .await
+            .expect("plan");
+        for (fetcher, seg) in [
+            (&p0, &planned),
+            (&p0, &shared),
+            (&p1, &shared),
+            (&p0, &shared),
+        ] {
+            fetcher
+                .scan_whole_accounted_with_tenant(seg, TENANT, &query, &all, statement.scan())
+                .await
+                .expect("scan")
+                .expect("relevant");
+        }
+        (statement.snapshot(), size)
+    }
+
+    /// Uncached, every read after an object's first is a full re-fetch: the
+    /// planned object's scan re-reads the plan's bytes (`OtherPhase`), and
+    /// the shared object's second and third scans are `OtherPartition` and
+    /// `SamePartition`, each compared with partition 0's first read. All of
+    /// it is charged to the scan phase, in three GETs.
+    ///
+    /// Fails against a tracker that compares each GET only with the previous
+    /// GET of the key: the third scan of the shared object would be compared
+    /// with partition 1's read and reported `OtherPartition`.
+    #[tokio::test]
+    async fn uncached_reads_report_each_cause_exactly() {
+        let (snap, size) = run(false).await;
+        let refetch = snap.refetch;
+        assert_eq!(snap.scan.s3_requests(AccountedOp::Get), 4);
+        assert_eq!(refetch.phase_bytes(QueryPhase::Scan), 3 * size);
+        assert_eq!(refetch.phase_gets(QueryPhase::Scan), 3);
+        assert_eq!(refetch.phase_bytes(QueryPhase::Plan), 0);
+        assert_eq!(
+            RefetchCause::ALL.map(|c| refetch.cause_bytes(c)),
+            [size, size, size]
+        );
+        assert_eq!(refetch.unattributed_gets, 0);
+    }
+
+    /// With a read cache every read after an object's first is a cache hit,
+    /// which issues no GET, so nothing is a re-fetch.
+    ///
+    /// Fails against a tracker fed cache hits as re-fetches (it would report
+    /// the same figures as the uncached run).
+    #[tokio::test]
+    async fn cache_hits_are_not_refetches() {
+        let (snap, _) = run(true).await;
+        assert_eq!(snap.plan.s3_requests(AccountedOp::Get), 1);
+        assert_eq!(snap.scan.s3_requests(AccountedOp::Get), 1);
+        assert_eq!(snap.scan.cache_hits, 3, "the cache served the re-reads");
+        assert_eq!(snap.refetch, crate::RefetchCounts::default());
     }
 }
