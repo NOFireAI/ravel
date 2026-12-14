@@ -1078,7 +1078,9 @@ pub struct RequestCheck {
     pub requested_unix_ns: Option<i64>,
     pub completed_unix_ns: Option<i64>,
     pub deferral_cause: Option<String>,
-    /// Buckets the completion's dropped counts name.
+    /// Buckets the completion's dropped counts name. Zero makes the served-set
+    /// and HEAD checks unknown: nothing then says where the request's
+    /// rewrites are.
     pub completion_buckets: usize,
     /// The request's event window, when the `.dreq` is present and has one.
     pub window_start_ns: Option<i64>,
@@ -1454,6 +1456,10 @@ struct Superseded {
     /// Buckets whose superseded set could not be enumerated in full, with the
     /// reason. HEAD entries in them that the walk cannot clear are unknown.
     incomplete: BTreeMap<(u32, u32), String>,
+    /// Set when the completion names no bucket: then nothing says where the
+    /// request's rewrites are, and an empty `objects` is no evidence that
+    /// they superseded nothing.
+    unenumerable: bool,
     could_not_read: Vec<Finding>,
 }
 
@@ -1520,10 +1526,15 @@ impl Superseded {
     }
 }
 
+/// Why every check that relies on the superseded set, or on finding the
+/// request's rewrites, reads unknown when the completion names no bucket.
+pub const NO_COMPLETION_BUCKET_REASON: &str =
+    "the completion names no bucket, so what its rewrites superseded cannot be enumerated";
+
 /// List each bucket the completion names, find the rewrite records there that
 /// applied `request_id`, and collect what each superseded: its own inputs and,
 /// down its `superseded_record_key` chain, every older record's parts and
-/// inputs.
+/// inputs. A completion that names no bucket leaves the set unenumerable.
 async fn gather_superseded(
     store: &dyn ObjectStoreBackend,
     cache: &mut RecordCache,
@@ -1538,6 +1549,7 @@ async fn gather_superseded(
         .iter()
         .map(|d| (d.shard, d.ingest_hour_bucket))
         .collect();
+    out.unenumerable = buckets.is_empty();
     for (shard, hour) in buckets {
         let prefix = match keys::commit_shard_hour_prefix(tenant_hash, signal, shard, hour) {
             Ok(prefix) => prefix,
@@ -2047,6 +2059,16 @@ async fn verify_served_set(
                 )
                 .await
                 {
+                    ChainAnswer::Applied if superseded.unenumerable => {
+                        check.findings.unknown.push(Finding::keyed(
+                            segment.data_object_key.clone(),
+                            format!(
+                                "an output of a rewrite chain that applied the request, but \
+                                 {NO_COMPLETION_BUCKET_REASON}, so whether a later rewrite that \
+                                 applied the request superseded it is unknown"
+                            ),
+                        ));
+                    }
                     ChainAnswer::Applied => check.rewritten += 1,
                     ChainAnswer::NotApplied(reason) | ChainAnswer::Unknown(reason) => {
                         check.findings.unknown.push(Finding::keyed(
@@ -2073,6 +2095,15 @@ async fn verify_served_set(
                 ));
             }
         }
+    }
+    // Every served object is first checked against the superseded set; with
+    // no bucket named that set is empty for want of evidence, not by proof.
+    if superseded.unenumerable && check.objects_checked > 0 {
+        check.findings.unknown.push(Finding::unkeyed(format!(
+            "{} served object(s) could not be checked against what the request's rewrites \
+             superseded: {NO_COMPLETION_BUCKET_REASON}",
+            check.objects_checked
+        )));
     }
     check.verdict = check.findings.verdict();
     check
@@ -2136,6 +2167,12 @@ async fn verify_head(
         superseded_objects: superseded.objects.len() as u64,
         findings: Findings::default(),
     };
+    if superseded.unenumerable {
+        check
+            .findings
+            .unknown
+            .push(Finding::unkeyed(NO_COMPLETION_BUCKET_REASON));
+    }
     let head_key = crate::catalog::head_key(tenant_hash, signal);
     let head = match store.get(&head_key, GetRange::Full).await {
         Ok(got) => match ravel_catalog::decode_head(got.data.as_ref()) {
@@ -2165,9 +2202,10 @@ async fn verify_head(
             }
         },
         Err(StoreError::NotFound) => {
-            // No HEAD names nothing, whatever the gather could not enumerate.
+            // No HEAD names nothing, whatever a named bucket's gather could
+            // not enumerate; with no bucket named, the check stays unknown.
             check.head_present = Some(false);
-            check.verdict = Verdict::Verified;
+            check.verdict = check.findings.verdict();
             return (check, shards);
         }
         Err(err) => {
