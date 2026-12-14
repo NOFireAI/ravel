@@ -5066,8 +5066,14 @@ mod verify_tests {
         assert_eq!(overall_verdict(CouldNotRead, NotRun, NotRun), CouldNotRead);
         assert_eq!(overall_verdict(CouldNotRead, Failed, Verified), Failed);
         assert_eq!(overall_verdict(CouldNotRead, Verified, Failed), Failed);
-        assert_eq!(overall_verdict(CouldNotRead, Verified, Verified), CouldNotRead);
-        assert_eq!(overall_verdict(CouldNotRead, Unknown, Verified), CouldNotRead);
+        assert_eq!(
+            overall_verdict(CouldNotRead, Verified, Verified),
+            CouldNotRead
+        );
+        assert_eq!(
+            overall_verdict(CouldNotRead, Unknown, Verified),
+            CouldNotRead
+        );
         assert_eq!(overall_verdict(Pending, Failed, Failed), Pending);
         assert_eq!(overall_verdict(Verified, Verified, Verified), Verified);
     }
