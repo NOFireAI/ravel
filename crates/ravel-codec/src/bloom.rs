@@ -171,9 +171,10 @@ fn probe_bits(h: &KeyHash, k: u8, block_count: u64) -> impl Iterator<Item = u64>
 type Triple = (u64, u64, u64);
 
 /// The most heap a builder's staged set keeps from one block to the next
-/// ([`BloomBuilder::finish_exact_reset`]): 16 MiB of arena, slot table and
-/// triples, counted by capacity.
-pub const OBJECT_STAGING_MAX_BYTES: usize = 16 << 20;
+/// ([`BloomBuilder::finish_exact_reset`]): 4 MiB of arena, slot table and
+/// triples, counted by capacity. Past a few MiB the set no longer fits the
+/// CPU caches and a probe for a new key costs about what its BLAKE3 does.
+pub const OBJECT_STAGING_MAX_BYTES: usize = 4 << 20;
 
 /// The number of distinct triples in `triples`, which it reorders.
 ///
@@ -572,8 +573,7 @@ impl StagedKeys {
             }
             staged.block = self.block;
         } else {
-            self.overflow_bytes +=
-                key.len() + std::mem::size_of::<(Box<[u8]>, OverflowKey)>();
+            self.overflow_bytes += key.len() + std::mem::size_of::<(Box<[u8]>, OverflowKey)>();
             self.overflow.insert(
                 key.into_boxed_slice(),
                 OverflowKey {
@@ -1130,7 +1130,11 @@ mod tests {
                 110,
                 "block {block} stages its own distinct keys"
             );
-            assert_eq!(reused.finish_exact_reset(), per_block[block], "block {block}");
+            assert_eq!(
+                reused.finish_exact_reset(),
+                per_block[block],
+                "block {block}"
+            );
             assert_eq!(
                 hash_calls::count(),
                 100 + 10 * (block as u64 + 1),
@@ -2368,7 +2372,11 @@ mod staged_keys_tests {
         assert_eq!(staged.hash_new(7, 0), 1, "only the new key is hashed");
         assert_eq!(
             staged.triples,
-            vec![triple(1, b"alpha"), triple(1, b"omega"), triple(2, b"omega")]
+            vec![
+                triple(1, b"alpha"),
+                triple(1, b"omega"),
+                triple(2, b"omega")
+            ]
         );
         let mut block = Vec::new();
         staged.block_triples(&mut block);
@@ -2388,7 +2396,7 @@ mod staged_keys_tests {
     /// are the same either way.
     #[test]
     fn the_staged_set_is_freed_above_the_retain_limit() {
-        assert_eq!(OBJECT_STAGING_MAX_BYTES, 16 * 1024 * 1024);
+        assert_eq!(OBJECT_STAGING_MAX_BYTES, 4 * 1024 * 1024);
         let mut probe = BloomBuilder::new(3);
         assert_eq!(probe.retain_limit, OBJECT_STAGING_MAX_BYTES);
         stage_numbered(&mut probe, 0..1_000);
@@ -2396,10 +2404,7 @@ mod staged_keys_tests {
         assert_eq!(probe.staged.keys, 1_000, "kept under the default limit");
         // 1,000 keys: the arena, 2,048 slots and 1,000 triples.
         let held = probe.staged.retained_bytes();
-        assert_eq!(
-            held,
-            probe.staged.bytes.capacity() + 2_048 * 8 + 1_000 * 24
-        );
+        assert_eq!(held, probe.staged.bytes.capacity() + 2_048 * 8 + 1_000 * 24);
         assert_eq!(probe.staged.bytes.len(), 1_000 * (13 + 8));
 
         for (limit, kept) in [(held, true), (held - 1, false)] {
