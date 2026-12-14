@@ -2207,8 +2207,9 @@ fn io_figures(outcome: &crate::executor::SqlOutcome, phase: ravel_query::QueryPh
 /// `stats.ioShape` counts the failed GET in the phase that issued it and the
 /// whole discarded attempt in the retried figures, while the rows are the
 /// ones a fault-free run returns. Fails against counting the retry only in
-/// the retried figure (the probe phase reads one GET, not two) and against
-/// counting it only in its phase (the retried figures read 0).
+/// the retried figure (the plan phase, where the metrics data GET is charged,
+/// reads one GET, not two) and against counting it only in its phase (the
+/// retried figures read 0).
 #[tokio::test]
 async fn io_report_counts_a_retried_get_in_its_phase_and_as_retried() {
     let tenant = TenantId::new("io-report-retry".to_string());
@@ -2334,7 +2335,7 @@ async fn io_report_counts_list_pages_at_page_size_two() {
     // The commit-rate budget from the five records the resolve listed:
     // 5 x 9 x 3/2 + 5,000 = 5,067, under the configured cadence budget.
     let requests = outcome.io_report.budgets.requests;
-    assert_eq!(requests.commit_records, 5);
+    assert_eq!(requests.unfolded_segments, 5);
     assert_eq!(requests.requests_per_commit, 9);
     assert_eq!(requests.commit_rate, 5_067);
     assert_eq!(

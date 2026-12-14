@@ -5328,7 +5328,7 @@ async fn io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged() {
         serde_json::json!({
             "cadence": 1_527_800,
             "commitRate": 4,
-            "commitRecords": 1,
+            "unfoldedSegments": 1,
             "requestsPerCommit": 4,
             "tighter": "commitRate",
         }),
