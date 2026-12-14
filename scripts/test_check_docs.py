@@ -502,6 +502,98 @@ class TestFeature(RepoCase):
                 "crates/foo/Cargo.toml": self._cargo(["sql"]),
             })
 
+    def test_missing_published_image_cell_fires(self):
+        matrix = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| SQL | sql |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f = self.findings({
+            "README.md": matrix,
+            "crates/foo/Cargo.toml": self._cargo(["sql"]),
+            "Dockerfile": self._dockerfile(["sql"]),
+        })
+        self.assertEqual(len(self.rules(f, "FEATURE")), 1)
+        self.assertIn("missing 'In published image' cell", self.rules(f, "FEATURE")[0].key)
+
+    def test_implied_feature_closure_honored(self):
+        server_toml = (
+            "[package]\nname = \"ravel-server\"\n\n"
+            "[features]\n"
+            "# Comment mentioning [dev-dependencies] should not end section\n"
+            "sql = [\"dep:ravel-sql\"]\n"
+            "flight-sql = [\"sql\", \"dep:arrow-flight\"]\n"
+            "mcp = [\n"
+            "    \"flight-sql\",\n"
+            "    \"dep:ravel-mcp\",\n"
+            "]\n"
+            "esql = [\"sql\", \"dep:ravel-esql\"]\n"
+        )
+        matrix_yes = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| SQL | sql | yes |\n"
+            "| MCP | mcp | yes |\n"
+            "| ES&vert;QL | esql | no |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f = self.findings({
+            "README.md": matrix_yes,
+            "services/ravel-server/Cargo.toml": server_toml,
+            "Dockerfile": self._dockerfile(["mcp"]),
+        })
+        self.assertEqual(self.rules(f, "FEATURE"), [])
+
+        matrix_no = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| SQL | sql | no |\n"
+            "| MCP | mcp | yes |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        f_bad = self.findings({
+            "README.md": matrix_no,
+            "services/ravel-server/Cargo.toml": server_toml,
+            "Dockerfile": self._dockerfile(["mcp"]),
+        })
+        self.assertEqual(len(self.rules(f_bad, "FEATURE")), 1)
+        self.assertIn("sql", self.rules(f_bad, "FEATURE")[0].key)
+
+    def test_crate_qualified_and_flag_variants_parsed(self):
+        variants = [
+            "RUN cargo build --package ravel-server -F ravel-server/sql,otap\n",
+            "RUN cargo build -p=ravel-server --features=ravel-server/sql,otap\n",
+            "RUN cargo build --package=ravel-server -F=ravel-server/sql,otap\n",
+            (
+                "RUN cargo build -p ravel-cli --features cli-only \\\n"
+                "    && cargo build --package ravel-server --features=\"sql otap\"\n"
+            ),
+        ]
+        matrix = (
+            "# Ravel\n\n"
+            "<!-- BEGIN SUPPORT MATRIX -->\n"
+            "| Capability | Feature gate | In published image |\n"
+            "|---|---|---|\n"
+            "| SQL | sql | yes |\n"
+            "| OTAP | otap | yes |\n"
+            "| CLI | cli-only | no |\n"
+            "<!-- END SUPPORT MATRIX -->\n"
+        )
+        for dockerfile in variants:
+            f = self.findings({
+                "README.md": matrix,
+                "crates/foo/Cargo.toml": self._cargo(["sql", "otap", "cli-only"]),
+                "Dockerfile": dockerfile,
+            })
+            self.assertEqual(self.rules(f, "FEATURE"), [], msg=dockerfile)
+
 
 # --------------------------------------------------------------------------
 # Baseline behaviour.
