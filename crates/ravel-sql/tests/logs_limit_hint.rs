@@ -1,8 +1,9 @@
 //! A `LIKE` scan under a `LIMIT` with no `ORDER BY` skips the whole-segment
 //! fast path's serve-if-fits verdict (ADR-3326, serve-if-fits amendment).
 //!
-//! A `LIKE` is never exact, so a `FilterExec` always sits above its scan and
-//! DataFusion's limit pushdown installs the fetch there, not on the scan. The
+//! A `LIKE` on an attribute column is never exact (a body `LIKE` is, pushed as
+//! a `BodyMatch` arm), so a `FilterExec` sits above its scan and DataFusion's
+//! limit pushdown installs the fetch there, not on the scan. The
 //! `LogsLimitHint` rule copies that fetch onto the scan as a limit hint, which
 //! never truncates, and a scan carrying one with no confirmed TopK starts its
 //! opens without awaiting the verdict's directory reads. Every fixture here
