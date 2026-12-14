@@ -316,6 +316,9 @@ RC=0
 RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
   RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
   "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+# start returns once the stub answers SELECT 1, which can be before the
+# launched fake server has written its argv: wait for the file, bounded.
+for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
 check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
 check "start: passes --cache-admit tail, a non-zero --cache-max-bytes and --decoded-cache-max-bytes 0" \
   tail_cache_argv "$TMP/argv-start"
