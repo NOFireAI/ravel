@@ -726,6 +726,41 @@ async fn metrics_render_the_all_inputs_late_bucket_counter_per_signal() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// Issue #3853: both compaction backlog gauges reach a maintain process's
+/// scrape, each with one HELP and one gauge TYPE line and one
+/// `{mode="maintain",signal}` sample per maintained signal. The store is
+/// empty, so every sample reads 0.
+#[tokio::test]
+async fn metrics_render_the_compaction_backlog_gauges_per_signal() {
+    let running = start_test_server(Mode::Maintain, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    for family in [
+        "ravel_maintain_compaction_backlog_buckets",
+        "ravel_maintain_compaction_backlog_oldest_age_seconds",
+    ] {
+        assert_eq!(
+            body.matches(&format!("# HELP {family} ")).count(),
+            1,
+            "{family} HELP once:\n{body}"
+        );
+        assert_eq!(
+            body.matches(&format!("# TYPE {family} gauge\n")).count(),
+            1,
+            "{family} TYPE once:\n{body}"
+        );
+        for label in ["metrics", "logs", "spans"] {
+            let series = format!("{family}{{mode=\"maintain\",signal=\"{label}\"}} 0\n");
+            assert_eq!(body.matches(&series).count(), 1, "{series}:\n{body}");
+        }
+        assert_eq!(
+            body.matches(&format!("\n{family}{{")).count(),
+            3,
+            "{family} renders one series per maintained signal:\n{body}"
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// The held catalog object gauge's HELP line says which legal holds pause an
 /// erasure: a hold scoped to catalog keys only pauses neither the rewrite, the
 /// refold nor the request's `.done`, and a hold that also covers the bucket's

@@ -20,6 +20,8 @@ use crate::compact::{ClaimedCompaction, CompactionOutcome, compact_bucket};
 use crate::config::{CompactorConfig, NS_PER_HOUR, RetentionConfig};
 use crate::erasure_rewrite::ErasureFirstSights;
 use crate::error::{MaintainError, Result};
+use crate::late_commit::plannable_from_ns;
+use crate::publish::PublishOutcome;
 use crate::reachability::MarkerStats;
 use crate::retention::{
     ObservedExpiry, RetentionOutcome, RewriteBound, RewriteBoundRead, SnapshotBlock,
@@ -387,6 +389,88 @@ pub struct MaintainReport {
     /// tombstones, one per delete the store accepted. [`Self::retired`] counts
     /// buckets, not objects.
     pub retention_objects_deleted: usize,
+    /// Buckets this pass left waiting for a compaction this build can run:
+    /// live under retention, past the instant a pass may plan them
+    /// ([`crate::late_commit::plannable_from_ns`]) and without a compaction
+    /// record of this pass. Counted from the pass's own outcomes, with no store
+    /// request of its own. It is the figure
+    /// `ravel_maintain_compaction_backlog_buckets` sums (issue #3853).
+    ///
+    /// Counted, each bucket once:
+    /// - a run that ended [`crate::publish::PublishOutcome::Abandoned`]: one
+    ///   admission deferred, one past `max_compaction_lifetime`, or one whose
+    ///   record set changed under it. [`Self::compacted`] counts these too;
+    /// - a bucket under [`Self::claim_skipped`] or [`Self::claim_cancelled`]:
+    ///   another attempt holds its claim, or the claim object is unreadable,
+    ///   and this process has seen no compaction record for it. One skipped
+    ///   on a claim hold is not read, so it stays counted until the hold ends
+    ///   even if the holder published;
+    /// - an hour the pass did not read because admission deferred an earlier
+    ///   hour of the shard, when the pass's clock at its end is at or past the
+    ///   hour's plannable instant and the [`MaintainMemo`] holds no terminal
+    ///   state for it. Its state was not read, so this can count a bucket a
+    ///   read would have classified otherwise.
+    ///
+    /// Not counted: a bucket under [`Self::not_sealed`], one compacted this
+    /// pass (published or converged), one under [`Self::already_done`],
+    /// [`Self::held_out_of_window`], [`Self::held_unknown_section`],
+    /// [`Self::geometry_unsupported`], [`Self::held_reader_bound`],
+    /// [`Self::skipped_terminal`] or [`Self::retired`], and one a format-floor
+    /// or `sys/compat` refusal left alone.
+    pub compaction_backlog_buckets: usize,
+    /// How long the oldest bucket under [`Self::compaction_backlog_buckets`]
+    /// has been plannable, in nanoseconds: the pass's clock, read once when
+    /// its bucket loop ends, minus that bucket's
+    /// [`crate::late_commit::plannable_from_ns`], floored at 0. `0` when the
+    /// backlog is empty. It is the figure
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds` renders.
+    pub compaction_backlog_oldest_age_ns: i64,
+}
+
+/// The buckets one maintain pass left waiting for compaction, as the instants
+/// they became plannable ([`crate::late_commit::plannable_from_ns`]).
+#[derive(Debug, Default)]
+struct CompactionBacklog {
+    /// Buckets the pass evaluated and left waiting.
+    evaluated: Vec<i64>,
+    /// Hours the pass did not read behind a deferred one; each waits only if
+    /// the pass's closing clock has reached its instant.
+    unread: Vec<i64>,
+}
+
+impl CompactionBacklog {
+    /// The backlog's bucket count and the age of its oldest bucket at
+    /// `end_ns`, `(0, 0)` when nothing waits.
+    fn close(self, end_ns: i64) -> (usize, i64) {
+        let unread = self.unread.into_iter().filter(|at| *at <= end_ns);
+        let (count, oldest) = self
+            .evaluated
+            .into_iter()
+            .chain(unread)
+            .fold((0usize, None::<i64>), |(count, oldest), at| {
+                (count + 1, Some(oldest.map_or(at, |o| o.min(at))))
+            });
+        let age_ns = oldest.map_or(0, |at| end_ns.saturating_sub(at).max(0));
+        (count, age_ns)
+    }
+}
+
+/// Whether a bucket retention left live is waiting for a compaction this
+/// build can run: its run abandoned without publishing, or another attempt
+/// holds or took its claim. A bucket the memo holds as refused is not.
+fn awaits_compaction(
+    compaction: &Option<ClaimedCompaction>,
+    claim_deferred: bool,
+    geometry_refused: bool,
+) -> bool {
+    match compaction {
+        Some(ClaimedCompaction::Ran(CompactionOutcome::Compacted { publish, .. })) => {
+            *publish == PublishOutcome::Abandoned
+        }
+        Some(ClaimedCompaction::SkippedClaimed(_) | ClaimedCompaction::Cancelled { .. }) => true,
+        Some(ClaimedCompaction::Ran(_)) => false,
+        None => claim_deferred && !geometry_refused,
+    }
 }
 
 /// The claim hold a skipped bucket earns, as the injected clock reads it: the
@@ -2206,6 +2290,7 @@ pub async fn scan_and_maintain_with_memo(
     let mut reach = SnapshotReachability::new().with_read_gate(config.read_gate.clone());
 
     let mut report = MaintainReport::default();
+    let mut backlog = CompactionBacklog::default();
     let mut shard_deferred = false;
     for hour in hours {
         let key: BucketKey = (tenant_hash, signal, shard, hour);
@@ -2244,11 +2329,17 @@ pub async fn scan_and_maintain_with_memo(
         // Admission deferred an earlier hour's unit in this pass (issue
         // #4927): this hour is neither listed nor read, for retention or
         // compaction, and a later pass tries the deferred hour first.
+        let bucket = Bucket::new(tenant_hash, signal, shard, hour);
         if shard_deferred {
+            if memo
+                .terminal_state(tenant_hash, signal, shard, hour)
+                .is_none()
+            {
+                backlog.unread.push(plannable_from_ns(&bucket, config));
+            }
             continue;
         }
 
-        let bucket = Bucket::new(tenant_hash, signal, shard, hour);
         // A memoised exact expiry supersedes any tombstone bound, so the
         // rewrite-record GETs that sharpen that bound are skipped, and so are
         // they once an earlier pass has read their answer.
@@ -2425,6 +2516,9 @@ pub async fn scan_and_maintain_with_memo(
             retention_outcome,
             RetentionOutcome::NoPolicy | RetentionOutcome::NotSealed | RetentionOutcome::NotExpired
         );
+        if retention_left_live && awaits_compaction(&compaction, claim_deferred, geometry_refused) {
+            backlog.evaluated.push(plannable_from_ns(&bucket, config));
+        }
 
         // Update the memo from this fresh, authoritative evaluation: remember a
         // newly terminal bucket, and forget one that transitioned away from a
@@ -2473,6 +2567,10 @@ pub async fn scan_and_maintain_with_memo(
             None => memo.forget(&key),
         }
     }
+    (
+        report.compaction_backlog_buckets,
+        report.compaction_backlog_oldest_age_ns,
+    ) = backlog.close(clock.now_ns());
 
     // The orphan-marker rule (ADR-1133 decision 6) runs on a pass that gated a
     // candidate, reusing that pass's marker LIST.
