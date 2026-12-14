@@ -23,8 +23,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -35,8 +36,12 @@ use ravel_commit::{keys, publish, record};
 use ravel_logseg::footer::{self, kind};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+use ravel_object_store::get_latency::{GetPhase, current_phase};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use ravel_object_store::{
+    Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
+    ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
+};
 use ravel_query::http::StaticBearerTokenResolver;
 use ravel_server::Cli;
 use ravel_server::config::HostProfile;
@@ -126,8 +131,87 @@ fn log_record(n: usize, b: usize, i: usize, words: usize) -> LogRecord {
     }
 }
 
-/// One published object: its size and BLOCKS extent.
+/// One store GET: the key, the absolute `[start, end)` it returned, and the
+/// latency phase the fetcher issued it under.
+#[derive(Clone, Debug)]
+struct Get {
+    key: String,
+    start: u64,
+    end: u64,
+    phase: GetPhase,
+}
+
+/// A store that records every successful GET, delegating everything to
+/// `inner`.
+#[derive(Clone)]
+struct RecordingStore {
+    inner: Arc<MemoryStore>,
+    gets: Arc<Mutex<Vec<Get>>>,
+}
+
+impl RecordingStore {
+    /// The GETs recorded so far, leaving the log empty.
+    fn take(&self) -> Vec<Get> {
+        std::mem::take(&mut *self.gets.lock().expect("lock"))
+    }
+}
+
+#[async_trait]
+impl ObjectStoreBackend for RecordingStore {
+    async fn put(&self, k: &str, d: bytes::Bytes, o: PutOptions) -> Result<PutOutcome, StoreError> {
+        self.inner.put(k, d, o).await
+    }
+    async fn get(&self, k: &str, r: GetRange) -> Result<GetOutcome, StoreError> {
+        let phase = current_phase();
+        let got = self.inner.get(k, r).await?;
+        let len = got.data.len() as u64;
+        let start = match r {
+            GetRange::Full => 0,
+            GetRange::Range(start, _) => start,
+            GetRange::Suffix(_) => got.total_size - len,
+        };
+        self.gets.lock().expect("lock").push(Get {
+            key: k.to_string(),
+            start,
+            end: start + len,
+            phase,
+        });
+        Ok(got)
+    }
+    async fn put_multipart<'a>(
+        &'a self,
+        k: &str,
+    ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+        self.inner.put_multipart(k).await
+    }
+    async fn head(&self, k: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(k).await
+    }
+    async fn list(&self, p: &str, t: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(p, t).await
+    }
+    async fn list_after(
+        &self,
+        p: &str,
+        start_after: Option<&str>,
+        t: Option<PageToken>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_after(p, start_after, t).await
+    }
+    async fn list_delimited(&self, p: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(p).await
+    }
+    async fn delete(&self, k: &str) -> Result<(), StoreError> {
+        self.inner.delete(k).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// One published object: its data key, size and BLOCKS extent.
 struct Published {
+    key: String,
     size: u64,
     blocks: (u64, u64),
 }
@@ -181,10 +265,7 @@ async fn publish_object(
     let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
     let parsed = footer::open(&bytes).expect("footer");
     let blocks = parsed.section(kind::BLOCKS).expect("BLOCKS section");
-    let published = Published {
-        size: bytes.len() as u64,
-        blocks: (blocks.offset, blocks.offset + blocks.len),
-    };
+    let blocks = (blocks.offset, blocks.offset + blocks.len);
 
     let rec = record::build(NewCommitRecord {
         tenant_hash,
@@ -207,6 +288,11 @@ async fn publish_object(
     })
     .expect("valid log commit record");
     let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+    let published = Published {
+        key: data_key.clone(),
+        size: bytes.len() as u64,
+        blocks,
+    };
     store
         .put(&data_key, bytes::Bytes::from(bytes), PutOptions::default())
         .await
@@ -225,7 +311,22 @@ async fn server(
     cache_dir: &Path,
     words: &[usize],
 ) -> (Router, BTreeMap<[u8; 32], Published>) {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let (app, objects, _) = recording_server(flags, cache_dir, words).await;
+    (app, objects)
+}
+
+/// [`server`] over a [`RecordingStore`], returned so a test can read every GET
+/// the statements issue.
+async fn recording_server(
+    flags: &[&str],
+    cache_dir: &Path,
+    words: &[usize],
+) -> (Router, BTreeMap<[u8; 32], Published>, RecordingStore) {
+    let recording = RecordingStore {
+        inner: Arc::new(MemoryStore::new()),
+        gets: Arc::default(),
+    };
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(recording.clone());
     let tenant = TenantId::new("acme");
     let mut objects = BTreeMap::new();
     for (n, &words) in words.iter().enumerate() {
@@ -304,7 +405,8 @@ async fn server(
     )
     .expect("sql state");
     sql_state.clock = Arc::new(FixedClock);
-    (ravel_server::sql::router(sql_state), objects)
+    recording.take();
+    (ravel_server::sql::router(sql_state), objects, recording)
 }
 
 async fn post_sql(app: &Router, query: &str) -> Value {
@@ -570,5 +672,94 @@ async fn cache_admit_all_serves_blocks_on_the_repeat() {
         phase(&second, "plan", "wholeObjectWireBytes"),
         0,
         "{second}"
+    );
+}
+
+/// Issue #5121 under `tail`, on objects whose tail sections are shorter than
+/// the probe window: the plan's suffix probe reaches into BLOCKS and is not
+/// admitted, the objects past the plan's carry cap re-read tail sections
+/// (BLOOM and the footer region) live in the scan's probe-labelled reads, and
+/// those reads are admitted. The cold statement's probe entry reports exactly
+/// those GETs as tail-section bytes, each clear of BLOCKS, with no
+/// whole-object or other byte; the hot statement is served them from the
+/// cache and reports 0. The hot scan entry's GET bytes fall by exactly the
+/// cold probe tail bytes, which is the drop the searchbench judge exempts.
+///
+/// Fails against counting no probe read as tail (cold tail 0, every byte in
+/// `otherWireBytes`).
+#[tokio::test]
+async fn cache_admit_tail_splits_probe_tail_sections_out() {
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let (app, objects, store) = recording_server(
+        &["--cache-admit", "tail"],
+        cache_dir.path(),
+        &[SHORT_TAIL_WORDS; OBJECTS],
+    )
+    .await;
+    for object in objects.values() {
+        let (start, end) = object.probe();
+        assert!(
+            object.reaches_blocks(start, end - start),
+            "precondition: every probe reaches into BLOCKS"
+        );
+    }
+    let by_key: BTreeMap<&str, &Published> =
+        objects.values().map(|o| (o.key.as_str(), o)).collect();
+    // The data-object GETs the fetcher issued under the probe latency phase,
+    // which on a scan are its metadata reads (no KEY_IDX is declared here).
+    let probe_gets = |gets: Vec<Get>| -> Vec<Get> {
+        gets.into_iter()
+            .filter(|g| g.phase == GetPhase::Probe && by_key.contains_key(g.key.as_str()))
+            .collect()
+    };
+
+    let first = post_sql(&app, HAS_WORD).await;
+    let cold = probe_gets(store.take());
+    let second = post_sql(&app, HAS_WORD).await;
+    let hot = probe_gets(store.take());
+    assert_eq!(first["rows"], second["rows"]);
+
+    assert!(!cold.is_empty(), "precondition: the cold scan reads tails");
+    for g in &cold {
+        let object = by_key[g.key.as_str()];
+        assert!(
+            !object.reaches_blocks(g.start, g.end - g.start),
+            "probe GET {g:?} lies clear of BLOCKS {:?}",
+            object.blocks
+        );
+    }
+    let cold_bytes: u64 = cold.iter().map(|g| g.end - g.start).sum();
+    assert_eq!(
+        phase(&first, "probe", "s3GetWireBytes"),
+        0,
+        "the scan handle, not the probe handle, counts these GETs: {first}"
+    );
+    for (field, want) in [
+        ("tailSectionWireBytes", cold_bytes),
+        ("tailSectionGetRequests", cold.len() as u64),
+        ("wholeObjectWireBytes", 0),
+        ("wholeObjectGetRequests", 0),
+        ("otherWireBytes", 0),
+        ("otherGetRequests", 0),
+    ] {
+        assert_eq!(phase(&first, "probe", field), want, "cold {field}: {first}");
+    }
+
+    assert!(
+        hot.is_empty(),
+        "the hot scan's tails come from the cache: {hot:?}"
+    );
+    for field in [
+        "tailSectionWireBytes",
+        "tailSectionGetRequests",
+        "wholeObjectWireBytes",
+        "otherWireBytes",
+    ] {
+        assert_eq!(phase(&second, "probe", field), 0, "hot {field}: {second}");
+    }
+    assert_eq!(
+        phase(&first, "scan", "s3GetWireBytes") - phase(&second, "scan", "s3GetWireBytes"),
+        cold_bytes,
+        "the hot scan's drop is the cold probe tail bytes: first {first}, second {second}"
     );
 }

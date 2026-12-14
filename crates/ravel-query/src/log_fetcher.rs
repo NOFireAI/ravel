@@ -59,7 +59,9 @@ use crate::config::EngineConfigError;
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, ReadCache, bound_runs, gate_not_run};
 use crate::key_index_route::{KeySet, KeySetError, LeafRangeReader, LeafReadError};
-use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, PlanWireSplit, QueryPhase};
+use crate::phase_accounting::{
+    PhaseAccounting, PhaseWireByteCounter, PlanWireSplit, QueryPhase, WireKind,
+};
 use crate::refetch::{RefetchScope, note_get};
 use crate::reserved_bytes::attach_reservation;
 use crate::span_fetcher::{KeyIndexPruning, key_idx_frame_decompressed_len};
@@ -1727,6 +1729,7 @@ impl LogSegmentFetcher {
                     len,
                     got.total_size,
                     phase,
+                    WireKind::WholeObject,
                 );
                 Ok::<_, LogFetchError>((got, reservation))
             }
@@ -2231,6 +2234,7 @@ impl LogSegmentFetcher {
                 bytes.len() as u64,
                 total_size,
                 ReadPhases::SCAN.blocks,
+                WireKind::WholeObject,
             );
             // This funnel issues exactly one whole-object GET per call.
             fetch_span.record("s3_requests", 1u64);
@@ -4230,6 +4234,7 @@ impl LogSegmentFetcher {
                 got.data.len() as u64,
                 got.total_size,
                 phase,
+                WireKind::WholeObject,
             );
             fetch_span.record("s3_requests", 1u64);
             fetch_span.record("s3_bytes", got.data.len() as u64);
@@ -4264,6 +4269,7 @@ impl LogSegmentFetcher {
                         got.data.len() as u64,
                         got.total_size,
                         phase,
+                        WireKind::WholeObject,
                     );
                     Ok(got.data)
                 })
@@ -5650,6 +5656,7 @@ impl LogSegmentFetcher {
                 got.data.len() as u64,
                 got.total_size,
                 phase,
+                WireKind::Other,
             );
             check_extent_len(key, got.data.len(), len)?;
             return Ok(attach_reservation(got.data, reservation));
@@ -5675,6 +5682,7 @@ impl LogSegmentFetcher {
                     got.data.len() as u64,
                     got.total_size,
                     phase,
+                    WireKind::Other,
                 );
                 if got.data.len() as u64 != len {
                     return Err(crate::fetcher::CacheFetchError::Corrupt {
@@ -6234,6 +6242,25 @@ enum ExtentClass {
     /// [`BlockRangeFetcher::settle_probe`] admits it once the footer the
     /// same read produced shows the range shares no byte with BLOCKS.
     Probe,
+}
+
+impl WireKind {
+    /// What a cache-routed read of `[start, start + len)` of an
+    /// `object_size`-byte object holds, for the probe wire split (issue
+    /// #5121): [`WireKind::WholeObject`] when it covers the object,
+    /// [`WireKind::TailSection`] when the footer placed it clear of BLOCKS
+    /// ([`ExtentClass::Tail`]), and [`WireKind::Other`] otherwise, which takes
+    /// in every [`ExtentClass::Probe`] read shorter than the object: its
+    /// footer is not yet parsed.
+    fn of_extent(class: ExtentClass, start: u64, len: u64, object_size: u64) -> Self {
+        if object_size > 0 && start == 0 && len >= object_size {
+            WireKind::WholeObject
+        } else if class == ExtentClass::Tail {
+            WireKind::TailSection
+        } else {
+            WireKind::Other
+        }
+    }
 }
 
 impl ExtentClass {
@@ -6893,11 +6920,14 @@ impl BlockRangeFetcher {
     /// on [`Self::phase_wire_byte_counter`] (#913). Every GET this fetcher
     /// issues passes through here, so the per-phase totals and the
     /// `QueryAccounting` GET total are written from one place and cannot drift.
+    /// `kind` is what the read holds, for the statement's probe wire split
+    /// (issue #5121); it is recorded only for a [`QueryPhase::Probe`] GET.
     async fn store_get(
         &self,
         key: &str,
         range: GetRange,
         phase: QueryPhase,
+        kind: WireKind,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, LogFetchError> {
         let _permit = self
@@ -6929,6 +6959,7 @@ impl BlockRangeFetcher {
             got.data.len() as u64,
             got.total_size,
             phase,
+            kind,
         );
         Ok(got)
     }
@@ -6938,15 +6969,17 @@ impl BlockRangeFetcher {
     /// [`LogFetchError::EtagChanged`] (ADR-0107 decision 1), never silently
     /// mixed data. The first live GET of a sequence establishes the pin (see
     /// [`EtagPin`]).
+    #[allow(clippy::too_many_arguments)]
     async fn store_get_pinned(
         &self,
         key: &str,
         range: GetRange,
         phase: QueryPhase,
+        kind: WireKind,
         pin: &EtagPin,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, LogFetchError> {
-        let got = self.store_get(key, range, phase, accounting).await?;
+        let got = self.store_get(key, range, phase, kind, accounting).await?;
         pin.check(key, &got.etag)?;
         Ok(got)
     }
@@ -7039,10 +7072,11 @@ impl BlockRangeFetcher {
         if let Some(primed) = pin.primed_extent(start, len) {
             return Ok(primed);
         }
+        let kind = WireKind::of_extent(class, start, len, seg_ref.object_size);
         let key = seg_ref.data_object_key.as_str();
         let Some(cache) = &self.cache else {
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, phase, kind, pin, accounting)
                 .await?;
             check_extent_len(key, got.data.len(), len)?;
             return Ok((got.data, ReadOutcome::Fetched));
@@ -7056,7 +7090,7 @@ impl BlockRangeFetcher {
             }
             accounting.record_cache_miss();
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, phase, kind, pin, accounting)
                 .await?;
             check_extent_len(key, got.data.len(), len)?;
             return Ok((got.data, ReadOutcome::Fetched));
@@ -7067,7 +7101,7 @@ impl BlockRangeFetcher {
         let (bytes, outcome) = cache
             .get_or_fetch(cache_key, accounting.access_intent(), || async move {
                 let got = self
-                    .store_get_pinned(key, range, phase, pin, accounting)
+                    .store_get_pinned(key, range, phase, kind, pin, accounting)
                     .await
                     .map_err(to_cache_error)?;
                 check_extent_len(key, got.data.len(), len).map_err(to_cache_error)?;
@@ -8517,7 +8551,13 @@ impl BlockRangeFetcher {
         // cache key would have to claim a length too).
         if seg_ref.object_size == 0 {
             let got = self
-                .store_get(key, GetRange::Full, phases.blocks, accounting)
+                .store_get(
+                    key,
+                    GetRange::Full,
+                    phases.blocks,
+                    WireKind::WholeObject,
+                    accounting,
+                )
                 .await?;
             stats.probe_gets = 1;
             stats.whole_object = true;
@@ -10319,7 +10359,7 @@ impl BlockRangeFetcher {
             .filter(|_| self.admits(ExtentClass::Data));
         let Some(cache) = admitting else {
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, phase, WireKind::Other, pin, accounting)
                 .await?;
             let blocks = split_run(key, run.abs_start, &got.data, &blocks)?;
             return Ok(RunOutcome {
@@ -10359,7 +10399,7 @@ impl BlockRangeFetcher {
         let lead_bytes = cache
             .fetch_peeked(lead_key, intent, || async {
                 let got = self
-                    .store_get_pinned(key, range, phase, pin, accounting)
+                    .store_get_pinned(key, range, phase, WireKind::Other, pin, accounting)
                     .await
                     .map_err(to_cache_error)?;
                 let split =
@@ -10431,6 +10471,7 @@ impl BlockRangeFetcher {
                             key,
                             GetRange::Range(ext.abs_start, ext.abs_end()),
                             phase,
+                            WireKind::Other,
                             pin,
                             accounting,
                         )
@@ -18512,6 +18553,78 @@ mod owned_block_plan_tests {
         }
     }
 
+    /// Issue #5121: a partition's open of the front-gap object with no carried
+    /// footer, wired as the SQL logs scan wires it, issues two probe-labelled
+    /// GETs. Its suffix probe is charged before the footer that locates
+    /// BLOCKS is parsed, so the statement's probe wire split counts it as
+    /// other bytes; its front-pair GET reads STREAM_DIR, the pad and FIELD_DIR,
+    /// all clear of BLOCKS by the parsed footer, so it is tail-section bytes.
+    /// The block run is the scan's and in none of the figures, and the three
+    /// byte figures sum to the fetcher's probe wire bytes.
+    ///
+    /// Fails against counting every probe read as tail (two tail GETs) and
+    /// against counting none as tail (tail 0).
+    #[tokio::test]
+    async fn an_open_splits_its_probe_reads_into_tail_and_other() {
+        const PAD: u64 = 64;
+        let fx = front_pair_gap_fixture(PAD as usize).await;
+        let parsed = footer::open(&fx.object).expect("footer");
+        let stream = parsed.section(kind::STREAM_DIR).expect("STREAM_DIR");
+        let field = parsed.section(kind::FIELD_DIR).expect("FIELD_DIR");
+        let suffix = fx
+            .fetcher
+            .block_range
+            .effective_suffix_len(fx.seg.object_size);
+        let statement = PhaseAccounting::new();
+        let fetcher = fx
+            .fetcher
+            .clone()
+            .with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let owned = [4usize, 5, 6, 7];
+        fetcher
+            .block_range
+            .fetch_object_with_footer_subset(
+                &fx.seg,
+                TENANT,
+                i64::MIN,
+                i64::MAX,
+                &[],
+                &ColumnSelection::fixed_only(),
+                None,
+                ReadPhases::SCAN,
+                Some(OwnedBlocks {
+                    blocks: &owned,
+                    survivors: &EVERY_BLOCK,
+                    dirs: None,
+                }),
+                None,
+                None,
+                FilterSections::ALL,
+                statement.scan(),
+            )
+            .await
+            .expect("open");
+        let split = statement.snapshot().probe_wire;
+        assert_eq!(
+            split,
+            crate::ProbeWireSplit {
+                tail_section_bytes: stream.len + PAD + field.len,
+                tail_section_gets: 1,
+                whole_object_bytes: 0,
+                whole_object_gets: 0,
+                other_bytes: suffix,
+                other_gets: 1,
+            }
+        );
+        let wire = fetcher.phase_wire_byte_counter().snapshot();
+        assert_eq!(split.total_bytes(), wire.phase(QueryPhase::Probe));
+        assert_eq!(split.total_gets(), wire.phase_requests(QueryPhase::Probe));
+        assert!(
+            wire.phase(QueryPhase::Scan) > 0,
+            "the block run is the scan's"
+        );
+    }
+
     /// A stream-attribute filter resolves against the carried STREAM_DIR: on an
     /// object with STREAM_DIR ahead of BLOCKS ([`front_directory_order_fixture`]) the
     /// open's ranged fetch places no front section, so reading STREAM_DIR out
@@ -19287,6 +19400,51 @@ mod version_refusal_tests {
         let want = (2, PROBE + seg.object_size);
         assert_eq!(wire(&f), only(ReadPhases::SCAN.metadata, want.0, want.1));
         assert_eq!(pooled_gets(&acc), want);
+    }
+
+    /// Issue #5121: the hash re-read is a whole-object probe read, so the
+    /// statement's probe wire split counts it as whole-object bytes, never as
+    /// tail-section bytes, and the suffix probe before it, charged before any
+    /// footer was parsed, as other bytes. The three byte figures sum to the
+    /// fetcher's probe wire bytes.
+    ///
+    /// Fails against counting every probe read as tail (tail would be the
+    /// probe plus the object), and against counting the re-read as other.
+    #[tokio::test]
+    async fn the_hash_reread_is_whole_object_in_the_probe_wire_split() {
+        let (store, seg, _) = stamped(true).await;
+        let statement = PhaseAccounting::new();
+        let f = ranged(store).with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let err = f
+            .scan_accounted_with_tenant(
+                &seg,
+                TENANT,
+                &LogQuery::new(0, 10),
+                &ColumnSelection::all(),
+                statement.scan(),
+            )
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        let split = statement.snapshot().probe_wire;
+        assert_eq!(
+            split,
+            crate::ProbeWireSplit {
+                tail_section_bytes: 0,
+                tail_section_gets: 0,
+                whole_object_bytes: seg.object_size,
+                whole_object_gets: 1,
+                other_bytes: PROBE,
+                other_gets: 1,
+            }
+        );
+        let wire = f.phase_wire_byte_counter().snapshot();
+        assert_eq!(split.total_bytes(), wire.phase(QueryPhase::Probe));
+        assert_eq!(split.total_gets(), wire.phase_requests(QueryPhase::Probe));
     }
 
     /// The planner's probe is a plan-phase read, so its hash re-read is too.
