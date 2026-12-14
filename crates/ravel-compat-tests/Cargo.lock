@@ -1842,6 +1842,8 @@ dependencies = [
  "ravel-memory",
  "ravel-proto",
  "ravel-types",
+ "regex",
+ "regex-syntax",
  "thiserror",
  "tracing",
  "zstd",

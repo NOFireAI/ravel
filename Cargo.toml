@@ -164,6 +164,8 @@ flate2 = "1"
 # query
 promql-parser = "0.10"
 regex = "1"
+# Literal extraction for the logs scan regex prefilter (ravel-logseg).
+regex-syntax = "0.8"
 # Substring search for the logs scan's contains arm (ravel-logseg).
 memchr = "2.8.3"
 
