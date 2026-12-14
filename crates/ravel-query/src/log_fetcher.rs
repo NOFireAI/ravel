@@ -17418,6 +17418,7 @@ mod late_serve_accounting_tests {
                     0,
                     BLOCK,
                     GetRange::Range(0, BLOCK),
+                    ExtentClass::Data,
                     QueryPhase::Scan,
                     &pin,
                     acc,
@@ -19137,6 +19138,114 @@ mod block_funnel_intent_tests {
                 .await;
             assert_admitted_under(&cache, intent, "admit_blocks_from_whole");
         }
+    }
+
+    /// ADR-5087 decision 1: under `CacheAdmission::Tail` none of the three
+    /// per-block funnels admits a block. `fetch_run` still fetches its run
+    /// with one GET and `fetch_blocks` still places the probe-resident blocks
+    /// with none; a block already resident is still served.
+    ///
+    /// FLIP: dropping the `admits` check from any one of `fetch_run`,
+    /// `fetch_blocks`'s probe-resident branch or `admit_blocks_from_whole`
+    /// leaves that funnel's blocks in the cache.
+    #[tokio::test]
+    async fn tail_scope_admits_no_block_through_any_funnel() {
+        let tail = |(fetcher, cache): (BlockRangeFetcher, Arc<Cache<CacheFetchError>>)| {
+            (fetcher.with_cache_admission(CacheAdmission::Tail), cache)
+        };
+        let make = || async { tail(fetcher().await) };
+        let run = BlockExtent {
+            abs_start: 0,
+            len: BLOCK * BLOCKS,
+            crc32c: 0,
+        };
+
+        let (fetcher, cache) = make().await;
+        let outcome = fetcher
+            .fetch_run(
+                &seg_ref(),
+                TENANT,
+                &EtagPin::default(),
+                run,
+                extents(),
+                QueryPhase::Scan,
+                &accounting(AccessIntent::Interactive),
+            )
+            .await
+            .expect("fetch run");
+        assert_eq!(outcome.gets, 1);
+        assert_eq!(outcome.blocks.len(), BLOCKS as usize);
+        assert!(
+            cache.is_empty(),
+            "fetch_run admitted {} entries",
+            cache.len()
+        );
+
+        let (fetcher, cache) = make().await;
+        let mut asm = ObjectAssembler::new(&fetcher.assembly_gauge, BLOCK * BLOCKS);
+        asm.place(KEY, 0, object())
+            .expect("place the probe's bytes");
+        let mut stats = BlockRangeStats::default();
+        fetcher
+            .fetch_blocks(
+                &seg_ref(),
+                TENANT,
+                &EtagPin::default(),
+                &extents(),
+                QueryPhase::Scan,
+                &mut asm,
+                &accounting(AccessIntent::Interactive),
+                &mut stats,
+            )
+            .await
+            .expect("fetch blocks");
+        assert_eq!(stats.block_range_gets, 0, "{stats:?}");
+        assert!(
+            cache.is_empty(),
+            "fetch_blocks admitted {} entries",
+            cache.len()
+        );
+
+        let (fetcher, cache) = make().await;
+        fetcher
+            .admit_blocks_from_whole(
+                &seg_ref(),
+                TENANT,
+                &LogObjectBytes::from(object()),
+                &extents(),
+                AccessIntent::Interactive,
+            )
+            .await;
+        assert!(
+            cache.is_empty(),
+            "admit_blocks_from_whole admitted {} entries",
+            cache.len()
+        );
+
+        // A resident block is served under the scope: lookups are unchanged.
+        let (fetcher, cache) = make().await;
+        let object = object();
+        for (key, ext) in keys().into_iter().zip(extents()) {
+            let start = ext.abs_start as usize;
+            cache.insert(key, object.slice(start..start + ext.len as usize));
+        }
+        let mut asm = ObjectAssembler::new(&fetcher.assembly_gauge, BLOCK * BLOCKS);
+        let mut stats = BlockRangeStats::default();
+        fetcher
+            .fetch_blocks(
+                &seg_ref(),
+                TENANT,
+                &EtagPin::default(),
+                &extents(),
+                QueryPhase::Scan,
+                &mut asm,
+                &accounting(AccessIntent::Interactive),
+                &mut stats,
+            )
+            .await
+            .expect("fetch blocks");
+        assert_eq!(stats.block_cache_hits, BLOCKS, "{stats:?}");
+        assert_eq!(stats.block_range_gets, 0, "{stats:?}");
     }
 }
 

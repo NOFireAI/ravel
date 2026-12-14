@@ -12979,6 +12979,70 @@ mod tests {
             .expect("--disable-cache alone validates");
     }
 
+    /// ADR-5087 decision 1: `--cache-admit tail` with a zero-byte read cache
+    /// or with the cache off is refused at startup, naming both flags; the
+    /// default `all` with either still starts, and `tail` with a sized cache
+    /// starts and reaches the engine config.
+    #[test]
+    fn cache_admit_tail_with_zero_bytes_is_refused() {
+        let err = cli(&["--cache-admit", "tail", "--cache-max-bytes", "0"])
+            .validate()
+            .expect_err("tail with a zero-byte cache must refuse startup");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("--cache-admit tail was set with --cache-max-bytes 0"),
+            "names both flags: {message}"
+        );
+        let err = cli(&["--cache-admit", "tail", "--disable-cache"])
+            .validate()
+            .expect_err("tail with the cache off must refuse startup");
+        let message = err.to_string();
+        assert!(
+            message.starts_with("--cache-admit tail was set with --disable-cache"),
+            "names both flags: {message}"
+        );
+
+        cli(&["--cache-max-bytes", "0"])
+            .validate()
+            .expect("the default scope with a zero-byte cache validates");
+        cli(&["--cache-admit", "all", "--disable-cache"])
+            .validate()
+            .expect("all with the cache off validates");
+        let tail = cli(&["--cache-admit", "tail", "--cache-max-bytes", "1048576"]);
+        tail.validate().expect("tail with a sized cache validates");
+        assert_eq!(
+            engine_from(&tail).logs_cache_admission,
+            ravel_query::CacheAdmission::Tail
+        );
+        assert_eq!(
+            engine_from(&cli(&[])).logs_cache_admission,
+            ravel_query::CacheAdmission::All,
+            "unset, the scope is all"
+        );
+    }
+
+    /// The startup line `main` emits for `--cache-admit` names the setting
+    /// and the resolved scope.
+    #[test]
+    fn cache_admit_startup_line_names_the_resolved_scope() {
+        for (argv, value) in [(&["--cache-admit", "tail"][..], "tail"), (&[][..], "all")] {
+            let (captured, guard) = capture_events(tracing::Level::INFO);
+            cli(argv).emit_cache_admission();
+            drop(guard);
+            let lines = captured.lock();
+            let matching: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("setting=\"cache_admit\""))
+                .collect();
+            assert_eq!(matching.len(), 1, "exactly one line: {lines:?}");
+            assert!(
+                matching[0].contains(&format!("value=\"{value}\"")),
+                "{argv:?}: {}",
+                matching[0]
+            );
+        }
+    }
+
     /// Startup refuses the budget in `--mode gateway`, which reads no record
     /// cache, naming the flag and the mode; the three modes that read them
     /// accept it.
