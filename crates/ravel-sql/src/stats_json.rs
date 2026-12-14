@@ -24,7 +24,7 @@
 
 use std::time::Duration;
 
-use ravel_query::io_shape::QueryIoShape;
+use ravel_query::io_shape::{IoShapeReport, PhaseIoFigures, QueryIoShape};
 use ravel_query::{PhaseAccountingSnapshot, QueryPhase, RefetchCause};
 use ravel_types::accounting::{AccessIntent, AccountedOp};
 use serde_json::{Value as Json, json};
@@ -61,6 +61,7 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
                 "s3GetRequests": s.s3_requests(AccountedOp::Get),
                 "s3GetWireBytes": s.s3_bytes(AccountedOp::Get),
                 "s3ListRequests": s.s3_requests(AccountedOp::List),
+                "s3HeadRequests": s.s3_requests(AccountedOp::Head),
                 "cacheHits": s.cache_hits,
                 "cacheMisses": s.cache_misses,
                 "cacheServedBytes": s.cache_bytes,
@@ -125,6 +126,79 @@ pub fn io_shape_json(shape: &QueryIoShape) -> Json {
         "unfoldedSegmentsResolved": shape.unfolded_segments_resolved,
         "unfoldedRecordsServedFromCache": shape.unfolded_records_served_from_cache,
         "planClass": shape.plan_class.name(),
+    })
+}
+
+/// One [`PhaseIoFigures`] as the JSON object `stats.ioShape` renders for a
+/// phase entry and for its totals.
+fn io_figures_json(figures: &PhaseIoFigures) -> serde_json::Map<String, Json> {
+    let mut out = serde_json::Map::new();
+    for (key, value) in [
+        ("getRequests", figures.get_requests),
+        ("listRequests", figures.list_requests),
+        ("headRequests", figures.head_requests),
+        ("requests", figures.requests()),
+        ("wireBytes", figures.wire_bytes),
+        ("retriedRequests", figures.retried_requests),
+        ("retriedWireBytes", figures.retried_wire_bytes),
+        ("fallbackRequests", figures.fallback_requests),
+        ("fallbackWireBytes", figures.fallback_wire_bytes),
+        ("dependencyDepth", figures.dependency_depth),
+        ("serialListPages", figures.serial_list_pages),
+        ("serviceBatches", figures.service_batches),
+    ] {
+        out.insert(key.into(), value.into());
+    }
+    out
+}
+
+/// The statement's measured I/O and its report-only budgets (ADR-5060
+/// decision 7), rendered under `stats.ioShape`: one `phases` entry per
+/// [`QueryPhase`] in [`QueryPhase::ALL`] order, the statement `totals`, the
+/// `budgets` (a budget no ADR gives a value for is `null`), and `wouldExceed`,
+/// one entry per budget the totals went past. Nothing refuses or truncates a
+/// statement on these figures. docs/query-engine.md names what each counts.
+pub fn io_report_json(report: &IoShapeReport) -> Json {
+    let phases: Vec<Json> = QueryPhase::ALL
+        .iter()
+        .zip(&report.shape.phases)
+        .map(|(phase, figures)| {
+            let mut entry = serde_json::Map::new();
+            entry.insert("phase".into(), phase.name().into());
+            entry.extend(io_figures_json(figures));
+            Json::Object(entry)
+        })
+        .collect();
+    let requests = &report.budgets.requests;
+    let would_exceed: Vec<Json> = report
+        .would_exceed
+        .iter()
+        .map(|excess| {
+            json!({
+                "budget": excess.budget.name(),
+                "figure": excess.figure,
+                "limit": excess.limit,
+                "excess": excess.excess,
+            })
+        })
+        .collect();
+    json!({
+        "phases": phases,
+        "totals": Json::Object(io_figures_json(&report.shape.totals)),
+        "budgets": {
+            "requests": {
+                "cadence": requests.cadence,
+                "commitRate": requests.commit_rate,
+                "commitRecords": requests.commit_records,
+                "requestsPerCommit": requests.requests_per_commit,
+                "tighter": requests.tighter().name(),
+            },
+            "dependencyDepth": report.budgets.dependency_depth,
+            "serialListPages": report.budgets.serial_list_pages,
+            "serviceBatches": report.budgets.service_batches,
+            "wireBytes": report.budgets.wire_bytes,
+        },
+        "wouldExceed": would_exceed,
     })
 }
 
@@ -510,12 +584,14 @@ mod tests {
         assert_eq!(rendered["admittedBytes"], 8);
     }
 
-    /// `phase_costs_json`'s per-phase key set is exactly the fourteen fields
+    /// `phase_costs_json`'s per-phase key set is exactly the fifteen fields
     /// below, no more and no fewer: the twelve of `ravel_query::http::json`'s
     /// PromQL `stats.phases` rendering (`http/json.rs`'s `PhaseCostJson`),
     /// whose names must match since the two renderings are independently
-    /// maintained, and the two re-fetch figures (issue #5093), which the
-    /// PromQL rendering does not carry: it reads no RLOG object. Exact set
+    /// maintained, the two re-fetch figures (issue #5093), which the
+    /// PromQL rendering does not carry: it reads no RLOG object, and
+    /// `s3HeadRequests` (issue #5068), which the PromQL rendering does not
+    /// carry either. Exact set
     /// equality, not a per-key `contains`, so a stray extra key fails this
     /// the same way a missing one does. The `plan` entry alone adds the six
     /// plan wire split keys, for the same reason.
@@ -529,6 +605,7 @@ mod tests {
             "s3GetRequests",
             "s3GetWireBytes",
             "s3ListRequests",
+            "s3HeadRequests",
             "cacheHits",
             "cacheMisses",
             "cacheServedBytes",
@@ -780,6 +857,110 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(keys, expected);
+    }
+
+    /// `io_report_json` renders every phase once in `QueryPhase::ALL` order,
+    /// the totals with exactly the twelve figure keys below and each phase
+    /// entry with those and `phase`,
+    /// the budgets with `null` for a budget without a value, and one
+    /// `wouldExceed` entry per budget past, each figure from its own source.
+    #[test]
+    fn io_report_json_names_every_field_exactly_once() {
+        use ravel_query::io_shape::{IoBudgets, IoShapePermits, statement_io_shape};
+        let attempt = PhaseAccounting::new();
+        attempt.resolve().record_s3_request(AccountedOp::List);
+        attempt.resolve().record_s3_request(AccountedOp::Get);
+        attempt.resolve().add_s3_bytes(AccountedOp::Get, 30);
+        attempt.scan().record_s3_request(AccountedOp::Head);
+        let discarded = PhaseAccounting::new();
+        discarded.resolve().record_s3_request(AccountedOp::List);
+        let shape = statement_io_shape(
+            &attempt.snapshot(),
+            &discarded.snapshot(),
+            IoShapePermits {
+                resolve: 8,
+                fetch: 8,
+            },
+        );
+        let config = ravel_query::IoBudgetConfig {
+            requests_per_commit: 2,
+            headroom_num: 1,
+            headroom_den: 1,
+            fixed_overhead: 1,
+            ..ravel_query::IoBudgetConfig::default()
+        };
+        let report = IoShapeReport::new(
+            shape,
+            IoBudgets::derive(&config, ravel_query::RequestLimit::Bounded(10), 1),
+        );
+        let rendered = io_report_json(&report);
+        assert_eq!(
+            keys(&rendered),
+            ["budgets", "phases", "totals", "wouldExceed"].into()
+        );
+        let figure_keys: std::collections::BTreeSet<&str> = [
+            "getRequests",
+            "listRequests",
+            "headRequests",
+            "requests",
+            "wireBytes",
+            "retriedRequests",
+            "retriedWireBytes",
+            "fallbackRequests",
+            "fallbackWireBytes",
+            "dependencyDepth",
+            "serialListPages",
+            "serviceBatches",
+        ]
+        .into();
+        assert_eq!(keys(&rendered["totals"]), figure_keys);
+        let phases = rendered["phases"].as_array().expect("phases");
+        let names: Vec<&str> = phases
+            .iter()
+            .map(|entry| entry["phase"].as_str().expect("a phase name"))
+            .collect();
+        assert_eq!(
+            names,
+            ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"]
+        );
+        let mut phase_keys = figure_keys.clone();
+        phase_keys.insert("phase");
+        for entry in phases {
+            assert_eq!(keys(entry), phase_keys, "{entry}");
+        }
+        let resolve = &phases[0];
+        assert_eq!(resolve["listRequests"], 2);
+        assert_eq!(resolve["getRequests"], 1);
+        assert_eq!(resolve["wireBytes"], 30);
+        assert_eq!(resolve["retriedRequests"], 1);
+        assert_eq!(resolve["dependencyDepth"], 3);
+        assert_eq!(phases[3]["headRequests"], 1);
+        assert_eq!(rendered["totals"]["requests"], 4);
+        assert_eq!(
+            rendered["budgets"],
+            json!({
+                "requests": {
+                    "cadence": 10,
+                    "commitRate": 3,
+                    "commitRecords": 1,
+                    "requestsPerCommit": 2,
+                    "tighter": "commitRate",
+                },
+                "dependencyDepth": null,
+                "serialListPages": null,
+                "serviceBatches": null,
+                "wireBytes": null,
+            })
+        );
+        assert_eq!(
+            rendered["wouldExceed"],
+            json!([{
+                "budget": "requestsCommitRate",
+                "figure": 4,
+                "limit": 3,
+                "excess": 1,
+            }])
+        );
     }
 
     fn keys(rendered: &Json) -> std::collections::BTreeSet<&str> {

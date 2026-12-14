@@ -1363,9 +1363,10 @@ async fn stats_signals_sum_to_totals_per_phase() {
         let samples_fields = rendered_fields(&samples_json[index]);
         let logs_fields = rendered_fields(&logs_json[index]);
         let total_fields = rendered_fields(&total[index]);
-        // Thirteen figures per phase, the two re-fetch figures among them;
-        // the plan entry adds the six plan wire split fields.
-        let fields = if *phase == QueryPhase::Plan { 19 } else { 13 };
+        // Fourteen figures per phase, the two re-fetch figures and the HEAD
+        // count among them; the plan entry adds the six plan wire split
+        // fields.
+        let fields = if *phase == QueryPhase::Plan { 20 } else { 14 };
         assert_eq!(
             total_fields.len(),
             fields,
@@ -2183,4 +2184,168 @@ async fn a_one_table_alias_and_a_tables_own_name_are_not_refused() {
             "{sql} reached the catalog"
         );
     }
+}
+
+/// The `stats.ioShape` figures of one phase, in the order the assertions below
+/// read them: GET, LIST and HEAD requests, wire bytes, retried requests,
+/// dependency depth, serial LIST pages and service batches.
+fn io_figures(outcome: &crate::executor::SqlOutcome, phase: ravel_query::QueryPhase) -> [u64; 8] {
+    let f = outcome.io_report.shape.phases[phase.index()];
+    [
+        f.get_requests,
+        f.list_requests,
+        f.head_requests,
+        f.wire_bytes,
+        f.retried_requests,
+        f.dependency_depth,
+        f.serial_list_pages,
+        f.service_batches,
+    ]
+}
+
+/// A GET that fails once with a NotFound blip makes the statement retry, and
+/// `stats.ioShape` counts the failed GET in the phase that issued it and the
+/// whole discarded attempt in the retried figures, while the rows are the
+/// ones a fault-free run returns. Fails against counting the retry only in
+/// the retried figure (the probe phase reads one GET, not two) and against
+/// counting it only in its phase (the retried figures read 0).
+#[tokio::test]
+async fn io_report_counts_a_retried_get_in_its_phase_and_as_retried() {
+    let tenant = TenantId::new("io-report-retry".to_string());
+    let tenant_hash = tenant.hash();
+    let memory = MemoryStore::new();
+    let data_key =
+        publish_metric_samples(&memory, &tenant, 1, "m", samples(&[(0, 1.0), (100, 2.0)])).await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Get, ScriptedFault::NotFoundBlip)
+            .with_key_contains(data_key.clone())
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let store: FixtureStore = Arc::new(InstrumentedStore::new(FaultStore::new(memory, plan)));
+    let (log, executor) = recorded(store.clone(), SqlConfig::default());
+    let outcome = executor
+        .execute(
+            tenant_hash,
+            &sql_request("SELECT ts, value FROM samples ORDER BY ts", WINDOW),
+        )
+        .await
+        .expect("the retry recovers the statement");
+
+    assert_eq!(
+        store.inner().fault_count(Op::Get, FaultKind::NotFoundBlip),
+        1,
+        "the injected NotFound fired"
+    );
+    assert_eq!(outcome.stats.attempts, 2);
+    assert_eq!(
+        rows(&outcome.output, "ts", "value"),
+        vec![(0, 1.0), (100, 2.0)]
+    );
+    // The first attempt: the HEAD GET, the commit LIST, the record GET, the
+    // erasure LIST and the failed data GET. The second: both LISTs again
+    // (HEAD and record come from the catalog's caches) and the data GET.
+    assert_eq!(log.requests().len(), 8, "{:?}", log.requests());
+    assert_eq!(log.requests_containing(&data_key).len(), 2);
+    use ravel_query::QueryPhase;
+    // GET, LIST, HEAD, wire bytes, retried, depth, serial pages, batches.
+    assert_eq!(
+        io_figures(&outcome, QueryPhase::Resolve),
+        [2, 4, 0, 265, 4, 5, 4, 5]
+    );
+    // The metrics lane reads its data object in the plan phase: the failed
+    // GET and its retry are both counted there, and the failed one again in
+    // the retried figure.
+    assert_eq!(
+        io_figures(&outcome, QueryPhase::Plan),
+        [2, 0, 0, 308, 1, 1, 0, 1]
+    );
+    let plan = outcome.io_report.shape.phases[QueryPhase::Plan.index()];
+    assert_eq!(plan.retried_wire_bytes, 0, "the failed GET moved no bytes");
+    let totals = outcome.io_report.shape.totals;
+    assert_eq!(totals.requests(), 8, "every request the store saw");
+    assert_eq!(totals.retried_requests, 5);
+    assert_eq!(totals.retried_wire_bytes, 265);
+    // The succeeding attempt alone, which `stats.phases` reports, is the
+    // totals less the retried figures.
+    assert_eq!(
+        outcome.phase_accounting.pooled().total_s3_requests(),
+        totals.requests() - totals.retried_requests
+    );
+    assert_eq!(outcome.io_report.would_exceed, Vec::new());
+}
+
+/// Five commit records in one shard listed at two keys per page: the commit
+/// listing takes three serial pages (2 + 2 + 1) and the pending-erasure
+/// listing one, and `serialListPages` is their sum, four, because the two
+/// listings run concurrently and the figure counts the phase's pages as if
+/// they ran one after another.
+#[tokio::test]
+async fn io_report_counts_list_pages_at_page_size_two() {
+    let tenant = TenantId::new("io-report-pages".to_string());
+    let tenant_hash = tenant.hash();
+    let memory = MemoryStore::with_page_size(2);
+    for seq in 1..=5 {
+        let ts = seq as i64 * 100;
+        publish_metric_samples(&memory, &tenant, seq, "m", samples(&[(ts, 1.0)])).await;
+    }
+    let store: FixtureStore = Arc::new(InstrumentedStore::new(FaultStore::new(
+        memory,
+        FaultPlan::empty(),
+    )));
+    let (log, executor) = recorded(store, SqlConfig::default());
+    let outcome = executor
+        .execute(
+            tenant_hash,
+            &sql_request("SELECT ts, value FROM samples ORDER BY ts", WINDOW),
+        )
+        .await
+        .expect("the statement runs");
+    let hex = tenant_hash.to_hex();
+    assert_eq!(
+        log.requests_containing(&format!("LIST t/{hex}/m/c/0000/"))
+            .len(),
+        3,
+        "the commit listing's pages"
+    );
+    assert_eq!(
+        log.requests_containing(&format!("LIST t/{hex}/m/del/"))
+            .len(),
+        1,
+        "the erasure listing's page"
+    );
+    use ravel_query::QueryPhase;
+    // GET (the HEAD object and five records), LIST, HEAD, wire bytes,
+    // retried, depth (four pages and the GET stage), serial pages, batches
+    // (four pages and ceil(6 / 128) GET rounds).
+    assert_eq!(
+        io_figures(&outcome, QueryPhase::Resolve),
+        [6, 4, 0, 1415, 0, 5, 4, 5]
+    );
+    assert_eq!(
+        io_figures(&outcome, QueryPhase::Plan),
+        [5, 0, 0, 1580, 0, 1, 0, 1]
+    );
+    let totals = outcome.io_report.shape.totals;
+    assert_eq!(totals.serial_list_pages, 4);
+    assert_eq!(totals.dependency_depth, 6);
+    assert_eq!(totals.service_batches, 6);
+    assert_eq!(totals.requests(), 15);
+    assert_eq!(totals.requests(), log.requests().len() as u64);
+    // The commit-rate budget from the five records the resolve listed:
+    // 5 x 9 x 3/2 + 5,000 = 5,067, under the configured cadence budget.
+    let requests = outcome.io_report.budgets.requests;
+    assert_eq!(requests.commit_records, 5);
+    assert_eq!(requests.requests_per_commit, 9);
+    assert_eq!(requests.commit_rate, 5_067);
+    assert_eq!(
+        RequestLimit::Bounded(1_527_800),
+        SqlConfig::default().engine.max_s3_requests,
+        "the reference cadence budget"
+    );
+    assert_eq!(requests.cadence, Some(1_527_800));
+    assert_eq!(
+        requests.tighter(),
+        ravel_query::io_shape::TighterRequestBudget::CommitRate
+    );
+    assert_eq!(outcome.io_report.would_exceed, Vec::new());
 }
