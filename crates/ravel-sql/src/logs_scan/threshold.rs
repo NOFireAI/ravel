@@ -796,30 +796,43 @@ mod tests {
         /// scan off the fast path): one unit per segment in visit order.
         Planned,
         /// The planned path with a read cache: row groups of one block each,
-        /// published in the global row-group order, over two partitions.
+        /// published in the global row-group order, on one partition.
         Striped,
+        /// [`Route::Striped`] over two partitions, which take units
+        /// concurrently, so which blocks a threshold reaches in time varies
+        /// from run to run: compared on rows only.
+        StripedPair,
     }
 
     impl Route {
-        const ALL: [Route; 3] = [Route::Fast, Route::Planned, Route::Striped];
+        /// The routes whose skip figures are deterministic.
+        const EXACT: [Route; 3] = [Route::Fast, Route::Planned, Route::Striped];
+        const ALL: [Route; 4] = [
+            Route::Fast,
+            Route::Planned,
+            Route::Striped,
+            Route::StripedPair,
+        ];
 
         /// The `WHERE` clause the route needs: a content predicate every
         /// fixture record passes keeps the scan off the fast path.
         fn predicate(self) -> &'static str {
             match self {
                 Route::Fast => "",
-                Route::Planned | Route::Striped => "WHERE has_word(severity_text, 'INFO') ",
+                Route::Planned | Route::Striped | Route::StripedPair => {
+                    "WHERE has_word(severity_text, 'INFO') "
+                }
             }
         }
         fn partitions(self) -> usize {
             match self {
-                Route::Striped => 2,
-                Route::Fast | Route::Planned => 1,
+                Route::StripedPair => 2,
+                Route::Fast | Route::Planned | Route::Striped => 1,
             }
         }
         fn group_blocks(self) -> Option<usize> {
             match self {
-                Route::Striped => Some(1),
+                Route::Striped | Route::StripedPair => Some(1),
                 Route::Fast | Route::Planned => None,
             }
         }
@@ -897,7 +910,7 @@ mod tests {
         let mut fetcher =
             LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>)
                 .with_block_range_threshold(0);
-        if matches!(route, Route::Striped) {
+        if matches!(route, Route::Striped | Route::StripedPair) {
             let bytes = 64 << 20;
             fetcher = fetcher.with_cache(Arc::new(ravel_cache::Cache::new(
                 ravel_cache::CacheLimits::new(bytes, 16_384, bytes),
@@ -982,8 +995,10 @@ mod tests {
     /// 14 and 13 `tie-z`, so the floor is 13. seg1's first block (maximum 8)
     /// is below it and skipped; its second block's maximum equals the floor
     /// and is read, and its `tie-a` beats `tie-z` on `body`. seg0 (maximum 3)
-    /// is never opened. So on every route: one block skipped, one segment
-    /// skipped, two blocks decoded, and the rows of the unpruned scan.
+    /// is never opened. So on every one-partition route: one block skipped,
+    /// one segment skipped, two blocks decoded, and the rows of the unpruned
+    /// scan. On the striped route each block is its own row group, so seg1's
+    /// two row groups are ordered apart: by maximum, 13 before 8.
     ///
     /// A floor that also skipped a block whose maximum equals it would drop
     /// `tie-a`; visiting in snapshot or ascending-minimum order would fill the
@@ -991,7 +1006,7 @@ mod tests {
     #[tokio::test]
     async fn descending_topk_skips_blocks_with_ties_equal_to_unpruned() {
         let segments = tied_segments();
-        for route in Route::ALL {
+        for route in Route::EXACT {
             let sql = "SELECT ts, body FROM logs {where}ORDER BY ts DESC, body LIMIT 4";
             let run = same_rows(&segments, sql, route).await;
             assert_bodies_in_order(&run.rows, &["b16", "b15", "b14", "tie-a"]);
