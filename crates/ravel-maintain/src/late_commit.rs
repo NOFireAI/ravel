@@ -55,7 +55,8 @@ pub fn store_clock_unobserved_total(signal: Signal) -> u64 {
 
 /// Buckets of `signal` that a maintenance pass in this process found
 /// [`crate::CompactionOutcome::AllInputsLate`] since it started (ADR-5060
-/// decision 5.1), counted once per pass that found each one.
+/// decision 5.1), counted each time a pass plans one. The maintain memo
+/// re-plans such an interior bucket only at its re-verify interval.
 pub fn all_inputs_late_buckets_total(signal: Signal) -> u64 {
     counts()
         .all_inputs_late_buckets
@@ -64,7 +65,7 @@ pub fn all_inputs_late_buckets_total(signal: Signal) -> u64 {
         .unwrap_or(0)
 }
 
-/// Count one bucket a scan pass found
+/// Count one bucket a scan pass planned and found
 /// [`crate::CompactionOutcome::AllInputsLate`].
 pub(crate) fn count_all_inputs_late(signal: Signal) {
     *counts().all_inputs_late_buckets.entry(signal).or_insert(0) += 1;
