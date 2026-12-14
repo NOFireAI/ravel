@@ -137,8 +137,12 @@ use ravel_memory::MemoryBudget;
 use ravel_parquet::ReadLimits;
 use ravel_pqtable::clock::Clock;
 use ravel_promql::{LabelMatcher, MatchOp};
+use ravel_query::IoBudgetConfig;
 use ravel_query::erasure::{ErasurePredicate, snapshot_pending_erasure_predicates};
-use ravel_query::io_shape::{IoShapeCounts, PlanClass, QueryIoShape, count_unfolded_segments};
+use ravel_query::io_shape::{
+    IoBudgets, IoShapeCounts, IoShapePermits, IoShapeReport, PlanClass, QueryIoShape,
+    count_unfolded_segments, statement_io_shape,
+};
 use ravel_query::{
     EngineConfig, LogSegmentFetcher, PhaseAccounting, PhaseAccountingSnapshot, QueryError,
     RequestBudget, RequestBudgets, SegmentAdmission, SegmentFetcher, admit,
@@ -1907,6 +1911,11 @@ pub struct SqlOutcome {
     /// unfolded-segment and plan-classification figures, computed purely from
     /// the resolved snapshot and this attempt's phase accounting.
     pub io_shape: QueryIoShape,
+    /// The statement's measured I/O per phase across every attempt, the
+    /// report-only budgets derived for it and every budget it went past
+    /// (ADR-5060 decision 7, `stats.ioShape`). Nothing refuses or truncates
+    /// a statement on it.
+    pub io_report: IoShapeReport,
     /// The pre-execution cost estimate (ADR-0044 "3."), from the same
     /// successful attempt's resolve.
     pub estimate: CostEstimate,
@@ -2074,6 +2083,18 @@ impl LiveAccounting {
         self.lock().push(phase_accounting.clone());
     }
 
+    /// Every installed attempt but the last, summed per phase: what the
+    /// attempts a retry discarded spent, once the last attempt has succeeded.
+    fn discarded_phase_snapshot(&self) -> PhaseAccountingSnapshot {
+        let attempts = self.lock();
+        let discarded = attempts.len().saturating_sub(1);
+        attempts[..discarded]
+            .iter()
+            .fold(PhaseAccountingSnapshot::default(), |sum, attempt| {
+                crate::statement_accounting::add_phases(&sum, &attempt.snapshot())
+            })
+    }
+
     /// Lock the inner slot, recovering a poisoned guard. The slot holds
     /// cheap-to-clone handles and no torn state, so recovering is safe and
     /// strictly better than failing every later snapshot.
@@ -2189,6 +2210,10 @@ pub struct SqlExecutor {
     /// from. [`crate::DEFAULT_NOFILE_SOFT`] until the server installs the one
     /// it read at start with [`Self::with_nofile_soft`].
     nofile_soft: u64,
+    /// The inputs of the report-only I/O budgets in [`SqlOutcome::io_report`]
+    /// (ADR-5060 decision 7). [`IoBudgetConfig::default`] unless
+    /// [`Self::with_io_budgets`] replaces it.
+    io_budgets: IoBudgetConfig,
     /// Replaces the plan a pinned statement executes after the tie-order
     /// rewrite, so a test can make it diverge from the classification plan.
     #[cfg(test)]
@@ -2251,6 +2276,7 @@ impl SqlExecutor {
             ipcrypt: IpcryptDeployment::default(),
             envelope_parallelism: None,
             nofile_soft: crate::DEFAULT_NOFILE_SOFT,
+            io_budgets: IoBudgetConfig::default(),
             #[cfg(test)]
             executed_plan_tamper: None,
             #[cfg(test)]
@@ -2268,6 +2294,14 @@ impl SqlExecutor {
     /// stores.
     pub fn with_parquet_sources(mut self, sources: ParquetSources) -> Self {
         self.parquet = Some(sources);
+        self
+    }
+
+    /// Replaces the inputs of the report-only I/O budgets
+    /// ([`SqlOutcome::io_report`]). They change what `wouldExceed` names and
+    /// nothing a statement reads or returns.
+    pub fn with_io_budgets(mut self, budgets: IoBudgetConfig) -> Self {
+        self.io_budgets = budgets;
         self
     }
 
@@ -3025,6 +3059,7 @@ impl SqlExecutor {
                 unfolded_segments_resolved,
                 true,
             );
+            let io_permits = self.io_shape_permits(&lane_refs);
 
             let (result, emitted, blocks, spill, spill_by_operator, caps) = self
                 .attempt(
@@ -3092,6 +3127,20 @@ impl SqlExecutor {
                             });
                     let phase_snapshot = phase_accounting.snapshot();
                     let accounting = phase_snapshot.pooled();
+                    let io_report = IoShapeReport::new(
+                        statement_io_shape(
+                            &phase_snapshot,
+                            &live.discarded_phase_snapshot(),
+                            io_permits,
+                        ),
+                        IoBudgets::derive(
+                            &self.io_budgets,
+                            self.effective_config(req.budgets.as_ref())
+                                .engine
+                                .max_s3_requests,
+                            unfolded_segments_resolved,
+                        ),
+                    );
                     if let Some(key) = read_bytes_key {
                         self.statement_read_bytes
                             .record(key, trigger_read_bytes(&accounting));
@@ -3129,6 +3178,7 @@ impl SqlExecutor {
                         } else {
                             io_shape
                         },
+                        io_report,
                         estimate,
                         spill_by_operator,
                         target,
@@ -5050,6 +5100,27 @@ impl SqlExecutor {
             resolve_snapshot.commit_record_cache_hits,
             plan_class,
         )
+    }
+
+    /// The permits `stats.ioShape`'s service batches divide by: the catalog's
+    /// per-prefix resolve concurrency under its process ceiling, and the
+    /// scan's partition fan-out under the smallest GET limiter of the lanes
+    /// the statement read.
+    fn io_shape_permits(&self, lanes: &[(TargetSignal, &Snapshot)]) -> IoShapePermits {
+        let catalog = self.catalog.config();
+        let partitions = self.config.engine.sql_partition_count().max(1) as u64;
+        let fetch = lanes
+            .iter()
+            .map(|(target, _)| partitions.min(self.io_shape_bounds(*target, false).2))
+            .min()
+            .unwrap_or(partitions);
+        IoShapePermits {
+            resolve: catalog
+                .resolve_prefix_concurrency
+                .min(catalog.resolve_get_concurrency)
+                .max(1) as u64,
+            fetch: fetch.max(1),
+        }
     }
 
     /// The per-lane inputs of [`Self::sql_io_shape`]: the size at or under

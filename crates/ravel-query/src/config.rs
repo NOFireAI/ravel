@@ -249,6 +249,68 @@ pub fn request_budget_parts(
     }
 }
 
+/// The inputs of a statement's report-only I/O budgets (ADR-5060 decision 7,
+/// `stats.ioShape` in docs/query-engine.md). Nothing reads these to refuse or
+/// truncate a statement: they only decide what `wouldExceed` names.
+///
+/// The commit-rate request budget is the cadence formula's shape
+/// ([`RequestBudgetParts::budget`] at one shard) with the flush count taken
+/// from the commit records the statement's resolve listed instead of from
+/// `ceil(covered_span / max_flush_delay)` per shard. The remaining budgets are
+/// `None` by default because no ADR states a value for them; a `None` budget
+/// is reported as `null` and never named in `wouldExceed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoBudgetConfig {
+    /// Requests one commit record costs a cold statement:
+    /// [`BUDGETED_REQUESTS_PER_UNSEALED_FLUSH`] (ADR-1306 decision 4, one
+    /// unsealed flush is one commit record per shard).
+    pub requests_per_commit: u64,
+    /// Headroom numerator, [`REQUEST_BUDGET_HEADROOM_NUM`] by default.
+    pub headroom_num: u64,
+    /// Headroom denominator, [`REQUEST_BUDGET_HEADROOM_DEN`] by default; zero
+    /// is read as one.
+    pub headroom_den: u64,
+    /// Requests added once, [`REQUEST_BUDGET_FIXED_OVERHEAD`] by default.
+    pub fixed_overhead: u64,
+    /// Longest dependent chain of object-store stages.
+    pub dependency_depth: Option<u64>,
+    /// Serial LIST pages.
+    pub serial_list_pages: Option<u64>,
+    /// Service batches.
+    pub service_batches: Option<u64>,
+    /// GET wire bytes.
+    pub wire_bytes: Option<u64>,
+}
+
+impl Default for IoBudgetConfig {
+    fn default() -> Self {
+        IoBudgetConfig {
+            requests_per_commit: BUDGETED_REQUESTS_PER_UNSEALED_FLUSH,
+            headroom_num: REQUEST_BUDGET_HEADROOM_NUM,
+            headroom_den: REQUEST_BUDGET_HEADROOM_DEN,
+            fixed_overhead: REQUEST_BUDGET_FIXED_OVERHEAD,
+            dependency_depth: None,
+            serial_list_pages: None,
+            service_batches: None,
+            wire_bytes: None,
+        }
+    }
+}
+
+impl IoBudgetConfig {
+    /// The request budget derived from the observed commit rate:
+    /// `commit_records x requests_per_commit x headroom + fixed_overhead`.
+    pub fn commit_rate_request_budget(&self, commit_records: u64) -> u64 {
+        RequestBudgetParts {
+            per_shard_allowance: commit_records.saturating_mul(self.requests_per_commit),
+            headroom_num: self.headroom_num,
+            headroom_den: self.headroom_den,
+            fixed_overhead: self.fixed_overhead,
+        }
+        .budget(1)
+    }
+}
+
 /// The derived per-query S3 request budget for a deployment's shard count,
 /// flush cadence and seal margin (ADR-1306 decisions 1 to 3).
 pub fn derive_max_s3_requests_for(
