@@ -12,8 +12,8 @@
 //! admitted key's offset and length, so the test can list what was admitted.
 //!
 //! A `has_word` statement plans each object from its tail sections and scans
-//! BLOCKS ranges; an equality on the undeclared `zone` attribute makes the
-//! plan read BLOCKS bytes itself. Each runs twice. Under `tail` the second
+//! BLOCKS ranges; a `ts` window alone that cuts into the first and last
+//! objects makes the plan read BLOCKS bytes itself. Each runs twice. Under `tail` the second
 //! `has_word` run is served its long-tail objects' tail extents from the cache,
 //! fetches each short-tail object's probe again and still fetches every BLOCKS
 //! byte, and the second equality run fetches every plan BLOCKS byte again.
@@ -62,7 +62,13 @@ const BLOCKS_PER_GROUP: usize = 4;
 const TOKEN: &str = "acme-token";
 
 const HAS_WORD: &str = "SELECT ts, body FROM logs WHERE has_word(body, 'timeout') ORDER BY ts";
-const UNDECLARED_EQUALITY: &str = "SELECT COUNT(*) FROM logs WHERE attrs['zone'] = 'a'";
+/// A `ts` window alone, from ts 201 in object 0 to ts 9,500 in object 5: no
+/// block-decision arm, so those two objects, which it overlaps in part, plan
+/// through the whole-object fallback and read BLOCKS bytes. An attribute
+/// equality plans from tail sections (ADR-5009, 2026-12-14 amendment) and
+/// reads none.
+const PARTIAL_WINDOW: &str = "SELECT COUNT(*) FROM logs WHERE ts BETWEEN \
+     TIMESTAMP '1970-01-01 00:00:00.000000201' AND TIMESTAMP '1970-01-01 00:00:00.000009500'";
 
 /// See `build_sql_state`'s default `SystemClock`: a clock frozen at
 /// [`NOW_NS`] keeps the epoch-start window an ordinary four hours.
@@ -574,8 +580,8 @@ async fn cache_admit_tail_serves_tails_and_never_blocks() {
     );
 
     // A plan that reads BLOCKS bytes itself pays them again on the repeat.
-    let first = post_sql(&app, UNDECLARED_EQUALITY).await;
-    let second = post_sql(&app, UNDECLARED_EQUALITY).await;
+    let first = post_sql(&app, PARTIAL_WINDOW).await;
+    let second = post_sql(&app, PARTIAL_WINDOW).await;
     assert_eq!(first["rows"], second["rows"]);
     let first_whole = phase(&first, "plan", "wholeObjectWireBytes");
     assert!(first_whole > 0, "the plan reads BLOCKS bytes: {first}");
@@ -665,8 +671,8 @@ async fn cache_admit_all_serves_blocks_on_the_repeat() {
         "{second}"
     );
 
-    let first = post_sql(&app, UNDECLARED_EQUALITY).await;
-    let second = post_sql(&app, UNDECLARED_EQUALITY).await;
+    let first = post_sql(&app, PARTIAL_WINDOW).await;
+    let second = post_sql(&app, PARTIAL_WINDOW).await;
     assert!(phase(&first, "plan", "wholeObjectWireBytes") > 0, "{first}");
     assert_eq!(
         phase(&second, "plan", "wholeObjectWireBytes"),
