@@ -21235,8 +21235,8 @@ mod failed_get_accounting_tests {
     //! untenanted whole-object fetch, the ranged footer probe, the ranged
     //! BLOCKS read, the key-index leaf range and the version re-read.
 
-    use super::*;
     use super::plan_block_stats_tests::RangeRecordingStore;
+    use super::*;
     use ravel_catalog::SegmentLevel;
     use ravel_logseg::writer::ObjectIdentity;
     use ravel_logseg::{RlogWriter, stream_attrs_bytes};
@@ -21402,7 +21402,10 @@ mod failed_get_accounting_tests {
     async fn a_failed_whole_object_get_is_one_request_and_no_bytes() {
         let bytes = object();
         let size = bytes.len() as u64;
-        assert!(size < DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD, "whole-object path");
+        assert!(
+            size < DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD,
+            "whole-object path"
+        );
         for cached in [false, true] {
             let fault = failing_nth(&bytes, 1).await;
             let mut f = LogSegmentFetcher::new(fault.clone());
@@ -21416,7 +21419,10 @@ mod failed_get_accounting_tests {
             let seg = seg_ref(size);
 
             let err = whole_scan(&f, &seg, &statement).await;
-            assert!(err.is_err(), "cached {cached}: the injected failure surfaces");
+            assert!(
+                err.is_err(),
+                "cached {cached}: the injected failure surfaces"
+            );
             assert_eq!(
                 fault.fault_count(Op::Get, FaultKind::Permanent),
                 1,
@@ -21577,11 +21583,19 @@ mod failed_get_accounting_tests {
             let read = || f.read_leaf_range(KEY, [8u8; 32], TENANT, 4, 16, statement.key_index());
             assert!(read().await.is_err(), "cached {cached}");
             assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
-            assert_eq!(gets(&statement.snapshot().key_index), (1, 0), "cached {cached}");
+            assert_eq!(
+                gets(&statement.snapshot().key_index),
+                (1, 0),
+                "cached {cached}"
+            );
             read().await.expect("second read");
             let snap = statement.snapshot();
             assert_eq!(gets(&snap.key_index), (2, 16), "cached {cached}");
-            assert_eq!(snap.refetch, crate::RefetchCounts::default(), "cached {cached}");
+            assert_eq!(
+                snap.refetch,
+                crate::RefetchCounts::default(),
+                "cached {cached}"
+            );
         }
     }
 }

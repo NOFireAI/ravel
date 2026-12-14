@@ -2317,7 +2317,10 @@ async fn io_report_counts_a_failed_rlog_get_in_its_phase_and_as_retried() {
     assert_eq!(log.requests_containing(&data_key).len(), 2);
     use ravel_query::QueryPhase;
     let data_phase = outcome.io_report.shape.phases[QueryPhase::Scan.index()];
-    assert_eq!(data_phase.get_requests, 2, "the failed data GET and its retry");
+    assert_eq!(
+        data_phase.get_requests, 2,
+        "the failed data GET and its retry"
+    );
     assert_eq!(data_phase.retried_requests, 1, "the failed one, discarded");
     assert_eq!(
         data_phase.retried_wire_bytes, 0,

@@ -5920,9 +5920,13 @@ The figures, per phase and in `totals`:
 
 - `getRequests`, `listRequests`, `headRequests`: requests by kind, as the
   statement's accounting handles counted them. Each LIST page is one
-  request. `requests` is their sum. A GET that failed is counted on the
-  catalog, metrics, spans and KEY_IDX paths; the logs fetcher counts a GET
-  only once it has returned, so a failed RLOG GET is in no figure.
+  request. `requests` is their sum. A GET that failed is counted as one
+  request and no wire bytes in the phase that issued it, on every path:
+  catalog, metrics, spans, KEY_IDX and the logs fetcher's RLOG reads. The
+  same request counts toward `max_s3_requests`, and appears in that phase's
+  `stats.phases` `s3GetRequests` when its attempt is the one that succeeded.
+  A failed RLOG GET fetched nothing, so it is not a re-fetch in
+  `stats.refetch`.
 - `wireBytes`: GET response body bytes as transferred, range reads included,
   the same bytes as `stats.phases`' `s3GetWireBytes` summed over attempts.
   LIST and HEAD responses are not counted.
