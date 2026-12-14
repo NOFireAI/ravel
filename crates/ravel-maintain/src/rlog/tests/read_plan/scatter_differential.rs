@@ -871,18 +871,20 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
 }
 
 /// F1 with every published part's PUT delayed on a paused clock, part `i`
-/// by 3, 1 or 2 delays as `i % 3` is 0, 1 or 2, under 2 range workers: the
-/// PUTs complete out of part order, each part is PUT once, and the route
-/// publishes the two-level merge's segment keys, segment bytes and
-/// compaction record bytes. Its request lines count one part PUT per part,
-/// each of them timed.
+/// by 3, 1 or 2 delays as `i % 3` is 0, 1 or 2, under one range worker, so
+/// any two PUTs out of order are that worker's: the PUTs complete out of
+/// part order, each part is PUT once, and the route publishes the two-level
+/// merge's segment keys, segment bytes and compaction record bytes. Its
+/// request lines count one part PUT per part, each of them timed.
 #[tokio::test(start_paused = true)]
 async fn f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of_order() {
     let fixture = f1();
     let rows = unit_rows(&fixture);
     let base = f1_config(&fixture).await;
-    let settings = l8(1, [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS], 16384);
-    assert_eq!(settings.range_workers, 2);
+    let settings = Settings {
+        range_workers: 1,
+        ..l8(1, [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS], 16384)
+    };
     let config = settings.apply(&base);
     let name = "scatter-f1-put-order";
     let off = CompactorConfig {
@@ -934,7 +936,7 @@ async fn f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of
         "the route built every row"
     );
     let built = run.line("scatter route built the unit");
-    assert_eq!(log_field(&built, "range_workers"), 2, "{built}");
+    assert_eq!(log_field(&built, "range_workers"), 1, "{built}");
 
     let mut order: Vec<usize> = store
         .completed()
