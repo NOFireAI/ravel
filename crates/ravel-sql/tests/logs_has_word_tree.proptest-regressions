@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e5e05b06851f9a1a3e8fc2bc3fea16233642558f0f848e6ea5239da824a9a3ca # shrinks to objects = [[("", "")]], rows_per_block = 1, words = ["failed"], tree = Or([Leaf(0), Not(Leaf(0))]), on_severity = false
+cc 99d3f0f5c154bb017b857a52a01ee2712aad4eb01051c6980b27acdf3788ba59 # shrinks to objects = [[("charge ", "")]], rows_per_block = 1, words = ["cache", " - ", "error"], tree = Or([Leaf(2), And([Not(Leaf(4)), Leaf(1)])]), on_severity = false

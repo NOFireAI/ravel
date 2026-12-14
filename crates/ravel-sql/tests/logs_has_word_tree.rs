@@ -368,12 +368,14 @@ proptest! {
 ///
 /// - Q09's shape, `(error AND failed) OR (charge AND cache)`, scans fewer
 ///   blocks than the total and at least the 24 blocks holding a pair, and
-///   its rows equal the unpushed filter's. Blocks holding `error` alone or
-///   `charge` alone are not matched, so an AND read as an OR at depth 2
-///   would return extra rows, and an OR pruned when one child is provably
-///   false would drop the pair blocks.
+///   its rows equal the unpushed filter's. An OR pruned when one child is
+///   provably false would drop the pair blocks.
 /// - The same tree under a NOT at the root prunes no block, and its rows
 ///   equal the unpushed filter's.
+/// - `(error AND failed) OR NOT (error OR failed OR other)` keeps every
+///   block (an OR with an unknown child), so the row match alone rejects the
+///   blocks holding `error` alone or `failed` alone: an AND read as an OR at
+///   depth 2 would return them.
 #[test]
 fn has_word_tree_pushdown_matches_unpushed_on_a_separable_fixture() {
     const BODIES: &[&str] = &[
@@ -428,5 +430,16 @@ fn has_word_tree_pushdown_matches_unpushed_on_a_separable_fixture() {
             pushed.blocks_scanned, pushed.blocks_total,
             "a NOT at the root prunes no block"
         );
+
+        // A NOT beside the pairs keeps every block, so the row match alone
+        // decides the `error` and `failed` rows.
+        let beside = "(has_word(body, 'error') AND has_word(body, 'failed')) \
+                      OR NOT (has_word(body, 'error') OR has_word(body, 'failed') \
+                      OR has_word(body, 'other'))";
+        let (pushed, unpushed) = pushed_and_unpushed(&store, &snapshot, beside).await;
+        assert!(!pushed.filtered);
+        assert_eq!(pushed.rows.len(), 48, "{:?}", pushed.rows);
+        assert_eq!(pushed.rows, unpushed.rows);
+        assert_eq!(pushed.blocks_scanned, pushed.blocks_total);
     });
 }
