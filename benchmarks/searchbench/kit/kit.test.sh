@@ -635,6 +635,9 @@ judge_case "judge reports a probe phase with a 0 cold sum as not applicable" 0 '
 judge_case "judge reports a keyIndex phase with a 0 cold sum as not applicable" 0 '^N/A +hot_tail_section_ratio_keyindex +not applicable: the cold tries read 0 bytes in this phase'
 judge_case "judge reports a plan phase with a 0 cold sum as not applicable while keyIndex has bytes" 0 '^N/A +hot_tail_section_ratio_plan +not applicable' coldtail0=1 keyidx=all
 judge_case "judge fails every phase at a 0 cold sum as not computable" 1 '^ERROR +hot_tail_section_ratio not computable: .* sum to 0 in every phase' coldtail0=1
+# Catches: a phase whose cold tries read nothing but whose hot tries read tail
+# bytes reported as not applicable, which would pass a cache that never served.
+judge_case "judge fails a keyIndex phase with a 0 cold sum and hot bytes" 1 '^ERROR +hot_tail_section_ratio_keyindex not computable: the cold tries read 0 bytes in this phase over the common set but the hot tries read [0-9]+$' keyidx=all keycold=0 keyhot=30000
 judge_case "judge reports the per-phase ratios missing when no phase is computable" 1 '^MISSING hot_tail_section_ratio_keyindex' coldtail0=1
 # Catches: an answered common-set statement with no S3 figures left out of the
 # GET sum silently, or timed-out statements (which write no stats line)

@@ -191,9 +191,10 @@ A `stats.jsonl` line carries these fields:
   treats them as it treats the plan's (issue #5121).
 - `keyIndexS3GetWireBytes`: the `keyIndex` phase's `s3GetWireBytes`, or 0
   where the response has none. The sum above also includes these bytes. The
-  phase reads only KEY_IDX, a tail section, so the judge leaves them out of
-  the leak check and judges their hot over cold ratio on its own (ADR-5087
-  decision 4 as amended, issue #5132).
+  phase reads KEY_IDX, a tail section, and catalog key-index leaf ranges;
+  neither holds a row, so the judge leaves them out of the leak check and
+  judges their hot over cold ratio on its own (ADR-5087 decision 4 as
+  amended, issue #5132).
 - `segmentsPruned`, summed over `stats.signals[]`, or null where the
   response has none.
 
