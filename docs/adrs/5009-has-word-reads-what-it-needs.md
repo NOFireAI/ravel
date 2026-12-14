@@ -91,7 +91,8 @@ of it again.** A count needs body plus BLOOM, 6.2 GB. Q01 reads 24.0 GB.
 
    docs/query-engine.md:1011-1014 is amended to say so, in the same change.
    The 2026-12-13 tail-plan amendment below widens this decision to
-   `has_word` beside arms the tail sections decide.
+   `has_word` beside arms the tail sections decide, and the 2026-12-14
+   amendment below to those arms with no `has_word` arm.
 2. **A body is matched in one pass with no per-row allocation.**
    - The query's tokens are computed once per predicate per batch, not per
      row.
@@ -223,7 +224,8 @@ plan and its carry stay as decision 1 describes them.
    only decoded BLOCKS cells decide keeps today's path. That covers a
    `LIKE '%x%'` (`Contains`) arm beside `has_word`, with or without other
    arms, and a content arm that is not `has_word`. A statement with no
-   `has_word` arm is outside this ADR.
+   `has_word` arm is outside this ADR (the 2026-12-14 amendment below brings
+   in one whose arms the tail sections decide).
 3. **The plan's wire bytes are split by what they read.** The SQL
    `stats.phases` `plan` entry reports, beside its phase figures, the bytes
    and GETs of tail-section reads, of whole-object (data) reads, and the
@@ -237,3 +239,46 @@ benchmark or test that used one of them as its whole-object fallback vehicle
 changes it to a `Contains` shape. The ravel-sql fallback tests and
 ravel-bench's whole-object vehicle (`PROBE_MISS_SQL`, `has_word` beside a
 `LIKE` on a declared column) use one.
+
+## Amendment (2026-12-14): the tail-section plan covers statements with no has_word arm
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-13): the tail-section plan covers has_word beside tail-decided arms" pointer="2026-12-14 amendment" -->
+
+Issue #5137 (epic #5060). The 2026-12-13 amendment left a statement with no
+`has_word` arm outside this ADR. Above the whole-object bound such a
+statement with an attribute equality took the whole-object plan read, though
+the tail sections decide every arm it holds. SearchBench Q73 is that shape: an equality on
+`service.name` and a 30-minute `ts` window, `ORDER BY ts DESC LIMIT 100`. On
+the kept 1B tenant with caches off it took 10.74 s and 15.7 GB, of which
+14.07 GB were 323 whole-object plan GETs and 1.57 GB the scan's re-fetch
+(#5072 comment 7702158815).
+
+1. **The content list may be empty.** `LogQuery::plan_from_tail_sections`
+   accepts a statement when all of these hold:
+   - every content arm is a `has_word` arm in decision 1's sense, and there
+     may be none;
+   - every prune arm is one the 2026-12-13 amendment's item 1 lists;
+   - it holds at least one block-decision arm: a `has_word` arm, such a
+     prune arm, a stream-attribute arm or a KEY_IDX arm.
+2. **The plan places what the reader reads.** The plan reads the suffix
+   probe and the directories the probe missed. It places BLOOM only for a
+   `has_word` arm and POSTINGS only for an attribute equality
+   (`FilterSections::for_query`). The survivors are the reader's own prune
+   over those sections. A section the footer lists that the plan did not
+   place stays a hard error (`LogSegError::Unplaced`). An equality on a field
+   POSTINGS holds no entry for prunes nothing there: the survivors widen, and
+   the scan evaluates the equality per row.
+3. **What does not change.** A statement with no block-decision arm (a `ts`
+   window alone, with or without pending erasure) keeps its route. A
+   `Contains` arm, or any other content arm that is not `has_word`, keeps the
+   whole-object plan. The TopK threshold logic is unchanged: under a
+   confirmed `ORDER BY ts [DESC] LIMIT k` threshold the tail plan's survivors
+   feed the scan as other planned survivors do.
+
+Consequences: `plan_full_reads` stops counting the shapes item 1 adds, Q73's
+among them. A statement whose only block arms are numeric ranges already
+planned without a BLOCKS byte on the skip-index branch; it now takes the tail
+plan, which also carries its tail bytes into the scan. A test that used an
+attribute equality alone as its whole-object plan vehicle moves to another
+shape: ravel-server's `cache_admit_tail` tests use a partial `ts` window.
+docs/query-engine.md lists the shapes that plan from the tail.

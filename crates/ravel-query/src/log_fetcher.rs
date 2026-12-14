@@ -449,21 +449,26 @@ impl LogQuery {
     }
 
     /// Whether a plan pass can name this query's surviving blocks from tail
-    /// sections alone (ADR-5009 decision 1 and its 2026-12-13 amendment): the
-    /// content list holds one or more `has_word` arms as
-    /// [`plan_has_word_only`](Self::plan_has_word_only) defines them and
-    /// nothing else, and every prune-only arm is one the skip index or
-    /// POSTINGS decides: a [`Predicate::NumRange`], a [`Predicate::NumNotEq`]
-    /// or an [`Predicate::Equals`] on an attribute (a declared `Str`/`Bytes`
-    /// column's equality, or `attrs['k'] = 'v'`). Stream-attribute arms
-    /// (resolved through STREAM_DIR) and KEY_IDX arms are allowed.
+    /// sections alone (ADR-5009 decision 1, its 2026-12-13 amendment and its
+    /// 2026-12-14 amendment): every content arm is a `has_word` arm as
+    /// [`plan_has_word_only`](Self::plan_has_word_only) defines them, every
+    /// prune-only arm is one the skip index or POSTINGS decides (a
+    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`] or an
+    /// [`Predicate::Equals`] on an attribute: a declared `Str`/`Bytes`
+    /// column's equality, or `attrs['k'] = 'v'`), and the query carries at
+    /// least one block-decision arm: a `has_word` content arm, a prune-only
+    /// arm, a stream-attribute arm (resolved through STREAM_DIR) or a KEY_IDX
+    /// arm. The content list may be empty.
     ///
     /// For such a query `RlogReader::scan_blocks` reads SKIP_IDX, PAGE_DIR,
-    /// STREAM_DIR, FIELD_DIR, BLOOM and, for an attribute equality, POSTINGS,
-    /// and no BLOCKS byte, so the plan places those sections
-    /// ([`FilterSections::for_query`]) and runs that prune on them. A content
-    /// arm of any other kind (a `Contains`, an `Equals` on the body) keeps the
-    /// whole-object plan.
+    /// STREAM_DIR and FIELD_DIR, BLOOM only for a `has_word` content arm,
+    /// POSTINGS only for an attribute equality, and no BLOCKS byte, so the
+    /// plan places those sections ([`FilterSections::for_query`]) and runs
+    /// that prune on them. A content arm of any other kind (a `Contains`, an
+    /// `Equals` on the body) keeps the whole-object plan. A query with no
+    /// block-decision arm at all (only the ts window, or only pending
+    /// erasure) is not accepted here: its route is the one
+    /// [`is_block_predicate_free`](Self::is_block_predicate_free) decides.
     ///
     /// Destructures `Self` by name for the reason
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
@@ -484,15 +489,21 @@ impl LogQuery {
             ts_min_ns: _,
             ts_max_ns: _,
             // Resolved through STREAM_DIR into a `StreamIn` arm.
-            stream_attrs: _,
+            stream_attrs,
             content,
             prune,
+            // Filters decoded rows; it decides no block.
             erasure: _,
             // Probed in KEY_IDX before the directories are read.
-            key_equals: _,
-            key_in: _,
+            key_equals,
+            key_in,
         } = self;
-        !content.is_empty() && content.iter().all(has_word_only) && prune.iter().all(tail_decided)
+        let block_decision = !content.is_empty()
+            || !prune.is_empty()
+            || !stream_attrs.is_empty()
+            || !key_equals.is_empty()
+            || key_in.is_some();
+        block_decision && content.iter().all(has_word_only) && prune.iter().all(tail_decided)
     }
 }
 
@@ -2799,9 +2810,9 @@ impl LogSegmentFetcher {
             // Fallback: a predicate the skip index cannot decide (a `has_word`/`equals`
             // content arm with only a per-block bloom, an attribute-equality POSTINGS
             // prune, a stream filter), or an object at or below
-            // `plan_whole_object_bound`. `plan_segment_keyed` plans from BLOOM
-            // instead (ADR-5009 decision 1 and its 2026-12-13 amendment) only a
-            // query that passes `LogQuery::plan_from_tail_sections`, on an object
+            // `plan_whole_object_bound`. `plan_segment_keyed` plans from the
+            // tail sections instead (ADR-5009 decision 1 and its amendments)
+            // only a query that passes `LogQuery::plan_from_tail_sections`, on an object
             // above the bound whose
             // event span is ordered and overlaps the window. Such a query reaches
             // this fallback only for an object at or under the bound or with an
@@ -2964,13 +2975,14 @@ impl LogSegmentFetcher {
     /// other segment, and every query with no arm, is planned by
     /// `plan_segment` over the query without its arms, with nothing
     /// restricted, except a query the tail sections decide
-    /// ([`plans_from_blooms`](Self::plans_from_blooms): `has_word` arms, alone
-    /// or beside numeric, attribute-equality, stream-attribute or key arms) on
-    /// an object above
+    /// ([`plans_from_blooms`](Self::plans_from_blooms): `has_word`, numeric,
+    /// attribute-equality, stream-attribute or key arms, at least one and
+    /// nothing else) on an object above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound) whose span
     /// is ordered and overlaps the window (ADR-5009 decision 1). That one is
-    /// planned from the footer probe, the four directories and BLOOM, with no
-    /// BLOCKS byte read: its survivors are the reader's own prune, nothing is
+    /// planned from the footer probe, the four directories and the filter
+    /// sections its arms read (BLOOM for `has_word`, POSTINGS for an
+    /// attribute equality), with no BLOCKS byte read: its survivors are the reader's own prune, nothing is
     /// restricted, and the tail bytes it read are returned in
     /// [`KeyedSegmentPlan::sections`] for the scan to place. The probe's reads
     /// are charged to `key_index_accounting`, the rest to `plan_accounting`.
@@ -3193,10 +3205,11 @@ impl LogSegmentFetcher {
 
     /// Whether [`plan_segment_keyed`](Self::plan_segment_keyed) plans
     /// `seg_ref` from its tail sections rather than reading it whole
-    /// (ADR-5009 decision 1 and its 2026-12-13 amendment): the query's block
-    /// predicate is `has_word` arms with only tail-decided prune, stream and
-    /// KEY_IDX arms beside them ([`LogQuery::plan_from_tail_sections`]) and
-    /// the object is above
+    /// (ADR-5009 decision 1 and its 2026-12-13 and 2026-12-14 amendments):
+    /// the query's block predicate is `has_word` content arms, tail-decided
+    /// prune arms, stream-attribute arms and KEY_IDX arms, at least one of
+    /// them and nothing else, the content list possibly empty
+    /// ([`LogQuery::plan_from_tail_sections`]), and the object is above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound). The caller
     /// still requires an ordered span that overlaps the query window. A query
     /// with KEY_IDX arms probes KEY_IDX first; unless an arm is absent it then
@@ -5819,7 +5832,8 @@ pub(crate) enum PlanKeys<'a> {
     /// A tier-2 `Blocks` answer: no KEY_IDX byte is read.
     Known(&'a [u32]),
     /// No key restriction: a tail-decided query with no KEY_IDX arm
-    /// ([`LogQuery::plan_from_tail_sections`], ADR-5009 decision 1), planned
+    /// ([`LogQuery::plan_from_tail_sections`], ADR-5009 decision 1 and its
+    /// amendments), planned
     /// from the directories and the filter sections its arms need, whose tail
     /// bytes are carried.
     Unrestricted,
@@ -15008,6 +15022,158 @@ mod assembly_buffer_tests {
 }
 
 #[cfg(test)]
+mod plan_from_tail_sections_tests {
+    //! Which queries `LogQuery::plan_from_tail_sections` accepts (ADR-5009
+    //! decision 1 and its 2026-12-13 and 2026-12-14 amendments).
+
+    use super::*;
+    use crate::erasure::ErasurePredicate;
+    use ravel_logseg::FieldType;
+
+    fn query() -> LogQuery {
+        LogQuery::new(0, 1_000)
+    }
+
+    fn has_word() -> Predicate {
+        Predicate::HasWord {
+            field: FieldSel::Body,
+            word: "error".into(),
+        }
+    }
+
+    fn attr_eq() -> Predicate {
+        Predicate::Equals {
+            field: FieldSel::Attr("service.name".into()),
+            value: AttrValue::Str("cart".into()),
+        }
+    }
+
+    fn num_range() -> Predicate {
+        Predicate::NumRange {
+            field: FieldSel::Attr("code".into()),
+            ty: FieldType::I64,
+            min: Some(0),
+            max: Some(10),
+        }
+    }
+
+    fn contains() -> Predicate {
+        Predicate::Contains {
+            key: "region".into(),
+            needle: "eu".into(),
+            negated: false,
+        }
+    }
+
+    fn key_arm() -> KeyEquals {
+        KeyEquals::new(
+            "request.id",
+            KeyType::Str,
+            ravel_logseg::key_index::key8_str("r2"),
+        )
+    }
+
+    /// A block-decision arm with no content arm plans from the tail: an
+    /// attribute equality (Q73's shape), a numeric range, a numeric
+    /// not-equal, a stream-attribute arm, a KEY_IDX arm, and the equality
+    /// beside the range.
+    #[test]
+    fn a_block_decision_arm_without_content_is_accepted() {
+        let accepted = [
+            ("attribute equality", query().with_prune(attr_eq())),
+            ("numeric range", query().with_prune(num_range())),
+            (
+                "numeric not-equal",
+                query().with_prune(Predicate::NumNotEq {
+                    field: FieldSel::Attr("code".into()),
+                    value: 3,
+                }),
+            ),
+            (
+                "stream attribute",
+                query().with_stream_attr(StreamAttrEquals::new(
+                    "service.name",
+                    AttrValue::Str("cart".into()),
+                )),
+            ),
+            ("KEY_IDX arm", query().with_key_equals(key_arm())),
+            (
+                "equality and range",
+                query().with_prune(attr_eq()).with_prune(num_range()),
+            ),
+        ];
+        for (label, q) in accepted {
+            assert!(q.content.is_empty(), "{label}: no content arm");
+            assert!(q.plan_from_tail_sections(), "{label}");
+        }
+    }
+
+    /// A query with no block-decision arm keeps the route
+    /// `is_block_predicate_free` gives it: the ts window alone, and the ts
+    /// window with only pending erasure.
+    #[test]
+    fn no_block_decision_arm_is_refused() {
+        let bare = query();
+        assert!(bare.is_block_predicate_free());
+        assert!(!bare.plan_from_tail_sections(), "ts window alone");
+        let erased = query().with_erasure(vec![ErasurePredicate::new(
+            vec![("user".into(), "u1".into())],
+            0,
+            0,
+        )]);
+        assert!(!erased.plan_from_tail_sections(), "pending erasure alone");
+    }
+
+    /// Any content arm that is not `has_word` keeps the whole-object plan,
+    /// with or without a block-decision arm beside it; `has_word` beside the
+    /// equality is accepted as before.
+    #[test]
+    fn a_non_has_word_content_arm_is_refused() {
+        assert!(
+            !query()
+                .with_prune(attr_eq())
+                .with_content(contains())
+                .plan_from_tail_sections(),
+            "Contains beside an attribute equality"
+        );
+        assert!(
+            !query().with_content(contains()).plan_from_tail_sections(),
+            "Contains alone"
+        );
+        assert!(
+            !query()
+                .with_content(Predicate::Equals {
+                    field: FieldSel::Body,
+                    value: AttrValue::Str("x".into()),
+                })
+                .plan_from_tail_sections(),
+            "Equals on the body"
+        );
+        assert!(
+            query()
+                .with_prune(attr_eq())
+                .with_content(has_word())
+                .plan_from_tail_sections(),
+            "has_word beside an attribute equality"
+        );
+    }
+
+    /// A prune-only arm the tail sections do not decide keeps the
+    /// whole-object plan, with no content arm too.
+    #[test]
+    fn a_prune_arm_the_tail_does_not_decide_is_refused() {
+        assert!(
+            !query()
+                .with_prune(Predicate::Equals {
+                    field: FieldSel::Body,
+                    value: AttrValue::Str("x".into()),
+                })
+                .plan_from_tail_sections()
+        );
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tail_section_placement_tests {
     //! Which tail sections the scan over a ranged open reads, and which the
@@ -16631,16 +16797,26 @@ mod read_gate_tests {
     /// records the one open: one under plan, none on the key-index handle the
     /// probe's KEY_IDX read is charged to.
     ///
+    /// The `Contains` arm keeps the statement off the tail plan, which a
+    /// KEY_IDX arm alone now takes (ADR-5009, 2026-12-14 amendment).
+    ///
     /// FLIP: also counting in the `Unkeyed` arm before the hand-off reads
     /// `left: (2, 0), right: (1, 0)`.
     #[tokio::test]
     async fn a_declined_key_probe_hands_off_one_open_under_plan() {
         let (fetcher, seg_ref) = keyed_fixture().await;
-        let query = LogQuery::new(i64::MIN, i64::MAX).with_key_equals(KeyEquals::new(
-            "user.id",
-            KeyType::Str,
-            ravel_logseg::key_index::key8_str("u1"),
-        ));
+        let query = LogQuery::new(i64::MIN, i64::MAX)
+            .with_key_equals(KeyEquals::new(
+                "user.id",
+                KeyType::Str,
+                ravel_logseg::key_index::key8_str("u1"),
+            ))
+            .with_content(Predicate::Contains {
+                key: "region".into(),
+                needle: "eu".into(),
+                negated: false,
+            });
+        assert!(!query.plan_from_tail_sections(), "the Contains arm keeps the unkeyed route");
         let plan = QueryAccounting::new();
         let key_index = QueryAccounting::new();
         let keyed = fetcher
