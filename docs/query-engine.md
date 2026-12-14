@@ -4635,6 +4635,84 @@ is the entry's `s3GetWireBytes` unless the statement also loaded a logs
 `wholeObjectWireBytes` 0. `logs_has_word_plan_bytes::plan_bytes_split_into_tail_whole_and_bridged`
 pins the exact split per bucket on a tail-section plan and on a fallback
 plan, and the six keys on the fallback plan's rendered `plan` entry.
+`owned_block_plan_tests::a_front_directory_gap_is_bridged_in_the_plan_wire_split`
+(`crates/ravel-query/src/log_fetcher.rs`) pins the bridged pair on an object
+holding STREAM_DIR and FIELD_DIR at the front with a 64-byte gap between
+them: one front GET reads both, and the plan's split carries
+`bridgedWireBytes` 64 and `bridgedGetRequests` 1.
+
+**Re-fetched bytes.** On `/api/v1/sql`, every entry of
+`stats.phases` and of each table's `phases` carries two more fields, and
+`stats` carries a `refetch` object. They count the RLOG bytes a statement
+fetched more than once for the same object. They are accounting only:
+nothing about what is fetched changes. The PromQL rendering does not carry
+them.
+
+- `refetchWireBytes`: wire bytes this phase's GETs fetched that an earlier
+  GET of the same statement had already fetched for the same object key.
+- `refetchGetRequests`: this phase's GETs that fetched at least one such
+  byte.
+
+Both are inside the entry's `s3GetWireBytes` and `s3GetRequests`, not added
+to them. A GET is charged to the phase that issued it: a scan that re-reads
+bytes its plan read charges them to `scan` (or to `probe`, for a data
+read's metadata GET).
+
+What is tracked: every live GET the RLOG fetcher (`LogSegmentFetcher` and
+its `BlockRangeFetcher`) issues through a fetcher clone that carries the
+statement's re-fetch scope. The SQL logs scan gives each partition's
+fetcher one (`LogsScanExec::execute`), and TopK late materialization's row
+fetch gives its fetcher one too, with no partition. That covers the plan,
+probe, scan, fetch and key-index reads of a logs statement, the key-index
+leaf ranges among them. Bytes served from a read cache, and bytes handed
+over from another caller's in-flight read, are not GETs and are never
+counted. The `alerts` and `audit` scans, the spans and metrics readers,
+catalog reads and the PromQL engine carry no scope, so their figures are 0.
+
+How overlap is counted: the tracker keeps, per object key, the union of
+the byte intervals the statement has fetched, each byte tagged with the
+phase and partition of the GET that first fetched it. A GET's overlap is
+taken against that union, so three reads of the same bytes count those bytes
+twice. A GET is recorded when it completes, so of two concurrent GETs of
+the same bytes the one that completes second is the re-fetch. The tracker
+belongs to one attempt's accounting handles: a snapshot retry builds fresh
+ones, so its reads are not compared with the failed attempt's, and `stats`
+reports the attempt that succeeded.
+
+`stats.refetch` splits the re-fetched bytes by cause, comparing the
+re-fetching GET with the GET that first fetched the bytes:
+
+- `otherPhaseWireBytes`: the first fetch was in another phase (a plan read,
+  then a scan read of the same bytes).
+- `otherPartitionWireBytes`: same phase, another partition.
+- `samePartitionWireBytes`: same phase, same partition.
+- `unattributedGetRequests` and `unattributedWireBytes`: the GETs, and their
+  wire bytes, the tracker's bound kept it from storing or comparing.
+
+The three cause figures sum to the phases' `refetchWireBytes`. The
+partition is the DataFusion partition whose execution issued the GET. The
+shared plan pass runs inside whichever partition polls it first, so plan
+reads carry that partition.
+
+The bound: the tracker stores at most 8,192 intervals per object and
+131,072 per statement (`REFETCH_MAX_INTERVALS_PER_OBJECT`,
+`REFETCH_MAX_INTERVALS`). Intervals of one object are merged on insert
+where they touch and share an origin. A GET whose insert would pass either
+bound is neither stored nor compared: it is counted under
+`unattributedGetRequests` and `unattributedWireBytes`, and whenever that
+count is nonzero every re-fetch figure is a lower bound. The intervals are
+dropped with the attempt's accounting handles at statement end.
+
+`refetch::tests` (`crates/ravel-query/src/refetch.rs`) pins the union, the
+cause rules and both bounds;
+`refetch_whole_object_tests::uncached_reads_report_each_cause_exactly`
+(`log_fetcher.rs`) pins one object's size per cause on the whole-object
+path, and `cache_hits_are_not_refetches` pins zero with a read cache;
+`a_reexecuted_partition_refetches_everything_it_reads`
+(`crates/ravel-sql/src/logs_scan/scan.rs`) pins that a partition's GETs
+reach the tracker; and `stats_signals_is_rendered_in_the_json_response` in
+`services/ravel-server/tests/sql_endpoint.rs` pins the rendered fields and
+`stats.refetch`'s key set on the response.
 
 Every table's reads record into an accounting handle of its own, Parquet
 tables share one more, and a statement handle takes the charge that belongs
@@ -4689,7 +4767,7 @@ counterpart for (ADR-2677 decision 4), rendered by
 `stats.timings` holds wall times in fractional milliseconds, taken from
 monotonic stamps. They are wall-clock stages, not the request accounting
 buckets `stats.phases` names, and they live in their own object so the
-`stats.phases` key set stays at parity with PromQL:
+`stats.phases` key set gains no timing field PromQL lacks:
 
 - `attempts`: plan-and-execute attempts, 2 when the snapshot retry fired.
 - `resolveMs`: the snapshot resolve (`SqlExecutor::resolve`: the catalog
