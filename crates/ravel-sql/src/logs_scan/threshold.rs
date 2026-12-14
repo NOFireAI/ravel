@@ -89,7 +89,7 @@ impl TsBound {
 }
 
 /// The logs table's event-timestamp column name.
-const TS_COLUMN: &str = "ts";
+pub(super) const TS_COLUMN: &str = "ts";
 
 impl TopKThreshold {
     /// The unconfirmed threshold `filter` carries, when its leading key is the
