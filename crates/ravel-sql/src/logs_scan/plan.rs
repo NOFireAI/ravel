@@ -1571,9 +1571,9 @@ pub(super) fn global_order(
 /// A run's positions are ascending, since an open drains its blocks in block
 /// order and the ranged read binary-searches the blocks it owns. A descending
 /// run is therefore read in reverse of its global order; that changes when the
-/// TopK's threshold tightens, not which rows reach the TopK, because a block
-/// is skipped only when none of its rows can enter the heap (a tie is read)
-/// and the heap keeps the same rows whatever order they arrive in.
+/// TopK's threshold tightens, not which rows can reach the TopK, because a
+/// block is skipped only when none of its rows can enter the heap (a tie on
+/// `ts` is read), whatever order the run's blocks drain in.
 pub(super) fn global_runs(
     global: &[GlobalUnit],
     partitions: usize,
