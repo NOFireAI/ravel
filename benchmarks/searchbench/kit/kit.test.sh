@@ -447,10 +447,23 @@ for r in (1, 2, 3):
                 if opts.get("notail") == tag:
                     line["s3GetWireBytes"] -= tail
                     del line["planTailSectionWireBytes"]
+                # probetail=TAG|all: the probe phase's tail-section bytes,
+                # probecold (default 400000) on the cold try and probehot
+                # (default 0) on each hot try, on top of the line's bytes.
+                # Every other line carries no probe tail key.
+                if opts.get("probetail") in (tag, "all"):
+                    probe = int(opts.get("probecold", 400000) if k == 0 else opts.get("probehot", 0))
+                    line["s3GetWireBytes"] += probe
+                    line["probeTailSectionWireBytes"] = probe
+                # probewhole=TAG: 400000 more cold-try bytes from a probe
+                # whole-object read, which hot tries read none of.
+                if opts.get("probewhole") == tag and k == 0:
+                    line["s3GetWireBytes"] += 400000
                 # badtail=TAG badval=JSON, badresolve=TAG badval=JSON: that
                 # key on TAG's cold try in round 1 holds the JSON value.
                 if r == 1 and k == 0:
                     for opt, key in (("badtail", "planTailSectionWireBytes"),
+                                     ("badprobetail", "probeTailSectionWireBytes"),
                                      ("badresolve", "resolveS3GetWireBytes")):
                         if opts.get(opt) == tag:
                             line[key] = json.loads(opts["badval"])
@@ -558,11 +571,32 @@ judge_case "judge reads a stats line with no tail-section key without an error" 
 # Catches: a stats-line validation that checks resolveS3GetWireBytes but not
 # planTailSectionWireBytes. A negative tail figure then inflates the line's
 # data bytes, and a non-integer one is summed as a float or crashes the judge.
-BADKEYS_LINE='^ERROR +round 1 stats line [0-9]+: s3GetRequests, s3GetWireBytes, resolveS3GetWireBytes and planTailSectionWireBytes must be non-negative integers$'
+BADKEYS_LINE='^ERROR +round 1 stats line [0-9]+: s3GetRequests, s3GetWireBytes, resolveS3GetWireBytes, planTailSectionWireBytes and probeTailSectionWireBytes must be non-negative integers$'
 judge_case "judge refuses a stats line whose resolveS3GetWireBytes is negative" 1 "$BADKEYS_LINE" badresolve=Q07 badval=-1
 judge_case "judge refuses a stats line whose planTailSectionWireBytes is negative" 1 "$BADKEYS_LINE" badtail=Q07 badval=-1
 judge_case "judge refuses a stats line whose planTailSectionWireBytes is not an integer" 1 "$BADKEYS_LINE" badtail=Q07 'badval=1.5'
 judge_case "judge refuses a stats line whose planTailSectionWireBytes is a string" 1 "$BADKEYS_LINE" badtail=Q07 'badval="300000"'
+# Issue #5121. Catches: the same validation missing on probeTailSectionWireBytes.
+judge_case "judge refuses a stats line whose probeTailSectionWireBytes is negative" 1 "$BADKEYS_LINE" badprobetail=Q07 badval=-1
+judge_case "judge refuses a stats line whose probeTailSectionWireBytes is not an integer" 1 "$BADKEYS_LINE" badprobetail=Q07 'badval=1.5'
+judge_case "judge refuses a stats line whose probeTailSectionWireBytes is a string" 1 "$BADKEYS_LINE" badprobetail=Q07 'badval="400000"'
+# Catches: a probe tail figure larger than the line's bytes leaving negative
+# data bytes. 3000000 exceeds Q07's cold try's 1500000 wire bytes.
+judge_case "judge refuses probe tail-section bytes above the line's wire bytes" 1 '^ERROR +round 1 stats line [0-9]+: resolveS3GetWireBytes plus planTailSectionWireBytes plus probeTailSectionWireBytes exceeds s3GetWireBytes$' badprobetail=Q07 badval=3000000
+# Catches: a leak check that counts probe tail-section bytes as data. Q07's
+# cold try reads 400000 probe tail-section bytes its hot tries are served
+# from the cache, 29% of its 1400000 data bytes under that check, so it flags
+# all six hot tries. Every other line carries no probe tail key, so this run
+# also passes only if a missing key reads 0.
+judge_case "judge passes a hot try whose only drop is probe tail-section bytes" 0 '^PASS +hot_cache_leaks +0 ' probetail=Q07
+# Catches: the whole probe phase exempted. Q07's cold try also reads 400000
+# probe whole-object bytes, which are data, and its hot tries none.
+judge_case "judge flags a hot try whose probe whole-object bytes dropped" 1 '^MISS +hot_cache_leaks +6 ' probetail=Q07 probewhole=Q07
+# Catches: a ratio over plan tail-section bytes only (0.0000, which passes),
+# or one that adds probe bytes to the hot sum only (0.2000). Every common
+# statement reads 300000 plan and 300000 probe tail-section bytes cold and
+# 60000 probe bytes on each hot try: 60000 of 600000.
+judge_case "judge sums probe tail-section bytes into the hot tail-section ratio" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' probetail=all probecold=300000 probehot=60000
 # Catches: an answered common-set statement with no S3 figures left out of the
 # GET sum silently, or timed-out statements (which write no stats line)
 # counted as missing.

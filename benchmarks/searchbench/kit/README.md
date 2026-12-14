@@ -80,15 +80,19 @@ from try to try, and reports how many it left out as `leak_unchecked`
 (ADR-4991, LIMIT leak-check amendment). It compares data bytes only: each
 try's S3 wire bytes less its `resolve` bytes and less its plan phase's
 tail-section bytes (`planTailSectionWireBytes`, 0 where a stats line has
-none), so a whole-object plan read served from a cache is still a leak
-(ADR-5087 decision 4). Every other byte counts as data, including plan reads
-such as `.cstat` and every phase other than `resolve`. That is wider than
+none) and its probe phase's tail-section bytes (`probeTailSectionWireBytes`,
+0 where a stats line has none: the tail sections a scan reads live, which the
+read cache serves a hot try, issue #5121), so a whole-object plan read served
+from a cache is still a leak (ADR-5087 decision 4). Every other byte counts as
+data, including plan reads such as `.cstat`, the probe phase's whole-object
+reads and its reads issued before their footer was parsed, and every phase
+other than `resolve`. That is wider than
 ADR-5087's data bytes (the scan, probe, keyIndex and fetch phases plus the
 plan phase's whole-object and bridged-gap bytes), so while a hot try reads no
 more of the extra bytes than `leak_ratio` of its cold try's, the check flags
 every leak the ADR's definition flags and possibly more.
 `hot_tail_section_ratio` sums each common-set statement's larger hot try's
-plan tail-section bytes, as a fraction of the cold tries' same sum; a
+plan plus probe tail-section bytes, as a fraction of the cold tries' same sum; a
 1B run fails above 0.05, and any run fails when the cold sum is 0, which
 leaves the figure not computable.
 
