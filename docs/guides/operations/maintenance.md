@@ -2172,7 +2172,11 @@ ravel-cli erase status --tenant <name> --signal <signal>
 `erase status` prints the matchers and window of a `PENDING` request only.
 For a `COMPLETED` request it prints the request id, the times and the
 per-bucket dropped counts, so take the matchers and window from your own
-record of the original `erase submit`. After the request lines it can print
+record of the original `erase submit`. The counts list one line per bucket
+where a rewrite record names the request, with the records dropped there
+summed over the chain of rewrites below the bucket's live one, and 0 where the request's window
+reached the bucket but matched nothing. A bucket the window did not reach is
+not listed. A completion written by an older server lists no bucket. After the request lines it can print
 one legal-hold notice for the tenant and signal; see
 [Catalog objects under a hold](#catalog-objects-under-a-hold). After the run, resubmit every
 `COMPLETED` request with `ravel-cli erase submit` and those same matchers and

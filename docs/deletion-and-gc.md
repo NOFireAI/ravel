@@ -1143,10 +1143,10 @@ marker (ADR-2993, erasure amendment):
 
   **A completion record's bucket list is informational only.** No part of this
   rule reads `bucket_drops`: not the hold decision, and not the scope of the
-  observation. The field is optional on the wire, is written empty by the
-  production completion writer, and a writer that does populate it is not
-  obliged to enumerate every bucket it touched, so a present list can be
-  partial. Narrowing either the decision or the observation by such a list
+  observation. The field is optional on the wire, completions written by
+  older servers carry it empty, and the production completion writer lists
+  only the buckets whose rewrite records name the request among those its
+  pass determined the rewrite heads of, so a present list can be partial. Narrowing either the decision or the observation by such a list
   would release the filter over a bucket the request did touch. The
   observation is therefore always whole-signal: one listing of the commit
   keyspace enumerates the signal's shards, and every shard is observed across
