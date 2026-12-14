@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ravel_logseg::key_index::KeyType;
-use ravel_logseg::writer::{ObjectIdentity, WriteStats};
+use ravel_logseg::writer::{EncodeStats, ObjectIdentity, WriteStats};
 use ravel_logseg::{
     ColumnarLogBatch, LogSegError, LogStreamId, RlogWriter, RunAppendSource, RunBatchBuilder,
     RunLogBatch,
@@ -223,6 +223,10 @@ pub(super) struct ScatterBuildStats {
     pub(super) cut_ns: u64,
     /// Time encoding parts, summed over the encode tasks.
     pub(super) encode_ns: u64,
+    /// Each part's encode split by section and the staging counts of its
+    /// block blooms, summed over the parts that encoded. Every part's
+    /// sections lie inside its share of [`Self::encode_ns`].
+    pub(super) encode: EncodeStats,
 }
 
 impl ScatterBuildStats {
@@ -252,6 +256,7 @@ impl ScatterBuildStats {
         self.append_ns += o.append_ns;
         self.cut_ns += o.cut_ns;
         self.encode_ns += o.encode_ns;
+        self.encode.add(&o.encode);
     }
 
     fn absorb_order(&mut self, o: &ScatterOrderStats) {
@@ -1326,6 +1331,7 @@ struct Landing<'a> {
     pending: VecDeque<PendingPart>,
     parts: Vec<BuiltPart>,
     encode_ns: Arc<AtomicU64>,
+    encode_totals: Arc<std::sync::Mutex<EncodeStats>>,
     #[cfg(test)]
     hold: Option<Arc<EncodeHold>>,
 }
@@ -1368,6 +1374,7 @@ impl Landing<'_> {
         let gate = self.config.read_gate.clone();
         let input_set_hash = *self.input_set_hash;
         let encode_ns = Arc::clone(&self.encode_ns);
+        let encode_totals = Arc::clone(&self.encode_totals);
         #[cfg(test)]
         let hold = self
             .hold
@@ -1386,10 +1393,20 @@ impl Landing<'_> {
                     .run(ReadSite::Compaction, size, move || {
                         let started = std::time::Instant::now();
                         let encoded = writer
-                            .finish_compacted_with_stats(1, input_set_hash.to_vec(), part_index)
+                            .finish_compacted_with_encode_stats(
+                                1,
+                                input_set_hash.to_vec(),
+                                part_index,
+                            )
                             .map_err(MaintainError::from);
                         encode_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
-                        encoded
+                        encoded.map(|(bytes, stats, encode)| {
+                            encode_totals
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .add(&encode);
+                            (bytes, stats)
+                        })
                     })
                     .await?;
                 #[cfg(test)]
@@ -1596,6 +1613,7 @@ async fn build_worker_ranges(
             pending: VecDeque::new(),
             parts: Vec::new(),
             encode_ns: Arc::new(AtomicU64::new(0)),
+            encode_totals: Arc::default(),
             #[cfg(test)]
             hold: plan.encode_hold.clone(),
         },
@@ -1665,8 +1683,12 @@ async fn build_worker_ranges(
     } = emit;
     drop(charges);
     let encode_ns = Arc::clone(&landing.encode_ns);
+    let encode_totals = Arc::clone(&landing.encode_totals);
     let parts = landing.finish().await?;
     stats.encode_ns = encode_ns.load(Ordering::Relaxed);
+    stats.encode = *encode_totals
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok((parts, stats))
 }
 

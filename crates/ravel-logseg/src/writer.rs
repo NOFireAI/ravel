@@ -240,13 +240,78 @@ pub struct WriteStats {
     pub bloom_blocks: u32,
 }
 
+/// What one encode cost, beside its [`WriteStats`]
+/// ([`RlogWriter::finish_compacted_with_encode_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeStats {
+    /// Wall time of the encode split by section. A row-major writer leaves
+    /// it at zero.
+    pub sections: EncodeSections,
+    /// What the object's block blooms staged, summed over its blocks.
+    pub bloom: BloomStaging,
+}
+
+impl EncodeStats {
+    /// Adds another encode to this sum.
+    pub fn add(&mut self, o: &EncodeStats) {
+        self.sections.add(&o.sections);
+        self.bloom.add(&o.bloom);
+    }
+}
+
+/// The staging counts of an object's block blooms, summed over every block
+/// of the object. A block has its own `BloomBuilder`, so a key present in
+/// `b` blocks is staged, and hashed, `b` times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BloomStaging {
+    /// Keys offered to the builders (`StagingCounts::keys`): one per word
+    /// token of each text value a builder tokenized, plus one per such value
+    /// short enough to be inserted whole. A value the builder's value front
+    /// cache answers offers none.
+    pub keys: u64,
+    /// Of `keys`, those a builder's key front cache answered
+    /// (`StagingCounts::keys_cached`).
+    pub keys_cached: u64,
+    /// Probes of the builders' staged sets (`StagingCounts::probes`).
+    pub probes: u64,
+    /// Of `probes`, those that staged a new key (`StagingCounts::staged`).
+    pub staged: u64,
+    /// Keys the builders' finish hashed: each block's `staged` read when its
+    /// builder is finished, which hashes every staged key once.
+    pub hashed: u64,
+}
+
+impl BloomStaging {
+    /// Adds one block's builder, read as its `finish` is about to run.
+    fn add_block(&mut self, c: crate::bloom::StagingCounts) {
+        self.keys += c.keys;
+        self.keys_cached += c.keys_cached;
+        self.probes += c.probes;
+        self.staged += c.staged;
+        self.hashed += c.staged;
+    }
+
+    /// Adds another object's counts to this sum.
+    pub fn add(&mut self, o: &BloomStaging) {
+        self.keys = self.keys.saturating_add(o.keys);
+        self.keys_cached = self.keys_cached.saturating_add(o.keys_cached);
+        self.probes = self.probes.saturating_add(o.probes);
+        self.staged = self.staged.saturating_add(o.staged);
+        self.hashed = self.hashed.saturating_add(o.hashed);
+    }
+}
+
 /// Wall time of one columnar encode, split by section
-/// ([`RlogWriter::finish_compacted_with_sections`]). Every instant between the
-/// columnar build's entry and its footer write is charged to exactly one
-/// field, so the fields sum to that window. What sits outside it (writer
-/// construction, `push_columnar`'s validation, the routing in `build`) is in
-/// no field. The row path fills nothing.
-#[cfg(feature = "stage-timing")]
+/// ([`EncodeStats::sections`]). Every instant between the columnar
+/// build's entry and its footer write is charged to exactly one field, so the
+/// fields sum to that window. What sits outside it (writer construction,
+/// `push_columnar`'s validation, the routing in `build`) is in no field. The
+/// row path fills nothing.
+///
+/// The clock is read once when the build starts and once at each section
+/// boundary. Six boundaries fall inside every block's iteration, because a
+/// block's column build, page encode, POSTINGS term pass and bloom run one
+/// after another; none falls inside a row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodeSections {
     /// Stream directory merge, the per-row gather of the fixed columns out of
@@ -278,6 +343,54 @@ pub struct EncodeSections {
     pub framing_ns: u64,
 }
 
+impl EncodeSections {
+    /// Every section with its field name, in declaration order.
+    pub fn fields(&self) -> [(&'static str, u64); 9] {
+        [
+            ("sort_group_ns", self.sort_group_ns),
+            ("column_build_ns", self.column_build_ns),
+            ("page_encode_ns", self.page_encode_ns),
+            ("group_layout_ns", self.group_layout_ns),
+            ("section_zstd_ns", self.section_zstd_ns),
+            ("bloom_ns", self.bloom_ns),
+            ("postings_ns", self.postings_ns),
+            ("skip_key_idx_ns", self.skip_key_idx_ns),
+            ("framing_ns", self.framing_ns),
+        ]
+    }
+
+    /// The sum of every section: the columnar build's whole window.
+    pub fn total_ns(&self) -> u64 {
+        self.fields()
+            .iter()
+            .fold(0u64, |sum, (_, ns)| sum.saturating_add(*ns))
+    }
+
+    /// Adds another encode's sections to this sum.
+    pub fn add(&mut self, o: &EncodeSections) {
+        let EncodeSections {
+            sort_group_ns,
+            column_build_ns,
+            page_encode_ns,
+            group_layout_ns,
+            section_zstd_ns,
+            bloom_ns,
+            postings_ns,
+            skip_key_idx_ns,
+            framing_ns,
+        } = *o;
+        self.sort_group_ns = self.sort_group_ns.saturating_add(sort_group_ns);
+        self.column_build_ns = self.column_build_ns.saturating_add(column_build_ns);
+        self.page_encode_ns = self.page_encode_ns.saturating_add(page_encode_ns);
+        self.group_layout_ns = self.group_layout_ns.saturating_add(group_layout_ns);
+        self.section_zstd_ns = self.section_zstd_ns.saturating_add(section_zstd_ns);
+        self.bloom_ns = self.bloom_ns.saturating_add(bloom_ns);
+        self.postings_ns = self.postings_ns.saturating_add(postings_ns);
+        self.skip_key_idx_ns = self.skip_key_idx_ns.saturating_add(skip_key_idx_ns);
+        self.framing_ns = self.framing_ns.saturating_add(framing_ns);
+    }
+}
+
 /// The section a [`SectionClock`] lap is charged to.
 #[derive(Clone, Copy, Debug)]
 enum Section {
@@ -292,27 +405,54 @@ enum Section {
     Framing,
 }
 
+/// Whether a columnar build reads the section clock.
+#[derive(Clone, Copy, Debug)]
+enum SectionTiming {
+    On,
+    Off,
+}
+
+impl SectionTiming {
+    /// The timing of an entry point that returns no [`EncodeStats`]: on only
+    /// with the `stage-timing` feature.
+    fn unread() -> Self {
+        if cfg!(feature = "stage-timing") {
+            SectionTiming::On
+        } else {
+            SectionTiming::Off
+        }
+    }
+}
+
 /// A running clock that charges the time since its previous lap to the named
-/// section, so no instant is charged twice.
-#[cfg(feature = "stage-timing")]
+/// section, so no instant is charged twice. A clock that is off reads no
+/// time and charges nothing.
 struct SectionClock {
-    last: std::time::Instant,
+    last: Option<std::time::Instant>,
     sections: EncodeSections,
 }
 
-#[cfg(feature = "stage-timing")]
 impl SectionClock {
-    fn start() -> Self {
+    fn start(timing: SectionTiming) -> Self {
         SectionClock {
-            last: std::time::Instant::now(),
+            last: matches!(timing, SectionTiming::On).then(Self::now),
             sections: EncodeSections::default(),
         }
     }
 
+    fn now() -> std::time::Instant {
+        #[cfg(test)]
+        clock_reads::count();
+        std::time::Instant::now()
+    }
+
     fn lap(&mut self, section: Section) {
-        let now = std::time::Instant::now();
-        let ns = u64::try_from(now.duration_since(self.last).as_nanos()).unwrap_or(u64::MAX);
-        self.last = now;
+        let Some(last) = self.last else {
+            return;
+        };
+        let now = Self::now();
+        let ns = u64::try_from(now.duration_since(last).as_nanos()).unwrap_or(u64::MAX);
+        self.last = Some(now);
         let s = &mut self.sections;
         let slot = match section {
             Section::SortGroup => &mut s.sort_group_ns,
@@ -329,17 +469,23 @@ impl SectionClock {
     }
 }
 
-/// Without `stage-timing` the clock reads no time and holds nothing.
-#[cfg(not(feature = "stage-timing"))]
-struct SectionClock;
+/// The section clock's reads on this thread, for the test that pins how
+/// many one encode makes.
+#[cfg(test)]
+mod clock_reads {
+    use std::cell::Cell;
 
-#[cfg(not(feature = "stage-timing"))]
-impl SectionClock {
-    fn start() -> Self {
-        SectionClock
+    thread_local! {
+        static READS: Cell<u64> = const { Cell::new(0) };
     }
 
-    fn lap(&mut self, _section: Section) {}
+    pub(super) fn count() {
+        READS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn take() -> u64 {
+        READS.with(Cell::take)
+    }
 }
 
 /// The maximum byte length of a string value inserted into the bloom by exact
@@ -543,7 +689,9 @@ impl RlogWriter {
     /// ([`WriteStats`]) not otherwise recoverable from the object bytes.
     pub fn finish_with_stats(self) -> Result<(Vec<u8>, WriteStats), LogSegError> {
         let layout = self.layout();
-        self.build(0, Vec::new(), 0, layout, BlockEncoder::Inline)
+        let timing = SectionTiming::unread();
+        self.build(0, Vec::new(), 0, layout, BlockEncoder::Inline, timing)
+            .map(|(bytes, stats, _)| (bytes, stats))
     }
 
     /// Like [`RlogWriter::finish`], but each block's column pages are sealed by
@@ -561,7 +709,16 @@ impl RlogWriter {
         executor: &mut dyn PageEncodeExecutor,
     ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
         let layout = self.layout();
-        self.build(0, Vec::new(), 0, layout, BlockEncoder::Jobs(executor))
+        let timing = SectionTiming::unread();
+        self.build(
+            0,
+            Vec::new(),
+            0,
+            layout,
+            BlockEncoder::Jobs(executor),
+            timing,
+        )
+        .map(|(bytes, stats, _)| (bytes, stats))
     }
 
     /// The row-group layout this writer's configuration asks for.
@@ -575,7 +732,7 @@ impl RlogWriter {
 
     /// Routes to the row or columnar build pipeline. A writer is one or the
     /// other for its lifetime (ADR-0109 decision 5), and both produce the same
-    /// bytes for the same records.
+    /// bytes for the same records. `timing` reaches a columnar build only.
     fn build(
         self,
         level: u32,
@@ -583,21 +740,8 @@ impl RlogWriter {
         part_index: u32,
         layout: Layout,
         encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
-        self.build_sections(level, input_set_hash, part_index, layout, encoder)
-            .map(|(bytes, stats, _)| (bytes, stats))
-    }
-
-    /// [`RlogWriter::build`], with the section clock of a columnar build (one
-    /// that was never lapped for a row build).
-    fn build_sections(
-        self,
-        level: u32,
-        input_set_hash: Vec<u8>,
-        part_index: u32,
-        layout: Layout,
-        encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
+        timing: SectionTiming,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         // A config whose dynamic-column budget could assign an id past the
         // decoder's cap writes objects that cannot be read back. Refuse it here,
         // before any column is assigned, against the same shared cap the decoder
@@ -618,10 +762,10 @@ impl RlogWriter {
                 layout,
                 cluster,
                 encoder,
+                timing,
             );
         }
         self.build_object(level, input_set_hash, part_index, layout, cluster, encoder)
-            .map(|(bytes, stats)| (bytes, stats, SectionClock::start()))
     }
 
     /// Produces the whole object as an L1 compacted part, stamping the caller's
@@ -663,12 +807,34 @@ impl RlogWriter {
             part_index,
             layout,
             BlockEncoder::Inline,
+            SectionTiming::unread(),
+        )
+        .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
+    /// Like [`RlogWriter::finish_compacted_with_stats`], plus what the encode
+    /// cost ([`EncodeStats`]): its wall time split by section, which a
+    /// columnar writer times here in every build, and its blooms' staging
+    /// counts. The bytes are those of [`RlogWriter::finish_compacted`].
+    pub fn finish_compacted_with_encode_stats(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let layout = self.layout();
+        self.build(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            BlockEncoder::Inline,
+            SectionTiming::On,
         )
     }
 
-    /// Like [`RlogWriter::finish_compacted_with_stats`], plus the wall time of
-    /// a columnar encode split by section ([`EncodeSections`]). A row-major
-    /// writer returns every section at zero.
+    /// [`RlogWriter::finish_compacted_with_encode_stats`], returning the
+    /// sections alone. A row-major writer returns every section at zero.
     #[cfg(feature = "stage-timing")]
     pub fn finish_compacted_with_sections(
         self,
@@ -676,15 +842,8 @@ impl RlogWriter {
         input_set_hash: Vec<u8>,
         part_index: u32,
     ) -> Result<(Vec<u8>, WriteStats, EncodeSections), LogSegError> {
-        let layout = self.layout();
-        self.build_sections(
-            level,
-            input_set_hash,
-            part_index,
-            layout,
-            BlockEncoder::Inline,
-        )
-        .map(|(bytes, stats, clock)| (bytes, stats, clock.sections))
+        self.finish_compacted_with_encode_stats(level, input_set_hash, part_index)
+            .map(|(bytes, stats, encode)| (bytes, stats, encode.sections))
     }
 
     /// The shared object-building pipeline behind [`RlogWriter::finish`] and
@@ -700,7 +859,7 @@ impl RlogWriter {
         layout: Layout,
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         if self.records.is_empty() {
             return Err(LogSegError::LimitExceeded("empty object".into()));
         }
@@ -999,6 +1158,7 @@ impl RlogWriter {
 
         let mut blocks = BlocksBuilder::new(layout);
         let mut bloom_entries: Vec<Vec<u8>> = Vec::new();
+        let mut bloom_staging = BloomStaging::default();
         #[cfg(feature = "stage-timing")]
         let mut bloom_total_ns: u64 = 0;
         #[cfg(feature = "stage-timing")]
@@ -1134,6 +1294,7 @@ impl RlogWriter {
                 }
             }
             bloom_probe::record(&builder);
+            bloom_staging.add_block(builder.staging_counts());
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -1368,6 +1529,10 @@ impl RlogWriter {
                 #[cfg(feature = "stage-timing")]
                 bloom_blocks,
             },
+            EncodeStats {
+                sections: EncodeSections::default(),
+                bloom: bloom_staging,
+            },
         ))
     }
 
@@ -1390,6 +1555,7 @@ impl RlogWriter {
     /// the output byte-identical (decision 7). The
     /// merged-view and `attrs_raw` derivations stay per row exactly as the row
     /// path's do; only the value gather and the column-id probe change shape.
+    #[allow(clippy::too_many_arguments)]
     fn build_object_columnar(
         self,
         level: u32,
@@ -1398,8 +1564,9 @@ impl RlogWriter {
         layout: Layout,
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
-        let mut clock = SectionClock::start();
+        timing: SectionTiming,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let mut clock = SectionClock::start(timing);
         let run_batches = &self.batches;
         let total_rows: usize = run_batches.iter().map(RunLogBatch::num_rows).sum();
         if total_rows == 0 {
@@ -2000,6 +2167,7 @@ impl RlogWriter {
         let mut last_blk: FastMap<u32, u32> = FastMap::default();
         let mut blocks = BlocksBuilder::new(layout);
         let mut bloom_entries: Vec<Vec<u8>> = Vec::new();
+        let mut bloom_staging = BloomStaging::default();
         #[cfg(feature = "stage-timing")]
         let mut bloom_total_ns: u64 = 0;
         #[cfg(feature = "stage-timing")]
@@ -2458,6 +2626,7 @@ impl RlogWriter {
                 }
             }
             bloom_probe::record(&builder);
+            bloom_staging.add_block(builder.staging_counts());
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -2718,7 +2887,10 @@ impl RlogWriter {
                 #[cfg(feature = "stage-timing")]
                 bloom_blocks,
             },
-            clock,
+            EncodeStats {
+                sections: clock.sections,
+                bloom: bloom_staging,
+            },
         ))
     }
 }
@@ -6746,6 +6918,79 @@ mod tests {
         assert_eq!(stats.postings_distinct_max, 0);
         assert_eq!(stats.dynamic_columns_used, 1);
         assert_eq!(stats.dynamic_columns_overflowed, 0);
+    }
+
+    /// A columnar encode asked for its [`EncodeStats`] reads the section
+    /// clock once at its start, 21 times at boundaries outside the block
+    /// loop and 6 times in each block, and twice more when the writer has
+    /// indexed fields (the POSTINGS encode and its placement). A row-major
+    /// encode reads it not at all, and an entry point that returns no
+    /// `EncodeStats` only with the `stage-timing` feature.
+    #[test]
+    fn section_clock_reads_are_fixed_per_object_plus_six_per_block() {
+        #[derive(Clone, Copy)]
+        enum Finish {
+            EncodeStats,
+            Compacted,
+            Flush,
+        }
+        let recs: Vec<LogRecord> = (0..30).map(|i| base_record(0, i)).collect();
+        let columnar = |block_target_records: usize, indexed: bool| {
+            let cfg = RlogConfig {
+                block_target_records,
+                ..RlogConfig::default()
+            };
+            let mut w = RlogWriter::new(cfg, identity());
+            if indexed {
+                w = w.with_indexed_fields(vec!["service.name".to_string()]);
+            }
+            w.push_columnar(ColumnarLogBatch::from_records(&recs))
+                .expect("push_columnar");
+            w
+        };
+        let reads = |w: RlogWriter, finish: Finish| {
+            clock_reads::take();
+            let bytes = match finish {
+                Finish::EncodeStats => w
+                    .finish_compacted_with_encode_stats(1, vec![0u8; 32], 0)
+                    .map(|(bytes, _, _)| bytes),
+                Finish::Compacted => w.finish_compacted(1, vec![0u8; 32], 0),
+                Finish::Flush => w.finish(),
+            }
+            .expect("finish");
+            let blocks = crate::footer::open(&bytes).expect("open").block_count;
+            (blocks, clock_reads::take())
+        };
+        assert_eq!(
+            reads(columnar(3, false), Finish::EncodeStats),
+            (10, 22 + 6 * 10)
+        );
+        assert_eq!(
+            reads(columnar(5, false), Finish::EncodeStats),
+            (6, 22 + 6 * 6)
+        );
+        assert_eq!(
+            reads(columnar(3, true), Finish::EncodeStats),
+            (10, 24 + 6 * 10)
+        );
+        let unread = if cfg!(feature = "stage-timing") {
+            22 + 6 * 10
+        } else {
+            0
+        };
+        for finish in [Finish::Compacted, Finish::Flush] {
+            assert_eq!(reads(columnar(3, false), finish), (10, unread));
+        }
+
+        let cfg = RlogConfig {
+            block_target_records: 3,
+            ..RlogConfig::default()
+        };
+        let mut row = RlogWriter::new(cfg, identity());
+        for r in &recs {
+            row.push(r.clone()).expect("push");
+        }
+        assert_eq!(reads(row, Finish::EncodeStats), (10, 0));
     }
 
     /// `bloom_blocks` counts one block per bloom sample, no more, no fewer

@@ -923,6 +923,20 @@ pub(super) async fn scatter_merge(
                 append_ns = stats.append_ns,
                 cut_ns = stats.cut_ns,
                 encode_ns = stats.encode_ns,
+                encode_sections_sort_group_ns = stats.encode.sections.sort_group_ns,
+                encode_sections_column_build_ns = stats.encode.sections.column_build_ns,
+                encode_sections_page_encode_ns = stats.encode.sections.page_encode_ns,
+                encode_sections_group_layout_ns = stats.encode.sections.group_layout_ns,
+                encode_sections_section_zstd_ns = stats.encode.sections.section_zstd_ns,
+                encode_sections_bloom_ns = stats.encode.sections.bloom_ns,
+                encode_sections_postings_ns = stats.encode.sections.postings_ns,
+                encode_sections_skip_key_idx_ns = stats.encode.sections.skip_key_idx_ns,
+                encode_sections_framing_ns = stats.encode.sections.framing_ns,
+                bloom_keys = stats.encode.bloom.keys,
+                bloom_keys_cached = stats.encode.bloom.keys_cached,
+                bloom_probes = stats.encode.bloom.probes,
+                bloom_staged = stats.encode.bloom.staged,
+                bloom_hashed = stats.encode.bloom.hashed,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))

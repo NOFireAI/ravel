@@ -851,6 +851,49 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
         pair.candidate.run.report.block_read.requests, inputs,
         "one block read per input"
     );
+    // The encode's sections and its bloom staging counts, each on the line
+    // exactly once. The sections lie inside the encode tasks' time.
+    let sections = ENCODE_SECTION_FIELDS.map(|field| log_field_once(&built, field));
+    let section_sum: u64 = sections.iter().sum();
+    let encode_ns = log_field_once(&built, "encode_ns");
+    assert!(
+        section_sum > 0 && section_sum <= encode_ns,
+        "{section_sum} ns of sections in {encode_ns} ns: {built}"
+    );
+    let [keys, cached, probes, staged, hashed] =
+        BLOOM_STAGING_FIELDS.map(|field| log_field_once(&built, field));
+    assert_eq!(keys, cached + probes, "a key is cached or probed: {built}");
+    assert!(staged > 0 && staged <= probes, "{built}");
+    assert_eq!(hashed, staged, "every staged key is hashed once: {built}");
+}
+
+/// The route line's encode section fields, one per `EncodeSections` field.
+const ENCODE_SECTION_FIELDS: [&str; 9] = [
+    "encode_sections_sort_group_ns",
+    "encode_sections_column_build_ns",
+    "encode_sections_page_encode_ns",
+    "encode_sections_group_layout_ns",
+    "encode_sections_section_zstd_ns",
+    "encode_sections_bloom_ns",
+    "encode_sections_postings_ns",
+    "encode_sections_skip_key_idx_ns",
+    "encode_sections_framing_ns",
+];
+
+/// The route line's bloom staging fields, in `BloomStaging` field order.
+const BLOOM_STAGING_FIELDS: [&str; 5] = [
+    "bloom_keys",
+    "bloom_keys_cached",
+    "bloom_probes",
+    "bloom_staged",
+    "bloom_hashed",
+];
+
+/// [`log_field`], for a field the line must carry exactly once.
+fn log_field_once(line: &str, name: &str) -> u64 {
+    let times = line.matches(&format!(" {name}=")).count();
+    assert_eq!(times, 1, "{name} appears {times} times in {line}");
+    log_field(line, name)
 }
 
 /// F2 through the L8 cross. Under one-byte group memory the low window
