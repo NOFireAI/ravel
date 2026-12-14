@@ -10,7 +10,8 @@ use proptest::sample::Index;
 use ravel_logseg::tokenizer::tokens;
 use ravel_logseg::{
     AttrValue, ColumnSelection, ColumnarLogBatch, FieldSel, FieldType, LogRecord, LogStreamId,
-    ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader, RlogWriter, stream_attrs_bytes,
+    ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader, RlogWriter, WordTree,
+    stream_attrs_bytes,
 };
 
 #[path = "../benches/common/ingest_shape.rs"]
@@ -245,6 +246,15 @@ fn field_text<'a>(rec: &'a LogRecord, field: &FieldSel) -> Option<&'a str> {
     }
 }
 
+fn tree_match(text: &str, tree: &WordTree) -> bool {
+    match tree {
+        WordTree::Leaf(w) => phrase_match(text, w),
+        WordTree::And(c) => c.iter().all(|t| tree_match(text, t)),
+        WordTree::Or(c) => c.iter().any(|t| tree_match(text, t)),
+        WordTree::Not(c) => !tree_match(text, c),
+    }
+}
+
 fn phrase_match(text: &str, word: &str) -> bool {
     let query = tokens(word);
     if query.is_empty() {
@@ -271,6 +281,9 @@ fn eval(rec: &LogRecord, pred: &Predicate) -> bool {
         }
         Predicate::AnyHasWord { field, words } => {
             field_text(rec, field).is_some_and(|t| words.iter().any(|w| phrase_match(t, w)))
+        }
+        Predicate::HasWordTree { field, tree } => {
+            field_text(rec, field).is_some_and(|t| tree_match(t, tree))
         }
         Predicate::Equals { field, value } => match field {
             FieldSel::Body => matches!(value, AttrValue::Str(s) if *s == rec.body),
@@ -891,6 +904,64 @@ proptest! {
         let pred = Predicate::AnyHasWord {
             field: FieldSel::Body,
             words,
+        };
+
+        let (got, _stats) = reader.scan(&pred).expect("scan");
+        prop_assert_eq!(normalize(got), normalize(naive_eval(&corpus, &pred)));
+
+        let kept: std::collections::HashSet<usize> = reader
+            .scan_blocks(&pred, &[], &ColumnSelection::all())
+            .expect("scan")
+            .survivor_block_indices()
+            .into_iter()
+            .collect();
+        let mut every = reader
+            .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+            .expect("scan");
+        while let Some(block) = every.next_block_index() {
+            let rows = every.next_block(&bytes[..]).expect("decode").expect("block");
+            if rows.iter().any(|r| eval(r, &pred)) {
+                prop_assert!(kept.contains(&block), "block {} holds a match", block);
+            }
+        }
+    }
+}
+
+/// A `HasWordTree` over [`arb_any_words`]'s word kinds, up to depth 4.
+fn arb_word_tree() -> impl Strategy<Value = WordTree> {
+    let leaf = arb_any_words()
+        .prop_filter("one word", |w| !w.is_empty())
+        .prop_map(|mut w| WordTree::Leaf(w.swap_remove(0)));
+    leaf.prop_recursive(4, 24, 3, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..4).prop_map(WordTree::And),
+            proptest::collection::vec(inner.clone(), 0..4).prop_map(WordTree::Or),
+            inner.prop_map(|t| WordTree::Not(Box::new(t))),
+        ]
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    /// A `HasWordTree` scan returns exactly the rows the naive tree of
+    /// `phrase_match` returns, and its bloom prune never drops a block that
+    /// holds a matching row.
+    #[test]
+    fn has_word_tree_scan_equals_naive_tree_and_keeps_matching_blocks(
+        corpus in arb_banded_corpus(),
+        tree in arb_word_tree(),
+        block_target_records in 2usize..16,
+    ) {
+        let cfg = RlogConfig {
+            block_target_records,
+            ..RlogConfig::default()
+        };
+        let bytes = write_with(cfg, &[], &corpus, false);
+        let reader = RlogReader::new(&bytes, &RlogConfig::default()).expect("open");
+        let pred = Predicate::HasWordTree {
+            field: FieldSel::Body,
+            tree,
         };
 
         let (got, _stats) = reader.scan(&pred).expect("scan");

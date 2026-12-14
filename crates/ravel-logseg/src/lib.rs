@@ -78,7 +78,7 @@ pub use reader::{
     read_section_accounted_from, read_section_from, stream_attr_pairs,
 };
 pub use record::{
-    FieldSel, FieldType, LogRecord, MAX_ATTR_DEPTH, MAX_ATTR_ENTRIES, Predicate,
+    FieldSel, FieldType, LogRecord, MAX_ATTR_DEPTH, MAX_ATTR_ENTRIES, Predicate, WordTree,
     attr_value_fits_storage, stream_attrs_bytes,
 };
 pub use run_batch::{RunBatchError, RunColumn, RunLogBatch};

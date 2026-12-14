@@ -746,6 +746,7 @@ fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BT
         | Predicate::NumNotEq { .. } => {}
         Predicate::HasWord { field, .. }
         | Predicate::AnyHasWord { field, .. }
+        | Predicate::HasWordTree { field, .. }
         | Predicate::Equals { field, .. } => match field {
             FieldSel::Body => {
                 fixed.insert(LOG_COL_BODY);
