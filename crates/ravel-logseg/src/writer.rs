@@ -18,10 +18,10 @@ use ravel_types::logstream::{AttrValue, LogStreamId, canonical_attr_bytes};
 use crate::block::PageEncodeJob;
 use crate::block::{
     BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, BorrowedBlockInput, CellRef,
-    ColumnPlan, FastMap, FastSet, PageChoice, PageEncodeExecutor, RunCell,
+    ColumnPlan, FastMap, PageChoice, PageEncodeExecutor, RunCell,
 };
 use crate::bloom::BloomBuilder;
-use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn};
+use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn, StrColumnDict};
 use crate::encoding::Enc;
 use crate::error::LogSegError;
 use crate::field_dir::{FieldDir, FieldEntry};
@@ -1692,8 +1692,6 @@ impl RlogWriter {
         }
         let dynamic_columns_used = columns.len() as u32;
         let dynamic_columns_overflowed = distinct_total.saturating_sub(columns.len()) as u32;
-        let ty_of_column: FastMap<u32, FieldType> =
-            columns.iter().map(|(_, ty, id)| (*id, *ty)).collect();
         let plan_of_cid: FastMap<u32, usize> = columns
             .iter()
             .enumerate()
@@ -1901,7 +1899,10 @@ impl RlogWriter {
         // folds into `attrs_raw` at the place its expansion has: a cell-tier
         // column of its `(name, type)` holds it there, else it follows every
         // cell-tier column.
-        let mut g_overflow: Vec<Vec<(String, AttrValue)>> = vec![Vec::new(); total_rows];
+        //
+        // `g_overflow` is one list per row once some row overflows and empty
+        // until then (`overflow_row`); `g_attrs_raw` follows it.
+        let mut g_overflow: Vec<Vec<(String, AttrValue)>> = Vec::new();
         let mut g_est_dyn: Vec<usize> = vec![0; total_rows];
         for (bi, b) in batches.iter().enumerate() {
             let base = bases[bi];
@@ -1910,7 +1911,8 @@ impl RlogWriter {
                 let in_budget = column_lookup(&column_of, &c.name, c.field_type.to_u8()).is_some();
                 if let (false, Some(rc)) = (in_budget, t.cell_run[ci]) {
                     t.for_each_cell(Some(c), rc, |row, cells, slot| {
-                        g_overflow[base + row].push((c.name.clone(), cells.value(slot)?));
+                        overflow_row(&mut g_overflow, total_rows, base + row)
+                            .push((c.name.clone(), cells.value(slot)?));
                         Ok(())
                     })?;
                     continue;
@@ -1926,7 +1928,8 @@ impl RlogWriter {
                     if in_budget {
                         g_est_dyn[grow] += c.cells.estimate(cell);
                     } else {
-                        g_overflow[grow].push((c.name.clone(), c.cells.value(cell)?));
+                        overflow_row(&mut g_overflow, total_rows, grow)
+                            .push((c.name.clone(), c.cells.value(cell)?));
                     }
                 }
             }
@@ -1934,7 +1937,8 @@ impl RlogWriter {
                 if t.meta[rc].column_id.is_none() {
                     let name = t.batch.run_columns()[rc].name();
                     t.for_each_cell(None, rc, |row, cells, slot| {
-                        g_overflow[base + row].push((name.to_string(), cells.value(slot)?));
+                        overflow_row(&mut g_overflow, total_rows, base + row)
+                            .push((name.to_string(), cells.value(slot)?));
                         Ok(())
                     })?;
                 }
@@ -1966,15 +1970,20 @@ impl RlogWriter {
             for (row, extras) in b.residual_attrs.iter().enumerate() {
                 let grow = base + row;
                 for (k, v) in extras {
-                    g_overflow[grow].push((k.clone(), v.clone()));
+                    overflow_row(&mut g_overflow, total_rows, grow).push((k.clone(), v.clone()));
                 }
             }
         }
-        let mut g_attrs_raw: Vec<Option<Vec<u8>>> = vec![None; total_rows];
-        for grow in 0..total_rows {
-            if !g_overflow[grow].is_empty() {
-                check_attrs_raw_decodable(&g_overflow[grow])?;
-                g_attrs_raw[grow] = Some(canonical_attr_bytes(&g_overflow[grow]));
+        // Each overflowing row's `attrs_raw` bytes: one slot per row, or
+        // empty when no row overflows.
+        let mut g_attrs_raw: Vec<Option<Vec<u8>>> = Vec::new();
+        if !g_overflow.is_empty() {
+            g_attrs_raw.resize(total_rows, None);
+            for (raw, overflow) in g_attrs_raw.iter_mut().zip(&g_overflow) {
+                if !overflow.is_empty() {
+                    check_attrs_raw_decodable(overflow)?;
+                    *raw = Some(canonical_attr_bytes(overflow));
+                }
             }
         }
         drop(g_overflow);
@@ -2041,22 +2050,29 @@ impl RlogWriter {
                     let Some(d) = b.dyn_col_dicts.get(ci).and_then(Option::as_ref) else {
                         continue;
                     };
+                    // A value already in the object dictionary is found
+                    // through its borrowed bytes; only a new value is copied.
                     let mut intern = |val: &[u8]| -> u32 {
+                        if let Some(&gid) = interners[pi].get(val) {
+                            return gid;
+                        }
                         let next = global_dict[pi].len() as u32;
-                        *interners[pi].entry(val.to_vec()).or_insert_with(|| {
-                            global_dict[pi].push(val.to_vec());
-                            next
-                        })
+                        interners[pi].insert(val.to_vec(), next);
+                        global_dict[pi].push(val.to_vec());
+                        next
                     };
+                    // The object id of each of this column's own dictionary
+                    // entries, probed the first time a cell names the entry.
+                    let mut local_gid: Vec<Option<u32>> = vec![None; d.distinct.len()];
                     let Some(rc) = tiers[bi].cell_run[ci] else {
                         let mut slot = 0usize;
                         for row in 0..b.num_rows {
                             if !c.validity.get(row) {
                                 continue;
                             }
-                            let val = &d.distinct[d.ids[slot] as usize];
+                            let gid = intern_local(&mut local_gid, d, d.ids[slot], &mut intern);
                             slot += 1;
-                            col_dict_ids[pi][base + row] = Some(intern(val));
+                            col_dict_ids[pi][base + row] = Some(gid);
                         }
                         continue;
                     };
@@ -2090,9 +2106,10 @@ impl RlogWriter {
                                     if !c.validity.get(row) {
                                         continue;
                                     }
-                                    let val = &d.distinct[d.ids[slot] as usize];
+                                    let gid =
+                                        intern_local(&mut local_gid, d, d.ids[slot], &mut intern);
                                     slot += 1;
-                                    col_dict_ids[pi][base + row] = Some(intern(val));
+                                    col_dict_ids[pi][base + row] = Some(gid);
                                 }
                             }
                         }
@@ -2131,7 +2148,7 @@ impl RlogWriter {
             let mut est = 40usize;
             est += g_body[grow].len();
             est += g_sevtext[grow].len();
-            if let Some(raw) = &g_attrs_raw[grow] {
+            if let Some(raw) = g_attrs_raw.get(grow).and_then(Option::as_ref) {
                 est += raw.len();
             }
             est += g_est_dyn[grow];
@@ -2228,6 +2245,49 @@ impl RlogWriter {
         // One block's bloom-fed cell values per dynamic column, indexed like
         // `cell_bloom`, in block row order; emptied by each block's bloom.
         let mut bloom_cells: Vec<Vec<&[u8]>> = vec![Vec::new(); columns.len()];
+        // Per dictionary-path Str column the bloom covers, indexed by plan:
+        // for each object dictionary entry, one past the last block whose
+        // bloom took it. Empty for every other column.
+        let mut dict_bloomed: Vec<Vec<u32>> = vec![Vec::new(); num_plans];
+        if self.token_blooms {
+            for (pi, (_, ty, cid)) in columns.iter().enumerate() {
+                if plan_uses_dict[pi]
+                    && matches!(ty, FieldType::Str)
+                    && bloom_skip.binary_search(cid).is_err()
+                {
+                    dict_bloomed[pi] = vec![0; global_dict[pi].len()];
+                }
+            }
+        }
+        // One block's present cells per dynamic column, and whether a stat
+        // winner names the column, both indexed like `cell_bloom`; and the
+        // block's plans, in column id order.
+        let mut blk_col_cells: Vec<u64> = vec![0; columns.len()];
+        let mut blk_col_stat: Vec<bool> = vec![false; columns.len()];
+        let mut plans: Vec<ColumnPlan> = Vec::new();
+        // One block's column-major fixed inputs, gathered by the sort
+        // permutation. `refill` empties each before it fills it, so a block
+        // reads nothing the block before it gathered.
+        let mut ts_v: Vec<i64> = Vec::new();
+        let mut obs_v: Vec<i64> = Vec::new();
+        let mut sref_v: Vec<u32> = Vec::new();
+        let mut sev_v: Vec<u8> = Vec::new();
+        let mut flags_v: Vec<u32> = Vec::new();
+        let mut sevtext_v: Vec<&[u8]> = Vec::new();
+        let mut body_v: Vec<&[u8]> = Vec::new();
+        let mut trace_present_v: Vec<bool> = Vec::new();
+        let mut trace_vals_v: Vec<&[u8]> = Vec::new();
+        let mut span_present_v: Vec<bool> = Vec::new();
+        let mut span_vals_v: Vec<&[u8]> = Vec::new();
+        let mut raw_present_v: Vec<bool> = Vec::new();
+        let mut raw_vals_v: Vec<&[u8]> = Vec::new();
+        // One block's dictionary ids, one per block row for each
+        // dictionary-path plan, plan after plan; `str_dicts_v` slices it.
+        let mut blk_dict_ids: Vec<Option<u32>> = Vec::new();
+        // The allocation of `str_dicts_v` between blocks. It holds no entry:
+        // a block's entries borrow `blk_dict_ids`, which the next block
+        // rewrites.
+        let mut str_dicts_spare: Vec<Option<BlockStrDict<'static>>> = Vec::new();
         clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
@@ -2416,76 +2476,110 @@ impl RlogWriter {
                 plan.seal_block(blk_idx_u32);
             }
 
-            // Present columns and their FIELD_DIR occurrence counts.
-            let mut present_cols: BTreeSet<u32> = BTreeSet::new();
+            // Present columns, their FIELD_DIR occurrence and block counts,
+            // and the block's plans: every column with a cell or a stat
+            // winner here, in column id order, which is `columns` order.
+            blk_col_cells.fill(0);
+            blk_col_stat.fill(false);
             for (cid, _) in &blk_cells {
-                present_cols.insert(*cid);
-                *col_present.entry(*cid).or_insert(0) += 1;
+                if let Some(cells) =
+                    blk_col_cells.get_mut(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *cells += 1;
+                }
             }
             for r in &blk_runs {
-                present_cols.insert(r.column_id);
-                *col_present.entry(r.column_id).or_insert(0) += r.rows.len() as u64;
+                if let Some(cells) =
+                    blk_col_cells.get_mut(r.column_id.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *cells += r.rows.len() as u64;
+                }
             }
-            let mut plan_cols: BTreeSet<u32> = present_cols.clone();
             for (cid, _) in &blk_stat {
-                plan_cols.insert(*cid);
+                if let Some(stat) =
+                    blk_col_stat.get_mut(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *stat = true;
+                }
             }
-            let plans: Vec<ColumnPlan> = plan_cols
-                .iter()
-                .map(|cid| ColumnPlan {
-                    column_id: *cid,
-                    ty: ty_of_column[cid],
-                })
-                .collect();
+            plans.clear();
+            for (((_, ty, cid), &cells), &stat) in
+                columns.iter().zip(&blk_col_cells).zip(&blk_col_stat)
+            {
+                if cells > 0 {
+                    *col_present.entry(*cid).or_insert(0) += cells;
+                    *col_blocks.entry(*cid).or_insert(0) += 1;
+                }
+                if cells > 0 || stat {
+                    plans.push(ColumnPlan {
+                        column_id: *cid,
+                        ty: *ty,
+                    });
+                }
+            }
 
             // Column-major fixed inputs, gathered by the sort permutation.
-            let ts_v: Vec<i64> = block_rows.iter().map(|&g| g_ts[g]).collect();
-            let obs_v: Vec<i64> = block_rows.iter().map(|&g| g_obs[g]).collect();
-            let sref_v: Vec<u32> = block_rows.iter().map(|&g| g_stream_ref[g]).collect();
-            let sev_v: Vec<u8> = block_rows.iter().map(|&g| g_sev[g]).collect();
-            let flags_v: Vec<u32> = block_rows.iter().map(|&g| g_flags[g]).collect();
-            let sevtext_v: Vec<&[u8]> = block_rows.iter().map(|&g| g_sevtext[g]).collect();
-            let body_v: Vec<&[u8]> = block_rows.iter().map(|&g| g_body[g]).collect();
-            let trace_present_v: Vec<bool> =
-                block_rows.iter().map(|&g| g_trace[g].is_some()).collect();
-            let trace_vals_v: Vec<&[u8]> = block_rows.iter().filter_map(|&g| g_trace[g]).collect();
-            let span_present_v: Vec<bool> =
-                block_rows.iter().map(|&g| g_span[g].is_some()).collect();
-            let span_vals_v: Vec<&[u8]> = block_rows.iter().filter_map(|&g| g_span[g]).collect();
-            let raw_present_v: Vec<bool> = block_rows
-                .iter()
-                .map(|&g| g_attrs_raw[g].is_some())
-                .collect();
-            let raw_vals_v: Vec<&[u8]> = block_rows
-                .iter()
-                .filter_map(|&g| g_attrs_raw[g].as_deref())
-                .collect();
+            refill(&mut ts_v, block_rows.iter().map(|&g| g_ts[g]));
+            refill(&mut obs_v, block_rows.iter().map(|&g| g_obs[g]));
+            refill(&mut sref_v, block_rows.iter().map(|&g| g_stream_ref[g]));
+            refill(&mut sev_v, block_rows.iter().map(|&g| g_sev[g]));
+            refill(&mut flags_v, block_rows.iter().map(|&g| g_flags[g]));
+            refill(&mut sevtext_v, block_rows.iter().map(|&g| g_sevtext[g]));
+            refill(&mut body_v, block_rows.iter().map(|&g| g_body[g]));
+            refill(
+                &mut trace_present_v,
+                block_rows.iter().map(|&g| g_trace[g].is_some()),
+            );
+            refill(
+                &mut trace_vals_v,
+                block_rows.iter().filter_map(|&g| g_trace[g]),
+            );
+            refill(
+                &mut span_present_v,
+                block_rows.iter().map(|&g| g_span[g].is_some()),
+            );
+            refill(
+                &mut span_vals_v,
+                block_rows.iter().filter_map(|&g| g_span[g]),
+            );
+            refill(
+                &mut raw_present_v,
+                block_rows
+                    .iter()
+                    .map(|&g| g_attrs_raw.get(g).is_some_and(Option::is_some)),
+            );
+            refill(
+                &mut raw_vals_v,
+                block_rows
+                    .iter()
+                    .filter_map(|&g| g_attrs_raw.get(g).and_then(|raw| raw.as_deref())),
+            );
 
-            // Owned per-block dict ids (one Option<index> per block row) for
-            // every dict-path plan, referenced by `str_dicts_v` below.
-            let str_dict_ids_v: Vec<Option<Vec<Option<u32>>>> = plans
-                .iter()
-                .map(|p| {
-                    let plan_idx = plan_of_cid[&p.column_id];
-                    plan_uses_dict[plan_idx].then(|| {
-                        block_rows
-                            .iter()
-                            .map(|&g| col_dict_ids[plan_idx][g])
-                            .collect()
-                    })
-                })
-                .collect();
-            let str_dicts_v: Vec<Option<BlockStrDict>> = plans
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let plan_idx = plan_of_cid[&p.column_id];
-                    str_dict_ids_v[i].as_ref().map(|ids| BlockStrDict {
+            // Every dict-path plan's ids, one Option<index> per block row,
+            // then each plan's slice of them for `str_dicts_v`.
+            blk_dict_ids.clear();
+            for p in &plans {
+                let plan_idx = plan_of_cid[&p.column_id];
+                if plan_uses_dict[plan_idx] {
+                    blk_dict_ids.extend(block_rows.iter().map(|&g| col_dict_ids[plan_idx][g]));
+                }
+            }
+            let mut str_dicts_v: Vec<Option<BlockStrDict<'_>>> =
+                recycle(std::mem::take(&mut str_dicts_spare));
+            let mut ids_rest: &[Option<u32>] = &blk_dict_ids;
+            for p in &plans {
+                let plan_idx = plan_of_cid[&p.column_id];
+                str_dicts_v.push(if plan_uses_dict[plan_idx] {
+                    let (ids, rest) = ids_rest.split_at(block_rows.len());
+                    ids_rest = rest;
+                    Some(BlockStrDict {
                         dict: &global_dict[plan_idx],
                         ids,
                     })
-                })
-                .collect();
+                } else {
+                    None
+                });
+            }
 
             let input = BorrowedBlockInput {
                 n: block_rows.len(),
@@ -2516,6 +2610,7 @@ impl RlogWriter {
                 self.cfg.zstd_level,
                 self.cfg.page_choice,
             )?;
+            str_dicts_spare = recycle(str_dicts_v);
             clock.lap(Section::PageEncode);
 
             // POSTINGS over each row's merged-view indexed terms, in its own
@@ -2611,10 +2706,14 @@ impl RlogWriter {
                     {
                         continue;
                     }
-                    let mut seen: FastSet<u32> = FastSet::default();
+                    let bloomed = &mut dict_bloomed[plan_idx];
                     for &g in block_rows {
+                        // An entry with no mark is fed every time: the bloom
+                        // stages a set, so a repeat sets no new bit.
                         if let Some(gid) = col_dict_ids[plan_idx][g]
-                            && seen.insert(gid)
+                            && bloomed.get_mut(gid as usize).is_none_or(|mark| {
+                                std::mem::replace(mark, blk_idx_u32 + 1) != blk_idx_u32 + 1
+                            })
                         {
                             insert_text(
                                 &mut builder,
@@ -2644,9 +2743,6 @@ impl RlogWriter {
                 first_blk.entry(g_stream_ref[g]).or_insert(blk_idx_u32);
                 last_blk.insert(g_stream_ref[g], blk_idx_u32);
             }
-            for cid in &present_cols {
-                *col_blocks.entry(*cid).or_insert(0) += 1;
-            }
 
             clock.lap(Section::Framing);
             blocks.push(out);
@@ -2655,7 +2751,24 @@ impl RlogWriter {
 
         // Everything per row is read for the last time in or before the loop
         // above: the gathered row arrays, the permutation, the dictionaries
-        // and their per-row ids, and the per-batch column metadata.
+        // and their per-row ids, and the per-batch column metadata. The
+        // block's fixed-input buffers go first: `raw_vals_v` borrows
+        // `g_attrs_raw`.
+        drop(ts_v);
+        drop(obs_v);
+        drop(sref_v);
+        drop(sev_v);
+        drop(flags_v);
+        drop(sevtext_v);
+        drop(body_v);
+        drop(trace_present_v);
+        drop(trace_vals_v);
+        drop(span_present_v);
+        drop(span_vals_v);
+        drop(raw_present_v);
+        drop(raw_vals_v);
+        drop(blk_dict_ids);
+        drop(dict_bloomed);
         drop(perm);
         drop(g_ts);
         drop(g_obs);
@@ -3116,6 +3229,56 @@ struct DynColMeta {
 /// keep every probe going through it so no call site reconstructs an owned key.
 fn column_lookup(column_of: &ColumnIndex, name: &str, ty_byte: u8) -> Option<u32> {
     column_of.get(&ty_byte).and_then(|m| m.get(name)).copied()
+}
+
+/// Replaces `buf`'s contents with `items`, on the allocation it already has
+/// when that is large enough.
+fn refill<T>(buf: &mut Vec<T>, items: impl Iterator<Item = T>) {
+    buf.clear();
+    buf.extend(items);
+}
+
+/// An empty `Vec` on `v`'s allocation, for elements that differ from `v`'s in
+/// lifetime only. The standard library collects a `Vec`'s own iterator in
+/// place when the two element types have one layout; were it to stop, this
+/// would return a `Vec` with no allocation, which is still correct.
+fn recycle<A, B>(mut v: Vec<A>) -> Vec<B> {
+    v.clear();
+    v.into_iter().filter_map(|_| None).collect()
+}
+
+/// Row `grow`'s overflow attributes. The per-row table is built on its first
+/// use, so an object with no overflowing row holds none.
+fn overflow_row(
+    g_overflow: &mut Vec<Vec<(String, AttrValue)>>,
+    total_rows: usize,
+    grow: usize,
+) -> &mut Vec<(String, AttrValue)> {
+    if g_overflow.is_empty() {
+        g_overflow.resize_with(total_rows, Vec::new);
+    }
+    &mut g_overflow[grow]
+}
+
+/// The object dictionary id of entry `local` of a batch column's dictionary.
+/// `local_gid` holds one slot per entry of `dict.distinct`; `intern` is
+/// called the first time an entry is asked for, so the object dictionary
+/// takes its values in the order the column's cells first name them.
+fn intern_local(
+    local_gid: &mut [Option<u32>],
+    dict: &StrColumnDict,
+    local: u32,
+    intern: &mut impl FnMut(&[u8]) -> u32,
+) -> u32 {
+    let local = local as usize;
+    match local_gid[local] {
+        Some(gid) => gid,
+        None => {
+            let gid = intern(&dict.distinct[local]);
+            local_gid[local] = Some(gid);
+            gid
+        }
+    }
 }
 
 /// Whether a stream-level-only attribute `(name, ty)` earns a dynamic column
@@ -4615,7 +4778,8 @@ impl BlocksBuilder {
     /// column from the decision for the rest of the group.
     ///
     /// A value id outside the block's distinct values drops the column from
-    /// the decision and is `Corrupted`.
+    /// the decision and is `Corrupted`. So does a distinct value whose end
+    /// offset is past the block's value bytes or before the value's start.
     fn intern(&mut self, block: usize, values: BlockStrValues) -> Result<(), LogSegError> {
         let slot = self
             .str_group
@@ -4629,23 +4793,47 @@ impl BlocksBuilder {
             *slot = None;
             return Ok(());
         }
-        let mut local = Vec::with_capacity(values.sorted.len());
-        for value in values.sorted {
-            let next = col.interner.len() as u32;
-            let len = value.len();
-            let gid = *col.interner.entry(value).or_insert_with(|| {
-                col.bytes += len;
-                self.str_bytes += len;
-                next
-            });
+        // A value the group already holds is found through the block's own
+        // bytes; only a new one is copied.
+        let mut local: Vec<u32> = Vec::with_capacity(values.sorted_ends.len());
+        let mut start = 0usize;
+        for &end in &values.sorted_ends {
+            let Some(value) = values.sorted.get(start..end) else {
+                self.str_bytes -= col.bytes;
+                *slot = None;
+                return Err(LogSegError::Corrupted(format!(
+                    "row-group dictionary for column {}: block {block} has a distinct value \
+                     at {start}..{end} of its {} value bytes",
+                    values.column_id,
+                    values.sorted.len()
+                )));
+            };
+            start = end;
+            let gid = match col.interner.get(value) {
+                Some(&gid) => gid,
+                None => {
+                    let next = col.interner.len() as u32;
+                    col.interner.insert(value.to_vec(), next);
+                    col.bytes += value.len();
+                    self.str_bytes += value.len();
+                    next
+                }
+            };
             local.push(gid);
         }
-        let gids: Option<Vec<u32>> = values
-            .ids
-            .iter()
-            .map(|&i| local.get(i as usize).copied())
-            .collect();
-        let Some(gids) = gids else {
+        // The block's ids become its group ids in place.
+        let mut gids = values.ids;
+        let mut past = false;
+        for id in &mut gids {
+            match local.get(*id as usize) {
+                Some(&gid) => *id = gid,
+                None => {
+                    past = true;
+                    break;
+                }
+            }
+        }
+        if past {
             self.str_bytes -= col.bytes;
             *slot = None;
             return Err(LogSegError::Corrupted(format!(
@@ -4654,7 +4842,7 @@ impl BlocksBuilder {
                 values.column_id,
                 local.len()
             )));
-        };
+        }
         col.present += gids.len() as u64;
         let id_bytes = DICT_ID_BYTES * gids.len();
         col.bytes += id_bytes;
@@ -5127,12 +5315,7 @@ mod group_dict_decision {
             max_stream_ref: 0,
             str_values: columns
                 .iter()
-                .map(|&column_id| BlockStrValues {
-                    column_id,
-                    sorted: vec![b"xy".to_vec()],
-                    ids: vec![0; ROWS],
-                    plain: false,
-                })
+                .map(|&column_id| BlockStrValues::dict(column_id, &[b"xy"], vec![0; ROWS]))
                 .collect(),
         }
     }
@@ -5275,6 +5458,50 @@ mod group_dict_decision {
             encs(&dir, B),
             vec![Enc::DictPage, Enc::DictIds, Enc::DictIds]
         );
+    }
+
+    /// A distinct value that ends past the block's value bytes fails the
+    /// build as `Corrupted`, and the column keeps its plain pages.
+    ///
+    /// Wrong implementation this rules out, shown failing: the value read
+    /// as empty (the build succeeds).
+    #[test]
+    fn distinct_value_past_the_block_bytes_fails_the_build() {
+        let mut bad = block();
+        bad.str_values[0].sorted_ends[0] = 3;
+        let mut b = builder();
+        b.push(bad);
+        b.push(block());
+        assert_eq!(
+            corrupted(b.finish_checked()),
+            "row-group dictionary for column 20: block 0 has a distinct value at 0..3 of its 2 value bytes"
+        );
+
+        let mut bad = block();
+        bad.str_values[0].sorted_ends[0] = 3;
+        let mut b = builder();
+        b.push(bad);
+        b.push(block());
+        let (_, _, dir) = b.finish();
+        assert_eq!(encs(&dir, A), vec![Enc::Plain, Enc::Plain]);
+        assert_eq!(
+            encs(&dir, B),
+            vec![Enc::DictPage, Enc::DictIds, Enc::DictIds]
+        );
+    }
+
+    /// `recycle` hands back the allocation it was given, with nothing in it.
+    ///
+    /// Wrong implementation this rules out, shown failing: a fresh `Vec`
+    /// (capacity 0).
+    #[test]
+    fn recycle_keeps_the_allocation_and_no_element() {
+        let text = String::from("held");
+        let mut held: Vec<Option<&str>> = Vec::with_capacity(16);
+        held.push(Some(text.as_str()));
+        let spare: Vec<Option<&str>> = recycle(held);
+        assert!(spare.is_empty());
+        assert_eq!(spare.capacity(), 16);
     }
 
     /// A held group id past the column's dictionary, set on the builder's own
