@@ -185,6 +185,10 @@ A `stats.jsonl` line carries these fields:
   0 where the response has none. The sum above also includes these bytes.
   The kit's judge leaves them out of the leak check and compares the hot and
   cold sums of them (ADR-5087 decision 4).
+- `probeTailSectionWireBytes`: the `probe` phase's `tailSectionWireBytes`,
+  or 0 where the response has none. The sum above also includes these bytes
+  (the server counts them in the `scan` phase's `s3GetWireBytes`). The judge
+  treats them as it treats the plan's (issue #5121).
 - `segmentsPruned`, summed over `stats.signals[]`, or null where the
   response has none.
 

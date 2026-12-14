@@ -4655,6 +4655,22 @@ holding STREAM_DIR and FIELD_DIR at the front with a 64-byte gap between
 them: one front GET reads both, and the plan's split carries
 `bridgedWireBytes` 64 and `bridgedGetRequests` 1.
 
+The `probe` entry carries the same kind of split for the probe-labelled RLOG
+GETs of a data read (`ravel_query::ProbeWireSplit`):
+`tailSectionWireBytes` and `tailSectionGetRequests` for a read the footer,
+already parsed when the GET was charged, places clear of BLOCKS;
+`wholeObjectWireBytes` and `wholeObjectGetRequests` for a whole-object read
+(the content-hash re-read of a version refusal, or a suffix probe as long as
+the object); and `otherWireBytes` and `otherGetRequests` for every other
+read, which includes a shorter suffix probe or footer chase, charged before
+its footer was parsed. Each GET is in exactly one
+of the three. On the SQL logs scan these GETs are counted in the `scan`
+entry's `s3GetWireBytes`, the handle the partition's reads are called with,
+not in the `probe` entry's own. `cache_admit_tail_splits_probe_tail_sections_out`
+(`services/ravel-server/tests/cache_admit_tail.rs`) pins the cold figures
+against the probe GETs the store saw and the hot figures at 0 under
+`--cache-admit tail`.
+
 **Re-fetched bytes.** On `/api/v1/sql`, every entry of
 `stats.phases` and of each table's `phases` carries two more fields, and
 `stats` carries a `refetch` object. They count the RLOG bytes a statement
