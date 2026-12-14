@@ -2108,6 +2108,8 @@ What you see:
 - `ravel_maintain_late_commit_records_total{signal}` counts the late records
   each plan left out. Each plan that leaves records out logs one warn line
   for the bucket with their count, and a debug line names each record's key.
+  A bucket whose every record is late and that holds fewer than
+  `min_compaction_inputs` of them gets only the debug lines.
   A late record stays in its bucket, so every pass that plans the bucket
   counts it again.
 - `ravel_maintain_all_inputs_late_buckets_total{signal}` counts the buckets a
@@ -2185,7 +2187,12 @@ as many as the compaction minimum (`min_compaction_inputs`, 2 by default),
 its compaction reports the outcome `AllInputsLate` with the number of late
 records. A bucket that is merely small still reports `BelowMinInputs`, and
 so does an all-late bucket with fewer records than the minimum, since it
-would not compact on time either; its count is then the late records. With
+would not compact on time either; its count is then the late records. Such
+a below-minimum bucket logs no warn line from its compaction pass, only the
+debug line for each late record. The minimum applies to the compaction
+pass's warn only: a migration or erasure-rewrite plan of the same bucket
+still logs its one all-late warn line. Neither shape adds to `ravel_maintain_l0_records_pending`: a record
+the fence left out is not waiting on a flush. With
 the fence on, an `AllInputsLate` bucket does not compact. That is
 the late-commit fence working as designed: the records are still served,
 kept by the sweep, held by a legal hold and expired by retention.
@@ -2306,7 +2313,9 @@ and no GET.
 This differs from `ravel_maintain_l0_records_pending`. That gauge counts L0
 commit records, not rows, and only in sealed buckets the compactor left
 because they hold fewer than `min_compaction_inputs` records, summed over
-every tenant and shard one maintenance process owns. It is zero for a bucket
+every tenant and shard one maintenance process owns. It leaves out records
+the late-commit fence left out of the plan, so a bucket whose every record
+is late adds 0. It is zero for a bucket
 the compactor would compact this tick, and for an unsealed bucket. `maintain backlog` counts rows for one tenant in every hour,
 whatever the threshold, and splits them by state.
 
@@ -2428,7 +2437,7 @@ What an operator sees:
 - A bucket whose listing holds fewer than `min_compaction_inputs` L0 records
   is never read by compaction, so an object of this kind alone in such a bucket
   is not counted or warned. It is counted in
-  `ravel_maintain_l0_records_pending` like any other L0 record.
+  `ravel_maintain_l0_records_pending` like any other on-time L0 record.
 
 No maintenance path rewrites the object. Retention expiry deletes it with the
 rest of its bucket. There is no supported manual procedure to remove or repair

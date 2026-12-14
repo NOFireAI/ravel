@@ -2013,7 +2013,11 @@ fn no_retention(config: &CompactorConfig) -> RetentionConfig {
     .expect("no retention policy")
 }
 
-async fn maintain_pass(store: &MemoryStore, clock: &FixedClock, config: &CompactorConfig) {
+async fn maintain_pass(
+    store: &MemoryStore,
+    clock: &FixedClock,
+    config: &CompactorConfig,
+) -> ravel_maintain::scan::MaintainReport {
     scan_and_maintain(
         store,
         clock,
@@ -2025,7 +2029,7 @@ async fn maintain_pass(store: &MemoryStore, clock: &FixedClock, config: &Compact
         SHARD,
     )
     .await
-    .expect("maintenance pass");
+    .expect("maintenance pass")
 }
 
 /// The acceptance test of ADR-5060 decision 5.1. Three commit records,
@@ -2308,6 +2312,291 @@ async fn all_inputs_late_needs_the_minimum_of_late_records() {
             all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
             counted,
             "{late} late record(s): bucket counter"
+        );
+    }
+}
+
+/// Issue #5150: a fenced record is not pending a flush. One maintenance pass
+/// over each bucket shape, with the default minimum of two:
+///
+/// - one late record: `BelowMinInputs { count: 1 }`, adds exactly 0 to
+///   `l0_records_pending`, logs no warn line (the record only at debug) and
+///   leaves the bucket counter alone;
+/// - two late records: `AllInputsLate { count: 2 }`, adds 0, logs one
+///   all-late warn line and adds 1 to the bucket counter (#5144);
+/// - one on-time record: `BelowMinInputs { count: 1 }`, still adds 1.
+#[tokio::test]
+async fn a_below_minimum_all_late_bucket_is_not_pending_and_not_warned() {
+    let _serial = SERIAL.lock().await;
+    let log = Captured::default();
+    let _guard = log.install();
+    let clock = FixedClock::new(sealed_now_ns());
+    let config = fenced(FENCE, CompactorConfig::default());
+    assert_eq!(config.min_compaction_inputs, 2, "the default minimum");
+    let b = base_ns();
+
+    // (late records, on-time records, outcome, pending, all-late warns,
+    // bucket counter delta)
+    let cases = [
+        (
+            1u32,
+            0u32,
+            CompactionOutcome::BelowMinInputs { count: 1 },
+            0usize,
+            0usize,
+            0u64,
+        ),
+        (2, 0, CompactionOutcome::AllInputsLate { count: 2 }, 0, 1, 1),
+        (
+            0,
+            1,
+            CompactionOutcome::BelowMinInputs { count: 1 },
+            1,
+            0,
+            0,
+        ),
+    ];
+    for (late, on_time, expected, pending, all_late_warns, counted) in cases {
+        let shape = format!("{late} late, {on_time} on time");
+        let store = MemoryStore::new();
+        let mut n = 0u32;
+        for stamp in std::iter::repeat_n(None, on_time as usize)
+            .chain((1..=late).map(|offset| Some(restamped_ms(i64::from(offset)))))
+        {
+            n += 1;
+            let spec = input(
+                u128::from(n),
+                u64::from(n),
+                vec![raw_series(
+                    "shape",
+                    &[("k", "a")],
+                    &[(b + i64::from(n) * 1_000, f64::from(n))],
+                )],
+            );
+            seed_at(&store, &store, stamp.unwrap_or_else(on_time_ms), &spec).await;
+        }
+        // Past the cutoff plus the settle allowance, so the bucket plans.
+        store.set_clock_ms(restamped_ms(i64::from(late) + 1));
+        let outcome = compact_bucket(&store, &clock, &config, &bucket())
+            .await
+            .expect("compaction");
+        assert_eq!(outcome, expected, "{shape}: the plan outcome");
+        log.drain();
+
+        let buckets_before = all_inputs_late_buckets_total(Signal::Metrics);
+        let report = maintain_pass(&store, &clock, &config).await;
+        assert_eq!(
+            report.l0_records_pending, pending,
+            "{shape}: l0_records_pending"
+        );
+        let lines = log.drain();
+        assert_eq!(
+            lines.at("WARN", ALL_LATE_LINE).len(),
+            all_late_warns,
+            "{shape}: all-late warn lines"
+        );
+        assert_eq!(
+            lines.at("WARN", "").len(),
+            all_late_warns,
+            "{shape}: warn lines of any kind"
+        );
+        assert_eq!(
+            lines.at("DEBUG", PER_KEY_LINE).len(),
+            late as usize,
+            "{shape}: each late key at debug"
+        );
+        assert_eq!(
+            all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
+            counted,
+            "{shape}: bucket counter"
+        );
+    }
+}
+
+/// The memoized maintain loop carries the same figure onto the passes that
+/// skip an interior bucket: a one-late-record bucket adds 0 to
+/// `l0_records_pending` on the pass that plans it and on the pass the memo
+/// skips it, and a one-on-time-record bucket adds 1 on both.
+#[tokio::test]
+async fn the_memo_carries_zero_pending_for_a_below_minimum_all_late_bucket() {
+    let _serial = SERIAL.lock().await;
+    let config = fenced(FENCE, CompactorConfig::default());
+    let now_ns = bucket().end_ns() + 3 * NS_PER_HOUR;
+    assert_eq!(
+        ravel_maintain::scan::classify_zone(HOUR, now_ns, &config, None),
+        ravel_maintain::scan::Zone::Interior,
+        "the memo may skip this hour"
+    );
+    let b = base_ns();
+
+    for (late, pending) in [(true, 0usize), (false, 1)] {
+        let store = MemoryStore::new();
+        let spec = input(
+            1,
+            1,
+            vec![raw_series("memo", &[("k", "a")], &[(b + 1_000, 1.0)])],
+        );
+        let stamp = if late { restamped_ms(1) } else { on_time_ms() };
+        seed_at(&store, &store, stamp, &spec).await;
+        store.set_clock_ms(restamped_ms(2));
+
+        let clock = FixedClock::new(now_ns);
+        let mut memo = MaintainMemo::new(config.interior_reverify_ns);
+        for (pass, skipped) in [(0i64, 0usize), (1, 1)] {
+            clock.set(now_ns + pass * 5 * 60 * NS_PER_SECOND);
+            let report = ravel_maintain::scan::scan_and_maintain_with_memo(
+                &mut memo,
+                &store,
+                &clock,
+                &config,
+                &no_retention(&config),
+                &NoLeases,
+                tenant_hash(),
+                Signal::Metrics,
+                SHARD,
+            )
+            .await
+            .expect("maintenance pass");
+            assert_eq!(
+                report.skipped_terminal, skipped,
+                "late={late} pass {pass}: skipped by the memo"
+            );
+            assert_eq!(
+                report.l0_records_pending, pending,
+                "late={late} pass {pass}: l0_records_pending"
+            );
+        }
+    }
+}
+
+/// The warn line the fence logs for a bucket with some, not all, records late.
+const PARTLY_LATE_LINE: &str = "commit records stamped at or after their bucket's late-commit \
+                                cutoff; left out of this plan";
+
+/// Issue #5150, fix round: the compaction minimum gates only the all-late
+/// warn. A mixed bucket, one late and one on-time record under the default
+/// minimum of two, is `BelowMinInputs { count: 1 }`, adds 1 to
+/// `l0_records_pending` for its on-time record and still logs exactly one
+/// partly-late warn line, on the plan and on the maintenance pass.
+#[tokio::test]
+async fn a_mixed_below_minimum_bucket_is_pending_and_warned_once() {
+    let _serial = SERIAL.lock().await;
+    let log = Captured::default();
+    let _guard = log.install();
+    let clock = FixedClock::new(sealed_now_ns());
+    let config = fenced(FENCE, CompactorConfig::default());
+    assert_eq!(config.min_compaction_inputs, 2, "the default minimum");
+    let b = base_ns();
+
+    let store = MemoryStore::new();
+    let on_time = input(
+        1,
+        1,
+        vec![raw_series("mixed", &[("k", "a")], &[(b + 1_000, 1.0)])],
+    );
+    let late = input(
+        2,
+        2,
+        vec![raw_series("mixed", &[("k", "a")], &[(b + 2_000, 2.0)])],
+    );
+    seed_at(&store, &store, on_time_ms(), &on_time).await;
+    seed_at(&store, &store, restamped_ms(1), &late).await;
+    store.set_clock_ms(restamped_ms(2));
+    log.drain();
+
+    let outcome = compact_bucket(&store, &clock, &config, &bucket())
+        .await
+        .expect("compaction");
+    assert_eq!(outcome, CompactionOutcome::BelowMinInputs { count: 1 });
+    let lines = log.drain();
+    assert_eq!(lines.at("WARN", "").len(), 1, "plan: warn lines");
+    let partly = lines.at("WARN", PARTLY_LATE_LINE);
+    assert_eq!(partly.len(), 1, "plan: partly-late warn lines");
+    assert!(partly[0].contains("late_commit_records=1"), "{}", partly[0]);
+    assert!(partly[0].contains("commit_records=2"), "{}", partly[0]);
+    assert!(lines.at("WARN", ALL_LATE_LINE).is_empty(), "plan: all-late");
+
+    let report = maintain_pass(&store, &clock, &config).await;
+    assert_eq!(report.l0_records_pending, 1, "l0_records_pending");
+    let lines = log.drain();
+    assert_eq!(lines.at("WARN", "").len(), 1, "pass: warn lines");
+    assert_eq!(
+        lines.at("WARN", PARTLY_LATE_LINE).len(),
+        1,
+        "pass: partly-late warn lines"
+    );
+    assert!(lines.at("WARN", ALL_LATE_LINE).is_empty(), "pass: all-late");
+}
+
+/// ADR-4561 R8 and the all-inputs-late amendment item 2: every plan that
+/// leaves late records out logs one warn line for the bucket. The compaction
+/// minimum means nothing to the migration and erasure-rewrite passes, so on a
+/// one-record all-late bucket under the default minimum of two each of them
+/// logs exactly one all-late warn line, while the compaction pass logs none.
+#[tokio::test]
+async fn a_one_record_all_late_bucket_warns_in_migration_and_erasure_only() {
+    let _serial = SERIAL.lock().await;
+    let log = Captured::default();
+    let _guard = log.install();
+    let clock = FixedClock::new(sealed_now_ns());
+    let config = fenced(FENCE, CompactorConfig::default());
+    assert_eq!(config.min_compaction_inputs, 2, "the default minimum");
+    let b = base_ns();
+
+    let seeded = || async {
+        let store = MemoryStore::new();
+        let spec = input(
+            1,
+            1,
+            vec![raw_series("victim", &[("k", "a")], &[(b + 1_000, 1.0)])],
+        );
+        seed_at(&store, &store, restamped_ms(1), &spec).await;
+        store.set_clock_ms(restamped_ms(2));
+        store
+    };
+
+    // (pass, all-late warn lines)
+    for (pass, expected) in [
+        ("compaction", 0usize),
+        ("migration", 1),
+        ("erasure rewrite", 1),
+    ] {
+        let store = seeded().await;
+        log.drain();
+        match pass {
+            "compaction" => {
+                let outcome = compact_bucket(&store, &clock, &config, &bucket())
+                    .await
+                    .expect("compaction");
+                assert_eq!(outcome, CompactionOutcome::BelowMinInputs { count: 1 });
+            }
+            "migration" => {
+                let target = ravel_maintain::build::OUTPUT_FORMAT_VERSION + 1;
+                migrate_bucket_format(&store, &clock, &config, &bucket(), target)
+                    .await
+                    .expect("migration");
+            }
+            _ => {
+                erasure(&store, &clock, &config, &victim_request())
+                    .await
+                    .expect("erasure rewrite");
+            }
+        }
+        let lines = log.drain();
+        let all_late = lines.at("WARN", ALL_LATE_LINE);
+        assert_eq!(all_late.len(), expected, "{pass}: all-late warn lines");
+        for line in &all_late {
+            assert!(line.contains(&format!("pass=\"{pass}\"")), "{line}");
+            assert!(line.contains("late_commit_records=1"), "{line}");
+        }
+        assert!(
+            lines.at("WARN", PARTLY_LATE_LINE).is_empty(),
+            "{pass}: partly-late warn lines"
+        );
+        assert_eq!(
+            lines.at("DEBUG", PER_KEY_LINE).len(),
+            1,
+            "{pass}: the late key at debug"
         );
     }
 }

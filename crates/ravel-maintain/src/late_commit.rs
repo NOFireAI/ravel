@@ -10,7 +10,9 @@
 //! cutoff gives every plan of a bucket, at any time, the same L0 set, provided
 //! every maintainer of the store derives the cutoff from the same seal margin.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use ravel_object_store::ObjectStoreBackend;
@@ -65,6 +67,23 @@ pub fn all_inputs_late_buckets_total(signal: Signal) -> u64 {
         .unwrap_or(0)
 }
 
+tokio::task_local! {
+    static COMPACTION_PLAN_ALL_LATE: Cell<bool>;
+}
+
+/// Run `fut`, one bucket's maintenance, and also return whether its
+/// compaction plan found every listed commit record late, read from the
+/// listing the plan fenced. `false` when no compaction plan fenced a listing.
+pub(crate) async fn observe_compaction_all_late<F: Future>(fut: F) -> (F::Output, bool) {
+    let flag = Cell::new(false);
+    COMPACTION_PLAN_ALL_LATE
+        .scope(flag, async {
+            let output = fut.await;
+            (output, COMPACTION_PLAN_ALL_LATE.with(Cell::get))
+        })
+        .await
+}
+
 /// Count one bucket a scan pass planned and found
 /// [`crate::CompactionOutcome::AllInputsLate`].
 pub(crate) fn count_all_inputs_late(signal: Signal) {
@@ -100,6 +119,9 @@ pub fn may_judge_completion(
         }
     }
 }
+
+/// The `pass` name the compaction pass gives [`fence_planning_listing`].
+pub(crate) const COMPACTION_PASS: &str = "compaction";
 
 /// Apply the fence to `listing`, the LIST a pass will plan from, taken at
 /// `now_ns` by the pass's clock. Returns `false` when the store's clock, read
@@ -139,7 +161,17 @@ pub(crate) fn fence_planning_listing(
     }
     let cutoff_ns = bucket.late_commit_cutoff_ns(config);
     listing.classify_late(cutoff_ns);
-    report_left_out(bucket, listing, pass);
+    // Only the compaction pass plans against min_compaction_inputs, so only its
+    // all-late warn is gated on it.
+    let all_late_warn_minimum = if pass == COMPACTION_PASS {
+        let all_late = all_late(listing);
+        // Outside an observing scope there is no one to tell.
+        let _ = COMPACTION_PLAN_ALL_LATE.try_with(|flag| flag.set(all_late));
+        Some(config.min_compaction_inputs)
+    } else {
+        None
+    };
+    report_left_out(bucket, listing, all_late_warn_minimum, pass);
     true
 }
 
@@ -152,7 +184,17 @@ pub(crate) fn classify_like(planned: &BucketListing, relisted: &mut BucketListin
     }
 }
 
-fn report_left_out(bucket: &Bucket, listing: &BucketListing, pass: &'static str) {
+fn all_late(listing: &BucketListing) -> bool {
+    !listing.late_commit_keys.is_empty()
+        && listing.late_commit_keys.len() == listing.commit_keys.len()
+}
+
+fn report_left_out(
+    bucket: &Bucket,
+    listing: &BucketListing,
+    all_late_warn_minimum: Option<usize>,
+    pass: &'static str,
+) {
     let late = &listing.late_commit_keys;
     ravel_invariant::inv_sometimes!(
         !late.is_empty(),
@@ -182,7 +224,12 @@ fn report_left_out(bucket: &Bucket, listing: &BucketListing, pass: &'static str)
         );
     }
     let listed = listing.commit_keys.len();
-    if late.len() == listed {
+    if all_late(listing) {
+        // Too few to compact on time either: the bucket is below the minimum,
+        // not stranded by the fence, and the debug lines above cover it.
+        if all_late_warn_minimum.is_some_and(|minimum| late.len() < minimum) {
+            return;
+        }
         tracing::warn!(
             tenant_hash = %bucket.tenant_hash.to_hex(),
             signal = ?bucket.signal,
