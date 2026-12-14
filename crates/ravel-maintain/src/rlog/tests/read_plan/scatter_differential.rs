@@ -297,6 +297,23 @@ async fn run_leg(
 ) -> (Result<CompactionOutcome>, Leg) {
     let store = MemoryStore::new();
     seed_fixture(&store, fixture).await;
+    let (outcome, run, pacing) = run_leg_on(&store, config, dir, knobs).await;
+    (outcome, Leg { store, run, pacing })
+}
+
+/// Compacts the bucket already seeded on `store` under `config` with the
+/// scratch directory `dir` and `knobs`, whatever the outcome. Returns the
+/// run and the leg's pacing, when [`Knobs::lifetime_ns`] turned admission on.
+async fn run_leg_on(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    dir: &std::path::Path,
+    knobs: Knobs,
+) -> (
+    Result<CompactionOutcome>,
+    Run,
+    Option<Arc<crate::compact::UnitPacing>>,
+) {
     let cores = knobs.cores.unwrap_or(CORES);
     let mut config = CompactorConfig {
         scratch_dir: Some(dir.to_path_buf()),
@@ -315,7 +332,7 @@ async fn run_leg(
     scatter::ROUTE_TUNING.with(|t| t.set(knobs.tuning));
     PART_KEYS_OVERRIDE.with(|o| o.set(knobs.part_keys));
     SCRATCH_NEED_PERCENT.with(|p| p.set(knobs.need_percent));
-    let (outcome, run) = compact_logged(&store, &config).await;
+    let (outcome, run) = compact_logged(store, &config).await;
     SCRATCH_NEED_PERCENT.with(|p| p.set(None));
     PART_KEYS_OVERRIDE.with(|o| o.set(None));
     scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
@@ -323,7 +340,7 @@ async fn run_leg(
     let pacing = knobs
         .lifetime_ns
         .and(config.unit_pacing.as_ref().map(Arc::clone));
-    (outcome, Leg { store, run, pacing })
+    (outcome, run, pacing)
 }
 
 /// [`run_leg`], which must publish.
@@ -850,6 +867,125 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
     assert_eq!(
         pair.candidate.run.report.block_read.requests, inputs,
         "one block read per input"
+    );
+}
+
+/// F1 with every published part's PUT delayed on a paused clock, part `i`
+/// by 3, 1 or 2 delays as `i % 3` is 0, 1 or 2, under 2 range workers: the
+/// PUTs complete out of part order, each part is PUT once, and the route
+/// publishes the two-level merge's segment keys, segment bytes and
+/// compaction record bytes. Its request lines count one part PUT per part,
+/// each of them timed.
+#[tokio::test(start_paused = true)]
+async fn f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of_order() {
+    let fixture = f1();
+    let rows = unit_rows(&fixture);
+    let base = f1_config(&fixture).await;
+    let settings = l8(1, [RANGE_QUANTUM, crate::rlog::LEVEL2_RANGE_RECORDS], 16384);
+    assert_eq!(settings.range_workers, 2);
+    let config = settings.apply(&base);
+    let name = "scatter-f1-put-order";
+    let off = CompactorConfig {
+        rlog_scatter_route: false,
+        ..config.clone()
+    };
+    let on = CompactorConfig {
+        rlog_scatter_route: true,
+        ..config.clone()
+    };
+    let oracle = leg(
+        &fixture,
+        &off,
+        fresh_scratch(&format!("{name}-off")),
+        settings.knobs(),
+    )
+    .await;
+    assert!(oracle.run.report.level1_groups > 0, "the oracle ran two levels");
+    let (part_keys, oracle_out) = published(&oracle.store).await;
+    let parts = part_keys.len();
+    assert!(parts >= 4, "{parts} segments");
+
+    let delay = std::time::Duration::from_millis(10);
+    let delays = part_keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key.clone(), delay * [3, 1, 2][i % 3]))
+        .collect();
+    let inner = MemoryStore::new();
+    seed_fixture(&inner, &fixture).await;
+    let store = scatter_build::slow_puts::SlowPuts::new(inner, delays);
+    let dir = fresh_scratch(&format!("{name}-on"));
+    let (outcome, run, _) = run_leg_on(&store, &on, &dir, settings.knobs()).await;
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    let c = &run.report;
+    assert_eq!(
+        (c.scatter_rows, c.fallback_rows, c.fallback_reason),
+        (rows, 0, None),
+        "the route built every row"
+    );
+    let built = run.line("scatter route built the unit");
+    assert_eq!(log_field(&built, "range_workers"), 2, "{built}");
+
+    let mut order: Vec<usize> = store
+        .completed()
+        .iter()
+        .map(|k| part_keys.iter().position(|p| p == k).expect("a part's key"))
+        .collect();
+    assert!(
+        order.windows(2).any(|w| w[0] > w[1]),
+        "the PUTs completed in part order: {order:?}"
+    );
+    order.sort_unstable();
+    assert_eq!(
+        order,
+        (0..parts).collect::<Vec<_>>(),
+        "each part is PUT once"
+    );
+
+    let (got_keys, got_out) = published(&store.inner).await;
+    assert_eq!(got_keys, part_keys, "segment keys");
+    assert!(got_out.parts == oracle_out.parts, "segment bytes");
+    assert!(
+        compaction_record(&store.inner).await == compaction_record(&oracle.store).await,
+        "compaction record bytes"
+    );
+    assert!(
+        snapshot(&oracle.store).await == snapshot(&store.inner).await,
+        "every object"
+    );
+
+    let requests = run.line("compaction store requests by phase");
+    let latency = run.line("compaction store request latency by phase");
+    assert_eq!(
+        (
+            log_field(&requests, "part_put_requests"),
+            log_field(&latency, "part_put_timed_requests")
+        ),
+        (parts as u64, parts as u64),
+        "{requests}\n{latency}"
+    );
+    for field in [
+        "encode_wait_ns",
+        "put_wait_ns",
+        "window_handoff_ns",
+        "worker_wall_ns",
+    ] {
+        log_field(&built, field);
+    }
+    assert!(
+        log_field(&built, "put_wait_ns") + log_field(&built, "encode_wait_ns")
+            <= log_field(&built, "worker_wall_ns"),
+        "{built}"
     );
 }
 
