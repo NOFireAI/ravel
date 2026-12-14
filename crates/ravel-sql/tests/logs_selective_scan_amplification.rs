@@ -24,6 +24,11 @@
 //!   skip index and fetches no block, carrying the footer forward). A text
 //!   predicate the skip index cannot decide still falls back to a whole-object
 //!   read, counted in the `plan_full_reads` metric.
+//! - Since ADR-5009's 2026-12-14 amendment a numeric-range-only statement
+//!   on a planned object takes the tail-section plan
+//!   (`LogQuery::plan_from_tail_sections`): the same probe and directories
+//!   and the same `candidate_blocks` survivors, with the tail bytes carried
+//!   into the scan.
 //!
 //! `selective_numeric_reads_only_surviving_blocks` pins the fixed numeric shapes
 //! (byte cost proportional to the surviving fraction; the >= 75% coverage
@@ -1326,22 +1331,24 @@ async fn selective_third_no_partition_multiplication_under_cache_pressure() {
     // 263,703 with no eviction: the figure
     // `selective_numeric_reads_only_surviving_blocks` decomposes for q20.
     //
-    // 304,663 under pressure =
+    // 263,703 under pressure too =
     //   65,536 (8 plan probes, 8 KiB each)
-    // + 40,960 (5 probe-window range re-reads of an evicted tail, 8 KiB each)
     // + 198,167 (32 chunk-run GETs: 8 sets of 4 runs, one set per segment,
     //           the same chunk-run bytes as with no eviction -- the striped
     //           route deals a row group whole to one partition, so a segment's
     //           surviving blocks no longer have their runs fetched by two
     //           partitions, and nothing is read twice to be evicted in
     //           between).
-    // Only the tail re-reads are repeated under pressure, so the bound is one
-    // full pass, not the no-eviction figure: both stay under the 630,433 a
-    // full pass moves.
+    // A numeric-range-only statement plans from its tail sections (ADR-5009,
+    // 2026-12-14 amendment), and that plan carries each probe's bytes into
+    // the scan in memory, so eviction no longer forces
+    // the five 8 KiB probe-window re-reads (40,960 bytes, 304,663 in all) the
+    // skip-index plan paid before. Both stay under the 630,433 a full pass
+    // moves.
     assert_eq!(big.bytes, 263_703, "q20 with no eviction");
     assert_eq!(
-        small.bytes, 304_663,
-        "q20 under eviction: tail re-reads only, still under one full pass"
+        small.bytes, 263_703,
+        "q20 under eviction: the carried tail leaves nothing to re-read"
     );
 }
 
@@ -1946,10 +1953,15 @@ async fn sub_break_even_segments_are_read_once() {
         "both routes return the same rows"
     );
     // The planned route, per object: one plan-phase GET (the suffix probe,
-    // which carries STREAM_DIR and FIELD_DIR after PAGE_DIR), one metadata GET
-    // when the scan opens it, and four block-data GETs. The I64 equality is a
-    // range arm, which BLOOM cannot answer, so the open does not fetch BLOOM.
-    // Fewer bytes than the corpus, six times the requests.
+    // which carries STREAM_DIR and FIELD_DIR after PAGE_DIR) and four
+    // block-data GETs. The I64 equality is a range arm, which BLOOM cannot
+    // answer, so neither the plan nor the open fetches BLOOM. The statement
+    // plans from its tail sections (ADR-5009, 2026-12-14 amendment), so the
+    // first PLAN_CONCURRENCY (3) objects to plan carry their tail bytes into
+    // the scan, whose open issues no metadata GET for them; the other five
+    // issue one each. That carry is the 3 GETs and 660 bytes this route moves
+    // under the skip-index plan it took before, 48 GETs and 166,426 bytes.
+    // Fewer bytes than the corpus, more than five times the requests.
     assert_eq!(
         (
             planned.gets,
@@ -1958,7 +1970,7 @@ async fn sub_break_even_segments_are_read_once() {
             planned.scan_phase_gets,
             planned.bytes
         ),
-        (48, 8, 8, 32, 166_426),
+        (45, 8, 5, 32, 165_766),
         "planned route cost on the same corpus"
     );
     assert_eq!(

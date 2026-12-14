@@ -1026,12 +1026,13 @@ is resolved against the object's own FIELD_DIR
 
 A statement whose content arms are all `has_word` arms and whose other arms
 the tail sections decide is planned from the object's tail above
-`plan_whole_object_bound` (ADR-5009 decision 1 and its 2026-12-13 tail-plan
-amendment; `LogQuery::plan_from_tail_sections`). The content list holds one
-or more `has_word` arms on `body` or `severity_text`, And-ed, a phrase
-included, an `OR` of them on one column counting as one arm, and so any
-other `AND`/`OR`/`NOT` tree of them on one column, and no other content arm.
-Beside them the statement may hold:
+`plan_whole_object_bound` (ADR-5009 decision 1, its 2026-12-13 tail-plan
+amendment and its 2026-12-14 amendment; `LogQuery::plan_from_tail_sections`).
+The content list holds `has_word` arms on `body` or `severity_text`, And-ed,
+a phrase included, an `OR` of them on one column counting as one arm, and so
+any other `AND`/`OR`/`NOT` tree of them on one column, and no other content
+arm; it may be empty. Beside them the statement may hold, and with an empty
+content list must hold at least one of:
 
 - prune arms the skip index or POSTINGS decides: an I64/F64/Bool range
   (`NumRange`), a not-equal (`NumNotEq`), and an attribute equality
@@ -1042,23 +1043,38 @@ Beside them the statement may hold:
   above);
 - KEY_IDX equality or `IN` arms.
 
+So SearchBench Q73's shape, an equality on a declared Str column and a `ts`
+window with or without `ORDER BY ts DESC LIMIT k`, plans from the tail, and
+so does a statement whose only block arm is a numeric range. A statement with
+no such arm and no `has_word` arm (a `ts` window alone, with or without
+pending erasure) is not accepted and keeps the route it took before.
+
 `plan_segment_keyed` reads the suffix probe, then whichever of SKIP_IDX,
-PAGE_DIR, STREAM_DIR, FIELD_DIR and BLOOM the probe missed, plus POSTINGS when
-a prune arm is an attribute equality, and no BLOCKS byte. A tail section the
+PAGE_DIR, STREAM_DIR and FIELD_DIR the probe missed, plus BLOOM when a content
+arm is a `has_word` arm and POSTINGS when a prune arm is an attribute equality
+(`FilterSections::for_query`, the sections `RlogReader::scan_blocks` reads for
+the statement), and no BLOCKS byte. A tail section the
 probe holds only part of is read whole again. The survivors are the reader's
 own prune (`RlogReader::scan_blocks`: the skip step with the numeric arms,
 then POSTINGS, then the per-block BLOOM check) over
-those sections. The footer and the four decoded directories are carried to
+those sections; with no content, stream or POSTINGS arm that prune is its
+skip step, `candidate_blocks` over the ts window and the numeric arms. An
+attribute equality on a field POSTINGS holds no entry for (an unindexed
+field, or one dropped past `postings_max_distinct`) prunes nothing there, so
+the survivors are the blocks the other arms keep and the scan evaluates the
+equality per row. The footer and the four decoded directories are carried to
 every subset open of the segment. The tail bytes the plan read (the probe's
-extents, and BLOOM when the probe did not hold it: `ravel_query::PlanSections`)
-are carried too for the first `plan_concurrency` segments with a surviving
+extents, and each placed BLOOM or POSTINGS section the probe did not hold:
+`ravel_query::PlanSections`) are carried too for the first `plan_concurrency` segments with a surviving
 block to complete their plan (the cap and the budget rules are below, with
 the whole-object carry's). A subset open places a carried tail before it reads
 anything: the scan issues no suffix probe, no directory read, no footer or
 trailer read and no BLOOM read for the segment, only the survivors' projected
 pages. A segment that carries its footer and directories alone reads the
-footer and trailer (the bytes after the last section) and BLOOM in its scan,
-one GET each without a read cache, and no directory. This holds for every
+footer and trailer (the bytes after the last section) and the filter
+sections the statement reads (BLOOM for a `has_word` arm, POSTINGS for an
+attribute equality) in its scan, one GET each without a read cache, and no
+directory. This holds for every
 object the route plans: the plan's directory decode
 (`RlogReader::decode_directories`) refuses an object without PAGE_DIR as
 corrupt, so a carried footer never reaches the pre-version-4 branch of the
@@ -1073,14 +1089,21 @@ the plan and scan reads; its
 beside a numeric range, a not-equal, a declared-column equality and an
 `attrs['service.name']` equality through the SQL logs scan and pins zero
 whole-object plan reads, the plan bytes, and the same rows and blocks scanned
-as the whole-object route.
+as the whole-object route. `q73_shape_plans_from_the_tail_sections` and
+`a_numeric_range_alone_plans_from_the_tail_sections` pin the same for
+statements with no content arm, with the `stats.phases` `plan` entry's
+`wholeObjectGetRequests` 0 and its tail-section, whole-object and bridged
+bytes exact, and `an_attribute_equality_without_postings_answers_exactly`
+pins the widened survivors of an equality POSTINGS does not hold.
 
 Every other predicate the skip index cannot decide still reads the whole
 object in the plan phase above the bound and is counted in the
 `plan_full_reads` metric, so a report can see which statements still pay it:
-a `has_word` arm beside a `LIKE` (`Contains`) arm, whose match needs the
-decoded BLOCKS cells (with or without prune arms beside it); an
-`attrs['k']='v'` equality on its own; and a stream filter on its own. A
+a `LIKE` (`Contains`) arm beside a `has_word` arm or an attribute equality,
+whose match needs the decoded BLOCKS cells
+(`non_has_word_statements_keep_their_route`); and a `ts` window alone on an
+object it overlaps in part, whose plan read fetches that object's ts-candidate
+blocks (the cost choice described above; `a_ts_window_alone_keeps_its_route`). A
 `LogQuery` built directly with a lone `has_word` on an attribute
 (`FieldSel::Attr`) does too. SQL never builds one: `has_word` over any column
 but `body` or `severity_text` pushes no arm and stays a residual filter above
