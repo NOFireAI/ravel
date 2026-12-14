@@ -61,12 +61,24 @@ pub struct Enqueue {
     pub payload: Option<ObjectRef>,
 }
 
+/// The active turn a [`Takeover`] was decided on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedTurn {
+    /// The caller moves the agent whatever turn runs.
+    Any,
+    /// The active turn the caller read, `None` when none ran. `BeginTurn`
+    /// does not move the epoch, so the epoch alone cannot show a turn that
+    /// began since.
+    Exactly(Option<Id128>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Takeover {
     pub incarnation: u64,
     pub owner_id: String,
     /// The epoch the caller read; the CAS advances it by one.
     pub observed_epoch: u64,
+    pub observed_turn: ObservedTurn,
     pub lease_hint_unix_ns: i64,
 }
 
@@ -233,6 +245,8 @@ pub enum Precondition {
     EpochMatches,
     /// The epoch the caller observed is the root's.
     ObservedEpochMatches,
+    /// The active turn the caller observed, if it names one, is the root's.
+    ObservedTurnMatches,
     /// The root has an active turn with the fence's turn id.
     ActiveTurnMatches,
     /// The turn's base state version is the root's state version.
@@ -326,6 +340,7 @@ impl Command {
                 AgentActive,
                 IncarnationMatches,
                 ObservedEpochMatches,
+                ObservedTurnMatches,
                 HeadBelowByteCap,
                 CallerStringsWithinCap,
             ],

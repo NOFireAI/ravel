@@ -7,8 +7,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use proptest::prelude::*;
 use ravel_agents_core::command::{
-    BeginTurn, Cancel, CancelTimer, CompleteTurn, FailTurn, HandlerPin, OwnerFence, ScheduleTimer,
-    Takeover, TimerSpec, Tombstone, TurnFence,
+    BeginTurn, Cancel, CancelTimer, CompleteTurn, FailTurn, HandlerPin, ObservedTurn, OwnerFence,
+    ScheduleTimer, Takeover, TimerSpec, Tombstone, TurnFence,
 };
 use ravel_agents_core::head::Lifecycle;
 use ravel_agents_core::identity::Hash256;
@@ -996,6 +996,7 @@ fn command(step: &Step, head: Option<&Head>, now: i64) -> (Command, Vec<Bytes>) 
                 incarnation,
                 owner_id: "w".to_string(),
                 observed_epoch: owner.epoch,
+                observed_turn: ObservedTurn::Any,
                 lease_hint_unix_ns: now,
             }),
             Vec::new(),
