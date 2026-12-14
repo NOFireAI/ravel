@@ -382,4 +382,7 @@ served from a cache is still a leak. The judge also fails a 1B run whose hot
 tries' tail-section bytes over the common set exceed 5% of the cold tries'
 (`hot_tail_section_ratio`, ADR-5087 decision 4), so a run cannot claim the
 cached figure without the cache serving it. The `resolve` and LIMIT
-exemptions stand as written.
+exemptions stand as written. ADR-5087's decision-4 amendment of the same day
+(#5132) widens the data-byte rule to subtract probe tail-section and keyIndex
+bytes as well, and judges the tail-cache ratio per phase; where the two texts
+differ, that amendment governs.
