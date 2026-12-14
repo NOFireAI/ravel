@@ -339,6 +339,74 @@ pub(crate) fn pushable_contains(expr: &Expr) -> Option<PushableContains<'_>> {
     }
 }
 
+/// A `LIKE` or `ILIKE` against a non-NULL string literal, as the logs
+/// reader's body match evaluates it (ADR-5086 decision 4). Whether `column`
+/// is `body` is the caller's question ([`crate::logs_pushdown`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PushableLike<'a> {
+    /// The `LIKE`'s first operand, unresolved.
+    pub column: &'a Expr,
+    pub pattern: String,
+    /// The escape character the evaluator uses.
+    pub escape: char,
+    /// `true` for `ILIKE`.
+    pub case_insensitive: bool,
+    /// `true` for `NOT LIKE` / `NOT ILIKE`.
+    pub negated: bool,
+}
+
+/// The [`PushableLike`] `expr` denotes, if any: a [`LIKE_UDF`] call, with
+/// its own escape character, or a raw `Expr::Like` (`ILIKE` included) with
+/// no `ESCAPE` clause or a backslash one, the only escape DataFusion's
+/// built-in plans. The pattern must be a non-NULL string literal.
+pub(crate) fn pushable_like(expr: &Expr) -> Option<PushableLike<'_>> {
+    let (column, pattern, escape, case_insensitive, negated) = match expr {
+        Expr::Like(Like {
+            negated,
+            expr: inner,
+            pattern,
+            escape_char: None | Some(DEFAULT_ESCAPE),
+            case_insensitive,
+        }) => (
+            &**inner,
+            &**pattern,
+            DEFAULT_ESCAPE,
+            *case_insensitive,
+            *negated,
+        ),
+        Expr::ScalarFunction(sf) if sf.func.name() == LIKE_UDF => {
+            let udf = sf.func.inner().downcast_ref::<LikeUdf>()?;
+            let [inner, pattern] = sf.args.as_slice() else {
+                return None;
+            };
+            (
+                inner,
+                pattern,
+                udf.escape_char.unwrap_or(DEFAULT_ESCAPE),
+                false,
+                udf.negated,
+            )
+        }
+        _ => return None,
+    };
+    let Expr::Literal(
+        ScalarValue::Utf8(Some(pattern))
+        | ScalarValue::LargeUtf8(Some(pattern))
+        | ScalarValue::Utf8View(Some(pattern)),
+        _,
+    ) = pattern
+    else {
+        return None;
+    };
+    Some(PushableLike {
+        column,
+        pattern: pattern.clone(),
+        escape,
+        case_insensitive,
+        negated,
+    })
+}
+
 /// Evaluate `text LIKE pattern` (or `NOT LIKE`) over `args`. After coercion the
 /// text is `Utf8` (a `StringArray`) or `Dictionary(Int32, Utf8)`, and the
 /// pattern is `Utf8` (scalar or, rarely, an array).

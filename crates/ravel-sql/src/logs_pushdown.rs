@@ -269,11 +269,11 @@ use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{Between, BinaryExpr, Expr, Operator};
 use datafusion::scalar::ScalarValue;
 use ravel_logseg::key_index::{KeyType, TRACE_ID_FIELD, key8_bytes, key8_i64, key8_id16, key8_str};
-use ravel_logseg::{AttrValue, FieldSel, FieldType, Predicate, WordTree};
+use ravel_logseg::{AttrValue, BodyMatch, FieldSel, FieldType, Predicate, WordTree};
 use ravel_query::{KeyEquals, KeyIn};
 
 use crate::declared::{DeclaredColumn, DeclaredType, KeyIndexDeclaration};
-use crate::like_udf::pushable_contains;
+use crate::like_udf::{pushable_contains, pushable_like};
 use crate::logs_udf::HAS_WORD_UDF;
 use crate::spans_pushdown::hex_trace_id_literal;
 
@@ -353,16 +353,18 @@ pub(crate) fn prune_is_rewrite_neutral(prune: &[Predicate]) -> bool {
         .all(|p| matches!(p, Predicate::NumNotEq { .. }))
 }
 
-/// Whether `content` holds no arm but [`Predicate::Contains`], so the scan's
-/// route choice (`logs_scan::route_predicate_free`) counts it as empty. No
-/// index covers a `Contains` arm, so it excludes no block from a plan phase
-/// or an open: the reader evaluates it per row of every block on every route
-/// (ADR-2773, contains-arm amendment). Any other arm answers `false`; a
-/// `HasWord` or `Equals` arm can exclude a block through bloom or POSTINGS.
+/// Whether `content` holds no arm but [`Predicate::Contains`] and
+/// [`Predicate::BodyMatch`], so the scan's route choice
+/// (`logs_scan::route_predicate_free`) counts it as empty. No index covers
+/// either arm, so it excludes no block from a plan phase or an open: the
+/// reader evaluates it per row of every block on every route (ADR-2773,
+/// contains-arm amendment; ADR-5086 decision 4). Any other arm answers
+/// `false`; a `HasWord` or `Equals` arm can exclude a block through bloom or
+/// POSTINGS.
 pub(crate) fn content_is_route_neutral(content: &[Predicate]) -> bool {
     content
         .iter()
-        .all(|p| matches!(p, Predicate::Contains { .. }))
+        .all(|p| matches!(p, Predicate::Contains { .. } | Predicate::BodyMatch(_)))
 }
 
 /// Extract all sound pushdown from a `logs` filter set. Each element of
@@ -470,6 +472,10 @@ fn leaf_is_exact(expr: &Expr, declared: &[DeclaredColumn]) -> bool {
         && (!out.prune.is_empty() || !out.key_equals.is_empty() || out.key_in.is_some())
     {
         return false;
+    }
+    // `handle_leaf` pushes a `BodyMatch` only for a whole leaf it denotes.
+    if matches!(out.content.as_slice(), [Predicate::BodyMatch(_)]) {
+        return true;
     }
     match expr {
         // The reader evaluates the whole disjunction as one `AnyHasWord` arm,
@@ -645,6 +651,11 @@ fn handle_leaf(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn])
     // the bare call and the plain OR below, is one content arm.
     if let Some(p) = has_word_tree_predicate(expr) {
         out.content.push(p);
+        return;
+    }
+    // A regex or `LIKE`/`ILIKE` match on the body, or its negation.
+    if let Some(m) = body_match(expr) {
+        out.content.push(Predicate::BodyMatch(m));
         return;
     }
     match expr {
@@ -1403,6 +1414,95 @@ fn has_word_tree_predicate(expr: &Expr) -> Option<Predicate> {
         field: field?,
         tree,
     })
+}
+
+/// The scalar function name of `regexp_like`, Ravel's (`crate::regexp_like_udf`)
+/// and DataFusion's alike.
+const REGEXP_LIKE_UDF: &str = "regexp_like";
+
+/// A regex or `LIKE`/`ILIKE` match on `body` against literal arguments, or
+/// the `NOT` of one, as the reader's [`BodyMatch`] (ADR-5086 decision 4):
+///
+/// - `regexp_like(body, 'pattern'[, 'flags'])`, a NULL flags literal reading
+///   as no flags, as the function reads it;
+/// - `body ~ 'p'`, `~*`, `!~` and `!~*`, whose evaluation compiles `p`, or
+///   `(?i)p` for the case-insensitive two;
+/// - `body [NOT] LIKE 'p'` and `[NOT] ILIKE`, in the shapes
+///   [`pushable_like`] reads.
+///
+/// `body` is never NULL, so each of these is never NULL either, and `NOT` is
+/// exactly the negated match. A pattern the reader cannot compile (invalid,
+/// over the size limit, or a `g` flag) yields nothing and stays where the
+/// SQL path reports its error.
+fn body_match(expr: &Expr) -> Option<BodyMatch> {
+    enum Shape {
+        Regex(String, Option<String>),
+        Like(String, char, bool),
+    }
+    fn shape(expr: &Expr) -> Option<(Shape, bool)> {
+        let is_body = |e: &Expr| text_field_sel(e) == Some(FieldSel::Body);
+        match expr {
+            Expr::Not(inner) => shape(inner).map(|(s, negated)| (s, !negated)),
+            Expr::ScalarFunction(sf) if sf.func.name() == REGEXP_LIKE_UDF => {
+                let (value, pattern, flags) = match sf.args.as_slice() {
+                    [v, p] => (v, p, None),
+                    [v, p, f] => (v, p, Some(f)),
+                    _ => return None,
+                };
+                if !is_body(value) {
+                    return None;
+                }
+                let flags = match flags {
+                    None => None,
+                    Some(f) => lit_utf8_or_null(f)?,
+                };
+                Some((Shape::Regex(lit_utf8(pattern)?, flags), false))
+            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                let (case_insensitive, negated) = match op {
+                    Operator::RegexMatch => (false, false),
+                    Operator::RegexIMatch => (true, false),
+                    Operator::RegexNotMatch => (false, true),
+                    Operator::RegexNotIMatch => (true, true),
+                    _ => return None,
+                };
+                if !is_body(left) {
+                    return None;
+                }
+                let flags = case_insensitive.then(|| "i".to_owned());
+                Some((Shape::Regex(lit_utf8(right)?, flags), negated))
+            }
+            _ => {
+                let like = pushable_like(expr)?;
+                is_body(like.column).then(|| {
+                    (
+                        Shape::Like(like.pattern, like.escape, like.case_insensitive),
+                        like.negated,
+                    )
+                })
+            }
+        }
+    }
+    let (shape, negated) = shape(expr)?;
+    match shape {
+        Shape::Regex(pattern, flags) => BodyMatch::regex(&pattern, flags.as_deref(), negated),
+        Shape::Like(pattern, escape, case_insensitive) => {
+            BodyMatch::like(&pattern, escape, case_insensitive, negated)
+        }
+    }
+    .ok()
+}
+
+/// A string literal's value, `Some(None)` for a NULL string literal, and
+/// `None` for anything else.
+fn lit_utf8_or_null(e: &Expr) -> Option<Option<String>> {
+    match e {
+        Expr::Literal(
+            ScalarValue::Utf8(s) | ScalarValue::LargeUtf8(s) | ScalarValue::Utf8View(s),
+            _,
+        ) => Some(s.clone()),
+        _ => None,
+    }
 }
 
 fn text_field_sel(e: &Expr) -> Option<FieldSel> {
