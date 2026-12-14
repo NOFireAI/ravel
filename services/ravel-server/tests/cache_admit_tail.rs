@@ -88,9 +88,16 @@ fn filler(seed: u64, words: usize) -> String {
     out
 }
 
-/// Row `i` of block `b` of object `n`: `timeout` only in block 6, so bloom
-/// keeps one row group of four.
-fn log_record(n: usize, b: usize, i: usize) -> LogRecord {
+/// Filler words per row of an object whose tail sections are shorter than
+/// its suffix probe, so the probe reaches into BLOCKS.
+const SHORT_TAIL_WORDS: usize = 12;
+/// Filler words per row of an object whose BLOOM alone outgrows its suffix
+/// probe, so the probe lies after BLOCKS.
+const LONG_TAIL_WORDS: usize = 120;
+
+/// Row `i` of block `b` of object `n`, `words` filler words long: `timeout`
+/// only in block 6, so bloom keeps one row group of four.
+fn log_record(n: usize, b: usize, i: usize, words: usize) -> LogRecord {
     let resource = vec![(
         "service.name".to_string(),
         AttrValue::Str("api".to_string()),
@@ -109,7 +116,7 @@ fn log_record(n: usize, b: usize, i: usize) -> LogRecord {
         observed_ts_ns: ts,
         severity_num: 9,
         severity_text: "INFO".into(),
-        body: format!("{term}{}", filler(seed, 12)),
+        body: format!("{term}{}", filler(seed, words)),
         trace_id: None,
         span_id: None,
         flags: 0,
@@ -117,22 +124,37 @@ fn log_record(n: usize, b: usize, i: usize) -> LogRecord {
     }
 }
 
-/// One published object: its content hash, size and BLOCKS extent.
+/// One published object: its size and BLOCKS extent.
 struct Published {
     size: u64,
     blocks: (u64, u64),
 }
 
-/// Publish object `n` and its `Signal::Logs` commit record, as the log shard
-/// actor does (see `cache_attachment_logs.rs`).
+impl Published {
+    /// The server's suffix probe for this object, `[start, size)`.
+    fn probe(&self) -> (u64, u64) {
+        let len = ravel_query::derive_suffix_len(self.size).min(self.size);
+        (self.size - len, self.size)
+    }
+
+    /// Whether `[offset, offset + len)` shares a byte with BLOCKS.
+    fn reaches_blocks(&self, offset: u64, len: u64) -> bool {
+        offset < self.blocks.1 && self.blocks.0 < offset + len
+    }
+}
+
+/// Publish object `n`, `words` filler words per row, and its `Signal::Logs`
+/// commit record, as the log shard actor does (see
+/// `cache_attachment_logs.rs`).
 async fn publish_object(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantId,
     n: usize,
+    words: usize,
 ) -> ([u8; 32], Published) {
     let tenant_hash = tenant.hash();
     let records: Vec<LogRecord> = (0..BLOCKS_PER_OBJECT)
-        .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| log_record(n, b, i)))
+        .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| log_record(n, b, i, words)))
         .collect();
     let writer_id = Uuid::new_v4();
     let identity = ObjectIdentity {
@@ -193,15 +215,19 @@ async fn publish_object(
     (content_hash, published)
 }
 
-/// The server's SQL router over `OBJECTS` published objects, built from
-/// `flags` the way `start` builds it, and the published objects by content
-/// hash.
-async fn server(flags: &[&str], cache_dir: &Path) -> (Router, BTreeMap<[u8; 32], Published>) {
+/// The server's SQL router over one published object per entry of `words`
+/// (its filler words per row), built from `flags` the way `start` builds it,
+/// and the published objects by content hash.
+async fn server(
+    flags: &[&str],
+    cache_dir: &Path,
+    words: &[usize],
+) -> (Router, BTreeMap<[u8; 32], Published>) {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("acme");
     let mut objects = BTreeMap::new();
-    for n in 0..OBJECTS {
-        let (hash, published) = publish_object(store.as_ref(), &tenant, n).await;
+    for (n, &words) in words.iter().enumerate() {
+        let (hash, published) = publish_object(store.as_ref(), &tenant, n, words).await;
         objects.insert(hash, published);
     }
 
@@ -353,10 +379,49 @@ fn admitted_keys(cache_dir: &Path) -> Vec<([u8; 32], u64, u64)> {
     keys
 }
 
+/// No key the cache's disk tier holds shares a byte with its object's BLOCKS
+/// section (ADR-5087 decision 1), and every object whose probe lies after
+/// BLOCKS has some key admitted. An object whose probe reaches into BLOCKS
+/// may have none: its probe carried every tail section the plan read.
+fn assert_no_key_reaches_blocks(cache_dir: &Path, objects: &BTreeMap<[u8; 32], Published>) {
+    let keys = admitted_keys(cache_dir);
+    for (hash, object) in objects {
+        let own: Vec<&([u8; 32], u64, u64)> = keys.iter().filter(|(h, _, _)| h == hash).collect();
+        let (start, end) = object.probe();
+        if !object.reaches_blocks(start, end - start) {
+            assert!(!own.is_empty(), "a long-tail object has tail extents admitted");
+        }
+        for (_, offset, len) in own {
+            assert!(
+                !object.reaches_blocks(*offset, *len),
+                "key ({offset}, {len}) reaches into BLOCKS {:?} of a {}-byte object",
+                object.blocks,
+                object.size
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn cache_admit_tail_serves_tails_and_never_blocks() {
     let cache_dir = tempfile::tempdir().expect("tempdir");
-    let (app, objects) = server(&["--cache-admit", "tail"], cache_dir.path()).await;
+    let (app, objects) = server(
+        &["--cache-admit", "tail"],
+        cache_dir.path(),
+        &[LONG_TAIL_WORDS; OBJECTS],
+    )
+    .await;
+    // Precondition: every object's suffix probe lies after BLOCKS, so the
+    // scope admits every plan extent and a repeat fetches no tail byte.
+    for object in objects.values() {
+        let (start, end) = object.probe();
+        assert!(
+            !object.reaches_blocks(start, end - start),
+            "probe {start}..{end} of a {}-byte object lies after BLOCKS {:?}",
+            object.size,
+            object.blocks
+        );
+    }
 
     let first = post_sql(&app, HAS_WORD).await;
     let second = post_sql(&app, HAS_WORD).await;
@@ -414,26 +479,66 @@ async fn cache_admit_tail_serves_tails_and_never_blocks() {
     );
 
     // What was admitted: some extent of every object, and nothing that
-    // reaches into BLOCKS except the suffix probe, which ends at the object's
-    // end, is shorter than the object, and is the derived probe length.
-    let keys = admitted_keys(cache_dir.path());
-    for (hash, object) in &objects {
-        let own: Vec<&([u8; 32], u64, u64)> = keys.iter().filter(|(h, _, _)| h == hash).collect();
-        assert!(!own.is_empty(), "every object has tail extents admitted");
-        let probe = ravel_query::derive_suffix_len(object.size).min(object.size);
-        for (_, offset, len) in own {
-            let end = offset + len;
-            if *offset < object.blocks.1 && object.blocks.0 < end {
-                assert!(
-                    end == object.size && *len == probe && *len < object.size,
-                    "key ({offset}, {len}) reaches into BLOCKS {:?} of a {}-byte object \
-                     and is not the {probe}-byte suffix probe",
-                    object.blocks,
-                    object.size
-                );
-            }
+    // reaches into BLOCKS.
+    assert_no_key_reaches_blocks(cache_dir.path(), &objects);
+}
+
+/// ADR-5087 decision 1 as issue #5100's fix round settles it: under `tail` a
+/// suffix probe is admitted only when the footer it carries shows the probe
+/// lies after BLOCKS. Three objects have tail sections shorter than the probe
+/// window, so their probe reaches into BLOCKS; three have a longer tail. The
+/// repeat fetches exactly the three short-tail probes again, one GET each,
+/// and is served every long-tail object's plan from the cache; no admitted
+/// key shares a byte with BLOCKS.
+///
+/// Admitting every probe whole (the first round's rule) makes the repeat's
+/// tail bytes 0; admitting no probe at all makes them include the long-tail
+/// probes too. Both fail the exact figure below.
+#[tokio::test]
+async fn cache_admit_tail_refetches_a_probe_that_reaches_blocks() {
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let words = [
+        SHORT_TAIL_WORDS,
+        LONG_TAIL_WORDS,
+        SHORT_TAIL_WORDS,
+        LONG_TAIL_WORDS,
+        SHORT_TAIL_WORDS,
+        LONG_TAIL_WORDS,
+    ];
+    let (app, objects) = server(&["--cache-admit", "tail"], cache_dir.path(), &words).await;
+    let mut short_probe_bytes = 0;
+    let mut short = 0;
+    for object in objects.values() {
+        let (start, end) = object.probe();
+        if object.reaches_blocks(start, end - start) {
+            short += 1;
+            short_probe_bytes += end - start;
         }
     }
+    assert_eq!(
+        short, 3,
+        "precondition: exactly the three short-tail objects' probes reach into BLOCKS"
+    );
+
+    let first = post_sql(&app, HAS_WORD).await;
+    let second = post_sql(&app, HAS_WORD).await;
+    assert_eq!(first["rows"], second["rows"]);
+    assert_eq!(
+        first["rows"].as_array().map(Vec::len),
+        Some(words.len() * ROWS_PER_BLOCK / 10)
+    );
+    assert!(phase(&first, "plan", "tailSectionWireBytes") > short_probe_bytes);
+    assert_eq!(
+        phase(&second, "plan", "tailSectionWireBytes"),
+        short_probe_bytes,
+        "the repeat fetches the three short-tail probes again and nothing else: {second}"
+    );
+    assert_eq!(
+        phase(&second, "plan", "tailSectionGetRequests"),
+        short,
+        "one probe GET per short-tail object: {second}"
+    );
+    assert_no_key_reaches_blocks(cache_dir.path(), &objects);
 }
 
 /// The default scope is today's: the same repeat is served its BLOCKS bytes
@@ -442,7 +547,7 @@ async fn cache_admit_tail_serves_tails_and_never_blocks() {
 #[tokio::test]
 async fn cache_admit_all_serves_blocks_on_the_repeat() {
     let cache_dir = tempfile::tempdir().expect("tempdir");
-    let (app, _) = server(&[], cache_dir.path()).await;
+    let (app, _) = server(&[], cache_dir.path(), &[SHORT_TAIL_WORDS; OBJECTS]).await;
     let first = post_sql(&app, HAS_WORD).await;
     let second = post_sql(&app, HAS_WORD).await;
     assert!(phase(&first, "scan", "s3GetWireBytes") > 0, "{first}");
