@@ -172,8 +172,10 @@ type Triple = (u64, u64, u64);
 
 /// The most heap a builder's staged set keeps from one block to the next
 /// ([`BloomBuilder::finish_exact_reset`]): 4 MiB of arena, slot table and
-/// triples, counted by capacity. Past a few MiB the set no longer fits the
-/// CPU caches and a probe for a new key costs about what its BLAKE3 does.
+/// triples, counted by capacity. It is sized to stay near the CPU caches:
+/// with 16 MiB, `ravel-logseg`'s `bloom_reuse_probe` measured a slower bloom
+/// section than a builder per block on its cluster, ingest and staging
+/// shapes.
 pub const OBJECT_STAGING_MAX_BYTES: usize = 4 << 20;
 
 /// The number of distinct triples in `triples`, which it reorders.
@@ -305,11 +307,11 @@ pub struct StagingCounts {
 ///
 /// `finish` and `finish_exact` take `self` by value and free the front
 /// caches and the table, then hash each key not hashed yet straight from the
-/// arena into a `Vec` of 24-byte triples (sized to the key count when the
-/// builder has finished no block before), and free the arena before counting
+/// arena into a `Vec` of 24-byte triples, and free the arena before counting
 /// the distinct triples ([`distinct_triples`], whose two bitmaps take 1 to 2
-/// bytes per key each). Their peak is the arena and the triples together.
-/// The filter bits are set in place in the returned `Vec`.
+/// bytes per key each). On a builder that has finished no block before, the
+/// triples are sized to the key count and the peak is the arena and the
+/// triples together. The filter bits are set in place in the returned `Vec`.
 ///
 /// [`BloomBuilder::finish_exact_reset`] keeps the staged set for the next
 /// block instead (issue #3853): the arena, the table, and one 24-byte triple
@@ -1770,6 +1772,11 @@ mod front_cache_tests {
             );
             let entry = builder.finish_exact_reset();
             assert_eq!(builder.staging_counts(), StagingCounts::default());
+            assert_eq!(
+                (builder.recent_keys.len(), builder.recent_values.len()),
+                (512, 256),
+                "the caches keep their slots"
+            );
             let view = BloomView::parse_exact(&entry).expect("parse_exact");
             assert!(view.may_contain(1, b"alpha"), "block {block}");
             assert!(view.may_contain(2, value.as_bytes()), "block {block}");
