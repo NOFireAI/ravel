@@ -200,6 +200,8 @@ struct Executed {
     plan_init_ns: usize,
     blocks_total: usize,
     blocks_scanned: usize,
+    segments_opened: usize,
+    segments_skipped_by_threshold: usize,
     plan_text: String,
     batches: Vec<RecordBatch>,
 }
@@ -225,6 +227,8 @@ async fn execute(store: &Arc<MemoryStore>, snapshot: Snapshot, sql: &str) -> Exe
         plan_init_ns: sum_metric(&scan, "plan_init_elapsed"),
         blocks_total: sum_metric(&scan, "blocks_total"),
         blocks_scanned: sum_metric(&scan, "blocks_scanned"),
+        segments_opened: sum_metric(&scan, "segments_opened"),
+        segments_skipped_by_threshold: sum_metric(&scan, "segments_skipped_by_threshold"),
         plan_text,
         batches,
     }
@@ -340,6 +344,14 @@ async fn not_equal_beside_a_range_arm_routes_as_the_range_arm_alone() {
 /// With the survivor list left unset on the fast path the statement failed
 /// with "segment survivor mismatch: whole-segment open decoded block 2 at
 /// drain position 0".
+///
+/// The sort key is `bytes`, which the fixture writes equal to `ts`, rather
+/// than `ts`: the scan confirms a TopK threshold only on a leading `ts` key,
+/// and a confirmed one skips segments whose range the heap already excludes
+/// before they are opened and counted on a route. Whether a segment is skipped
+/// then depends on when the TopK publishes against when each partition opens
+/// its next segment, so the route count would measure scheduling, not the
+/// `<>` arm.
 #[tokio::test]
 async fn late_materialized_topk_over_a_not_equal_scan_on_the_fast_path() {
     let (store, snapshot) = fixture().await;
@@ -347,13 +359,13 @@ async fn late_materialized_topk_over_a_not_equal_scan_on_the_fast_path() {
     let ne = execute(
         &store,
         snapshot.clone(),
-        "SELECT * FROM logs WHERE status <> 0 ORDER BY ts DESC LIMIT 4",
+        "SELECT * FROM logs WHERE status <> 0 ORDER BY bytes DESC LIMIT 4",
     )
     .await;
     let plain = execute(
         &store,
         snapshot,
-        "SELECT * FROM logs WHERE abs(status) <> 0 ORDER BY ts DESC LIMIT 4",
+        "SELECT * FROM logs WHERE abs(status) <> 0 ORDER BY bytes DESC LIMIT 4",
     )
     .await;
 
@@ -361,6 +373,15 @@ async fn late_materialized_topk_over_a_not_equal_scan_on_the_fast_path() {
         ne.plan_text.contains("LogsRowFetchExec"),
         "the TopK is late-materialized; plan was:\n{}",
         ne.plan_text
+    );
+    assert!(
+        !ne.plan_text.contains("topk_threshold"),
+        "no confirmed TopK threshold can skip a segment before its route is counted; plan was:\n{}",
+        ne.plan_text
+    );
+    assert_eq!(
+        (ne.segments_opened, ne.segments_skipped_by_threshold),
+        (OBJECTS, 0)
     );
     assert_eq!(
         ne.route.fast_path_whole_object_segments + ne.route.fast_path_ranged_segments,
