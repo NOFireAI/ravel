@@ -102,7 +102,8 @@ run this benchmark as published.
      `ravel-server --features sql` and `ravel-cli`, release profile.
 
 3. **Caches: data off, metadata on.** The server runs with
-   `--cache-max-bytes 0` and `--decoded-cache-max-bytes 0`, no
+   `--cache-max-bytes 0` and `--decoded-cache-max-bytes 0` (the tail-cache
+   amendment below states this policy by content and replaces these flags), no
    `--cache-dir`, and the catalog cache at its default. That matches the
    published S3 columns, which kept split metadata and marks and dropped
    data caches. The adapter's `start` script stamps the resolved cache
@@ -120,7 +121,9 @@ run this benchmark as published.
    `fetch`. A hot try whose sum is more than 10% below its cold try's is
    flagged in the report as a cache leak, and it is not a valid hot
    figure. The judge leaves statements with a LIMIT and no ORDER BY out of
-   this check (see the LIMIT leak-check amendment below).
+   this check (see the LIMIT leak-check amendment below). Since the
+   tail-cache amendment below, `plan` tail-section bytes are served from the
+   read cache on hot tries and the check counts data bytes only.
 
 4. **The load runs until data is settled.**
 
@@ -347,3 +350,36 @@ covers. The `hot_cache_leaks` band on 1B stays [0, 0]. `leak_unchecked`
 gets a 1B band of [0, 24], which is Q76 to Q83 over 3 rounds, so an
 exclusion that grows past those 8 statements fails the run. A LIMIT or an
 ORDER BY inside a string literal does not count.
+
+## Amendment (2026-12-14): the tail-cache amendment states decision 3 by content
+
+<!-- amendment-applies: sections="Decision" pointer="tail-cache amendment" -->
+<!-- amendment-supersedes: phrase="`--cache-max-bytes 0` and `--decoded-cache-max-bytes 0`" pointer="tail-cache amendment" -->
+
+Decision 3 keeps its title, "data off, metadata on", and is now defined by
+what is cached, not by two flag values (ADR-5087 decision 3):
+
+- **Data caches stay off.** No BLOCKS byte, no whole-object read and no
+  decoded block is served from a cache across tries.
+- **Metadata caches stay on.** The catalog cache, and the tail sections of
+  log data objects: the trailer, footer, FIELD_DIR, PAGE_DIR, SKIP_IDX,
+  STREAM_DIR, BLOOM, POSTINGS and KEY_IDX.
+
+The flags implement the policy. The adapter's `start` runs the server with
+`--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes
+0` (ADR-5087 decisions 1 and 2), and `searchbench.test.sh` checks that it
+does. Under `--cache-admit tail` the read cache admits only extents that
+share no byte with an object's BLOCKS section, so an object whose tail is
+shorter than the suffix probe gets no tail caching (issue #5115; ADR-5087,
+its 2026-12-14 amendment). The architecture diagram's server node still
+shows the flag from before this amendment.
+
+The leak check therefore no longer assumes every `plan` byte comes from S3
+on every try. It counts data bytes, as the judge does since #5114: each
+try's S3 wire bytes less its `resolve` bytes and less its plan phase's
+tail-section bytes (`planTailSectionWireBytes`). A whole-object plan read
+served from a cache is still a leak. The judge also fails a 1B run whose hot
+tries' tail-section bytes over the common set exceed 5% of the cold tries'
+(`hot_tail_section_ratio`, ADR-5087 decision 4), so a run cannot claim the
+cached figure without the cache serving it. The `resolve` and LIMIT
+exemptions stand as written.
