@@ -288,6 +288,9 @@ fn kills_at(seed: u64, limits: StoreLimits) -> KillCounts {
         vec![]
     };
     sim_assert_eq!(out, all_fired(&faults), expected);
+    // The clock moves only for the drain, so no lease runs out while `w1`
+    // and `w2` race and neither may take a begun turn from the other.
+    sim_assert_eq!(out, known.stale_owner, 0);
     // Only the one firing can produce the false negative.
     sim_assert!(
         out,
@@ -605,33 +608,52 @@ fn worker_kills_across_seeds() {
     );
 }
 
-/// A seed past the batch of [`worker_kills_across_seeds`], which no longer
-/// reaches this shape: no worker crashed, `w1` lost the answer to a HEAD
-/// write, and its later commit of a turn `w2` had begun again after a
-/// takeover was fenced `OwnershipLost` where the reference, which has no
-/// worker identity, expected `Committed`.
+/// `w1` is held at its commit-time HEAD read while its lease runs out. `w2`
+/// takes over, begins the turn again and is held at its own commit. `w1`'s
+/// commit is then fenced `OwnershipLost` where the reference, which has no
+/// worker identity, expects `Committed`; `w2`'s commits.
 #[test]
 fn stale_owner_commit_after_takeover_is_fenced() {
-    assert_eq!(
-        kills_at_default_pages(0x5eed_00db),
-        KillCounts {
-            crashes: 0,
-            fired: 1,
-            inferred: 0,
+    let rig = Rig::new(FaultPlan::empty());
+    create_with_inputs(&rig, 1);
+    let w1 = worker(&rig, "w1", 10, |p| async move {
+        p.work(1).await;
+        Ok(())
+    })
+    .with_gates(vec![gate(Op::Get, "/head", 4)]);
+    let clock = rig.clock.clone();
+    let w2 = worker(&rig, "w2", 20, move |p| async move {
+        clock.advance_ms(crate::drive::PAST_LEASE_MS);
+        p.work(1).await;
+        Ok(())
+    })
+    .with_gates(vec![gate(Op::List, "", 1), gate(Op::Get, "/head", 4)]);
+    let script = ScheduleScript::new(vec![ScriptStep::Release(1), ScriptStep::Release(0)]);
+    let out = run(&rig, 1, script, vec![w1, w2]).expect("schedule");
+    let run = rig.build().expect("build");
+    sim_assert!(out, run.unmappable.is_empty(), "{:?}", run.unmappable);
+    sim_assert_eq!(
+        out,
+        past_known_divergences(&run),
+        Ok(Known {
             stale_owner: 1,
             false_negatives: 0,
-            contended_sends: 0,
-            escaped_unknown: 0,
-        }
+        })
     );
+    let w1 = rig.proc_named("w1").expect("w1").co.metrics();
+    let w2 = rig.proc_named("w2").expect("w2").co.metrics();
+    sim_assert_eq!(
+        out,
+        (w1.turns_committed, w1.ownership_lost_refusals),
+        (0, 1)
+    );
+    sim_assert_eq!(out, (w2.takeovers, w2.turns_committed), (1, 1));
 }
 
 /// A seed outside the default batch where the scheduler holds `c0`'s send
 /// behind the workers' HEAD writes until its CAS bound runs out: the send
 /// is refused `StoreUnavailable`, and the retry lands it. One worker
-/// crashes and `w1`'s lost-answer rule fires. No seed in the 512-seed
-/// windows of days 1 to 450 starves the send with no other event: this
-/// one also crashes a worker, and 392000268 also fences a stale owner.
+/// crashes and `w1`'s lost-answer rule fires.
 #[test]
 fn a_send_starved_past_the_cas_bound_is_refused_and_retried() {
     assert_eq!(

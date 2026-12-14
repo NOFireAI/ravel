@@ -70,8 +70,8 @@ kills 4 to 3 inferred and 1 to 0 stale-owner fences, cold restart 108 to
 | `workers::worker_kills_across_seeds` | 2 inferred, 0 stale-owner fences | 3 inferred, 0 stale-owner fences | the page reads and writes move which call a scripted release lands on, and one more run settles a lost answer by inference |
 | `workers::cold_restart_across_seeds` | 112 turns | 104 | `c`'s page writes and result-page reads release `c` ahead of `w-restarted` past the script, leaving more inputs to the drain |
 
-The single-seed reproductions in `workers.rs` (seeds 0x5eed00db, 20000471
-and 4000067) run at the default page size whatever the variable says,
+The single-seed reproductions in `workers.rs` (seeds 20000471 and
+4000067) run at the default page size whatever the variable says,
 since each names an interleaving found there.
 
 | Schedule | Fixed test | Batch test and pinned total |
@@ -104,16 +104,13 @@ worker poll stopped listing the tenant itself (issue #3353): the poll path
 no longer issues `discover()`'s LIST and HEAD GET calls, so a poll makes
 fewer store calls. Fewer calls are fewer points where the scheduler
 interleaves processes, so the scripted crashes and lost acknowledgements
-land at other calls, and fewer of them land at all. The same shift moved
-the batch's one stale-owner run out of the 64 seeds; it is pinned from
-seed `0x5eed00db` instead. It moved two single-seed pins found under the
-old poll as well: the starved send is pinned from seed 20000471, which
-also crashes a worker (no seed in the 512-seed windows of days 1 to 450
-starves the send with no other event; 392000268 also fences a stale
-owner), and the escaped `OutcomeUnknown` from seed 4000067. Each worker process sweeps on every idle poll with one LIST a
-pass (`drive::poll_sweep`), which goes to the directory half; a client
-process sweeps with the runtime's default caps (`Rig::client_proc`), so a
-pass a timer schedule runs lists both halves.
+land at other calls, and fewer of them land at all. It moved two
+single-seed pins found under the old poll as well: the starved send is
+pinned from seed 20000471, which also crashes a worker, and the escaped
+`OutcomeUnknown` from seed 4000067. Each worker process sweeps on every
+idle poll with one LIST a pass (`drive::poll_sweep`), which goes to the
+directory half; a client process sweeps with the runtime's default caps
+(`Rig::client_proc`), so a pass a timer schedule runs lists both halves.
 
 The "after" kill points use `DuplicateDelivery` to lose the answer to a
 write that applied. Each kill test then runs a replacement worker
@@ -122,9 +119,10 @@ write that applied. Each kill test then runs a replacement worker
 The effect batches with more than one worker run the workers one at a
 time (`relay` in `schedules/effects.rs`), with the clock past the lease
 before each one after the first, so each worker takes over from a dead
-or abandoned owner. Two workers polling concurrently reach the takeover
-race listed under known gaps, and that race would fail every batch that
-reaches it.
+or abandoned owner. The pinned totals are measured on that hand-over. Two
+step workers polling at once run in
+`effects::takeover_retried_on_fresh_head_leaves_a_live_turn_alone`, where
+every batch seed must commit both turns with no fence.
 
 The test `workers::lost_commit_ack_then_takeover_is_a_known_false_negative`
 pins a divergence the runtime documents: a commit that applied with its
@@ -164,11 +162,14 @@ and `0x5eed0033` (decimal 1592590387). The second has no crash, so it is the
 one pinned. In that run `w1` lost the answer to a HEAD write, `w2` took
 over and began the same turn again, and `w1`'s commit was then fenced
 `OwnershipLost`. The reference expected `Committed`
-there, because it has no worker identity. The production fence is
+there, because it has no worker identity. Fencing a stale owner is
 correct, so `workers::past_known_divergences` drops that call and counts
-it. The run is pinned as `workers::stale_owner_commit_after_takeover_is_fenced`.
-Since the poll change above no seed of the batch reaches that shape, and
-the test runs seed `0x5eed00db`, past the batch, which does.
+it. The takeover was not: the batch never moves the clock while its
+workers race, so `w1`'s lease was live, and the store had re-applied
+`w2`'s takeover over a turn begun since (issue #3415). A worker kill run
+now fails if it sees that shape, and
+`workers::stale_owner_commit_after_takeover_is_fenced` is a fixed schedule
+that runs `w1`'s lease out first.
 
 ## Known gaps
 
@@ -178,15 +179,6 @@ Each of these is a test in the crate:
   production answers `requested: true` when it cancels an input no turn
   has bound. ADR-3331 and the wire doc say `requested: false`. Tracked
   on #3404.
-- `effects::takeover_retried_on_fresh_head_fences_a_live_turn` (ignored):
-  two workers poll at once. One begins the turn while the other's
-  takeover loses its CAS; the store's publish loop re-applies the takeover
-  on the fresh HEAD, the kernel checks only the observed epoch, and the
-  live turn is fenced `OwnershipLost` before its lease ran out.
-  `Coordinator::takeover_due` documents a takeover as allowed only while
-  the owner holds no active turn or its lease and grace ran out, a check
-  the retry never repeats. 25 of the 64 seeds reach it with no fault.
-  Tracked on #3415.
 - `workers::stale_owner_commit_after_takeover_is_fenced`: the reference
   machine cannot express the ownership fence.
 - `workers::lost_commit_ack_then_takeover_is_a_known_false_negative`: an

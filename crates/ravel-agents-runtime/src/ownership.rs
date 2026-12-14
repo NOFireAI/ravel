@@ -11,6 +11,15 @@
 //! epoch and keeps the active turn, so the owner's own older lease is
 //! refused (`tests::a_stale_lease_of_the_same_owner_cannot_commit_after_an_admin_takeover`).
 //!
+//! A takeover carries the active turn its decision read. When its CAS loses
+//! to a write that began or ended a turn, the store's retry is refused and
+//! the decision is made again on the fresh root
+//! (`tests::a_takeover_that_lost_its_cas_to_a_begin_turn_leaves_the_turn_alone`);
+//! a write that left the turn alone does not stop it
+//! (`tests::a_takeover_of_an_expired_turn_survives_a_lost_cas`). An operator's
+//! move judges no turn and carries none
+//! (`tests::an_admin_takeover_that_lost_its_cas_to_a_begin_turn_still_lands`).
+//!
 //! The lease table maps an agent to the owner, epoch and expiry this
 //! coordinator last granted or renewed. Expiry plus `heartbeat_grace_ms`
 //! decides only WHEN a takeover is attempted. It never decides whether a
@@ -30,7 +39,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
-use ravel_agents_core::command::{Command, OwnerFence, Takeover};
+use ravel_agents_core::command::{Command, ObservedTurn, OwnerFence, Takeover};
 use ravel_agents_core::error::{AgentError, ErrorKind};
 use ravel_agents_core::head::{Head, Lifecycle};
 use ravel_agents_core::identity::{AgentId, agent_id};
@@ -132,8 +141,10 @@ impl Coordinator {
         None
     }
 
-    /// Run the kernel's `Takeover` for `owner_id` against the epoch observed
-    /// in `head`: one CAS. Returns the new owner fence.
+    /// Run the kernel's `Takeover` for `owner_id` against the epoch and, but
+    /// for an `Admin` move, the active turn observed in `head`: one CAS.
+    /// Returns the new owner fence. A refusal reloads the root, so the caller
+    /// can judge [`Coordinator::takeover_due`] again.
     pub(crate) async fn take_over(
         &self,
         agent: &AgentId,
@@ -146,6 +157,12 @@ impl Coordinator {
             incarnation: head.incarnation,
             owner_id: owner_id.to_string(),
             observed_epoch: head.epoch,
+            observed_turn: match reason {
+                TakeoverReason::Admin => ObservedTurn::Any,
+                TakeoverReason::Activation | TakeoverReason::LeaseExpired => {
+                    ObservedTurn::Exactly(head.active_turn.as_ref().map(|t| t.turn_id))
+                }
+            },
             lease_hint_unix_ns: lease_hint,
         });
         let (epoch, incarnation, published) = match self.execute(agent, &command).await {
@@ -235,7 +252,8 @@ impl Coordinator {
     }
 
     /// Move an agent to `owner_id` regardless of the current lease. Returns
-    /// the new epoch.
+    /// the new epoch. Under any reason but `Admin`, a turn that begins or
+    /// ends while the move is published refuses it `OwnershipLost`.
     pub async fn takeover(
         &self,
         agent: &AgentRef,

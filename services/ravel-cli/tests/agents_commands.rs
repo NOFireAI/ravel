@@ -16,8 +16,8 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use bytes::Bytes;
 use ravel_agents_core::command::{
-    BeginTurn, Command, CompleteTurn, EventSpec, HandlerPin, IncarnationFence, OwnerFence,
-    ScheduleTimer, Takeover, TimerSpec, TurnFence,
+    BeginTurn, Command, CompleteTurn, EventSpec, HandlerPin, IncarnationFence, ObservedTurn,
+    OwnerFence, ScheduleTimer, Takeover, TimerSpec, TurnFence,
 };
 use ravel_agents_core::error::ErrorKind;
 use ravel_agents_core::head::ObjectRef;
@@ -116,6 +116,7 @@ async fn seed_into(store: &AgentStore) -> Seeded {
                 incarnation,
                 owner_id: "w-1".to_string(),
                 observed_epoch: first.head.epoch,
+                observed_turn: ObservedTurn::Exactly(None),
                 lease_hint_unix_ns: NOW,
             }),
         )

@@ -44,9 +44,9 @@
 
 use crate::command::{
     Authority, AuthorizeAttempt, BeginTurn, Cancel, CancelTimer, Command, CommitIntent,
-    CompleteTurn, Create, Enqueue, FailTurn, FireTimer, IncarnationFence, IntentSpec, OwnerFence,
-    RecordEffectResult, RecordStep, ScheduleTimer, Takeover, TimerChange, TimerSpec, Tombstone,
-    TurnFence,
+    CompleteTurn, Create, Enqueue, FailTurn, FireTimer, IncarnationFence, IntentSpec, ObservedTurn,
+    OwnerFence, RecordEffectResult, RecordStep, ScheduleTimer, Takeover, TimerChange, TimerSpec,
+    Tombstone, TurnFence,
 };
 use crate::error::{AgentError, BudgetCap, ErrorKind, SafeIds};
 use crate::head::{
@@ -1379,6 +1379,15 @@ impl Kernel {
                 head,
                 ErrorKind::OwnershipLost,
                 "another owner advanced the epoch",
+            ));
+        }
+        if let ObservedTurn::Exactly(observed) = c.observed_turn
+            && observed != head.active_turn.as_ref().map(|t| t.turn_id)
+        {
+            return Err(fail(
+                head,
+                ErrorKind::OwnershipLost,
+                "the active turn changed since the takeover was decided",
             ));
         }
         let mut new = head.clone();

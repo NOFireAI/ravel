@@ -19,7 +19,7 @@ use ravel_agents_store::counters::PhaseCounts;
 use ravel_agents_store::{AgentStore, Clock, HeadState, StoreLimits};
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::fault::{
-    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault, Sequence,
+    FaultKind, FaultPlan, FaultStore, GateHandle, Occurrence, Op, Rule, ScriptedFault, Sequence,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_types::TenantHash;
@@ -1070,6 +1070,135 @@ async fn a_lost_takeover_write_that_did_not_apply_is_store_unavailable() {
         .await
         .expect("leased on the next poll");
     assert_eq!(a.lease.epoch, 1);
+}
+
+/// `c2`'s worker `w2` owns "o-1" with one input consumed and one waiting,
+/// and `c1` has loaded that root: no turn is active, so a takeover is due.
+struct BetweenTurns {
+    clock: Arc<TestClock>,
+    fault: Arc<FaultStore<MemoryStore>>,
+    store: Arc<AgentStore>,
+    c1: Arc<Coordinator>,
+    c2: Arc<Coordinator>,
+    w2: String,
+}
+
+async fn between_turns() -> BetweenTurns {
+    let clock = clock();
+    let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let store = store_over(fault.clone(), &clock);
+    let c1 = coordinator(&store, &clock, 100);
+    let c2 = coordinator(&store, &clock, 200);
+    create(&c1, "o-1").await;
+    send(&c1, "o-1", "r-1", json!(1)).await;
+    send(&c1, "o-1", "r-2", json!(2)).await;
+    let w2 = worker(&c2, "v1");
+    let first = poll_now(&c2, &w2, "v1").await.expect("W2 leased");
+    c2.commit(&completed(&first.lease, json!("s1")))
+        .await
+        .expect("W2 commits");
+    c1.reload(&id_of("o-1")).await.expect("C1 reloads");
+    BetweenTurns {
+        clock,
+        fault,
+        store,
+        c1,
+        c2,
+        w2,
+    }
+}
+
+/// Wait for the takeover's HEAD write. Time is paused, so the timeout runs
+/// out only once every task is idle: a takeover refused before its write
+/// fails the test rather than hanging it.
+async fn takeover_held(gate: &GateHandle) {
+    tokio::time::timeout(Duration::from_secs(1), gate.wait_until_held(1))
+        .await
+        .expect("the takeover reaches its CAS");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_takeover_that_lost_its_cas_to_a_begin_turn_leaves_the_turn_alone() {
+    let b = between_turns().await;
+    let w1 = worker(&b.c1, "v1");
+    let gate = b
+        .fault
+        .hold(Op::Put, Some("/head".to_string()), Occurrence::Nth(1));
+    let before = b.store.counters();
+    let polling = {
+        let (c1, w1) = (b.c1.clone(), w1.clone());
+        tokio::spawn(async move { c1.poll(&poll_req(&w1, "v1", 0), Instant::now()).await })
+    };
+    takeover_held(&gate).await;
+    let live = poll_now(&b.c2, &b.w2, "v1").await.expect("W2 begins");
+    for id in gate.held() {
+        gate.release(id);
+    }
+    let polled = polling.await.expect("join");
+    assert!(matches!(polled, Ok(None)), "W1's poll: {polled:?}");
+    assert_eq!(b.store.counters().since(&before).publish.conflict, 1);
+    assert_eq!(b.c1.metrics().takeovers, 0);
+    b.c2.commit(&completed(&live.lease, json!("s2")))
+        .await
+        .expect("W2's turn was not fenced");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_takeover_of_an_expired_turn_survives_a_lost_cas() {
+    let b = between_turns().await;
+    let w1 = worker(&b.c1, "v1");
+    let stale = poll_now(&b.c2, &b.w2, "v1").await.expect("W2 begins");
+    b.c1.reload(&id_of("o-1")).await.expect("C1 reloads");
+    b.clock.advance_ms(past_lease_and_grace());
+    let gate = b
+        .fault
+        .hold(Op::Put, Some("/head".to_string()), Occurrence::Nth(1));
+    let before = b.store.counters();
+    let polling = {
+        let (c1, w1) = (b.c1.clone(), w1.clone());
+        tokio::spawn(async move { c1.poll(&poll_req(&w1, "v1", 0), Instant::now()).await })
+    };
+    takeover_held(&gate).await;
+    send(&b.c2, "o-1", "r-3", json!(3)).await;
+    for id in gate.held() {
+        gate.release(id);
+    }
+    let taken = polling
+        .await
+        .expect("join")
+        .expect("poll")
+        .expect("W1 leased in the same poll");
+    assert_eq!(b.store.counters().since(&before).publish.conflict, 1);
+    assert_eq!(taken.lease.turn_id, stale.lease.turn_id);
+    assert_eq!(
+        (taken.lease.owner_id.as_str(), taken.lease.epoch),
+        (w1.as_str(), stale.lease.epoch + 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_admin_takeover_that_lost_its_cas_to_a_begin_turn_still_lands() {
+    let b = between_turns().await;
+    let gate = b
+        .fault
+        .hold(Op::Put, Some("/head".to_string()), Occurrence::Nth(1));
+    let before = b.store.counters();
+    let moving = {
+        let c1 = b.c1.clone();
+        tokio::spawn(async move {
+            c1.takeover(&agent_ref("o-1"), "w-admin", TakeoverReason::Admin)
+                .await
+        })
+    };
+    takeover_held(&gate).await;
+    let live = poll_now(&b.c2, &b.w2, "v1").await.expect("W2 begins");
+    for id in gate.held() {
+        gate.release(id);
+    }
+    let epoch = moving.await.expect("join").expect("the move lands");
+    assert_eq!(b.store.counters().since(&before).publish.conflict, 1);
+    assert_eq!(epoch, live.lease.epoch + 1);
+    assert_eq!(head(&b.store, "o-1").await.owner_id, "w-admin");
 }
 
 #[tokio::test(start_paused = true)]
