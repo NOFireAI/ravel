@@ -4,11 +4,11 @@
 //! it. `LogsTableProvider::supports_filters_pushdown` returns `Inexact` for
 //! every filter except one it can prove the scan evaluates per row
 //! ([`filter_is_exact`]: a pure `ts` bound and/or `has_word` call or
-//! same-column OR of `has_word` calls, which the reader re-verifies, and a
-//! declared `Str` column's `<>` against a string
-//! literal or a declared `I64` column's `=` against an integer literal, which
-//! the scan's row filter evaluates), so DataFusion re-applies
-//! every other original above the scan; exactness comes from that residual
+//! same-column AND/OR/NOT tree of `has_word` calls, which the reader
+//! re-verifies, and a declared `Str` column's `<>` against a string literal
+//! or a declared `I64` column's `=` against an integer literal, which the
+//! scan's row filter evaluates), so DataFusion re-applies every other
+//! original above the scan; exactness comes from that residual
 //! plus the scan re-applying nothing destructive.
 //!
 //! Recognized shapes (everything else contributes nothing and widens):
@@ -29,9 +29,19 @@
 //!   recognized where that conjunct is visited. A disjunction that mixes
 //!   columns, or holds any arm that is not such a call (`has_word(body, 'x')
 //!   OR severity_text = 'ERROR'`), is not rewritten: it contributes nothing
-//!   and stays `Inexact`, evaluated by DataFusion's filter as before. This is
-//!   the one `OR` shape that reaches the content channel: `Predicate` has no
-//!   general disjunction, and the reader ANDs its content arms.
+//!   and stays `Inexact`, evaluated by DataFusion's filter as before.
+//! - **a boolean tree of words** any other tree of `AND`, `OR` and `NOT`
+//!   whose every leaf is `has_word(col, 'literal')` on the same one of those
+//!   two columns (an `OR` holding an `AND` or a `NOT`, as searchbench Q09's
+//!   OR of ANDs, or a `NOT` conjunct, as Q28's and Q29's), pushed as one
+//!   [`Predicate::HasWordTree`] (ADR-5086 decision 3). The reader matches
+//!   every leaf from one tokenization of the row's value and evaluates the
+//!   tree, so its row result is the tree of the `has_word` calls and it is
+//!   `Exact`. Its bloom prune keeps a block unless the bloom proves the tree
+//!   false, reading a `NOT` subtree as unknown. A tree mixing columns or
+//!   holding any other leaf is not rewritten and stays a DataFusion filter.
+//!   These are the only `OR` and `NOT` shapes that reach the content
+//!   channel: the reader ANDs its content arms.
 //! - **substring search** `col LIKE '%literal%'` and `col NOT LIKE
 //!   '%literal%'` on a declared `Str` column, pushed as
 //!   [`Predicate::Contains`]: see below.
@@ -259,7 +269,7 @@ use datafusion::logical_expr::expr::InList;
 use datafusion::logical_expr::{Between, BinaryExpr, Expr, Operator};
 use datafusion::scalar::ScalarValue;
 use ravel_logseg::key_index::{KeyType, TRACE_ID_FIELD, key8_bytes, key8_i64, key8_id16, key8_str};
-use ravel_logseg::{AttrValue, FieldSel, FieldType, Predicate};
+use ravel_logseg::{AttrValue, FieldSel, FieldType, Predicate, WordTree};
 use ravel_query::{KeyEquals, KeyIn};
 
 use crate::declared::{DeclaredColumn, DeclaredType, KeyIndexDeclaration};
@@ -281,7 +291,9 @@ pub struct LogsPushdown {
     /// Content predicates handed straight to `RlogReader::scan` as the per-row
     /// filter: `has_word` as [`Predicate::HasWord`], whose semantics equal the
     /// SQL call, a same-column OR of `has_word` calls as
-    /// [`Predicate::AnyHasWord`], whose semantics equal that OR, and `LIKE
+    /// [`Predicate::AnyHasWord`], whose semantics equal that OR, any other
+    /// same-column AND/OR/NOT tree of them as [`Predicate::HasWordTree`],
+    /// whose semantics equal that tree, and `LIKE
     /// '%literal%'` on a declared `Str` column as [`Predicate::Contains`],
     /// which never drops a row the SQL `LIKE` keeps.
     pub content: Vec<Predicate>,
@@ -400,11 +412,12 @@ pub fn extract_logs_keyed(
 /// every conjunct of `filter` must be a shape whose pushed predicate is
 /// *equivalent* to it, not merely implied by it.
 ///
-/// Five shapes qualify. Three because the reader re-verifies them per row
+/// Six shapes qualify. Four because the reader re-verifies them per row
 /// (`ravel_logseg::reader`'s `eval`, its `Predicate::TsRange`,
-/// `Predicate::HasWord` and `Predicate::AnyHasWord` arms all read the row's own
-/// value): a `ts` bound, a `has_word(col, 'literal')` call, and an OR of such
-/// calls on one column. The other two go to
+/// `Predicate::HasWord`, `Predicate::AnyHasWord` and `Predicate::HasWordTree`
+/// arms all read the row's own value): a `ts` bound, a
+/// `has_word(col, 'literal')` call, an OR of such calls on one column, and
+/// any other AND/OR/NOT tree of them on one column. The other two go to
 /// [`LogsPushdown::row_filters`], whose expressions the scan evaluates on the
 /// columns it builds: a declared `Str` column's `<>` against a non-NULL
 /// string literal (ADR-0093, exact not-equal amendment), and a declared `I64`
@@ -459,8 +472,14 @@ fn leaf_is_exact(expr: &Expr, declared: &[DeclaredColumn]) -> bool {
         return false;
     }
     match expr {
-        // The reader evaluates the whole disjunction as one `AnyHasWord` arm.
-        Expr::BinaryExpr(_) if matches!(out.content.as_slice(), [Predicate::AnyHasWord { .. }]) => {
+        // The reader evaluates the whole disjunction as one `AnyHasWord` arm,
+        // and the whole tree as one `HasWordTree` arm.
+        Expr::BinaryExpr(_) | Expr::Not(_)
+            if matches!(
+                out.content.as_slice(),
+                [Predicate::AnyHasWord { .. } | Predicate::HasWordTree { .. }]
+            ) =>
+        {
             true
         }
         // A `ts` comparison denotes one bound, or two for `=`; all of them must
@@ -622,6 +641,12 @@ fn walk_conjunct(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn
 }
 
 fn handle_leaf(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn]) {
+    // An AND/OR/NOT tree of `has_word` calls on one text column, other than
+    // the bare call and the plain OR below, is one content arm.
+    if let Some(p) = has_word_tree_predicate(expr) {
+        out.content.push(p);
+        return;
+    }
     match expr {
         // An OR of `has_word` calls on one text column is one content arm.
         Expr::BinaryExpr(be) => match any_has_word_predicate(expr) {
@@ -1327,6 +1352,59 @@ fn any_has_word_predicate(expr: &Expr) -> Option<Predicate> {
     })
 }
 
+/// A tree of `AND`, `OR` and `NOT` whose every leaf is
+/// `has_word(col, 'literal')` on the same recognized text column -> one
+/// [`Predicate::HasWordTree`] (ADR-5086 decision 3). The shapes the other
+/// rewrites take yield nothing here: a bare call ([`has_word_predicate`]), an
+/// OR of calls ([`any_has_word_predicate`]), and an AND of calls, which
+/// [`walk_conjunct`] splits into `HasWord` arms before this sees it. A leaf of
+/// any other shape, or on another column, yields nothing.
+fn has_word_tree_predicate(expr: &Expr) -> Option<Predicate> {
+    fn build(expr: &Expr, field: &mut Option<FieldSel>) -> Option<WordTree> {
+        match expr {
+            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                if matches!(op, Operator::And | Operator::Or) =>
+            {
+                let children = vec![build(left, field)?, build(right, field)?];
+                Some(if *op == Operator::And {
+                    WordTree::And(children)
+                } else {
+                    WordTree::Or(children)
+                })
+            }
+            Expr::Not(inner) => Some(WordTree::Not(Box::new(build(inner, field)?))),
+            Expr::ScalarFunction(sf) if sf.func.name() == HAS_WORD_UDF => {
+                let Predicate::HasWord { field: f, word } = has_word_predicate(&sf.args)? else {
+                    return None;
+                };
+                match field {
+                    Some(existing) if *existing != f => return None,
+                    Some(_) => {}
+                    None => *field = Some(f),
+                }
+                Some(WordTree::Leaf(word))
+            }
+            _ => None,
+        }
+    }
+    let is_tree = match expr {
+        Expr::Not(_) => true,
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => {
+            matches!(op, Operator::And | Operator::Or) && any_has_word_predicate(expr).is_none()
+        }
+        _ => false,
+    };
+    if !is_tree {
+        return None;
+    }
+    let mut field = None;
+    let tree = build(expr, &mut field)?;
+    Some(Predicate::HasWordTree {
+        field: field?,
+        tree,
+    })
+}
+
 fn text_field_sel(e: &Expr) -> Option<FieldSel> {
     match e {
         Expr::Column(c) if c.name == "body" => Some(FieldSel::Body),
@@ -1447,8 +1525,112 @@ mod tests {
             hw("body", "a").or(hw("severity_text", "b")),
             hw("body", "a").or(col("severity_text").eq(lit("ERROR"))),
             hw("body", "a").or(hw("attrs", "b")),
-            hw("body", "a").or(hw("body", "b").and(hw("body", "c"))),
-            Expr::Not(Box::new(hw("body", "a").or(hw("body", "b")))),
+        ] {
+            let p = extract_logs(std::slice::from_ref(&declined), &[]);
+            assert!(p.content.is_empty(), "{declined}");
+            assert!(!filter_is_exact(&declined, &[]), "{declined}");
+        }
+    }
+
+    /// ADR-5086 decision 3: any AND/OR/NOT tree of `has_word` on one column
+    /// that the bare-call, OR and top-level AND rewrites do not take is one
+    /// exact `HasWordTree` arm; a tree mixing columns or holding any other
+    /// leaf is not rewritten.
+    #[test]
+    fn has_word_tree_on_one_column_is_one_exact_has_word_tree() {
+        let leaf = |w: &str| WordTree::Leaf(w.to_string());
+        let not = |t: WordTree| WordTree::Not(Box::new(t));
+        let tree = |field: FieldSel, tree: WordTree| Predicate::HasWordTree { field, tree };
+
+        // Searchbench Q09's shape: an OR of ANDs.
+        let q09 = hw("body", "error")
+            .and(hw("body", "failed"))
+            .or(hw("body", "charge").and(hw("body", "cache")));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&q09), &[]).content,
+            vec![tree(
+                FieldSel::Body,
+                WordTree::Or(vec![
+                    WordTree::And(vec![leaf("error"), leaf("failed")]),
+                    WordTree::And(vec![leaf("charge"), leaf("cache")]),
+                ])
+            )]
+        );
+        assert!(filter_is_exact(&q09, &[]));
+
+        // Q28: the top-level AND splits; its NOT conjunct is a tree.
+        let q28 = hw("body", "error").and(Expr::Not(Box::new(hw("body", "cache"))));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&q28), &[]).content,
+            vec![
+                Predicate::HasWord {
+                    field: FieldSel::Body,
+                    word: "error".into()
+                },
+                tree(FieldSel::Body, not(leaf("cache"))),
+            ]
+        );
+        assert!(filter_is_exact(&q28, &[]));
+
+        // Q29: an OR conjunct stays `AnyHasWord`, the NOT conjunct a tree.
+        let q29 = hw("body", "error")
+            .or(hw("body", "failed"))
+            .and(Expr::Not(Box::new(hw("body", "charge"))));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&q29), &[]).content,
+            vec![
+                Predicate::AnyHasWord {
+                    field: FieldSel::Body,
+                    words: vec!["error".into(), "failed".into()],
+                },
+                tree(FieldSel::Body, not(leaf("charge"))),
+            ]
+        );
+        assert!(filter_is_exact(&q29, &[]));
+
+        // NOT over an OR, on severity_text, and NOT inside an OR.
+        let negated_or = Expr::Not(Box::new(
+            hw("severity_text", "a").or(hw("severity_text", "b c")),
+        ));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&negated_or), &[]).content,
+            vec![tree(
+                FieldSel::SeverityText,
+                not(WordTree::Or(vec![leaf("a"), leaf("b c")]))
+            )]
+        );
+        assert!(filter_is_exact(&negated_or, &[]));
+        let not_in_or = hw("body", "a").or(Expr::Not(Box::new(hw("body", "b"))));
+        assert_eq!(
+            extract_logs(std::slice::from_ref(&not_in_or), &[]).content,
+            vec![tree(
+                FieldSel::Body,
+                WordTree::Or(vec![leaf("a"), not(leaf("b"))])
+            )]
+        );
+        assert!(filter_is_exact(&not_in_or, &[]));
+
+        // The other rewrites keep their shapes.
+        assert!(matches!(
+            extract_logs(&[hw("body", "a")], &[]).content.as_slice(),
+            [Predicate::HasWord { .. }]
+        ));
+        assert!(matches!(
+            extract_logs(&[hw("body", "a").or(hw("body", "b"))], &[])
+                .content
+                .as_slice(),
+            [Predicate::AnyHasWord { .. }]
+        ));
+
+        for declined in [
+            hw("body", "a").or(hw("severity_text", "b").and(hw("severity_text", "c"))),
+            Expr::Not(Box::new(hw("body", "a").or(hw("severity_text", "b")))),
+            hw("body", "a").or(hw("body", "b").and(col("severity_text").eq(lit("ERROR")))),
+            Expr::Not(Box::new(col("severity_text").eq(lit("ERROR")))),
+            Expr::Not(Box::new(hw("attrs", "a"))),
+            hw("body", "a").or(Expr::Not(Box::new(
+                has_word_udf().call(vec![col("body"), col("severity_text")]),
+            ))),
         ] {
             let p = extract_logs(std::slice::from_ref(&declined), &[]);
             assert!(p.content.is_empty(), "{declined}");
