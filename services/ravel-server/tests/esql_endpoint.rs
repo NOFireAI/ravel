@@ -445,7 +445,7 @@ mod with_esql {
         }
     }
 
-    /// The `stats` a statement over the catalog reports: the six sections
+    /// The `stats` a statement over the catalog reports: the seven sections
     /// `/api/v1/sql` reports, and a store read and a segment counted in them.
     fn assert_catalog_stats(stats: &Value) {
         let mut keys: Vec<&str> = stats
@@ -463,6 +463,7 @@ mod with_esql {
                 "io",
                 "phases",
                 "pruning",
+                "refetch",
                 "timings"
             ],
             "{stats}"

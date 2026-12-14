@@ -458,7 +458,7 @@ async fn compute_fast_path_verdict(
             let reads = QueryAccounting::new();
             reads.set_access_intent(plan.access_intent());
             let read = ctx
-                .fetcher
+                .plan_fetcher()
                 .block_range_fetcher()
                 .fetch_plan_directories(seg, ctx.tenant_hash, &reads)
                 .await;
@@ -874,13 +874,13 @@ async fn compute_plan_counts(
                 ctx.phase_accounting.plan(),
                 ctx.phase_accounting.key_index(),
             );
+            let fetcher = ctx.plan_fetcher();
             let read = if probe_only {
                 // The probe reads the footer and nothing else on the plan
                 // handle, so every plan byte it moves is a tail-section byte.
                 let probe = QueryAccounting::new();
                 probe.set_access_intent(plan.access_intent());
-                let read = ctx
-                    .fetcher
+                let read = fetcher
                     .probe_segment_keyed(seg, ctx.tenant_hash, &ctx.query, &probe, key_index)
                     .await;
                 let probed = probe.snapshot();
@@ -889,12 +889,12 @@ async fn compute_plan_counts(
                     .add_plan_wire(&BlockRangeStats::default().plan_wire_split(&probed));
                 read.map(PlanPassRead::Probed)
             } else if let Some(blocks) = blocks {
-                ctx.fetcher
+                fetcher
                     .plan_segment_routed(seg, ctx.tenant_hash, &ctx.query, blocks, plan, key_index)
                     .await
                     .map(|plan| PlanPassRead::Planned(Box::new(plan)))
             } else {
-                ctx.fetcher
+                fetcher
                     .plan_segment_keyed(seg, ctx.tenant_hash, &ctx.query, plan, key_index)
                     .await
                     .map(|plan| PlanPassRead::Planned(Box::new(plan)))

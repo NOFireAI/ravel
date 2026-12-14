@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use ravel_query::io_shape::QueryIoShape;
-use ravel_query::{PhaseAccountingSnapshot, QueryPhase};
+use ravel_query::{PhaseAccountingSnapshot, QueryPhase, RefetchCause};
 use ravel_types::accounting::{AccessIntent, AccountedOp};
 use serde_json::{Value as Json, json};
 
@@ -44,6 +44,13 @@ use crate::{
 /// with `bridgedGetRequests`, the GETs among the others that bridged a gap.
 /// The three byte figures sum to the plan's RLOG plan-read bytes, which are
 /// its `s3GetWireBytes` unless the statement also loaded a logs `.cstat`.
+///
+/// Every entry carries `refetchWireBytes` and `refetchGetRequests` (issue
+/// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this entry's GETs
+/// fetched that the statement had already fetched for the same object, and
+/// the GETs that fetched any. A re-fetch is charged to the entry whose handle
+/// counted the GET ([`ravel_query::RefetchScope::entry`]), so both are inside
+/// the same entry's `s3GetWireBytes` and `s3GetRequests`, not added to them.
 pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
     QueryPhase::ALL
         .iter()
@@ -62,6 +69,8 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
                 "reusedRegionBytes": s.bytes_reused,
                 "segmentsOpened": s.segments_opened,
                 "seriesMatched": s.series_matched,
+                "refetchWireBytes": snapshot.refetch.phase_bytes(*phase),
+                "refetchGetRequests": snapshot.refetch.phase_gets(*phase),
             });
             if *phase == QueryPhase::Plan
                 && let Some(fields) = entry.as_object_mut()
@@ -81,6 +90,29 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
             entry
         })
         .collect()
+}
+
+/// The statement's re-fetched RLOG bytes split by cause (issue #5093),
+/// rendered under `stats.refetch`: one wire-byte figure per
+/// [`RefetchCause`], which sum to the phases' `refetchWireBytes`, and the
+/// GETs (with their wire bytes) the tracker's bound kept it from comparing.
+/// A nonzero `unattributedGetRequests` makes every re-fetch figure a lower
+/// bound.
+pub fn refetch_json(snapshot: &PhaseAccountingSnapshot) -> Json {
+    let counts = &snapshot.refetch;
+    let mut out = serde_json::Map::new();
+    for cause in RefetchCause::ALL {
+        out.insert(cause.json_key().into(), counts.cause_bytes(cause).into());
+    }
+    out.insert(
+        "unattributedGetRequests".into(),
+        counts.unattributed_gets.into(),
+    );
+    out.insert(
+        "unattributedWireBytes".into(),
+        counts.unattributed_bytes.into(),
+    );
+    Json::Object(out)
 }
 
 /// This query's I/O dependency shape, rendered under `stats.io`. See
@@ -478,15 +510,15 @@ mod tests {
         assert_eq!(rendered["admittedBytes"], 8);
     }
 
-    /// `phase_costs_json`'s per-phase key set is exactly the twelve fields
-    /// below, no more and no fewer, matching `ravel_query::http::json`'s
-    /// PromQL `stats.phases` rendering (`http/json.rs`'s `PhaseCostJson`)
-    /// exactly: a renamed, added, or dropped key here would otherwise ship
-    /// silently, since the two renderings are independently maintained.
-    /// Exact set equality, not a per-key `contains`, so a stray extra key
-    /// fails this the same way a missing one does. The `plan` entry alone
-    /// adds the six plan wire split keys, which the PromQL rendering does not
-    /// carry: its plan reads no RLOG object.
+    /// `phase_costs_json`'s per-phase key set is exactly the fourteen fields
+    /// below, no more and no fewer: the twelve of `ravel_query::http::json`'s
+    /// PromQL `stats.phases` rendering (`http/json.rs`'s `PhaseCostJson`),
+    /// whose names must match since the two renderings are independently
+    /// maintained, and the two re-fetch figures (issue #5093), which the
+    /// PromQL rendering does not carry: it reads no RLOG object. Exact set
+    /// equality, not a per-key `contains`, so a stray extra key fails this
+    /// the same way a missing one does. The `plan` entry alone adds the six
+    /// plan wire split keys, for the same reason.
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
@@ -505,6 +537,8 @@ mod tests {
             "reusedRegionBytes",
             "segmentsOpened",
             "seriesMatched",
+            "refetchWireBytes",
+            "refetchGetRequests",
         ]
         .into_iter()
         .collect();
@@ -527,6 +561,62 @@ mod tests {
                 assert_eq!(keys, expected);
             }
         }
+    }
+
+    /// The re-fetch figures land on the entry whose handle counted the
+    /// re-fetching GET, and `refetch_json` renders exactly the five
+    /// statement-level keys, one per cause plus the unattributed pair, each
+    /// from its own figure. A plan read of `[0, 100)`, then a scan read of
+    /// `[0, 300)` on partition 0 (100 bytes `otherPhase`), a scan read of
+    /// `[150, 190)` on partition 1 (40 `otherPartition`), and a fetch-entry
+    /// read of `[200, 207)` (7 `otherPhase`), then partition 0 reading
+    /// `[250, 252)` again under the probe read label (2 `samePartition`, on
+    /// the scan entry the scope charges).
+    #[test]
+    fn refetch_figures_render_per_phase_and_per_cause() {
+        use ravel_object_store::GetRange;
+        use ravel_query::RefetchPartition;
+        let phases = PhaseAccounting::new();
+        let part = |partition| Some(RefetchPartition { scan: 0, partition });
+        let p0 = phases.refetch_scope(QueryPhase::Scan, part(0));
+        let plan = p0.clone().charging(QueryPhase::Plan);
+        let p1 = phases.refetch_scope(QueryPhase::Scan, part(1));
+        let row_fetch = phases.refetch_scope(QueryPhase::Fetch, None);
+        let read = |scope: &ravel_query::RefetchScope, start: u64, end: u64, phase| {
+            scope.record_get("k", &GetRange::Range(start, end), end - start, 1_000, phase);
+        };
+        read(&plan, 0, 100, QueryPhase::Plan);
+        read(&p0, 0, 300, QueryPhase::Scan);
+        read(&p1, 150, 190, QueryPhase::Scan);
+        read(&row_fetch, 200, 207, QueryPhase::Fetch);
+        read(&p0, 250, 252, QueryPhase::Probe);
+        let snapshot = phases.snapshot();
+
+        let entries = phase_costs_json(&snapshot);
+        let figures: Vec<(u64, u64)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e["refetchWireBytes"].as_u64().expect("u64"),
+                    e["refetchGetRequests"].as_u64().expect("u64"),
+                )
+            })
+            .collect();
+        // resolve, plan, probe, scan, keyIndex, fetch.
+        assert_eq!(
+            figures,
+            vec![(0, 0), (0, 0), (0, 0), (142, 3), (0, 0), (7, 1)]
+        );
+        assert_eq!(
+            refetch_json(&snapshot),
+            json!({
+                "otherPhaseWireBytes": 107,
+                "otherPartitionWireBytes": 40,
+                "samePartitionWireBytes": 2,
+                "unattributedGetRequests": 0,
+                "unattributedWireBytes": 0,
+            })
+        );
     }
 
     /// `signals_json` renders one entry per record, in the given order, each

@@ -836,6 +836,7 @@ mod tests {
             key_index: max_accounting,
             fetch: max_accounting,
             plan_wire: crate::phase_accounting::PlanWireSplit::default(),
+            refetch: crate::refetch::RefetchCounts::default(),
         };
         let longest_stage = QueryStage::ALL
             .into_iter()

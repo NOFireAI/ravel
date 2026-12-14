@@ -357,6 +357,10 @@ fn build_stats_json(
                 &outcome.phase_accounting,
             )),
         );
+        map.insert(
+            "refetch".to_string(),
+            ravel_sql::stats_json::refetch_json(&outcome.phase_accounting),
+        );
         if with_signals {
             map.insert(
                 "signals".to_string(),
