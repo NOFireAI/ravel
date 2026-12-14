@@ -5231,3 +5231,199 @@ mod flight_wire {
         );
     }
 }
+
+/// [`build_router_admitted`]'s router for tenant `acme` behind `acme-token`,
+/// whose executor derives its report-only I/O budgets from `budgets`.
+fn build_router_io_budgets(
+    store: Arc<dyn ObjectStoreBackend>,
+    budgets: ravel_query::IoBudgetConfig,
+) -> Router {
+    let catalog =
+        Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
+    let executor = SqlExecutor::new(
+        catalog,
+        SegmentFetcher::new(store.clone()),
+        LogSegmentFetcher::new(store.clone()),
+        ravel_sql::SpanSegmentFetcher::new(store.clone()),
+        SqlConfig::default(),
+        1 << 30,
+    )
+    .with_io_budgets(budgets);
+    let principals = HashMap::from([(
+        "acme-token".to_string(),
+        Principal {
+            tenant: TenantId::new("acme".to_string()),
+            ddl: false,
+            ipcrypt: false,
+            agents: false,
+            agents_worker: false,
+            agents_admin: false,
+            subject: None,
+        },
+    )]);
+    router(SqlState {
+        executor: Arc::new(executor),
+        tenant_resolver: Arc::new(StaticBearerTokenResolver::with_principals(principals)),
+        store,
+        clock: Arc::new(FixedClock),
+        max_deadline: Duration::from_secs(30),
+        query_accounting: Arc::new(ravel_server::metrics::QueryAccountingMetrics::new(
+            std::collections::HashSet::new(),
+        )),
+        query_admission: ravel_query::QueryAdmissionController::shared(
+            ravel_query::QueryConcurrencyLimit::Unlimited,
+        ),
+        audit_sink: Arc::new(ravel_maintain::NoopQueryAuditSink),
+    })
+}
+
+/// `stats.ioShape` on POST /api/v1/sql (ADR-5060 decision 7, issue #5068):
+/// one unfolded commit record and its data object cost five requests, a
+/// commit-rate budget of four requests per commit with no headroom or
+/// overhead is crossed by exactly one, and `wouldExceed` names that budget
+/// and no other, with every figure pinned. Report only: the statement's rows
+/// and every other stats figure equal a run under the default budgets, which
+/// the same statement stays within.
+#[tokio::test]
+async fn io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    publish_segment(store.as_ref(), &tenant, 0, "m", &[(100, 1.0), (150, 2.0)]).await;
+    let statement = "SELECT ts, value FROM samples ORDER BY ts";
+    let tight = ravel_query::IoBudgetConfig {
+        requests_per_commit: 4,
+        headroom_num: 1,
+        headroom_den: 1,
+        fixed_overhead: 0,
+        ..ravel_query::IoBudgetConfig::default()
+    };
+    let (status, crossed) = post_json(
+        &build_router_io_budgets(Arc::clone(&store), tight),
+        "acme-token",
+        statement,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{crossed}");
+    let (status, within) = post_json(
+        &build_router_io_budgets(Arc::clone(&store), ravel_query::IoBudgetConfig::default()),
+        "acme-token",
+        statement,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{within}");
+
+    let io = &crossed["stats"]["ioShape"];
+    assert_eq!(
+        io["wouldExceed"],
+        serde_json::json!([{
+            "budget": "requestsCommitRate",
+            "figure": 5,
+            "limit": 4,
+            "excess": 1,
+        }]),
+        "{io}"
+    );
+    assert_eq!(
+        io["budgets"]["requests"],
+        serde_json::json!({
+            "cadence": 1_527_800,
+            "commitRate": 4,
+            "commitRecords": 1,
+            "requestsPerCommit": 4,
+            "tighter": "commitRate",
+        }),
+        "{io}"
+    );
+    for budget in [
+        "dependencyDepth",
+        "serialListPages",
+        "serviceBatches",
+        "wireBytes",
+    ] {
+        assert_eq!(io["budgets"][budget], Value::Null, "{budget} in {io}");
+    }
+    let totals = &io["totals"];
+    for (key, want) in [
+        ("getRequests", 3),
+        ("listRequests", 2),
+        ("headRequests", 0),
+        ("requests", 5),
+        ("retriedRequests", 0),
+        ("retriedWireBytes", 0),
+        ("fallbackRequests", 0),
+        ("fallbackWireBytes", 0),
+        ("dependencyDepth", 4),
+        ("serialListPages", 2),
+        ("serviceBatches", 4),
+    ] {
+        assert_eq!(totals[key], want, "{key} in {io}");
+    }
+    let phases = io["phases"].as_array().expect("ioShape.phases");
+    let names: Vec<&Value> = phases.iter().map(|entry| &entry["phase"]).collect();
+    assert_eq!(
+        names,
+        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"],
+        "{io}"
+    );
+    // Resolve: the HEAD object and the commit record GETs, the commit and
+    // erasure LISTs. Plan: the whole-object data GET.
+    let resolve = &phases[0];
+    assert_eq!(
+        [
+            &resolve["getRequests"],
+            &resolve["listRequests"],
+            &resolve["dependencyDepth"],
+            &resolve["serialListPages"],
+            &resolve["serviceBatches"],
+        ],
+        [2, 2, 3, 2, 3],
+        "{io}"
+    );
+    let plan = &phases[1];
+    assert_eq!(
+        [
+            &plan["getRequests"],
+            &plan["dependencyDepth"],
+            &plan["serviceBatches"],
+        ],
+        [1, 1, 1],
+        "{io}"
+    );
+    // Every phase's wire bytes are its `stats.phases` entry's GET bytes: no
+    // retry ran, so the two count the same requests.
+    for entry in phases {
+        let name = entry["phase"].as_str().expect("a phase name");
+        assert_eq!(
+            entry["wireBytes"],
+            phase(&crossed, name)["s3GetWireBytes"],
+            "{name} in {io}"
+        );
+        assert_eq!(
+            entry["getRequests"],
+            phase(&crossed, name)["s3GetRequests"],
+            "{name} in {io}"
+        );
+    }
+
+    assert_eq!(within["stats"]["ioShape"]["wouldExceed"], serde_json::json!([]));
+    assert_eq!(
+        crossed["data"]["rows"],
+        serde_json::json!([[100, 1.0], [150, 2.0]]),
+        "{crossed}"
+    );
+    assert_eq!(crossed["data"], within["data"]);
+    for section in ["phases", "io", "pruning", "accounting"] {
+        assert_eq!(
+            crossed["stats"][section], within["stats"][section],
+            "{section}"
+        );
+    }
+    let mut crossed_io = crossed["stats"]["ioShape"].clone();
+    let mut within_io = within["stats"]["ioShape"].clone();
+    for io in [&mut crossed_io, &mut within_io] {
+        let map = io.as_object_mut().expect("ioShape is an object");
+        map.remove("budgets");
+        map.remove("wouldExceed");
+    }
+    assert_eq!(crossed_io, within_io, "the figures do not depend on budgets");
+}
