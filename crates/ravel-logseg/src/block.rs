@@ -2334,6 +2334,16 @@ impl PlainColumn {
         }
     }
 
+    /// The value buffer, the offsets and the presence, for a search over the
+    /// whole page.
+    pub(crate) fn page(&self) -> crate::body_match::ValuePage<'_, u32> {
+        crate::body_match::ValuePage {
+            values: self.values.bytes(),
+            offsets: &self.offsets,
+            present: Some(&self.present),
+        }
+    }
+
     /// Every present row's bytes, in row order.
     pub(crate) fn present_cells(&self) -> impl Iterator<Item = &[u8]> {
         self.offsets

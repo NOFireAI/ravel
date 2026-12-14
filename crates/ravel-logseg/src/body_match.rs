@@ -52,6 +52,7 @@ use std::sync::Arc;
 use regex::Regex;
 use regex_syntax::hir::{Class, Hir, HirKind};
 
+use crate::dict_values::Validity;
 use crate::error::LogSegError;
 
 /// How a [`BodyMatch`] was specified: what equality and `Debug` compare.
@@ -153,19 +154,52 @@ impl BodyMatch {
     /// Whether the row whose body cell is `cell` passes. An absent cell is
     /// the empty string, as the SQL `body` column reads it.
     pub fn matches_cell(&self, cell: &[u8]) -> Result<bool, LogSegError> {
+        if self.compiled.regex.is_none() {
+            return Ok(!self.negated);
+        }
+        if !self.compiled.precheck.passes(cell) {
+            return Ok(self.rejected());
+        }
+        self.matches_passed(cell)
+    }
+
+    /// The result for a row the pre-check rejected: the negated flag.
+    pub(crate) fn rejected(&self) -> bool {
+        #[cfg(test)]
+        PRECHECK_REJECTS.with(|c| c.set(c.get() + 1));
+        self.negated
+    }
+
+    /// [`Self::matches_cell`] for a cell the pre-check already passed.
+    pub(crate) fn matches_passed(&self, cell: &[u8]) -> Result<bool, LogSegError> {
         let Some(regex) = &self.compiled.regex else {
             return Ok(!self.negated);
         };
-        if !self.compiled.precheck.passes(cell) {
-            #[cfg(test)]
-            PRECHECK_REJECTS.with(|c| c.set(c.get() + 1));
-            return Ok(self.negated);
-        }
         let text = std::str::from_utf8(cell)
             .map_err(|_| LogSegError::Corrupted("log body not utf-8".into()))?;
         #[cfg(test)]
         REGEX_RUNS.with(|c| c.set(c.get() + 1));
         Ok(regex.is_match(text) != self.negated)
+    }
+
+    /// The per-cell pre-check alone: whether `cell` holds every needle.
+    pub(crate) fn precheck_passes(&self, cell: &[u8]) -> bool {
+        self.compiled.precheck.passes(cell)
+    }
+
+    /// The pre-check over a whole page: bit `r` of the result is what the
+    /// per-cell pre-check answers for row `r`'s cell, an absent row read as
+    /// the empty cell. `None` when the matcher has no pre-check, so every row
+    /// goes to [`Self::matches_cell`].
+    pub(crate) fn precheck_page<'s, O: PageOffset>(
+        &self,
+        page: ValuePage<'_, O>,
+        scratch: &'s mut PageScratch,
+    ) -> Option<&'s [u64]> {
+        if self.compiled.regex.is_none() || self.compiled.precheck.needles.is_empty() {
+            return None;
+        }
+        Some(self.compiled.precheck.passes_page(page, scratch))
     }
 
     /// The pre-check's needles as `(bytes, ascii_case_insensitive)`.
@@ -411,6 +445,8 @@ struct Needle {
     /// Searched ASCII case-insensitively.
     ascii_ci: bool,
     finder: memchr::memmem::Finder<'static>,
+    /// The needle ASCII-lowercased, for a lowercased page.
+    lower_finder: memchr::memmem::Finder<'static>,
 }
 
 impl Precheck {
@@ -449,6 +485,8 @@ impl Precheck {
                 .into_iter()
                 .map(|(bytes, ascii_ci)| Needle {
                     finder: memchr::memmem::Finder::new(&bytes).into_owned(),
+                    lower_finder: memchr::memmem::Finder::new(&bytes.to_ascii_lowercase())
+                        .into_owned(),
                     bytes,
                     ascii_ci,
                 })
@@ -464,6 +502,126 @@ impl Precheck {
                 n.finder.find(hay).is_some()
             }
         })
+    }
+
+    /// [`Self::passes`] for every row of `page` at once: one search per
+    /// needle over the whole value buffer, an ASCII case-insensitive needle
+    /// in one lowercased copy of it.
+    fn passes_page<'s, O: PageOffset>(
+        &self,
+        page: ValuePage<'_, O>,
+        scratch: &'s mut PageScratch,
+    ) -> &'s [u64] {
+        let PageScratch { lower, pass, hits } = scratch;
+        let rows = page.offsets.len().saturating_sub(1);
+        pass.clear();
+        pass.resize(rows.div_ceil(64), u64::MAX);
+        if let Some(last) = pass.last_mut()
+            && rows % 64 != 0
+        {
+            *last = (1u64 << (rows % 64)) - 1;
+        }
+        let values = page.values;
+        let mut lowered = false;
+        for n in &self.needles {
+            hits.clear();
+            hits.resize(pass.len(), 0);
+            let len = n.bytes.len();
+            if n.ascii_ci {
+                if !lowered {
+                    lower.clear();
+                    lower.extend_from_slice(values);
+                    lower.make_ascii_lowercase();
+                    lowered = true;
+                }
+                let lower = lower.as_slice();
+                page_hits(page, len, hits, |pos| {
+                    n.lower_finder.find(lower.get(pos..)?).map(|o| pos + o)
+                });
+            } else {
+                page_hits(page, len, hits, |pos| {
+                    n.finder.find(values.get(pos..)?).map(|o| pos + o)
+                });
+            }
+            for (p, h) in pass.iter_mut().zip(hits.iter()) {
+                *p &= *h;
+            }
+        }
+        pass
+    }
+}
+
+/// A page's value buffer and its `rows + 1` offsets, row `r` spanning
+/// `offsets[r]..offsets[r + 1]`, and for a plain page the rows' presence.
+#[derive(Clone, Copy)]
+pub(crate) struct ValuePage<'a, O> {
+    pub(crate) values: &'a [u8],
+    pub(crate) offsets: &'a [O],
+    /// `None` when every row is present (a dictionary's entries).
+    pub(crate) present: Option<&'a Validity>,
+}
+
+/// A page offset: `u32` for a plain column, `i32` for a dictionary.
+pub(crate) trait PageOffset: Copy {
+    fn at(self) -> usize;
+}
+
+impl PageOffset for u32 {
+    fn at(self) -> usize {
+        self as usize
+    }
+}
+
+impl PageOffset for i32 {
+    fn at(self) -> usize {
+        usize::try_from(self).unwrap_or(0)
+    }
+}
+
+/// Buffers the page-level pre-check reuses from page to page. Each grows to
+/// the largest page it has served and no further.
+#[derive(Default)]
+pub(crate) struct PageScratch {
+    /// The page's value buffer ASCII-lowercased.
+    lower: Vec<u8>,
+    /// One bit per row: every needle held so far.
+    pass: Vec<u64>,
+    /// One bit per row: the current needle held.
+    hits: Vec<u64>,
+}
+
+/// Sets in `hits` the bit of every present row whose cell holds a match of a
+/// `len`-byte needle. `find(pos)` is the first match starting at or after
+/// `pos`. A match counts for a row only when it lies wholly inside the row's
+/// cell; after one that crosses into the next cell the search resumes one
+/// byte after its start, and after one inside a cell at the next cell.
+fn page_hits<O: PageOffset>(
+    page: ValuePage<'_, O>,
+    len: usize,
+    hits: &mut [u64],
+    mut find: impl FnMut(usize) -> Option<usize>,
+) {
+    let offsets = page.offsets;
+    let rows = offsets.len().saturating_sub(1);
+    let mut row = 0;
+    let mut pos = 0;
+    while let Some(start) = find(pos) {
+        while row < rows && offsets[row + 1].at() <= start {
+            row += 1;
+        }
+        if row == rows {
+            return;
+        }
+        let end = offsets[row + 1].at();
+        if start + len <= end {
+            if page.present.is_none_or(|p| p.get(row)) {
+                hits[row / 64] |= 1u64 << (row % 64);
+            }
+            pos = end;
+            row += 1;
+        } else {
+            pos = start + 1;
+        }
     }
 }
 

@@ -19,7 +19,7 @@ use crate::block::{
     CachedColumn, ColumnIdSet, ColumnPlan, DecodedBlock, I64Column, PageCounters, StrColumn,
     read_block_pages_with_shared_dicts,
 };
-use crate::body_match::BodyMatch;
+use crate::body_match::{BodyMatch, PageScratch};
 use crate::columnar::ColumnarBlockView;
 use crate::columns::ColumnSelection;
 use crate::decoded_cache::{DecodedCacheAttach, DecodedEntry};
@@ -2676,6 +2676,11 @@ struct DictArmMemo {
     contains: Vec<DictSlot<Vec<Option<bool>>>>,
     streams: Vec<Vec<Option<bool>>>,
     texts: Vec<(u32, DictSlot<EntryTexts>)>,
+    /// Per body arm, its pre-check over the body dictionary's entries, one
+    /// bit per entry, once a selection dense enough asked for it.
+    body_pass: Vec<DictSlot<Option<Vec<u64>>>>,
+    /// The body pre-check's page buffers, shared by every body arm.
+    body_page: PageScratch,
 }
 
 /// Column `col`'s [`EntryTexts`] over `dict`, started afresh unless it
@@ -2941,7 +2946,7 @@ fn apply_arm(
                 Ok(())
             }
         },
-        Arm::Body(m) => body_kernel(m, index, block, memo, sel),
+        Arm::Body(m) => body_kernel(m, index, block, memo, sel, BODY_PAGE_DENSITY),
         Arm::Never | Arm::Overflow(_) | Arm::OverflowWord { .. } => {
             sel.clear();
             Ok(())
@@ -2949,25 +2954,69 @@ fn apply_arm(
     }
 }
 
+/// A body page is pre-checked whole, one search per needle over its value
+/// buffer, when at least one row in this many is selected (for a dictionary,
+/// when the selected rows are at least this fraction of its entries), and
+/// cell by cell otherwise. The crossover the crate's `body_kernel` bench
+/// measured on a plain page is about one row in 7.
+const BODY_PAGE_DENSITY: usize = 7;
+
+/// Whether bit `i` of `words` is set.
+fn bit_set(words: &[u64], i: usize) -> bool {
+    words
+        .get(i / 64)
+        .is_some_and(|w| w & (1u64 << (i % 64)) != 0)
+}
+
 /// Clears from `sel` the rows whose body `m` rejects. A dictionary entry is
 /// matched once, for the first selected row that uses it; an absent cell, or
-/// a block with no body column, reads as the empty string.
+/// a block with no body column, reads as the empty string. With a selection
+/// at least one row in `density` dense, the pre-check runs over the whole
+/// page (or, once per dictionary, over all its entries) instead of per cell,
+/// with the same answer for every row.
 fn body_kernel(
     m: &BodyMatch,
     index: usize,
     block: &DecodedBlock,
     memo: &mut DictArmMemo,
     sel: &mut RowSelection,
+    density: usize,
 ) -> Result<(), LogSegError> {
+    let dense = |n: usize| sel.count().saturating_mul(density) >= n;
     match block.str_column(COL_BODY) {
         Some(StrColumn::Plain(cells)) => {
-            sel.retain(|row| m.matches_cell(cells.cell(row).unwrap_or_default()))
+            let pass = if dense(cells.rows()) {
+                m.precheck_page(cells.page(), &mut memo.body_page)
+            } else {
+                None
+            };
+            match pass {
+                Some(pass) => sel.retain(|row| {
+                    if bit_set(pass, row) {
+                        m.matches_passed(cells.cell(row).unwrap_or_default())
+                    } else {
+                        Ok(m.rejected())
+                    }
+                }),
+                None => sel.retain(|row| m.matches_cell(cells.cell(row).unwrap_or_default())),
+            }
         }
         Some(StrColumn::Dict(d)) => {
             let values = d.values();
-            let memo = dict_slot(&mut memo.words, index, values, |values| {
-                vec![None; values.len()]
-            });
+            let DictArmMemo {
+                words,
+                body_pass,
+                body_page,
+                ..
+            } = memo;
+            let pass = dict_slot(body_pass, index, values, |_| None);
+            if pass.is_none() && dense(values.len()) {
+                *pass = m
+                    .precheck_page(values.page(), body_page)
+                    .map(<[u64]>::to_vec);
+            }
+            let pass = pass.as_deref();
+            let memo = dict_slot(words, index, values, |values| vec![None; values.len()]);
             let mut absent: Option<bool> = None;
             sel.retain(|row| {
                 let Some(k) = d.key(row) else {
@@ -2987,7 +3036,11 @@ fn body_kernel(
                 let cell = values.entry(k).ok_or_else(|| {
                     LogSegError::Corrupted("body dictionary key out of range".into())
                 })?;
-                let hit = m.matches_cell(cell)?;
+                let hit = match pass {
+                    Some(pass) if !bit_set(pass, k) => m.rejected(),
+                    Some(_) => m.matches_passed(cell)?,
+                    None => m.matches_cell(cell)?,
+                };
                 if let Some(slot) = memo.get_mut(k) {
                     *slot = Some(hit);
                 }
@@ -3463,6 +3516,147 @@ impl ContainsKernelBench {
     }
 }
 
+/// An object's first block, decoded whole, and one body match, so the crate's
+/// bench times [`body_kernel`] on a block the writer and the decoder built.
+/// Public only for that bench; not part of the supported API.
+#[doc(hidden)]
+pub struct BodyKernelBench {
+    matcher: BodyMatch,
+    block: DecodedBlock,
+    scratch: std::cell::RefCell<PageScratch>,
+}
+
+impl BodyKernelBench {
+    /// `matcher` over the first block of `object`.
+    pub fn new(object: &[u8], cfg: &RlogConfig, matcher: BodyMatch) -> Result<Self, LogSegError> {
+        let reader = RlogReader::new(object, cfg)?;
+        let mut scan =
+            reader.scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())?;
+        scan.next_block_columnar(object)?;
+        let block = scan
+            .current
+            .take()
+            .ok_or_else(|| LogSegError::Corrupted("object has no block".into()))?;
+        Ok(Self {
+            matcher,
+            block,
+            scratch: std::cell::RefCell::default(),
+        })
+    }
+
+    /// The block's rows.
+    pub fn rows(&self) -> usize {
+        self.block.record_count()
+    }
+
+    /// The body dictionary's entries; `None` for a plain body page.
+    pub fn dict_entries(&self) -> Option<usize> {
+        match self.block.str_column(COL_BODY) {
+            Some(StrColumn::Dict(d)) => Some(d.values().len()),
+            _ => None,
+        }
+    }
+
+    /// Each row's body cell, borrowed from the block.
+    pub fn body_cells(&self) -> Vec<Option<&[u8]>> {
+        (0..self.rows())
+            .map(|r| self.block.str_column(COL_BODY).and_then(|c| c.cell(r)))
+            .collect()
+    }
+
+    /// Each row's body dictionary key, for a dictionary page.
+    pub fn body_keys(&self) -> Option<Vec<Option<usize>>> {
+        match self.block.str_column(COL_BODY) {
+            Some(StrColumn::Dict(d)) => Some(
+                (0..self.rows())
+                    .map(|r| d.key(r).and_then(|k| usize::try_from(k).ok()))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Body dictionary entry `k`.
+    pub fn body_entry(&self, k: usize) -> Option<&[u8]> {
+        match self.block.str_column(COL_BODY) {
+            Some(StrColumn::Dict(d)) => d.values().entry(k),
+            _ => None,
+        }
+    }
+
+    /// The body dictionary's entries concatenated, as a plain page would
+    /// hold them, with their offsets.
+    pub fn dict_as_page(&self) -> Option<(Vec<u8>, Vec<u32>)> {
+        let Some(StrColumn::Dict(d)) = self.block.str_column(COL_BODY) else {
+            return None;
+        };
+        let values = d.values();
+        let mut buf = Vec::new();
+        let mut offsets = vec![0u32];
+        for k in 0..values.len() {
+            buf.extend_from_slice(values.entry(k)?);
+            offsets.push(u32::try_from(buf.len()).ok()?);
+        }
+        Some((buf, offsets))
+    }
+
+    /// The pre-check over the entries of [`Self::dict_as_page`], one search
+    /// per entry, or one per page when `page`: the entries passing.
+    pub fn dict_precheck(&self, dict: &(Vec<u8>, Vec<u32>), page: bool) -> usize {
+        let (buf, offsets) = dict;
+        if !page {
+            return offsets
+                .windows(2)
+                .filter(|w| {
+                    buf.get(w[0] as usize..w[1] as usize)
+                        .is_some_and(|c| self.matcher.precheck_passes(c))
+                })
+                .count();
+        }
+        let mut present = crate::dict_values::Validity::unset(offsets.len() - 1);
+        for k in 0..offsets.len() - 1 {
+            present.set(k);
+        }
+        let page = crate::body_match::ValuePage {
+            values: buf,
+            offsets,
+            present: Some(&present),
+        };
+        let mut scratch = self.scratch.borrow_mut();
+        self.matcher
+            .precheck_page(page, &mut scratch)
+            .map_or(0, |w| w.iter().map(|w| w.count_ones() as usize).sum())
+    }
+
+    /// One kernel call over every `every`th row, with a fresh dictionary
+    /// memo and the page buffers kept from the previous call: the rows kept.
+    pub fn run(&self, every: usize) -> Result<usize, LogSegError> {
+        self.run_with(every, BODY_PAGE_DENSITY)
+    }
+
+    /// [`Self::run`] with the page-level pre-check at any density.
+    pub fn run_page(&self, every: usize) -> Result<usize, LogSegError> {
+        self.run_with(every, usize::MAX)
+    }
+
+    /// The matcher.
+    pub fn matcher(&self) -> &BodyMatch {
+        &self.matcher
+    }
+
+    fn run_with(&self, every: usize, density: usize) -> Result<usize, LogSegError> {
+        let mut sel = RowSelection::every(self.rows(), every);
+        let mut memo = DictArmMemo {
+            body_page: self.scratch.take(),
+            ..DictArmMemo::default()
+        };
+        let out = body_kernel(&self.matcher, 0, &self.block, &mut memo, &mut sel, density);
+        self.scratch.replace(memo.body_page);
+        out?;
+        Ok(sel.count())
+    }
+}
+
 /// Whether `needle` occurs in `hay` as a contiguous run of bytes, by a plain
 /// window scan: the row-by-row [`eval`] reference the contains kernel's
 /// [`ContainsNeedle`] is tested against. An empty needle occurs in every value.
@@ -3578,6 +3772,21 @@ impl RowSelection {
 
     fn clear(&mut self) {
         self.words.iter_mut().for_each(|w| *w = 0);
+    }
+
+    /// Every `every`th of `n` rows, from row 0.
+    fn every(n: usize, every: usize) -> Self {
+        let mut sel = RowSelection {
+            words: vec![0; n.div_ceil(64)],
+        };
+        for row in (0..n).step_by(every.max(1)) {
+            sel.words[row / 64] |= 1u64 << (row % 64);
+        }
+        sel
+    }
+
+    fn count(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// Clears every row, or returns `err` when any row is still selected:
