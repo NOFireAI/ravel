@@ -1130,7 +1130,7 @@ pub struct CompactTenantReport {
 /// (never silently prefer one); flag only trusts the flag (a tenant written
 /// before provisioning records existed); record only uses the ceiling; neither
 /// refuses, naming the tenant.
-async fn resolve_shard_count(
+pub(crate) async fn resolve_shard_count(
     store: &dyn ObjectStoreBackend,
     tenant_hash: &TenantHash,
     tenant: &str,

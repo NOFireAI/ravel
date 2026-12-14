@@ -19,18 +19,23 @@
 //! deferral cause), or unknown, then the legal-hold notice of ADR-4747
 //! decision (c) when an active hold keeps catalog objects of the tenant and
 //! signal that the current catalog HEAD does not name.
+//!
+//! `verify` (ADR-5060 decision 5.4) reads, and never writes, what HEAD and
+//! the served set establish for one completed request, and answers unknown
+//! wherever it has no evidence either way.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 
 use ravel_commit::erasure;
 use ravel_commit::keys;
-use ravel_maintain::{LeaseCheck, LegalHoldCheck};
+use ravel_maintain::{CompactorConfig, LeaseCheck, LegalHoldCheck};
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, StoreError, list_all};
 use ravel_proto::catalog::v1::SnapshotHead;
 use ravel_proto::commit::v1::{
-    ErasureCompletion, ErasureDeferralCause, ErasurePredicateMatcher, ErasureRequest,
+    CompactionRecord, ErasureCompletion, ErasureDeferralCause, ErasurePredicateMatcher,
+    ErasureRequest, RewriteRecord,
 };
 use ravel_types::{Signal, TenantHash, TenantId};
 use uuid::Uuid;
@@ -937,6 +942,1516 @@ fn write_state(
             )?;
         }
     }
+    Ok(())
+}
+
+// --- `erase verify` (ADR-5060 decision 5.4) ---
+
+/// `erase verify` exit code: the request completed and every check verified.
+pub const VERIFY_EXIT_VERIFIED: i32 = 0;
+/// `erase verify` exit code: no check failed, but at least one has no
+/// evidence either way.
+pub const VERIFY_EXIT_UNKNOWN: i32 = 3;
+/// `erase verify` exit code: a check found an object the completion's
+/// rewrites superseded still served or still named by HEAD.
+pub const VERIFY_EXIT_FAILED: i32 = 4;
+/// `erase verify` exit code: the request has a `.dreq` and no `.done`.
+pub const VERIFY_EXIT_PENDING: i32 = 5;
+/// `erase verify` exit code: a store read failed (other than not-found), and
+/// no check failed.
+pub const VERIFY_EXIT_COULD_NOT_READ: i32 = 6;
+
+/// The longest supersession chain the walk follows before it gives up and
+/// reports unknown.
+const MAX_CHAIN_DEPTH: usize = 64;
+
+const VERIFY_NS_PER_HOUR: i64 = 3_600 * 1_000_000_000;
+
+/// One check's answer, and the overall answer of `erase verify`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Verified,
+    Unknown,
+    Failed,
+    Pending,
+    CouldNotRead,
+    /// The check did not run because the request is not completed.
+    NotRun,
+}
+
+impl Verdict {
+    /// The word the text report prints.
+    pub fn label(self) -> &'static str {
+        match self {
+            Verdict::Verified => "verified",
+            Verdict::Unknown => "unknown",
+            Verdict::Failed => "failed",
+            Verdict::Pending => "pending",
+            Verdict::CouldNotRead => "could-not-read",
+            Verdict::NotRun => "not run",
+        }
+    }
+
+    /// The process exit code for this overall verdict.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Verdict::Verified => VERIFY_EXIT_VERIFIED,
+            Verdict::Failed => VERIFY_EXIT_FAILED,
+            Verdict::Pending => VERIFY_EXIT_PENDING,
+            Verdict::CouldNotRead => VERIFY_EXIT_COULD_NOT_READ,
+            Verdict::Unknown | Verdict::NotRun => VERIFY_EXIT_UNKNOWN,
+        }
+    }
+}
+
+/// One object or record a check could not clear, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Finding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub reason: String,
+}
+
+impl Finding {
+    fn keyed(key: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            key: Some(key.into()),
+            reason: reason.into(),
+        }
+    }
+
+    fn unkeyed(reason: impl Into<String>) -> Self {
+        Self {
+            key: None,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// What a check could not clear, by kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Findings {
+    pub failed: Vec<Finding>,
+    pub unknown: Vec<Finding>,
+    pub could_not_read: Vec<Finding>,
+}
+
+impl Findings {
+    fn verdict(&self) -> Verdict {
+        if !self.failed.is_empty() {
+            Verdict::Failed
+        } else if !self.could_not_read.is_empty() {
+            Verdict::CouldNotRead
+        } else if !self.unknown.is_empty() {
+            Verdict::Unknown
+        } else {
+            Verdict::Verified
+        }
+    }
+}
+
+/// What the request's own records say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestRecordState {
+    /// A `.done` exists and decodes.
+    Completed,
+    /// A `.dreq` exists and decodes, and no `.done` exists.
+    Pending,
+    /// Neither a `.dreq` nor a `.done` exists.
+    Absent,
+    /// A record exists but does not decode, or names another request.
+    Unreadable,
+    /// A record GET failed other than not-found.
+    CouldNotRead,
+}
+
+/// Check (a): the request's `.dreq` and `.done`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RequestCheck {
+    pub verdict: Verdict,
+    pub state: RequestRecordState,
+    /// Whether a decodable `.dreq` is present. It is removed some time after
+    /// completion, which takes the event window with it.
+    pub dreq_present: bool,
+    pub requested_unix_ns: Option<i64>,
+    pub completed_unix_ns: Option<i64>,
+    pub deferral_cause: Option<String>,
+    /// Buckets the completion's dropped counts name.
+    pub completion_buckets: usize,
+    /// The request's event window, when the `.dreq` is present and has one.
+    pub window_start_ns: Option<i64>,
+    pub window_end_ns: Option<i64>,
+    #[serde(flatten)]
+    pub findings: Findings,
+    pub notes: Vec<String>,
+}
+
+/// Check (b): the served set.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ServedSetCheck {
+    pub verdict: Verdict,
+    /// The shard count the resolve ran with, when one could be decided.
+    pub shard_count: Option<u32>,
+    /// Every object the resolved snapshot serves.
+    pub objects_checked: u64,
+    /// Objects cleared as outputs of a rewrite chain that applied the request.
+    pub rewritten: u64,
+    /// Objects cleared because their ingest hour opened after the request was
+    /// acknowledged (plus the clock-skew allowance).
+    pub after_request: u64,
+    /// Objects cleared because their event range lies outside the request's
+    /// window.
+    pub outside_window: u64,
+    #[serde(flatten)]
+    pub findings: Findings,
+}
+
+/// Check (c): the folded HEAD.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HeadCheck {
+    pub verdict: Verdict,
+    /// `None` when the check did not run or HEAD could not be read.
+    pub head_present: Option<bool>,
+    pub parts_read: u64,
+    pub entries_checked: u64,
+    /// Rewrite records found in the completion's buckets that applied the
+    /// request.
+    pub applying_rewrites: u64,
+    /// Objects those rewrites superseded, down their chains.
+    pub superseded_objects: u64,
+    #[serde(flatten)]
+    pub findings: Findings,
+}
+
+/// The whole `erase verify` answer. `--json` prints this struct.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerifyReport {
+    pub tenant: String,
+    pub signal: String,
+    pub request_id: String,
+    pub verdict: Verdict,
+    pub exit_code: i32,
+    pub request: RequestCheck,
+    pub served_set: ServedSetCheck,
+    pub head: HeadCheck,
+}
+
+/// The identity a served segment and a snapshot entry share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ObjectId {
+    L0 {
+        shard: u32,
+        hour: u32,
+        writer_id: Uuid,
+        epoch: u64,
+        seq: u64,
+    },
+    L1 {
+        shard: u32,
+        hour: u32,
+        input_set_hash: [u8; 32],
+        part_index: u32,
+    },
+}
+
+impl ObjectId {
+    fn bucket(&self) -> (u32, u32) {
+        match *self {
+            ObjectId::L0 { shard, hour, .. } | ObjectId::L1 { shard, hour, .. } => (shard, hour),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            ObjectId::L0 {
+                shard,
+                hour,
+                writer_id,
+                epoch,
+                seq,
+            } => format!("L0 shard={shard} hour={hour} writer={writer_id}.{epoch}.{seq}"),
+            ObjectId::L1 {
+                shard,
+                hour,
+                input_set_hash,
+                part_index,
+            } => format!(
+                "L1 shard={shard} hour={hour} input_set={} part={part_index}",
+                hex::encode(&input_set_hash[..8])
+            ),
+        }
+    }
+}
+
+fn object_id_of_segment(segment: &ravel_catalog::SegmentRef) -> ObjectId {
+    match &segment.level {
+        ravel_catalog::SegmentLevel::L0 => ObjectId::L0 {
+            shard: segment.shard,
+            hour: segment.ingest_hour_bucket,
+            writer_id: segment.writer_id,
+            epoch: segment.writer_epoch,
+            seq: segment.writer_seq,
+        },
+        ravel_catalog::SegmentLevel::L1 {
+            input_set_hash,
+            part_index,
+        } => ObjectId::L1 {
+            shard: segment.shard,
+            hour: segment.ingest_hour_bucket,
+            input_set_hash: *input_set_hash,
+            part_index: *part_index,
+        },
+    }
+}
+
+/// A snapshot entry's identity, read the way the fold writes it: an L1 entry
+/// carries its record's input-set hash in `writer_id` and its part index in
+/// `writer_epoch`. `None` when the fields do not fit that shape.
+fn object_id_of_entry(entry: &ravel_proto::catalog::v1::SnapshotEntry) -> Option<ObjectId> {
+    if entry.level == 0 {
+        let writer_id: [u8; 16] = entry.writer_id.as_slice().try_into().ok()?;
+        Some(ObjectId::L0 {
+            shard: entry.shard,
+            hour: entry.ingest_hour_bucket,
+            writer_id: Uuid::from_bytes(writer_id),
+            epoch: entry.writer_epoch,
+            seq: entry.writer_seq,
+        })
+    } else {
+        let input_set_hash: [u8; 32] = entry.writer_id.as_slice().try_into().ok()?;
+        Some(ObjectId::L1 {
+            shard: entry.shard,
+            hour: entry.ingest_hour_bucket,
+            input_set_hash,
+            part_index: u32::try_from(entry.writer_epoch).ok()?,
+        })
+    }
+}
+
+/// The data-object key a snapshot entry names, for the report, or the
+/// identity when the key cannot be built.
+fn entry_display_key(
+    tenant_hash: &TenantHash,
+    signal: Signal,
+    id: &ObjectId,
+    entry: &ravel_proto::catalog::v1::SnapshotEntry,
+) -> String {
+    let content_hash: Option<[u8; 32]> = entry.content_hash.as_slice().try_into().ok();
+    let built = content_hash.and_then(|content_hash| match *id {
+        ObjectId::L0 {
+            shard,
+            writer_id,
+            epoch,
+            seq,
+            ..
+        } => keys::data_key(
+            tenant_hash,
+            signal,
+            shard,
+            writer_id,
+            epoch,
+            seq,
+            &content_hash,
+        )
+        .ok(),
+        ObjectId::L1 {
+            shard,
+            hour,
+            input_set_hash,
+            part_index,
+        } => keys::l1_part_key(
+            tenant_hash,
+            signal,
+            shard,
+            hour,
+            &hex::encode(&input_set_hash[..8]),
+            part_index,
+            &hex::encode(&content_hash[..8]),
+        )
+        .ok(),
+    });
+    built.unwrap_or_else(|| id.describe())
+}
+
+/// Whether a rewrite's applied request id names `request_id`. Ids compare as
+/// UUIDs, so case and hyphenation do not matter.
+fn names_request(drop_request_id: &str, request_id: Uuid) -> bool {
+    Uuid::parse_str(drop_request_id).is_ok_and(|id| id == request_id)
+}
+
+/// One compaction or rewrite record as the verify walk loaded it.
+#[derive(Debug, Clone)]
+enum ChainLoad {
+    Rewrite(Box<RewriteRecord>),
+    Compaction(Box<CompactionRecord>),
+    Missing,
+    Unreadable(String),
+    CouldNotRead(String),
+}
+
+/// Records loaded once per verify run, by key.
+#[derive(Default)]
+struct RecordCache {
+    loaded: HashMap<String, ChainLoad>,
+}
+
+impl RecordCache {
+    async fn load(&mut self, store: &dyn ObjectStoreBackend, key: &str) -> ChainLoad {
+        if let Some(hit) = self.loaded.get(key) {
+            return hit.clone();
+        }
+        let filename = key.rsplit('/').next().unwrap_or(key);
+        let load = match store.get(key, GetRange::Full).await {
+            Ok(got) => {
+                if filename.starts_with("rw.") {
+                    match erasure::decode_rewrite(&got.data) {
+                        Ok(record) => ChainLoad::Rewrite(Box::new(record)),
+                        Err(err) => {
+                            ChainLoad::Unreadable(format!("rewrite record {key} is corrupt: {err}"))
+                        }
+                    }
+                } else if filename.starts_with("l1.") {
+                    match ravel_commit::record::decode_compaction(&got.data) {
+                        Ok(record) => ChainLoad::Compaction(Box::new(record)),
+                        Err(err) => ChainLoad::Unreadable(format!(
+                            "compaction record {key} is corrupt: {err}"
+                        )),
+                    }
+                } else {
+                    ChainLoad::Unreadable(format!(
+                        "{key} is neither a rewrite nor a compaction record key"
+                    ))
+                }
+            }
+            Err(StoreError::NotFound) => ChainLoad::Missing,
+            Err(err) => ChainLoad::CouldNotRead(format!("failed to read {key}: {err}")),
+        };
+        self.loaded.insert(key.to_string(), load.clone());
+        load
+    }
+}
+
+/// Where a served or HEAD-named L1 part's supersession chain leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChainAnswer {
+    /// A rewrite on the chain, at this key, applied the request.
+    Applied,
+    /// The chain ends without a rewrite that applied the request.
+    NotApplied(String),
+    /// The chain cannot be followed to an answer.
+    Unknown(String),
+    CouldNotRead(String),
+}
+
+/// Follow an L1 part's record down its `superseded_record_key` chain until a
+/// rewrite that applied `request_id`, a compaction or raw-input rewrite that
+/// did not, or a record that cannot be read.
+#[allow(clippy::too_many_arguments)]
+async fn chain_answer(
+    store: &dyn ObjectStoreBackend,
+    cache: &mut RecordCache,
+    tenant_hash: &TenantHash,
+    signal: Signal,
+    shard: u32,
+    hour: u32,
+    input_set_hash: &[u8; 32],
+    request_id: Uuid,
+) -> ChainAnswer {
+    let hash16 = hex::encode(&input_set_hash[..8]);
+    let (rw_key, l1_key) = match (
+        keys::rewrite_record_key(tenant_hash, signal, shard, hour, &hash16),
+        keys::compaction_record_key(tenant_hash, signal, shard, hour, &hash16),
+    ) {
+        (Ok(rw), Ok(l1)) => (rw, l1),
+        (Err(err), _) | (_, Err(err)) => {
+            return ChainAnswer::Unknown(format!("cannot build its record key: {err}"));
+        }
+    };
+    let mut key = match cache.load(store, &rw_key).await {
+        ChainLoad::Rewrite(record) if record.input_set_hash.as_slice() == input_set_hash => rw_key,
+        ChainLoad::Rewrite(_) => {
+            return ChainAnswer::Unknown(format!(
+                "rewrite record {rw_key} carries another input-set hash than the part"
+            ));
+        }
+        ChainLoad::Missing => {
+            return match cache.load(store, &l1_key).await {
+                ChainLoad::Compaction(record)
+                    if record.input_set_hash.as_slice() == input_set_hash =>
+                {
+                    ChainAnswer::NotApplied(format!(
+                        "an output of compaction record {l1_key}; no rewrite that applied the \
+                         request superseded it"
+                    ))
+                }
+                ChainLoad::Compaction(_) => ChainAnswer::Unknown(format!(
+                    "compaction record {l1_key} carries another input-set hash than the part"
+                )),
+                ChainLoad::Missing => ChainAnswer::Unknown(format!(
+                    "neither {rw_key} nor {l1_key} exists, so nothing says which records this \
+                     part holds"
+                )),
+                ChainLoad::Unreadable(reason) => ChainAnswer::Unknown(reason),
+                ChainLoad::CouldNotRead(reason) => ChainAnswer::CouldNotRead(reason),
+                ChainLoad::Rewrite(_) => {
+                    ChainAnswer::Unknown(format!("{l1_key} decoded as a rewrite record"))
+                }
+            };
+        }
+        ChainLoad::Compaction(_) => {
+            return ChainAnswer::Unknown(format!("{rw_key} decoded as a compaction record"));
+        }
+        ChainLoad::Unreadable(reason) => return ChainAnswer::Unknown(reason),
+        ChainLoad::CouldNotRead(reason) => return ChainAnswer::CouldNotRead(reason),
+    };
+    let first = key.clone();
+    for _ in 0..MAX_CHAIN_DEPTH {
+        match cache.load(store, &key).await {
+            ChainLoad::Rewrite(record) => {
+                if record
+                    .drops
+                    .iter()
+                    .any(|d| names_request(&d.request_id, request_id))
+                {
+                    return ChainAnswer::Applied;
+                }
+                if record.superseded_record_key.is_empty() {
+                    return ChainAnswer::NotApplied(format!(
+                        "the chain from {first} reaches raw L0 inputs at {key} without a rewrite \
+                         that applied the request"
+                    ));
+                }
+                key = record.superseded_record_key.clone();
+            }
+            ChainLoad::Compaction(_) => {
+                return ChainAnswer::NotApplied(format!(
+                    "the chain from {first} reaches compaction record {key} without a rewrite \
+                     that applied the request"
+                ));
+            }
+            ChainLoad::Missing => {
+                return ChainAnswer::Unknown(format!(
+                    "the chain from {first} is truncated: {key} is gone"
+                ));
+            }
+            ChainLoad::Unreadable(reason) => return ChainAnswer::Unknown(reason),
+            ChainLoad::CouldNotRead(reason) => return ChainAnswer::CouldNotRead(reason),
+        }
+    }
+    ChainAnswer::Unknown(format!(
+        "the chain from {first} is longer than {MAX_CHAIN_DEPTH} records"
+    ))
+}
+
+/// What the completion's buckets say the request's rewrites superseded.
+#[derive(Debug, Default)]
+struct Superseded {
+    /// Each superseded object and the applying rewrite whose chain holds it.
+    objects: HashMap<ObjectId, String>,
+    applying_rewrites: u64,
+    /// Buckets whose superseded set could not be enumerated in full, with the
+    /// reason. HEAD entries in them that the walk cannot clear are unknown.
+    incomplete: BTreeMap<(u32, u32), String>,
+    could_not_read: Vec<Finding>,
+}
+
+impl Superseded {
+    fn add_l0_inputs(
+        &mut self,
+        shard: u32,
+        hour: u32,
+        inputs: &[ravel_proto::commit::v1::CompactionInputIdentity],
+        applying: &str,
+    ) {
+        for input in inputs {
+            match Uuid::parse_str(&input.writer_id) {
+                Ok(writer_id) => {
+                    self.objects.insert(
+                        ObjectId::L0 {
+                            shard,
+                            hour,
+                            writer_id,
+                            epoch: input.writer_epoch,
+                            seq: input.writer_seq,
+                        },
+                        applying.to_string(),
+                    );
+                }
+                Err(_) => {
+                    self.incomplete.entry((shard, hour)).or_insert_with(|| {
+                        format!(
+                            "a record on the chain of {applying} names input writer id {:?}, \
+                             which is not a UUID",
+                            input.writer_id
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    fn add_l1_parts(
+        &mut self,
+        shard: u32,
+        hour: u32,
+        input_set_hash: &[u8],
+        parts: &[ravel_proto::commit::v1::CompactionPart],
+        applying: &str,
+    ) {
+        let Ok(input_set_hash) = <[u8; 32]>::try_from(input_set_hash) else {
+            self.incomplete.entry((shard, hour)).or_insert_with(|| {
+                format!("a record on the chain of {applying} has a malformed input-set hash")
+            });
+            return;
+        };
+        for part in parts {
+            self.objects.insert(
+                ObjectId::L1 {
+                    shard,
+                    hour,
+                    input_set_hash,
+                    part_index: part.part_index,
+                },
+                applying.to_string(),
+            );
+        }
+    }
+}
+
+/// List each bucket the completion names, find the rewrite records there that
+/// applied `request_id`, and collect what each superseded: its own inputs and,
+/// down its `superseded_record_key` chain, every older record's parts and
+/// inputs.
+async fn gather_superseded(
+    store: &dyn ObjectStoreBackend,
+    cache: &mut RecordCache,
+    tenant_hash: &TenantHash,
+    signal: Signal,
+    completion: &ErasureCompletion,
+    request_id: Uuid,
+) -> Superseded {
+    let mut out = Superseded::default();
+    let buckets: BTreeSet<(u32, u32)> = completion
+        .bucket_drops
+        .iter()
+        .map(|d| (d.shard, d.ingest_hour_bucket))
+        .collect();
+    for (shard, hour) in buckets {
+        let prefix = match keys::commit_shard_hour_prefix(tenant_hash, signal, shard, hour) {
+            Ok(prefix) => prefix,
+            Err(err) => {
+                out.incomplete
+                    .insert((shard, hour), format!("cannot build its prefix: {err}"));
+                continue;
+            }
+        };
+        let listed = match list_all(store, &prefix).await {
+            Ok(listed) => listed,
+            Err(err) => {
+                out.could_not_read
+                    .push(Finding::unkeyed(format!("failed to list {prefix}: {err}")));
+                out.incomplete
+                    .insert((shard, hour), format!("{prefix} could not be listed"));
+                continue;
+            }
+        };
+        let mut applying = 0u64;
+        for meta in &listed {
+            match keys::partition_bucket_entry(&meta.key) {
+                Ok(keys::BucketEntry::RewriteRecord(_)) => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                        format!("{} has an unrecognized shape: {err}", meta.key)
+                    });
+                    continue;
+                }
+            }
+            let record = match cache.load(store, &meta.key).await {
+                ChainLoad::Rewrite(record) => record,
+                ChainLoad::CouldNotRead(reason) => {
+                    out.could_not_read
+                        .push(Finding::keyed(meta.key.clone(), reason));
+                    out.incomplete
+                        .entry((shard, hour))
+                        .or_insert_with(|| format!("{} could not be read", meta.key));
+                    continue;
+                }
+                ChainLoad::Missing => {
+                    // Listed, then gone: a sweep removed it between the LIST
+                    // and the GET.
+                    out.incomplete
+                        .entry((shard, hour))
+                        .or_insert_with(|| format!("{} was listed and then gone", meta.key));
+                    continue;
+                }
+                ChainLoad::Unreadable(reason) => {
+                    out.incomplete.entry((shard, hour)).or_insert(reason);
+                    continue;
+                }
+                ChainLoad::Compaction(_) => {
+                    out.incomplete
+                        .entry((shard, hour))
+                        .or_insert_with(|| format!("{} decoded as a compaction record", meta.key));
+                    continue;
+                }
+            };
+            if !record
+                .drops
+                .iter()
+                .any(|d| names_request(&d.request_id, request_id))
+            {
+                continue;
+            }
+            applying += 1;
+            let applying_key = meta.key.clone();
+            out.add_l0_inputs(shard, hour, &record.inputs, &applying_key);
+            let mut next = record.superseded_record_key.clone();
+            let mut depth = 0usize;
+            while !next.is_empty() {
+                depth += 1;
+                if depth > MAX_CHAIN_DEPTH {
+                    out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                        format!(
+                            "the chain of {applying_key} is longer than {MAX_CHAIN_DEPTH} records"
+                        )
+                    });
+                    break;
+                }
+                match cache.load(store, &next).await {
+                    ChainLoad::Rewrite(older) => {
+                        out.add_l1_parts(
+                            older.shard,
+                            older.ingest_hour_bucket,
+                            &older.input_set_hash,
+                            &older.parts,
+                            &applying_key,
+                        );
+                        out.add_l0_inputs(
+                            older.shard,
+                            older.ingest_hour_bucket,
+                            &older.inputs,
+                            &applying_key,
+                        );
+                        next = older.superseded_record_key.clone();
+                    }
+                    ChainLoad::Compaction(older) => {
+                        out.add_l1_parts(
+                            older.shard,
+                            older.ingest_hour_bucket,
+                            &older.input_set_hash,
+                            &older.parts,
+                            &applying_key,
+                        );
+                        out.add_l0_inputs(
+                            older.shard,
+                            older.ingest_hour_bucket,
+                            &older.inputs,
+                            &applying_key,
+                        );
+                        next = older.superseded_record_key.clone();
+                    }
+                    ChainLoad::Missing => {
+                        out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                            format!("the chain of {applying_key} is truncated: {next} is gone")
+                        });
+                        break;
+                    }
+                    ChainLoad::Unreadable(reason) => {
+                        out.incomplete.entry((shard, hour)).or_insert(reason);
+                        break;
+                    }
+                    ChainLoad::CouldNotRead(reason) => {
+                        out.could_not_read
+                            .push(Finding::keyed(next.clone(), reason));
+                        out.incomplete
+                            .entry((shard, hour))
+                            .or_insert_with(|| format!("{next} could not be read"));
+                        break;
+                    }
+                }
+            }
+        }
+        if applying == 0 {
+            out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                format!(
+                    "the completion names shard {shard} hour {hour}, but no rewrite record \
+                     there applied the request"
+                )
+            });
+        }
+        out.applying_rewrites += applying;
+    }
+    out
+}
+
+/// Check (a): read the `.done`, then the `.dreq`. Returns the check, the
+/// completion when one decodes and names this request, and the request when
+/// its `.dreq` decodes.
+async fn verify_request_records(
+    store: &dyn ObjectStoreBackend,
+    tenant_hash: &TenantHash,
+    signal: Signal,
+    request_id: Uuid,
+) -> (
+    RequestCheck,
+    Option<ErasureCompletion>,
+    Option<ErasureRequest>,
+) {
+    let mut check = RequestCheck {
+        verdict: Verdict::Unknown,
+        state: RequestRecordState::Absent,
+        dreq_present: false,
+        requested_unix_ns: None,
+        completed_unix_ns: None,
+        deferral_cause: None,
+        completion_buckets: 0,
+        window_start_ns: None,
+        window_end_ns: None,
+        findings: Findings::default(),
+        notes: Vec::new(),
+    };
+    let (done_key, dreq_key) = match (
+        keys::erasure_completion_key(tenant_hash, signal, request_id),
+        keys::erasure_request_key(tenant_hash, signal, request_id),
+    ) {
+        (Ok(done), Ok(dreq)) => (done, dreq),
+        (Err(err), _) | (_, Err(err)) => {
+            check.state = RequestRecordState::Unreadable;
+            check.findings.unknown.push(Finding::unkeyed(format!(
+                "cannot build the request keys: {err}"
+            )));
+            check.verdict = check.findings.verdict();
+            return (check, None, None);
+        }
+    };
+
+    let mut completion = None;
+    let mut done_state = RequestRecordState::Absent;
+    match store.get(&done_key, GetRange::Full).await {
+        Ok(got) => match erasure::decode_completion(&got.data) {
+            Ok(record)
+                if names_request(&record.request_id, request_id)
+                    && record.tenant_hash.as_slice() == tenant_hash.0.as_slice()
+                    && record.signal == ravel_commit::signal::to_proto(signal) as i32 =>
+            {
+                done_state = RequestRecordState::Completed;
+                completion = Some(record);
+            }
+            Ok(_) => {
+                done_state = RequestRecordState::Unreadable;
+                check.findings.unknown.push(Finding::keyed(
+                    done_key.clone(),
+                    "the completion names another tenant, signal or request id than its key",
+                ));
+            }
+            Err(err) => {
+                done_state = RequestRecordState::Unreadable;
+                check.findings.unknown.push(Finding::keyed(
+                    done_key.clone(),
+                    format!("the completion does not decode: {err}"),
+                ));
+            }
+        },
+        Err(StoreError::NotFound) => {}
+        Err(err) => {
+            check.state = RequestRecordState::CouldNotRead;
+            check
+                .findings
+                .could_not_read
+                .push(Finding::keyed(done_key, format!("failed to read: {err}")));
+            check.verdict = check.findings.verdict();
+            return (check, None, None);
+        }
+    }
+
+    let mut request = None;
+    let mut dreq_state = RequestRecordState::Absent;
+    match store.get(&dreq_key, GetRange::Full).await {
+        Ok(got) => match erasure::decode_request(&got.data) {
+            Ok(record) if names_request(&record.request_id, request_id) => {
+                dreq_state = RequestRecordState::Pending;
+                request = Some(record);
+            }
+            Ok(_) => {
+                dreq_state = RequestRecordState::Unreadable;
+                check.findings.unknown.push(Finding::keyed(
+                    dreq_key.clone(),
+                    "the request record names another request id than its key",
+                ));
+            }
+            Err(err) => {
+                dreq_state = RequestRecordState::Unreadable;
+                check.findings.unknown.push(Finding::keyed(
+                    dreq_key.clone(),
+                    format!("the request record does not decode: {err}"),
+                ));
+            }
+        },
+        Err(StoreError::NotFound) => {}
+        Err(err) => {
+            check.findings.could_not_read.push(Finding::keyed(
+                dreq_key.clone(),
+                format!("failed to read: {err}"),
+            ));
+        }
+    }
+
+    check.dreq_present = request.is_some();
+    if let Some(record) = &request
+        && (record.window_start_ns != 0 || record.window_end_ns != 0)
+    {
+        check.window_start_ns = Some(record.window_start_ns);
+        check.window_end_ns = Some(record.window_end_ns);
+    }
+
+    match (&completion, done_state, dreq_state) {
+        (Some(done), _, _) => {
+            check.state = RequestRecordState::Completed;
+            check.requested_unix_ns = Some(done.requested_unix_ns);
+            check.completed_unix_ns = Some(done.completed_unix_ns);
+            check.deferral_cause = Some(deferral_cause_name(done.deferral_cause));
+            check.completion_buckets = done
+                .bucket_drops
+                .iter()
+                .map(|d| (d.shard, d.ingest_hour_bucket))
+                .collect::<BTreeSet<_>>()
+                .len();
+            if request.is_none() {
+                check.notes.push(
+                    "the .dreq is absent (it is removed some time after completion), so the \
+                     event window is unknown and every in-scope object counts as overlapping it"
+                        .to_string(),
+                );
+            }
+            if done.requested_unix_ns <= 0 {
+                check.notes.push(
+                    "the completion carries no acknowledgement time, so every ingest hour counts \
+                     as in scope"
+                        .to_string(),
+                );
+            }
+            if let Some(record) = &request
+                && record.created_unix_ns != done.requested_unix_ns
+            {
+                check.findings.unknown.push(Finding::keyed(
+                    dreq_key,
+                    format!(
+                        "the request was acknowledged at {} but the completion records {}",
+                        record.created_unix_ns, done.requested_unix_ns
+                    ),
+                ));
+            }
+            check.verdict = check.findings.verdict();
+        }
+        (None, RequestRecordState::Absent, RequestRecordState::Pending) => {
+            check.state = RequestRecordState::Pending;
+            check.verdict = if check.findings.could_not_read.is_empty() {
+                Verdict::Pending
+            } else {
+                Verdict::CouldNotRead
+            };
+        }
+        (None, RequestRecordState::Absent, RequestRecordState::Absent)
+            if check.findings.could_not_read.is_empty() =>
+        {
+            check.state = RequestRecordState::Absent;
+            check.findings.unknown.push(Finding::unkeyed(
+                "there is no .dreq and no .done for this request id",
+            ));
+            check.verdict = Verdict::Unknown;
+        }
+        (None, _, _) => {
+            check.state = if check.findings.could_not_read.is_empty() {
+                RequestRecordState::Unreadable
+            } else {
+                RequestRecordState::CouldNotRead
+            };
+            check.verdict = check.findings.verdict();
+        }
+    }
+    (check, completion, request)
+}
+
+/// How a served-set resolve error reads in the report: a store fault other
+/// than not-found could not read; anything else is no evidence.
+fn catalog_error_finding(err: &ravel_catalog::CatalogError, findings: &mut Findings) {
+    match err {
+        ravel_catalog::CatalogError::Store(store_err)
+            if !matches!(store_err, StoreError::NotFound) =>
+        {
+            findings.could_not_read.push(Finding::unkeyed(format!(
+                "the served-set resolve failed: {err}"
+            )));
+        }
+        _ => findings.unknown.push(Finding::unkeyed(format!(
+            "the served-set resolve failed: {err}"
+        ))),
+    }
+}
+
+/// Check (b): resolve every ingest hour the way the server's query path does
+/// (provisioning enforced) and clear each served object, or name it.
+#[allow(clippy::too_many_arguments)]
+async fn verify_served_set(
+    store: &Arc<dyn ObjectStoreBackend>,
+    cache: &mut RecordCache,
+    tenant: &str,
+    tenant_hash: &TenantHash,
+    signal: Signal,
+    request_id: Uuid,
+    completion: &ErasureCompletion,
+    request: Option<&ErasureRequest>,
+    superseded: &Superseded,
+    shards: Option<u32>,
+    now_ns: i64,
+) -> ServedSetCheck {
+    let mut check = ServedSetCheck {
+        verdict: Verdict::Unknown,
+        shard_count: None,
+        objects_checked: 0,
+        rewritten: 0,
+        after_request: 0,
+        outside_window: 0,
+        findings: Findings::default(),
+    };
+    let now_hour = u32::try_from(now_ns.div_euclid(VERIFY_NS_PER_HOUR)).unwrap_or(u32::MAX);
+    let shard_count = match crate::maintain::resolve_shard_count(
+        store.as_ref(),
+        tenant_hash,
+        tenant,
+        signal,
+        shards,
+        now_hour,
+    )
+    .await
+    {
+        Ok(count) => count,
+        Err(err) => {
+            if err
+                .downcast_ref::<crate::maintain::CompactTenantError>()
+                .is_some()
+            {
+                check
+                    .findings
+                    .unknown
+                    .push(Finding::unkeyed(format!("{err:#}")));
+            } else {
+                check
+                    .findings
+                    .could_not_read
+                    .push(Finding::unkeyed(format!("{err:#}")));
+            }
+            check.verdict = check.findings.verdict();
+            return check;
+        }
+    };
+    check.shard_count = Some(shard_count);
+    let config = ravel_catalog::CatalogConfig {
+        shard_count,
+        ..ravel_catalog::CatalogConfig::default()
+    };
+    let catalog = match crate::catalog::enforcing_catalog(Arc::clone(store), config) {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            catalog_error_finding(&err, &mut check.findings);
+            check.verdict = check.findings.verdict();
+            return check;
+        }
+    };
+    let snapshot = match catalog
+        .resolve_ingest_hours(
+            tenant_hash,
+            signal,
+            0,
+            u32::MAX,
+            now_ns,
+            &ravel_types::accounting::QueryAccounting::new(),
+        )
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            catalog_error_finding(&err, &mut check.findings);
+            check.verdict = check.findings.verdict();
+            return check;
+        }
+    };
+
+    // A bucket is in the request's scope when its hour opened no later than
+    // the acknowledgement plus the skew allowance, the rule the completion
+    // pass applies.
+    let scope_end_ns = (completion.requested_unix_ns > 0).then(|| {
+        completion
+            .requested_unix_ns
+            .saturating_add(CompactorConfig::default().clock_skew_allowance_ns)
+    });
+    let window = request
+        .filter(|r| r.window_start_ns != 0 || r.window_end_ns != 0)
+        .map(|r| (r.window_start_ns, r.window_end_ns));
+
+    for segment in &snapshot.segments {
+        check.objects_checked += 1;
+        let id = object_id_of_segment(segment);
+        if let Some(applying) = superseded.objects.get(&id) {
+            check.findings.failed.push(Finding::keyed(
+                segment.data_object_key.clone(),
+                format!("served, but superseded on the chain of rewrite {applying}, which applied the request"),
+            ));
+            continue;
+        }
+        let hour_start_ns =
+            i64::from(segment.ingest_hour_bucket).saturating_mul(VERIFY_NS_PER_HOUR);
+        if scope_end_ns.is_some_and(|end| hour_start_ns > end) {
+            check.after_request += 1;
+            continue;
+        }
+        if window.is_some_and(|(start, end)| {
+            segment.max_event_ts_ns < start || segment.min_event_ts_ns >= end
+        }) {
+            check.outside_window += 1;
+            continue;
+        }
+        match &segment.level {
+            ravel_catalog::SegmentLevel::L1 { input_set_hash, .. } => {
+                match chain_answer(
+                    store.as_ref(),
+                    cache,
+                    tenant_hash,
+                    signal,
+                    segment.shard,
+                    segment.ingest_hour_bucket,
+                    input_set_hash,
+                    request_id,
+                )
+                .await
+                {
+                    ChainAnswer::Applied => check.rewritten += 1,
+                    ChainAnswer::NotApplied(reason) | ChainAnswer::Unknown(reason) => {
+                        check.findings.unknown.push(Finding::keyed(
+                            segment.data_object_key.clone(),
+                            format!(
+                                "in scope and its event range overlaps the request, but {reason}; \
+                                 its rows cannot be ruled out without reading them"
+                            ),
+                        ));
+                    }
+                    ChainAnswer::CouldNotRead(reason) => {
+                        check
+                            .findings
+                            .could_not_read
+                            .push(Finding::keyed(segment.data_object_key.clone(), reason));
+                    }
+                }
+            }
+            ravel_catalog::SegmentLevel::L0 => {
+                check.findings.unknown.push(Finding::keyed(
+                    segment.data_object_key.clone(),
+                    "an L0 object in scope whose event range overlaps the request and that no \
+                     rewrite superseded; its rows cannot be ruled out without reading them",
+                ));
+            }
+        }
+    }
+    check.verdict = check.findings.verdict();
+    check
+}
+
+/// Check (c): read HEAD and every part it names, and name each entry for an
+/// object the request's rewrites superseded.
+async fn verify_head(
+    store: &dyn ObjectStoreBackend,
+    cache: &mut RecordCache,
+    tenant_hash: &TenantHash,
+    signal: Signal,
+    request_id: Uuid,
+    superseded: &Superseded,
+) -> HeadCheck {
+    let mut check = HeadCheck {
+        verdict: Verdict::Unknown,
+        head_present: None,
+        parts_read: 0,
+        entries_checked: 0,
+        applying_rewrites: superseded.applying_rewrites,
+        superseded_objects: superseded.objects.len() as u64,
+        findings: Findings::default(),
+    };
+    let head_key = crate::catalog::head_key(tenant_hash, signal);
+    let head = match store.get(&head_key, GetRange::Full).await {
+        Ok(got) => match ravel_catalog::decode_head(got.data.as_ref()) {
+            Ok(head)
+                if head.tenant_hash.as_slice() == tenant_hash.0.as_slice()
+                    && ravel_commit::signal::from_proto(head.signal as i32) == Ok(signal) =>
+            {
+                head
+            }
+            Ok(_) => {
+                check.head_present = Some(true);
+                check.findings.unknown.push(Finding::keyed(
+                    head_key,
+                    "HEAD names another tenant or signal",
+                ));
+                check.verdict = check.findings.verdict();
+                return check;
+            }
+            Err(err) => {
+                check.head_present = Some(true);
+                check.findings.unknown.push(Finding::keyed(
+                    head_key,
+                    format!("HEAD does not decode: {err}"),
+                ));
+                check.verdict = check.findings.verdict();
+                return check;
+            }
+        },
+        Err(StoreError::NotFound) => {
+            // No HEAD names nothing, whatever the gather could not enumerate.
+            check.head_present = Some(false);
+            check.verdict = Verdict::Verified;
+            return check;
+        }
+        Err(err) => {
+            check
+                .findings
+                .could_not_read
+                .push(Finding::keyed(head_key, format!("failed to read: {err}")));
+            check.verdict = check.findings.verdict();
+            return check;
+        }
+    };
+    check.head_present = Some(true);
+    check
+        .findings
+        .could_not_read
+        .extend(superseded.could_not_read.iter().cloned());
+
+    let limits = ravel_catalog::PartLimits {
+        max_snapshot_part_bytes: ravel_catalog::DEFAULT_MAX_SNAPSHOT_PART_BYTES,
+    };
+    for part_ref in &head.parts {
+        let data = match store.get(&part_ref.key, GetRange::Full).await {
+            Ok(got) => got.data,
+            Err(StoreError::NotFound) => {
+                check.findings.unknown.push(Finding::keyed(
+                    part_ref.key.clone(),
+                    "HEAD names this snapshot part, which is missing",
+                ));
+                continue;
+            }
+            Err(err) => {
+                check.findings.could_not_read.push(Finding::keyed(
+                    part_ref.key.clone(),
+                    format!("failed to read: {err}"),
+                ));
+                continue;
+            }
+        };
+        if blake3::hash(&data).as_bytes().as_slice() != part_ref.blake3.as_slice() {
+            check.findings.unknown.push(Finding::keyed(
+                part_ref.key.clone(),
+                "the snapshot part's blake3 does not match HEAD's reference",
+            ));
+            continue;
+        }
+        let part = match ravel_catalog::decode_part_for_tenant(tenant_hash, &data, &limits) {
+            Ok(part) => part,
+            Err(err) => {
+                check.findings.unknown.push(Finding::keyed(
+                    part_ref.key.clone(),
+                    format!("the snapshot part does not decode for this tenant: {err:?}"),
+                ));
+                continue;
+            }
+        };
+        check.parts_read += 1;
+        for entry in &part.entries {
+            check.entries_checked += 1;
+            let Some(id) = object_id_of_entry(entry) else {
+                check.findings.unknown.push(Finding::keyed(
+                    part_ref.key.clone(),
+                    format!(
+                        "an entry at shard {} hour {} has identity fields a fold does not write",
+                        entry.shard, entry.ingest_hour_bucket
+                    ),
+                ));
+                continue;
+            };
+            if let Some(applying) = superseded.objects.get(&id) {
+                check.findings.failed.push(Finding::keyed(
+                    entry_display_key(tenant_hash, signal, &id, entry),
+                    format!(
+                        "HEAD part {} names it, but it is superseded on the chain of rewrite \
+                         {applying}, which applied the request",
+                        part_ref.key
+                    ),
+                ));
+                continue;
+            }
+            let Some(gap) = superseded.incomplete.get(&id.bucket()) else {
+                continue;
+            };
+            let cleared = match id {
+                ObjectId::L1 {
+                    shard,
+                    hour,
+                    input_set_hash,
+                    ..
+                } => {
+                    match chain_answer(
+                        store,
+                        cache,
+                        tenant_hash,
+                        signal,
+                        shard,
+                        hour,
+                        &input_set_hash,
+                        request_id,
+                    )
+                    .await
+                    {
+                        ChainAnswer::Applied => true,
+                        ChainAnswer::CouldNotRead(reason) => {
+                            check.findings.could_not_read.push(Finding::keyed(
+                                entry_display_key(tenant_hash, signal, &id, entry),
+                                reason,
+                            ));
+                            continue;
+                        }
+                        ChainAnswer::NotApplied(_) | ChainAnswer::Unknown(_) => false,
+                    }
+                }
+                ObjectId::L0 { .. } => false,
+            };
+            if !cleared {
+                check.findings.unknown.push(Finding::keyed(
+                    entry_display_key(tenant_hash, signal, &id, entry),
+                    format!(
+                        "HEAD part {} names it in a bucket whose superseded set is incomplete \
+                         ({gap}), and it is not an output of a rewrite that applied the request",
+                        part_ref.key
+                    ),
+                ));
+            }
+        }
+    }
+    check.verdict = check.findings.verdict();
+    check
+}
+
+/// `erase verify`: report what HEAD and the served set establish today for one
+/// erasure request (ADR-5060 decision 5.4). Reads only; writes nothing.
+///
+/// Reads, in order: the `.done` and the `.dreq`; when the request completed,
+/// every LIST page of each bucket the completion names, each rewrite record
+/// listed there and each older record down an applying rewrite's chain; the
+/// provisioning record and the resolve of every ingest hour up to now; the
+/// records the checks' chain walks pass through; HEAD; and every snapshot
+/// part HEAD names. Each compaction or rewrite record is read at most once.
+pub async fn verify(
+    store: Arc<dyn ObjectStoreBackend>,
+    tenant: &str,
+    signal: SignalArg,
+    request_id: Uuid,
+    shards: Option<u32>,
+    now_ns: i64,
+) -> VerifyReport {
+    let tenant_hash = TenantId::new(tenant).hash();
+    let sig = signal.to_signal();
+    let (request_check, completion, request) =
+        verify_request_records(store.as_ref(), &tenant_hash, sig, request_id).await;
+
+    let not_run_served = ServedSetCheck {
+        verdict: Verdict::NotRun,
+        shard_count: None,
+        objects_checked: 0,
+        rewritten: 0,
+        after_request: 0,
+        outside_window: 0,
+        findings: Findings::default(),
+    };
+    let not_run_head = HeadCheck {
+        verdict: Verdict::NotRun,
+        head_present: None,
+        parts_read: 0,
+        entries_checked: 0,
+        applying_rewrites: 0,
+        superseded_objects: 0,
+        findings: Findings::default(),
+    };
+
+    let (served_set, head) = match &completion {
+        Some(done) => {
+            let mut cache = RecordCache::default();
+            let superseded = gather_superseded(
+                store.as_ref(),
+                &mut cache,
+                &tenant_hash,
+                sig,
+                done,
+                request_id,
+            )
+            .await;
+            let served_set = verify_served_set(
+                &store,
+                &mut cache,
+                tenant,
+                &tenant_hash,
+                sig,
+                request_id,
+                done,
+                request.as_ref(),
+                &superseded,
+                shards,
+                now_ns,
+            )
+            .await;
+            let head = verify_head(
+                store.as_ref(),
+                &mut cache,
+                &tenant_hash,
+                sig,
+                request_id,
+                &superseded,
+            )
+            .await;
+            (served_set, head)
+        }
+        None => (not_run_served, not_run_head),
+    };
+
+    let verdict = overall_verdict(request_check.verdict, served_set.verdict, head.verdict);
+    VerifyReport {
+        tenant: tenant.to_string(),
+        signal: signal_name(signal),
+        request_id: request_id.to_string(),
+        verdict,
+        exit_code: verdict.exit_code(),
+        request: request_check,
+        served_set,
+        head,
+    }
+}
+
+/// Pending and could-not-read on the request decide alone; otherwise failed
+/// beats could-not-read, which beats unknown, and verified needs all three.
+fn overall_verdict(request: Verdict, served_set: Verdict, head: Verdict) -> Verdict {
+    match request {
+        Verdict::Pending => return Verdict::Pending,
+        Verdict::CouldNotRead => return Verdict::CouldNotRead,
+        _ => {}
+    }
+    let all = [request, served_set, head];
+    if all.contains(&Verdict::Failed) {
+        Verdict::Failed
+    } else if all.contains(&Verdict::CouldNotRead) {
+        Verdict::CouldNotRead
+    } else if all.iter().all(|v| *v == Verdict::Verified) {
+        Verdict::Verified
+    } else {
+        Verdict::Unknown
+    }
+}
+
+/// The scope line every `erase verify` text report ends with.
+pub const VERIFY_SCOPE_NOTE: &str = "verified means HEAD and the served set agree with the \
+     completion; it says nothing about copies outside them (backups, a copied bucket)";
+
+fn write_findings(out: &mut impl Write, findings: &Findings) -> std::io::Result<()> {
+    for (label, list) in [
+        ("FAILED", &findings.failed),
+        ("COULD NOT READ", &findings.could_not_read),
+        ("UNKNOWN", &findings.unknown),
+    ] {
+        for finding in list {
+            match &finding.key {
+                Some(key) => writeln!(out, "    {label} {key}: {}", finding.reason)?,
+                None => writeln!(out, "    {label}: {}", finding.reason)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write `report` as `erase verify` prints it: the text form, or with `json`
+/// one JSON document.
+pub fn write_verify_report(
+    out: &mut impl Write,
+    report: &VerifyReport,
+    json: bool,
+) -> anyhow::Result<()> {
+    if json {
+        serde_json::to_writer_pretty(&mut *out, report)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "erase verify {} (tenant {} signal {}): {}",
+        report.request_id,
+        report.tenant,
+        report.signal,
+        report.verdict.label().to_uppercase()
+    )?;
+    let request = &report.request;
+    let window = match (request.window_start_ns, request.window_end_ns) {
+        (Some(start), Some(end)) => format!("[{start}, {end})"),
+        _ if request.dreq_present => "none (whole retained history)".to_string(),
+        _ => "unknown (.dreq absent)".to_string(),
+    };
+    writeln!(
+        out,
+        "  request: {} (state {:?}; requested_unix_ns {}; completed_unix_ns {}; deferral cause {}; \
+         {} completion bucket(s); event window {window})",
+        request.verdict.label(),
+        request.state,
+        request
+            .requested_unix_ns
+            .map_or_else(|| "-".to_string(), |v| v.to_string()),
+        request
+            .completed_unix_ns
+            .map_or_else(|| "-".to_string(), |v| v.to_string()),
+        request.deferral_cause.as_deref().unwrap_or("-"),
+        request.completion_buckets,
+    )?;
+    for note in &request.notes {
+        writeln!(out, "    note: {note}")?;
+    }
+    write_findings(out, &request.findings)?;
+    let served = &report.served_set;
+    writeln!(
+        out,
+        "  served set: {} ({} object(s) checked: {} rewritten for the request, {} ingested after \
+         it, {} outside its event window; shard count {})",
+        served.verdict.label(),
+        served.objects_checked,
+        served.rewritten,
+        served.after_request,
+        served.outside_window,
+        served
+            .shard_count
+            .map_or_else(|| "-".to_string(), |v| v.to_string()),
+    )?;
+    write_findings(out, &served.findings)?;
+    let head = &report.head;
+    let present = match head.head_present {
+        Some(true) => "present",
+        Some(false) => "absent",
+        None => "-",
+    };
+    writeln!(
+        out,
+        "  head: {} (HEAD {present}; {} part(s) read, {} entr(ies) checked against {} superseded \
+         object(s) of {} applying rewrite(s))",
+        head.verdict.label(),
+        head.parts_read,
+        head.entries_checked,
+        head.superseded_objects,
+        head.applying_rewrites,
+    )?;
+    write_findings(out, &head.findings)?;
+    writeln!(out, "  {VERIFY_SCOPE_NOTE}")?;
     Ok(())
 }
 
@@ -2315,5 +3830,806 @@ retired_epochs = [1, 2, 3, 4]
         assert_eq!(shell_word("a b"), "'a b'");
         assert_eq!(shell_word("it's"), r"'it'\''s'");
         assert_eq!(shell_word(""), "''");
+    }
+}
+
+/// `erase verify` on MemoryStore fixtures (#5069). Every fixture is seeded
+/// record by record; none is copied from another bucket.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod verify_tests {
+    use super::*;
+    use bytes::Bytes;
+    use ravel_commit::publish::{self, RetryPolicy};
+    use ravel_commit::record::{self, NewCommitRecord};
+    use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotPartRef};
+    use ravel_proto::commit::v1::{
+        CompactionInputIdentity, CompactionPart, ErasureBucketDrop, RewriteDrop,
+    };
+
+    const TENANT: &str = "verify-tenant";
+    const SHARD: u32 = 0;
+    const NS: i64 = VERIFY_NS_PER_HOUR;
+    /// The hour the request's rewrite covered; its events are the window.
+    const H_OLD: u32 = 490_000;
+    /// In scope (before the acknowledgement) but outside the event window.
+    const H_OTHER: u32 = H_OLD + 1;
+    /// Opened after the acknowledgement.
+    const H_AFTER: u32 = H_OLD + 20;
+    const ACK_NS: i64 = (H_OLD as i64 + 5) * NS;
+    const NOW_NS: i64 = (H_OLD as i64 + 100) * NS;
+    const REQUEST: Uuid = Uuid::from_u128(0x5069);
+    const OTHER_REQUEST: Uuid = Uuid::from_u128(0x5070);
+
+    fn tenant_hash() -> TenantHash {
+        TenantId::new(TENANT).hash()
+    }
+
+    fn store() -> Arc<MemoryStore> {
+        Arc::new(MemoryStore::with_page_size(2))
+    }
+
+    fn window() -> (i64, i64) {
+        (i64::from(H_OLD) * NS, i64::from(H_OLD + 1) * NS)
+    }
+
+    fn hour_ns(hour: u32) -> i64 {
+        i64::from(hour) * NS
+    }
+
+    /// One published L0 object: its commit record, data object and the
+    /// identity a snapshot entry carries.
+    #[derive(Clone)]
+    struct L0 {
+        record: ravel_proto::commit::v1::CommitRecord,
+        data_key: String,
+    }
+
+    impl L0 {
+        fn identity(&self) -> CompactionInputIdentity {
+            CompactionInputIdentity {
+                writer_id: self.record.writer_id.clone(),
+                writer_epoch: self.record.writer_epoch,
+                writer_seq: self.record.writer_seq,
+            }
+        }
+
+        fn entry(&self) -> SnapshotEntry {
+            SnapshotEntry {
+                level: 0,
+                shard: self.record.shard,
+                ingest_hour_bucket: self.record.ingest_hour_bucket,
+                writer_id: Uuid::parse_str(&self.record.writer_id)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+                writer_epoch: self.record.writer_epoch,
+                writer_seq: self.record.writer_seq,
+                content_hash: self.record.content_hash.clone(),
+                object_size: self.record.object_size,
+                min_event_ts_ns: self.record.min_event_ts_ns,
+                max_event_ts_ns: self.record.max_event_ts_ns,
+                sample_count: self.record.sample_count,
+                series_count: self.record.series_count,
+                segment_format_version: self.record.segment_format_version,
+                created_unix_ns: self.record.created_unix_ns,
+                declared_column_stats: Vec::new(),
+            }
+        }
+    }
+
+    async fn put_l0(
+        store: &dyn ObjectStoreBackend,
+        hour: u32,
+        writer: u128,
+        seq: u64,
+        event_ns: i64,
+    ) -> L0 {
+        let payload = format!("l0-{writer}-{seq}").into_bytes();
+        let created = hour_ns(hour) + 1_000;
+        let record = record::build(NewCommitRecord {
+            tenant_hash: tenant_hash(),
+            signal: Signal::Metrics,
+            shard: SHARD,
+            writer_id: Uuid::from_u128(writer),
+            writer_epoch: 1,
+            writer_seq: seq,
+            object_size: payload.len() as u64,
+            content_hash: *blake3::hash(&payload).as_bytes(),
+            sample_count: 1,
+            series_count: 1,
+            min_event_ts_ns: event_ns,
+            max_event_ts_ns: event_ns + 10,
+            min_ingest_ts_ns: created,
+            max_ingest_ts_ns: created,
+            segment_format_version: 1,
+            created_unix_ns: created,
+            ingest_hour_bucket: hour,
+        })
+        .expect("valid commit record");
+        let data_key = keys::reconstruct_data_key(&record).expect("data key");
+        publish::put_data_object(store, &data_key, Bytes::from(payload))
+            .await
+            .expect("put data object");
+        publish::publish(store, &record, &RetryPolicy::default())
+            .await
+            .expect("publish");
+        L0 { record, data_key }
+    }
+
+    /// One published rewrite record with one output part.
+    struct Rewrite {
+        key: String,
+        record: RewriteRecord,
+    }
+
+    impl Rewrite {
+        fn entry(&self) -> SnapshotEntry {
+            let part = &self.record.parts[0];
+            SnapshotEntry {
+                level: 1,
+                shard: self.record.shard,
+                ingest_hour_bucket: self.record.ingest_hour_bucket,
+                writer_id: self.record.input_set_hash.clone(),
+                writer_epoch: u64::from(part.part_index),
+                writer_seq: 0,
+                content_hash: part.content_hash.clone(),
+                object_size: part.object_size,
+                min_event_ts_ns: part.min_event_ts_ns,
+                max_event_ts_ns: part.max_event_ts_ns,
+                sample_count: part.sample_count,
+                series_count: part.series_count,
+                segment_format_version: part.segment_format_version,
+                created_unix_ns: self.record.created_unix_ns,
+                declared_column_stats: Vec::new(),
+            }
+        }
+    }
+
+    async fn put_rewrite(
+        store: &dyn ObjectStoreBackend,
+        hour: u32,
+        inputs: &[&L0],
+        superseded_record_key: Option<&str>,
+        applied: &[Uuid],
+    ) -> Rewrite {
+        let mut identities: Vec<CompactionInputIdentity> =
+            inputs.iter().map(|l0| l0.identity()).collect();
+        identities.sort_by(|a, b| {
+            (&a.writer_id, a.writer_epoch, a.writer_seq).cmp(&(
+                &b.writer_id,
+                b.writer_epoch,
+                b.writer_seq,
+            ))
+        });
+        let mut applied_ids: Vec<String> = applied.iter().map(Uuid::to_string).collect();
+        applied_ids.sort();
+        let input_set_hash = erasure::compute_rewrite_input_set_hash(
+            &identities,
+            superseded_record_key,
+            &applied_ids,
+        );
+        let payload = format!("rw-{}", hex::encode(&input_set_hash[..8])).into_bytes();
+        let part = CompactionPart {
+            part_index: 0,
+            first_series_id: vec![0u8; 16],
+            last_series_id: vec![0u8; 16],
+            content_hash: blake3::hash(&payload).as_bytes().to_vec(),
+            object_size: payload.len() as u64,
+            sample_count: 1,
+            series_count: 1,
+            run_count: 1,
+            min_event_ts_ns: hour_ns(hour) + 100,
+            max_event_ts_ns: hour_ns(hour) + 200,
+            segment_format_version: u32::from(ravel_segment::VERSION_V7),
+            declared_column_stats: Vec::new(),
+        };
+        let record = RewriteRecord {
+            format_version: 1,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard: SHARD,
+            ingest_hour_bucket: hour,
+            inputs: identities,
+            input_set_hash: input_set_hash.to_vec(),
+            parts: vec![part.clone()],
+            drops: applied_ids
+                .iter()
+                .map(|id| RewriteDrop {
+                    request_id: id.clone(),
+                    dropped_count: 1,
+                })
+                .collect(),
+            created_unix_ns: ACK_NS + NS,
+            superseded_record_key: superseded_record_key.unwrap_or_default().to_string(),
+        };
+        let part_key = keys::reconstruct_rewrite_part_key(&record, &part).expect("part key");
+        store
+            .put(&part_key, Bytes::from(payload), PutOptions::default())
+            .await
+            .expect("put part");
+        let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
+        store
+            .put(
+                &key,
+                erasure::encode_rewrite(&record),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put rewrite record");
+        Rewrite { key, record }
+    }
+
+    async fn put_dreq(store: &dyn ObjectStoreBackend, window: (i64, i64)) {
+        let record = ErasureRequest {
+            format_version: erasure::FORMAT_VERSION,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: REQUEST.to_string(),
+            created_unix_ns: ACK_NS,
+            predicate: vec![ErasurePredicateMatcher {
+                key: "user_id".to_string(),
+                value: "u123".to_string(),
+            }],
+            window_start_ns: window.0,
+            window_end_ns: window.1,
+            reason: String::new(),
+        };
+        let key = keys::erasure_request_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        store
+            .put(
+                &key,
+                erasure::encode_request(&record),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put dreq");
+    }
+
+    async fn put_done(store: &dyn ObjectStoreBackend, buckets: &[u32]) {
+        let record = ErasureCompletion {
+            format_version: 1,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: REQUEST.to_string(),
+            predicate_hash: vec![9u8; 32],
+            bucket_drops: buckets
+                .iter()
+                .map(|hour| ErasureBucketDrop {
+                    signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+                    shard: SHARD,
+                    ingest_hour_bucket: *hour,
+                    dropped_count: 1,
+                })
+                .collect(),
+            requested_unix_ns: ACK_NS,
+            completed_unix_ns: ACK_NS + 2 * NS,
+            deferral_cause: 0,
+        };
+        let key = keys::erasure_completion_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        store
+            .put(
+                &key,
+                erasure::encode_completion(&record),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put done");
+    }
+
+    /// Publish a HEAD with one part covering `[0, watermark]` that carries
+    /// `entries` (sorted here) and `retired_hours`.
+    async fn put_head(
+        store: &dyn ObjectStoreBackend,
+        watermark: u32,
+        mut entries: Vec<SnapshotEntry>,
+        retired_hours: Vec<u32>,
+    ) {
+        entries.sort_by(|a, b| {
+            (
+                a.ingest_hour_bucket,
+                a.shard,
+                a.writer_id.as_slice(),
+                a.writer_epoch,
+                a.writer_seq,
+            )
+                .cmp(&(
+                    b.ingest_hour_bucket,
+                    b.shard,
+                    b.writer_id.as_slice(),
+                    b.writer_epoch,
+                    b.writer_seq,
+                ))
+        });
+        let signal_code = ravel_commit::signal::to_proto(Signal::Metrics) as u32;
+        let part = ravel_catalog::encode_part(tenant_hash().0, signal_code, 1, watermark, &entries)
+            .expect("encode part");
+        let digest = blake3::hash(&part);
+        let part_key = format!(
+            "t/{}/catalog/{}/snap/{}.{}.csnap",
+            tenant_hash().to_hex(),
+            Signal::Metrics.key_prefix(),
+            keys::ingest_hour_string(watermark),
+            hex::encode(&digest.as_bytes()[..8])
+        );
+        store
+            .put(&part_key, Bytes::from(part.clone()), PutOptions::default())
+            .await
+            .expect("put part");
+        let mut head = SnapshotHead {
+            format_version: 1,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: signal_code,
+            shard_count: 1,
+            watermark_hour: watermark,
+            parts: vec![SnapshotPartRef {
+                key: part_key,
+                blake3: digest.as_bytes().to_vec(),
+                size: part.len() as u64,
+                entry_count: entries.len() as u64,
+                watermark_hour: watermark,
+                min_hour: 0,
+                column_stats: None,
+                key_index: Vec::new(),
+                retired_hours,
+            }],
+            folder_id: vec![1u8; 16],
+            created_unix_ns: NOW_NS,
+            postings: None,
+            shard_generation_count: 1,
+        };
+        head.format_version = ravel_catalog::head_format_version_for(&head);
+        let bytes = ravel_catalog::encode_head(&head).expect("encode head");
+        store
+            .put(
+                &crate::catalog::head_key(&tenant_hash(), Signal::Metrics),
+                Bytes::from(bytes),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put head");
+    }
+
+    /// The common fixture: in `H_OLD`, L0 inputs `a` and `b` (events in the
+    /// window) and a rewrite that superseded both and applied the request; in
+    /// `H_OTHER`, L0 `c` with events outside the window; in `H_AFTER`, L0 `d`
+    /// ingested after the acknowledgement with events inside the window.
+    struct Fixture {
+        a: L0,
+        b: L0,
+        c: L0,
+        rewrite: Rewrite,
+    }
+
+    async fn seed(store: &dyn ObjectStoreBackend) -> Fixture {
+        let a = put_l0(store, H_OLD, 0xA1, 1, hour_ns(H_OLD) + 10).await;
+        let b = put_l0(store, H_OLD, 0xA2, 2, hour_ns(H_OLD) + 20).await;
+        let c = put_l0(store, H_OTHER, 0xC1, 1, hour_ns(H_OTHER) + 10).await;
+        put_l0(store, H_AFTER, 0xD1, 1, hour_ns(H_OLD) + 30).await;
+        let rewrite = put_rewrite(store, H_OLD, &[&a, &b], None, &[REQUEST]).await;
+        Fixture { a, b, c, rewrite }
+    }
+
+    async fn run(store: Arc<MemoryStore>) -> VerifyReport {
+        verify(store, TENANT, SignalArg::Metrics, REQUEST, Some(1), NOW_NS).await
+    }
+
+    fn keys_of(findings: &[Finding]) -> Vec<String> {
+        let mut keys: Vec<String> = findings.iter().filter_map(|f| f.key.clone()).collect();
+        keys.sort();
+        keys
+    }
+
+    async fn store_contents(store: &MemoryStore) -> Vec<(String, Bytes)> {
+        let mut out = Vec::new();
+        for meta in list_all(store, "").await.expect("list") {
+            let got = store.get(&meta.key, GetRange::Full).await.expect("get");
+            out.push((meta.key, got.data));
+        }
+        out
+    }
+
+    /// The acceptance test of #5069: a completed request whose evidence is
+    /// missing is unknown, never verified. The `.dreq` is gone (so the window
+    /// is unknown), and the completion names `H_OLD`, where no rewrite record
+    /// applied the request. Served `a` and `c` cannot be ruled out; `d` was
+    /// ingested after the request. HEAD names `a` in the bucket whose
+    /// superseded set cannot be enumerated.
+    #[tokio::test]
+    async fn verify_reports_unknown_without_evidence() {
+        let mem = store();
+        let a = put_l0(mem.as_ref(), H_OLD, 0xA1, 1, hour_ns(H_OLD) + 10).await;
+        let c = put_l0(mem.as_ref(), H_OTHER, 0xC1, 1, hour_ns(H_OTHER) + 10).await;
+        let d = put_l0(mem.as_ref(), H_AFTER, 0xD1, 1, hour_ns(H_OLD) + 30).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![a.entry(), c.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert_eq!(report.request.state, RequestRecordState::Completed);
+        assert!(!report.request.dreq_present);
+        assert_eq!(report.request.notes.len(), 1, "{:?}", report.request.notes);
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown);
+        assert_eq!(served.objects_checked, 3);
+        assert_eq!(served.rewritten, 0);
+        assert_eq!(served.after_request, 1);
+        assert_eq!(served.outside_window, 0);
+        assert!(served.findings.failed.is_empty());
+        let mut expected = vec![a.data_key.clone(), c.data_key.clone()];
+        expected.sort();
+        assert_eq!(keys_of(&served.findings.unknown), expected);
+        assert!(!keys_of(&served.findings.unknown).contains(&d.data_key));
+
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown);
+        assert_eq!(head.head_present, Some(true));
+        assert_eq!(head.parts_read, 1);
+        assert_eq!(head.entries_checked, 2);
+        assert_eq!(head.applying_rewrites, 0);
+        assert_eq!(head.superseded_objects, 0);
+        assert_eq!(keys_of(&head.findings.unknown), vec![a.data_key.clone()]);
+        assert!(head.findings.failed.is_empty());
+
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// A completed request whose rewrite covered every in-scope object in the
+    /// window verifies, with exact counts, with HEAD absent and then with a
+    /// HEAD folded after the rewrite. Verify writes nothing.
+    #[tokio::test]
+    async fn a_fully_rewritten_request_verifies() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+
+        let before = store_contents(&mem).await;
+        let report = run(mem.clone()).await;
+        assert_eq!(
+            store_contents(&mem).await,
+            before,
+            "verify wrote to the store"
+        );
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert!(report.request.dreq_present);
+        assert_eq!(report.request.window_start_ns, Some(window().0));
+        assert_eq!(report.request.completion_buckets, 1);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(served.shard_count, Some(1));
+        assert_eq!(served.objects_checked, 3);
+        assert_eq!(served.rewritten, 1);
+        assert_eq!(served.after_request, 1);
+        assert_eq!(served.outside_window, 1);
+        assert_eq!(served.findings, Findings::default());
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Verified);
+        assert_eq!(head.head_present, Some(false));
+        assert_eq!(head.applying_rewrites, 1);
+        assert_eq!(head.superseded_objects, 2);
+        assert_eq!(report.verdict, Verdict::Verified);
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+
+        // A HEAD folded after the rewrite names its output and `c`; `d` is
+        // above the watermark and comes from the listing.
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem.clone()).await;
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(
+            (
+                served.objects_checked,
+                served.rewritten,
+                served.after_request,
+                served.outside_window
+            ),
+            (3, 1, 1, 1)
+        );
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Verified, "{head:?}");
+        assert_eq!(head.head_present, Some(true));
+        assert_eq!((head.parts_read, head.entries_checked), (1, 2));
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+
+        // With no provisioning record and no --shards, nothing decides the
+        // shard count, so the served set is unknown and nothing is verified.
+        let report = verify(
+            mem.clone(),
+            TENANT,
+            SignalArg::Metrics,
+            REQUEST,
+            None,
+            NOW_NS,
+        )
+        .await;
+        assert_eq!(report.served_set.verdict, Verdict::Unknown);
+        assert_eq!(report.served_set.shard_count, None);
+        assert_eq!(report.served_set.objects_checked, 0);
+        assert_eq!(report.served_set.findings.unknown.len(), 1);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// A HEAD still naming the rewrite's inputs serves them below its
+    /// watermark: the served set fails naming both keys, and so does HEAD.
+    #[tokio::test]
+    async fn a_served_superseded_object_fails_naming_its_key() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.b.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        let mut superseded = vec![fx.a.data_key.clone(), fx.b.data_key.clone()];
+        superseded.sort();
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Failed);
+        assert_eq!(served.objects_checked, 4);
+        assert_eq!(keys_of(&served.findings.failed), superseded);
+        assert!(
+            served.findings.failed[0].reason.contains(&fx.rewrite.key),
+            "{:?}",
+            served.findings.failed
+        );
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Failed);
+        assert_eq!(keys_of(&head.findings.failed), superseded);
+        assert_eq!(report.verdict, Verdict::Failed);
+        assert_eq!(report.exit_code, VERIFY_EXIT_FAILED);
+    }
+
+    /// HEAD still carries an entry for a superseded input in an hour it has
+    /// retired, so no resolve serves it: the served set verifies and only the
+    /// HEAD check finds it. A verify that checked the served set alone would
+    /// report verified here.
+    #[tokio::test]
+    async fn a_head_part_naming_a_superseded_object_fails() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.c.entry()],
+            vec![H_OLD],
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(
+            (
+                served.objects_checked,
+                served.rewritten,
+                served.after_request,
+                served.outside_window
+            ),
+            (2, 0, 1, 1)
+        );
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Failed);
+        assert_eq!(head.entries_checked, 2);
+        assert_eq!(keys_of(&head.findings.failed), vec![fx.a.data_key.clone()]);
+        assert_eq!(report.verdict, Verdict::Failed);
+        assert_eq!(report.exit_code, VERIFY_EXIT_FAILED);
+    }
+
+    /// A `.dreq` with no `.done` is pending, and the other checks do not run,
+    /// even though the served set holds only the rewrite's output.
+    #[tokio::test]
+    async fn a_pending_request_reports_pending() {
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+
+        let report = run(mem.clone()).await;
+
+        assert_eq!(report.request.verdict, Verdict::Pending);
+        assert_eq!(report.request.state, RequestRecordState::Pending);
+        assert_eq!(report.served_set.verdict, Verdict::NotRun);
+        assert_eq!(report.head.verdict, Verdict::NotRun);
+        assert_eq!(report.verdict, Verdict::Pending);
+        assert_eq!(report.exit_code, VERIFY_EXIT_PENDING);
+    }
+
+    /// A `.done` with an empty body, a corrupt `.dreq` beside a valid `.done`,
+    /// and a corrupt rewrite record each report unknown, never verified.
+    #[tokio::test]
+    async fn missing_or_unparsable_records_report_unknown() {
+        let done_key =
+            keys::erasure_completion_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        let dreq_key = keys::erasure_request_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+
+        // An empty `.done` body.
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        mem.put(&done_key, Bytes::new(), PutOptions::default())
+            .await
+            .unwrap();
+        let report = run(mem.clone()).await;
+        assert_eq!(report.request.verdict, Verdict::Unknown);
+        assert_eq!(report.request.state, RequestRecordState::Unreadable);
+        assert_eq!(
+            keys_of(&report.request.findings.unknown),
+            vec![done_key.clone()]
+        );
+        assert_eq!(report.served_set.verdict, Verdict::NotRun);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // A corrupt `.dreq` beside a valid `.done`: the served set and HEAD
+        // verify, the request record does not.
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        mem.put(
+            &dreq_key,
+            Bytes::from_static(b"\xff\xff"),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let report = run(mem.clone()).await;
+        assert_eq!(report.request.verdict, Verdict::Unknown);
+        assert_eq!(
+            keys_of(&report.request.findings.unknown),
+            vec![dreq_key.clone()]
+        );
+        assert_eq!(report.head.verdict, Verdict::Verified);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // A corrupt rewrite record: its served output cannot be cleared.
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        mem.put(
+            &fx.rewrite.key,
+            Bytes::from_static(b"\x01\x02"),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        let report = run(mem.clone()).await;
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert_eq!(
+            report.served_set.verdict,
+            Verdict::Unknown,
+            "{:?}",
+            report.served_set
+        );
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// A served rewrite output whose own rewrite applied another request, but
+    /// whose chain reaches a rewrite that applied this one, is cleared.
+    #[tokio::test]
+    async fn a_later_rewrite_over_the_applying_one_still_verifies() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_rewrite(
+            mem.as_ref(),
+            H_OLD,
+            &[],
+            Some(&fx.rewrite.key),
+            &[OTHER_REQUEST],
+        )
+        .await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+
+        let report = run(mem.clone()).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!((served.objects_checked, served.rewritten), (3, 1));
+        assert_eq!(report.head.applying_rewrites, 1);
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+    }
+
+    /// A `.done` GET that fails other than not-found is could-not-read.
+    #[tokio::test]
+    async fn a_failed_read_reports_could_not_read() {
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        let faulty = Arc::new(FaultStore::new(
+            mem.clone(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                    .with_key_contains(".done"),
+            ),
+        ));
+        let report = verify(
+            faulty.clone(),
+            TENANT,
+            SignalArg::Metrics,
+            REQUEST,
+            Some(1),
+            NOW_NS,
+        )
+        .await;
+        assert_eq!(faulty.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(report.request.verdict, Verdict::CouldNotRead);
+        assert_eq!(report.verdict, Verdict::CouldNotRead);
+        assert_eq!(report.exit_code, VERIFY_EXIT_COULD_NOT_READ);
+    }
+
+    /// The text and `--json` forms carry the verdicts, the counts, each
+    /// failing key and the scope note.
+    #[tokio::test]
+    async fn the_report_prints_verdicts_counts_and_keys() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.b.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem.clone()).await;
+
+        let mut text = Vec::new();
+        write_verify_report(&mut text, &report, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "erase verify {REQUEST} (tenant {TENANT} signal metrics): FAILED\n"
+            )),
+            "{text}"
+        );
+        assert!(text.contains("  served set: failed (4 object(s) checked: 0 rewritten for the request, 1 ingested after it, 1 outside its event window; shard count 1)"), "{text}");
+        assert!(
+            text.contains(&format!("    FAILED {}: ", fx.a.data_key)),
+            "{text}"
+        );
+        assert!(text.contains(VERIFY_SCOPE_NOTE), "{text}");
+
+        let mut json = Vec::new();
+        write_verify_report(&mut json, &report, true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["verdict"], "failed");
+        assert_eq!(value["exit_code"], VERIFY_EXIT_FAILED);
+        assert_eq!(value["request"]["verdict"], "verified");
+        assert_eq!(value["served_set"]["objects_checked"], 4);
+        assert_eq!(value["served_set"]["failed"].as_array().unwrap().len(), 2);
+        assert_eq!(value["head"]["verdict"], "failed");
+        assert_eq!(value["head"]["superseded_objects"], 2);
     }
 }

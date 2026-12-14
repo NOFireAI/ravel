@@ -4202,6 +4202,73 @@ tenant label: the sweep's INFO line, whose message contains
 `unreferenced catalog object sweep pass complete`, carries the tenant and its
 figure in the `held_by_legal_hold` field.
 
+### Verifying a completed erasure
+
+`ravel-cli erase verify` reports what the catalog HEAD and the served set
+establish today for one request. It reads object storage and writes
+nothing.
+
+```sh
+ravel-cli erase verify --tenant <name> --signal <signal> --request-id <id> [--shards <n>] [--json]
+```
+
+It runs three checks and gives each a verdict:
+
+- **request**: the `.done` exists and decodes. A `.dreq` with no `.done` is
+  `pending`, and the other two checks do not run. No record at all, or a
+  record that does not decode, is `unknown`.
+- **served set**: the command resolves every ingest hour from the first up to
+  the hour of now plus the clock-skew allowance, the way the server's query
+  path resolves a window, with provisioning enforced. A served object
+  that one of the request's rewrites superseded fails the check, named by
+  key. Any other served object is cleared only when it is an output of a
+  rewrite chain that applied the request, when its ingest hour opened after
+  the request was acknowledged (plus the clock-skew allowance), or when its
+  event range lies outside the request's window. Anything else, such as an
+  L0 object in scope, is `unknown`: its rows cannot be ruled out without
+  reading them.
+- **head**: no entry in any snapshot part HEAD names is for an object the
+  request's rewrites superseded. An absent HEAD names nothing.
+
+The request's rewrites are the rewrite records, in the buckets the
+completion names, whose applied request ids include this request. What they
+superseded is their inputs and, down each superseded-record chain, every
+older record's parts and inputs. Where that set cannot be enumerated (no
+rewrite there applied the request, or a record on the chain is gone or does
+not decode), a HEAD entry in that bucket that is not an output of a rewrite
+that applied the request is `unknown`.
+
+| Verdict | Exit code | Meaning |
+| --- | --- | --- |
+| `verified` | 0 | Every check verified. |
+| `unknown` | 3 | No check failed, and at least one has no evidence either way. |
+| `failed` | 4 | A superseded object is still served, or still named by HEAD. |
+| `pending` | 5 | A `.dreq` exists and no `.done` does. |
+| `could-not-read` | 6 | A store read failed other than not-found, and no check failed. |
+
+An error before any check runs, such as a `--request-id` that is not a UUID,
+exits 1. `--json` prints one JSON document with the same fields as the text
+report.
+
+- The event window comes from the `.dreq`, which the erasure-request sweep
+  deletes some time after completion. Without it the window is unknown and
+  every in-scope object counts as overlapping it, so an object outside the
+  original window that no rewrite covered reads `unknown`.
+- `--shards` defaults to the ceiling of the tenant's provisioning record. With
+  both, they must agree. With neither, the served-set check is `unknown`.
+- Requests: a GET of the `.done` and of the `.dreq`. For a completed request
+  it then reads every LIST page of each bucket the completion names, the
+  rewrite records listed there and each older record down an applying
+  rewrite's chain; the provisioning record and the resolve; the records a
+  served L1 segment's chain passes through, and those of an L1 entry HEAD names
+  in a bucket whose superseded set is incomplete; then HEAD and every
+  snapshot part it names. It GETs each record at most once.
+
+`verified` means HEAD and the served set agree with the completion. It does
+not mean no copy of the data exists anywhere else: a backup, a copied bucket
+or a restored one can still hold the erased rows, and the command reads none
+of them.
+
 ## Reclaiming a pre-namespacing cache directory
 
 `cache reclaim-legacy` deletes local read-cache files that a binary from
