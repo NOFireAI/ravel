@@ -19440,6 +19440,62 @@ mod version_refusal_tests {
         out
     }
 
+    /// Issue #5129: the hash re-read's GET failing is one request and zero
+    /// bytes on the refusing read's handle. Unfaulted, a ranged plan's suffix
+    /// probe and its one-chunk re-read are two GETs, of `PROBE` bytes and the
+    /// object's size; failing the re-read leaves two requests and the probe's
+    /// bytes.
+    ///
+    /// Fails against Ok-only charging (one request) and against charging the
+    /// re-read's requested range on failure (the object's size appears).
+    #[tokio::test]
+    async fn a_failed_hash_reread_is_one_request_and_no_bytes() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        let (store, seg, _) = stamped(true).await;
+        let size = seg.object_size;
+        let q = LogQuery::new(0, 10);
+        let gets = |acc: &QueryAccounting| {
+            let snap = acc.snapshot();
+            (
+                snap.s3_requests(AccountedOp::Get),
+                snap.s3_bytes(AccountedOp::Get),
+            )
+        };
+
+        let reference = QueryAccounting::new();
+        let err = ranged(Arc::clone(&store))
+            .plan_segment(&seg, TENANT, &q, &reference)
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(gets(&reference), (2, PROBE + size));
+
+        let plan = FaultPlan::default().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(KEY)
+                .with_occurrence(Occurrence::Nth(2)),
+        );
+        let fault = Arc::new(FaultStore::new(store, plan));
+        let failed = QueryAccounting::new();
+        let err = LogSegmentFetcher::new(fault.clone())
+            .with_block_range_threshold(0)
+            .with_projection_break_even_bytes(Some(0))
+            .with_suffix_len(PROBE)
+            .plan_segment(&seg, TENANT, &q, &failed)
+            .await
+            .err()
+            .expect("the re-read fails");
+        assert!(matches!(err, LogFetchError::Store { .. }), "{err:?}");
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&failed), (2, PROBE));
+    }
+
     /// The footer probe the ranged cost tests read first: wide enough to hold
     /// the trailer, narrower than the object, so the open is a ranged one.
     const PROBE: u64 = 64;
