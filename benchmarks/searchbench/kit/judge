@@ -14,7 +14,8 @@ It prints one row per figure and exits 1 when any figure is outside its band,
 missing, or present more than once, or when the input is malformed (a
 statement whose tag appears twice in a round, a round with another statement
 count than prereg.toml's expected_statements, a stats line matching no
-statement). Figures:
+statement). Each figure is judged on its unrounded value; a float is rounded
+to four decimals only where it is printed. Figures:
 
   rows_loaded          the integer line of rows.txt
   data_size_bytes      load.json data_size
@@ -287,9 +288,9 @@ def geomeans(j, rounds, common, timeout_s):
         return
     cg = math.exp(sum(math.log(v) for v in cold) / len(cold))
     hg = math.exp(sum(math.log(v) for v in hot) / len(hot))
-    j.emit("cold_geomean_s", round(cg, 4))
-    j.emit("hot_geomean_s", round(hg, 4))
-    j.emit("hot_over_cold", round(hg / cg, 4))
+    j.emit("cold_geomean_s", cg)
+    j.emit("hot_geomean_s", hg)
+    j.emit("hot_over_cold", hg / cg)
 
 
 def s3_figures(j, rounds, common, leak_ratio):

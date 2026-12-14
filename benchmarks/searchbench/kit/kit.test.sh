@@ -569,6 +569,17 @@ if [ "$code" = 1 ] && grep -qE '^ERROR +hot_tail_section_ratio not computable' "
 else
   fail "smoke tail ratio" "exit $code; $(grep -E 'tail|judge:' "$TMP/smoketail.out")"
 fi
+# Catches: hot_over_cold rounded before the band check. The fixture's figure
+# is 0.94469906, printed as 0.9447; a band whose min is 0.9447 must fail it.
+sed '/^\[band.otel_logs_1b.hot_over_cold\]/,/^min/s/^min = .*/min = 0.9447/' "$KIT_SRC/prereg.toml" >"$TMP/hoc.toml"
+python3 "$TMP/mkfix.py" "$TMP/hocfix"
+code=0
+python3 "$KIT_SRC/judge" --prereg "$TMP/hoc.toml" --run-toml "$JUDGE_TOML" --out "$TMP/hocfix" >"$TMP/hoc.out" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qE '^MISS +hot_over_cold +0\.9447 +\[0\.9447, ' "$TMP/hoc.out"; then
+  pass "judge fails hot over cold at 0.94469906 against a band min of 0.9447, though it prints 0.9447"
+else
+  fail "hot over cold unrounded" "exit $code; $(grep -E 'hot_over_cold|judge:' "$TMP/hoc.out")"
+fi
 # Catches: a hot_tail_section_ratio band looser than ADR-5087's 5% accepted.
 sed '/^\[band.otel_logs_1b.hot_tail_section_ratio\]/,/^max/s/^max = .*/max = 0.1/' "$KIT_SRC/prereg.toml" >"$TMP/loose.toml"
 python3 "$TMP/mkfix.py" "$TMP/loosefix"
