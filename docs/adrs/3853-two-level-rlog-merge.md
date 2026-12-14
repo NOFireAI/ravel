@@ -1944,7 +1944,8 @@ correction's "Measured after the route was built" bullet move.
   factor rose 1.59 times at 256 MiB groups (5.213 over 3.275) and 1.40
   times at 4 GiB groups (3.148 over 2.245). The shard-hour's factor is
   expected to rise by a similar ratio, to about 2.3 to 2.6 times; that
-  range is predicted, not measured.
+  range is predicted, not measured. (Measured since, at 1.985 to 2.015
+  times: see the real shard-hour scratch amendment below.)
 
 An operator sizing the scratch the route needs, the scratch volume and
 `--maintain-scratch-max-bytes`, sizes from the lz4 factors, and for a real
@@ -2599,8 +2600,10 @@ pieces and is predicted, not re-measured, at 2.3 to 2.6 times with lz4
 pieces, and the synthetic bucket spilled 5.213 times at 256 MiB groups.
 300 is chosen to admit the real-hour shape with margin and still refuse the
 synthetic worst case: a spill that writes past 3 times its stored bytes is
-refused as `scratch_need` and the two-level merge builds the unit. If a real
-hour spills more than the prediction, the cost is the spill work the route
+refused as `scratch_need` and the two-level merge builds the unit. (The
+real hour has been measured since, at 1.985 to 2.015 times: see the real
+shard-hour scratch amendment below.) If a real hour spills more than the
+prediction, the cost is the spill work the route
 discards before that refusal, not a wrong or missing output. The two-level
 merge keeps D2's 130 percent: its `scratch_need_percent` in
 `crates/ravel-maintain/src/rlog.rs` does not read the knob (the F10 case of
@@ -3761,3 +3764,31 @@ checks the four budget fields once each, all 0, beside the encode fields on
 a line with the budget off. In `services/ravel-server/src/config.rs`,
 `maintain_unit_cpu_budget_is_off_unless_the_flag_is_given` pins B1's default
 and the flag.
+
+## Amendment (2026-12-15): the real shard-hour scratch amendment, a real shard-hour spills about 2 times its stored bytes with lz4 pieces (#4976)
+
+<!-- amendment-applies: sections="Amendment (2026-12-09): the lz4 scratch amendment, scatter scratch factors with lz4 pieces (#4976)|Amendment (2026-12-11): the scatter default amendment, the route on by default with scratch defaults (#3853)" pointer="real shard-hour scratch amendment" -->
+
+The lz4 scratch amendment left the real shard-hour's factor with lz4
+pieces unmeasured and predicted it at about 2.3 to 2.6 times, from the
+1.62 times measured with zstd pieces. The scatter default amendment chose
+the 300 percent need on that prediction. This amendment records the
+measurement and changes no decision.
+
+Every unit the scatter route built in the def6 ceiling runs wrote 1.985 to
+2.015 times its inputs' stored bytes to scratch. That is 14 units of 65 to
+145 million rows, on one logs-benchmark corpus at 140,000 and 160,000
+lines/s, with the default 256 MiB group memory. The factor is the spill
+line's `scratch_bytes` over the route line's `stored_bytes`. Source:
+`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`.
+
+The measured factor is below the predicted range. It is also below the
+300 percent need, with a third of the need to spare, so no unit was
+refused as `scratch_need`. The 300 percent default stands:
+- it admits the measured real hours with margin;
+- it refuses the synthetic bucket's 5.213 times at 256 MiB groups, which
+  then takes the two-level merge.
+
+An operator sizing the scratch volume can use about 2 times the largest
+unit's stored input bytes for real hours like these. Plan for 3 times,
+which is what the route reserves before it spills.

@@ -1168,8 +1168,10 @@ the test fixtures it wrote 2 to 3 times. Measured on 2026-12-07 with zstd
 scratch pieces: a real shard-hour of the logs benchmark (117.5 million
 records) wrote 1.62 times its stored bytes and a synthetic bucket of the same
 width 3.3 times. Scratch pieces are lz4 now, which are larger: the synthetic
-bucket wrote 5.2 times, and the real shard-hour is predicted, not measured,
-at about 2.3 to 2.6 times. The default need
+bucket wrote 5.2 times. Measured on 2026-12-14 with lz4 pieces at the
+default 256 MiB group memory, 14 real shard-hour units of 65 to 145 million
+rows each wrote 1.985 to 2.015 times their stored bytes
+(`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). The default need
 of 3 times admits the real-hour shape with margin; a unit that writes past it,
 such as the synthetic bucket, is refused as `scratch_need` and built by the
 two-level merge.
