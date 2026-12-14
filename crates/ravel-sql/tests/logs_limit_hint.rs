@@ -1,8 +1,9 @@
 //! A `LIKE` scan under a `LIMIT` with no `ORDER BY` skips the whole-segment
 //! fast path's serve-if-fits verdict (ADR-3326, serve-if-fits amendment).
 //!
-//! A `LIKE` is never exact, so a `FilterExec` always sits above its scan and
-//! DataFusion's limit pushdown installs the fetch there, not on the scan. The
+//! A `LIKE` on an attribute column is never exact (a body `LIKE` is, pushed as
+//! a `BodyMatch` arm), so a `FilterExec` sits above its scan and DataFusion's
+//! limit pushdown installs the fetch there, not on the scan. The
 //! `LogsLimitHint` rule copies that fetch onto the scan as a limit hint, which
 //! never truncates, and a scan carrying one with no confirmed TopK starts its
 //! opens without awaiting the verdict's directory reads. Every fixture here
@@ -48,10 +49,11 @@ const ROWS_PER_OBJECT: usize = ROWS_PER_BLOCK * BLOCKS_PER_OBJECT;
 
 /// The statement the hint exists for.
 const PLAIN_SQL: &str = "SELECT ts, c FROM logs WHERE c LIKE '%x%' LIMIT 3";
-/// [`PLAIN_SQL`] with a second `LIKE` on the fixed `body` column, which the
-/// scan does not evaluate: only the `FilterExec` drops rows it fails.
+/// [`PLAIN_SQL`] with a `strpos` test on the fixed `body` column, which the
+/// scan does not evaluate: only the `FilterExec` drops rows it fails. A body
+/// `LIKE` would not do, since the scan evaluates it as a `BodyMatch` arm.
 const SPARSE_SQL: &str =
-    "SELECT ts, c, body FROM logs WHERE c LIKE '%x%' AND body LIKE '%tail%' LIMIT 3";
+    "SELECT ts, c, body FROM logs WHERE c LIKE '%x%' AND strpos(body, 'tail') > 0 LIMIT 3";
 /// The same filter under a TopK: keeps its verdict.
 const TOPK_SQL: &str = "SELECT ts, c FROM logs WHERE c LIKE '%x%' ORDER BY ts LIMIT 3";
 /// A filter with a fetch under a TopK: the inner `LIMIT` puts a fetch on the
@@ -74,8 +76,8 @@ fn declared() -> Vec<DeclaredColumn> {
     ]
 }
 
-/// Row `i` at `ts`: `c` matches `LIKE '%x%'` when `row.c`, and `body` matches
-/// `LIKE '%tail%'` when `row.tail`.
+/// Row `i` at `ts`: `c` matches `LIKE '%x%'` when `row.c`, and `body`
+/// contains `tail` when `row.tail`.
 fn record(ts: i64, i: usize, row: Row) -> LogRecord {
     let resource = vec![(
         "service.name".to_string(),
@@ -190,7 +192,7 @@ fn dense(_seq: u64, i: usize) -> Row {
 
 /// Every row matches `c LIKE '%x%'`, which the scan applies itself through its
 /// `Contains` arm, and only the last two rows of each of the last two objects
-/// match `body LIKE '%tail%'`, which only the `FilterExec` applies. No
+/// pass `strpos(body, 'tail') > 0`, which only the `FilterExec` applies. No
 /// partition's first 3 rows survive the filter, so a scan that stopped each
 /// partition at 3 rows would return none.
 fn sparse(seq: u64, i: usize) -> Row {
@@ -372,11 +374,26 @@ async fn a_like_limit_scan_skips_the_verdict_and_a_topk_keeps_it() {
 /// of the scan's 192 rows and no partition's first 3 rows survive it: the
 /// scan carries `limit_hint=3` and makes no verdict read, and the result is
 /// still exactly 3 matching rows, because the hint does not truncate the scan.
+///
+/// The plan pins the premise: the scan carries only the `c` arm
+/// (`content=1`) and the `strpos` test sits in the `FilterExec` above it. A
+/// scan that evaluated the body test itself would emit only the 4 matching
+/// rows, and stopping each partition at 3 would still leave 3 to return.
 #[tokio::test]
 async fn the_hint_does_not_truncate_a_scan_whose_filter_drops_most_rows() {
     let store = store_with(sparse).await;
     let plan = plan_text(&store, SPARSE_SQL).await;
-    assert!(scan_line(&plan).contains(", limit_hint=3"), "{plan}");
+    let scan = scan_line(&plan);
+    assert!(scan.contains(", limit_hint=3"), "{plan}");
+    assert!(
+        scan.contains("content=1,"),
+        "only the c arm is pushed:\n{plan}"
+    );
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("FilterExec:") && l.contains("strpos(body")),
+        "the body test stays a residual filter:\n{plan}"
+    );
     let sparse = run(&store, SPARSE_SQL).await;
     assert_eq!(plan_directory_reads(&sparse), 0, "no verdict read");
     let c = c_values(&sparse);

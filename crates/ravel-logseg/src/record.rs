@@ -555,6 +555,12 @@ pub enum Predicate {
         field: FieldSel,
         tree: WordTree,
     },
+    /// A regex, `LIKE` or `ILIKE` match on the body, or its negation
+    /// (ADR-5086 decision 4): a row matches when
+    /// [`BodyMatch::matches_cell`](crate::body_match::BodyMatch::matches_cell)
+    /// accepts its body, an absent body reading as the empty string. It
+    /// prunes no block and reads neither BLOOM nor POSTINGS.
+    BodyMatch(crate::body_match::BodyMatch),
     Equals {
         field: FieldSel,
         value: AttrValue,
