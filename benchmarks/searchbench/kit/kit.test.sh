@@ -406,14 +406,48 @@ for r in (1, 2, 3):
         if q not in unsupported and q not in timeouts and opts.get("nostats") != tag:
             for k in range(3):
                 # The cold try also pays 200000 resolve bytes the catalog
-                # cache serves on hot tries: that drop is not a leak.
+                # cache serves on hot tries, and 300000 plan tail-section
+                # bytes the read cache serves on hot tries: neither drop is
+                # a leak. 300000 is more than 10% of the cold try, so a
+                # check that counts tail-section bytes as data flags it.
                 resolve = 200000 if k == 0 else 0
-                nbytes = 1000000 + resolve
+                tail = 300000 if k == 0 else int(300000 * float(opts.get("hottail", 0)))
+                # hottailbytes=N: N tail-section bytes on each hot try.
+                if k > 0 and "hottailbytes" in opts:
+                    tail = int(opts["hottailbytes"])
+                # tail2=N, tail3=N: N tail-section bytes on try 2 or try 3.
+                if k > 0 and "tail%d" % (k + 1) in opts:
+                    tail = int(opts["tail%d" % (k + 1)])
+                # bigtail=TAG: 30000000 tail-section bytes on each hot try of
+                # TAG, 100 times its cold try's.
+                if k > 0 and opts.get("bigtail") == tag:
+                    tail = 30000000
+                if opts.get("coldtail0"):
+                    tail = 0
+                data = 1000000
+                # planS3GetWireBytes is the plan phase's whole wire bytes,
+                # for a prereg that exempts the plan phase wholesale.
+                plan = tail
                 if leak == tag and k == 2:
-                    nbytes = 500000
-                stats.append({"tag": "Q%d" % q, "s3GetRequests": 10 if q in joins else 2000,
-                              "s3GetWireBytes": nbytes, "resolveS3GetWireBytes": resolve,
-                              "segmentsPruned": 0})
+                    # leaktail=N: the leaking try still reads N tail-section
+                    # bytes, more than its data bytes fall short by.
+                    tail = int(opts.get("leaktail", 0))
+                    data, plan = 500000, tail
+                if opts.get("wholeleak") == tag:
+                    # Q81's shape: 800000 of the cold try's data bytes are a
+                    # whole-object plan read, which a hot try served from a
+                    # cache reads none of.
+                    plan = tail + (800000 if k == 0 else 0)
+                    if k > 0:
+                        data, tail, plan = 200000, 0, 0
+                line = {"tag": "Q%d" % q, "s3GetRequests": 10 if q in joins else 2000,
+                        "s3GetWireBytes": data + resolve + tail, "resolveS3GetWireBytes": resolve,
+                        "planTailSectionWireBytes": tail, "planS3GetWireBytes": plan,
+                        "segmentsPruned": 0}
+                if opts.get("notail") == tag:
+                    line["s3GetWireBytes"] -= tail
+                    del line["planTailSectionWireBytes"]
+                stats.append(line)
     json.dump({"system": "Ravel", "dataset": "otel_logs_1b", "load_time": 6000,
                "data_size": 50000000000, "result": result, "query_tags": tags},
               open(os.path.join(out, "round-%d.json" % r), "w"))
@@ -476,6 +510,44 @@ judge_case "judge ignores LIMIT inside a string literal" 1 '^MISS +hot_cache_lea
 # Catches: every LIMIT left out, ordered or not. An ORDER BY fixes the rows,
 # so a drop in bytes there is still a leak.
 judge_case "judge still flags a leak on a LIMIT with ORDER BY" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 ordered=Q07
+# ADR-5087 decision 4. Catches: a leak check that counts plan tail-section
+# bytes as data. Every hot try here reads equal data bytes and no tail-section
+# bytes, 300000 below its cold try's, which that check flags on every
+# statement.
+judge_case "judge passes a hot try with zero tail-section bytes and equal data bytes" 0 '^PASS +hot_cache_leaks +0 '
+# Catches: the whole plan phase exempted (Q81's whole-object plan read is
+# data), and a check that flags every statement's tail drop.
+judge_case "judge flags a hot try whose whole-object and tail plan bytes both dropped" 1 '^MISS +hot_cache_leaks +6 ' wholeleak=Q07
+judge_case "judge names the whole-object leak by its data bytes" 1 '^LEAK +round 1 Q07 try 2: 200000 data bytes .*cold try read 1000000 ' wholeleak=Q07
+judge_case "judge reports hot over cold tail-section bytes as 0" 0 '^PASS +hot_tail_section_ratio +0\.0000 +\[0, 0\.0500\]  ADR-5087 decision 4, predicted$'
+# Catches: a run whose hot tries were not served their tails from a cache
+# passing, which is what a figure judged against no band would do.
+judge_case "judge fails hot tail-section bytes at 10% of cold" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' hottail=0.1
+# Catches: a cold sum of 0 reported as a ratio of 0, which the band passes.
+# Catches: tail-section bytes subtracted from the cold try only. The leaking
+# try 3 reads 500000 data bytes plus 500000 tail-section bytes, so a check
+# that leaves its tail bytes in sees 1000000 against the cold try's 1000000.
+judge_case "judge subtracts a hot try's own tail-section bytes before the leak check" 1 '^LEAK +round 1 Q07 try 3: 500000 data bytes ' leak=Q07 leaktail=500000
+judge_case "judge counts the leak whose hot try reads tail-section bytes" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 leaktail=500000
+# Catches: the ratio taking the smaller hot try's tail-section bytes, or one
+# fixed try's. Tries 2 and 3 read 30000 and 0 (then 0 and 30000); the larger,
+# 10% of the cold try's 300000, fails the band either way round.
+judge_case "judge takes the larger hot try's tail-section bytes when try 2 is larger" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' tail2=30000 tail3=0
+judge_case "judge takes the larger hot try's tail-section bytes when try 3 is larger" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' tail2=0 tail3=30000
+# Catches: the ratio summed over every statement. Q85 is outside the common
+# set and reads 100 times its cold tail-section bytes on each hot try.
+judge_case "judge sums the tail-section ratio over the common set only" 0 '^PASS +hot_tail_section_ratio +0\.0000 ' bigtail=Q85
+# Catches: a ratio rounded before the band check. 15000 of 300000 is exactly
+# the band's 0.05; 15013 is 0.050043, which rounds to 0.0500 and must still
+# fail.
+judge_case "judge passes hot tail-section bytes at exactly 5% of cold" 0 '^PASS +hot_tail_section_ratio +0\.0500 ' hottailbytes=15000
+judge_case "judge fails hot tail-section bytes just above 5% of cold, though it prints 0.0500" 1 '^MISS +hot_tail_section_ratio +0\.0500 ' hottailbytes=15013
+judge_case "judge fails a 0 cold tail-section sum as not computable" 1 '^ERROR +hot_tail_section_ratio not computable' coldtail0=1
+judge_case "judge reports the not-computable ratio as missing, not 0" 1 '^MISSING hot_tail_section_ratio' coldtail0=1
+# Catches: a stats line with no tail-section key refused as unreadable, or
+# left out of the leak check; it counts 0 tail-section bytes.
+judge_case "judge leak-checks a stats line with no tail-section key as 0 tail bytes" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 notail=Q07
+judge_case "judge reads a stats line with no tail-section key without an error" 0 '^PASS +hot_cache_leaks +0 ' notail=Q07
 # Catches: an answered common-set statement with no S3 figures left out of the
 # GET sum silently, or timed-out statements (which write no stats line)
 # counted as missing.
@@ -509,6 +581,37 @@ if [ "$code" = 1 ] && grep -qE '^MISS +answered.round1 +56 ' "$TMP/smoketo.out" 
   pass "judge on otel_logs_1m fails a run whose statements time out"
 else
   fail "smoke timeouts" "exit $code; $(grep -E 'answered|timeouts' "$TMP/smoketo.out")"
+fi
+# Catches: a not-computable tail-section ratio failing only where a band
+# judges it.
+python3 "$TMP/mkfix.py" "$TMP/smoketail" rows=1000000 notimeouts=1 coldtail0=1
+code=0
+python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smoketail" >"$TMP/smoketail.out" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qE '^ERROR +hot_tail_section_ratio not computable' "$TMP/smoketail.out"; then
+  pass "judge on otel_logs_1m fails a not-computable tail-section ratio"
+else
+  fail "smoke tail ratio" "exit $code; $(grep -E 'tail|judge:' "$TMP/smoketail.out")"
+fi
+# Catches: hot_over_cold rounded before the band check. The fixture's figure
+# is 0.94469906, printed as 0.9447; a band whose min is 0.9447 must fail it.
+sed '/^\[band.otel_logs_1b.hot_over_cold\]/,/^min/s/^min = .*/min = 0.9447/' "$KIT_SRC/prereg.toml" >"$TMP/hoc.toml"
+python3 "$TMP/mkfix.py" "$TMP/hocfix"
+code=0
+python3 "$KIT_SRC/judge" --prereg "$TMP/hoc.toml" --run-toml "$JUDGE_TOML" --out "$TMP/hocfix" >"$TMP/hoc.out" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qE '^MISS +hot_over_cold +0\.9447 +\[0\.9447, ' "$TMP/hoc.out"; then
+  pass "judge fails hot over cold at 0.94469906 against a band min of 0.9447, though it prints 0.9447"
+else
+  fail "hot over cold unrounded" "exit $code; $(grep -E 'hot_over_cold|judge:' "$TMP/hoc.out")"
+fi
+# Catches: a hot_tail_section_ratio band looser than ADR-5087's 5% accepted.
+sed '/^\[band.otel_logs_1b.hot_tail_section_ratio\]/,/^max/s/^max = .*/max = 0.1/' "$KIT_SRC/prereg.toml" >"$TMP/loose.toml"
+python3 "$TMP/mkfix.py" "$TMP/loosefix"
+code=0
+python3 "$KIT_SRC/judge" --prereg "$TMP/loose.toml" --run-toml "$JUDGE_TOML" --out "$TMP/loosefix" >"$TMP/loose.out" 2>&1 || code=$?
+if [ "$code" = 2 ] && grep -q 'hot_tail_section_ratio\] max 0.1 exceeds \[meta\] tail_cache_ratio 0.05' "$TMP/loose.out"; then
+  pass "judge refuses a hot_tail_section_ratio band above tail_cache_ratio"
+else
+  fail "loose tail band" "exit $code; $(cat "$TMP/loose.out")"
 fi
 
 # --- fetch.sh --------------------------------------------------------------

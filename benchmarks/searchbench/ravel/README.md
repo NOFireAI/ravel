@@ -164,6 +164,10 @@ A `stats.jsonl` line carries these fields:
   sum above also includes. Those are the catalog's commit-record reads, which a
   cold try after a restart pays and a hot try is served from the catalog
   cache, so a cache-leak check subtracts them.
+- `planTailSectionWireBytes`: the `plan` phase's `tailSectionWireBytes`, or
+  0 where the response has none. The sum above also includes these bytes.
+  The kit's judge leaves them out of the leak check and compares the hot and
+  cold sums of them (ADR-5087 decision 4).
 - `segmentsPruned`, summed over `stats.signals[]`, or null where the
   response has none.
 
