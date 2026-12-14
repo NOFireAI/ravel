@@ -1265,6 +1265,51 @@ fn store_probe_stalled_rule_is_one_unguarded_staleness_comparison() {
     );
 }
 
+/// The maintain loop memoizes an `AllInputsLate` bucket, so after the first
+/// pass it counts the bucket once per `--maintain-interior-reverify`, on the
+/// next pass after the interval, which starts at most one default
+/// `--maintain-interval-secs` plus 10% jitter after the pass before it ends.
+/// The rule's window covers that gap with margin, and its `for:` is no longer
+/// than one default pass interval.
+#[test]
+fn all_inputs_late_rule_window_spans_the_reverify_cadence() {
+    use clap::Parser;
+
+    let groups = shipped_rule_groups();
+    let rules: Vec<_> = groups
+        .iter()
+        .flat_map(|group| group.rules.iter())
+        .filter(|rule| rule.name == "RavelMaintainAllInputsLateBuckets")
+        .collect();
+    assert_eq!(
+        rules.len(),
+        1,
+        "exactly one RavelMaintainAllInputsLateBuckets"
+    );
+    assert_eq!(
+        rules[0].expr,
+        "increase(ravel_maintain_all_inputs_late_buckets_total[6h15m]) > 0"
+    );
+    assert_eq!(rules[0].fires_after.as_deref(), Some("5m"));
+
+    const WINDOW_SECS: i64 = 6 * 3600 + 15 * 60;
+    const FOR_SECS: u64 = 5 * 60;
+    let cli = ravel_server::Cli::try_parse_from(["ravel-server"]).expect("default flags parse");
+    let interval_secs = cli.maintain_interval_secs;
+    let jittered_secs = i64::try_from(interval_secs + interval_secs / 10).expect("interval");
+    let reverify_secs = ravel_maintain::config::DEFAULT_INTERIOR_REVERIFY_NS / 1_000_000_000;
+    assert_eq!(
+        (reverify_secs, interval_secs),
+        (6 * 3600, 300),
+        "the defaults"
+    );
+    assert!(
+        WINDOW_SECS > reverify_secs + jittered_secs,
+        "the window must hold the next count after a re-verify interval"
+    );
+    assert!(FOR_SECS <= interval_secs, "for: within one pass");
+}
+
 /// The shipped dashboard is held to the same standard as the shipped rule
 /// file: a panel whose target selects a family Ravel does not render draws a
 /// flat empty graph, and an operator reading it during an incident concludes

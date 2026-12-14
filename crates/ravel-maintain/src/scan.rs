@@ -864,7 +864,9 @@ pub enum TerminalState {
     Compacted,
     /// Sealed, below `min_compaction_inputs`, retention left it live: a sealed
     /// bucket's input set is frozen, so it can never reach the threshold and
-    /// will never compact; only a later retention expiry can change it.
+    /// will never compact; only a later retention expiry can change it. Also
+    /// the state of a [`CompactionOutcome::AllInputsLate`] bucket, which has
+    /// no on-time input to compact.
     BelowThreshold,
     /// Tombstoned and physically swept empty ("tombstone-swept-empty"): the
     /// bucket holds nothing further to do. (It normally also vanishes from the
@@ -2065,11 +2067,13 @@ fn classify_terminal(
                 Some(CompactionOutcome::BelowMinInputs { .. }) => {
                     Some(TerminalState::BelowThreshold)
                 }
-                // Every commit record is late (ADR-5060 decision 5.1): kept
-                // off the memo so every pass re-plans it, reports it once and
-                // counts it, which keeps the alert on it firing. The cost is
-                // listing the bucket on every pass.
-                Some(CompactionOutcome::AllInputsLate { .. }) => None,
+                // Every commit record is late (ADR-5060 decision 5.1): a sealed
+                // bucket with no on-time input, memoized like one below the
+                // threshold so it is re-planned, and counted again, at the
+                // interior re-verify cadence rather than on every pass.
+                Some(CompactionOutcome::AllInputsLate { .. }) => {
+                    Some(TerminalState::BelowThreshold)
+                }
                 // Just compacted this tick: re-verify next tick to reach the stable
                 // AlreadyCompacted state before memoizing it.
                 Some(CompactionOutcome::Compacted { .. }) => None,
@@ -2441,8 +2445,15 @@ pub async fn scan_and_maintain_with_memo(
                 memo.mark_terminal(key, state, now);
                 // Carry this evaluation's below-threshold population on the
                 // entry so the ticks that skip the bucket can still add it.
-                if let Some(CompactionOutcome::BelowMinInputs { count }) = ran {
-                    memo.set_l0_records_pending(&key, count);
+                match ran {
+                    Some(CompactionOutcome::BelowMinInputs { count }) => {
+                        memo.set_l0_records_pending(&key, count);
+                    }
+                    // The pass counts no pending record for it either.
+                    Some(CompactionOutcome::AllInputsLate { .. }) => {
+                        memo.set_l0_records_pending(&key, 0);
+                    }
+                    _ => {}
                 }
             }
             None => memo.forget(&key),
