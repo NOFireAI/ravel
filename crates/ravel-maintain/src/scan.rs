@@ -306,8 +306,7 @@ pub struct MaintainReport {
     /// `count`), summed over every such bucket, less any bucket whose every
     /// listed commit record is late (ADR-4561): those are fenced, not waiting
     /// on a flush, and count 0 as an `AllInputsLate` bucket does. These
-    /// records sit live and
-    /// unswept until either a later flush pushes their bucket over the
+    /// records sit live and unswept until either a later flush pushes their bucket over the
     /// threshold or retention expires the bucket outright; this is the only
     /// L0-record count compaction exposes without an extra listing, so it is
     /// the figure `ravel_maintain_l0_records_pending` renders (issue #1729).
