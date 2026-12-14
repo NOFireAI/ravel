@@ -5668,12 +5668,21 @@ fn rlog_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         .validate_extents(blocks_desc.len)
         .map_err(|err| anyhow::anyhow!("failed to validate page directory: {err}"))?;
     let page_dir_blocks = page_dir.block_count();
+    if page_dir_blocks != skip.l0.len() as u64 {
+        anyhow::bail!(
+            "page directory covers {page_dir_blocks} blocks but skip index has {}",
+            skip.l0.len()
+        );
+    }
     if page_dir_blocks != footer.block_count {
         anyhow::bail!(
             "page directory covers {page_dir_blocks} blocks but footer counts {}",
             footer.block_count
         );
     }
+    page_dir
+        .validate_dict_columns(&field_dir)
+        .map_err(|err| anyhow::anyhow!("failed to validate page directory: {err}"))?;
     let max_group_blocks = page_dir
         .groups
         .iter()
