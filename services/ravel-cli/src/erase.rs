@@ -1078,9 +1078,9 @@ pub struct RequestCheck {
     pub requested_unix_ns: Option<i64>,
     pub completed_unix_ns: Option<i64>,
     pub deferral_cause: Option<String>,
-    /// Buckets the completion's dropped counts name. Zero makes the served-set
-    /// and HEAD checks unknown: nothing then says where the request's
-    /// rewrites are.
+    /// Buckets the completion's dropped counts name. Zero makes the HEAD
+    /// check unknown, and the served-set check when it serves any object:
+    /// nothing then says where the request's rewrites are.
     pub completion_buckets: usize,
     /// The request's event window, when the `.dreq` is present and has one.
     pub window_start_ns: Option<i64>,
