@@ -1915,10 +1915,10 @@ enum EraseCommand {
     ///
     /// The request's rewrites are found only in the buckets the completion
     /// names. Completions written by the current server name no bucket, so
-    /// on them the HEAD check is unknown, the served-set check is unknown
-    /// when it serves any object, and the run is never verified, until the
-    /// server records the buckets. The report gives the number of buckets
-    /// the completion names.
+    /// on them the HEAD check, and the served-set check when it serves any
+    /// object, carry an unknown finding and the run is never verified, until
+    /// the server records the buckets. The report gives the number of
+    /// buckets the completion names.
     ///
     /// Verified means the served set and HEAD agree with the completion. It
     /// does not mean the bucket is clean: superseded inputs stay until the
