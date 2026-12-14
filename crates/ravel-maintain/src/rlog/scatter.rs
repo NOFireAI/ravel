@@ -770,6 +770,7 @@ struct SpillRead {
     fetch_wait_ns: u64,
     read_ahead_inputs_max: usize,
     read_ahead_bytes_peak: u64,
+    carry_inputs: usize,
 }
 
 /// What one route run inside its scratch unit ended with: the parts, the
@@ -918,6 +919,7 @@ pub(super) async fn scatter_merge(
                 spill_fetch_wait_ns = spill_read.fetch_wait_ns,
                 read_ahead_inputs_max = spill_read.read_ahead_inputs_max,
                 read_ahead_bytes_peak = spill_read.read_ahead_bytes_peak,
+                spill_carry_inputs = spill_read.carry_inputs,
                 read_ns = stats.read_ns,
                 order_ns = stats.order_ns,
                 append_ns = stats.append_ns,
@@ -1013,6 +1015,7 @@ async fn run_in_unit(
         fetch_wait_ns: spilled.fetch_wait_ns,
         read_ahead_inputs_max: spilled.read_ahead_inputs_max,
         read_ahead_bytes_peak: spilled.read_ahead_bytes_peak,
+        carry_inputs: spilled.carry_inputs,
     };
     let readers: Arc<[ExtentReader]> = spilled.readers.into();
     let checked = crate::compact::check_run_deadline(config, DeadlineAbandonReason::BetweenLevels)
