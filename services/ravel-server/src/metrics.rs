@@ -6378,6 +6378,10 @@ pub struct MaintenanceSafetySnapshot {
     /// [`ravel_maintain::store_clock_unobserved_total`] for every maintained
     /// signal, in [`crate::maintain::MAINTAINED_SIGNALS`] order (ADR-4561 R3).
     pub store_clock_unobserved: Vec<(Signal, u64)>,
+    /// [`ravel_maintain::all_inputs_late_buckets_total`] for every maintained
+    /// signal, in [`crate::maintain::MAINTAINED_SIGNALS`] order (ADR-5060
+    /// decision 5.1).
+    pub all_inputs_late_buckets: Vec<(Signal, u64)>,
     /// [`ravel_maintain::retention::held_out_of_window_objects_total`], read at
     /// scrape time. Not signal-scoped: ravel-maintain keeps one total.
     pub retention_held_out_of_window_objects: u64,
@@ -6462,6 +6466,15 @@ impl MaintenanceSafetySnapshot {
             store_clock_unobserved: crate::maintain::MAINTAINED_SIGNALS
                 .iter()
                 .map(|&signal| (signal, ravel_maintain::store_clock_unobserved_total(signal)))
+                .collect(),
+            all_inputs_late_buckets: crate::maintain::MAINTAINED_SIGNALS
+                .iter()
+                .map(|&signal| {
+                    (
+                        signal,
+                        ravel_maintain::all_inputs_late_buckets_total(signal),
+                    )
+                })
                 .collect(),
             retention_held_out_of_window_objects:
                 ravel_maintain::retention::held_out_of_window_objects_total(),
@@ -6920,14 +6933,37 @@ fn render_maintain_safety_family(
          the seal margin), by signal, counted once per plan that left each one out, since \
          process start (ADR-4561). A record left out is still served, and the sweep keeps \
          it: it is never swept for being late, so a record that stays in its bucket is \
-         counted again by every pass that plans the bucket. A warn log line names its key. Nonzero means a writer's commit PUT \
-         reached the store after the seal margin: check writer flush times and clock skew.",
+         counted again by every pass that plans the bucket. Each plan that leaves records \
+         out logs one warn line for the bucket with their count; a debug line names each key. \
+         Nonzero means a writer's commit PUT reached the store after the seal margin: check \
+         writer flush times and clock skew.",
         "counter",
     );
     for &(signal, value) in &snapshot.late_commit_records {
         write_sample(
             out,
             "ravel_maintain_late_commit_records_total",
+            &[Label::Mode(mode), Label::Signal(signal)],
+            value,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_all_inputs_late_buckets_total",
+        "Buckets a maintenance pass did not compact because every commit record in them is \
+         stamped at or after the bucket's late-commit cutoff (outcome AllInputsLate), by \
+         signal, counted once per pass that finds each bucket, since process start (ADR-4561, \
+         ADR-5060 decision 5.1). The fence is working as designed and the records are still \
+         served. A store copied or restored by a path that re-stamps objects, or a writer \
+         clock far behind the store's, leaves such buckets; see the maintenance guide before \
+         switching the fence off.",
+        "counter",
+    );
+    for &(signal, value) in &snapshot.all_inputs_late_buckets {
+        write_sample(
+            out,
+            "ravel_maintain_all_inputs_late_buckets_total",
             &[Label::Mode(mode), Label::Signal(signal)],
             value,
         );
@@ -17268,6 +17304,7 @@ mod tests {
             erasure_unwritable_objects: Vec::new(),
             late_commit_records: vec![(Signal::Metrics, 37)],
             store_clock_unobserved: vec![(Signal::Logs, 38)],
+            all_inputs_late_buckets: vec![(Signal::Spans, 39)],
             retention_held_out_of_window_objects: 15,
             retention_held_by_lease_buckets: 16,
             retention_unaddressable_held_buckets: 36,
@@ -17444,6 +17481,12 @@ mod tests {
                 "ravel_maintain_store_clock_unobserved_total{mode=\"maintain\",signal=\"logs\"} 38\n"
             ),
             "missing store_clock_unobserved sample:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "ravel_maintain_all_inputs_late_buckets_total{mode=\"maintain\",signal=\"spans\"} 39\n"
+            ),
+            "missing all_inputs_late_buckets sample:\n{body}"
         );
         assert!(
             body.contains(
@@ -19185,6 +19228,7 @@ mod tests {
             )],
             late_commit_records: vec![(Signal::Logs, 1)],
             store_clock_unobserved: vec![(Signal::Logs, 1)],
+            all_inputs_late_buckets: vec![(Signal::Logs, 1)],
             retention_held_out_of_window_objects: 1,
             retention_held_by_lease_buckets: 1,
             retention_unaddressable_held_buckets: 1,
@@ -19303,6 +19347,7 @@ mod tests {
                 || line.starts_with("ravel_maintain_catalog_objects_held_by_legal_hold")
                 || line.starts_with("ravel_maintain_late_commit_records_total")
                 || line.starts_with("ravel_maintain_store_clock_unobserved_total")
+                || line.starts_with("ravel_maintain_all_inputs_late_buckets_total")
             {
                 vec!["mode", "signal"]
             } else if line.starts_with("ravel_maintain_superseded_inputs_held_total")
@@ -19584,7 +19629,8 @@ mod tests {
         }
     }
 
-    /// The two late-commit fence families (ADR-4561 R3, R8) each render one
+    /// The three late-commit fence families (ADR-4561 R3, R8, ADR-5060
+    /// decision 5.1) each render one
     /// sample per maintained signal carrying exactly `mode` and `signal`, with
     /// the snapshot's own count, from zero. The values read from the process
     /// are not pinned here: the fence tests move the same counters.
@@ -19602,12 +19648,21 @@ mod tests {
             signals(&from_process.store_clock_unobserved),
             crate::maintain::MAINTAINED_SIGNALS.to_vec()
         );
+        assert_eq!(
+            signals(&from_process.all_inputs_late_buckets),
+            crate::maintain::MAINTAINED_SIGNALS.to_vec()
+        );
         let snapshot = MaintenanceSafetySnapshot {
             late_commit_records: vec![(Signal::Metrics, 0), (Signal::Logs, 4), (Signal::Spans, 0)],
             store_clock_unobserved: vec![
                 (Signal::Metrics, 7),
                 (Signal::Logs, 0),
                 (Signal::Spans, 1),
+            ],
+            all_inputs_late_buckets: vec![
+                (Signal::Metrics, 0),
+                (Signal::Logs, 3),
+                (Signal::Spans, 0),
             ],
             ..from_process.clone()
         };
@@ -19621,6 +19676,10 @@ mod tests {
             (
                 "ravel_maintain_store_clock_unobserved_total",
                 [("metrics", 7), ("logs", 0), ("spans", 1)],
+            ),
+            (
+                "ravel_maintain_all_inputs_late_buckets_total",
+                [("metrics", 0), ("logs", 3), ("spans", 0)],
             ),
         ] {
             assert_eq!(

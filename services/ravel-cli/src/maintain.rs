@@ -937,6 +937,12 @@ async fn compact_bucket_report(
             out,
             "outcome: BelowMinInputs (only {count} L0 record(s); nothing to do)"
         )?,
+        CompactionOutcome::AllInputsLate { count } => writeln!(
+            out,
+            "outcome: AllInputsLate (all {count} commit record(s) are stamped at or after \
+             the bucket's late-commit cutoff; the bucket does not compact while the fence \
+             is on)"
+        )?,
         CompactionOutcome::HeldOutOfWindow {
             version,
             section: None,
@@ -1085,7 +1091,9 @@ pub struct CompactTenantReport {
     /// Buckets reached that are not yet sealed. Hours ascend, so the walk stops
     /// at the first one in each shard; this is therefore at most one per shard.
     pub not_sealed: usize,
-    /// Buckets below `min_compaction_inputs` L0 records.
+    /// Buckets below `min_compaction_inputs` L0 records, counting a bucket
+    /// whose every commit record is late (its per-bucket line says
+    /// `outcome=AllInputsLate`), as it was counted before that outcome.
     pub below_min: usize,
     /// Buckets carrying a retention tombstone.
     pub tombstoned: usize,
@@ -1807,6 +1815,13 @@ fn emit_bucket_outcome(
             writeln!(
                 out,
                 "shard={shard} hour={hour} outcome=BelowMinInputs l0_records={count}"
+            )?;
+        }
+        Ok(CompactionOutcome::AllInputsLate { count }) => {
+            report.below_min += 1;
+            writeln!(
+                out,
+                "shard={shard} hour={hour} outcome=AllInputsLate late_commit_records={count}"
             )?;
         }
         Ok(CompactionOutcome::Compacted { parts, publish }) => {
