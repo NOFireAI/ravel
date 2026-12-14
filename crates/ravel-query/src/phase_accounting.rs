@@ -52,6 +52,7 @@ use ravel_object_store::get_latency::GetPhase;
 use ravel_types::accounting::{AccessIntent, QueryAccounting, QueryAccountingSnapshot};
 
 use crate::fetcher::DictionaryProbeGates;
+use crate::refetch::{RefetchCounts, RefetchScope, RefetchTracker};
 use crate::timings::QueryTimings;
 
 /// The phases a query's object-store cost is split across (issue #796). See
@@ -425,6 +426,10 @@ pub struct PhaseAccounting {
     /// The plan phase's wire bytes split by what they read (issue #5064),
     /// shared by every clone.
     plan_wire: Arc<PlanWireCounter>,
+    /// The bytes and GETs this handle's statement fetched more than once for
+    /// one object (issue #5093), shared by every clone. Fed only by a fetcher
+    /// given a [`RefetchScope`] from [`Self::refetch_scope`].
+    refetch: Arc<RefetchTracker>,
 }
 
 impl PhaseAccounting {
@@ -468,6 +473,7 @@ impl PhaseAccounting {
             dictionary_probe: Arc::default(),
             timings: None,
             plan_wire: Arc::default(),
+            refetch: Arc::default(),
         }
     }
 
@@ -488,6 +494,15 @@ impl PhaseAccounting {
     /// describes bytes that handle already counts.
     pub fn add_plan_wire(&self, split: &PlanWireSplit) {
         self.plan_wire.add(split);
+    }
+
+    /// A scope that reports a fetcher's GETs to this handle's re-fetch
+    /// tracker (issue #5093) as issued for `partition`. Hand it to
+    /// [`crate::LogSegmentFetcher::with_refetch_scope`] on the fetcher clone
+    /// that partition reads through.
+    #[must_use]
+    pub fn refetch_scope(&self, partition: Option<usize>) -> RefetchScope {
+        RefetchScope::new(Arc::clone(&self.refetch), partition)
     }
 
     /// This attempt's decoded-column cache counters.
@@ -587,6 +602,7 @@ impl PhaseAccounting {
             key_index: self.key_index.snapshot(),
             fetch: self.fetch.snapshot(),
             plan_wire: self.plan_wire.snapshot(),
+            refetch: self.refetch.snapshot(),
         }
     }
 
@@ -626,6 +642,10 @@ pub struct PhaseAccountingSnapshot {
     /// #5064). Not part of [`pooled`](Self::pooled): it splits bytes
     /// [`Self::plan`] already counts.
     pub plan_wire: PlanWireSplit,
+    /// The bytes and GETs the statement fetched more than once for one object
+    /// (issue #5093). Not part of [`pooled`](Self::pooled): every re-fetched
+    /// byte is already in the GET bytes of the phase that issued it.
+    pub refetch: RefetchCounts,
 }
 
 impl PhaseAccountingSnapshot {

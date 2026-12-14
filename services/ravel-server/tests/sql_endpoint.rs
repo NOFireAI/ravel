@@ -3734,8 +3734,10 @@ async fn stats_signals_is_rendered_in_the_json_response() {
 
     for (index, total) in phases.iter().enumerate() {
         let fields = total.as_object().expect("a phase entry");
-        // The plan entry also carries the six PlanWireSplit figures.
-        let expected = if total["phase"] == "plan" { 18 } else { 12 };
+        // The phase name and thirteen figures, the two re-fetch figures
+        // among them; the plan entry also carries the six PlanWireSplit
+        // figures.
+        let expected = if total["phase"] == "plan" { 20 } else { 14 };
         assert_eq!(
             fields.len(),
             expected,
@@ -3769,6 +3771,40 @@ async fn stats_signals_is_rendered_in_the_json_response() {
             .all(|entry| entry["phases"][0]["s3ListRequests"].as_u64() > Some(0)),
         "each table lists its own commits during resolve: {value}"
     );
+
+    // Issue #5093: the statement-level re-fetch split reaches the response,
+    // with exactly its five figures, and its cause bytes sum to the phases'
+    // `refetchWireBytes`.
+    let refetch = value["stats"]["refetch"]
+        .as_object()
+        .expect("stats.refetch is an object");
+    let keys: std::collections::BTreeSet<&str> = refetch.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "otherPhaseWireBytes",
+            "otherPartitionWireBytes",
+            "samePartitionWireBytes",
+            "unattributedGetRequests",
+            "unattributedWireBytes",
+        ]
+        .into(),
+        "{value}"
+    );
+    let by_cause: u64 = [
+        "otherPhaseWireBytes",
+        "otherPartitionWireBytes",
+        "samePartitionWireBytes",
+    ]
+    .iter()
+    .map(|key| refetch[*key].as_u64().expect("a figure"))
+    .sum();
+    let by_phase: u64 = phases
+        .iter()
+        .map(|p| p["refetchWireBytes"].as_u64().expect("a figure"))
+        .sum();
+    assert_eq!(by_cause, by_phase, "{value}");
+    assert_eq!(refetch["unattributedGetRequests"], 0, "{value}");
 }
 
 /// `min_commit_token` qualified by table over HTTP (ADR-2904 decision 3, issue

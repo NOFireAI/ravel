@@ -21,6 +21,7 @@ mod phase_accounting;
 mod query_admission;
 #[cfg(test)]
 pub(crate) mod read_gate_test_support;
+mod refetch;
 mod request_budgets;
 mod reserved_bytes;
 mod segment_admission;
@@ -81,6 +82,10 @@ pub use phase_accounting::{
 pub use query_admission::{
     QueryAdmissionController, QueryConcurrencyLimit, QueryPermit, QueryRejected,
     query_admission_snapshot_key, reconcile_query_admission_once,
+};
+pub use refetch::{
+    REFETCH_MAX_INTERVALS, REFETCH_MAX_INTERVALS_PER_OBJECT, RefetchCause, RefetchCounts,
+    RefetchScope, RefetchTracker,
 };
 pub use request_budgets::{EffectiveBudgets, RequestBudgets};
 pub use segment_admission::{
