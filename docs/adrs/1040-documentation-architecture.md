@@ -221,6 +221,10 @@ standard library, matching the checkers already in `scripts/`. It checks:
 10. Every cargo feature named in the support matrix exists in the
     workspace, and the matrix states whether the published image builds
     it. This is the check that would have caught the Flight SQL row.
+11. Every metric family rendered in `services/ravel-server/src/metrics.rs`
+    is documented in `docs/guides/observability.md`, and every metric
+    family named there renders in `metrics.rs` (normalizing histogram
+    `_bucket`, `_count`, and `_sum` suffixes).
 
 ADR-1658 adds a claims rule, run by `scripts/check-doc-claims.py` beside
 this gate.
