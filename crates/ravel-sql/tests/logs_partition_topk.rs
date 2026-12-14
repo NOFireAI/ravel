@@ -218,7 +218,7 @@ async fn other_topk_shapes_plan_as_before() {
                 "      ProjectionExec: expr=[SearchPhrase@1 as SearchPhrase, ts@0 as ts]",
                 "        LogsScanExec: partitions=4, content=0, prune=0, \
                  projection=[ts, SearchPhrase], row_filters=[empty_ne(SearchPhrase)], \
-                 topk_threshold=ts",
+                 topk_threshold=ts ASC",
             ],
         ),
         (
@@ -232,7 +232,7 @@ async fn other_topk_shapes_plan_as_before() {
                 "      ProjectionExec: expr=[SearchPhrase@1 as SearchPhrase, ts@0 as ts]",
                 "        LogsScanExec: partitions=4, content=0, prune=0, \
                  projection=[ts, SearchPhrase], row_filters=[empty_ne(SearchPhrase)], \
-                 topk_threshold=ts",
+                 topk_threshold=ts ASC",
             ],
         ),
         (
