@@ -1723,6 +1723,7 @@ impl LogSegmentFetcher {
                             "GetLimiter semaphore closed unexpectedly".to_string(),
                         ))
                     })?;
+                    accounting.record_s3_request(AccountedOp::Get);
                     self.store
                         .get(key, GetRange::Range(start, end))
                         .in_get_phase(phase.into())
@@ -1730,7 +1731,6 @@ impl LogSegmentFetcher {
                         .map_err(store_error)?
                 };
                 let len = got.data.len() as u64;
-                accounting.record_s3_request(AccountedOp::Get);
                 accounting.add_s3_bytes(AccountedOp::Get, len);
                 self.wire_bytes.record(phase, len);
                 note_get(
@@ -2219,6 +2219,7 @@ impl LogSegmentFetcher {
                                 "GetLimiter semaphore closed unexpectedly".to_string(),
                             ),
                         })?;
+                accounting.record_s3_request(AccountedOp::Get);
                 self.store
                     .get(key, GetRange::Full)
                     .in_get_phase(ReadPhases::SCAN.blocks.into())
@@ -2232,7 +2233,6 @@ impl LogSegmentFetcher {
             .await?;
             let total_size = got.total_size;
             let bytes = attach_reservation(got.data, reservation);
-            accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, bytes.len() as u64);
             // #913: a data read, so the whole object's wire bytes are the
             // scan phase's (`ReadPhases::SCAN.blocks`).
@@ -4226,6 +4226,7 @@ impl LogSegmentFetcher {
                                 "GetLimiter semaphore closed unexpectedly".to_string(),
                             ),
                         })?;
+                accounting.record_s3_request(AccountedOp::Get);
                 self.store
                     .get(key, GetRange::Full)
                     .in_get_phase(phase.into())
@@ -4237,7 +4238,6 @@ impl LogSegmentFetcher {
             }
             .instrument(fetch_span.clone())
             .await?;
-            accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
             note_get(
@@ -4267,12 +4267,12 @@ impl LogSegmentFetcher {
                             "GetLimiter semaphore closed unexpectedly".to_string(),
                         )
                     })?;
+                    accounting.record_s3_request(AccountedOp::Get);
                     let got = self
                         .store
                         .get(key, GetRange::Full)
                         .in_get_phase(phase.into())
                         .await?;
-                    accounting.record_s3_request(AccountedOp::Get);
                     accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                     self.wire_bytes.record(phase, got.data.len() as u64);
                     note_get(
@@ -6954,6 +6954,7 @@ impl BlockRangeFetcher {
                     "GetLimiter semaphore closed unexpectedly".to_string(),
                 ),
             })?;
+        accounting.record_s3_request(AccountedOp::Get);
         let got = self
             .store
             .get(key, range)
@@ -6963,7 +6964,6 @@ impl BlockRangeFetcher {
                 key: key.to_string(),
                 source,
             })?;
-        accounting.record_s3_request(AccountedOp::Get);
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         self.wire_bytes.record(phase, got.data.len() as u64);
         note_get(
