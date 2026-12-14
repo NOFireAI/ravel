@@ -306,13 +306,20 @@ pub(crate) fn record_postings(outcome: &ravel_sql::SqlOutcome) {
 
 /// The JSON `stats` object of a statement run through POST /api/v1/sql: its
 /// cost accounting and estimate, per-phase costs, per-signal-table costs, I/O
-/// shape, timings and pruning counters, plus the read cache's per-intent
+/// shape, timings and pruning counters, the report-only I/O budgets
+/// (`ioShape`, ADR-5060 decision 7), plus the read cache's per-intent
 /// counters (`cache`) when the server runs a fetcher cache.
 pub(crate) fn stats_json(
     outcome: &ravel_sql::SqlOutcome,
     audit_elapsed: Duration,
 ) -> serde_json::Value {
     let mut stats = build_stats_json(outcome, audit_elapsed, true);
+    if let serde_json::Value::Object(map) = &mut stats {
+        map.insert(
+            "ioShape".to_string(),
+            ravel_sql::stats_json::io_report_json(&outcome.io_report),
+        );
+    }
     if let (serde_json::Value::Object(map), Some(cache)) = (&mut stats, &outcome.stats.cache) {
         map.insert(
             "cache".to_string(),

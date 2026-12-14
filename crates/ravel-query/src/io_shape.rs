@@ -173,6 +173,16 @@
 //!   numerator of a cold-resolve fraction (records served from cache over
 //!   records the resolve touched), not a segment total.
 //!
+//! # Measured shape and report-only budgets (ADR-5060 decision 7)
+//!
+//! [`statement_io_shape`] builds a second, measured view from a statement's
+//! per-phase accounting over every attempt it ran: requests by kind, wire
+//! bytes, retried and fallback requests, dependency depth, serial LIST pages
+//! and service batches, per phase and in total ([`StatementIoShape`]).
+//! [`IoShapeReport`] compares the totals with [`IoBudgets`] and lists every
+//! budget passed. Nothing refuses or truncates a statement on it.
+//! docs/query-engine.md, "Report-only I/O budgets", defines each figure.
+//!
 //! # Tests
 //!
 //! Unit tests live in this module (`tests` submodule below) and exercise
@@ -181,6 +191,10 @@
 //! dependency on a live catalog or object store.
 
 use ravel_catalog::SegmentOrigin;
+use ravel_types::accounting::AccountedOp;
+
+use crate::config::{IoBudgetConfig, RequestLimit};
+use crate::phase_accounting::{PhaseAccountingSnapshot, QueryPhase};
 
 /// Coarse pre-execution classification of a query's expected access pattern,
 /// decided once, before any segment is opened.
@@ -467,6 +481,336 @@ impl IoShapeCounts {
     }
 }
 
+/// One phase's measured object-store I/O for the report-only budgets of
+/// ADR-5060 decision 7, rendered as an entry of `stats.ioShape.phases`.
+///
+/// Every request and byte figure covers every attempt the statement ran: a
+/// request a discarded attempt issued (a snapshot or spill retry) is counted
+/// in its phase's figures and again in `retried_*`. A plan read the
+/// whole-object fallback made is counted in the plan phase's figures and
+/// again in `fallback_*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseIoFigures {
+    /// GET requests, as the statement's accounting handles counted them.
+    pub get_requests: u64,
+    /// LIST requests, one per page.
+    pub list_requests: u64,
+    /// HEAD requests.
+    pub head_requests: u64,
+    /// GET response body bytes as transferred, range reads included.
+    pub wire_bytes: u64,
+    /// The requests of every discarded attempt, all kinds.
+    pub retried_requests: u64,
+    /// The GET wire bytes of every discarded attempt.
+    pub retried_wire_bytes: u64,
+    /// The plan's whole-object fallback GETs
+    /// ([`crate::PlanWireSplit::whole_object_gets`]); zero outside the plan.
+    pub fallback_requests: u64,
+    /// The plan's whole-object fallback wire bytes.
+    pub fallback_wire_bytes: u64,
+    /// Longest chain of dependent object-store stages in this phase. Resolve:
+    /// its LIST pages plus one stage for the GETs and HEADs the listing
+    /// names. Any other phase: one stage when it issued a request.
+    pub dependency_depth: u64,
+    /// LIST pages, counted as if every LIST of the phase ran one after
+    /// another: an upper bound on one listing's serial pages, exact when the
+    /// phase ran one listing.
+    pub serial_list_pages: u64,
+    /// Serial service rounds: each LIST page is one, and the phase's GETs and
+    /// HEADs take `ceil(count / permits)` more.
+    pub service_batches: u64,
+}
+
+impl PhaseIoFigures {
+    /// Every request the phase issued, all kinds.
+    pub fn requests(&self) -> u64 {
+        self.get_requests
+            .saturating_add(self.list_requests)
+            .saturating_add(self.head_requests)
+    }
+}
+
+/// The permit counts [`statement_io_shape`] divides by: the catalog's
+/// resolve-path concurrency for the resolve phase, and the statement's
+/// segment fetch concurrency for every other phase. Each is read as at least
+/// one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoShapePermits {
+    pub resolve: u64,
+    pub fetch: u64,
+}
+
+/// A statement's I/O shape per phase, in [`QueryPhase::ALL`] order, and its
+/// statement totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatementIoShape {
+    pub phases: [PhaseIoFigures; QueryPhase::ALL.len()],
+    /// Requests, bytes, retried, fallback and batch figures summed over the
+    /// phases; `dependency_depth` summed too, because a phase's stages wait
+    /// on the earlier phase's bytes; `serial_list_pages` the largest phase's.
+    pub totals: PhaseIoFigures,
+}
+
+/// Builds a [`StatementIoShape`] from the succeeding attempt's per-phase
+/// accounting and the sum of every discarded attempt's.
+pub fn statement_io_shape(
+    attempt: &PhaseAccountingSnapshot,
+    retried: &PhaseAccountingSnapshot,
+    permits: IoShapePermits,
+) -> StatementIoShape {
+    let mut shape = StatementIoShape::default();
+    for (slot, phase) in QueryPhase::ALL.iter().enumerate() {
+        let all = attempt.phase(*phase).saturating_add(retried.phase(*phase));
+        let discarded = retried.phase(*phase);
+        let gets = all.s3_requests(AccountedOp::Get);
+        let lists = all.s3_requests(AccountedOp::List);
+        let heads = all.s3_requests(AccountedOp::Head);
+        let point_requests = gets.saturating_add(heads);
+        let (fallback_requests, fallback_wire_bytes) = if *phase == QueryPhase::Plan {
+            let split = attempt.plan_wire.saturating_add(&retried.plan_wire);
+            (split.whole_object_gets, split.whole_object_bytes)
+        } else {
+            (0, 0)
+        };
+        let (dependency_depth, permits) = if *phase == QueryPhase::Resolve {
+            (
+                lists.saturating_add(u64::from(point_requests > 0)),
+                permits.resolve,
+            )
+        } else {
+            (
+                u64::from(point_requests.saturating_add(lists) > 0),
+                permits.fetch,
+            )
+        };
+        shape.phases[slot] = PhaseIoFigures {
+            get_requests: gets,
+            list_requests: lists,
+            head_requests: heads,
+            wire_bytes: all.s3_bytes(AccountedOp::Get),
+            retried_requests: discarded.total_s3_requests(),
+            retried_wire_bytes: discarded.s3_bytes(AccountedOp::Get),
+            fallback_requests,
+            fallback_wire_bytes,
+            dependency_depth,
+            serial_list_pages: lists,
+            service_batches: lists.saturating_add(point_requests.div_ceil(permits.max(1))),
+        };
+    }
+    let mut totals = PhaseIoFigures::default();
+    for figures in &shape.phases {
+        totals.get_requests = totals.get_requests.saturating_add(figures.get_requests);
+        totals.list_requests = totals.list_requests.saturating_add(figures.list_requests);
+        totals.head_requests = totals.head_requests.saturating_add(figures.head_requests);
+        totals.wire_bytes = totals.wire_bytes.saturating_add(figures.wire_bytes);
+        totals.retried_requests = totals
+            .retried_requests
+            .saturating_add(figures.retried_requests);
+        totals.retried_wire_bytes = totals
+            .retried_wire_bytes
+            .saturating_add(figures.retried_wire_bytes);
+        totals.fallback_requests = totals
+            .fallback_requests
+            .saturating_add(figures.fallback_requests);
+        totals.fallback_wire_bytes = totals
+            .fallback_wire_bytes
+            .saturating_add(figures.fallback_wire_bytes);
+        totals.dependency_depth = totals
+            .dependency_depth
+            .saturating_add(figures.dependency_depth);
+        totals.serial_list_pages = totals.serial_list_pages.max(figures.serial_list_pages);
+        totals.service_batches = totals
+            .service_batches
+            .saturating_add(figures.service_batches);
+    }
+    shape.totals = totals;
+    shape
+}
+
+/// Which request derivation is the smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TighterRequestBudget {
+    Cadence,
+    CommitRate,
+    Equal,
+}
+
+impl TighterRequestBudget {
+    /// The `stats.ioShape.budgets.requests.tighter` spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            TighterRequestBudget::Cadence => "cadence",
+            TighterRequestBudget::CommitRate => "commitRate",
+            TighterRequestBudget::Equal => "equal",
+        }
+    }
+}
+
+/// The two request budget derivations side by side (ADR-5060 decision 7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestBudgets {
+    /// The statement's configured per-query request budget, which the server
+    /// derives from the flush cadence (`derive_max_s3_requests_for`) unless
+    /// an operator sets it; `None` when it is unlimited.
+    pub cadence: Option<u64>,
+    /// The commit records the resolve took from the listing path.
+    pub commit_records: u64,
+    /// [`IoBudgetConfig::requests_per_commit`].
+    pub requests_per_commit: u64,
+    /// [`IoBudgetConfig::commit_rate_request_budget`] of `commit_records`.
+    pub commit_rate: u64,
+}
+
+impl RequestBudgets {
+    /// Which derivation is smaller; an unlimited cadence budget is never the
+    /// tighter one.
+    pub fn tighter(&self) -> TighterRequestBudget {
+        match self.cadence {
+            Some(cadence) if cadence < self.commit_rate => TighterRequestBudget::Cadence,
+            Some(cadence) if cadence == self.commit_rate => TighterRequestBudget::Equal,
+            _ => TighterRequestBudget::CommitRate,
+        }
+    }
+}
+
+/// Every budget a statement's I/O shape is compared with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoBudgets {
+    pub requests: RequestBudgets,
+    pub dependency_depth: Option<u64>,
+    pub serial_list_pages: Option<u64>,
+    pub service_batches: Option<u64>,
+    pub wire_bytes: Option<u64>,
+}
+
+impl IoBudgets {
+    /// The budgets for a statement whose resolve listed `commit_records`
+    /// commit records, under the configured per-query request budget.
+    pub fn derive(config: &IoBudgetConfig, cadence: RequestLimit, commit_records: u64) -> Self {
+        IoBudgets {
+            requests: RequestBudgets {
+                cadence: match cadence {
+                    RequestLimit::Bounded(max) => Some(max),
+                    RequestLimit::Unlimited => None,
+                },
+                commit_records,
+                requests_per_commit: config.requests_per_commit,
+                commit_rate: config.commit_rate_request_budget(commit_records),
+            },
+            dependency_depth: config.dependency_depth,
+            serial_list_pages: config.serial_list_pages,
+            service_batches: config.service_batches,
+            wire_bytes: config.wire_bytes,
+        }
+    }
+}
+
+/// A budget `wouldExceed` can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoBudget {
+    RequestsCadence,
+    RequestsCommitRate,
+    DependencyDepth,
+    SerialListPages,
+    ServiceBatches,
+    WireBytes,
+}
+
+impl IoBudget {
+    /// Every budget, in the order `wouldExceed` lists them.
+    pub const ALL: [IoBudget; 6] = [
+        IoBudget::RequestsCadence,
+        IoBudget::RequestsCommitRate,
+        IoBudget::DependencyDepth,
+        IoBudget::SerialListPages,
+        IoBudget::ServiceBatches,
+        IoBudget::WireBytes,
+    ];
+
+    /// The `wouldExceed[].budget` spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            IoBudget::RequestsCadence => "requestsCadence",
+            IoBudget::RequestsCommitRate => "requestsCommitRate",
+            IoBudget::DependencyDepth => "dependencyDepth",
+            IoBudget::SerialListPages => "serialListPages",
+            IoBudget::ServiceBatches => "serviceBatches",
+            IoBudget::WireBytes => "wireBytes",
+        }
+    }
+
+    /// The statement figure this budget bounds.
+    pub fn figure(self, totals: &PhaseIoFigures) -> u64 {
+        match self {
+            IoBudget::RequestsCadence | IoBudget::RequestsCommitRate => totals.requests(),
+            IoBudget::DependencyDepth => totals.dependency_depth,
+            IoBudget::SerialListPages => totals.serial_list_pages,
+            IoBudget::ServiceBatches => totals.service_batches,
+            IoBudget::WireBytes => totals.wire_bytes,
+        }
+    }
+
+    /// This budget's limit, `None` when it has no value.
+    pub fn limit(self, budgets: &IoBudgets) -> Option<u64> {
+        match self {
+            IoBudget::RequestsCadence => budgets.requests.cadence,
+            IoBudget::RequestsCommitRate => Some(budgets.requests.commit_rate),
+            IoBudget::DependencyDepth => budgets.dependency_depth,
+            IoBudget::SerialListPages => budgets.serial_list_pages,
+            IoBudget::ServiceBatches => budgets.service_batches,
+            IoBudget::WireBytes => budgets.wire_bytes,
+        }
+    }
+}
+
+/// One budget the statement went past, and by how much.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetExcess {
+    pub budget: IoBudget,
+    pub figure: u64,
+    pub limit: u64,
+    /// `figure - limit`, at least 1.
+    pub excess: u64,
+}
+
+/// A statement's I/O shape, its budgets and every budget it went past. Report
+/// only: nothing refuses or truncates a statement on it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IoShapeReport {
+    pub shape: StatementIoShape,
+    pub budgets: IoBudgets,
+    pub would_exceed: Vec<BudgetExcess>,
+}
+
+impl IoShapeReport {
+    pub fn new(shape: StatementIoShape, budgets: IoBudgets) -> Self {
+        let would_exceed = would_exceed(&shape.totals, &budgets);
+        IoShapeReport {
+            shape,
+            budgets,
+            would_exceed,
+        }
+    }
+}
+
+/// Every budget with a value whose figure is strictly greater than it, in
+/// [`IoBudget::ALL`] order. A figure equal to its budget is within it.
+pub fn would_exceed(totals: &PhaseIoFigures, budgets: &IoBudgets) -> Vec<BudgetExcess> {
+    IoBudget::ALL
+        .iter()
+        .filter_map(|budget| {
+            let limit = budget.limit(budgets)?;
+            let figure = budget.figure(totals);
+            (figure > limit).then(|| BudgetExcess {
+                budget: *budget,
+                figure,
+                limit,
+                excess: figure.saturating_sub(limit),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +1070,237 @@ mod tests {
             merge_plan_class(PlanClass::MetadataOnly, PlanClass::MetadataOnly),
             PlanClass::MetadataOnly
         );
+    }
+
+    /// Budgets whose commit-rate request budget is `commit_rate` (one commit
+    /// record at `commit_rate` requests, no headroom, no overhead) and whose
+    /// other budgets are the given values.
+    fn budgets(cadence: RequestLimit, commit_rate: u64, other: Option<u64>) -> IoBudgets {
+        let config = IoBudgetConfig {
+            requests_per_commit: commit_rate,
+            headroom_num: 1,
+            headroom_den: 1,
+            fixed_overhead: 0,
+            dependency_depth: other,
+            serial_list_pages: other,
+            service_batches: other,
+            wire_bytes: other,
+        };
+        IoBudgets::derive(&config, cadence, 1)
+    }
+
+    /// Totals whose `budget` figure is `figure` and whose every other figure
+    /// is zero.
+    fn totals_with(budget: IoBudget, figure: u64) -> PhaseIoFigures {
+        let mut totals = PhaseIoFigures::default();
+        match budget {
+            IoBudget::RequestsCadence | IoBudget::RequestsCommitRate => {
+                totals.get_requests = figure;
+            }
+            IoBudget::DependencyDepth => totals.dependency_depth = figure,
+            IoBudget::SerialListPages => totals.serial_list_pages = figure,
+            IoBudget::ServiceBatches => totals.service_batches = figure,
+            IoBudget::WireBytes => totals.wire_bytes = figure,
+        }
+        totals
+    }
+
+    /// The acceptance test of #5068: for each budget, a figure exactly at the
+    /// budget reports nothing, and one over by one reports exactly that budget
+    /// with an excess of 1. Fails against a `>=` comparison (the at-budget
+    /// case reports the budget) and against an excess computed as the figure.
+    #[test]
+    fn would_exceed_reported_one_over_each_budget() {
+        const LIMIT: u64 = 7;
+        const UNREACHED: u64 = 1_000;
+        for budget in IoBudget::ALL {
+            let budgets = match budget {
+                IoBudget::RequestsCadence => budgets(RequestLimit::Bounded(LIMIT), UNREACHED, None),
+                IoBudget::RequestsCommitRate => budgets(RequestLimit::Unlimited, LIMIT, None),
+                _ => {
+                    let mut b = budgets(RequestLimit::Unlimited, UNREACHED, None);
+                    match budget {
+                        IoBudget::DependencyDepth => b.dependency_depth = Some(LIMIT),
+                        IoBudget::SerialListPages => b.serial_list_pages = Some(LIMIT),
+                        IoBudget::ServiceBatches => b.service_batches = Some(LIMIT),
+                        IoBudget::WireBytes => b.wire_bytes = Some(LIMIT),
+                        IoBudget::RequestsCadence | IoBudget::RequestsCommitRate => {}
+                    }
+                    b
+                }
+            };
+            assert_eq!(budget.limit(&budgets), Some(LIMIT), "{}", budget.name());
+            assert_eq!(
+                would_exceed(&totals_with(budget, LIMIT), &budgets),
+                Vec::new(),
+                "{} at its budget is within it",
+                budget.name()
+            );
+            assert_eq!(
+                would_exceed(&totals_with(budget, LIMIT + 1), &budgets),
+                vec![BudgetExcess {
+                    budget,
+                    figure: LIMIT + 1,
+                    limit: LIMIT,
+                    excess: 1,
+                }],
+                "{} one over",
+                budget.name()
+            );
+        }
+    }
+
+    /// A budget with no value is never named, however large the figure.
+    #[test]
+    fn a_null_budget_is_never_exceeded() {
+        let budgets = budgets(RequestLimit::Unlimited, u64::MAX, None);
+        let totals = PhaseIoFigures {
+            dependency_depth: u64::MAX,
+            serial_list_pages: u64::MAX,
+            service_batches: u64::MAX,
+            wire_bytes: u64::MAX,
+            ..PhaseIoFigures::default()
+        };
+        assert_eq!(would_exceed(&totals, &budgets), Vec::new());
+    }
+
+    /// The commit-rate budget is `records x requests_per_commit x 3/2 +
+    /// 5,000` under the default config, and the tighter derivation is named:
+    /// 10 records give 10 x 9 x 3/2 + 5,000 = 5,135.
+    #[test]
+    fn commit_rate_budget_and_the_tighter_derivation() {
+        let config = IoBudgetConfig::default();
+        assert_eq!(config.requests_per_commit, 9);
+        let derived = IoBudgets::derive(&config, RequestLimit::Bounded(385_700), 10);
+        assert_eq!(derived.requests.commit_rate, 5_135);
+        assert_eq!(derived.requests.commit_records, 10);
+        assert_eq!(derived.requests.tighter(), TighterRequestBudget::CommitRate);
+        let cadence_tighter = IoBudgets::derive(&config, RequestLimit::Bounded(5_000), 10);
+        assert_eq!(
+            cadence_tighter.requests.tighter(),
+            TighterRequestBudget::Cadence
+        );
+        let equal = IoBudgets::derive(&config, RequestLimit::Bounded(5_135), 10);
+        assert_eq!(equal.requests.tighter(), TighterRequestBudget::Equal);
+        let unlimited = IoBudgets::derive(&config, RequestLimit::Unlimited, 10);
+        assert_eq!(unlimited.requests.cadence, None);
+        assert_eq!(
+            unlimited.requests.tighter(),
+            TighterRequestBudget::CommitRate
+        );
+        assert_eq!(derived.dependency_depth, None);
+        assert_eq!(derived.serial_list_pages, None);
+        assert_eq!(derived.service_batches, None);
+        assert_eq!(derived.wire_bytes, None);
+    }
+
+    const PERMITS: IoShapePermits = IoShapePermits {
+        resolve: 4,
+        fetch: 2,
+    };
+
+    /// One LIST page naming ten records, all fetched in parallel: the resolve
+    /// chain is the page and then one GET stage, depth 2, not one per call
+    /// (11). The GETs take `ceil(10 / 4) = 3` batches after the page's one.
+    #[test]
+    fn parallel_gets_under_one_list_are_depth_two() {
+        let attempt = crate::PhaseAccounting::new();
+        attempt.resolve().record_s3_request(AccountedOp::List);
+        for _ in 0..10 {
+            attempt.resolve().record_s3_request(AccountedOp::Get);
+            attempt.resolve().add_s3_bytes(AccountedOp::Get, 100);
+        }
+        let shape = statement_io_shape(
+            &attempt.snapshot(),
+            &PhaseAccountingSnapshot::default(),
+            PERMITS,
+        );
+        let resolve = shape.phases[QueryPhase::Resolve.index()];
+        assert_eq!(resolve.dependency_depth, 2);
+        assert_eq!(resolve.serial_list_pages, 1);
+        assert_eq!(resolve.service_batches, 1 + 3);
+        assert_eq!(resolve.get_requests, 10);
+        assert_eq!(resolve.wire_bytes, 1_000);
+        assert_eq!(shape.totals.dependency_depth, 2);
+        assert_eq!(shape.totals.requests(), 11);
+    }
+
+    /// Three LIST pages, then GETs: three serial pages and depth 4. A plan
+    /// GET and a scan GET each add one stage, so the statement depth is 6,
+    /// and the batches sum to (3 + 1) + 1 + 1.
+    #[test]
+    fn list_pages_and_later_phases_chain() {
+        let attempt = crate::PhaseAccounting::new();
+        for _ in 0..3 {
+            attempt.resolve().record_s3_request(AccountedOp::List);
+        }
+        attempt.resolve().record_s3_request(AccountedOp::Get);
+        attempt.plan().record_s3_request(AccountedOp::Get);
+        attempt.scan().record_s3_request(AccountedOp::Get);
+        attempt.scan().record_s3_request(AccountedOp::Head);
+        let shape = statement_io_shape(
+            &attempt.snapshot(),
+            &PhaseAccountingSnapshot::default(),
+            PERMITS,
+        );
+        assert_eq!(
+            shape.phases[QueryPhase::Resolve.index()].dependency_depth,
+            4
+        );
+        assert_eq!(shape.totals.serial_list_pages, 3);
+        assert_eq!(shape.totals.dependency_depth, 6);
+        assert_eq!(shape.totals.service_batches, 4 + 1 + 1);
+        assert_eq!(shape.totals.head_requests, 1);
+        assert_eq!(shape.phases[QueryPhase::Probe.index()].dependency_depth, 0);
+    }
+
+    /// A discarded attempt's requests count in the phase they ran in and in
+    /// the retried figure. Fails against counting a retry only in the retried
+    /// figure (the scan's GETs read 1) and against counting it only in its
+    /// phase (the retried figure reads 0).
+    #[test]
+    fn a_retry_counts_in_its_phase_and_in_the_retried_figure() {
+        let attempt = crate::PhaseAccounting::new();
+        attempt.scan().record_s3_request(AccountedOp::Get);
+        attempt.scan().add_s3_bytes(AccountedOp::Get, 40);
+        let discarded = crate::PhaseAccounting::new();
+        discarded.resolve().record_s3_request(AccountedOp::List);
+        discarded.scan().record_s3_request(AccountedOp::Get);
+        let shape = statement_io_shape(&attempt.snapshot(), &discarded.snapshot(), PERMITS);
+        let scan = shape.phases[QueryPhase::Scan.index()];
+        assert_eq!(scan.get_requests, 2);
+        assert_eq!(scan.retried_requests, 1);
+        assert_eq!(scan.wire_bytes, 40);
+        assert_eq!(scan.retried_wire_bytes, 0);
+        assert_eq!(
+            shape.phases[QueryPhase::Resolve.index()].retried_requests,
+            1
+        );
+        assert_eq!(shape.totals.retried_requests, 2);
+        assert_eq!(shape.totals.requests(), 3);
+    }
+
+    /// The plan's whole-object fallback GETs count in the plan phase and in
+    /// the fallback figure.
+    #[test]
+    fn a_whole_object_fallback_counts_in_the_plan_and_the_fallback_figure() {
+        let attempt = crate::PhaseAccounting::new();
+        attempt.plan().record_s3_request(AccountedOp::Get);
+        attempt.plan().add_s3_bytes(AccountedOp::Get, 900);
+        attempt.add_plan_wire(&crate::PlanWireSplit {
+            whole_object_bytes: 900,
+            whole_object_gets: 1,
+            ..crate::PlanWireSplit::default()
+        });
+        let shape = statement_io_shape(
+            &attempt.snapshot(),
+            &PhaseAccountingSnapshot::default(),
+            PERMITS,
+        );
+        let plan = shape.phases[QueryPhase::Plan.index()];
+        assert_eq!(plan.get_requests, 1);
+        assert_eq!(plan.fallback_requests, 1);
+        assert_eq!(plan.fallback_wire_bytes, 900);
+        assert_eq!(shape.totals.fallback_requests, 1);
     }
 }

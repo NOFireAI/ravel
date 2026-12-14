@@ -4609,6 +4609,10 @@ Each entry has exactly four fields, rendered by `stats_json::signals_json`:
   phases; the entry carries `keyIndex` and `fetch` too because the same
   decision asks for the same per-phase shape.
 
+On `/api/v1/sql`, every entry of `stats.phases` and of each table's `phases`
+also carries `s3HeadRequests`, the HEAD requests the phase issued. The
+PromQL rendering does not carry it.
+
 On `/api/v1/sql`, the `plan` entry of `stats.phases` and of each table's
 `phases` carries six more fields, the plan's RLOG wire bytes split by what
 they read (`ravel_query::PlanWireSplit`, ADR-5009's 2026-12-13 amendment). The PromQL rendering
@@ -5820,6 +5824,131 @@ correctly.
 
 `stats.io` carries no object keys, field values, predicates, or index
 terms: every figure is a structural count.
+
+### Report-only I/O budgets (ADR-5060 decision 7)
+
+A statement on `POST /api/v1/sql` reports the shape of the object-store I/O
+it issued and every budget that shape would have exceeded, under
+`stats.ioShape`. **It is report-only for one release**: no figure or budget in
+it refuses, truncates or changes a statement. The existing enforced budgets
+(`max_s3_requests`, `max_bytes_scanned` and the rest, "Budgets (static
+config)" above) still refuse exactly as before, and a statement's rows and
+its other stats do not depend on the `ioShape` budgets
+(`sql_endpoint::io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged`).
+Whether a later release refuses a statement on these budgets, with a typed
+error naming the limit, is a separate decision on this release's evidence.
+
+`stats.ioShape` (`ravel_sql::stats_json::io_report_json`, computed by
+`ravel_query::io_shape::statement_io_shape`) has four parts:
+
+- `phases`: one entry per phase in `stats.phases` order (`resolve`, `plan`,
+  `probe`, `scan`, `keyIndex`, `fetch`), each with `phase` and the figures
+  below.
+- `totals`: the same figures for the statement.
+- `budgets`: the budget for each figure, `null` where it has none.
+- `wouldExceed`: one entry per budget the totals went past, in the order
+  `requestsCadence`, `requestsCommitRate`, `dependencyDepth`,
+  `serialListPages`, `serviceBatches`, `wireBytes`, each with `budget`,
+  `figure`, `limit` and `excess` (`figure - limit`). A figure equal to its
+  budget is within it. An empty list means no budget was passed.
+
+Unlike `stats.phases`, which reports the attempt that succeeded, every
+request and byte figure here covers **every attempt** the statement ran. A
+statement retried after a snapshot invalidation or a spill refusal counts the
+discarded attempt's requests in the phase that issued them and again in the
+retried figures, so `totals.requests - totals.retriedRequests` is the
+succeeding attempt's request count
+(`cross_signal_tests::io_report_counts_a_retried_get_in_its_phase_and_as_retried`).
+
+The figures, per phase and in `totals`:
+
+- `getRequests`, `listRequests`, `headRequests`: requests by kind, as the
+  statement's accounting handles counted them. Each LIST page is one
+  request. `requests` is their sum. A GET that failed is counted on the
+  catalog, metrics, spans and KEY_IDX paths; the logs fetcher counts a GET
+  only once it has returned, so a failed RLOG GET is in no figure.
+- `wireBytes`: GET response body bytes as transferred, range reads included,
+  the same bytes as `stats.phases`' `s3GetWireBytes` summed over attempts.
+  LIST and HEAD responses are not counted.
+- `retriedRequests`, `retriedWireBytes`: the requests (all kinds) and GET
+  wire bytes of the attempts the statement discarded, already inside the
+  figures above.
+- `fallbackRequests`, `fallbackWireBytes`: the plan's whole-object fallback
+  reads (`PlanWireSplit::whole_object_gets` and `whole_object_bytes`, the
+  `plan` entry's `wholeObjectGetRequests` and `wholeObjectWireBytes`), already
+  inside the plan phase's figures; 0 in every other phase.
+- `dependencyDepth`: the longest chain of object-store calls where each needs
+  the previous one's answer. For `resolve` it is the phase's LIST pages plus
+  one stage when the phase issued a GET or HEAD, the record GETs the listing
+  names: one LIST page and ten parallel record GETs are depth 2, not 11
+  (`io_shape::tests::parallel_gets_under_one_list_are_depth_two`). Every
+  other phase counts one stage when it issued any request. `totals` sums the
+  phases, because each phase's reads need the previous phase's bytes.
+- `serialListPages`: the phase's LIST pages counted as if they ran one after
+  another. It is exact when the phase ran one listing and an upper bound on
+  one listing's serial pages otherwise: the catalog lists each shard's commit
+  keys and the pending-erasure prefix concurrently, and this crate sees only
+  the pages, not which listing each belongs to. Five commit records in one
+  shard at two keys per page take three commit pages and one erasure page,
+  and report 4 (`cross_signal_tests::io_report_counts_list_pages_at_page_size_two`).
+  `totals` is the largest phase's figure.
+- `serviceBatches`: rounds of concurrent requests the statement waited on,
+  a model figure. Each LIST page is one round, and the phase's GETs and HEADs
+  take `ceil(count / permits)` more. The permits are the catalog's
+  `resolve_prefix_concurrency` under its `resolve_get_concurrency` ceiling
+  for `resolve` (128 by default), and the smaller of `sql_partition_count`
+  and the GET limiter's permits of the statement's lanes for the other
+  phases. `totals` sums the phases.
+
+The structural figures in `stats.io` above are a different model of the
+segment fetch chain and are unchanged.
+
+What this does not see. The figures come from the statement's own accounting
+handles, so a request beneath them is not counted: `object_store`'s own HTTP
+retries under `InstrumentedStore` (the store-level `attempts` counter counts
+those). The catalog's in-place retries of an exact `min_token` GET (after a
+NotFound and after a retryable error) are counted as further resolve GETs but
+not in the retried figures, because the catalog does not mark them. LIST and
+HEAD response bytes are not counted in any byte figure.
+
+The budgets:
+
+- `requests`: two derivations, both reported, each checked on its own
+  against `totals.requests`:
+  - `cadence` (`requestsCadence` in `wouldExceed`): the statement's
+    effective per-query request budget, `max_s3_requests` after any
+    per-request lowering. The server derives it from the flush cadence,
+    `ceil(covered_span / max_flush_delay) x 9 x 3/2 x shards + 5,000`
+    (ADR-1306, `request_budget_parts`), unless an operator sets it. `null`
+    when it is unlimited.
+  - `commitRate` (`requestsCommitRate`): the same formula with the flush
+    count taken from the commit rate the tenant actually has:
+    `commitRecords x requestsPerCommit x 3/2 + 5,000`. `commitRecords` is
+    the segments the statement's resolve took from the commit listing
+    rather than from a folded snapshot part (`SegmentOrigin::Recent`,
+    the same count as `stats.io.unfoldedSegmentsResolved`), which is one per
+    L0 commit record the resolve listed in its window. `requestsPerCommit`
+    is 9, the requests one unsealed flush costs at most (ADR-1306 decision
+    4, `BUDGETED_REQUESTS_PER_UNSEALED_FLUSH`), and the headroom and fixed
+    overhead are the cadence formula's. A multi-part L1 compaction record
+    the resolve listed counts once per part, and a record the listing
+    returned for an hour outside the statement's window is not counted.
+  - `tighter`: `commitRate`, `cadence` or `equal`, whichever derivation is
+    smaller; an unlimited cadence budget is never the tighter one. A
+    tenant whose flushes are size-triggered commits more often than the
+    cadence formula assumes, and the commit-rate derivation follows it.
+- `dependencyDepth`, `serialListPages`, `serviceBatches`, `wireBytes`:
+  `null`. ADR-5060 decision 7 asks for these figures and their budgets but
+  states no value for any of them, and neither ADR-1199 (whose decision 1
+  calls the depth, LIST-page and batch figures planner and regression
+  figures, not admission control) nor ADR-1306 does. The "LIST depth under
+  200" in ADR-5060's experiment T1 is that experiment's decision threshold
+  for a 100,000-record, 16-shard resolve, not a per-statement budget. A
+  `null` budget is never named in `wouldExceed`.
+
+`ravel_query::io_shape::tests::would_exceed_reported_one_over_each_budget`
+pins the comparison: for each budget, a figure exactly at it reports nothing
+and one over reports exactly that budget with an excess of 1.
 
 ## PromQL conformance (ADR-0035)
 
