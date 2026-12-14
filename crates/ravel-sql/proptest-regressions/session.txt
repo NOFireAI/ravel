@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9865e1a1f0383919a3fd41f1d3f829da120fe057f5201d3713b83fb7fef4157a # shrinks to rows = [Row { value: None, pattern: Some("(^|[^\\p{Alphabetic}\\p{N}])charg"), flags: Some("") }], type_name = "Utf8", shape = 1, filter = false
+cc 9abf57ba869d4df6f3a717ebaa870d640f98ddb4fc898ae816a95eb3e9813695 # shrinks to rows = [Row { value: None, pattern: None, flags: Some("g") }], type_name = "Utf8"
