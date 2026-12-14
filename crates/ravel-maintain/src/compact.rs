@@ -2203,7 +2203,7 @@ async fn compact_bucket_scoped(
         start_ns,
         config,
         &mut listing,
-        "compaction",
+        crate::late_commit::COMPACTION_PASS,
     ) {
         return Ok((ClaimedCompaction::Ran(CompactionOutcome::NotSealed), None));
     }
