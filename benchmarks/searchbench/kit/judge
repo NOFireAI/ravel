@@ -393,9 +393,14 @@ def s3_figures(j, rounds, common, leak_ratio):
         return
     j.emit("hot_tail_section_ratio", hot_pooled / cold_pooled)
     for name, c, h in zip(PHASE_RATIOS, cold, hot):
-        if c == 0:
+        if c == 0 and h == 0:
             j.emit(name, NOT_APPLICABLE)
-            j.notes[name] = "the cold tries read 0 bytes in this phase over the common set (hot tries: %d)" % h
+            j.notes[name] = "the cold tries read 0 bytes in this phase over the common set, and so did the hot tries"
+        elif c == 0:
+            # Hot tries read tail bytes the cold tries did not: no ratio
+            # exists, and silence here would hide a cache that never served.
+            j.error("%s not computable: the cold tries read 0 bytes in this phase over the common set "
+                    "but the hot tries read %d" % (name, h))
         else:
             j.emit(name, h / c)
 
