@@ -691,9 +691,13 @@ async fn metrics_render_the_all_inputs_late_bucket_counter_per_signal() {
     let family = "ravel_maintain_all_inputs_late_buckets_total";
     let help = format!(
         "# HELP {family} Buckets a maintenance pass did not compact because every commit \
-         record in them is stamped at or after the bucket's late-commit cutoff (outcome \
-         AllInputsLate), by signal, counted once per pass that finds each bucket, since \
-         process start (ADR-4561, ADR-5060 decision 5.1)."
+         record in them, at least the compaction minimum, is stamped at or after the bucket's \
+         late-commit cutoff (outcome AllInputsLate), by signal, counted each time a pass plans \
+         such a bucket, since process start (ADR-4561, ADR-5060 decision 5.1). The maintain \
+         loop plans an hour outside the head and retention-tail zones again once \
+         --maintain-interior-reverify (6 h by default) has passed since its last plan, or \
+         sooner after a restart or an erasure on it, so such a bucket is counted on the first \
+         pass and then about once per re-verify interval."
     );
     assert_eq!(
         body.matches(&help).count(),

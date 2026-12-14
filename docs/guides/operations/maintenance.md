@@ -2069,7 +2069,7 @@ What you see:
   counts it again.
 - `ravel_maintain_all_inputs_late_buckets_total{signal}` counts the buckets a
   maintenance pass did not compact because every commit record in them is
-  late; see
+  late, each time a pass plans one; see
   [a bucket whose every commit record is late](#a-bucket-whose-every-commit-record-is-late).
 - `ravel_maintain_store_clock_unobserved_total{signal}` counts the plans that
   got no store clock reading. Those plans rely on this process's clock alone.
@@ -2108,8 +2108,8 @@ bucket whose commit records were all written after it sealed:
 - a store restored or copied by a path that gives every object a new
   `LastModified`.
 
-With the fence on, such a bucket is never compacted, and every pass counts
-all of its records as late. Run the affected shard's maintenance once with the
+With the fence on, such a bucket is never compacted, and every pass that
+plans it counts all of its records as late. Run the affected shard's maintenance once with the
 flag, after the writers for those hours are gone, then go back to the
 default.
 
@@ -2137,26 +2137,37 @@ buckets stay uncompacted, which costs read performance, not correctness.
 
 ### A bucket whose every commit record is late
 
-When a bucket lists at least one commit record and every one of them is
-late, its compaction reports the outcome `AllInputsLate` with the number of
-late records. A bucket that is merely small still reports
-`BelowMinInputs`. With the fence on, such a bucket does not compact. That is
+When every commit record a bucket lists is late, and there are at least
+as many as the compaction minimum (`min_compaction_inputs`, 2 by default),
+its compaction reports the outcome `AllInputsLate` with the number of late
+records. A bucket that is merely small still reports `BelowMinInputs`, and
+so does an all-late bucket with fewer records than the minimum, since it
+would not compact on time either; its count is then the late records. With
+the fence on, an `AllInputsLate` bucket does not compact. That is
 the late-commit fence working as designed: the records are still served,
 kept by the sweep, held by a legal hold and expired by retention.
 
 What you see:
 
-- On every pass, the maintain log carries one warn line for the bucket,
-  naming `tenant_hash`, `signal`, `shard`, `ingest_hour_bucket` and
+- Each time a pass plans the bucket, the maintain log carries one warn line
+  for it, naming `tenant_hash`, `signal`, `shard`, `ingest_hour_bucket` and
   `late_commit_records`, the count. The key of each late record is logged
   at debug.
-- `ravel_maintain_all_inputs_late_buckets_total{signal}` rises by one for
-  the bucket on every pass. The loop plans such a bucket again on every pass
-  rather than remembering it as done, so the counter keeps rising while the
-  bucket stays as it is, at the cost of listing the bucket on every pass.
+- `ravel_maintain_all_inputs_late_buckets_total{signal}` rises by one each
+  time a pass plans the bucket. The loop remembers the bucket like any other
+  that has nothing to do: an hour outside the newest hours and the retention
+  tail is planned on the first pass and then again once
+  `--maintain-interior-reverify` (6 h by default) has passed, or sooner
+  after a restart or an erasure on it. So a bucket that stays late counts
+  about once per re-verify interval, and a restore that leaves every sealed
+  hour late does not re-list the whole tenant on every pass.
 - The shipped alert `RavelMaintainAllInputsLateBuckets` fires when that
-  counter increases. Its `for:` is 5 minutes, one pass at the default
-  `--maintain-interval-secs` of 300.
+  counter increased in the last 6 h 15 min: one default re-verify interval,
+  plus one default pass interval of 300 s with its 10% jitter, plus margin
+  for scrapes and pass time. Its `for:` is 5 minutes, one pass at the
+  default `--maintain-interval-secs` of 300, so it fires within one pass of
+  the first count and stays firing while the bucket stays late. If you
+  raise either flag, widen the window to match.
 - `ravel-cli maintain compact-bucket` prints `outcome: AllInputsLate`, and
   `compact-tenant` prints `outcome=AllInputsLate late_commit_records=<n>`
   for the bucket and counts it under `below_min`.

@@ -624,10 +624,17 @@ compaction reasoning, and the sweeper's re-verify LIST.
    object's creation time), so every commit record of every sealed hour
    lands after its hour's late-commit cutoff. The fence then leaves all of
    them out of compaction, migration and the raw-L0 erasure rewrite. They are
-   still served, but those hours are never compacted. The plan outcome is the
-   ordinary `BelowMinInputs { count: 0 }`; the cause shows in a warning per
-   late record per pass, in `ravel_maintain_late_commit_records_total`, and in
-   `late_commit_records` from `ravel-cli maintain status --hour`. Do not
+   still served, but those hours are never compacted. A bucket with at least
+   the compaction minimum of records reports the outcome `AllInputsLate`, and
+   each time a pass plans it the maintain log carries one warning naming the
+   bucket and its count, with each record's key at debug.
+   `ravel_maintain_all_inputs_late_buckets_total` counts the bucket on the
+   first pass and then about once per `--maintain-interior-reverify`, and the
+   shipped alert `RavelMaintainAllInputsLateBuckets` fires on it. The late
+   records also show in `ravel_maintain_late_commit_records_total` and in
+   `late_commit_records` from `ravel-cli maintain status --hour`. See
+   [a bucket whose every commit record is late](operations/maintenance.md#a-bucket-whose-every-commit-record-is-late)
+   for the safe responses. Do not
    restore by copy when you can promote; if you must copy, plan for
    step 3.3's fence-off run over every sealed hour, with its erasure check.
 3. **Reconcile to a consistency point.** This step repairs the lack of
