@@ -532,15 +532,17 @@ impl TableProvider for LogsTableProvider {
     /// The split follows which reader channel the extracted predicate lands in
     /// ([`crate::logs_pushdown`]):
     ///
-    /// - `ts` bounds and `has_word` arms, and a same-column AND/OR/NOT tree of
-    ///   `has_word` calls, go to the exact channel
+    /// - `ts` bounds and `has_word` arms, a same-column AND/OR/NOT tree of
+    ///   `has_word` calls, and a body regex or `LIKE` match, go to the exact
+    ///   channel
     ///   ([`LogsPushdown::ts_lo`]/[`LogsPushdown::ts_hi`],
     ///   [`LogsPushdown::content`]), which `ravel_query`'s `combined_predicate`
     ///   folds into the single `Predicate` the reader re-verifies per decoded
     ///   row: `ravel_logseg::reader`'s `eval` reads that row's own `ts` for
     ///   `Predicate::TsRange` and that row's own field text for
-    ///   `Predicate::HasWord`, `Predicate::AnyHasWord` and
-    ///   `Predicate::HasWordTree`. Nothing survives for a residual to re-check,
+    ///   `Predicate::HasWord`, `Predicate::AnyHasWord`,
+    ///   `Predicate::HasWordTree` and `Predicate::BodyMatch`. Nothing survives
+    ///   for a residual to re-check,
     ///   so the filter can be deleted from the plan. Deleting it is what lets
     ///   `LogsScanExec`'s exact leaf statistics reach DataFusion's
     ///   `AggregateStatistics` rule: a `FilterExec` above the scan would report
@@ -2587,10 +2589,10 @@ mod tests {
     }
 
     /// `pushable_contains` reads a `LIKE` on a bare column only: a declared
-    /// `Str` column named `body` resolves to the fixed column and a
-    /// `Cast`-wrapped declared column is not a bare column, so neither yields
-    /// a `Contains` arm. The bare `svc` control shows the shape itself
-    /// extracts.
+    /// `Str` column named `body` resolves to the fixed column (whose `LIKE`
+    /// becomes a `BodyMatch`) and a `Cast`-wrapped declared column is not a
+    /// bare column, so neither yields a `Contains` arm. The bare `svc`
+    /// control shows the shape itself extracts.
     #[test]
     fn contains_extraction_declines_body_and_a_cast_column() {
         use datafusion::arrow::datatypes::DataType;
@@ -2609,7 +2611,13 @@ mod tests {
             }]
         );
         let body = [DeclaredColumn::new("body", DeclaredType::Str)];
-        assert_eq!(extract(col("body").like(lit("%checkout%")), &body), vec![]);
+        assert_eq!(
+            extract(col("body").like(lit("%checkout%")), &body),
+            vec![ravel_logseg::Predicate::BodyMatch(
+                ravel_logseg::BodyMatch::like("%checkout%", '\\', false, false)
+                    .expect("LIKE pattern compiles")
+            )]
+        );
         let cast = Expr::Cast(Cast::new(Box::new(col("svc")), DataType::Utf8));
         assert_eq!(extract(cast.like(lit("%checkout%")), &svc), vec![]);
     }
@@ -2827,7 +2835,7 @@ mod tests {
             negated: false,
             expr: Box::new(col("body")),
             pattern: Box::new(lit("%time%")),
-            escape_char: None,
+            escape_char: Some('#'),
             case_insensitive: false,
         });
         let cases = [
@@ -2840,9 +2848,9 @@ mod tests {
                 .gt_eq(ts_lit(100))
                 .and(col("status_code").gt(lit(500i64))),
             // A ts bound AND a shape the extractor recognizes in NEITHER
-            // channel: `LIKE` on `body` is not pushed (only a declared `Str`
-            // column's is, see crate::logs_pushdown), so the residual must
-            // keep it.
+            // channel: a raw `LIKE` on `body` with an `ESCAPE` other than `\`
+            // is not pushed (see crate::like_udf::pushable_like), so the
+            // residual must keep it.
             col("ts").gt_eq(ts_lit(100)).and(like),
         ];
         for filter in cases {

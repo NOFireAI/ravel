@@ -762,6 +762,9 @@ fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BT
         Predicate::Contains { key, .. } => {
             attrs.insert(key.clone());
         }
+        Predicate::BodyMatch(_) => {
+            fixed.insert(LOG_COL_BODY);
+        }
     }
 }
 

@@ -9,9 +9,9 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use ravel_logseg::tokenizer::tokens;
 use ravel_logseg::{
-    AttrValue, ColumnSelection, ColumnarLogBatch, FieldSel, FieldType, LogRecord, LogStreamId,
-    ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader, RlogWriter, WordTree,
-    stream_attrs_bytes,
+    AttrValue, BodyMatch, BodyPattern, ColumnSelection, ColumnarLogBatch, FieldSel, FieldType,
+    LogRecord, LogStreamId, ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader,
+    RlogWriter, WordTree, stream_attrs_bytes,
 };
 
 #[path = "../benches/common/ingest_shape.rs"]
@@ -226,7 +226,66 @@ fn arb_arm() -> impl Strategy<Value = Predicate> {
             .prop_map(|v| Predicate::StreamIn(v.into_iter().map(sid).collect())),
         (arb_field(), arb_word()).prop_map(|(field, word)| Predicate::HasWord { field, word }),
         (arb_field(), arb_value()).prop_map(|(field, value)| Predicate::Equals { field, value }),
+        arb_body_match().prop_map(Predicate::BodyMatch),
     ]
+}
+
+/// Body regexes and `LIKE`/`ILIKE` patterns over the corpus words, each
+/// negated or not: anchors, alternation, the `i` flag, `%`, `_`, and the
+/// empty pattern.
+fn arb_body_match() -> impl Strategy<Value = BodyMatch> {
+    const REGEX: &[&str] = &[
+        "timeout",
+        "(?i)ERROR",
+        "^retry",
+        "fail$",
+        "cache|slow",
+        r"\bok\b",
+        "^$",
+        "",
+        "o.k",
+    ];
+    const LIKE: &[&str] = &["%timeout%", "retry%", "%ok", "%e_r%", "", "%", "_%", "ok"];
+    let regex = (proptest::sample::select(REGEX), any::<bool>())
+        .prop_map(|(p, negated)| BodyMatch::regex(p, None, negated));
+    let like = (proptest::sample::select(LIKE), any::<bool>(), any::<bool>())
+        .prop_map(|(p, ci, negated)| BodyMatch::like(p, '\\', ci, negated));
+    prop_oneof![regex, like].prop_map(|m| m.expect("the generated patterns compile"))
+}
+
+/// [`arb_body_match`]'s pattern against `body`, with no Ravel code: the
+/// `regex` crate for a regex, and a character walk for `LIKE`, over
+/// lowercased text for `ILIKE` (the corpus is ASCII).
+fn body_pattern_match(pattern: &BodyPattern, body: &str) -> bool {
+    fn like(p: &[char], t: &[char]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some(('%', rest)) => (0..=t.len()).any(|i| like(rest, &t[i..])),
+            Some(('_', rest)) => !t.is_empty() && like(rest, &t[1..]),
+            Some((c, rest)) => t.first() == Some(c) && like(rest, &t[1..]),
+        }
+    }
+    match pattern {
+        BodyPattern::Regex { pattern, flags } => {
+            assert!(flags.is_none());
+            regex::Regex::new(pattern).expect("compiles").is_match(body)
+        }
+        BodyPattern::Like {
+            pattern: p,
+            escape,
+            case_insensitive: ci,
+        } => {
+            assert_eq!(*escape, '\\');
+            let fold = |s: &str| -> Vec<char> {
+                if *ci {
+                    s.to_lowercase().chars().collect()
+                } else {
+                    s.chars().collect()
+                }
+            };
+            like(&fold(p), &fold(body))
+        }
+    }
 }
 
 fn arb_predicate() -> impl Strategy<Value = Predicate> {
@@ -302,6 +361,7 @@ fn eval(rec: &LogRecord, pred: &Predicate) -> bool {
         // Keeps rows a later exact filter decides, so it has no record-level
         // mirror; the reader's own row-by-row oracle covers it.
         Predicate::Contains { .. } => unreachable!("arb_predicate never generates Contains"),
+        Predicate::BodyMatch(m) => body_pattern_match(m.pattern(), &rec.body) != m.negated(),
     }
 }
 

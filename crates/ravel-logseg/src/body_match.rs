@@ -1,0 +1,835 @@
+//! Body regex and `LIKE`/`ILIKE` matching for the logs reader (ADR-5086
+//! decision 4).
+//!
+//! A [`BodyMatch`] is built once from a pattern, compiled with the `regex`
+//! crate exactly as the SQL path compiles it, and shared by every scan of a
+//! statement through an `Arc`. The reader evaluates it on each surviving
+//! row's decoded body cell in place ([`BodyMatch::matches_cell`]).
+//!
+//! # Pattern semantics
+//!
+//! - **Regex** ([`BodyMatch::regex`]): Ravel's `regexp_like(body, pattern[,
+//!   flags])` and the `~`, `~*`, `!~` and `!~*` operators. The flags are
+//!   embedded as `(?flags)pattern`, a `g` flag is refused, and an empty
+//!   pattern with no flags matches every value, as `regexp_like_udf.rs` and
+//!   arrow-string's `regexp_is_match_scalar` do.
+//! - **LIKE** ([`BodyMatch::like`]): the whole value matches the pattern, `%`
+//!   any run of characters, `_` exactly one character, and the escape
+//!   character makes the next character literal (a trailing escape is itself
+//!   literal). This is `like_udf.rs`'s `LikeMatcher` and arrow-string's
+//!   `regex_like`, written as a regex with `.` matching any character.
+//!   `ILIKE` is the same regex compiled case-insensitively, which is how
+//!   arrow-string evaluates it (its ASCII shortcuts agree with it on ASCII
+//!   input).
+//!
+//! # The literal pre-check
+//!
+//! The pattern's parse tree (`regex-syntax`'s HIR, from the same parser and
+//! flags the regex uses) yields byte strings every match must contain: runs
+//! of literal characters inside a concatenation, through captures and
+//! repetitions of at least one. An alternation, an optional or starred
+//! part, and any class of more than one character end a run and contribute
+//! nothing. A row whose body lacks one of them cannot match, so it is
+//! rejected without running the regex. A pattern with no such run gets no
+//! pre-check.
+//!
+//! Case-insensitive parts are read from the HIR too: under the `i` flag the
+//! parser turns a character into the class of its simple case folding,
+//! from `regex-syntax`'s own table. A class counts as a literal character
+//! only when every member is ASCII, and it is then searched for ASCII
+//! case-insensitively. So `c` (class `[Cc]`) qualifies, while `k` (class
+//! `[Kk\u{212A}]`, KELVIN SIGN), `s` (`[Ss\u{17F}]`, LONG S) and any
+//! non-ASCII letter end the run: an ASCII-only search for `mass` would reject
+//! `maſſ`, which `(?i)mass` matches.
+//!
+//! The regex runs only on rows that pass the pre-check, so a body that is not
+//! UTF-8 is reported as corrupt only when it passes; a rejected one is
+//! dropped unread, as the `has_word` arms drop it.
+
+use std::fmt;
+use std::sync::Arc;
+
+use regex::Regex;
+use regex_syntax::hir::{Class, Hir, HirKind};
+
+use crate::error::LogSegError;
+
+/// How a [`BodyMatch`] was specified: what equality and `Debug` compare.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyPattern {
+    /// `regexp_like(body, pattern[, flags])`.
+    Regex {
+        pattern: String,
+        flags: Option<String>,
+    },
+    /// `body LIKE pattern ESCAPE escape`, or `ILIKE` when `case_insensitive`.
+    Like {
+        pattern: String,
+        escape: char,
+        case_insensitive: bool,
+    },
+}
+
+/// Why a pattern cannot be pushed into the reader. The SQL path reports the
+/// same pattern as an error of its own, so the caller leaves it there.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyMatchError {
+    /// `regexp_like` refuses the `g` flag.
+    #[error("regexp_like() does not support the \"global\" option")]
+    GlobalFlag,
+    #[error("regular expression did not compile: {0}")]
+    Regex(#[from] regex::Error),
+}
+
+/// A compiled body regex or `LIKE`/`ILIKE` match, negated for `NOT LIKE` and
+/// `!~`. Cloning shares the compiled form.
+#[derive(Clone)]
+pub struct BodyMatch {
+    spec: BodyPattern,
+    negated: bool,
+    compiled: Arc<Compiled>,
+}
+
+struct Compiled {
+    /// `None` for the empty pattern, which matches every value.
+    regex: Option<Regex>,
+    precheck: Precheck,
+}
+
+impl BodyMatch {
+    /// `regexp_like(body, pattern[, flags])`, or `NOT` of it when `negated`.
+    pub fn regex(
+        pattern: &str,
+        flags: Option<&str>,
+        negated: bool,
+    ) -> Result<Self, BodyMatchError> {
+        if flags.is_some_and(|f| f.contains('g')) {
+            return Err(BodyMatchError::GlobalFlag);
+        }
+        let full = match flags {
+            Some(flags) => format!("(?{flags}){pattern}"),
+            None => pattern.to_owned(),
+        };
+        Ok(BodyMatch {
+            spec: BodyPattern::Regex {
+                pattern: pattern.to_owned(),
+                flags: flags.map(str::to_owned),
+            },
+            negated,
+            compiled: Arc::new(Compiled::new(&full)?),
+        })
+    }
+
+    /// `body LIKE pattern ESCAPE escape`, `ILIKE` when `case_insensitive`, or
+    /// `NOT` of it when `negated`.
+    pub fn like(
+        pattern: &str,
+        escape: char,
+        case_insensitive: bool,
+        negated: bool,
+    ) -> Result<Self, BodyMatchError> {
+        let regex = like_regex(pattern, escape, case_insensitive);
+        Ok(BodyMatch {
+            spec: BodyPattern::Like {
+                pattern: pattern.to_owned(),
+                escape,
+                case_insensitive,
+            },
+            negated,
+            compiled: Arc::new(Compiled::new(&regex)?),
+        })
+    }
+
+    /// The pattern this matcher was built from.
+    pub fn pattern(&self) -> &BodyPattern {
+        &self.spec
+    }
+
+    /// Whether the match is negated (`NOT LIKE`, `!~`).
+    pub fn negated(&self) -> bool {
+        self.negated
+    }
+
+    /// Whether the row whose body cell is `cell` passes. An absent cell is
+    /// the empty string, as the SQL `body` column reads it.
+    pub fn matches_cell(&self, cell: &[u8]) -> Result<bool, LogSegError> {
+        let Some(regex) = &self.compiled.regex else {
+            return Ok(!self.negated);
+        };
+        if !self.compiled.precheck.passes(cell) {
+            #[cfg(test)]
+            PRECHECK_REJECTS.with(|c| c.set(c.get() + 1));
+            return Ok(self.negated);
+        }
+        let text = std::str::from_utf8(cell)
+            .map_err(|_| LogSegError::Corrupted("log body not utf-8".into()))?;
+        #[cfg(test)]
+        REGEX_RUNS.with(|c| c.set(c.get() + 1));
+        Ok(regex.is_match(text) != self.negated)
+    }
+
+    /// The pre-check's needles as `(bytes, ascii_case_insensitive)`.
+    #[cfg(test)]
+    pub(crate) fn precheck_needles(&self) -> Vec<(Vec<u8>, bool)> {
+        self.compiled
+            .precheck
+            .needles
+            .iter()
+            .map(|n| (n.bytes.clone(), n.ascii_ci))
+            .collect()
+    }
+}
+
+impl PartialEq for BodyMatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec && self.negated == other.negated
+    }
+}
+
+impl fmt::Debug for BodyMatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BodyMatch")
+            .field("spec", &self.spec)
+            .field("negated", &self.negated)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows the pre-check rejected on this thread.
+    pub(crate) static PRECHECK_REJECTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Rows the regex ran on, on this thread.
+    pub(crate) static REGEX_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Compiled {
+    fn new(full: &str) -> Result<Self, regex::Error> {
+        if full.is_empty() {
+            return Ok(Compiled {
+                regex: None,
+                precheck: Precheck::default(),
+            });
+        }
+        let regex = Regex::new(full)?;
+        // `Regex::new` parses with `regex-syntax`'s default parser options,
+        // the ones `Parser::new` uses, so the tree is the one the regex runs.
+        let precheck = regex_syntax::Parser::new()
+            .parse(full)
+            .map(|hir| Precheck::from_hir(&hir))
+            .unwrap_or_default();
+        Ok(Compiled {
+            regex: Some(regex),
+            precheck,
+        })
+    }
+}
+
+/// The regex a `LIKE` pattern denotes. A leading `%` drops the start anchor
+/// and a trailing one the end anchor, which leaves what matches unchanged
+/// since `.` matches any character.
+fn like_regex(pattern: &str, escape: char, case_insensitive: bool) -> String {
+    enum Elem {
+        Any,
+        One,
+        Lit(char),
+    }
+    let mut elems = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        elems.push(if c == escape {
+            Elem::Lit(chars.next().unwrap_or(escape))
+        } else if c == '%' {
+            Elem::Any
+        } else if c == '_' {
+            Elem::One
+        } else {
+            Elem::Lit(c)
+        });
+    }
+    let mut out = String::from(if case_insensitive { "(?is)" } else { "(?s)" });
+    let lead = elems.iter().take_while(|e| matches!(e, Elem::Any)).count();
+    let trail = elems[lead..]
+        .iter()
+        .rev()
+        .take_while(|e| matches!(e, Elem::Any))
+        .count();
+    if lead == 0 {
+        out.push_str(r"\A");
+    }
+    for e in &elems[lead..elems.len() - trail] {
+        match e {
+            Elem::Any => out.push_str(".*"),
+            Elem::One => out.push('.'),
+            Elem::Lit(c) => out.push_str(&regex_syntax::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    if trail == 0 {
+        out.push_str(r"\z");
+    }
+    out
+}
+
+/// One character position of a required run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    /// This exact byte.
+    Byte(u8),
+    /// This ASCII letter (lowercase) in either case.
+    AsciiCi(u8),
+}
+
+/// What every match of a HIR node is known to hold.
+struct Facts {
+    /// Every match is exactly a string of these units.
+    exact: Option<Vec<Unit>>,
+    /// Every match contains each of these runs.
+    required: Vec<Vec<Unit>>,
+}
+
+impl Facts {
+    fn exact(units: Vec<Unit>) -> Self {
+        Facts {
+            exact: Some(units),
+            required: Vec::new(),
+        }
+    }
+
+    fn unknown() -> Self {
+        Facts {
+            exact: None,
+            required: Vec::new(),
+        }
+    }
+}
+
+fn facts(hir: &Hir) -> Facts {
+    match hir.kind() {
+        // A look-around assertion matches the empty string at its position.
+        HirKind::Empty | HirKind::Look(_) => Facts::exact(Vec::new()),
+        HirKind::Literal(lit) => Facts::exact(lit.0.iter().map(|&b| Unit::Byte(b)).collect()),
+        HirKind::Class(class) => match class_unit(class) {
+            Some(u) => Facts::exact(vec![u]),
+            None => Facts::unknown(),
+        },
+        HirKind::Capture(cap) => facts(&cap.sub),
+        HirKind::Repetition(rep) => {
+            let sub = facts(&rep.sub);
+            if rep.min == 1 && rep.max == Some(1) {
+                return sub;
+            }
+            if rep.min == 0 {
+                return Facts::unknown();
+            }
+            let mut required = sub.required;
+            required.extend(sub.exact);
+            Facts {
+                exact: None,
+                required,
+            }
+        }
+        HirKind::Concat(children) => {
+            let mut required = Vec::new();
+            let mut run = Vec::new();
+            let mut all_exact = true;
+            for child in children {
+                let f = facts(child);
+                match f.exact {
+                    Some(units) => run.extend(units),
+                    None => {
+                        all_exact = false;
+                        required.push(std::mem::take(&mut run));
+                        required.extend(f.required);
+                    }
+                }
+            }
+            if all_exact {
+                Facts {
+                    exact: Some(run),
+                    required,
+                }
+            } else {
+                required.push(run);
+                Facts {
+                    exact: None,
+                    required,
+                }
+            }
+        }
+        HirKind::Alternation(_) => Facts::unknown(),
+    }
+}
+
+/// The unit a class denotes, if it is one ASCII character or one ASCII letter
+/// in both cases. A class with any non-ASCII member (the case folding class
+/// of `k` or `s`) is no unit.
+fn class_unit(class: &Class) -> Option<Unit> {
+    let mut members: Vec<u32> = Vec::with_capacity(2);
+    let mut push_range = |start: u32, end: u32| -> Option<()> {
+        for m in start..=end {
+            if members.len() == 2 {
+                return None;
+            }
+            members.push(m);
+        }
+        Some(())
+    };
+    match class {
+        Class::Unicode(c) => {
+            for r in c.ranges() {
+                push_range(u32::from(r.start()), u32::from(r.end()))?;
+            }
+        }
+        Class::Bytes(c) => {
+            for r in c.ranges() {
+                push_range(u32::from(r.start()), u32::from(r.end()))?;
+            }
+        }
+    }
+    let bytes: Vec<u8> = members
+        .iter()
+        .map(|&m| u8::try_from(m).ok().filter(u8::is_ascii))
+        .collect::<Option<_>>()?;
+    match bytes.as_slice() {
+        [b] => Some(Unit::Byte(*b)),
+        [a, b] if a.eq_ignore_ascii_case(b) => Some(Unit::AsciiCi(a.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+/// At most this many needles are checked per row; each is required, so any
+/// subset is sound.
+const MAX_NEEDLES: usize = 3;
+
+#[derive(Default)]
+struct Precheck {
+    needles: Vec<Needle>,
+}
+
+struct Needle {
+    bytes: Vec<u8>,
+    /// Searched ASCII case-insensitively.
+    ascii_ci: bool,
+    finder: memchr::memmem::Finder<'static>,
+}
+
+impl Precheck {
+    fn from_hir(hir: &Hir) -> Self {
+        let f = facts(hir);
+        let mut runs = f.required;
+        runs.extend(f.exact);
+        let mut needles: Vec<(Vec<u8>, bool)> = runs
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .map(|run| {
+                let ascii_ci = run.iter().any(|u| matches!(u, Unit::AsciiCi(_)));
+                let bytes = run
+                    .iter()
+                    .map(|u| match *u {
+                        Unit::Byte(b) | Unit::AsciiCi(b) => b,
+                    })
+                    .collect();
+                (bytes, ascii_ci)
+            })
+            .collect();
+        // Longest first; a needle another one holds adds nothing.
+        needles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+        needles.dedup();
+        let mut kept: Vec<(Vec<u8>, bool)> = Vec::new();
+        for n in needles {
+            let held = kept
+                .iter()
+                .any(|k| contains_ascii_ci(&k.0, &n.0) && (n.1 || !k.1));
+            if !held && kept.len() < MAX_NEEDLES {
+                kept.push(n);
+            }
+        }
+        Precheck {
+            needles: kept
+                .into_iter()
+                .map(|(bytes, ascii_ci)| Needle {
+                    finder: memchr::memmem::Finder::new(&bytes).into_owned(),
+                    bytes,
+                    ascii_ci,
+                })
+                .collect(),
+        }
+    }
+
+    fn passes(&self, hay: &[u8]) -> bool {
+        self.needles.iter().all(|n| {
+            if n.ascii_ci {
+                contains_ascii_ci(hay, &n.bytes)
+            } else {
+                n.finder.find(hay).is_some()
+            }
+        })
+    }
+}
+
+/// Whether `hay` holds `needle` with ASCII letters compared case-insensitively
+/// and every other byte exactly.
+fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, _)) = needle.split_first() else {
+        return true;
+    };
+    let Some(last_start) = hay.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    let (lo, up) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    let mut pos = 0;
+    while pos <= last_start {
+        let window = &hay[pos..=last_start];
+        let found = if lo == up {
+            memchr::memchr(lo, window)
+        } else {
+            memchr::memchr2(lo, up, window)
+        };
+        let Some(off) = found else {
+            return false;
+        };
+        let start = pos + off;
+        if hay[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn needles(m: &BodyMatch) -> Vec<(String, bool)> {
+        m.precheck_needles()
+            .into_iter()
+            .map(|(b, ci)| (String::from_utf8(b).expect("utf-8"), ci))
+            .collect()
+    }
+
+    fn re(pattern: &str, flags: Option<&str>) -> BodyMatch {
+        BodyMatch::regex(pattern, flags, false).expect("compiles")
+    }
+
+    /// Q16's required run is `charg`, every character of which folds within
+    /// ASCII; Q19 keeps its longest run; Q26 and Q27 keep theirs.
+    #[test]
+    fn searchbench_patterns_yield_their_runs() {
+        let q16 = re(r"(^|[^\p{Alphabetic}\p{N}])charg", Some("i"));
+        assert_eq!(needles(&q16), vec![("charg".to_owned(), true)]);
+        let q19 = re(
+            r"(^|[^\p{Alphabetic}\p{N}])c[\p{Alphabetic}\p{N}]che([^\p{Alphabetic}\p{N}]|$)",
+            Some("i"),
+        );
+        assert_eq!(needles(&q19), vec![("che".to_owned(), true)]);
+        let q26 = re(r"tion([^\p{Alphabetic}\p{N}]|$)", Some("i"));
+        assert_eq!(needles(&q26), vec![("tion".to_owned(), true)]);
+        assert_eq!(
+            needles(&re("nnec", Some("i"))),
+            vec![("nnec".to_owned(), true)]
+        );
+        assert_eq!(
+            needles(&re("connection (refused|reset)", None)),
+            vec![("connection ".to_owned(), false)]
+        );
+    }
+
+    /// Under `i`, a character whose simple case folding class leaves ASCII
+    /// ends the run: `k` (KELVIN SIGN), `s` (LONG S) and non-ASCII letters.
+    #[test]
+    fn non_ascii_fold_classes_end_the_run() {
+        assert_eq!(
+            needles(&re("make", Some("i"))),
+            vec![("ma".to_owned(), true), ("e".to_owned(), true)]
+        );
+        assert_eq!(
+            needles(&re("mass", Some("i"))),
+            vec![("ma".to_owned(), true)]
+        );
+        assert_eq!(needles(&re("ks", Some("i"))), Vec::<(String, bool)>::new());
+        assert_eq!(
+            needles(&re("caféx", Some("i"))),
+            vec![("caf".to_owned(), true), ("x".to_owned(), true)]
+        );
+        // Case-sensitive, the same characters are exact bytes.
+        assert_eq!(needles(&re("café", None)), vec![("café".to_owned(), false)]);
+        // The rule follows the fold table, not the pattern's spelling.
+        let mass = re("mass", Some("i"));
+        assert!(mass.matches_cell("MAſſ".as_bytes()).unwrap());
+        assert!(
+            re("k", Some("i"))
+                .matches_cell("\u{212A}".as_bytes())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_pattern_with_no_provable_run_has_no_precheck() {
+        for p in ["a|b", "(foo)?", "x*", r"\w+", "[ab]c|d", ""] {
+            assert!(needles(&re(p, None)).is_empty(), "{p}");
+        }
+        // A run under a repetition of at least one still counts.
+        assert_eq!(
+            needles(&re("(?:abc)+x?", None)),
+            vec![("abc".to_owned(), false)]
+        );
+    }
+
+    #[test]
+    fn like_runs_are_the_literals_between_wildcards() {
+        let like = BodyMatch::like("%conn_ction%re\\%fused", '\\', false, false).unwrap();
+        assert_eq!(
+            needles(&like),
+            vec![
+                ("re%fused".to_owned(), false),
+                ("ction".to_owned(), false),
+                ("conn".to_owned(), false)
+            ]
+        );
+        let ilike = BodyMatch::like("%Timeout%", '\\', true, false).unwrap();
+        assert_eq!(needles(&ilike), vec![("timeout".to_owned(), true)]);
+    }
+
+    #[test]
+    fn like_semantics() {
+        let m = |p: &str, t: &str| {
+            BodyMatch::like(p, '\\', false, false)
+                .unwrap()
+                .matches_cell(t.as_bytes())
+                .unwrap()
+        };
+        assert!(m("abc", "abc"));
+        assert!(!m("abc", "abcd"));
+        assert!(m("a_c", "aéc"));
+        assert!(!m("a_c", "ac"));
+        assert!(m("a%c", "a\nb\nc"));
+        assert!(m("%", ""));
+        assert!(m("", ""));
+        assert!(!m("", "x"));
+        assert!(m("100\\%", "100%"));
+        assert!(!m("100\\%", "1000"));
+        assert!(m("ends\\", "ends\\"));
+        assert!(m("a.c", "a.c"));
+        assert!(!m("a.c", "abc"));
+        let custom = BodyMatch::like("a#%b", '#', false, false).unwrap();
+        assert!(custom.matches_cell(b"a%b").unwrap());
+        assert!(!custom.matches_cell(b"axb").unwrap());
+        let ilike = BodyMatch::like("%ÉTÉ%", '\\', true, false).unwrap();
+        assert!(ilike.matches_cell("un été".as_bytes()).unwrap());
+        let not_like = BodyMatch::like("%x%", '\\', false, true).unwrap();
+        assert!(not_like.matches_cell(b"").unwrap());
+        assert!(!not_like.matches_cell(b"axb").unwrap());
+    }
+
+    #[test]
+    fn regex_flags_follow_regexp_like() {
+        assert!(matches!(
+            BodyMatch::regex("a", Some("ig"), false),
+            Err(BodyMatchError::GlobalFlag)
+        ));
+        assert!(BodyMatch::regex("(", None, false).is_err());
+        assert!(BodyMatch::regex("a", Some("q"), false).is_err());
+        // The empty pattern matches every value, the empty one included.
+        assert!(re("", None).matches_cell(b"").unwrap());
+        assert!(re("^$", None).matches_cell(b"").unwrap());
+        assert!(!re("^$", None).matches_cell(b"x").unwrap());
+        assert!(re("A.B", Some("is")).matches_cell(b"a\nb").unwrap());
+        assert!(
+            !BodyMatch::regex("a", None, true)
+                .unwrap()
+                .matches_cell(b"cat")
+                .unwrap()
+        );
+    }
+
+    /// Rows the pre-check rejects never reach the regex; a pattern with no
+    /// provable run runs the regex on every row.
+    #[test]
+    fn precheck_rejects_before_the_regex() {
+        let bodies: [&[u8]; 4] = [b"charging now", b"no match", b"CHARGE", b"other"];
+        let q16 = re(r"(^|[^\p{Alphabetic}\p{N}])charg", Some("i"));
+        let reset = || {
+            PRECHECK_REJECTS.with(|c| c.set(0));
+            REGEX_RUNS.with(|c| c.set(0));
+        };
+        let counts = || {
+            (
+                PRECHECK_REJECTS.with(std::cell::Cell::get),
+                REGEX_RUNS.with(std::cell::Cell::get),
+            )
+        };
+        reset();
+        let hits: Vec<bool> = bodies
+            .iter()
+            .map(|b| q16.matches_cell(b).unwrap())
+            .collect();
+        assert_eq!(hits, [true, false, true, false]);
+        assert_eq!(counts(), (2, 2));
+        reset();
+        let open = re(r"\w+\s\d*", None);
+        assert!(needles(&open).is_empty());
+        for b in bodies {
+            open.matches_cell(b).unwrap();
+        }
+        assert_eq!(counts(), (0, 4));
+    }
+
+    #[test]
+    fn a_body_that_is_not_utf8_is_corrupt_once_it_passes() {
+        let m = re("ab", None);
+        assert!(!m.matches_cell(b"\xff\xfe").unwrap());
+        assert!(matches!(
+            m.matches_cell(b"ab\xff"),
+            Err(LogSegError::Corrupted(_))
+        ));
+    }
+
+    #[test]
+    fn ascii_ci_search() {
+        assert!(contains_ascii_ci(b"xxChArGe", b"charg"));
+        assert!(!contains_ascii_ci(b"xxchar", b"charg"));
+        assert!(contains_ascii_ci(b"", b""));
+        assert!(!contains_ascii_ci(b"", b"a"));
+        assert!(contains_ascii_ci(b"a-1B", b"-1b"));
+        assert!(!contains_ascii_ci(b"a_1B", b"-1b"));
+    }
+
+    /// Pattern pieces: case-sensitive and folded letters, the letters whose
+    /// fold class leaves ASCII, non-ASCII letters, classes, anchors,
+    /// alternation, repetition and inline flags.
+    const PIECES: &[&str] = &[
+        "a",
+        "k",
+        "s",
+        "K",
+        "S",
+        "mass",
+        "ma",
+        "charg",
+        "é",
+        "ß",
+        "x",
+        "-",
+        "1",
+        ".",
+        r"\p{Alphabetic}",
+        r"[^\p{Alphabetic}\p{N}]",
+        r"\b",
+        "^",
+        "$",
+        "(?i)",
+        "(?-i)",
+        "(?:ab|k)",
+        "(s)+",
+        "c?",
+        "[ks]",
+        r"\w",
+        " ",
+        "(^|-)",
+        "(?i:k)",
+    ];
+
+    /// Body pieces: the same letters in both cases, KELVIN SIGN, LONG S,
+    /// other case folding partners and separators.
+    const TEXT: &[&str] = &[
+        "a", "A", "k", "K", "\u{212A}", "s", "S", "\u{17F}", "mass", "MAſſ", "ma", "charg",
+        "CHARG", "é", "É", "ß", "ẞ", "x", "-", "1", " ", "\n", "ab",
+    ];
+
+    fn arb_pattern() -> impl Strategy<Value = String> {
+        proptest::collection::vec(proptest::sample::select(PIECES), 1..6).prop_map(|p| p.concat())
+    }
+
+    fn arb_text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(proptest::sample::select(TEXT), 0..8).prop_map(|p| p.concat())
+    }
+
+    /// `%`, `_` and escapes among the same letters.
+    fn arb_like() -> impl Strategy<Value = String> {
+        const LIKE: &[&str] = &[
+            "%", "_", "\\%", "\\_", "\\\\", "a", "k", "s", "K", "mass", "é", "x", "-", "charg",
+        ];
+        proptest::collection::vec(proptest::sample::select(LIKE), 0..6).prop_map(|p| p.concat())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        /// The pre-check never rejects a row the regex matches, under any
+        /// flags, including KELVIN SIGN and LONG S bodies under `i`.
+        #[test]
+        fn precheck_never_rejects_a_match(
+            pattern in arb_pattern(),
+            ci in any::<bool>(),
+            text in arb_text(),
+        ) {
+            let flags = ci.then_some("i");
+            let Ok(m) = BodyMatch::regex(&pattern, flags, false) else {
+                return Ok(());
+            };
+            let full = match flags {
+                Some(f) => format!("(?{f}){pattern}"),
+                None => pattern.clone(),
+            };
+            let truth = Regex::new(&full).unwrap().is_match(&text);
+            if truth {
+                prop_assert!(m.compiled.precheck.passes(text.as_bytes()), "{} on {:?}", full, text);
+            }
+            prop_assert_eq!(m.matches_cell(text.as_bytes()).unwrap(), truth, "{} on {:?}", full, text);
+        }
+
+        /// The same for `LIKE` and `ILIKE`, against a character-wise LIKE
+        /// walk (ILIKE against it over simple-case-folded characters).
+        #[test]
+        fn like_precheck_never_rejects_a_match(
+            pattern in arb_like(),
+            ci in any::<bool>(),
+            text in arb_text(),
+        ) {
+            let m = BodyMatch::like(&pattern, '\\', ci, false).unwrap();
+            let regex = Regex::new(&like_regex(&pattern, '\\', ci)).unwrap();
+            let truth = regex.is_match(&text);
+            if !ci {
+                prop_assert_eq!(truth, like_walk(&pattern, &text), "{} on {:?}", pattern, text);
+            }
+            if truth {
+                prop_assert!(m.compiled.precheck.passes(text.as_bytes()), "{} on {:?}", pattern, text);
+            }
+            prop_assert_eq!(m.matches_cell(text.as_bytes()).unwrap(), truth);
+        }
+    }
+
+    /// A plain backtracking LIKE over characters, backslash escape.
+    fn like_walk(pattern: &str, text: &str) -> bool {
+        #[derive(Clone, Copy, PartialEq)]
+        enum E {
+            Any,
+            One,
+            Lit(char),
+        }
+        let mut elems = Vec::new();
+        let mut it = pattern.chars();
+        while let Some(c) = it.next() {
+            elems.push(match c {
+                '\\' => E::Lit(it.next().unwrap_or('\\')),
+                '%' => E::Any,
+                '_' => E::One,
+                c => E::Lit(c),
+            });
+        }
+        fn go(e: &[E], t: &[char]) -> bool {
+            match e.split_first() {
+                None => t.is_empty(),
+                Some((E::Any, rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
+                Some((E::One, rest)) => !t.is_empty() && go(rest, &t[1..]),
+                Some((E::Lit(c), rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+            }
+        }
+        let t: Vec<char> = text.chars().collect();
+        go(&elems, &t)
+    }
+}
