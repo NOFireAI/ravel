@@ -2168,6 +2168,7 @@ mod with_mcp {
                 + ravel_maintain::GcConfigValues::maintain_defaults().protection_horizon_ns,
             budgets,
             cursor_key: key,
+            agents_served: false,
         }
     }
 
@@ -2680,6 +2681,7 @@ mod with_mcp {
             protection_horizon_ns: now_ns + 30 * NS_PER_HOUR,
             budgets,
             cursor_key: key,
+            agents_served: false,
         }
     }
 
