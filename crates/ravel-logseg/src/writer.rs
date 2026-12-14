@@ -218,8 +218,9 @@ pub struct WriteStats {
     /// aggregate-only, no-per-field-label shaping as the fields above.
     pub dynamic_columns_overflowed: u32,
     /// Total nanoseconds spent building this object's bloom filters: the sum,
-    /// across every block, of that block's `BloomBuilder::new` through
-    /// `finish` window in the block-write loop. Excludes `write_block` /
+    /// across every block, of that block's window in the block-write loop:
+    /// its bloom inserts and the finish of its filter on the object's one
+    /// `BloomBuilder`. Excludes `write_block` /
     /// `write_block_columnar` (block assembly), POSTINGS term accumulation
     /// (which both paths run in a pass of its own ahead of that window, so a
     /// tenant with indexed fields is not charged for it here), and everything
@@ -260,8 +261,11 @@ impl EncodeStats {
 }
 
 /// The staging counts of an object's block blooms, summed over every block
-/// of the object. A block has its own `BloomBuilder`, so a key present in
-/// `b` blocks is staged, and hashed, `b` times.
+/// of the object. One `BloomBuilder` builds every block's filter in turn
+/// (`BloomBuilder::finish_exact_reset`), so a key present in `b` blocks is
+/// staged `b` times and hashed once, or once more for each time the builder
+/// freed its staged set between two of those blocks
+/// (`ravel_codec::bloom::OBJECT_STAGING_MAX_BYTES`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BloomStaging {
     /// Keys offered to the builders (`StagingCounts::keys`): one per word
@@ -276,19 +280,20 @@ pub struct BloomStaging {
     pub probes: u64,
     /// Of `probes`, those that staged a new key (`StagingCounts::staged`).
     pub staged: u64,
-    /// Keys the builders' finish hashed: each block's `staged` read when its
-    /// builder is finished, which hashes every staged key once.
+    /// BLAKE3 key hashes the object's builder computed
+    /// (`BloomBuilder::keys_hashed`, read after the last block).
     pub hashed: u64,
 }
 
 impl BloomStaging {
-    /// Adds one block's builder, read as its `finish` is about to run.
+    /// Adds one block's staging counts, read as its filter is about to be
+    /// finished. `hashed` is not a per-block count: the caller sets it from
+    /// the builder once the object's last block is finished.
     fn add_block(&mut self, c: crate::bloom::StagingCounts) {
         self.keys += c.keys;
         self.keys_cached += c.keys_cached;
         self.probes += c.probes;
         self.staged += c.staged;
-        self.hashed += c.staged;
     }
 
     /// Adds another object's counts to this sum.
@@ -1176,6 +1181,11 @@ impl RlogWriter {
         let mut min_obs = i64::MAX;
         let mut max_obs = i64::MIN;
 
+        // One builder for the object: a block's filter is finished from the
+        // keys staged in that block, and a key of an earlier block keeps its
+        // arena entry and its hash.
+        let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
+
         for (blk_idx, span) in block_spans.iter().enumerate() {
             let block_rows = &rows[span.clone()];
             let blk_idx_u32 = blk_idx as u32;
@@ -1279,7 +1289,6 @@ impl RlogWriter {
             // Bloom over body, severity_text, and string columns.
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
-            let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
             if self.token_blooms {
                 for row in block_rows {
                     builder.insert_text_str(COL_BODY, &row.body, EXACT_BLOOM_MAX);
@@ -1295,7 +1304,7 @@ impl RlogWriter {
             }
             bloom_probe::record(&builder);
             bloom_staging.add_block(builder.staging_counts());
-            bloom_entries.push(builder.finish_exact());
+            bloom_entries.push(builder.finish_exact_reset());
             #[cfg(feature = "stage-timing")]
             {
                 bloom_total_ns +=
@@ -1323,6 +1332,8 @@ impl RlogWriter {
 
             blocks.push(out);
         }
+        bloom_staging.hashed = builder.keys_hashed();
+        drop(builder);
 
         // Block accounting is done; everything from here only needs the row
         // count (FIELD_DIR null counts below, the footer's `record_count`).
@@ -2228,6 +2239,8 @@ impl RlogWriter {
         // One block's bloom-fed cell values per dynamic column, indexed like
         // `cell_bloom`, in block row order; emptied by each block's bloom.
         let mut bloom_cells: Vec<Vec<&[u8]>> = vec![Vec::new(); columns.len()];
+        // One builder for the object, as in `build_object`.
+        let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
         clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
@@ -2558,7 +2571,6 @@ impl RlogWriter {
             // Bloom over body, severity_text, and string columns.
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
-            let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
             if self.token_blooms {
                 for &g in block_rows {
                     insert_text(&mut builder, COL_BODY, g_body[g]);
@@ -2627,7 +2639,7 @@ impl RlogWriter {
             }
             bloom_probe::record(&builder);
             bloom_staging.add_block(builder.staging_counts());
-            bloom_entries.push(builder.finish_exact());
+            bloom_entries.push(builder.finish_exact_reset());
             #[cfg(feature = "stage-timing")]
             {
                 bloom_total_ns +=
@@ -2652,6 +2664,9 @@ impl RlogWriter {
             blocks.push(out);
             clock.lap(Section::GroupLayout);
         }
+        bloom_staging.hashed = builder.keys_hashed();
+        drop(builder);
+        clock.lap(Section::Bloom);
 
         // Everything per row is read for the last time in or before the loop
         // above: the gathered row arrays, the permutation, the dictionaries
@@ -7070,12 +7085,13 @@ mod tests {
         for (i, region) in regions.iter().enumerate() {
             assert_eq!(
                 region.matches("BloomBuilder::new(").count(),
-                1,
-                "timed region {i} opens on exactly one bloom builder"
+                0,
+                "timed region {i} makes no builder: the object's one builder \
+                 is made ahead of the block loop"
             );
             assert_eq!(
                 region
-                    .matches(concat!("builder.", "finish_exact()"))
+                    .matches(concat!("builder.", "finish_exact_reset()"))
                     .count(),
                 1,
                 "timed region {i} closes on exactly one bloom finish"

@@ -11,7 +11,7 @@
 //! and field-scoped (the column id is hashed in) so a `body` match never
 //! collides with an `attr.k` match.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
@@ -167,6 +167,14 @@ fn probe_bits(h: &KeyHash, k: u8, block_count: u64) -> impl Iterator<Item = u64>
     (0..u64::from(k)).map(move |i| base + (g1.wrapping_add(i.wrapping_mul(g2)) % BLOCK_BITS))
 }
 
+/// A key's `(block, g1, g2)` from [`key_hash`].
+type Triple = (u64, u64, u64);
+
+/// The most heap a builder's staged set keeps from one block to the next
+/// ([`BloomBuilder::finish_exact_reset`]): 16 MiB of arena, slot table and
+/// triples, counted by capacity.
+pub const OBJECT_STAGING_MAX_BYTES: usize = 16 << 20;
+
 /// The number of distinct triples in `triples`, which it reorders.
 ///
 /// Equal triples have equal `block`s, so they share the bucket the top bits
@@ -174,13 +182,13 @@ fn probe_bits(h: &KeyHash, k: u8, block_count: u64) -> impl Iterator<Item = u64>
 /// buckets holding more than one triple, and only the triples in those are
 /// sorted and compared: at most about an eighth of them for BLAKE3 output.
 /// Triples ground to share a bucket cost at most a sort of all of them.
-fn distinct_triples(triples: &mut [(u64, u64, u64)]) -> usize {
+fn distinct_triples(triples: &mut [Triple]) -> usize {
     let n = triples.len();
     if n < 2 {
         return n;
     }
     let bits = n.saturating_mul(8).next_power_of_two().trailing_zeros();
-    let bucket = |t: &(u64, u64, u64)| (t.0 >> (64 - bits)) as usize;
+    let bucket = |t: &Triple| (t.0 >> (64 - bits)) as usize;
     let words = ((1usize << bits) / 64).max(1);
     let mut once = vec![0u64; words];
     let mut twice = vec![0u64; words];
@@ -205,6 +213,33 @@ fn distinct_triples(triples: &mut [(u64, u64, u64)]) -> usize {
     let shared = &mut triples[..shared];
     shared.sort_unstable();
     n - shared.windows(2).filter(|w| w[0] == w[1]).count()
+}
+
+/// The serialized filter of `triples`, which it reorders: `m_bits` uvarint,
+/// `k` u8, `seed` u64 LE, then the bit array. `size` maps the unrounded bit
+/// target for the distinct triple count to `m_bits`, which must be a nonzero
+/// multiple of 512.
+fn encode_filter(seed: u64, triples: &mut [Triple], size: impl FnOnce(u64) -> u64) -> Vec<u8> {
+    let n = distinct_triples(triples) as f64;
+    let target = (n * BITS_PER_ELEM).ceil() as u64;
+    let m_bits = size(target);
+    let block_count = m_bits / BLOCK_BITS;
+    let bit_bytes = (m_bits / 8) as usize;
+    // At most 10 uvarint bytes, `k`, and the 8-byte seed.
+    let mut out = Vec::with_capacity(10 + 1 + 8 + bit_bytes);
+    put_uvarint(&mut out, m_bits);
+    out.push(K);
+    out.extend_from_slice(&seed.to_le_bytes());
+    let header = out.len();
+    out.resize(header + bit_bytes, 0);
+    let bits = &mut out[header..];
+    for &(block, g1, g2) in triples.iter() {
+        let h = KeyHash { block, g1, g2 };
+        for bit in probe_bits(&h, K, block_count) {
+            set_bit(bits, bit);
+        }
+    }
+    out
 }
 
 fn set_bit(bits: &mut [u8], bit: u64) {
@@ -235,21 +270,20 @@ pub struct StagingCounts {
 }
 
 /// Accumulates distinct `(column_id, token)` keys, then sizes and serializes a
-/// blocked bloom filter for them.
+/// blocked bloom filter for them. A builder builds one filter
+/// ([`BloomBuilder::finish`], [`BloomBuilder::finish_exact`]) or the filters
+/// of an object's row blocks in turn ([`BloomBuilder::finish_exact_reset`]).
 ///
 /// The staged key is the raw `column_id_le || token` bytes, deduplicated
 /// before any BLAKE3 is computed. A CPU profile of ingest attributed 57% of
 /// per-row time to `key_hash` before this change (issue #1518) -- a
-/// basis-independent figure. Per block (a `BloomBuilder` is one per row
-/// block, not per object), `insert` runs `inserts_per_block /
-/// distinct_per_block` times more often than there are distinct keys; the
-/// object-level ratio (20x-349x, issue #1518) is an upper bound on that
-/// per-builder ratio, not the ratio itself, since a token spanning multiple
-/// blocks counts once in the per-object distinct total but once per builder.
-/// Staging the raw key first defers `key_hash` to `finish`, which runs it
-/// exactly once per distinct key: the same `n` BLAKE3 invocations now all run
-/// inside one `finish` call instead of being spread across `insert` calls.
-/// The emitted bytes are unchanged: `finish` reconstructs the same
+/// basis-independent figure. `insert` runs far more often than there are
+/// distinct keys: 20x-349x over an object (issue #1518), and less over one
+/// block, since a token spanning several blocks counts once in the object's
+/// distinct total and once in each block's. Staging the raw key first defers
+/// `key_hash` to the finish calls, which run it once per key the staged set
+/// holds and has not hashed yet.
+/// The emitted bytes are unchanged: a finish reconstructs the same
 /// `(block, g1, g2)` triple set the old insert-time hashing produced (it even
 /// re-deduplicates by triple, so a BLAKE3 collision between two distinct raw
 /// keys still collapses to one, matching the old distinct-triple count that
@@ -262,18 +296,35 @@ pub struct StagingCounts {
 /// with no allocation of its own (issue #3853): the arena grows by half and
 /// the table doubles, so allocations grow with the logarithm of the key
 /// count. Per distinct key with a token under 255 bytes, staging holds
-/// `5 + token.len()` arena bytes plus up to about half that again in growth
-/// headroom, and 8-byte slots at a load between 3/8 (just after a doubling)
-/// and 3/4 (just before one), roughly 11 to 21 bytes; while the table
-/// doubles, the old and new tables are both live, 32 bytes per key at that
-/// moment.
+/// `13 + token.len()` arena bytes (8 of them the key's block stamp and
+/// ordinal) plus up to about half that again in growth headroom, and 8-byte
+/// slots at a load between 3/8 (just after a doubling) and 3/4 (just before
+/// one), roughly 11 to 21 bytes; while the table doubles, the old and new
+/// tables are both live, 32 bytes per key at that moment.
 ///
-/// `finish` takes `self` by value and frees the front caches and the table,
-/// then hashes each key straight from the arena into a `Vec` of 24-byte
-/// triples sized to the key count, and frees the arena before counting the
-/// distinct triples ([`distinct_triples`], whose two bitmaps take 1 to 2
-/// bytes per key each). Its peak is the arena and the triples together. The
-/// filter bits are set in place in the returned `Vec`.
+/// `finish` and `finish_exact` take `self` by value and free the front
+/// caches and the table, then hash each key not hashed yet straight from the
+/// arena into a `Vec` of 24-byte triples (sized to the key count when the
+/// builder has finished no block before), and free the arena before counting
+/// the distinct triples ([`distinct_triples`], whose two bitmaps take 1 to 2
+/// bytes per key each). Their peak is the arena and the triples together.
+/// The filter bits are set in place in the returned `Vec`.
+///
+/// [`BloomBuilder::finish_exact_reset`] keeps the staged set for the next
+/// block instead (issue #3853): the arena, the table, and one 24-byte triple
+/// per key, hashed by the first finish after the key was staged. Each key
+/// carries the block that last staged it, so staging a key of an earlier
+/// block again is the same SipHash probe, a stamp write and a 4-byte ordinal
+/// pushed on the block's list, with no arena append and no second BLAKE3. A
+/// block's filter is built from the triples of the keys staged in that
+/// block. Between blocks the set's heap (arena, table and triples, by
+/// capacity) is at most [`OBJECT_STAGING_MAX_BYTES`]: a block that ends above
+/// that is finished from the set, and the set is then freed, so the next
+/// block stages into an empty one. Inside a block the set grows by the
+/// block's novel keys at the per-key cost above, plus the triples. The
+/// builder also keeps two buffers sized by its largest block so far: the
+/// 4-byte ordinals of the keys staged again, and that block's own copy of
+/// its 24-byte triples.
 ///
 /// Two fixed-size, direct-mapped front caches sit in front of `staged`
 /// (issue #4943): `recent_keys`, 512 slots of recently staged keys, and
@@ -281,15 +332,17 @@ pub struct StagingCounts {
 /// [`BloomBuilder::insert_text`]). Each slot is a [`RecentSlot`] of 72 bytes
 /// (a 4-byte column id, a length byte, a flag byte and 64 key bytes), so the
 /// two add exactly `(512 + 256) * 72 = 55,296` bytes per builder, whatever
-/// the key count. They are allocated on the first insert and freed when
-/// `finish` starts, so the per-key peak above is unchanged. The struct itself
-/// grows by two `Vec` headers and the six `u64` of [`StagingCounts`],
-/// `2 * 24 + 48 = 96` bytes. The staging phase's bound therefore grows by
-/// a fixed 55,392 bytes, whatever the key count. A key slot only ever holds
-/// a key already in `staged`; a value slot holds a value whose token keys
-/// are in `staged`, flagged with whether its exact bytes are too. A hit
-/// compares the full bytes, so a cache can skip only work that would stage
-/// nothing new; a miss falls through to `staged`.
+/// the key count. They are allocated on the first insert and freed when a
+/// by-value finish starts, so the per-key peak above is unchanged;
+/// `finish_exact_reset` empties every slot and keeps the allocation. The
+/// struct itself grows by two `Vec` headers and the six `u64` of
+/// [`StagingCounts`], `2 * 24 + 48 = 96` bytes. The staging phase's bound
+/// therefore grows by a fixed 55,392 bytes, whatever the key count. A key
+/// slot only ever holds a key staged in the current block; a value slot
+/// holds a value whose token keys are staged in the current block, flagged
+/// with whether its exact bytes are too. A hit compares the full bytes, so a
+/// cache can skip only work that would stage nothing new; a miss falls
+/// through to `staged`.
 ///
 /// `staged` hashes with std's SipHash `RandomState`: it holds tenant-chosen
 /// tokens (owner decision on issue #3228). The hasher does not change which
@@ -303,13 +356,20 @@ pub struct BloomBuilder {
     seed: u64,
     /// Distinct `(column_id, token)` keys.
     staged: StagedKeys,
-    /// Keys known to be in `staged`, `1 << RECENT_KEY_BITS` slots once the
-    /// first key arrives.
+    /// Keys known to be staged in the current block, `1 << RECENT_KEY_BITS`
+    /// slots once the first key arrives.
     recent_keys: Vec<RecentSlot>,
-    /// Text values whose keys are all in `staged`, `1 << RECENT_VALUE_BITS`
-    /// slots once the first value arrives.
+    /// Text values whose keys are all staged in the current block,
+    /// `1 << RECENT_VALUE_BITS` slots once the first value arrives.
     recent_values: Vec<RecentSlot>,
+    /// The current block's staging calls.
     counts: StagingCounts,
+    /// `key_hash` calls this builder's finishes have made.
+    hashed: u64,
+    /// The finished block's triples, kept for its capacity.
+    block_triples: Vec<Triple>,
+    /// [`OBJECT_STAGING_MAX_BYTES`], lowered by tests.
+    retain_limit: usize,
 }
 
 /// One slot of [`StagedKeys::slots`]: the high 32 bits of a staged key's
@@ -332,8 +392,23 @@ const LONG_LEN: u8 = u8::MAX;
 /// fits a [`Slot`]'s `u32`. Keys past it go to [`StagedKeys::overflow`].
 const ARENA_LIMIT: usize = u32::MAX as usize - 1;
 
+/// Bytes of an arena entry ahead of its column id: the block that last
+/// staged the key, then the key's ordinal, 4 bytes LE each.
+const ENTRY_HEAD: usize = 8;
+
+/// A key staged once `StagedKeys::bytes` could not take it.
+struct OverflowKey {
+    /// The block that last staged the key.
+    block: u32,
+    /// The key's triple, once a finish has hashed it.
+    triple: Option<Triple>,
+}
+
 /// A set of distinct `(column_id, token)` keys: each key's entry back to back
-/// in `bytes`, in staging order, and an open-addressing table over them.
+/// in `bytes`, in staging order, and an open-addressing table over them. The
+/// set outlives a block ([`StagedKeys::next_block`]); each key records the
+/// block that last staged it, and the keys staged in the current block are
+/// the ones stamped with `block`.
 ///
 /// Hashed with std's SipHash `RandomState`, not a faster non-SipHash hasher:
 /// the keys are tenant-chosen tokens, nothing caps how many distinct keys a
@@ -343,17 +418,33 @@ const ARENA_LIMIT: usize = u32::MAX as usize - 1;
 #[derive(Default)]
 struct StagedKeys {
     hasher: RandomState,
-    /// One entry per staged key: the column id (4 bytes LE), the token length
-    /// (one byte below [`LONG_LEN`], else [`LONG_LEN`] and 4 bytes LE), then
-    /// the token bytes.
+    /// One entry per key: the block that last staged it and its ordinal
+    /// among the entries ([`ENTRY_HEAD`]), the column id (4 bytes LE), the
+    /// token length (one byte below [`LONG_LEN`], else [`LONG_LEN`] and 4
+    /// bytes LE), then the token bytes.
     bytes: Vec<u8>,
     /// Linear probing over a power-of-two slot count, at most 3/4 full.
     slots: Vec<Slot>,
     /// Keys in `slots`.
     keys: usize,
+    /// The triple of each entry before `hashed_at`, by ordinal.
+    triples: Vec<Triple>,
+    /// The offset in `bytes` of the first entry with no triple yet.
+    hashed_at: usize,
+    /// The block being staged.
+    block: u32,
+    /// `keys` when the block started: entries from this ordinal on were
+    /// first staged in the current block.
+    block_first: usize,
+    /// Ordinals below `block_first` staged again in the current block.
+    block_repeats: Vec<u32>,
     /// Keys staged once `bytes` could not take them, as `column_id_le ||
     /// token`. Empty unless a builder stages about 4 GiB of keys.
-    overflow: HashSet<Box<[u8]>>,
+    overflow: HashMap<Box<[u8]>, OverflowKey>,
+    /// Keys of `overflow` staged in the current block.
+    block_overflow: usize,
+    /// Heap charged for `overflow`: each key's bytes and its map entry.
+    overflow_bytes: usize,
     /// [`ARENA_LIMIT`], lowered by tests to reach `overflow`.
     limit: usize,
     /// Every key gets tag 0, so every key shares one probe sequence and each
@@ -362,23 +453,23 @@ struct StagedKeys {
     collide: bool,
 }
 
+/// The 4 bytes at `at` in `bytes`, little-endian.
+fn le_u32(bytes: &[u8], at: usize) -> u32 {
+    let mut v = [0u8; 4];
+    v.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(v)
+}
+
 /// The entry at `at` in `bytes`: its column id, its token, and the offset
 /// just past it.
 fn arena_entry(bytes: &[u8], at: usize) -> (u32, &[u8], usize) {
-    let mut col = [0u8; 4];
-    col.copy_from_slice(&bytes[at..at + 4]);
-    let (len, start) = if bytes[at + 4] < LONG_LEN {
-        (usize::from(bytes[at + 4]), at + 5)
+    let key = at + ENTRY_HEAD;
+    let (len, start) = if bytes[key + 4] < LONG_LEN {
+        (usize::from(bytes[key + 4]), key + 5)
     } else {
-        let mut len = [0u8; 4];
-        len.copy_from_slice(&bytes[at + 5..at + 9]);
-        (u32::from_le_bytes(len) as usize, at + 9)
+        (le_u32(bytes, key + 5) as usize, key + 9)
     };
-    (
-        u32::from_le_bytes(col),
-        &bytes[start..start + len],
-        start + len,
-    )
+    (le_u32(bytes, key), &bytes[start..start + len], start + len)
 }
 
 impl StagedKeys {
@@ -389,10 +480,11 @@ impl StagedKeys {
         }
     }
 
-    /// Stages `(column_id, token)` unless it is already staged; true when it
-    /// was not. One SipHash and one probe sequence either way, and no
-    /// allocation beyond the amortized growth of `bytes` and `slots`; a key
-    /// past the arena limit also takes the overflow set's lookup and a box.
+    /// Stages `(column_id, token)` in the current block unless the block has
+    /// it already; true when it did not. One SipHash and one probe sequence
+    /// either way, and no allocation beyond the amortized growth of `bytes`,
+    /// `slots` and `block_repeats`; a key past the arena limit also takes
+    /// the overflow map's lookup and a box.
     fn insert(&mut self, column_id: u32, token: &[u8]) -> bool {
         let mut hasher = self.hasher.build_hasher();
         hasher.write(&column_id.to_le_bytes());
@@ -411,25 +503,23 @@ impl StagedKeys {
                 break;
             }
             if slot.tag == tag {
-                let (c, t, _) = arena_entry(&self.bytes, slot.at as usize - 1);
+                let at = slot.at as usize - 1;
+                let (c, t, _) = arena_entry(&self.bytes, at);
                 if c == column_id && t == token {
-                    return false;
+                    return self.stage_again(at);
                 }
             }
             i = (i + 1) & mask;
         }
         let at = self.bytes.len();
-        let head = if token.len() < usize::from(LONG_LEN) {
-            5
-        } else {
-            9
-        };
-        let need = head + token.len();
-        // `bytes` only grows, so a key that does not fit now never will, and
-        // a key is in exactly one of `slots` and `overflow`.
+        let short = token.len() < usize::from(LONG_LEN);
+        let need = ENTRY_HEAD + if short { 5 } else { 9 } + token.len();
+        // `bytes` only grows until the whole set is freed, so a key that
+        // does not fit now never will, and a key is in exactly one of
+        // `slots` and `overflow`.
         let fits = at.checked_add(need).is_some_and(|end| end <= self.limit);
-        let at_plus_one = match u32::try_from(at + 1) {
-            Ok(v) if fits => v,
+        let (at_plus_one, ordinal) = match (u32::try_from(at + 1), u32::try_from(self.keys)) {
+            (Ok(at_plus_one), Ok(ordinal)) if fits => (at_plus_one, ordinal),
             _ => return self.insert_overflow(column_id, token),
         };
         if self.bytes.capacity() - at < need {
@@ -438,8 +528,10 @@ impl StagedKeys {
             self.bytes
                 .reserve_exact(need.max(self.bytes.capacity() / 2).max(256));
         }
+        self.bytes.extend_from_slice(&self.block.to_le_bytes());
+        self.bytes.extend_from_slice(&ordinal.to_le_bytes());
         self.bytes.extend_from_slice(&column_id.to_le_bytes());
-        if head == 5 {
+        if short {
             self.bytes.push(token.len() as u8);
         } else {
             self.bytes.push(LONG_LEN);
@@ -455,13 +547,137 @@ impl StagedKeys {
         true
     }
 
-    /// The staging path for a key `bytes` cannot take: a SipHash set of
-    /// boxed keys.
+    /// Stages the entry at `at` in the current block unless it is stamped
+    /// with it already; true when it was not. The entry keeps its bytes and
+    /// its triple: only its stamp changes, and its ordinal joins the block.
+    fn stage_again(&mut self, at: usize) -> bool {
+        if le_u32(&self.bytes, at) == self.block {
+            return false;
+        }
+        let block = self.block.to_le_bytes();
+        self.bytes[at..at + 4].copy_from_slice(&block);
+        self.block_repeats.push(le_u32(&self.bytes, at + 4));
+        true
+    }
+
+    /// The staging path for a key `bytes` cannot take: a SipHash map of
+    /// boxed keys, each with the block that last staged it.
     fn insert_overflow(&mut self, column_id: u32, token: &[u8]) -> bool {
         let mut key = Vec::with_capacity(4 + token.len());
         key.extend_from_slice(&column_id.to_le_bytes());
         key.extend_from_slice(token);
-        self.overflow.insert(key.into_boxed_slice())
+        if let Some(staged) = self.overflow.get_mut(key.as_slice()) {
+            if staged.block == self.block {
+                return false;
+            }
+            staged.block = self.block;
+        } else {
+            self.overflow_bytes +=
+                key.len() + std::mem::size_of::<(Box<[u8]>, OverflowKey)>();
+            self.overflow.insert(
+                key.into_boxed_slice(),
+                OverflowKey {
+                    block: self.block,
+                    triple: None,
+                },
+            );
+        }
+        self.block_overflow += 1;
+        true
+    }
+
+    /// Hashes every entry that has no triple yet, in arena order, and
+    /// returns how many it hashed. `extra` is how many more triples the
+    /// caller will push when `triples` is still empty.
+    fn hash_new(&mut self, seed: u64, extra: usize) -> u64 {
+        let new = self.keys - self.triples.len();
+        let free = self.triples.capacity() - self.triples.len();
+        if self.triples.is_empty() {
+            self.triples.reserve_exact(new + extra);
+        } else if free < new {
+            // By half, as the arena grows.
+            self.triples
+                .reserve_exact(new.max(self.triples.capacity() / 2));
+        }
+        let mut at = self.hashed_at;
+        while at < self.bytes.len() {
+            let (column_id, token, next) = arena_entry(&self.bytes, at);
+            let h = key_hash(seed, column_id, token);
+            self.triples.push((h.block, h.g1, h.g2));
+            at = next;
+        }
+        self.hashed_at = at;
+        new as u64
+    }
+
+    /// Appends to `out` the triple of every overflow key staged in the
+    /// current block, hashing those with none yet, and returns how many it
+    /// hashed.
+    fn overflow_triples(&mut self, seed: u64, out: &mut Vec<Triple>) -> u64 {
+        if self.block_overflow == 0 {
+            return 0;
+        }
+        let mut hashed = 0;
+        for (key, staged) in &mut self.overflow {
+            if staged.block != self.block {
+                continue;
+            }
+            let triple = match staged.triple {
+                Some(triple) => triple,
+                None => {
+                    let h = key_hash(seed, le_u32(key, 0), &key[4..]);
+                    hashed += 1;
+                    *staged.triple.insert((h.block, h.g1, h.g2))
+                }
+            };
+            out.push(triple);
+        }
+        hashed
+    }
+
+    /// Replaces `out` with the triples of the arena keys staged in the
+    /// current block: those staged again, then those first staged in it.
+    /// Every entry must have its triple ([`StagedKeys::hash_new`]).
+    fn block_triples(&self, out: &mut Vec<Triple>) {
+        out.clear();
+        let first = &self.triples[self.block_first..];
+        out.reserve(self.block_repeats.len() + first.len() + self.block_overflow);
+        out.extend(
+            self.block_repeats
+                .iter()
+                .map(|&ordinal| self.triples[ordinal as usize]),
+        );
+        out.extend_from_slice(first);
+    }
+
+    /// The set's heap, by capacity: the arena, the slot table, the triples
+    /// and the overflow keys.
+    fn retained_bytes(&self) -> usize {
+        self.bytes.capacity()
+            + self.slots.len() * std::mem::size_of::<Slot>()
+            + self.triples.capacity() * std::mem::size_of::<Triple>()
+            + self.overflow_bytes
+    }
+
+    /// Starts the next block with nothing staged in it. The keys and their
+    /// triples stay, unless they hold more than `retain_limit` bytes or the
+    /// block counter is spent: then the set is freed and starts empty.
+    fn next_block(&mut self, retain_limit: usize) {
+        self.block_repeats.clear();
+        self.block_overflow = 0;
+        if self.block == u32::MAX || self.retained_bytes() > retain_limit {
+            self.bytes = Vec::new();
+            self.slots = Vec::new();
+            self.keys = 0;
+            self.triples = Vec::new();
+            self.hashed_at = 0;
+            self.overflow = HashMap::new();
+            self.overflow_bytes = 0;
+            self.block = 0;
+        } else {
+            self.block += 1;
+        }
+        self.block_first = self.keys;
     }
 
     /// Doubles the slot table (16 slots at first), placing each key by its
@@ -499,13 +715,24 @@ impl BloomBuilder {
             recent_keys: Vec::new(),
             recent_values: Vec::new(),
             counts: StagingCounts::default(),
+            hashed: 0,
+            block_triples: Vec::new(),
+            retain_limit: OBJECT_STAGING_MAX_BYTES,
         }
     }
 
-    /// What this builder's staging calls have done so far.
+    /// What this builder's staging calls have done since it was made or last
+    /// reset ([`BloomBuilder::finish_exact_reset`]).
     #[doc(hidden)]
     pub fn staging_counts(&self) -> StagingCounts {
         self.counts
+    }
+
+    /// BLAKE3 key hashes this builder's finishes have computed since it was
+    /// made, over every block it finished. A key staged in several blocks is
+    /// hashed once while the builder keeps its staged set between them.
+    pub fn keys_hashed(&self) -> u64 {
+        self.hashed
     }
 
     /// Stages one field-scoped token. Duplicates collapse; the filter is
@@ -545,7 +772,8 @@ impl BloomBuilder {
         self.recent_keys[slot].set(column_id, token, true);
     }
 
-    /// Adds `column_id_le || token` to `staged` unless it is already there.
+    /// Stages `column_id_le || token` in the current block unless the block
+    /// has it already.
     fn stage(&mut self, column_id: u32, token: &[u8]) {
         self.counts.probes += 1;
         if self.staged.insert(column_id, token) {
@@ -630,63 +858,65 @@ impl BloomBuilder {
         self.finish_sized(|target| target.max(BLOCK_BITS).div_ceil(BLOCK_BITS) * BLOCK_BITS)
     }
 
-    /// The shared body of the two `finish` forms; `size` maps the unrounded
-    /// bit target to `m_bits`, which must be a nonzero multiple of 512.
-    fn finish_sized(self, size: impl FnOnce(u64) -> u64) -> Vec<u8> {
-        let BloomBuilder {
-            seed,
-            staged,
-            recent_keys,
-            recent_values,
-            counts: _,
-        } = self;
-        drop(recent_keys);
-        drop(recent_values);
-        let StagedKeys {
-            bytes,
-            slots,
-            keys,
-            overflow,
-            ..
-        } = staged;
-        drop(slots);
+    /// [`BloomBuilder::finish_exact`] for the current block, leaving the
+    /// builder ready for the object's next block: the returned bytes are the
+    /// ones a new builder given this block's staging calls would finish to.
+    ///
+    /// The next block starts with nothing staged, empty front caches and
+    /// zero [`StagingCounts`]. The staged set keeps its keys and their
+    /// triples, so a key the next block stages again is not appended or
+    /// hashed again, unless the set holds more than
+    /// [`OBJECT_STAGING_MAX_BYTES`] when this block ends: then it is freed.
+    pub fn finish_exact_reset(&mut self) -> Vec<u8> {
+        self.finish_sized_reset(|target| target.max(BLOCK_BITS).div_ceil(BLOCK_BITS) * BLOCK_BITS)
+    }
+
+    /// The shared body of the two by-value `finish` forms; `size` maps the
+    /// unrounded bit target to `m_bits`, which must be a nonzero multiple of
+    /// 512.
+    fn finish_sized(mut self, size: impl FnOnce(u64) -> u64) -> Vec<u8> {
+        self.recent_keys = Vec::new();
+        self.recent_values = Vec::new();
+        let seed = self.seed;
+        let staged = &mut self.staged;
+        staged.slots = Vec::new();
         // Hash each distinct raw key once, then dedup by triple exactly as the
         // old insert-time path did (idempotent for bit-setting, but the
         // distinct-triple count is what sizes the filter).
-        let mut triples: Vec<(u64, u64, u64)> = Vec::with_capacity(keys + overflow.len());
-        let mut at = 0;
-        while at < bytes.len() {
-            let (column_id, token, next) = arena_entry(&bytes, at);
-            let h = key_hash(seed, column_id, token);
-            triples.push((h.block, h.g1, h.g2));
-            at = next;
+        staged.hash_new(seed, staged.block_overflow);
+        let mut triples = if staged.block_first == 0 {
+            // Every arena key was first staged in this block.
+            std::mem::take(&mut staged.triples)
+        } else {
+            let mut block = Vec::new();
+            staged.block_triples(&mut block);
+            staged.triples = Vec::new();
+            block
+        };
+        staged.bytes = Vec::new();
+        staged.overflow_triples(seed, &mut triples);
+        encode_filter(seed, &mut triples, size)
+    }
+
+    /// The body of [`BloomBuilder::finish_exact_reset`], for any sizing.
+    fn finish_sized_reset(&mut self, size: impl FnOnce(u64) -> u64) -> Vec<u8> {
+        self.hashed += self.staged.hash_new(self.seed, 0);
+        let mut triples = std::mem::take(&mut self.block_triples);
+        self.staged.block_triples(&mut triples);
+        self.hashed += self.staged.overflow_triples(self.seed, &mut triples);
+        let out = encode_filter(self.seed, &mut triples, size);
+        triples.clear();
+        self.block_triples = triples;
+        // A slot says its key is staged in the block that just ended.
+        for slot in self
+            .recent_keys
+            .iter_mut()
+            .chain(self.recent_values.iter_mut())
+        {
+            slot.len = EMPTY_SLOT;
         }
-        drop(bytes);
-        for key in overflow {
-            let mut col = [0u8; 4];
-            col.copy_from_slice(&key[..4]);
-            let h = key_hash(seed, u32::from_le_bytes(col), &key[4..]);
-            triples.push((h.block, h.g1, h.g2));
-        }
-        let n = distinct_triples(&mut triples) as f64;
-        let target = (n * BITS_PER_ELEM).ceil() as u64;
-        let m_bits = size(target);
-        let block_count = m_bits / BLOCK_BITS;
-        let bit_bytes = (m_bits / 8) as usize;
-        // At most 10 uvarint bytes, `k`, and the 8-byte seed.
-        let mut out = Vec::with_capacity(10 + 1 + 8 + bit_bytes);
-        put_uvarint(&mut out, m_bits);
-        out.push(K);
-        out.extend_from_slice(&seed.to_le_bytes());
-        let header = out.len();
-        out.resize(header + bit_bytes, 0);
-        let bits = &mut out[header..];
-        for &(block, g1, g2) in &triples {
-            let h = KeyHash { block, g1, g2 };
-            for bit in probe_bits(&h, K, block_count) {
-                set_bit(bits, bit);
-            }
-        }
+        self.counts = StagingCounts::default();
+        self.staged.next_block(self.retain_limit);
         out
     }
 }
@@ -1825,7 +2055,8 @@ mod staged_keys_tests {
     }
 
     /// An arena entry reads back as written on both sides of the one-byte
-    /// length.
+    /// length, behind its 8-byte stamp and ordinal: 13 bytes ahead of a
+    /// token under 255 bytes, 17 ahead of a longer one.
     #[test]
     fn arena_entries_round_trip_short_and_long_tokens() {
         let mut staged = StagedKeys::new();
@@ -1839,9 +2070,11 @@ mod staged_keys_tests {
         }
         let mut at = 0;
         for (i, t) in tokens.iter().enumerate() {
+            assert_eq!(le_u32(&staged.bytes, at), 0, "staged in block 0");
+            assert_eq!(le_u32(&staged.bytes, at + 4), i as u32, "its ordinal");
             let (col, tok, next) = arena_entry(&staged.bytes, at);
             assert_eq!((col, tok), (i as u32, t.as_slice()));
-            let head = if t.len() < 255 { 5 } else { 9 };
+            let head = if t.len() < 255 { 13 } else { 17 };
             assert_eq!(next - at, head + t.len());
             at = next;
         }
