@@ -43,14 +43,22 @@ to four decimals only where it is printed. Figures:
                        timeout
   hot_cache_leaks      hot tries whose data bytes fall below leak_ratio of
                        their cold try's (each also printed as a LEAK line).
-                       A try's data bytes are its S3 wire bytes less the
-                       resolve phase's (the catalog reads a hot try is served
-                       from the catalog cache) and less its plan phase's
-                       tail-section bytes (which the read cache serves on a
-                       hot try, ADR-5087 decision 4). The rest of the plan
-                       phase, whole-object and bridged-gap reads, stays in.
-                       A stats line with no tail-section key counts 0 of
-                       them. Statements with a LIMIT and no ORDER BY are
+                       A try's data bytes are its total S3 wire bytes
+                       (bytes_key) less the resolve phase's (the catalog
+                       reads a hot try is served from the catalog cache) and
+                       less its plan phase's tail-section bytes (which the
+                       read cache serves on a hot try, ADR-5087 decision 4).
+                       Every other byte counts as data: the plan phase's
+                       whole-object and bridged-gap reads, any other plan
+                       read such as .cstat, and every phase other than
+                       resolve. ADR-5087 counts only the scan, probe,
+                       keyIndex and fetch phases and the plan phase's
+                       whole-object and bridged-gap bytes. While a hot try
+                       reads no more of the extra bytes than leak_ratio of
+                       its cold try's (none, when a cache serves them), this
+                       flags every leak that definition flags and possibly
+                       more. A stats line with no tail-section key counts 0
+                       tail-section bytes. Statements with a LIMIT and no ORDER BY are
                        left out: which objects they read before the limit
                        is met varies from try to try, so their bytes move in
                        both directions with no cache involved
