@@ -166,7 +166,7 @@ rows_tag() { grep -oE '^SEARCHBENCH_ROWS=[0-9]+$' "$TMP/err" | cut -d= -f2; }
 last_stats() { tail -n 1 "$STATE/stats.jsonl"; }
 requests() { find "$STUB" -name 'request-*.json' | wc -l | tr -d ' '; }
 
-PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"scan","s3GetRequests":3,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
+PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"tailSectionGetRequests":3,"wholeObjectWireBytes":40,"wholeObjectGetRequests":1,"bridgedWireBytes":10,"bridgedGetRequests":1},{"phase":"scan","s3GetRequests":3,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
 
 q01="$(stmt Q01)"
 respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
@@ -185,9 +185,13 @@ check "query count: appends one stats line" eq "$(wc -l <"$STATE/stats.jsonl" | 
 check "query count: stats line carries tag, task, hits and rows" \
   eq "$(last_stats | jq -c '[.tag, .task, .hits, .rows, .ok, .http_status, .call]')" '["Q01","count",42,1,true,200,1]'
 check "query count: stats line sums the phases and segmentsPruned" \
-  eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[5,150,1,4]'
+  eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[9,220,1,4]'
 check "query count: stats line keeps the resolve phase's bytes apart" \
   eq "$(last_stats | jq -c '.resolveS3GetWireBytes')" '100'
+# Catches: the plan phase's whole s3GetWireBytes (70) or its whole-object
+# bytes (40) taken as its tail-section bytes.
+check "query count: stats line carries the plan phase's tail-section bytes" \
+  eq "$(last_stats | jq -c '.planTailSectionWireBytes')" '20'
 check "query count: stats elapsed equals the timing line" \
   eq "$(awk -v a="$(last_stats | jq -r .elapsed)" -v b="$(last_err)" 'BEGIN { print ((a + 0 == b + 0) ? "same" : a " vs " b) }')" same
 
@@ -209,6 +213,12 @@ run_query "$(stmt Q92)"
 check "query join: SEARCHBENCH_ROWS is the count" eq "$(rows_tag)" 7
 check "query join: the /* Q92 */ comment labels the stats line, not Q87's same text" \
   eq "$(last_stats | jq -r .tag)" Q92
+
+# Catches: a missing plan split written as null, which the judge refuses.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5}]}}'
+run_query "$q01"
+check "query count: a plan phase with no tail-section split writes 0 tail-section bytes" \
+  eq "$(last_stats | jq -c '.planTailSectionWireBytes')" '0'
 
 respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
 run_query "$q01"
