@@ -1201,6 +1201,24 @@ impl LogSegmentFetcher {
         self
     }
 
+    /// This fetcher with its re-fetch scope charging `entry`
+    /// ([`RefetchScope::charging`]): for the calls a caller makes with
+    /// `entry`'s accounting handle on a fetcher whose scope names another.
+    /// A fetcher with no scope is returned unchanged.
+    #[must_use]
+    pub fn with_refetch_entry(self, entry: QueryPhase) -> Self {
+        match self.refetch.clone() {
+            Some(scope) => self.with_refetch_scope(scope.charging(entry)),
+            None => self,
+        }
+    }
+
+    /// The re-fetch scope this fetcher reports its GETs to, if any.
+    #[must_use]
+    pub fn refetch_scope(&self) -> Option<&RefetchScope> {
+        self.refetch.as_ref()
+    }
+
     /// This fetcher's accumulating per-phase WIRE byte counter (#913): the
     /// numerator channel of fetch amplification. Clone it out before handing
     /// the fetcher to whatever will own it, then read
@@ -18398,10 +18416,17 @@ mod owned_block_plan_tests {
 
     /// Issue #5093 on the ranged path: a plan of the front-gap object, then a
     /// partition's open of one row group without the plan's directories,
-    /// through one statement's re-fetch scope. The open's suffix probe and
-    /// its front-pair GET read again exactly the bytes the plan read, so the
-    /// probe phase re-fetches the plan's GET bytes in two GETs, all of it
-    /// `OtherPhase`; the block reads re-fetch nothing.
+    /// wired as the SQL logs scan wires them: the partition's fetcher charges
+    /// the scan entry and passes the scan handle to the open, and the plan
+    /// read goes through a clone charging the plan entry with the plan
+    /// handle. The open's suffix probe and its front-pair GET read again
+    /// exactly the bytes the plan read, so the scan entry, whose handle
+    /// counted those GETs, re-fetches the plan's GET bytes in two GETs, all of
+    /// it `OtherPhase`; the block reads re-fetch nothing, and no entry's
+    /// re-fetch figures pass its own GET figures.
+    ///
+    /// Fails against charging each GET to its read label (the probe entry
+    /// would carry the re-fetch with no GET of its own).
     #[tokio::test]
     async fn an_open_after_its_plan_refetches_the_plans_bytes() {
         let fx = front_pair_gap_fixture(64).await;
@@ -18409,8 +18434,16 @@ mod owned_block_plan_tests {
         let fetcher = fx
             .fetcher
             .clone()
-            .with_refetch_scope(statement.refetch_scope(Some(0)));
+            .with_refetch_scope(statement.refetch_scope(
+                QueryPhase::Scan,
+                Some(crate::RefetchPartition {
+                    scan: 0,
+                    partition: 0,
+                }),
+            ));
         fetcher
+            .clone()
+            .with_refetch_entry(QueryPhase::Plan)
             .plan_segment_keyed(
                 &fx.seg,
                 TENANT,
@@ -18440,24 +18473,22 @@ mod owned_block_plan_tests {
                 None,
                 None,
                 FilterSections::ALL,
-                statement.probe(),
+                statement.scan(),
             )
             .await
             .expect("open");
         let snap = statement.snapshot();
         let plan_bytes = snap.plan.s3_bytes(AccountedOp::Get);
-        // The open's one handle counts all three of its GETs; the tracker
-        // charges each to its read phase, metadata to probe and blocks to
-        // scan.
+        assert_eq!(snap.plan.s3_requests(AccountedOp::Get), 2);
         assert_eq!(
-            snap.probe.s3_requests(AccountedOp::Get),
+            snap.scan.s3_requests(AccountedOp::Get),
             3,
             "the suffix probe, the front pair and one block run"
         );
         let refetch = snap.refetch;
-        assert_eq!(refetch.phase_bytes(QueryPhase::Probe), plan_bytes);
-        assert_eq!(refetch.phase_gets(QueryPhase::Probe), 2);
-        assert_eq!(refetch.phase_bytes(QueryPhase::Scan), 0);
+        assert_eq!(refetch.phase_bytes(QueryPhase::Scan), plan_bytes);
+        assert_eq!(refetch.phase_gets(QueryPhase::Scan), 2);
+        assert_eq!(refetch.phase_bytes(QueryPhase::Probe), 0);
         assert_eq!(refetch.phase_bytes(QueryPhase::Plan), 0);
         assert_eq!(
             refetch.cause_bytes(crate::RefetchCause::OtherPhase),
@@ -18465,6 +18496,15 @@ mod owned_block_plan_tests {
         );
         assert_eq!(refetch.total_bytes(), plan_bytes);
         assert_eq!(refetch.unattributed_gets, 0);
+        for phase in QueryPhase::ALL {
+            let gets = snap.phase(phase);
+            assert!(
+                refetch.phase_bytes(phase) <= gets.s3_bytes(AccountedOp::Get)
+                    && refetch.phase_gets(phase) <= gets.s3_requests(AccountedOp::Get),
+                "{} entry re-fetches more than it fetched",
+                phase.name()
+            );
+        }
     }
 
     /// A stream-attribute filter resolves against the carried STREAM_DIR: on an
@@ -20616,18 +20656,21 @@ mod refetch_whole_object_tests {
             )));
         }
         let statement = PhaseAccounting::new();
-        let p0 = fetcher
-            .clone()
-            .with_refetch_scope(statement.refetch_scope(Some(0)));
-        let p1 = fetcher
-            .clone()
-            .with_refetch_scope(statement.refetch_scope(Some(1)));
+        let partition = |partition| {
+            fetcher.clone().with_refetch_scope(statement.refetch_scope(
+                QueryPhase::Scan,
+                Some(crate::RefetchPartition { scan: 0, partition }),
+            ))
+        };
+        let (p0, p1) = (partition(0), partition(1));
         let query = LogQuery::new(i64::MIN, i64::MAX);
         let all = ColumnSelection::all();
         let planned = seg_ref(PLANNED, 1, size);
         let shared = seg_ref(SHARED, 2, size);
 
-        p0.plan_segment(&planned, TENANT, &query, statement.plan())
+        p0.clone()
+            .with_refetch_entry(QueryPhase::Plan)
+            .plan_segment(&planned, TENANT, &query, statement.plan())
             .await
             .expect("plan");
         for (fetcher, seg) in [

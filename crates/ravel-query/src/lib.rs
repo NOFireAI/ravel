@@ -85,7 +85,7 @@ pub use query_admission::{
 };
 pub use refetch::{
     REFETCH_MAX_INTERVALS, REFETCH_MAX_INTERVALS_PER_OBJECT, RefetchCause, RefetchCounts,
-    RefetchScope, RefetchTracker,
+    RefetchPartition, RefetchScope, RefetchTracker,
 };
 pub use request_budgets::{EffectiveBudgets, RequestBudgets};
 pub use segment_admission::{
