@@ -26,13 +26,15 @@ tail_cache_ratio = 0.05
 # requests and S3 GET wire bytes of that call, and the resolve phase's share of
 # those bytes, which the leak check leaves out (ADR-4991 decision 3), and the
 # plan phase's tail-section share, which the leak check also leaves out and
-# hot_tail_section_ratio sums (ADR-5087 decision 4). A line with no
-# tail_bytes_key counts 0 tail-section bytes.
+# hot_tail_section_ratio sums (ADR-5087 decision 4), and the probe phase's
+# tail-section share, which both treat the same way (issue #5121). A line with
+# no tail_bytes_key or no probe_tail_bytes_key counts 0 bytes for it.
 query_key = "tag"
 gets_key = "s3GetRequests"
 bytes_key = "s3GetWireBytes"
 resolve_bytes_key = "resolveS3GetWireBytes"
 tail_bytes_key = "planTailSectionWireBytes"
+probe_tail_bytes_key = "probeTailSectionWireBytes"
 
 [band.otel_logs_1m.rows_loaded]
 min = 1000000
