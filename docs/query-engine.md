@@ -4799,8 +4799,9 @@ and block-level reported independently:
 - `blocksScanned`: of those, blocks it read.
 - `blocksPrunedByPostings`: blocks POSTINGS ruled out.
 - `blocksSkippedByThreshold`: blocks of opened segments a logs scan skipped
-  undecoded because their minimum `ts` was above an `ORDER BY ts ... LIMIT k`
-  TopK's threshold (see "Ordered block skip for `ORDER BY ts LIMIT k`").
+  undecoded because their minimum `ts` was above an ascending `ORDER BY ts
+  ... LIMIT k` TopK's threshold, or their maximum `ts` below a descending
+  one's (see "Ordered block skip for `ORDER BY ts [DESC] LIMIT k`").
 - `segmentsSkippedByThreshold`: segments a logs scan did not open for their
   blocks for the same reason; their blocks are not in
   `blocksSkippedByThreshold`. On the whole-segment fast path such a segment
@@ -7111,7 +7112,8 @@ is the precondition ADR-0102 decision 1 names for it:
 - **Cache wired** (`ravel-server` built a read cache and called
   `LogSegmentFetcher::with_cache`, i.e. `--disable-cache` is off): the scan
   declares `target_partitions` partitions, even where the snapshot has fewer
-  segments than that. Under a confirmed ascending `ts` TopK the units are
+  segments than that. Under a confirmed `ts` TopK, ascending or
+  descending, the units are
   the global deal's runs at any partition count (see "Row-group runs are
   units, taken whole"). Otherwise, with `n > 1` partitions, each run of
   `ceil(G / n)` of a segment's `G` surviving row groups is a unit, so the
@@ -7370,7 +7372,7 @@ its 16-block, 41-column fixture phase 1 decodes 3 pages per block against the
 single-phase plan's 39 over the same 16 blocks, and un-cached, a `k = 10`
 statement moves 103,606 bytes in 14 GETs against a single pass's 29,645 in 4.
 
-#### Ordered block skip for `ORDER BY ts LIMIT k` (ADR-2677 decision 6)
+#### Ordered block skip for `ORDER BY ts [DESC] LIMIT k` (ADR-2677 decision 6)
 
 A `SortExec` with a `fetch` (a TopK) publishes a dynamic filter that is
 `true` until its heap holds `k` rows and a bound on `ts` after that, where
