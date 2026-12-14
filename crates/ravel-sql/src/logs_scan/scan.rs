@@ -1564,8 +1564,10 @@ impl LogScanStream {
         )
     }
 
-    /// Skips, undecoded, the blocks at the front of the open segment whose
-    /// minimum ts is above the TopK threshold (ADR-2677 decision 6). Called
+    /// Skips, undecoded, the blocks at the front of the open segment that the
+    /// TopK threshold excludes (ADR-2677 decision 6, [`TsBound::excludes`]):
+    /// minimum above an ascending TopK's ceiling, maximum below a descending
+    /// one's floor. Called
     /// before each block decode on the `Rows` state (the `Columnar` arm does
     /// the same inline), never on `RowFallbackBlock`, whose reopened scan
     /// re-drains blocks by position.
@@ -1574,13 +1576,13 @@ impl LogScanStream {
     /// whole-segment path's check that the decoded block sits at the drain
     /// position still holds and every later row keeps its address.
     fn skip_threshold_blocks(&mut self) {
-        let Some(ceiling) = topk_ceiling(self.topk.as_ref()) else {
+        let Some(bound) = topk_bound(self.topk.as_ref()) else {
             return;
         };
         let (LogScanState::Columnar(scan) | LogScanState::Rows(scan)) = &mut self.state else {
             return;
         };
-        let skipped = skip_blocks_above(scan, ceiling);
+        let skipped = skip_excluded_blocks(scan, bound);
         self.block_cursor += skipped;
         self.blocks.blocks_skipped_by_threshold.add(skipped);
     }
@@ -2073,7 +2075,7 @@ impl LogScanStream {
                             round.queue(|| {
                                 let order = publication_order(
                                     &this.segments,
-                                    this.topk.is_some(),
+                                    this.topk.as_ref().and_then(|topk| topk.confirmed),
                                     this.alternation.as_ref(),
                                 );
                                 counts.publish(
@@ -2208,10 +2210,10 @@ impl LogScanStream {
                             footer_counted,
                         }) => {
                             // ADR-2677 decision 6: a segment whose every row
-                            // is above the TopK threshold is not opened for
+                            // is beyond the TopK threshold is not opened for
                             // its blocks.
-                            if topk_ceiling(this.topk.as_ref()).is_some_and(|ceiling| {
-                                above_ceiling(seg.min_event_ts_ns, seg.max_event_ts_ns, ceiling)
+                            if topk_bound(this.topk.as_ref()).is_some_and(|bound| {
+                                bound.excludes(seg.min_event_ts_ns, seg.max_event_ts_ns)
                             }) {
                                 this.blocks.segments_skipped_by_threshold.add(1);
                                 this.blocks.rows_consumed.add(rows_usize(rows));
@@ -2417,8 +2419,8 @@ impl LogScanStream {
                             ));
                         }
                         None => {
-                            if let Some(ceiling) = topk_ceiling(this.topk.as_ref()) {
-                                let skipped = skip_blocks_above(scan, ceiling);
+                            if let Some(bound) = topk_bound(this.topk.as_ref()) {
+                                let skipped = skip_excluded_blocks(scan, bound);
                                 this.block_cursor += skipped;
                                 this.blocks.blocks_skipped_by_threshold.add(skipped);
                             }

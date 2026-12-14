@@ -1,7 +1,8 @@
 //! ADR-2677 decision 6 (issue #2694): an `ORDER BY ts LIMIT k` over `logs`
 //! skips every block and segment whose stored minimum `ts` is strictly above
 //! the TopK's current threshold, and returns exactly the rows the unskipped
-//! scan returns.
+//! scan returns. `ORDER BY ts DESC LIMIT k` (issue #5067) skips every block
+//! and segment whose stored maximum is strictly below it.
 //!
 //! Every comparison runs the same statement twice through a real
 //! [`ravel_sql::build_session`] over a `MemoryStore` fixture, differing in one
@@ -757,13 +758,12 @@ async fn heap_filling_late_still_matches() {
     assert_bodies_in_order(&run.rows, &debug);
 }
 
-/// Shapes the skip must leave alone: a descending `ts` (its filter is a lower
-/// bound), a string leading key (ClickBench q26), a leading key that is
-/// another column with the same order as `ts`, and an expression over `ts`.
+/// Shapes the skip must leave alone: a string leading key (ClickBench q26), a
+/// leading key that is another column with the same order as `ts`, and an
+/// expression over `ts`.
 #[tokio::test]
 async fn other_leading_keys_skip_nothing() {
     for sql in [
-        "SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 10",
         "SELECT body FROM logs WHERE severity_text <> 'DEBUG' ORDER BY body LIMIT 10",
         "SELECT ts, body FROM logs ORDER BY observed_ts LIMIT 10",
         "SELECT ts, body FROM logs ORDER BY ts + INTERVAL '1' SECOND LIMIT 10",
@@ -806,34 +806,30 @@ async fn striped_row_groups_match() {
 
 /// A pushed filter that leads with `ts` but that the skip cannot serve leaves
 /// the scan exactly as it is without one: segments opened in snapshot order,
-/// and the fast path's ranged-open prefetch at its full share. A descending
-/// TopK publishes `ts > t` and a nulls-first one `ts IS NULL OR ts < t`;
-/// neither is the sort the scan confirms its threshold against.
+/// and the fast path's ranged-open prefetch at its full share. An ascending
+/// nulls-first TopK publishes `ts IS NULL OR ts < t`, which is not a sort the
+/// scan confirms its threshold against.
 ///
-/// The ascending statement is the positive control on the same fixture: it
-/// opens the segment written last first (it holds the smallest minimum) and
-/// runs with prefetch off, so the two figures this test reads do move when a
-/// threshold is confirmed.
+/// The ascending and descending statements are the positive controls on the
+/// same fixture: they open the segment holding the smallest minimum (written
+/// last) or the largest maximum first and run with prefetch off, so the two
+/// figures this test reads do move when a threshold is confirmed.
 #[tokio::test]
 async fn unservable_ts_filters_keep_snapshot_order_and_prefetch() {
     let snapshot_order: Vec<String> = (0..SEGMENTS).map(|s| format!("logs/seg{s}.rlog")).collect();
-    for sql in [
-        "SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 10",
-        "SELECT ts, body FROM logs ORDER BY ts ASC NULLS FIRST LIMIT 10",
-    ] {
-        let (oracle, run) = oracle_and_skipping(sql, Setup::new()).await;
-        assert_eq!(oracle.first_gets, snapshot_order, "{sql}: the oracle");
-        assert_eq!(run.first_gets, snapshot_order, "{sql}: the visit order");
-        let share = oracle.scan_metric("prefetch_share");
-        assert!(share >= 2, "{sql}: the oracle prefetches, share {share}");
-        assert_eq!(run.scan_metric("prefetch_share"), share, "{sql}: prefetch");
-        assert!(!run.explain.contains("topk_threshold=ts"), "{sql}");
-        assert_eq!(
-            (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
-            (0, 0, TOTAL_BLOCKS),
-            "{sql}"
-        );
-    }
+    let sql = "SELECT ts, body FROM logs ORDER BY ts ASC NULLS FIRST LIMIT 10";
+    let (oracle, run) = oracle_and_skipping(sql, Setup::new()).await;
+    assert_eq!(oracle.first_gets, snapshot_order, "{sql}: the oracle");
+    assert_eq!(run.first_gets, snapshot_order, "{sql}: the visit order");
+    let share = oracle.scan_metric("prefetch_share");
+    assert!(share >= 2, "{sql}: the oracle prefetches, share {share}");
+    assert_eq!(run.scan_metric("prefetch_share"), share, "{sql}: prefetch");
+    assert!(!run.explain.contains("topk_threshold=ts"), "{sql}");
+    assert_eq!(
+        (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
+        (0, 0, TOTAL_BLOCKS),
+        "{sql}"
+    );
 
     let run = same_rows(
         "SELECT ts, body FROM logs ORDER BY ts LIMIT 10",
@@ -846,10 +842,62 @@ async fn unservable_ts_filters_keep_snapshot_order_and_prefetch() {
     );
     assert_eq!(run.scan_metric("prefetch_share"), 1, "no prefetch");
     assert!(
-        run.explain.contains("topk_threshold=ts"),
+        run.explain.contains("topk_threshold=ts ASC"),
         "the threshold is confirmed:\n{}",
         run.explain
     );
+
+    let run = same_rows(
+        "SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 10",
+        Setup::new(),
+    )
+    .await;
+    assert_eq!(run.first_gets[0], "logs/seg6.rlog", "largest maximum first");
+    assert_eq!(run.scan_metric("prefetch_share"), 1, "no prefetch");
+    assert!(
+        run.explain.contains("topk_threshold=ts DESC"),
+        "the threshold is confirmed:\n{}",
+        run.explain
+    );
+}
+
+/// The rows `ORDER BY ts DESC LIMIT k` over the staggered fixture must
+/// return, computed from the fixture itself.
+fn largest_bodies(k: usize) -> Vec<String> {
+    let mut all: Vec<(i64, String)> = (0..SEGMENTS)
+        .flat_map(segment_records)
+        .map(|r| (r.ts_ns, r.body))
+        .collect();
+    all.sort();
+    all.into_iter()
+        .rev()
+        .take(k)
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// Issue #5067, the descending mirror of
+/// `non_monotone_blocks_and_late_segment_are_read_first`: `ORDER BY ts DESC
+/// LIMIT 4` opens rank 7's segment (snapshot index 6, the largest maximum)
+/// first. Whichever stream the writer puts first, its first block (`k` = j to
+/// 9 + j) fills the heap and its second block (12 + j to 21 + j) raises the
+/// floor to at least `k` = 12; every later stream's first block (maximum
+/// `k` at most 11) is then below the floor and skipped, and its second block
+/// is read. Four blocks read, two skipped, and the floor (`k` = 20 of rank
+/// 7) is above every other segment's maximum, so all seven are never opened.
+#[tokio::test]
+async fn descending_reads_the_newest_segment_first_and_skips() {
+    let sql = "SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 4";
+    let run = same_rows(sql, Setup::new()).await;
+    let expected = largest_bodies(4);
+    assert_bodies_in_order(&run.rows, &expected);
+    assert_eq!(
+        (run.blocks_scanned, run.blocks_skipped, run.blocks_total),
+        (4, 2, BLOCKS_PER_SEGMENT),
+        "one segment opened, one first block per later stream skipped"
+    );
+    assert_eq!(run.first_gets, ["logs/seg6.rlog"]);
+    assert_eq!(run.segments_skipped, SEGMENTS - 1);
 }
 
 /// The striped planned path: a read cache makes the planned path deal blocks,

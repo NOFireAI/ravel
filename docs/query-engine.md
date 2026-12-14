@@ -814,20 +814,24 @@ partition:
   whenever it finishes its current one, so every surviving row group is read
   by exactly one partition
   (`every_surviving_row_group_is_consumed_exactly_once_by_one_partition`).
-  Behind a confirmed ascending `ORDER BY ts LIMIT k`
+  Behind a confirmed `ORDER BY ts LIMIT k` or `ORDER BY ts DESC LIMIT k`
   (`LogsScanExec::active_topk().is_some()`) with a read cache, at any
   partition count including one, the units and their order are the global
-  deal's, unchanged from the per-partition deal: `global_order` sorts every
-  segment's groups by `(group_key, segment index, group position)`, where
-  `group_key` is a group's least stored minimum `ts` (`i64::MIN` for a group
-  with no bound) and an unplanned segment is one unit keyed by its own
-  minimum; `global_runs` deals unit `i` to partition `i % n`, merges a
+  deal's, unchanged from the per-partition deal: ascending, `global_order`
+  sorts every segment's groups by `(group_key, segment index, group
+  position)`, where `group_key` is a group's least stored minimum `ts`
+  (`i64::MIN` for a group with no bound) and an unplanned segment is one unit
+  keyed by its own minimum; descending, it sorts them by
+  descending `group_max_key`, a group's greatest stored maximum `ts`
+  (`i64::MAX` for a group with no bound), then ascending segment index and
+  group position, and an unplanned segment is keyed by its own maximum;
+  `global_runs` deals unit `i` to partition `i % n`, merges a
   partition's consecutive groups of one segment in ascending position into
   one run, and publishes each run at the position of its first group. No
   `ceil(G / n)` cut applies, and a segment is opened once per dealt run
   (`topk_units_match_main_global_deal_with_dealt_run_merge`). The queue hands
-  units out in that order, so the earliest-`ts` groups are taken first
-  whichever partition asks and the TopK's threshold skip can cut off the rest
+  units out in that order, so the earliest-`ts` groups (the latest, under a
+  descending TopK) are taken first whichever partition asks and the TopK's threshold skip can cut off the rest
   (`topk_units_are_published_in_global_deal_order`). Otherwise the queue
   holds segments in visit order, or with a read cache and no pushed fetch
   in reverse visit order on alternate executions (see "A repeated scan
@@ -4795,8 +4799,9 @@ and block-level reported independently:
 - `blocksScanned`: of those, blocks it read.
 - `blocksPrunedByPostings`: blocks POSTINGS ruled out.
 - `blocksSkippedByThreshold`: blocks of opened segments a logs scan skipped
-  undecoded because their minimum `ts` was above an `ORDER BY ts ... LIMIT k`
-  TopK's threshold (see "Ordered block skip for `ORDER BY ts LIMIT k`").
+  undecoded because their minimum `ts` was above an ascending `ORDER BY ts
+  ... LIMIT k` TopK's threshold, or their maximum `ts` below a descending
+  one's (see "Ordered block skip for `ORDER BY ts [DESC] LIMIT k`").
 - `segmentsSkippedByThreshold`: segments a logs scan did not open for their
   blocks for the same reason; their blocks are not in
   `blocksSkippedByThreshold`. On the whole-segment fast path such a segment
@@ -7107,7 +7112,8 @@ is the precondition ADR-0102 decision 1 names for it:
 - **Cache wired** (`ravel-server` built a read cache and called
   `LogSegmentFetcher::with_cache`, i.e. `--disable-cache` is off): the scan
   declares `target_partitions` partitions, even where the snapshot has fewer
-  segments than that. Under a confirmed ascending `ts` TopK the units are
+  segments than that. Under a confirmed `ts` TopK, ascending or
+  descending, the units are
   the global deal's runs at any partition count (see "Row-group runs are
   units, taken whole"). Otherwise, with `n > 1` partitions, each run of
   `ceil(G / n)` of a segment's `G` surviving row groups is a unit, so the
@@ -7366,12 +7372,14 @@ its 16-block, 41-column fixture phase 1 decodes 3 pages per block against the
 single-phase plan's 39 over the same 16 blocks, and un-cached, a `k = 10`
 statement moves 103,606 bytes in 14 GETs against a single pass's 29,645 in 4.
 
-#### Ordered block skip for `ORDER BY ts LIMIT k` (ADR-2677 decision 6)
+#### Ordered block skip for `ORDER BY ts [DESC] LIMIT k` (ADR-2677 decision 6)
 
 A `SortExec` with a `fetch` (a TopK) publishes a dynamic filter that is
-`true` until its heap holds `k` rows and `ts < t` after that, where `t` is
-the `ts` of the heap's current worst row; with further sort keys it is
-`ts < t OR (ts = t AND ...)`, and it only ever tightens. DataFusion pushes
+`true` until its heap holds `k` rows and a bound on `ts` after that, where
+`t` is the `ts` of the heap's current worst row, and it only ever tightens:
+`ts < t` for an ascending key, `ts > t` for a descending one, and with
+further sort keys `ts < t OR (ts = t AND ...)` or `ts > t OR (ts = t AND
+...)`. A nulls-first key adds `ts IS NULL OR` in front. DataFusion pushes
 that filter to the scan during its post-optimization filter pushdown.
 `LogsScanExec` keeps the first pushed dynamic filter whose leading term
 bounds the bare `ts` column, and reports every filter unsupported, so the
@@ -7380,14 +7388,25 @@ filter itself.
 
 A kept filter does nothing until the `ConfirmTopKThreshold` physical
 optimizer rule, which runs after every built-in rule, confirms it. The rule
-collects the dynamic filter of every `SortExec` with a `fetch` whose leading
-sort key is ascending with nulls last, and confirms the scan's filter only
-when its expression id is one of them; otherwise the scan drops it. The
-filter itself does not say which operator published it or in which
-direction: a descending TopK (`ts > t`), an `ASC NULLS FIRST` TopK
-(`ts IS NULL OR ts < t`), an aggregate's `min(ts)` bound, or a hash join's
-build-side bounds can all lead with `ts`, and none of them is a threshold
-this skip can serve. Such a scan orders and pipelines exactly as without
+collects the dynamic filter and leading sort key of every `SortExec` with a
+`fetch`, and confirms the scan's filter only when its expression id is one
+of them and that key is one whose filter bounds the scan's rows
+(`confirmed_direction`); otherwise the scan drops it:
+
+- `ts ASC NULLS LAST` (`ts < t`) is confirmed ascending: `t` is a ceiling.
+- `ts DESC NULLS LAST` (`ts > t`) is confirmed descending: `t` is a floor.
+- `ts DESC NULLS FIRST` (`ts IS NULL OR ts > t`), which is what a plain
+  `ORDER BY ts DESC` gets, is confirmed descending because the logs `ts`
+  column is non-nullable (`Field::new("ts", ..., false)` in
+  `crates/ravel-sql/src/logs_schema.rs`), so no row the scan produces
+  satisfies the null branch. The rule checks the scan's `ts` field and
+  confirms nothing for this key over a nullable one.
+- `ts ASC NULLS FIRST` (`ts IS NULL OR ts < t`) is not confirmed.
+
+The filter itself does not say which operator published it or in which
+direction: an `ASC NULLS FIRST` TopK, an aggregate's `min(ts)` bound, or a
+hash join's build-side bounds can all lead with `ts`, and none of them is a
+threshold this skip can serve. Such a scan orders and pipelines exactly as without
 the filter: the fast path keeps snapshot visit order and its open
 pipelining, and the planned route keeps snapshot visit order without a
 read cache, while with one (and no pushed fetch) it publishes in reverse
@@ -7397,34 +7416,42 @@ publication direction" bullet under
 The scan keeps only the first such filter, so when another operator's
 filter reaches it ahead
 of the TopK's, nothing is confirmed and nothing is skipped. A confirmed scan
-shows `topk_threshold=ts` in a `ravel-cli sql explain` plan. The scan only
-reads `t` off the confirmed filter's current expression and uses it twice:
+shows `topk_threshold=ts ASC` or `topk_threshold=ts DESC` in a `ravel-cli
+sql explain` plan. The scan only reads `t` off the confirmed filter's
+current expression and uses it twice:
 
-- Without a read cache wired, segments are visited in
-  ascending `min_event_ts_ns` (ties by snapshot index) instead of snapshot order (dealt
-  to partitions on the whole-segment fast path, queued as units otherwise),
-  and a partition does not open a segment it owns whose `min_event_ts_ns` is
-  strictly above `t`. A row ref's segment ordinal is still the snapshot
-  index. With a read cache wired, at any partition count, the order moves
-  to row-group granularity instead: `global_order` orders every segment's
-  groups by `(group_key, segment index, group position)` and the unit queue
-  hands the global deal's runs out in that order, as described under
-  "Row-group runs are units, taken whole" above.
+- Without a read cache wired, segments are visited in ascending
+  `min_event_ts_ns` under an ascending TopK, or descending
+  `max_event_ts_ns` under a descending one (ties by snapshot index in both),
+  instead of snapshot order (dealt to partitions on the whole-segment fast
+  path, queued as units otherwise), and a partition does not open a segment
+  it owns whose `min_event_ts_ns` is strictly above a ceiling `t`, or whose
+  `max_event_ts_ns` is strictly below a floor `t`. A row ref's segment
+  ordinal is still the snapshot index. With a read cache wired, at any
+  partition count, the order moves to row-group granularity instead:
+  `global_order` orders every segment's groups by minimum or maximum as
+  above and the unit queue hands the global deal's runs out in that order,
+  as described under "Row-group runs are units, taken whole" above. Within
+  a unit, blocks are drained in block order in both directions.
 - Before decoding each block, the scan skips every block at the cursor
-  whose skip-index minimum `ts` is strictly above `t`. No column of a
-  skipped block is fetched for decode or decoded. Each candidate is
-  checked, not only up to the first survivor: several streams interleave in
-  one segment, so block minima are not ordered.
+  whose skip-index minimum `ts` is strictly above a ceiling `t`, or whose
+  skip-index maximum is strictly below a floor `t`. No column of a skipped
+  block is fetched for decode or decoded. Each candidate is checked, not
+  only up to the first survivor: several streams interleave in one
+  segment, so block bounds are not ordered.
 
-The rule is exact because a row with `ts > t` can never enter the heap, and
-every row of a skipped block or segment has `ts >= min > t`. A minimum
-equal to `t` is read, since its rows can tie on `ts` and win on a second
-key (`ORDER BY ts, x`). Before the heap is full the filter is `true`, which
-bounds nothing, so nothing is skipped. Bounds that are inverted (`min >
-max`) prove nothing and are never skipped on; an empty block reads both
-bounds as 0 and has no rows to lose. A row that arrives late lowers its
-segment's `min_event_ts_ns`, so the min-ts visit order reaches that
-segment early, not last. Each partition reads the shared threshold on its
+The rule is exact because, under a ceiling, a row with `ts > t` can never
+enter the heap and every row of a skipped block or segment has `ts >= min >
+t`; under a floor, a row with `ts < t` can never enter it and every skipped
+row has `ts <= max < t`. The tie rule is the same in both directions: a
+block or segment whose minimum (ascending) or maximum (descending) equals
+`t` is read, since its rows can tie on `ts` and win on a second key
+(`ORDER BY ts, x` or `ORDER BY ts DESC, x`). Before the heap is full the
+filter is `true`, which bounds nothing, so nothing is skipped. Bounds that
+are inverted (`min > max`) prove nothing and are never skipped on. A row
+that arrives late lowers its segment's `min_event_ts_ns` or raises its
+`max_event_ts_ns`, so the visit order reaches that segment early, not
+last. Each partition reads the shared threshold on its
 own, before each segment open and each block decode. The whole-segment
 fast path's open pipelining (ADR-2414 decision A2) is off under a confirmed
 threshold, because a pipelined open would fetch a segment before the
@@ -7432,8 +7459,8 @@ threshold that could skip it is read. The scan's `prefetch_share` metric is
 the sum over its partitions of the opens each may have in flight: 1 per
 partition under a confirmed threshold.
 
-Nothing is skipped for a descending `ts` key or `ASC NULLS FIRST` (their
-filters are never confirmed, see above), a leading key other than the bare
+Nothing is skipped for `ASC NULLS FIRST` (its filter is never confirmed,
+see above), a leading key other than the bare
 `ts` column (a string key, an expression over `ts`), or the distributed
 plan, whose coordinator answers the statement with a fetch on the merge of
 the workers' sorted slices and so builds no TopK. Setting
@@ -7476,7 +7503,12 @@ each decode, so it can exceed `blocksTotal`. On the striped path a
 segment's row groups can be owned by several partitions, and each
 partition that skips its share counts one segment.
 `crates/ravel-sql/tests/logs_topk_threshold_skip.rs` pins the answers
-against the same statements with the skip off.
+against the same statements with the skip off. For the descending
+direction, `crates/ravel-sql/src/logs_scan/threshold.rs` pins a fixture
+whose `k`-th row ties on `ts` with the maximum of a block holding a row that
+wins on the second key: that block is read, one block and one segment are
+skipped on each one-partition route, and the rows equal the unpruned scan's
+(`descending_topk_skips_blocks_with_ties_equal_to_unpruned`).
 `services/ravel-server/tests/sql_topk_threshold_skip.rs` checks the same
 through `POST /api/v1/sql`, against the fixture's own answer and the same
 statement led by `observed_ts` (equal to `ts` there), which the skip does

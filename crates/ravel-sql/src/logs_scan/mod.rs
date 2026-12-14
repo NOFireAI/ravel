@@ -22,14 +22,17 @@
 //!   pinned such a query to at most `segment_count` partitions. A scan with
 //!   one partition publishes each segment as one unit, since its sole
 //!   partition owns every row group anyway ([`LogsScanExec::striped`]).
-//!   Under a confirmed ascending `ts` TopK, at any partition count, the row
-//!   groups are instead sorted by their blocks' least minimum `ts` across all
-//!   segments, an unplanned segment by its own minimum ([`global_order`]),
-//!   and dealt as ADR-2677 decision 6 deals them: unit `i` to queue `i % n`,
-//!   a queue's consecutive row groups of one segment in ascending position
-//!   merged into one run, and the runs published in the order of their first
-//!   row group ([`global_runs`]). The earliest row groups are taken first,
-//!   and each run is read in its global order. Without that TopK and without
+//!   Under a confirmed `ts` TopK, at any partition count, the row groups are
+//!   instead sorted across all segments by their blocks' least minimum `ts`
+//!   for an ascending TopK, or by their blocks' greatest maximum `ts`,
+//!   descending, for a descending one (issue #5067), an unplanned segment by
+//!   its own minimum or maximum ([`global_order`]), and dealt as ADR-2677
+//!   decision 6 deals them: unit `i` to queue `i % n`, a queue's consecutive
+//!   row groups of one segment in ascending position merged into one run, and
+//!   the runs published in the order of their first row group
+//!   ([`global_runs`]). The row groups nearest the TopK's end are taken first,
+//!   so its threshold tightens early, and each run is read in its global
+//!   order. Without that TopK and without
 //!   a pushed fetch, a repeated scan publishes its segments in reverse on
 //!   alternate executions, counted in the executor's [`ScanExecutions`]
 //!   (ADR-0102's #3192 amendment, [`Alternation`]), so each execution reads
@@ -343,7 +346,7 @@
 //! from [`LogScanState::DecodingColumnar`] or [`LogScanState::DecodingRows`]
 //! while it runs. With no gate the decode runs inline.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -358,6 +361,7 @@ use datafusion::arrow::array::{
     StringDictionaryBuilder, TimestampNanosecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::ColumnStatistics;
@@ -1564,8 +1568,9 @@ pub struct LogsScanExec {
     /// A dynamic filter pushed into this scan whose leading child is `ts`
     /// (ADR-2677 decision 6), kept for its `ts` threshold and never applied
     /// to a row: the TopK stays the exact evaluator. It changes nothing until
-    /// [`ConfirmTopKThreshold`] matches it to an `ORDER BY ts ASC NULLS LAST
-    /// ... LIMIT k` sort; see [`Self::active_topk`] and [`TopKThreshold`].
+    /// [`ConfirmTopKThreshold`] matches it to an `ORDER BY ts ASC NULLS LAST`
+    /// or `ORDER BY ts DESC ... LIMIT k` sort ([`confirmed_direction`]); see
+    /// [`Self::active_topk`] and [`TopKThreshold`].
     topk: Option<TopKThreshold>,
     /// The resolved full `logs` schema this scan projects, i.e.
     /// `logs_schema_with_declared(&declared)`. Kept so [`Self::reproject`] can
@@ -1594,7 +1599,7 @@ pub struct LogsScanExec {
     /// [`LogSegmentFetcher::has_cache`] (ADR-0102, amended by #693). `true` (a
     /// cache is wired) publishes each segment as runs of its surviving row
     /// groups when the scan has more than one partition ([`Self::striped`]),
-    /// or under a confirmed ascending `ts` TopK at any partition count
+    /// or under a confirmed `ts` TopK at any partition count
     /// ([`global_order`]), so a segment's row groups spread across
     /// partitions; `false` publishes each
     /// segment as one unit, so an un-cached scan opens each segment exactly
@@ -1902,11 +1907,14 @@ struct BlockMetrics {
     polls: Count,
     polls_pending: Count,
     /// Blocks of opened segments this partition skipped undecoded because
-    /// their minimum ts was above the TopK threshold (ADR-2677 decision 6).
+    /// their stored ts range lay wholly beyond the TopK threshold: minimum
+    /// above an ascending TopK's ceiling, maximum below a descending one's
+    /// floor (ADR-2677 decision 6, issue #5067; [`TsBound::excludes`]).
     blocks_skipped_by_threshold: Count,
     /// Owned segments (on the striped path, owned shares of a segment) this
-    /// partition did not open for their blocks because their minimum ts was
-    /// above the TopK threshold. Their blocks are not in
+    /// partition did not open for their blocks because their ts range lay
+    /// wholly beyond the TopK threshold, by the same rule. Their blocks are
+    /// not in
     /// [`Self::blocks_skipped_by_threshold`]; on the planned path the plan
     /// phase has already read their footers and counted their blocks in
     /// `blocks_total`. A segment at or under the plan bound that is skipped
@@ -2476,32 +2484,46 @@ impl LogsScanExec {
     /// [`ConfirmTopKThreshold`] has confirmed it, and none otherwise. Every
     /// execution-time use of [`Self::topk`] goes through this.
     fn active_topk(&self) -> Option<&TopKThreshold> {
-        self.topk.as_ref().filter(|topk| topk.confirmed)
+        self.topk.as_ref().filter(|topk| topk.confirmed.is_some())
+    }
+
+    /// The direction of [`Self::active_topk`], which orders the scan's visit
+    /// ([`topk_visit_order`], [`global_order`]).
+    fn topk_direction(&self) -> Option<TopKDirection> {
+        self.active_topk().and_then(|topk| topk.confirmed)
     }
 
     /// Whether the planned route without a confirmed TopK publishes row-group
     /// runs rather than whole segments: a read cache is wired and the scan has
     /// more than one partition. A sole partition owns every row group of a
-    /// segment, so it reads each segment as one unit. Under a confirmed
-    /// ascending `ts` TopK a read cache alone selects [`global_order`].
+    /// segment, so it reads each segment as one unit. Under a confirmed `ts`
+    /// TopK a read cache alone selects [`global_order`].
     fn striped(&self) -> bool {
         self.stripe_blocks && self.target_partitions > 1
     }
 
-    /// This scan with its kept filter confirmed when `ascending` holds the
-    /// filter's id, or dropped when it does not; `None` when that changes
-    /// nothing (no kept filter, or already confirmed).
-    fn confirm_topk(&self, ascending: &HashSet<u64>) -> Option<Self> {
+    /// This scan with its kept filter confirmed in the direction
+    /// [`confirmed_direction`] gives when `producers` holds the filter's id
+    /// (mapped to its TopK's leading-key options), or dropped otherwise;
+    /// `None` when that changes nothing (no kept filter, or already confirmed
+    /// in that direction). A `DESC NULLS FIRST` key confirms only because
+    /// this scan's `ts` field is non-nullable.
+    fn confirm_topk(&self, producers: &HashMap<u64, SortOptions>) -> Option<Self> {
         let topk = self.topk.as_ref()?;
-        let matched = topk
+        let ts_nullable = self
+            .full_schema
+            .field_with_name("ts")
+            .map_or(true, |field| field.is_nullable());
+        let direction = topk
             .expression_id()
-            .is_some_and(|id| ascending.contains(&id));
-        if matched && topk.confirmed {
+            .and_then(|id| producers.get(&id))
+            .and_then(|options| confirmed_direction(*options, ts_nullable));
+        if direction.is_some() && topk.confirmed == direction {
             return None;
         }
-        let topk = matched.then(|| TopKThreshold {
+        let topk = direction.map(|direction| TopKThreshold {
             filter: Arc::clone(&topk.filter),
-            confirmed: true,
+            confirmed: Some(direction),
         });
         Some(self.sibling(self.fetch, topk))
     }
@@ -2606,7 +2628,7 @@ impl LogsScanExec {
         // `stripe_blocks` decides both the partition count and the per-unit
         // assignment, and is computed once from the same `has_cache` predicate:
         // with the cache and more than one partition, or with the cache under a
-        // confirmed ascending `ts` TopK, each segment is cut into runs of row
+        // confirmed `ts` TopK, each segment is cut into runs of row
         // groups, otherwise each segment is one unit taken whole by one
         // partition (see `LogsScanExec::striped`, `PlanCounts::units`).
         let stripe_blocks = fetcher.has_cache();
@@ -3538,8 +3560,8 @@ impl DisplayAs for LogsScanExec {
         if !self.row_filters.is_empty() {
             write!(f, ", row_filters=[{}]", self.row_filters)?;
         }
-        if self.active_topk().is_some() {
-            write!(f, ", topk_threshold=ts")?;
+        if let Some(direction) = self.topk_direction() {
+            write!(f, ", topk_threshold=ts {direction}")?;
         }
         if let Some(hint) = self.limit_hint {
             write!(f, ", limit_hint={hint}")?;
@@ -3604,9 +3626,9 @@ impl ExecutionPlan for LogsScanExec {
     /// threshold to skip whole blocks and segments that cannot hold a
     /// qualifying row, so the TopK above stays the exact evaluator. Only the
     /// `Post` phase carries TopK filters. A filter leading with `ts` may come
-    /// from a descending or nulls-first TopK, an aggregate, or a join, none
-    /// of which the skip can serve, so it does nothing until
-    /// [`ConfirmTopKThreshold`] matches it to an ascending nulls-last TopK.
+    /// from an `ASC NULLS FIRST` TopK, an aggregate, or a join, none of which
+    /// the skip can serve, so it does nothing until [`ConfirmTopKThreshold`]
+    /// matches it to a TopK whose bound it can read.
     fn handle_child_pushdown_result(
         &self,
         phase: FilterPushdownPhase,
@@ -3813,7 +3835,7 @@ impl ExecutionPlan for LogsScanExec {
             match self.whole_segment_fast_path(&ctx.query) {
                 Ok(relevant) => {
                     let n = self.target_partitions.max(1).min(relevant.max(1));
-                    let order = visit_order(&self.segments, self.active_topk().is_some());
+                    let order = topk_visit_order(&self.segments, self.topk_direction());
                     let work = owned_whole_segments(
                         &self.segments,
                         &order,
@@ -3868,7 +3890,7 @@ impl ExecutionPlan for LogsScanExec {
                         Arc::clone(&self.segments),
                         self.target_partitions,
                         self.stripe_blocks,
-                        self.active_topk().is_some(),
+                        self.topk_direction(),
                         blocks.plan_init_elapsed.clone(),
                     );
                     let alternation = Alternation::for_scan(
@@ -4074,8 +4096,9 @@ struct LogScanStream {
     /// [`LogsScanExec::active_topk`]: the confirmed TopK threshold this
     /// partition reads before opening each owned segment and before decoding
     /// each block, and whose presence selects [`global_order`] over
-    /// segment-then-group order on the striped path (`visit_order`
-    /// elsewhere, by whole segment, when no read cache is wired).
+    /// segment-then-group order on the striped path ([`topk_visit_order`]
+    /// elsewhere, by whole segment, when no read cache is wired), in its
+    /// direction.
     topk: Option<TopKThreshold>,
     /// The statement's prefetch pool, shared with the exec and every other
     /// partition's stream. This partition's issued opens of the owned
