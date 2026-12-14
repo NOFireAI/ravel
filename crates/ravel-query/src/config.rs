@@ -299,10 +299,10 @@ impl Default for IoBudgetConfig {
 
 impl IoBudgetConfig {
     /// The request budget derived from the observed commit rate:
-    /// `commit_records x requests_per_commit x headroom + fixed_overhead`.
-    pub fn commit_rate_request_budget(&self, commit_records: u64) -> u64 {
+    /// `unfolded_segments x requests_per_commit x headroom + fixed_overhead`.
+    pub fn commit_rate_request_budget(&self, unfolded_segments: u64) -> u64 {
         RequestBudgetParts {
-            per_shard_allowance: commit_records.saturating_mul(self.requests_per_commit),
+            per_shard_allowance: unfolded_segments.saturating_mul(self.requests_per_commit),
             headroom_num: self.headroom_num,
             headroom_den: self.headroom_den,
             fixed_overhead: self.fixed_overhead,

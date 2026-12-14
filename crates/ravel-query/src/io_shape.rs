@@ -648,20 +648,25 @@ impl TighterRequestBudget {
 
 /// The two request budget derivations side by side (ADR-5060 decision 7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RequestBudgets {
+pub struct RequestBudgetDerivations {
     /// The statement's configured per-query request budget, which the server
     /// derives from the flush cadence (`derive_max_s3_requests_for`) unless
     /// an operator sets it; `None` when it is unlimited.
     pub cadence: Option<u64>,
-    /// The commit records the resolve took from the listing path.
-    pub commit_records: u64,
+    /// The segments the resolve took from the commit listing rather than a
+    /// folded part (`stats.io.unfoldedSegmentsResolved`), the proxy for the
+    /// commit records it listed. A multi-part L1 compaction record counts
+    /// once per part, which raises the commit-rate budget; a record listed
+    /// but dropped by the resolve costs a request and counts nothing, which
+    /// lowers it.
+    pub unfolded_segments: u64,
     /// [`IoBudgetConfig::requests_per_commit`].
     pub requests_per_commit: u64,
-    /// [`IoBudgetConfig::commit_rate_request_budget`] of `commit_records`.
+    /// [`IoBudgetConfig::commit_rate_request_budget`] of `unfolded_segments`.
     pub commit_rate: u64,
 }
 
-impl RequestBudgets {
+impl RequestBudgetDerivations {
     /// Which derivation is smaller; an unlimited cadence budget is never the
     /// tighter one.
     pub fn tighter(&self) -> TighterRequestBudget {
@@ -676,7 +681,7 @@ impl RequestBudgets {
 /// Every budget a statement's I/O shape is compared with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IoBudgets {
-    pub requests: RequestBudgets,
+    pub requests: RequestBudgetDerivations,
     pub dependency_depth: Option<u64>,
     pub serial_list_pages: Option<u64>,
     pub service_batches: Option<u64>,
@@ -684,18 +689,18 @@ pub struct IoBudgets {
 }
 
 impl IoBudgets {
-    /// The budgets for a statement whose resolve listed `commit_records`
-    /// commit records, under the configured per-query request budget.
-    pub fn derive(config: &IoBudgetConfig, cadence: RequestLimit, commit_records: u64) -> Self {
+    /// The budgets for a statement whose resolve took `unfolded_segments`
+    /// segments from the commit listing, under the configured per-query budget.
+    pub fn derive(config: &IoBudgetConfig, cadence: RequestLimit, unfolded_segments: u64) -> Self {
         IoBudgets {
-            requests: RequestBudgets {
+            requests: RequestBudgetDerivations {
                 cadence: match cadence {
                     RequestLimit::Bounded(max) => Some(max),
                     RequestLimit::Unlimited => None,
                 },
-                commit_records,
+                unfolded_segments,
                 requests_per_commit: config.requests_per_commit,
-                commit_rate: config.commit_rate_request_budget(commit_records),
+                commit_rate: config.commit_rate_request_budget(unfolded_segments),
             },
             dependency_depth: config.dependency_depth,
             serial_list_pages: config.serial_list_pages,
@@ -1173,7 +1178,7 @@ mod tests {
         assert_eq!(config.requests_per_commit, 9);
         let derived = IoBudgets::derive(&config, RequestLimit::Bounded(385_700), 10);
         assert_eq!(derived.requests.commit_rate, 5_135);
-        assert_eq!(derived.requests.commit_records, 10);
+        assert_eq!(derived.requests.unfolded_segments, 10);
         assert_eq!(derived.requests.tighter(), TighterRequestBudget::CommitRate);
         let cadence_tighter = IoBudgets::derive(&config, RequestLimit::Bounded(5_000), 10);
         assert_eq!(

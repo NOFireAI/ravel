@@ -189,7 +189,7 @@ pub fn io_report_json(report: &IoShapeReport) -> Json {
             "requests": {
                 "cadence": requests.cadence,
                 "commitRate": requests.commit_rate,
-                "commitRecords": requests.commit_records,
+                "unfoldedSegments": requests.unfolded_segments,
                 "requestsPerCommit": requests.requests_per_commit,
                 "tighter": requests.tighter().name(),
             },
@@ -942,7 +942,7 @@ mod tests {
                 "requests": {
                     "cadence": 10,
                     "commitRate": 3,
-                    "commitRecords": 1,
+                    "unfoldedSegments": 1,
                     "requestsPerCommit": 2,
                     "tighter": "commitRate",
                 },

@@ -5946,7 +5946,7 @@ The budgets:
     when it is unlimited.
   - `commitRate` (`requestsCommitRate`): the same formula with the flush
     count taken from the commit rate the tenant actually has:
-    `commitRecords x requestsPerCommit x 3/2 + 5,000`. `commitRecords` is
+    `unfoldedSegments x requestsPerCommit x 3/2 + 5,000`. `unfoldedSegments` is
     the segments the statement's resolve took from the commit listing
     rather than from a folded snapshot part (`SegmentOrigin::Recent`,
     the same count as `stats.io.unfoldedSegmentsResolved`), which is one per
