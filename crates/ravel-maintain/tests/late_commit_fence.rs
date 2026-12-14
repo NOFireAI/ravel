@@ -2181,3 +2181,66 @@ async fn an_empty_bucket_is_below_min_inputs() {
         .expect("compaction");
     assert_eq!(outcome, CompactionOutcome::BelowMinInputs { count: 0 });
 }
+
+/// The maintain loop keeps an `AllInputsLate` bucket off its memo: an
+/// interior-zone bucket the memo would otherwise skip until its next
+/// re-verify is planned, warned about and counted on every pass, so the
+/// alert on the counter keeps firing while the bucket stays as it is.
+#[tokio::test]
+async fn the_memo_never_skips_an_all_inputs_late_bucket() {
+    let _serial = SERIAL.lock().await;
+    let log = Captured::default();
+    let _guard = log.install();
+    let config = fenced(FENCE, CompactorConfig::default());
+    let now_ns = bucket().end_ns() + 3 * NS_PER_HOUR;
+    assert_eq!(
+        ravel_maintain::scan::classify_zone(HOUR, now_ns, &config, None),
+        ravel_maintain::scan::Zone::Interior,
+        "the memo may skip this hour"
+    );
+    let clock = FixedClock::new(now_ns);
+    let b = base_ns();
+
+    let store = MemoryStore::new();
+    for n in 1..=2u32 {
+        let spec = input(
+            u128::from(n),
+            u64::from(n),
+            vec![raw_series(
+                "copied",
+                &[("k", "a")],
+                &[(b + i64::from(n) * 1_000, f64::from(n))],
+            )],
+        );
+        seed_at(&store, &store, restamped_ms(i64::from(n)), &spec).await;
+    }
+    log.drain();
+
+    let mut memo = MaintainMemo::with_default_interval();
+    let buckets_before = all_inputs_late_buckets_total(Signal::Metrics);
+    for pass in 1..=3u64 {
+        clock.set(now_ns + i64::try_from(pass).expect("pass") * 5 * 60 * NS_PER_SECOND);
+        let report = ravel_maintain::scan::scan_and_maintain_with_memo(
+            &mut memo,
+            &store,
+            &clock,
+            &config,
+            &no_retention(&config),
+            &NoLeases,
+            tenant_hash(),
+            Signal::Metrics,
+            SHARD,
+        )
+        .await
+        .expect("maintenance pass");
+        assert_eq!(report.skipped_terminal, 0, "pass {pass}");
+        assert_eq!(report.already_done, 1, "pass {pass}");
+        assert_eq!(
+            all_inputs_late_buckets_total(Signal::Metrics) - buckets_before,
+            pass,
+            "pass {pass} counts the bucket"
+        );
+        let lines = log.drain();
+        assert_eq!(lines.at("WARN", ALL_LATE_LINE).len(), 1, "pass {pass}");
+    }
+}
