@@ -153,7 +153,7 @@ visible:
 | Flag | Default | What to change it for |
 |---|---|---|
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
-| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -274,11 +274,15 @@ rate fell to 98,000 at the 110,000 step and 8.5 million lines were dropped
 while compaction units ran with workers derived from all 8 cores; between
 units, ingest tracked its target up to 160,000 with none dropped (measured
 2026-12-09). So while an `all` process ingests, its compaction units
-together get `--maintain-cpu-share` of the usable cores, default 0.25. The
+together get `--maintain-cpu-share` of the usable cores, default 0.375. The
 share is the fraction times the usable cores, rounded up to whole cores and
-at least 1: 2 of 8, 4 of 16, 1 of 4. The usable cores are the process's
-available parallelism (`std::thread::available_parallelism`). On the same
-node, a build that held every unit to the share's 2 cores moved the first
+at least 1: at the default, 3 of 8, 6 of 16, 2 of 4 and 1 of 2. The default
+was chosen from runs on 8-core nodes only (see
+[the default share](#the-default-share) below); on every other size it is
+what the rounding gives, and nothing was measured there. The usable cores
+are the process's available parallelism
+(`std::thread::available_parallelism`). On the same node, a build that held
+every unit to a share of 2 cores (0.25, the default then) moved the first
 ingest dip from about 110,000 to about 135,000 lines per second (measured
 2026-12-10). This release holds fewer units there: a unit that fits its
 admission limit on the share runs on it, but one that does not runs past it
@@ -297,9 +301,9 @@ The share applies where a unit derives work from cores:
   units, and each tenant tick's fan-out starts at most that many `(signal,
   shard)` units at once, sweeps and metrics and spans units included, never
   more than `--maintain-unit-concurrency`. The fan-out takes its bound when
-  it starts and keeps it until it ends. With the defaults on 8 cores, two
-  units run at once on one core each, or one alone on two, or one alone on
-  more under [deadline widening](#deadline-widening).
+  it starts and keeps it until it ends. With the defaults on 8 cores, up to
+  three units run at once on one core each, or one alone on three, or one
+  alone on more under [deadline widening](#deadline-widening).
 
 **Ingesting and idle.** Every ingest request that asks the process-wide
 in-flight ingest limit for a permit records the time it asked, whether the
@@ -338,6 +342,33 @@ Each unit that runs logs `compaction unit planned under a CPU share` with
 share), `usable_cores`, `unit_concurrency` (the units its core share was
 divided among) and its own `unit_core_share`. The two-level merge and
 scatter route plan lines carry `cpu_share_reason` and `cpu_share_cores` too.
+
+#### The default share
+
+The default of 0.375 comes from one comparison. Two 8-core nodes
+(n2d-standard-8) each ingested 120,000 log lines/s for 7 hours with buffered
+acknowledgements, each into its own empty bucket, one at a share of 2 of 8
+cores (`--maintain-cpu-share 0.25`, the default then) and one at 3 of 8
+(`0.375`), measured 2026-12-14. An hour at that rate is 432,000,000 rows.
+
+- At 2 of 8, each full hour of about 432 million rows took 3,587 to 3,668 s
+  to compact, 117,800 to 120,400 rows/s. That is 99.6 to 101.9% of the hour
+  the rows arrived in, and the backlog grew by about a minute an hour.
+- At 3 of 8, each full hour took 2,977 to 3,044 s, 141,900 to 145,100
+  rows/s. That is 82.7 to 84.6% of the hour, and every hour was compacted
+  before the next became eligible.
+- Ingest was unaffected on both nodes: stored over sent was at least 0.998
+  in each 5-minute window and no line was dropped. The process's CPU use,
+  as a 10-minute maximum, was 6.28 of 8 cores at 2 of 8 and 7.16 at 3 of 8.
+
+Of the two shares measured, 0.375 is the one at which compaction kept up
+with that rate. Both runs were on 8-core nodes at one ingest rate. On other
+sizes the default gives what the rounding gives: 2 cores of 4 where 0.25
+gave 1, 6 of 16 where 0.25 gave 4, and 1 of 2 as before. Neither ingest nor
+compaction was measured on those sizes. Raise `--maintain-cpu-share` if a
+node's compaction backlog grows while it ingests with no idle periods, and
+lower it if ingest falls short while units run. `--maintain-cpu-share 0.25`
+restores the share that was the default before.
 
 #### Deadline widening
 
@@ -390,18 +421,22 @@ the share's cores, so a second unit beside it would pass the share. Units
 admission does not cover (metrics and spans compaction, sweeps) keep running
 beside it within the fan-out's bound.
 
-On an 8-core node at the default share of 2 while ingest is active, a unit
-of run D's shape (117,000,000 rows) whose stream estimate a previous attempt
-measured is predicted at 3,871 s alone on the share's 2 cores (run D's own
-row in the calibration table below), 2,614 s on 3 and 1,986 s on 4, so it
-runs alone on 4, with or without the route. On a first attempt no stream
-estimate is known, level 2 is priced at one worker, and the same unit fits
-at no core count (5,808 s on 2, 4,433 s on all 8). Without the route it runs
-alone on the whole machine, as before the share, and ingest on that node
-competes with it for CPU while it runs. With the route its first attempt is
-planned on the share's 2 cores, and it is built there only when the route's
-own checks pass. Its estimate check does not refuse a unit of this size
-that reaches it with no time elapsed.
+On an 8-core node at a share of 2 (`--maintain-cpu-share 0.25`) while ingest
+is active, a unit of run D's shape (117,000,000 rows) whose stream estimate
+a previous attempt measured is predicted at 3,871 s alone on the share's 2
+cores (run D's own row in the calibration table below), 2,614 s on 3 and
+1,986 s on 4, so it runs alone on 4, with or without the route. At the
+default share of 3 the same predictions apply: 2,614 s alone on the share's
+3 cores is past the 2,160 s limit and 1,986 s on 4 is not, so the search,
+which starts one core above the share, also ends at 4 (predicted). On a
+first attempt no stream estimate is known, level 2 is priced at one worker,
+and the same unit fits at no core count (5,808 s on 2, 4,433 s on all 8).
+Without the route it runs alone on the whole machine, as before the share,
+and ingest on that node competes with it for CPU while it runs. With the
+route its first attempt is planned on the share's cores, and it is built
+there only when the route's own checks pass. At a share of 2 the route's
+estimate check does not refuse a unit of this size that reaches it with no
+time elapsed.
 
 The route's own estimate check prices the route's spill and build with the
 route model in [Compaction lifetime: deadline checks and unit
@@ -418,17 +453,12 @@ merge on the share's cores, and its bucket's next attempt is planned
 without the route; that is the intended outcome for a unit the route's
 estimate says cannot finish on the share.
 
-An hour of 120,000 log lines/s is 432,000,000 rows, four units of
-108,000,000 rows when four shards hold it evenly. The route's check does
-not refuse such a unit on a share of 2. On a share of 2 of 8 cores under
-that ingest rate the route built five units of 61,378,050 to 105,493,203
-rows at about 90,000 rows/s, counting each unit's plan, spill and build
-(measured 2026-12-12). At that rate a 108,000,000 row unit takes 1,200 s,
-and four of them, built one at a time as `share_route` units are, take
-4,800 s, longer than the hour they arrive in. That is arithmetic on the
-measured rate, not a measured backlog. Weigh it when you choose
-`--maintain-cpu-share` for a node that ingests at such a rate with no idle
-periods.
+The route's worker counts and row figures in the paragraph above are those
+of a share of 2. They were not recomputed for the default share of 3. An hour
+of 120,000 log lines/s is 432,000,000 rows, four units of 108,000,000 rows
+when four shards hold it evenly, and the route's check does not refuse such
+a unit on a share of 2. [The default share](#the-default-share) has the
+measured time to compact such hours at shares of 2 and 3.
 
 `ravel_maintain_compaction_deadline_widened_total` counts the units planned
 `deadline_widening`, one per admitted attempt. It does not count a
@@ -1838,17 +1868,19 @@ four such units take longer than an hour.
 
 That conclusion holds where units are planned on the whole machine: in
 `--mode maintain`, and in an `all` process whose ingest has been idle for
-`--maintain-ingest-idle-secs`. On the same 8-core node in the default `all`
-mode while ingest is active, the units share 2 cores (predicted, stream
-estimate known): `k = 2` gives each unit 1 core and 7,641 s, and a lone unit
-on the share's 2 cores is run D's own row, 3,871 s, both past the limit.
-[Deadline widening](#deadline-widening) then plans each unit alone on 4
-cores, 1,986 s each, one at a time, so four such units take at least
-7,942 s (4 x 1,985.6 s) end to end, against about 5,705 s on the whole
-machine. A first attempt, with no stream estimate known, fits at no core
-count and runs alone on all 8 with the whole budget, as on a node without
-the share, unless it can take the scatter route, which holds it on the
-share's 2 cores.
+`--maintain-ingest-idle-secs`. On the same 8-core node in `all` mode at a
+share of 2 (`--maintain-cpu-share 0.25`) while ingest is active, the units
+share 2 cores (predicted, stream estimate known): `k = 2` gives each unit 1
+core and 7,641 s, and a lone unit on the share's 2 cores is run D's own row,
+3,871 s, both past the limit. [Deadline widening](#deadline-widening) then
+plans each unit alone on 4 cores, 1,986 s each, one at a time, so four such
+units take at least 7,942 s (4 x 1,985.6 s) end to end, against about
+5,705 s on the whole machine. At the default share of 3 a lone unit on the
+share's cores is predicted at 2,614 s, also past the limit, and is widened
+to 4 cores the same way (predicted). A first attempt, with no stream
+estimate known, fits at no core count and runs alone on all 8 with the whole
+budget, as on a node without the share, unless it can take the scatter
+route, which holds it on the share's cores.
 
 Admission is visible in three gauges:
 `ravel_maintain_compaction_admission_granted_units` (the last `k`

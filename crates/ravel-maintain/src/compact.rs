@@ -5315,8 +5315,11 @@ mod pacing_tests {
         }
     }
 
-    /// An `all` process's pacing on 8 cores at the default quarter share,
-    /// with admission on and `--maintain-unit-concurrency 4`.
+    /// The share these tests plan under: a quarter, 2 of 8 cores.
+    const QUARTER_SHARE: f64 = 0.25;
+
+    /// An `all` process's pacing on 8 cores at `fraction` of them, with
+    /// admission on and `--maintain-unit-concurrency 4`.
     fn share_pacing(clock: &FixedClock, fraction: f64) -> UnitPacing {
         let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
             clock.clone(),
@@ -5370,7 +5373,7 @@ mod pacing_tests {
     #[test]
     fn cpu_share_two_of_eight_bounds_admission_and_each_unit() {
         let clock = FixedClock::new(0);
-        let pacing = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let pacing = share_pacing(&clock, QUARTER_SHARE);
         let plan = pacing.plan_unit_cpu();
         assert_eq!(
             (plan.usable_cores, plan.cores, plan.reason),
@@ -5495,10 +5498,7 @@ mod pacing_tests {
     #[test]
     fn cpu_share_idle_widening_applies_only_to_later_units() {
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let base = CompactorConfig {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
@@ -5556,8 +5556,7 @@ mod pacing_tests {
     /// The default share's plan on 8 cores while ingest is active: 2 cores.
     fn share_plan() -> crate::cpu_share::UnitCpuPlan {
         let clock = FixedClock::new(0);
-        let plan =
-            share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE).plan_unit_cpu();
+        let plan = share_pacing(&clock, QUARTER_SHARE).plan_unit_cpu();
         assert_eq!(
             (plan.usable_cores, plan.cores, plan.reason),
             (8, 2, crate::cpu_share::CpuShareReason::Share)
@@ -5716,7 +5715,7 @@ mod pacing_tests {
     fn deadline_widening_leaves_whole_machine_plans_alone() {
         let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
         let clock = FixedClock::new(0);
-        let idle = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let idle = share_pacing(&clock, QUARTER_SHARE);
         clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
         let plans = [
             idle.plan_unit_cpu(),
@@ -5863,10 +5862,7 @@ mod pacing_tests {
         );
 
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         assert!(crate::rlog::scatter_route_available(&config));
         let plan = pacing.plan_unit_cpu();
@@ -5915,10 +5911,7 @@ mod pacing_tests {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         for (route, scratch) in [(false, true), (true, false), (false, false)] {
             let clock = FixedClock::new(0);
-            let pacing = Arc::new(share_pacing(
-                &clock,
-                crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-            ));
+            let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
             let config = route_config(&pacing, route, scratch);
             assert!(!crate::rlog::scatter_route_available(&config));
             let plan = pacing.plan_unit_cpu();
@@ -5944,10 +5937,7 @@ mod pacing_tests {
     fn a_route_refusal_prices_the_next_attempt_without_the_route() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let refused = logs_bucket(1);
@@ -5994,10 +5984,7 @@ mod pacing_tests {
     fn a_lifetime_abandon_of_a_share_run_records_nothing() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let bucket = logs_bucket(1);
@@ -6048,10 +6035,7 @@ mod pacing_tests {
     fn a_share_route_abandon_is_kept_until_the_bucket_is_forgotten() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let bucket = logs_bucket(1);
@@ -6106,10 +6090,7 @@ mod pacing_tests {
     fn a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let bucket = logs_bucket(1);
@@ -6197,7 +6178,7 @@ mod pacing_tests {
             UnitPacing::new(clock.clone())
                 .with_admission(0.000_1 / LIFETIME_SECS, Some(8))
                 .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                    crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                    QUARTER_SHARE,
                     crate::cpu_share::DEFAULT_INGEST_IDLE,
                     activity,
                 )),
@@ -6423,10 +6404,7 @@ mod pacing_tests {
     #[test]
     fn route_lifetime_check_at_the_share_for_the_benchmark_units() {
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let run = with_run_deadline(&route_config(&pacing, true, true), &clock, &logs_bucket(1));
         assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
         close(estimate_route_secs(108_000_000, 2, 2, 2), 1_117.8);
@@ -6465,10 +6443,7 @@ mod pacing_tests {
     fn a_deadline_widened_unit_runs_alone() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = CompactorConfig {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
@@ -6564,7 +6539,7 @@ mod pacing_tests {
     }
 
     /// Issue #3853: every unit `compact_bucket` runs logs the share it was
-    /// planned under and why. On 8 cores at the default quarter share with
+    /// planned under and why. On 8 cores at a quarter share with
     /// `--maintain-unit-concurrency 4`, a unit planned while ingest is active
     /// logs `share` on 2 cores, admitted at k = 2 on 1 core; one planned 60 s
     /// after the last ingest request logs `idle_widening` on 8, at k = 4 on
@@ -6585,10 +6560,7 @@ mod pacing_tests {
             seed_bucket(&store, shard, 2, 50, 4).await;
         }
         let clock = FixedClock::new(sealed_now_ns());
-        let shared = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let shared = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let whole = Arc::new(
             UnitPacing::new(Arc::new(clock.clone()))
                 .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
@@ -6695,7 +6667,7 @@ mod pacing_tests {
             UnitPacing::new(Arc::new(clock.clone()))
                 .with_admission(0.002 / LIFETIME_SECS, Some(8))
                 .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                    crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                    QUARTER_SHARE,
                     crate::cpu_share::DEFAULT_INGEST_IDLE,
                     activity,
                 )),
