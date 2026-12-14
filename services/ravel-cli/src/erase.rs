@@ -1771,7 +1771,11 @@ async fn verify_request_records(
     let mut dreq_state = RequestRecordState::Absent;
     match store.get(&dreq_key, GetRange::Full).await {
         Ok(got) => match erasure::decode_request(&got.data) {
-            Ok(record) if names_request(&record.request_id, request_id) => {
+            Ok(record)
+                if names_request(&record.request_id, request_id)
+                    && record.tenant_hash.as_slice() == tenant_hash.0.as_slice()
+                    && record.signal == ravel_commit::signal::to_proto(signal) as i32 =>
+            {
                 dreq_state = RequestRecordState::Pending;
                 request = Some(record);
             }
@@ -1779,7 +1783,7 @@ async fn verify_request_records(
                 dreq_state = RequestRecordState::Unreadable;
                 check.findings.unknown.push(Finding::keyed(
                     dreq_key.clone(),
-                    "the request record names another request id than its key",
+                    "the request record names another tenant, signal or request id than its key",
                 ));
             }
             Err(err) => {
@@ -2397,12 +2401,14 @@ pub async fn verify(
     }
 }
 
-/// Pending and could-not-read on the request decide alone; otherwise failed
-/// beats could-not-read, which beats unknown, and verified needs all three.
+/// Pending on the request decides alone, and so does could-not-read when the
+/// other two checks did not run; otherwise failed beats could-not-read, which
+/// beats unknown, and verified needs all three.
 fn overall_verdict(request: Verdict, served_set: Verdict, head: Verdict) -> Verdict {
+    let others_ran = served_set != Verdict::NotRun || head != Verdict::NotRun;
     match request {
         Verdict::Pending => return Verdict::Pending,
-        Verdict::CouldNotRead => return Verdict::CouldNotRead,
+        Verdict::CouldNotRead if !others_ran => return Verdict::CouldNotRead,
         _ => {}
     }
     let all = [request, served_set, head];
@@ -5049,5 +5055,20 @@ mod verify_tests {
             assert_eq!(report.verdict, Verdict::CouldNotRead, "{pattern}");
             assert_eq!(report.exit_code, VERIFY_EXIT_COULD_NOT_READ, "{pattern}");
         }
+    }
+
+    /// A request read failure decides alone only when the other checks did
+    /// not run; once they ran, a failed check still wins, so a superseded
+    /// object still served exits 4 even when the `.dreq` GET failed.
+    #[test]
+    fn a_request_read_failure_does_not_hide_a_failed_check() {
+        use Verdict::{CouldNotRead, Failed, NotRun, Pending, Unknown, Verified};
+        assert_eq!(overall_verdict(CouldNotRead, NotRun, NotRun), CouldNotRead);
+        assert_eq!(overall_verdict(CouldNotRead, Failed, Verified), Failed);
+        assert_eq!(overall_verdict(CouldNotRead, Verified, Failed), Failed);
+        assert_eq!(overall_verdict(CouldNotRead, Verified, Verified), CouldNotRead);
+        assert_eq!(overall_verdict(CouldNotRead, Unknown, Verified), CouldNotRead);
+        assert_eq!(overall_verdict(Pending, Failed, Failed), Pending);
+        assert_eq!(overall_verdict(Verified, Verified, Verified), Verified);
     }
 }
