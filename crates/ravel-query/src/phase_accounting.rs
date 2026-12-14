@@ -52,7 +52,7 @@ use ravel_object_store::get_latency::GetPhase;
 use ravel_types::accounting::{AccessIntent, QueryAccounting, QueryAccountingSnapshot};
 
 use crate::fetcher::DictionaryProbeGates;
-use crate::refetch::{RefetchCounts, RefetchScope, RefetchTracker};
+use crate::refetch::{RefetchCounts, RefetchPartition, RefetchScope, RefetchTracker};
 use crate::timings::QueryTimings;
 
 /// The phases a query's object-store cost is split across (issue #796). See
@@ -497,12 +497,18 @@ impl PhaseAccounting {
     }
 
     /// A scope that reports a fetcher's GETs to this handle's re-fetch
-    /// tracker (issue #5093) as issued for `partition`. Hand it to
+    /// tracker (issue #5093) as issued for `partition` and charged to
+    /// `entry`, the phase whose handle ([`Self::phase`]) the caller passes on
+    /// every call through the fetcher. Hand it to
     /// [`crate::LogSegmentFetcher::with_refetch_scope`] on the fetcher clone
     /// that partition reads through.
     #[must_use]
-    pub fn refetch_scope(&self, partition: Option<usize>) -> RefetchScope {
-        RefetchScope::new(Arc::clone(&self.refetch), partition)
+    pub fn refetch_scope(
+        &self,
+        entry: QueryPhase,
+        partition: Option<RefetchPartition>,
+    ) -> RefetchScope {
+        RefetchScope::new(Arc::clone(&self.refetch), entry, partition)
     }
 
     /// This attempt's decoded-column cache counters.
@@ -644,7 +650,7 @@ pub struct PhaseAccountingSnapshot {
     pub plan_wire: PlanWireSplit,
     /// The bytes and GETs the statement fetched more than once for one object
     /// (issue #5093). Not part of [`pooled`](Self::pooled): every re-fetched
-    /// byte is already in the GET bytes of the phase that issued it.
+    /// byte is already in the GET bytes of the phase whose handle counted it.
     pub refetch: RefetchCounts,
 }
 

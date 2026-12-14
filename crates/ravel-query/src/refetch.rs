@@ -6,11 +6,24 @@
 //! [`crate::BlockRangeFetcher`]) reports its byte interval to the
 //! [`RefetchScope`] the fetcher carries, when it carries one. The tracker keeps,
 //! per object key, the union of the intervals this statement has fetched, each
-//! byte tagged with the phase and partition of the GET that first fetched it.
+//! byte tagged with the entry and partition of the GET that first fetched it.
 //! A GET whose interval overlaps that union adds the overlapping bytes to its
-//! phase's re-fetch bytes and one to its phase's re-fetch GETs, and splits the
+//! entry's re-fetch bytes and one to its entry's re-fetch GETs, and splits the
 //! overlapping bytes by [`RefetchCause`]. Overlap is against the union, so
 //! three reads of the same bytes count those bytes twice.
+//!
+//! # Entry
+//!
+//! A GET's entry is the `stats.phases` entry ([`QueryPhase`]) whose
+//! accounting handle counted that GET's request and bytes, so an entry's
+//! re-fetch figures are a part of its own GET figures. The fetcher cannot see
+//! which entry a handle belongs to, so the caller that picks the handle
+//! declares it: [`RefetchScope::entry`] names the entry of the handle every
+//! call through the scope passes, and a GET read under
+//! [`QueryPhase::KeyIndex`] is charged to [`QueryPhase::KeyIndex`], because
+//! the fetcher counts those GETs on the call's separate key-index handle. A
+//! caller that passes one fetcher clone handles of two entries gives each its
+//! own clone ([`crate::LogSegmentFetcher::with_refetch_entry`]).
 //!
 //! A read-cache hit or a late serve issues no GET and reaches none of this. A
 //! GET is reported when it completes, so of two concurrent GETs of the same
@@ -44,12 +57,13 @@ pub const REFETCH_MAX_INTERVALS_PER_OBJECT: usize = 1 << 13;
 /// re-fetched it relates to the GET that first fetched it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefetchCause {
-    /// The first fetch was in another [`QueryPhase`] (a plan read, then a
-    /// scan read of the same bytes).
+    /// The first fetch was charged to another entry (a plan read, then a
+    /// scan open of the same bytes).
     OtherPhase,
-    /// Same phase, another partition (two partitions opening one object).
+    /// Same entry, another partition: two partitions of one scan opening one
+    /// object, or two scans of the statement opening it.
     OtherPartition,
-    /// Same phase, same partition.
+    /// Same entry, same partition of the same scan.
     SamePartition,
 }
 
@@ -82,17 +96,28 @@ impl RefetchCause {
     }
 }
 
-/// The phase and partition a GET was issued under.
+/// One partition of one scan of a statement. A partition index is unique only
+/// within its scan, so two scans of one statement (a self-join, a `UNION
+/// ALL`) are told apart by `scan`, an id unique among the statement's scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RefetchPartition {
+    /// The scan's id.
+    pub scan: u64,
+    /// The partition's index within that scan.
+    pub partition: usize,
+}
+
+/// The entry a GET was charged to and the partition it was issued for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Origin {
-    phase: QueryPhase,
-    partition: Option<usize>,
+    entry: QueryPhase,
+    partition: Option<RefetchPartition>,
 }
 
 impl Origin {
     /// How a GET from `self` relates to one from `first`.
     fn cause_against(self, first: Origin) -> RefetchCause {
-        if self.phase != first.phase {
+        if self.entry != first.entry {
             RefetchCause::OtherPhase
         } else if self.partition != first.partition {
             RefetchCause::OtherPartition
@@ -115,12 +140,12 @@ struct Interval {
 /// WIRE bytes of live GETs: never cache-served, never decompressed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RefetchCounts {
-    /// Re-fetched bytes per [`QueryPhase`], indexed by [`QueryPhase::index`].
+    /// Re-fetched bytes per entry, indexed by [`QueryPhase::index`].
     phase_bytes: [u64; QueryPhase::ALL.len()],
-    /// GETs that re-fetched any byte, per phase, same indexing.
+    /// GETs that re-fetched any byte, per entry, same indexing.
     phase_gets: [u64; QueryPhase::ALL.len()],
     /// Re-fetched bytes per [`RefetchCause`], indexed by
-    /// [`RefetchCause::index`]. Sums to the per-phase bytes.
+    /// [`RefetchCause::index`]. Sums to the per-entry bytes.
     cause_bytes: [u64; RefetchCause::ALL.len()],
     /// GETs the bound kept the tracker from storing or comparing.
     pub unattributed_gets: u64,
@@ -129,13 +154,15 @@ pub struct RefetchCounts {
 }
 
 impl RefetchCounts {
-    /// Re-fetched wire bytes charged to `phase`.
+    /// Re-fetched wire bytes charged to the `phase` entry: a part of the GET
+    /// bytes that entry's handle counted.
     #[must_use]
     pub fn phase_bytes(&self, phase: QueryPhase) -> u64 {
         self.phase_bytes[phase.index()]
     }
 
-    /// GETs charged to `phase` that re-fetched at least one byte.
+    /// GETs charged to the `phase` entry that re-fetched at least one byte: a
+    /// part of the GETs that entry's handle counted.
     #[must_use]
     pub fn phase_gets(&self, phase: QueryPhase) -> u64 {
         self.phase_gets[phase.index()]
@@ -147,7 +174,7 @@ impl RefetchCounts {
         self.cause_bytes[cause.index()]
     }
 
-    /// Re-fetched wire bytes across every phase.
+    /// Re-fetched wire bytes across every entry.
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
         self.phase_bytes
@@ -308,7 +335,7 @@ impl RefetchTracker {
         let refetched = overlap.iter().fold(0u64, |a, b| a.saturating_add(*b));
         if refetched > 0 {
             let counts = &mut state.counts;
-            let phase = origin.phase.index();
+            let phase = origin.entry.index();
             counts.phase_bytes[phase] = counts.phase_bytes[phase].saturating_add(refetched);
             counts.phase_gets[phase] = counts.phase_gets[phase].saturating_add(1);
             for (slot, bytes) in counts.cause_bytes.iter_mut().zip(overlap) {
@@ -331,30 +358,68 @@ fn push_merging(out: &mut Vec<Interval>, iv: Interval) {
     out.push(iv);
 }
 
-/// The tracker a fetcher reports its GETs to, and the partition those GETs are
-/// issued for. A fetcher carries one through
+/// The tracker a fetcher reports its GETs to, the entry its calls charge, and
+/// the partition those GETs are issued for. A fetcher carries one through
 /// [`crate::LogSegmentFetcher::with_refetch_scope`]; one that carries none
 /// tracks nothing.
 #[derive(Debug, Clone)]
 pub struct RefetchScope {
     tracker: Arc<RefetchTracker>,
-    partition: Option<usize>,
+    entry: QueryPhase,
+    partition: Option<RefetchPartition>,
 }
 
 impl RefetchScope {
-    pub(crate) fn new(tracker: Arc<RefetchTracker>, partition: Option<usize>) -> Self {
-        RefetchScope { tracker, partition }
+    pub(crate) fn new(
+        tracker: Arc<RefetchTracker>,
+        entry: QueryPhase,
+        partition: Option<RefetchPartition>,
+    ) -> Self {
+        RefetchScope {
+            tracker,
+            entry,
+            partition,
+        }
+    }
+
+    /// The entry whose handle every call through this scope passes as its
+    /// accounting handle (see the [module docs](self)).
+    #[must_use]
+    pub fn entry(&self) -> QueryPhase {
+        self.entry
+    }
+
+    /// This scope with calls charging `entry` instead; same tracker and
+    /// partition.
+    #[must_use]
+    pub fn charging(mut self, entry: QueryPhase) -> Self {
+        self.entry = entry;
+        self
+    }
+
+    /// The entry a GET read under `read_phase` is charged to: the key-index
+    /// entry for a KEY_IDX read, which the fetcher counts on the call's
+    /// key-index handle, and [`Self::entry`] for every other read.
+    #[must_use]
+    pub fn entry_for(&self, read_phase: QueryPhase) -> QueryPhase {
+        if read_phase == QueryPhase::KeyIndex {
+            QueryPhase::KeyIndex
+        } else {
+            self.entry
+        }
     }
 
     /// Record one live GET of `key` for `range` that returned `len` bytes of
-    /// an object of `total_size` bytes, issued under `phase`.
+    /// an object of `total_size` bytes, read under `read_phase` (the
+    /// fetcher's wire-byte label, which picks the entry only through
+    /// [`Self::entry_for`]).
     pub fn record_get(
         &self,
         key: &str,
         range: &GetRange,
         len: u64,
         total_size: u64,
-        phase: QueryPhase,
+        read_phase: QueryPhase,
     ) {
         let start = match range {
             GetRange::Full => 0,
@@ -366,7 +431,7 @@ impl RefetchScope {
             start,
             len,
             Origin {
-                phase,
+                entry: self.entry_for(read_phase),
                 partition: self.partition,
             },
         );
@@ -380,10 +445,10 @@ pub(crate) fn note_get(
     range: &GetRange,
     len: u64,
     total_size: u64,
-    phase: QueryPhase,
+    read_phase: QueryPhase,
 ) {
     if let Some(scope) = scope {
-        scope.record_get(key, range, len, total_size, phase);
+        scope.record_get(key, range, len, total_size, read_phase);
     }
 }
 
@@ -392,17 +457,21 @@ pub(crate) fn note_get(
 mod tests {
     use super::*;
 
+    const fn part(scan: u64, partition: usize) -> Option<RefetchPartition> {
+        Some(RefetchPartition { scan, partition })
+    }
+
     const SCAN_P0: Origin = Origin {
-        phase: QueryPhase::Scan,
-        partition: Some(0),
+        entry: QueryPhase::Scan,
+        partition: part(0, 0),
     };
     const SCAN_P1: Origin = Origin {
-        phase: QueryPhase::Scan,
-        partition: Some(1),
+        entry: QueryPhase::Scan,
+        partition: part(0, 1),
     };
     const PLAN: Origin = Origin {
-        phase: QueryPhase::Plan,
-        partition: Some(0),
+        entry: QueryPhase::Plan,
+        partition: part(0, 0),
     };
 
     fn cause_bytes(c: &RefetchCounts) -> [u64; 3] {
@@ -449,8 +518,8 @@ mod tests {
     }
 
     /// A plan read and a scan read of overlapping bytes: the scan's share of
-    /// the overlap is `OtherPhase` and is charged to the scan phase, the phase
-    /// that issued the re-fetching GET. The uncovered tail is stored under the
+    /// the overlap is `OtherPhase` and is charged to the scan entry, the entry
+    /// of the re-fetching GET. The uncovered tail is stored under the
     /// scan's origin, so a later plan re-read of it is `OtherPhase` too.
     #[test]
     fn another_phase_is_charged_to_the_refetching_phase() {
@@ -544,21 +613,81 @@ mod tests {
     #[test]
     fn get_ranges_map_to_object_intervals() {
         let tracker = Arc::new(RefetchTracker::default());
-        let scope = RefetchScope::new(Arc::clone(&tracker), Some(0));
-        scope.record_get("k", &GetRange::Suffix(40), 40, 1_000, QueryPhase::Plan);
-        scope.record_get(
+        let scan = RefetchScope::new(Arc::clone(&tracker), QueryPhase::Scan, part(0, 0));
+        let plan = scan.clone().charging(QueryPhase::Plan);
+        plan.record_get("k", &GetRange::Suffix(40), 40, 1_000, QueryPhase::Plan);
+        scan.record_get(
             "k",
             &GetRange::Range(950, 1_000),
             50,
             1_000,
             QueryPhase::Scan,
         );
-        scope.record_get("k", &GetRange::Full, 1_000, 1_000, QueryPhase::Scan);
+        scan.record_get("k", &GetRange::Full, 1_000, 1_000, QueryPhase::Scan);
         let c = tracker.snapshot();
         // The range re-reads [960,1000) of the plan's suffix; the full GET
         // re-reads [950,1000).
         assert_eq!(c.phase_bytes(QueryPhase::Scan), 90);
         assert_eq!(c.cause_bytes(RefetchCause::OtherPhase), 80);
         assert_eq!(c.cause_bytes(RefetchCause::SamePartition), 10);
+    }
+
+    /// A GET is charged to the scope's entry whatever wire-byte label the
+    /// fetcher read it under, except a KEY_IDX read, which is charged to the
+    /// key-index entry. A scan open's suffix probe (read under `Probe`) and
+    /// its block range (read under `Scan`) are both the scan entry's, so a
+    /// block range over the probe's bytes is `SamePartition`, not
+    /// `OtherPhase`.
+    ///
+    /// Fails against charging by the read label (the probe's re-read would be
+    /// charged to `Probe`, an entry whose handle counted no GET).
+    #[test]
+    fn the_scope_entry_decides_the_charge_not_the_read_label() {
+        let tracker = Arc::new(RefetchTracker::default());
+        let scan = RefetchScope::new(Arc::clone(&tracker), QueryPhase::Scan, part(0, 0));
+        scan.record_get("k", &GetRange::Suffix(100), 100, 1_000, QueryPhase::Probe);
+        scan.record_get("k", &GetRange::Suffix(100), 100, 1_000, QueryPhase::Probe);
+        scan.record_get(
+            "k",
+            &GetRange::Range(950, 1_000),
+            50,
+            1_000,
+            QueryPhase::Scan,
+        );
+        scan.record_get(
+            "k",
+            &GetRange::Range(900, 920),
+            20,
+            1_000,
+            QueryPhase::KeyIndex,
+        );
+        let c = tracker.snapshot();
+        assert_eq!(c.phase_bytes(QueryPhase::Scan), 150);
+        assert_eq!(c.phase_gets(QueryPhase::Scan), 2);
+        assert_eq!(c.phase_bytes(QueryPhase::Probe), 0);
+        assert_eq!(c.phase_gets(QueryPhase::Probe), 0);
+        assert_eq!(c.phase_bytes(QueryPhase::KeyIndex), 20);
+        assert_eq!(c.phase_gets(QueryPhase::KeyIndex), 1);
+        assert_eq!(cause_bytes(&c), [20, 0, 150]);
+        assert_eq!(scan.entry_for(QueryPhase::Plan), QueryPhase::Scan);
+        assert_eq!(scan.entry_for(QueryPhase::KeyIndex), QueryPhase::KeyIndex);
+    }
+
+    /// Partition 0 of one scan and partition 0 of another scan of the same
+    /// statement are different partitions.
+    ///
+    /// Fails against keying the partition by its index alone (the second
+    /// scan's read would be `SamePartition`).
+    #[test]
+    fn the_same_partition_index_of_two_scans_is_another_partition() {
+        let t = RefetchTracker::default();
+        let other_scan = Origin {
+            entry: QueryPhase::Scan,
+            partition: part(1, 0),
+        };
+        t.record("k", 0, 100, SCAN_P0);
+        t.record("k", 0, 100, other_scan);
+        let c = t.snapshot();
+        assert_eq!(cause_bytes(&c), [0, 100, 0]);
     }
 }

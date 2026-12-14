@@ -46,10 +46,11 @@ use crate::{
 /// its `s3GetWireBytes` unless the statement also loaded a logs `.cstat`.
 ///
 /// Every entry carries `refetchWireBytes` and `refetchGetRequests` (issue
-/// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this phase's GETs
+/// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this entry's GETs
 /// fetched that the statement had already fetched for the same object, and
-/// the GETs that fetched any. They are inside `s3GetWireBytes` and
-/// `s3GetRequests`, not added to them.
+/// the GETs that fetched any. A re-fetch is charged to the entry whose handle
+/// counted the GET ([`ravel_query::RefetchScope::entry`]), so both are inside
+/// the same entry's `s3GetWireBytes` and `s3GetRequests`, not added to them.
 pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
     QueryPhase::ALL
         .iter()
@@ -562,29 +563,33 @@ mod tests {
         }
     }
 
-    /// The re-fetch figures land on the phase whose GET re-fetched, and
-    /// `refetch_json` renders exactly the five statement-level keys, one per
-    /// cause plus the unattributed pair, each from its own figure. A plan
-    /// read of `[0, 100)`, then a scan read of `[0, 300)` on partition 0
-    /// (100 bytes `otherPhase`), a scan read of `[150, 190)` on partition 1 (40
-    /// `otherPartition`), and a fetch-phase read of `[200, 207)` (7
-    /// `otherPhase`), then partition 0 reading `[250, 252)` again (2
-    /// `samePartition`).
+    /// The re-fetch figures land on the entry whose handle counted the
+    /// re-fetching GET, and `refetch_json` renders exactly the five
+    /// statement-level keys, one per cause plus the unattributed pair, each
+    /// from its own figure. A plan read of `[0, 100)`, then a scan read of
+    /// `[0, 300)` on partition 0 (100 bytes `otherPhase`), a scan read of
+    /// `[150, 190)` on partition 1 (40 `otherPartition`), and a fetch-entry
+    /// read of `[200, 207)` (7 `otherPhase`), then partition 0 reading
+    /// `[250, 252)` again under the probe read label (2 `samePartition`, on
+    /// the scan entry the scope charges).
     #[test]
     fn refetch_figures_render_per_phase_and_per_cause() {
         use ravel_object_store::GetRange;
+        use ravel_query::RefetchPartition;
         let phases = PhaseAccounting::new();
-        let p0 = phases.refetch_scope(Some(0));
-        let p1 = phases.refetch_scope(Some(1));
-        let row_fetch = phases.refetch_scope(None);
+        let part = |partition| Some(RefetchPartition { scan: 0, partition });
+        let p0 = phases.refetch_scope(QueryPhase::Scan, part(0));
+        let plan = p0.clone().charging(QueryPhase::Plan);
+        let p1 = phases.refetch_scope(QueryPhase::Scan, part(1));
+        let row_fetch = phases.refetch_scope(QueryPhase::Fetch, None);
         let read = |scope: &ravel_query::RefetchScope, start: u64, end: u64, phase| {
             scope.record_get("k", &GetRange::Range(start, end), end - start, 1_000, phase);
         };
-        read(&p0, 0, 100, QueryPhase::Plan);
+        read(&plan, 0, 100, QueryPhase::Plan);
         read(&p0, 0, 300, QueryPhase::Scan);
         read(&p1, 150, 190, QueryPhase::Scan);
         read(&row_fetch, 200, 207, QueryPhase::Fetch);
-        read(&p0, 250, 252, QueryPhase::Scan);
+        read(&p0, 250, 252, QueryPhase::Probe);
         let snapshot = phases.snapshot();
 
         let entries = phase_costs_json(&snapshot);

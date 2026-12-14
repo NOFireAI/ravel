@@ -3772,39 +3772,61 @@ async fn stats_signals_is_rendered_in_the_json_response() {
         "each table lists its own commits during resolve: {value}"
     );
 
-    // Issue #5093: the statement-level re-fetch split reaches the response,
-    // with exactly its five figures, and its cause bytes sum to the phases'
-    // `refetchWireBytes`.
+    // Issue #5093: the statement-level re-fetch split reaches the response
+    // with exactly its five figures.
+    let refetch_keys = [
+        "otherPhaseWireBytes",
+        "otherPartitionWireBytes",
+        "samePartitionWireBytes",
+        "unattributedGetRequests",
+        "unattributedWireBytes",
+    ];
     let refetch = value["stats"]["refetch"]
         .as_object()
         .expect("stats.refetch is an object");
     let keys: std::collections::BTreeSet<&str> = refetch.keys().map(String::as_str).collect();
-    assert_eq!(
-        keys,
-        [
-            "otherPhaseWireBytes",
-            "otherPartitionWireBytes",
-            "samePartitionWireBytes",
-            "unattributedGetRequests",
-            "unattributedWireBytes",
-        ]
-        .into(),
-        "{value}"
-    );
-    let by_cause: u64 = [
-        "otherPhaseWireBytes",
-        "otherPartitionWireBytes",
-        "samePartitionWireBytes",
-    ]
-    .iter()
-    .map(|key| refetch[*key].as_u64().expect("a figure"))
-    .sum();
-    let by_phase: u64 = phases
+    assert_eq!(keys, refetch_keys.into(), "{value}");
+
+    // A statement that reads the logs object twice: each scan of the `UNION
+    // ALL` reads the small object whole in one GET on its partition 0, so the
+    // second GET re-fetches every byte of the first, `otherPartition` (another
+    // scan's partition), on the scan entry whose handle counted both GETs.
+    // The cause bytes sum to the phases' `refetchWireBytes`, and no entry
+    // re-fetches more than it fetched.
+    let (status, value) = post_json(
+        &app,
+        "acme-token",
+        "SELECT body FROM logs UNION ALL SELECT body FROM logs",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let phases = value["stats"]["phases"].as_array().expect("stats.phases");
+    let figure = |entry: &Value, key: &str| entry[key].as_u64().expect("a figure");
+    let scan = phases
         .iter()
-        .map(|p| p["refetchWireBytes"].as_u64().expect("a figure"))
-        .sum();
-    assert_eq!(by_cause, by_phase, "{value}");
-    assert_eq!(refetch["unattributedGetRequests"], 0, "{value}");
+        .find(|p| p["phase"] == "scan")
+        .expect("a scan entry");
+    assert_eq!(figure(scan, "s3GetRequests"), 2, "{value}");
+    let object_bytes = figure(scan, "s3GetWireBytes") / 2;
+    assert!(object_bytes > 0, "{value}");
+    assert_eq!(figure(scan, "s3GetWireBytes"), 2 * object_bytes, "{value}");
+    assert_eq!(figure(scan, "refetchGetRequests"), 1, "{value}");
+    assert_eq!(figure(scan, "refetchWireBytes"), object_bytes, "{value}");
+    for entry in phases {
+        assert!(
+            figure(entry, "refetchWireBytes") <= figure(entry, "s3GetWireBytes")
+                && figure(entry, "refetchGetRequests") <= figure(entry, "s3GetRequests"),
+            "{entry}"
+        );
+    }
+    let refetch = &value["stats"]["refetch"];
+    let causes: Vec<u64> = refetch_keys
+        .iter()
+        .map(|key| figure(refetch, key))
+        .collect();
+    assert_eq!(causes, [0, object_bytes, 0, 0, 0], "{value}");
+    let by_phase: u64 = phases.iter().map(|p| figure(p, "refetchWireBytes")).sum();
+    assert_eq!(causes[..3].iter().sum::<u64>(), by_phase, "{value}");
 }
 
 /// `min_commit_token` qualified by table over HTTP (ADR-2904 decision 3, issue
