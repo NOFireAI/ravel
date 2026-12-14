@@ -2438,7 +2438,7 @@ async fn an_attribute_equality_without_postings_answers_exactly() {
     let sql = format!("SELECT ts, region, body FROM logs WHERE region = 'us-east' AND {WINDOW}");
     let planned = session_run(&fx, Route::Planned, &sql).await;
     let whole = session_run(&fx, Route::WholeObject, &sql).await;
-    assert_tail_plan(&fx, "uncapped region equality", &planned, tail);
+    assert_tail_plan(&fx, "region equality dropped from POSTINGS", &planned, tail);
     let rows = sorted_rows(&planned.batches);
     assert_eq!(rows.len(), US_EAST_BLOCKS * ROWS_PER_BLOCK);
     assert_eq!(rows, sorted_rows(&whole.batches), "the same rows");
