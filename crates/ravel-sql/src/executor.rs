@@ -137,8 +137,8 @@ use ravel_memory::MemoryBudget;
 use ravel_parquet::ReadLimits;
 use ravel_pqtable::clock::Clock;
 use ravel_promql::{LabelMatcher, MatchOp};
-use ravel_query::erasure::{ErasurePredicate, snapshot_pending_erasure_predicates};
 use ravel_query::IoBudgetConfig;
+use ravel_query::erasure::{ErasurePredicate, snapshot_pending_erasure_predicates};
 use ravel_query::io_shape::{
     IoBudgets, IoShapeCounts, IoShapePermits, IoShapeReport, PlanClass, QueryIoShape,
     count_unfolded_segments, statement_io_shape,

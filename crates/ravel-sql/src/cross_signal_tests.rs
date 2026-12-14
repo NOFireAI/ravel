@@ -2237,7 +2237,10 @@ async fn io_report_counts_a_retried_get_in_its_phase_and_as_retried() {
         "the injected NotFound fired"
     );
     assert_eq!(outcome.stats.attempts, 2);
-    assert_eq!(rows(&outcome.output, "ts", "value"), vec![(0, 1.0), (100, 2.0)]);
+    assert_eq!(
+        rows(&outcome.output, "ts", "value"),
+        vec![(0, 1.0), (100, 2.0)]
+    );
     // The first attempt: the HEAD GET, the commit LIST, the record GET, the
     // erasure LIST and the failed data GET. The second: both LISTs again
     // (HEAD and record come from the catalog's caches) and the data GET.

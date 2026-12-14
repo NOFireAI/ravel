@@ -5405,7 +5405,10 @@ async fn io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged() {
         );
     }
 
-    assert_eq!(within["stats"]["ioShape"]["wouldExceed"], serde_json::json!([]));
+    assert_eq!(
+        within["stats"]["ioShape"]["wouldExceed"],
+        serde_json::json!([])
+    );
     assert_eq!(
         crossed["data"]["rows"],
         serde_json::json!([[100, 1.0], [150, 2.0]]),
@@ -5425,5 +5428,8 @@ async fn io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged() {
         map.remove("budgets");
         map.remove("wouldExceed");
     }
-    assert_eq!(crossed_io, within_io, "the figures do not depend on budgets");
+    assert_eq!(
+        crossed_io, within_io,
+        "the figures do not depend on budgets"
+    );
 }

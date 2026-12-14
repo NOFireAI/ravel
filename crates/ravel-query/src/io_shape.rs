@@ -173,6 +173,16 @@
 //!   numerator of a cold-resolve fraction (records served from cache over
 //!   records the resolve touched), not a segment total.
 //!
+//! # Measured shape and report-only budgets (ADR-5060 decision 7)
+//!
+//! [`statement_io_shape`] builds a second, measured view from a statement's
+//! per-phase accounting over every attempt it ran: requests by kind, wire
+//! bytes, retried and fallback requests, dependency depth, serial LIST pages
+//! and service batches, per phase and in total ([`StatementIoShape`]).
+//! [`IoShapeReport`] compares the totals with [`IoBudgets`] and lists every
+//! budget passed. Nothing refuses or truncates a statement on it.
+//! docs/query-engine.md, "Report-only I/O budgets", defines each figure.
+//!
 //! # Tests
 //!
 //! Unit tests live in this module (`tests` submodule below) and exercise
@@ -1105,9 +1115,7 @@ mod tests {
         const UNREACHED: u64 = 1_000;
         for budget in IoBudget::ALL {
             let budgets = match budget {
-                IoBudget::RequestsCadence => {
-                    budgets(RequestLimit::Bounded(LIMIT), UNREACHED, None)
-                }
+                IoBudget::RequestsCadence => budgets(RequestLimit::Bounded(LIMIT), UNREACHED, None),
                 IoBudget::RequestsCommitRate => budgets(RequestLimit::Unlimited, LIMIT, None),
                 _ => {
                     let mut b = budgets(RequestLimit::Unlimited, UNREACHED, None);
@@ -1235,7 +1243,10 @@ mod tests {
             &PhaseAccountingSnapshot::default(),
             PERMITS,
         );
-        assert_eq!(shape.phases[QueryPhase::Resolve.index()].dependency_depth, 4);
+        assert_eq!(
+            shape.phases[QueryPhase::Resolve.index()].dependency_depth,
+            4
+        );
         assert_eq!(shape.totals.serial_list_pages, 3);
         assert_eq!(shape.totals.dependency_depth, 6);
         assert_eq!(shape.totals.service_batches, 4 + 1 + 1);
@@ -1261,7 +1272,10 @@ mod tests {
         assert_eq!(scan.retried_requests, 1);
         assert_eq!(scan.wire_bytes, 40);
         assert_eq!(scan.retried_wire_bytes, 0);
-        assert_eq!(shape.phases[QueryPhase::Resolve.index()].retried_requests, 1);
+        assert_eq!(
+            shape.phases[QueryPhase::Resolve.index()].retried_requests,
+            1
+        );
         assert_eq!(shape.totals.retried_requests, 2);
         assert_eq!(shape.totals.requests(), 3);
     }
