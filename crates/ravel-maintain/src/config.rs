@@ -2446,6 +2446,16 @@ pub struct CompactorConfig {
     /// [`Self::level2_workers`] does not. A measurement knob (issue #4976);
     /// no command-line flag sets it.
     pub rlog_scatter_encode_tasks: Option<usize>,
+    /// Whether a scatter route unit runs its CPU-bound steps under a budget
+    /// of its core share ([`Self::unit_core_share`]) permits (issue #3853):
+    /// the spill's input decodes and group pushes, and the build's entry
+    /// listings, scratch reads, window steps, part encodes and part
+    /// read-backs. When set, each of those steps holds one permit while it
+    /// runs, and the build's window step runs on the blocking pool rather
+    /// than on the range worker's own task. Default `false`, which runs
+    /// every step where it ran before the budget existed; ravel-server sets
+    /// it from `--maintain-unit-cpu-budget`.
+    pub rlog_unit_cpu_budget: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2800,6 +2810,7 @@ impl Default for CompactorConfig {
             rlog_scatter_group_memory_bytes: None,
             rlog_scatter_spill_workers: None,
             rlog_scatter_encode_tasks: None,
+            rlog_unit_cpu_budget: false,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,
@@ -3147,6 +3158,12 @@ mod tests {
         assert!(defaults.rlog_scatter_route);
         assert_eq!(DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT, 300);
         assert_eq!(defaults.rlog_scatter_scratch_need_percent, 300);
+    }
+
+    /// Issue #3853: a unit runs under no CPU budget unless one is asked for.
+    #[test]
+    fn the_unit_cpu_budget_is_off_by_default() {
+        assert!(!CompactorConfig::default().rlog_unit_cpu_budget);
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;

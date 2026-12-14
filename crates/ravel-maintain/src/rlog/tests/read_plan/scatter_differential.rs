@@ -865,6 +865,9 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
     assert_eq!(keys, cached + probes, "a key is cached or probed: {built}");
     assert!(staged > 0 && staged <= probes, "{built}");
     assert_eq!(hashed, staged, "every staged key is hashed once: {built}");
+    // The unit CPU budget's fields beside them, each once and 0 with the
+    // budget off.
+    assert_eq!(cpu_fields(&built), [0, 0, 0, 0], "{built}");
 }
 
 /// The route line's encode section fields, one per `EncodeSections` field.
@@ -2067,5 +2070,101 @@ async fn scatter_windows_charge_at_most_the_budget_and_one_fragment() {
         let tracked = log_field(&built, "peak_window_tracked_bytes");
         assert!(tracked <= budget + largest, "{name}: {built}");
         assert_eq!(tracked, case.peak_window_tracked_bytes, "{name}: {built}");
+    }
+}
+
+/// The four unit CPU budget fields of a route line, each of which the line
+/// carries exactly once: `cpu_budget_cores`, `cpu_peak_running`,
+/// `cpu_wait_ns` and `cpu_busy_ns`.
+fn cpu_fields(line: &str) -> [u64; 4] {
+    [
+        "cpu_budget_cores",
+        "cpu_peak_running",
+        "cpu_wait_ns",
+        "cpu_busy_ns",
+    ]
+    .map(|name| log_field_once(line, name))
+}
+
+/// The encode's bloom staging counts of a route line, after checking that
+/// the line carries each of them, each encode section field and
+/// `spill_carry_inputs` exactly once, and that the sections ran and lie
+/// inside the encode tasks' time.
+fn encode_fields(line: &str) -> [u64; 5] {
+    let section_sum: u64 = ENCODE_SECTION_FIELDS
+        .map(|field| log_field_once(line, field))
+        .iter()
+        .sum();
+    let encode_ns = log_field_once(line, "encode_ns");
+    assert!(
+        section_sum > 0 && section_sum <= encode_ns,
+        "{section_sum} ns of sections in {encode_ns} ns: {line}"
+    );
+    log_field_once(line, "spill_carry_inputs");
+    BLOOM_STAGING_FIELDS.map(|field| log_field_once(line, field))
+}
+
+/// F2 built by the route on a unit share of 3 cores with no CPU budget,
+/// then under [`CompactorConfig::rlog_unit_cpu_budget`] on shares of 3 cores
+/// and of 1: the three legs leave the same objects, byte for byte. The
+/// route's line carries the four budget fields once each, all 0 with no
+/// budget, and with one the share as `cpu_budget_cores`, a peak at or under
+/// it (exactly 1 on a share of 1) and the time its steps ran. Each leg's
+/// line also carries the encode section and bloom staging fields once each,
+/// and the staging counts are the same in the three legs.
+#[tokio::test]
+async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_its_figures() {
+    let fixture = f2();
+    let route = CompactorConfig {
+        rlog_scatter_route: true,
+        ..f2_config(&fixture).await
+    };
+    assert!(!route.rlog_unit_cpu_budget, "the budget is off by default");
+    let budgeted = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        ..route.clone()
+    };
+    let on = |cores: usize| Knobs {
+        cores: Some(cores),
+        ..Knobs::default()
+    };
+    let built = |leg: &Leg| {
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture));
+        leg.run.line("scatter route built the unit")
+    };
+
+    let off = leg(&fixture, &route, fresh_scratch("scatter-cpu-off"), on(3)).await;
+    let line = built(&off);
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{line}");
+    let staging = encode_fields(&line);
+    assert!(staging[0] > 0, "the encodes staged bloom keys: {line}");
+    let reference = snapshot(&off.store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+
+    for cores in [3usize, 1] {
+        let name = format!("scatter-cpu-on-{cores}");
+        let leg = leg(&fixture, &budgeted, fresh_scratch(&name), on(cores)).await;
+        let line = built(&leg);
+        let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+        assert_eq!(budget, cores as u64, "{name}: {line}");
+        assert!((1..=budget).contains(&peak), "{name}: {line}");
+        if cores == 1 {
+            assert_eq!(peak, 1, "{name}: {line}");
+        }
+        assert!(busy_ns > 0, "{name}: {line}");
+        assert_eq!(encode_fields(&line), staging, "{name}: {line}");
+        println!(
+            "{name}: budget {budget}, peak {peak}, {} objects",
+            reference.len()
+        );
+        let objects = snapshot(&leg.store).await;
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>(),
+            "{name}: the same keys"
+        );
+        for (key, bytes) in &reference {
+            assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+        }
     }
 }

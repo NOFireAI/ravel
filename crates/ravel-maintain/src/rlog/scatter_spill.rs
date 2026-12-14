@@ -76,7 +76,12 @@
 //!
 //! Fetches run on the caller's task. Decoding, partitioning and every
 //! extent call run on the blocking pool through [`scratch_blocking`], where
-//! the two-level merge runs its scratch filesystem work.
+//! the two-level merge runs its scratch filesystem work. Under
+//! [`SpillParams::cpu`] with a budget (ADR-3853, unit CPU budget amendment)
+//! an input's decode and a group's push each hold one of the unit's permits
+//! while they run, on the same pool; opening, finishing and dropping an
+//! extent take none. A carried input (below) is fetched under no permit and
+//! decoded as its group's first input, under one.
 //!
 //! # Read-ahead
 //!
@@ -157,6 +162,7 @@ use crate::rlog_scratch_extent::{
     ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ExtentWriter, Piece, ScratchAllowance,
     StreamKey,
 };
+use crate::unit_cpu::UnitCpu;
 
 /// [`SpillParams::group_memory_bytes`] by default.
 pub(super) const DEFAULT_GROUP_MEMORY_BYTES: u64 = 256 << 20;
@@ -181,6 +187,10 @@ pub(super) struct SpillParams {
     /// How the gather admits run-form columns. Its set cap also bounds each
     /// stream batch the partition builds.
     pub(super) runs: RunGatherConfig,
+    /// The unit's CPU budget, or none. With one, each input's decode and
+    /// each group's push wait for one of its permits before they run on the
+    /// blocking pool ([`cpu_step`]).
+    pub(super) cpu: UnitCpu,
 }
 
 impl SpillParams {
@@ -195,6 +205,7 @@ impl SpillParams {
             column_pair_cap: DEFAULT_COLUMN_PAIR_CAP,
             extent: ExtentConfig::default(),
             runs: spill_gather_config(),
+            cpu: UnitCpu::off(),
         }
     }
 }
@@ -1035,6 +1046,7 @@ struct SpillContext<'a> {
     halt: SpillHalt,
     meter: Arc<SpillMeter>,
     windows: WindowMeter,
+    cpu: UnitCpu,
 }
 
 impl SpillContext<'_> {
@@ -1108,6 +1120,31 @@ where
     R: Send + 'static,
 {
     Ok(scratch_blocking(move || Ok(job())).await?)
+}
+
+/// Run the CPU-bound step `job` of a spill worker on the blocking pool. With
+/// a unit CPU budget it waits for a permit first and runs under it; with
+/// none it runs as [`blocking`] runs it. Either way a panic in `job` is the
+/// invariant error [`scratch_blocking`] reports. `first_held` marks the
+/// steps a test's probe may hold.
+async fn cpu_step<R, F>(cpu: UnitCpu, first_held: bool, job: F) -> Result<R, SpillError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let job = cpu.probed(first_held, job);
+    let permit = cpu
+        .permit()
+        .await
+        .map_err(|e| invariant(format!("scatter spill step: {e}")))?;
+    match permit {
+        None => blocking(job).await,
+        Some(permit) => permit.run_joined(job).await.map_err(|e| {
+            SpillError::Maintain(MaintainError::Invariant(format!(
+                "scratch filesystem task: {e}"
+            )))
+        }),
+    }
 }
 
 /// Spill `catalogs` (the unit's inputs, in canonical order) into extents under
@@ -1252,6 +1289,7 @@ async fn spill_planned(
         halt: SpillHalt::default(),
         meter: Arc::clone(&meter),
         windows: WindowMeter::default(),
+        cpu: params.cpu.clone(),
     };
     let done = futures::future::join_all(states.into_iter().map(|s| spill_worker(&ctx, s))).await;
     let finished: Vec<(ExtentReader, WorkerTally)> = done.into_iter().flatten().collect();
@@ -1452,7 +1490,7 @@ async fn worker_groups<'f>(
         .await?;
         let mut state = slot.take().ok_or_else(lost)?;
         let stream_ids = Arc::clone(&ctx.stream_ids);
-        let mut push = std::pin::pin!(blocking(move || {
+        let mut push = std::pin::pin!(cpu_step(ctx.cpu.clone(), false, move || {
             let pushed = state.push_group(blocks, &stream_ids);
             (state, pushed)
         }));
@@ -1584,7 +1622,7 @@ async fn drive_group<'f>(
                 let catalogs = Arc::clone(&ctx.catalogs);
                 let plans = Arc::clone(&ctx.plans);
                 let pair_cap = ctx.pair_cap;
-                *decode = Some(Box::pin(blocking(move || {
+                *decode = Some(Box::pin(cpu_step(ctx.cpu.clone(), true, move || {
                     let decoded = match (catalogs.get(input), plans.get(input)) {
                         (Some(catalog), Some(plan)) => {
                             state.decode_input(catalog, plan, input, fetched, pair_cap)
@@ -2113,6 +2151,7 @@ mod tests {
     use super::*;
     use crate::request_ledger::{RequestLedger, RequestPhase};
     use crate::rlog_scratch_extent::ByteAllowance;
+    use crate::unit_cpu::probe::StepProbe;
 
     const T0: i64 = 1_700_000_000_000_000_000;
 
@@ -2687,6 +2726,7 @@ mod tests {
                 ..ExtentConfig::default()
             },
             runs: RunGatherConfig::default(),
+            cpu: UnitCpu::off(),
         }
     }
 
@@ -3247,6 +3287,179 @@ mod tests {
         assert!(f.store.ranged().is_empty());
         assert_eq!(std::fs::read_dir(&unit).expect("unit").count(), 0);
         std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// `params` under a budget of `cores` permits, or none, with `probe`
+    /// installed.
+    fn budgeted(
+        params: SpillParams,
+        cores: Option<usize>,
+        probe: StepProbe,
+    ) -> (SpillParams, Arc<StepProbe>) {
+        let probe = Arc::new(probe);
+        let cpu = match cores {
+            Some(cores) => UnitCpu::for_unit(cores),
+            None => UnitCpu::off(),
+        };
+        let params = SpillParams {
+            cpu: cpu.with_probe(Arc::clone(&probe)),
+            ..params
+        };
+        (params, probe)
+    }
+
+    /// Four spill workers under a budget of 2, the first two input decodes
+    /// held inside their bodies: the two hold both permits, a third worker's
+    /// decode waits, and the probe, which counts inside the steps
+    /// themselves, sees 2 at once and never 3. The same spill with no
+    /// budget runs a third step beside the two held decodes. Both spill the
+    /// same rows.
+    #[tokio::test]
+    async fn a_budget_of_two_runs_two_spill_steps_at_once_and_no_budget_runs_more() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let streams = f.stream_ids.len();
+
+        let (on, on_probe) = budgeted(params(share, 4), Some(2), StepProbe::holding(2));
+        let (spilled, unit) = spill(&f, &on).await;
+        assert_eq!(spilled.workers, 4);
+        let seen = on_probe.report();
+        assert!(!seen.timed_out, "the held decodes were not released");
+        assert_eq!(seen.peak, 2, "steps at once under a budget of 2: {seen:?}");
+        let budget = on.cpu.budget().expect("budget");
+        let cpu = budget.snapshot();
+        assert_eq!((cpu.cores, cpu.peak_running), (2, 2), "{cpu:?}");
+        assert!(cpu.busy_ns > 0, "{cpu:?}");
+        assert_eq!((budget.free_permits(), budget.running()), (2, 0));
+        let on_rows = per_stream(&read_back(&spilled), streams);
+        assert_rows(&on_rows, &f.expected, "budget 2");
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+
+        let (off, off_probe) = budgeted(params(share, 4), None, StepProbe::holding(2));
+        let (spilled, unit) = spill(&f, &off).await;
+        let seen_off = off_probe.report();
+        assert!(!seen_off.timed_out, "the held decodes were not released");
+        assert!(
+            seen_off.peak > 2,
+            "steps at once with no budget: {seen_off:?}"
+        );
+        assert_eq!(seen_off.entered, seen.entered, "both run the same steps");
+        assert_rows(
+            &per_stream(&read_back(&spilled), streams),
+            &on_rows,
+            "no budget",
+        );
+        println!(
+            "spill steps at once: {} under a budget of 2, {} with none",
+            seen.peak, seen_off.peak
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Four spill workers under a budget of 2, over groups cut with room for
+    /// a carry, so workers claim groups ahead and carry their first inputs.
+    /// A carried input is decoded under a permit like any other: the budget
+    /// hands out one permit per input decode and one per group push and no
+    /// other, the probe counts that many steps inside their bodies, and with
+    /// the first two decodes held there the most at once is 2 on the probe
+    /// and on the budget. Every row comes back.
+    #[tokio::test]
+    async fn a_carried_inputs_decode_runs_under_the_unit_budget() {
+        let f = build(main_spec()).await;
+        let largest_raw = input_raws(&f).into_iter().max().expect("inputs");
+        let share = input_estimate(&f) + largest_raw;
+
+        let (on, probe) = budgeted(params(share, 4), Some(2), StepProbe::holding(2));
+        let (spilled, unit) = spill(&f, &on).await;
+        assert_eq!(spilled.workers, 4);
+        assert!(
+            spilled.carry_inputs > 0,
+            "no input was carried over {} groups",
+            spilled.groups
+        );
+        let steps = (f.catalogs.len() + spilled.groups) as u64;
+        let seen = probe.report();
+        assert!(!seen.timed_out, "the held decodes were not released");
+        assert_eq!(seen.peak, 2, "steps at once under a budget of 2: {seen:?}");
+        assert_eq!(seen.entered, steps, "a decode per input, a push per group");
+        let budget = on.cpu.budget().expect("budget");
+        let cpu = budget.snapshot();
+        assert_eq!((cpu.cores, cpu.peak_running), (2, 2), "{cpu:?}");
+        assert_eq!(budget.granted(), steps, "one permit per step: {seen:?}");
+        assert_eq!((budget.free_permits(), budget.running()), (2, 0));
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "carried under a budget of 2",
+        );
+        println!(
+            "carried {} inputs over {} groups of {} inputs: peak {} of 2, {} permits",
+            spilled.carry_inputs,
+            spilled.groups,
+            f.catalogs.len(),
+            cpu.peak_running,
+            budget.granted()
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// A group push the scratch allowance refuses fails the spill with the
+    /// refusal it fails with under no budget, and a step that panics fails
+    /// it with the invariant error a panicked scratch task is reported as.
+    /// Every permit is back either way.
+    #[tokio::test]
+    async fn a_failed_or_panicking_spill_step_fails_the_spill_and_gives_its_permit_back() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        for cores in [None, Some(2)] {
+            let (refused, _) = budgeted(params(share, 3), cores, StepProbe::counting());
+            let unit = unit_dir();
+            let result = spill_with(
+                &f,
+                &CompactorConfig::default(),
+                &refused,
+                &unit,
+                Arc::new(ByteAllowance::new(0)),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(SpillError::ScratchRefused { .. })),
+                "budget {cores:?}: {result:?}"
+            );
+            if let Some(budget) = refused.cpu.budget() {
+                assert_eq!((budget.free_permits(), budget.running()), (2, 0));
+            }
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+
+            // The fourth step to enter is past each worker's first decode.
+            for nth in [1, 4] {
+                let (panicking, _) =
+                    budgeted(params(share, 3), cores, StepProbe::panicking_at(nth));
+                let unit = unit_dir();
+                let result = spill_with(
+                    &f,
+                    &CompactorConfig::default(),
+                    &panicking,
+                    &unit,
+                    Arc::new(ByteAllowance::new(u64::MAX)),
+                )
+                .await;
+                match result {
+                    Err(SpillError::Maintain(MaintainError::Invariant(msg))) => assert!(
+                        msg.starts_with("scratch filesystem task: ") && msg.contains("panicked"),
+                        "budget {cores:?}, step {nth}: {msg}"
+                    ),
+                    other => panic!("budget {cores:?}, step {nth}: {other:?}"),
+                }
+                if let Some(budget) = panicking.cpu.budget() {
+                    assert_eq!((budget.free_permits(), budget.running()), (2, 0));
+                }
+                std::fs::remove_dir_all(&unit).expect("cleanup");
+            }
+        }
     }
 
     /// The unit tracker sees every charge the spill reports, its live terms

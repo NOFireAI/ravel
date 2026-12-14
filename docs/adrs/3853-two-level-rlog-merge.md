@@ -3614,3 +3614,150 @@ are unchanged and compare the route's objects with the two-level merge's.
 Their settings include group memories that cut several groups per worker:
 one run of them with a temporary marker at the admission (2026-12-14)
 admitted 115 inputs to a carry. No test pins that count.
+
+## Amendment (2026-12-14): the unit CPU budget amendment, a route unit's CPU-bound steps can be bounded to its core share (#3853)
+
+<!-- amendment-applies: none reason="adds a setting that is off by default; with it off every step runs where the earlier amendments say it runs, and no earlier wording is retired" -->
+
+The CPU share amendment bounds a unit through the worker counts the scatter
+route derives from the unit's core share: the spill's workers, the build's
+`W` range workers and its `E` encode tasks. Those counts do not bound the
+threads the workers keep busy at once. Each range worker reads its windows on
+the blocking pool, runs its window step (order, append and cut) on its own
+task, and keeps its own closed parts encoding on the read gate. A unit
+planned on 3 cores can therefore run more than 3 CPU-bound steps at a time.
+
+**Why: the measurement.** An 8 vCPU node at the default share of 3 cores
+ingested at 140,000 and at 160,000 log lines/s. It dropped lines during the
+build stage of every compaction unit and during the spill of none (measured
+2026-12-14, issue #3853 comment 7708324800). The figures of one unit's
+`scatter route built the unit` line:
+
+| Figure | Value | Source |
+|---|---|---|
+| Rows | 68,539,087 | measured 2026-12-14, issue #3853 comment 7708324800 |
+| Plan | `range_workers=3`, `encode_tasks=3`, `encode_task_bound="cores"` | measured 2026-12-14, issue #3853 comment 7708324800 |
+| Build wall time | 263 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `encode_ns` | 923.3 s, 3.5 cores over the build | measured 2026-12-14, issue #3853 comment 7708324800; the cores are 923.3 over 263 |
+| `read_ns`, `order_ns`, `append_ns` and `cut_ns` together | 453.4 s, 1.7 cores over the build | measured 2026-12-14, issue #3853 comment 7708324800; the cores are 453.4 over 263 |
+| The two together | 1,376.7 s, about 5.2 cores against a share of 3 | the two rows above, summed |
+| Build wall time under a budget of 3 permits | 393 to 459 s | predicted, not measured: the planning read for issue #3853 (fleet task a0fd3a82) |
+
+The 459 s is the 1,376.7 s of the sixth row over 3 cores. The 393 s is the
+planning read's lower figure, which this amendment does not derive again.
+
+**Decision.**
+
+B1. *The setting.* `CompactorConfig::rlog_unit_cpu_budget`, default `false`,
+which `ravel-server` sets from `--maintain-unit-cpu-budget`. When it is set,
+a unit the scatter route takes has a budget of as many permits as the core
+share its plan was derived from (`RoutePlan::new`), at least 1. The spill
+and the build draw on the one budget.
+
+B2. *What holds a permit.* Each of these steps holds one permit for as long
+as it runs, and waits when none is free:
+
+- in the spill, each input's decode, and each group's partition and push to
+  the scratch extents. An input a worker fetched ahead as its next group's
+  carry (the spill carry amendment above) is decoded as that group's first
+  input, by the same step as any other input, so its decode holds a permit
+  too;
+- in the build, each range worker's entry listing, each window's scratch read,
+  each window step (order, append and cut), each part's encode, and each
+  part's read-back (its footer and content hash, before the PUT). The encode
+  is the `RlogWriter::finish_compacted_with_encode_stats` call, which also
+  returns the part's encode section times and bloom staging counts.
+
+B3. *Where the steps run.* With the budget on, the window step runs on
+tokio's blocking pool. With it off it runs on the range worker's own task,
+as before. The spill's steps, the entry listings and the scratch reads run
+on the blocking pool either way. An encode and a read-back take their permit
+before they ask the read gate (ADR-1702) and give it back once the gate has
+returned, so the gate runs at most the budget's count of the unit's jobs at
+once. A part under the gate's inline floor, and every part of a compactor
+with no read gate, still encodes on its encode task's thread and is read
+back on its range worker's, as before, with the permit held.
+
+B4. *What holds none.* Object store requests, opening, finishing and
+dropping a scratch extent, releasing scratch, the window plan's replay
+(`plan_windows`) and the spill's read-ahead, its carry's GETs included, take
+no permit. A worker polls its carry's GETs while its group's push waits for
+a permit and while the push runs. A unit the route refuses is built by the
+two-level merge, which takes none either.
+
+B5. *The same parts.* The window step is one function with the budget on
+and off. It stops at the first batch whose cut closes a part, so the part is
+queued behind the worker's encoding parts, and its tracker charges are made,
+before the rows after it are cut. The published parts, their order and their
+bytes are those of the route with no budget.
+
+B6. *Failures.* A step that returns an error fails the unit with that error,
+as with no budget. A panic in an entry listing, a scratch read or a window
+step resumes in the range worker that asked for it. A panic in a spill step
+is the invariant error a panicked scratch task already was, and a panic in
+an encode is the read gate's error, as before. The step's permit is given
+back in each case.
+
+B7. *The fields.* The `scatter route built the unit` line carries four
+fields, all 0 with the budget off:
+
+| Field | Meaning |
+|---|---|
+| `cpu_budget_cores` | The budget's permits. 0 with the budget off. |
+| `cpu_peak_running` | The most permits held at once. |
+| `cpu_wait_ns` | The time callers waited for a permit, summed over the waits that got one. |
+| `cpu_busy_ns` | The time the steps ran, summed over the steps. A step is timed from its first instruction on the thread that runs it, so the wait for a permit, for a blocking thread and for the read gate is not in it. |
+
+**Not in this amendment.** The route model's constants and
+`estimate_route_secs` stand as the route lifetime model amendment left them.
+They were measured on builds with no budget, so with the budget on the model
+does not price the longer build the table's last row predicts, and the
+route's `estimate_over_lifetime` check and unit admission are expected to
+price a budgeted unit short. Thread priority is unchanged: a budgeted step
+runs at the priority of the pool it runs on. The default stays off until a
+follow-up moves the steps to low-priority threads.
+
+**Not measured.** No run has measured the budget: not a build's wall time
+under it, and not whether ingest still drops lines during a budgeted build.
+
+**Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`,
+`wait_and_busy_are_exact_for_two_steps_contending_for_one_core` pins
+`cpu_wait_ns` and `cpu_busy_ns` on an injected clock, and
+`no_more_steps_run_at_once_than_the_budget_has_cores`,
+`a_panicking_step_gives_its_permit_back` and
+`a_dropped_waiter_takes_no_permit` pin the permits. In
+`crates/ravel-maintain/src/rlog/scatter_build.rs`,
+`a_budget_of_three_runs_three_steps_at_once_and_no_budget_runs_more` builds
+at `W` 3 and `E` 3 with each worker's first encode held inside its body, and
+a count taken inside the steps themselves peaks at exactly 3 under a budget
+of 3 and above 3 with none;
+`the_read_gate_runs_no_more_of_a_units_encodes_than_its_budget` pins B3's
+bound on the gate;
+`a_budget_of_one_runs_one_step_at_a_time_and_builds_the_same_parts` pins B5
+across no budget and budgets of 3 and 1;
+`a_window_step_stopped_by_a_part_close_resumes_where_it_stopped` pins it for
+a window of 20,000 rows whose step stops at a part close and is taken up
+again, and pins B3's first two sentences on a one-thread runtime, where
+every window step runs on the range worker's thread with no budget and no
+step does under one; and
+`a_failed_or_panicking_step_fails_the_build_and_gives_its_permit_back` pins
+B6 for the build. In `crates/ravel-maintain/src/rlog/scatter_spill.rs`,
+`a_budget_of_two_runs_two_spill_steps_at_once_and_no_budget_runs_more` and
+`a_failed_or_panicking_spill_step_fails_the_spill_and_gives_its_permit_back`
+pin B2 and B6 for the spill, and
+`a_carried_inputs_decode_runs_under_the_unit_budget` pins B2 for a carried
+input: 4 workers under a budget of 2 over 41 one-input groups carry at
+least one input (34 in one run on 2026-12-14; the test asserts more than 0),
+the budget hands out exactly 82 permits for the 41 decodes and 41 pushes,
+and the most steps at once is exactly 2. The scatter differential test
+`f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_its_figures`
+compares every object a unit leaves with no budget and under budgets of 3
+and 1, and pins B7's fields. In each of its three legs the line also carries
+every `encode_sections_*_ns` field, the five bloom staging counts and
+`spill_carry_inputs` exactly once, and the staging counts are equal across
+the legs;
+`f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes`
+checks the four budget fields once each, all 0, beside the encode fields on
+a line with the budget off. In `services/ravel-server/src/config.rs`,
+`maintain_unit_cpu_budget_is_off_unless_the_flag_is_given` pins B1's default
+and the flag.

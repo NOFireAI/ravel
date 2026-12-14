@@ -317,6 +317,7 @@ use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
 use crate::read::InputRecord;
 use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
 use crate::scratch_root::{EstablishedRoot, ScratchRoot};
+use crate::unit_cpu::UnitCpu;
 use ravel_cpu_gate::ReadSite;
 
 mod scatter;
@@ -6211,6 +6212,9 @@ struct PartLanding<'a> {
     tracker: Option<&'a MergeMemoryTracker>,
     /// Checked before the part's PUT; `None` outside a range worker.
     stop: Option<&'a LevelStop>,
+    /// The unit's CPU budget, which the part's read-back takes a permit of;
+    /// `None` outside the scatter build stage.
+    cpu: Option<&'a UnitCpu>,
 }
 
 impl PartLanding<'_> {
@@ -6252,6 +6256,7 @@ impl PartLanding<'_> {
             self.retain_bytes,
             &part.declared_accum,
             self.stop,
+            self.cpu,
         )
         .await
     }
@@ -6478,6 +6483,7 @@ impl PartSink<'_> {
                 self.retain_bytes,
                 &declared_accum,
                 self.stop,
+                None,
             )
             .await?;
             // Cancellation checkpoint 4 (ADR-1029 decision 3): a part
@@ -6627,6 +6633,7 @@ impl PartSink<'_> {
             retain_bytes: self.retain_bytes,
             tracker: self.tracker,
             stop: self.stop,
+            cpu: None,
         };
         let built = landing.land(part).await?;
         self.parts.push(built);
@@ -8760,6 +8767,7 @@ async fn finalize_part(
     retain_bytes: bool,
     declared_accum: &DeclaredStatAccum,
     stop: Option<&LevelStop>,
+    cpu: Option<&UnitCpu>,
 ) -> Result<BuiltPart> {
     let read_gate = &config.read_gate;
     let ledger = config.request_ledger.as_ref();
@@ -8775,15 +8783,25 @@ async fn finalize_part(
 
     // Authoritative summary from the object we just wrote. The footer
     // read-back and the content hash run on the read gate (ADR-1702) as one
-    // job owning the object, which it hands back.
+    // job owning the object, which it hands back. A unit with a CPU budget
+    // holds one of its permits for as long as the job takes.
     let size = object.len() as u64;
-    let (object, ftr, content_hash) = read_gate
-        .run(ReadSite::Compaction, size, move || {
-            let ftr = footer::open(&object)?;
-            let content_hash: [u8; 32] = *blake3::hash(&object).as_bytes();
-            Ok::<_, MaintainError>((object, ftr, content_hash))
-        })
-        .await??;
+    let no_budget = UnitCpu::off();
+    let cpu = cpu.unwrap_or(&no_budget);
+    let unit = cpu
+        .permit()
+        .await
+        .map_err(|e| MaintainError::Invariant(format!("part read-back: {e}")))?;
+    let busy = cpu.clone();
+    let read_back = cpu.probed(false, move || {
+        let _busy = busy.busy();
+        let ftr = footer::open(&object)?;
+        let content_hash: [u8; 32] = *blake3::hash(&object).as_bytes();
+        Ok::<_, MaintainError>((object, ftr, content_hash))
+    });
+    let read_back = read_gate.run(ReadSite::Compaction, size, read_back).await;
+    drop(unit);
+    let (object, ftr, content_hash) = read_back??;
 
     let input_set_hash16 = hex::encode(&input_set_hash[..8]);
     let hash16 = hex::encode(&content_hash[..8]);
