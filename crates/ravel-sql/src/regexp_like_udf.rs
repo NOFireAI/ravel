@@ -1,5 +1,5 @@
 //! `regexp_like(str, regexp[, flags])`, registered in place of DataFusion's
-//! built-in so a pattern is compiled once per statement instead of once per
+//! built-in so a pattern is compiled once per session instead of once per
 //! record batch (ADR-5086 decision 1, issue #5095).
 //!
 //! DataFusion 55.2's built-in, and the `~` / `~*` operators its `simplify`
@@ -8,8 +8,9 @@
 //! invocation is one record batch. [`RegexpLikeUdf`] keeps compiled regexes in
 //! a cache owned by the UDF instance, keyed by the pattern with its flags
 //! embedded, which is the exact string the built-in compiles
-//! (`tests::flags_are_part_of_the_cache_key`). `build_session_with_tables`
-//! registers one instance per session, so the cache lives for one statement
+//! (`tests::flags_are_part_of_the_cache_key`). `build_session_inner`, behind
+//! both session builders, registers one instance per session, and the executor
+//! builds its sessions per statement, so the cache never outlives a statement
 //! (`session::tests::regexp_like_matches_builtin_and_compiles_once`).
 //!
 //! Evaluation is a port of the built-in's: the same argument shapes, the same
@@ -21,10 +22,11 @@
 //!
 //! Planning follows the built-in too: where the built-in's `simplify` rewrites
 //! the call into a regex operator, [`RegexpLikeUdf`] runs DataFusion's
-//! simplifier over that operator form, and takes the result only when the
+//! simplifier over that operator form, and takes the result when the
 //! simplifier lowers it to something other than a regex operator (`LIKE`,
 //! `=`, `IS NOT NULL`, a constant), or returns the simplifier's error for an
-//! invalid pattern. A call that would stay a regex operator stays this UDF.
+//! invalid pattern (`session::tests::regexp_like_matches_builtin_and_compiles_once::lowerable_literal_patterns_still_lower`).
+//! A call that would stay a regex operator stays this UDF.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

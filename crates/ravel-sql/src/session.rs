@@ -3118,7 +3118,11 @@ mod tests {
             "(",
             "[",
         ];
-        const FLAGS: &[&str] = &["", "i", "i", "s", "im", "g", "z"];
+        const FLAGS: &[&str] = &["", "i", "i", "i", "s", "im", "g", "z"];
+        const VOCABULARY: &[&str] = &[
+            "charge", "a,Charge", "ÉCHARGE", "xcharg", "abc", "ABc", "Abc", "zé", "zÉ", "ΣΑΣ",
+            "σας", "cache", "CACHE", "c4che!", "",
+        ];
         const TYPES: &[&str] = &["Utf8", "LargeUtf8", "Utf8View"];
 
         #[derive(Debug, Clone)]
@@ -3133,19 +3137,12 @@ mod tests {
                 prop::option::weighted(
                     0.85,
                     prop_oneof![
-                        "[abcAB ]{0,6}",
-                        "[aéÉΣσς ,0-9]{0,6}",
-                        prop::sample::select(vec![
-                            "Charge it",
-                            "xcharg",
-                            "a,ÉCHARGE",
-                            "cache",
-                            "c4che!",
-                            "ABc",
-                            "ΣΑΣ",
-                            "zÉ",
-                        ])
-                        .prop_map(str::to_owned),
+                        1 => "[abcAB ]{0,6}",
+                        1 => "[aéÉΣσς ,0-9]{0,6}",
+                        // Case variants of what the patterns look for, so a
+                        // case-insensitive call answers differently from a
+                        // case-sensitive one.
+                        4 => prop::sample::select(VOCABULARY).prop_map(str::to_owned),
                     ],
                 ),
                 prop::option::weighted(0.85, prop::sample::select(PATTERNS)),
@@ -3200,25 +3197,27 @@ mod tests {
         }
 
         proptest! {
-            #![proptest_config(ProptestConfig::with_cases(1024))]
+            #![proptest_config(ProptestConfig::with_cases(256))]
 
             /// Answers and error presence match the built-in on generated
             /// bodies, patterns and flags, NULLs in each, for every argument
-            /// shape and each string type.
+            /// shape, in a projection and in a filter, and each string type.
             #[test]
             fn differential(
                 rows in prop::collection::vec(row(), 1..6),
                 type_name in prop::sample::select(TYPES),
-                shape in 0u8..6,
-                filter in prop::bool::ANY,
             ) {
-                let sql = statement(type_name, shape, filter, &rows);
                 let ours_ctx = ravel_ctx();
                 let theirs_ctx = builtin_ctx(&ours_ctx);
-                let (ours, theirs) = runtime().block_on(async {
-                    (run(&ours_ctx, &sql).await, run(&theirs_ctx, &sql).await)
-                });
-                prop_assert_eq!(ours, theirs, "{}", sql);
+                for shape in 0u8..6 {
+                    for filter in [false, true] {
+                        let sql = statement(type_name, shape, filter, &rows);
+                        let (ours, theirs) = runtime().block_on(async {
+                            (run(&ours_ctx, &sql).await, run(&theirs_ctx, &sql).await)
+                        });
+                        prop_assert_eq!(ours, theirs, "{}", sql);
+                    }
+                }
             }
         }
 
