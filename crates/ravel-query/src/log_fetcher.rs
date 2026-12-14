@@ -16816,7 +16816,10 @@ mod read_gate_tests {
                 needle: "eu".into(),
                 negated: false,
             });
-        assert!(!query.plan_from_tail_sections(), "the Contains arm keeps the unkeyed route");
+        assert!(
+            !query.plan_from_tail_sections(),
+            "the Contains arm keeps the unkeyed route"
+        );
         let plan = QueryAccounting::new();
         let key_index = QueryAccounting::new();
         let keyed = fetcher
