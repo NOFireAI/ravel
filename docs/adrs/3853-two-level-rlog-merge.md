@@ -2919,7 +2919,8 @@ between units ingest tracked its target up to 160,000 with none dropped.
 (`--mode all` without `--disable-maintenance`), with unit admission on,
 installs a CPU share policy on its unit pacing. While it ingests, its units together may use
 `--maintain-cpu-share` of the usable cores, a fraction from 0.1 to 1,
-default 0.25, rounded up to whole cores and at least 1
+default 0.25 (0.375 since the default share amendment below),
+rounded up to whole cores and at least 1
 (`ravel_maintain::cpu_share::share_cores`): 2 of 8, 4 of 16, 1 of 4. The usable
 cores are the host's available parallelism, as before. A plan below the
 whole machine bounds two things:
@@ -2955,7 +2956,8 @@ most of the machine. A quarter leaves three quarters to ingest and queries,
 rounding up keeps at least one core for compaction on any host so the
 backlog still moves, and on 8 cores it gives the units two cores: two units
 at a time on one core each, or one alone on two. Only the quarter was measured; no
-other fraction was.
+other fraction was. (The default share amendment below measures three
+eighths beside the quarter and moves the default there.)
 
 **Idle widening.** Every call to the process-wide in-flight ingest limit,
 admitted or shed, records the time of an ingest request: each OTLP HTTP,
@@ -3085,9 +3087,12 @@ seconds, about 90,000 rows/s (measured 2026-12-12, issue #3853 comment
 four of them, built one at a time as `share_route` units are, take 4,800 s,
 longer than the hour they arrive in (arithmetic on the measured rate; no
 run has measured that backlog). That is an input to the choice of the
-share's default, and this amendment does not change it.
+share's default, and this amendment does not change it. (The default share
+amendment below measures the backlog at 2 and at 3 of 8 cores and changes
+the default.)
 
-On 8 cores at the default share, a unit of run D's shape (117,000,000 rows)
+On 8 cores at the default share (0.25 here, 2 cores; see the default share
+amendment below), a unit of run D's shape (117,000,000 rows)
 with its stream estimate known is predicted at 3,870.6 s alone on the
 share's 2 cores, 2,614.0 s on 3 and 1,985.6 s on 4, and is planned on 4
 (predicted, pinned by the ravel-maintain test
@@ -3137,7 +3142,9 @@ ingest competes with that unit for the extra cores while it runs. No run
 has measured ingest against deadline widening.
 
 **Consequences.** Compaction in a default-mode process is slower while it
-ingests, and its backlog drains mostly in idle periods. A unit's admission
+ingests, and its backlog drains mostly in idle periods (written for the
+0.25 default; the default share amendment below has the measured hours at
+both shares). A unit's admission
 estimate is priced at its share of the share's cores, so a large unit is
 more often admitted alone at k = 1. One that fits at no grant on the share
 is widened to the least cores at which it fits. Only one that fits at no
@@ -3344,3 +3351,101 @@ In `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
 `f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes`:
 60 inputs in one group with 59 ahead publish the two-level merge's
 objects, with one block read per input.
+
+## Amendment (2026-12-14): the default share amendment, the default CPU share is 3 of 8 cores (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)" pointer="default share amendment" -->
+<!-- amendment-supersedes: phrase="default 0.25" pointer="default share amendment" -->
+<!-- amendment-supersedes: phrase="Only the quarter was measured" pointer="default share amendment" -->
+
+The CPU share amendment set the default of `--maintain-cpu-share` to a
+quarter, 2 of 8 cores, with the quarter the one fraction measured. It
+recorded one input to the choice of the default and did not act on it: its
+arithmetic said an hour of 120,000 log lines/s takes longer than an hour to
+compact on 2 cores, and no run had measured that backlog.
+
+**Decision.** The default of `--maintain-cpu-share` is 0.375
+(`ravel_maintain::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE`), 3 of 8 cores.
+The rest of the CPU share amendment stands as written: the rounding, the two
+things a limited plan bounds, idle widening, deadline widening, the share
+route and the share's need for unit admission. `--maintain-cpu-share 0.25`
+gives the share that was the default.
+
+**Why: the measurement.** Two n2d-standard-8 nodes ran in parallel on `main`
+at 54acb48bd. Each ingested 120,000 log lines/s into GCS for 7 hours with
+buffered acknowledgements, on its own empty bucket. One ran the default
+share of the time, 2 of 8 cores, and the other `--maintain-cpu-share 0.375`,
+3 of 8 (measured 2026-12-14, issue #3853 comment 7691181615). A full hour at
+that rate is about 432 million rows.
+
+| Figure | Band at 2 of 8 cores | Band at 3 of 8 cores | Source |
+|---|---|---|---|
+| Wall time to compact one full hour | 3,587 to 3,668 s | 2,977 to 3,044 s | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Rows compacted per second over a full hour | 117,800 to 120,400 | 141,900 to 145,100 | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Compaction time over the 3,600 s the hour arrived in | 99.6 to 101.9% | 82.7 to 84.6% | the wall times of the first row over 3,600, measured 2026-12-14, issue #3853 comment 7691181615 |
+| Stored lines over sent lines, per 5-minute window | at least 0.998 | at least 0.998 | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Lines dropped | 0 | 0 | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Process CPU, 10-minute maximum, of 8 cores | 6.28 | 7.16 | measured 2026-12-14, issue #3853 comment 7691181615 |
+
+At 2 of 8 the backlog grew by about a minute an hour. At 3 of 8 every hour
+was compacted before the next became eligible, with 15.4 to 17.3% of the
+hour to spare (100% less the third row). Ingest was unaffected on both
+nodes. Of the two shares measured, three eighths is the one at which
+compaction kept up, so it is the default.
+
+The measured hours at 2 of 8 took less than the 4,800 s of the CPU share
+amendment's arithmetic, which priced four units at the route's measured
+90,000 rows/s. This amendment does not explain the difference. Both say the
+same thing about a share of 2 at that rate: compaction does not gain on
+ingest.
+
+**Not measured.** Both runs were on 8 vCPU nodes at one ingest rate. No node
+of another size was measured, and the default changes what such a node
+gives compaction, since `share_cores` rounds up:
+
+| Usable cores | Share's cores at 0.25 | Share's cores at 0.375 |
+|---|---|---|
+| 1 | 1 | 1 |
+| 2 | 1 | 1 |
+| 4 | 1 | 2 |
+| 5 | 2 | 2 |
+| 8 | 2 | 3 |
+| 16 | 4 | 6 |
+
+(Pinned by the ravel-maintain tests `share_cores_rounds_a_quarter_up` and
+`share_cores_rounds_three_eighths_up`.) A 4-core node gives compaction half
+its cores while it ingests, where it gave a quarter, and whether ingest
+holds there is not known. The measurement held one rate for 7 hours. It did
+not repeat the ingest ramp of the CPU share amendment's Measured effect
+table, so it does not give the ingest rate at which the stored rate first
+falls short at 3 of 8.
+
+**Consequences.** On 8 cores a default-mode process that ingests plans its
+units on 3 cores and starts at most 3 `(signal, shard)` units at once, where
+it was 2 and 2 (the ravel-server test
+`maintain_cpu_share_bounds_the_fan_out_only_in_all`). The process used more
+of the node in the measurement, a 10-minute maximum of 7.16 of 8 cores
+against 6.28.
+
+The CPU share amendment's worked figures for a share of 2 stay true of a
+share of 2, which is no longer the default: the route's worker counts and
+lifetime figures at 2 spill and 2 range workers, and the run D walk-through.
+They were not recomputed for a share of 3, with one exception that follows
+from figures already pinned. A unit of run D's shape with its stream
+estimate known is predicted at 2,614.0 s alone on 3 cores, past the 2,160 s
+limit, and at 1,985.6 s on 4, so under the default share it is planned on 4
+cores by deadline widening, as it was under a share of 2 (predicted; the
+estimates are pinned by `deadline_widening_plans_run_d_at_the_least_cores_that_fit`,
+and the search from one core above the share is
+`decide_admission_under_plan`).
+
+**Tests.** In `crates/ravel-maintain/src/cpu_share.rs`,
+`the_default_share_is_three_eighths` pins the constant's bits and
+`the_default_share_gives_three_of_eight_cores` pins the table's third
+column through the constant. In
+`services/ravel-server/src/config.rs`,
+`maintain_cpu_share_defaults_to_three_of_eight` pins that a server given no
+flag resolves a share of exactly 0.375 and plans 3 of 8 cores. The
+ravel-maintain pacing tests of the CPU share amendment run at a share of
+0.25 stated in the test, not at the default, so they keep pinning what that
+amendment says about a share of 2.

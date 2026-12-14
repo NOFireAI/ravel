@@ -1574,7 +1574,8 @@ async fn f1_share_route_abandoned_after_the_spill_is_widened_next() {
         crate::compact::UnitPacing::new(clock.clone())
             .with_admission(0.001 / 3_600.0, Some(8))
             .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                // A quarter: 2 of 8 cores.
+                0.25,
                 crate::cpu_share::DEFAULT_INGEST_IDLE,
                 activity,
             )),

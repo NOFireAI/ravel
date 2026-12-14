@@ -1320,10 +1320,11 @@ pub struct Cli {
 
     /// The share of the usable cores the maintenance loop's compaction units
     /// may use together while this process ingests (`--mode all`; issue
-    /// #3853), rounded up to whole cores: the default 0.25 gives 2 of 8. A
-    /// unit derives its spill, range, encode and level worker counts from its
-    /// part of the share, and at most as many units as the share has cores
-    /// run at once. A logs or audit unit whose estimate fits its limit at no
+    /// #3853), rounded up to whole cores: the default 0.375 gives 3 of 8, 2
+    /// of 4 and 6 of 16, and was measured on 8 cores only; 0.25 gives the 2
+    /// of 8 that was the default before. A unit derives its spill, range,
+    /// encode and level worker counts from its part of the share, and at most
+    /// as many units as the share has cores run at once. A logs or audit unit whose estimate fits its limit at no
     /// grant on the share runs alone on the least core count above the share
     /// at which it fits, or, when it fits at none, on the share's cores where
     /// the scatter route can take it (the default) and on the whole machine
@@ -20084,7 +20085,7 @@ mod tests {
     }
 
     /// Issue #3853: the maintenance CPU share. `--mode all`, the default,
-    /// installs a quarter share that widens after 60 s without ingest;
+    /// installs a share of 0.375 that widens after 60 s without ingest;
     /// `--maintain-cpu-share` sets the fraction from 0.1 to 1; `--mode
     /// maintain` and an `all` process with the loop off install none.
     #[test]
@@ -20097,8 +20098,9 @@ mod tests {
                 .cpu_share()
                 .map(ravel_maintain::cpu_share::CpuSharePolicy::fraction)
         };
-        assert_eq!(share(&[]), Some(0.25));
-        assert_eq!(share(&["--mode", "all"]), Some(0.25));
+        assert_eq!(share(&[]), Some(0.375));
+        assert_eq!(share(&["--mode", "all"]), Some(0.375));
+        assert_eq!(share(&["--maintain-cpu-share", "0.25"]), Some(0.25));
         assert_eq!(share(&["--maintain-cpu-share", "0.5"]), Some(0.5));
         assert_eq!(share(&["--maintain-cpu-share", "1.0"]), Some(1.0));
         assert_eq!(share(&["--maintain-cpu-share", "0.1"]), Some(0.1));
@@ -20132,10 +20134,36 @@ mod tests {
         }
     }
 
-    /// Issue #3853: under the `all` share of 2 of 8 cores a maintenance
-    /// fan-out runs at most 2 `(signal, shard)` units at once and the
-    /// planned units derive from 2 cores; `--mode maintain` and a share of
-    /// 1.0 keep the configured 4 and the 8 host cores.
+    /// Issue #3853: a server given no `--maintain-cpu-share` resolves a share
+    /// of exactly 0.375, and a unit planned under it on 8 cores gets 3.
+    #[test]
+    fn maintain_cpu_share_defaults_to_three_of_eight() {
+        assert_eq!(
+            cli(&[]).maintain_cpu_share.to_bits(),
+            0.375_f64.to_bits(),
+            "the parsed default --maintain-cpu-share is 0.375"
+        );
+        let config = compactor(&[]).expect("compactor config resolves");
+        let pacing = config.unit_pacing.expect("pacing installed");
+        let policy = pacing.cpu_share().expect("a share beside ingest");
+        assert_eq!(
+            policy.fraction().to_bits(),
+            0.375_f64.to_bits(),
+            "the resolved default share is 0.375"
+        );
+        let plan = policy.plan(8);
+        assert_eq!(
+            (plan.cores, plan.usable_cores, plan.reason.label()),
+            (3, 8, "share"),
+            "the default share plans 3 of 8 cores"
+        );
+    }
+
+    /// Issue #3853: under the default `all` share of 3 of 8 cores a
+    /// maintenance fan-out runs at most 3 `(signal, shard)` units at once and
+    /// the planned units derive from 3 cores, and under a share of 0.25 it is
+    /// 2 and 2; `--mode maintain` and a share of 1.0 keep the configured 4
+    /// and the 8 host cores.
     #[test]
     fn maintain_cpu_share_bounds_the_fan_out_only_in_all() {
         use ravel_maintain::compact::UnitPacing;
@@ -20161,7 +20189,8 @@ mod tests {
                 plan.reason.label(),
             )
         };
-        assert_eq!(on_eight(&[]), (2, 2, "share"));
+        assert_eq!(on_eight(&[]), (3, 3, "share"));
+        assert_eq!(on_eight(&["--maintain-cpu-share", "0.25"]), (2, 2, "share"));
         assert_eq!(on_eight(&["--mode", "maintain"]), (4, 8, "maintain_mode"));
         assert_eq!(on_eight(&["--maintain-cpu-share", "1.0"]), (4, 8, "share"));
         assert_eq!(on_eight(&["--maintain-cpu-share", "0.5"]), (4, 4, "share"));
@@ -20175,7 +20204,7 @@ mod tests {
     /// `--no-maintain-unit-admission` and the default share, an `all`
     /// process installs no share policy and logs one warn line saying the
     /// share is off because admission is; with admission on it installs the
-    /// quarter and logs no such line. An explicit `--maintain-cpu-share`
+    /// default and logs no such line. An explicit `--maintain-cpu-share`
     /// below 1.0 with `--no-maintain-unit-admission` is refused at startup,
     /// naming both flags; 1.0 with it, and any share with admission on, start.
     #[test]
@@ -20198,7 +20227,7 @@ mod tests {
             (share, off_lines)
         };
         assert_eq!(resolve(&["--no-maintain-unit-admission"]), (None, 1));
-        assert_eq!(resolve(&[]), (Some(0.25), 0));
+        assert_eq!(resolve(&[]), (Some(0.375), 0));
         assert_eq!(
             resolve(&[
                 "--no-maintain-unit-admission",
