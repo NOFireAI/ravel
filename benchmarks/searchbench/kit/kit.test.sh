@@ -415,6 +415,13 @@ for r in (1, 2, 3):
                 # hottailbytes=N: N tail-section bytes on each hot try.
                 if k > 0 and "hottailbytes" in opts:
                     tail = int(opts["hottailbytes"])
+                # tail2=N, tail3=N: N tail-section bytes on try 2 or try 3.
+                if k > 0 and "tail%d" % (k + 1) in opts:
+                    tail = int(opts["tail%d" % (k + 1)])
+                # bigtail=TAG: 30000000 tail-section bytes on each hot try of
+                # TAG, 100 times its cold try's.
+                if k > 0 and opts.get("bigtail") == tag:
+                    tail = 30000000
                 if opts.get("coldtail0"):
                     tail = 0
                 data = 1000000
@@ -422,7 +429,10 @@ for r in (1, 2, 3):
                 # for a prereg that exempts the plan phase wholesale.
                 plan = tail
                 if leak == tag and k == 2:
-                    data, tail, plan = 500000, 0, 0
+                    # leaktail=N: the leaking try still reads N tail-section
+                    # bytes, more than its data bytes fall short by.
+                    tail = int(opts.get("leaktail", 0))
+                    data, plan = 500000, tail
                 if opts.get("wholeleak") == tag:
                     # Q81's shape: 800000 of the cold try's data bytes are a
                     # whole-object plan read, which a hot try served from a
@@ -514,6 +524,19 @@ judge_case "judge reports hot over cold tail-section bytes as 0" 0 '^PASS +hot_t
 # passing, which is what a figure judged against no band would do.
 judge_case "judge fails hot tail-section bytes at 10% of cold" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' hottail=0.1
 # Catches: a cold sum of 0 reported as a ratio of 0, which the band passes.
+# Catches: tail-section bytes subtracted from the cold try only. The leaking
+# try 3 reads 500000 data bytes plus 500000 tail-section bytes, so a check
+# that leaves its tail bytes in sees 1000000 against the cold try's 1000000.
+judge_case "judge subtracts a hot try's own tail-section bytes before the leak check" 1 '^LEAK +round 1 Q07 try 3: 500000 data bytes ' leak=Q07 leaktail=500000
+judge_case "judge counts the leak whose hot try reads tail-section bytes" 1 '^MISS +hot_cache_leaks +3 ' leak=Q07 leaktail=500000
+# Catches: the ratio taking the smaller hot try's tail-section bytes, or one
+# fixed try's. Tries 2 and 3 read 30000 and 0 (then 0 and 30000); the larger,
+# 10% of the cold try's 300000, fails the band either way round.
+judge_case "judge takes the larger hot try's tail-section bytes when try 2 is larger" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' tail2=30000 tail3=0
+judge_case "judge takes the larger hot try's tail-section bytes when try 3 is larger" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' tail2=0 tail3=30000
+# Catches: the ratio summed over every statement. Q85 is outside the common
+# set and reads 100 times its cold tail-section bytes on each hot try.
+judge_case "judge sums the tail-section ratio over the common set only" 0 '^PASS +hot_tail_section_ratio +0\.0000 ' bigtail=Q85
 # Catches: a ratio rounded before the band check. 15000 of 300000 is exactly
 # the band's 0.05; 15013 is 0.050043, which rounds to 0.0500 and must still
 # fail.
