@@ -2047,3 +2047,79 @@ async fn q09_shape_is_pushed_exact_and_plans_from_the_tail() {
     assert_eq!(counted.plan_full_reads, 0);
     assert_eq!(count(&counted.batches), OBJECTS as i64 * 10);
 }
+
+/// A `has_word` tree under a `NOT` root is pushed `Exact` but can prune no
+/// block, so no read places BLOOM for it (issue #5098, the `bloom_shaped`
+/// fix): every GET that touches an object's BLOOM section is the plan's
+/// suffix probe, which holds whatever tail it covers, or a read of the whole
+/// object, which the scan of an unpruned object issues. No GET reads the
+/// section on its own, and the answer is the whole-object route's.
+#[tokio::test]
+async fn a_not_rooted_tree_reads_no_bloom_bytes() {
+    let fx = fixture().await;
+    let sql = "SELECT COUNT(*) FROM logs WHERE NOT has_word(body, 'disk')";
+    let planned = run(&fx, Route::Planned, sql).await;
+    let whole = run(&fx, Route::WholeObject, sql).await;
+    assert_eq!(count(&planned.batches), count(&whole.batches));
+    assert!(count(&planned.batches) > 0);
+    assert_eq!(planned.blocks_scanned, planned.blocks_total);
+    let bloom_gets: Vec<&Get> = planned
+        .gets
+        .iter()
+        .filter(|g| {
+            let l = &fx.layouts[&g.key];
+            let (start, len) = l.bloom();
+            let whole_object = g.start == 0 && g.end == l.size;
+            !g.suffix && !whole_object && g.start < start + len && start < g.end
+        })
+        .collect();
+    assert!(bloom_gets.is_empty(), "GETs reading BLOOM: {bloom_gets:?}");
+}
+
+/// A body regex arm (issue #5098) keeps the plan its statement takes without
+/// it: beside a `has_word` arm the plan names survivors from the tail
+/// sections, and under a ts window holding objects 0 to 2 whole there is no
+/// plan pass. The plan GETs are the same statement's without the regex, none
+/// reads an object whole, and the rows equal the whole-object route's.
+#[tokio::test]
+async fn a_body_match_keeps_the_plan_route() {
+    let fx = fixture().await;
+    let window = "ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.000000001' \
+                  AND TIMESTAMP '1970-01-01 00:00:00.000004800'";
+    for (label, without, regex) in [
+        (
+            "has_word with a regex",
+            "has_word(body, 'error')".to_string(),
+            "regexp_like(body, 'TIME', 'i')",
+        ),
+        (
+            "ts window with a regex",
+            window.to_string(),
+            "regexp_like(body, '^disk')",
+        ),
+    ] {
+        let plan_gets = |run: &Run| -> Vec<Get> {
+            let n = run.phases.phase_requests(QueryPhase::Plan) as usize;
+            let mut gets = run.gets[..n].to_vec();
+            gets.sort();
+            gets
+        };
+        let sql = format!("SELECT ts, body FROM logs WHERE {without} AND {regex}");
+        let planned = run(&fx, Route::Planned, &sql).await;
+        let reference = run(
+            &fx,
+            Route::Planned,
+            &format!("SELECT ts, body FROM logs WHERE {without}"),
+        )
+        .await;
+        assert_eq!(
+            planned.plan_full_reads, 0,
+            "{label}: no whole-object plan read"
+        );
+        assert_eq!(plan_gets(&planned), plan_gets(&reference), "{label}");
+        let whole = run(&fx, Route::WholeObject, &sql).await;
+        let rows = sorted_rows(&planned.batches);
+        assert!(!rows.is_empty(), "{label}");
+        assert_eq!(rows, sorted_rows(&whole.batches), "{label}");
+    }
+}

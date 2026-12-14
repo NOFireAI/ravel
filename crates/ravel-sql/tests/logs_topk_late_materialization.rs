@@ -31,9 +31,10 @@
 //! | 56 | 3 | 2 | 0 |
 //! | 63 | 3 | 3 | 3 |
 //!
-//! `body LIKE '%NEEDLE%'` is deliberately the predicate: a substring `LIKE` is
-//! neither a block prune nor a bloom probe, so it survives as a DataFusion
-//! residual `FilterExec` above the scan and the scan reads every block. That is
+//! `strpos(body, 'NEEDLE') > 0` is deliberately the predicate: a substring
+//! test the logs scan does not evaluate (a body `LIKE` is pushed into the
+//! reader, so it would not do), so it survives as a DataFusion residual
+//! `FilterExec` above the scan and the scan reads every block. That is
 //! the production shape this ADR exists for, and it is what makes "which
 //! columns did phase 1 decode" the whole question.
 //!
@@ -47,7 +48,7 @@
 //! of the rewrite alone. `logs_selective_scan_amplification.rs` covers the
 //! multi-partition read shape.
 //!
-//! Both row-ref addressing branches are exercised: the `LIKE` statements push
+//! Both row-ref addressing branches are exercised: the `strpos` statements push
 //! no block-level predicate, so they take #693's whole-segment fast path where
 //! every block survives and a block's whole-object index IS its surviving-block
 //! index; `has_word_reaches_the_same_rows_through_the_striped_path` pushes a
@@ -557,7 +558,7 @@ fn report(label: &str, r: &Run) {
 
 /// `SELECT *` over the fixture, ordered and limited.
 fn wide_statement(k: usize) -> String {
-    format!("SELECT * FROM logs WHERE body LIKE '%{NEEDLE}%' ORDER BY ts LIMIT {k}")
+    format!("SELECT * FROM logs WHERE strpos(body, '{NEEDLE}') > 0 ORDER BY ts LIMIT {k}")
 }
 
 // ---- the tests ------------------------------------------------------------
@@ -613,7 +614,7 @@ async fn a_wide_topk_returns_identical_rows_while_decoding_only_the_narrow_colum
             "k={k}: the restored schema carries every projected column"
         );
 
-        // Both plans read every block: the substring `LIKE` prunes nothing, by
+        // Both plans read every block: the residual `strpos` prunes nothing, by
         // design. So the difference below is decode, not pruning.
         assert_eq!(with.blocks_total, TOTAL_BLOCKS, "k={k}");
         assert_eq!(without.blocks_total, TOTAL_BLOCKS, "k={k}");
@@ -778,7 +779,7 @@ async fn without_a_cache_phase_two_costs_exactly_one_get_per_segment_holding_a_w
 /// rewrite ever reorders a tied group rather than pinning one arbitrary order.
 #[tokio::test]
 async fn ties_on_the_sort_key_resolve_exactly_as_the_single_phase_plan() {
-    let sql = format!("SELECT * FROM logs WHERE body LIKE '%{NEEDLE}%' ORDER BY ts LIMIT 6");
+    let sql = format!("SELECT * FROM logs WHERE strpos(body, '{NEEDLE}') > 0 ORDER BY ts LIMIT 6");
     let with = run(&sql, Setup::new().tied()).await;
     let without = run(&sql, Setup::new().rule(false).tied()).await;
     report("tied rule=on", &with);
@@ -816,7 +817,7 @@ async fn ties_on_the_sort_key_resolve_exactly_as_the_single_phase_plan() {
 #[tokio::test]
 async fn a_predicate_matching_nothing_fetches_no_block() {
     let with = run(
-        "SELECT * FROM logs WHERE body LIKE '%NOTHINGMATCHESTHIS%' ORDER BY ts LIMIT 10",
+        "SELECT * FROM logs WHERE strpos(body, 'NOTHINGMATCHESTHIS') > 0 ORDER BY ts LIMIT 10",
         Setup::new(),
     )
     .await;
@@ -961,7 +962,9 @@ async fn split_row_groups_address_the_surviving_block_through_the_plan_list() {
 #[tokio::test]
 async fn the_rule_declines_narrow_aggregated_and_unlimited_plans() {
     let narrow = run(
-        &format!("SELECT ts, body FROM logs WHERE body LIKE '%{NEEDLE}%' ORDER BY ts LIMIT 5"),
+        &format!(
+            "SELECT ts, body FROM logs WHERE strpos(body, '{NEEDLE}') > 0 ORDER BY ts LIMIT 5"
+        ),
         Setup::new(),
     )
     .await;
@@ -998,7 +1001,7 @@ async fn the_rule_declines_narrow_aggregated_and_unlimited_plans() {
     assert_eq!(aggregated.row_count(), 1);
 
     let unlimited = run(
-        &format!("SELECT * FROM logs WHERE body LIKE '%{NEEDLE}%' ORDER BY ts"),
+        &format!("SELECT * FROM logs WHERE strpos(body, '{NEEDLE}') > 0 ORDER BY ts"),
         Setup::new(),
     )
     .await;
@@ -1404,7 +1407,7 @@ async fn ranged_snapshot(store: &dyn ObjectStoreBackend) -> (Snapshot, Vec<u8>) 
 
 fn ranged_statement() -> String {
     format!(
-        "SELECT * FROM logs WHERE ts >= {} AND ts <= {} AND body LIKE '%{NEEDLE}%' \
+        "SELECT * FROM logs WHERE ts >= {} AND ts <= {} AND strpos(body, '{NEEDLE}') > 0 \
          ORDER BY ts LIMIT {}",
         ts_literal(RANGED_TS_MIN),
         ts_literal(RANGED_TS_BASE + RANGED_RECORDS as i64 - 1),

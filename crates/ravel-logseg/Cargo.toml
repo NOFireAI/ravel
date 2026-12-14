@@ -43,6 +43,11 @@ prost = { workspace = true }
 tracing = { workspace = true }
 memchr = { workspace = true }
 foldhash = { workspace = true }
+# Body regex and LIKE matching (ADR-5086 decision 4). regex-syntax is the
+# parser regex already builds on (0.8.11 in Cargo.lock); the reader parses the
+# same pattern with it to find the literals every match must contain.
+regex = { workspace = true }
+regex-syntax = "0.8"
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -96,6 +96,31 @@ fn deferred_cap(ctx: &PartitionCtx) -> Option<u64> {
         .map(|cache| cache.max_bytes())
 }
 
+/// `query` without its [`Predicate::BodyMatch`] arms, at any depth of `And`,
+/// for the plan pass (ADR-5086 decision 4). The arm prunes no block and reads
+/// no filter section, so the survivors the plan names are the ones the scan's
+/// open, which keeps the arm and evaluates it per row, finds. Left in, an arm
+/// the plan cannot decide from the directories would send every segment to
+/// the whole-object plan read.
+pub(super) fn plan_pass_query(query: &LogQuery) -> LogQuery {
+    fn strip(arms: &[Predicate]) -> Vec<Predicate> {
+        arms.iter()
+            .filter_map(|p| match p {
+                Predicate::BodyMatch(_) => None,
+                // An `And` the arm alone filled goes with it.
+                Predicate::And(inner) if !inner.is_empty() => {
+                    let kept = strip(inner);
+                    (!kept.is_empty()).then_some(Predicate::And(kept))
+                }
+                other => Some(other.clone()),
+            })
+            .collect()
+    }
+    let mut out = query.clone();
+    out.content = strip(&query.content);
+    out
+}
+
 /// Whether `content` holds a `Contains` arm, at any depth of `And`.
 fn has_contains_arm(content: &[Predicate]) -> bool {
     content.iter().any(|p| match p {
@@ -818,6 +843,7 @@ async fn compute_plan_counts(
     // this `Send` boxed future needs.
     let routed = routes_once(ctx, routes, segments).await?;
     let (routes, figures) = (&routed.routes, routed.figures);
+    let plan_query = &plan_pass_query(&ctx.query);
     let mut prunes = Vec::with_capacity(segments.len());
     let mut unplanned = vec![false; segments.len()];
     let mut probed = vec![false; segments.len()];
@@ -864,7 +890,7 @@ async fn compute_plan_counts(
             }
             // The probe is issued only where it reads, so a `Probed` result
             // below always stands for a decoded footer (`probed`).
-            if !ctx.fetcher.key_probe_reads(seg, &ctx.query) {
+            if !ctx.fetcher.key_probe_reads(seg, plan_query) {
                 unplanned[idx] = true;
                 continue;
             }
@@ -881,7 +907,7 @@ async fn compute_plan_counts(
                 let probe = QueryAccounting::new();
                 probe.set_access_intent(plan.access_intent());
                 let read = fetcher
-                    .probe_segment_keyed(seg, ctx.tenant_hash, &ctx.query, &probe, key_index)
+                    .probe_segment_keyed(seg, ctx.tenant_hash, plan_query, &probe, key_index)
                     .await;
                 let probed = probe.snapshot();
                 plan.merge_snapshot(&probed);
@@ -890,12 +916,12 @@ async fn compute_plan_counts(
                 read.map(PlanPassRead::Probed)
             } else if let Some(blocks) = blocks {
                 fetcher
-                    .plan_segment_routed(seg, ctx.tenant_hash, &ctx.query, blocks, plan, key_index)
+                    .plan_segment_routed(seg, ctx.tenant_hash, plan_query, blocks, plan, key_index)
                     .await
                     .map(|plan| PlanPassRead::Planned(Box::new(plan)))
             } else {
                 fetcher
-                    .plan_segment_keyed(seg, ctx.tenant_hash, &ctx.query, plan, key_index)
+                    .plan_segment_keyed(seg, ctx.tenant_hash, plan_query, plan, key_index)
                     .await
                     .map(|plan| PlanPassRead::Planned(Box::new(plan)))
             };
