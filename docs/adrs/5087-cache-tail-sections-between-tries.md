@@ -144,6 +144,10 @@ fields exist before it builds on them.
 The `resolve` exemption and the LIMIT-without-ORDER-BY exemption stay as
 ADR-4991 states them.
 
+The probe phase's tail-section bytes and the keyIndex phase's bytes are
+exempt too, and the tail-cache assertion is judged per phase (see the
+keyIndex and per-phase ratio amendment below).
+
 ### 5. Reuse inside one statement is not a leak
 
 A cold try starts from an empty cache after a server restart. Within that
@@ -256,3 +260,50 @@ bytes:
 The Consequences bands are unchanged by this amendment. They stay predicted
 until T4, which re-registers them against the measured state before it
 runs.
+
+## Amendment (2026-12-14): the keyIndex and per-phase ratio amendment, keyIndex bytes exempt and the tail-cache ratio judged per phase
+
+<!-- amendment-applies: sections="4. The leak check keeps its purpose, on the bytes it is about" pointer="keyIndex and per-phase ratio amendment" -->
+
+Issue #5132. Decision 4 counts the scan, probe, keyIndex and fetch phases as
+data and asserts one tail-cache ratio over the common set. As the judge
+ships after #5121 and #5132, three things change.
+
+- **The keyIndex phase's bytes are exempt.** The keyIndex phase reads an
+  object's KEY_IDX section (its prefix and at most one bucket per arm), a
+  tail section by decision 1's list, and, on the SQL logs scan's tier-2
+  route, ranges of the catalog's immutable key-index leaves. Neither holds a
+  row, and both are read through the query read cache when one is set.
+  Since #5096 the searchbench adapter declares a `service.name` key index
+  before the load, so Q73, Q76, Q80 and Q81 read KEY_IDX in the keyIndex
+  phase, and issue #5132 reports their other data bytes as small: counted
+  as data, a hot try served those bytes from the tail cache would read as a
+  leak. The adapter writes the phase's
+  `s3GetWireBytes` as `keyIndexS3GetWireBytes` on each stats line, and the
+  judge subtracts them from data bytes as it subtracts the plan and probe
+  phases' tail-section bytes (the probe's since #5121). Data bytes are
+  therefore a try's S3 wire bytes less its resolve, plan tail-section,
+  probe tail-section and keyIndex bytes.
+- **The tail-cache ratio is judged per phase.** Pooled, a large phase the
+  cache served dilutes a small one it did not: a plan phase that reads
+  300,000 bytes cold and 300,000 on every hot try, beside a probe phase
+  that reads 6,000,000 cold and 0 hot, pools to 0.048 and passes the 5%
+  bound. The judge reports `hot_tail_section_ratio_plan`,
+  `hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex`, each
+  bounded at 5% on a 1B run. A phase whose cold sum is 0 is not applicable,
+  neither a pass nor a failure; a run where every phase's cold sum is 0 fails
+  as not computable. The pooled ratio is printed as a report line and is
+  never judged.
+- **The known remaining gaps.** Issue #5133 tracks tail sections the judge
+  still counts as data: the fetch phase's tail reads and a suffix probe the
+  scan issues. While a hot try reads no more of those bytes than
+  `leak_ratio` of its cold try's, which holds when the cache serves them,
+  they can only over-flag a leak, never hide one. A gap read live on every
+  try, such as a suffix probe that shares a byte with BLOCKS and so is not
+  admitted (the suffix-probe amendment above, issue #5115), adds the same
+  bytes to both tries and dilutes the drop instead. A LEAK on a TopK or
+  late-materialization statement is inspected per phase before it is
+  believed.
+
+The Consequences row for hot tail-section bytes now holds per phase. Every
+band stays predicted until T4.
