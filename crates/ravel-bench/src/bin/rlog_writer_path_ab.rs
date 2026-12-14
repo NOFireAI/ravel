@@ -2435,16 +2435,26 @@ mod tests {
     #[cfg(feature = "stage-timing")]
     #[test]
     fn section_shares_sum_to_the_encode() {
-        let parts = small_fixture();
-        let (results, mismatches) = run(parts, &flags(), 3, PRODUCTION_STEPS).expect("run");
-        assert!(mismatches.is_empty(), "{mismatches:?}");
-        let (doc, failures) = encode_sections_report(&results);
-        assert!(failures.is_empty(), "{failures:?} {doc}");
-        let unattributed = doc["unattributed_pct"].as_f64().expect("unattributed");
-        assert!(
-            (0.0..=MAX_UNATTRIBUTED_PCT).contains(&unattributed),
-            "unattributed {unattributed} %"
-        );
+        // The unattributed share compares wall-clock times, which a loaded
+        // runner can push over the bound on one measurement (#5123). A real
+        // overrun fails every attempt; noise rarely spoils three in a row.
+        const ATTEMPTS: usize = 3;
+        let mut attempt = 0;
+        let (results, doc) = loop {
+            attempt += 1;
+            let (results, mismatches) =
+                run(small_fixture(), &flags(), 3, PRODUCTION_STEPS).expect("run");
+            assert!(mismatches.is_empty(), "{mismatches:?}");
+            let (doc, failures) = encode_sections_report(&results);
+            let unattributed = doc["unattributed_pct"].as_f64().expect("unattributed");
+            if failures.is_empty() && (0.0..=MAX_UNATTRIBUTED_PCT).contains(&unattributed) {
+                break (results, doc);
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "after {ATTEMPTS} attempts: {failures:?}, unattributed {unattributed} % {doc}"
+            );
+        };
         let rows = doc["rows"].as_array().expect("rows");
         assert_eq!(rows.len(), 9);
         let total: f64 = rows
