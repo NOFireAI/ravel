@@ -1078,7 +1078,9 @@ pub struct RequestCheck {
     pub requested_unix_ns: Option<i64>,
     pub completed_unix_ns: Option<i64>,
     pub deferral_cause: Option<String>,
-    /// Buckets the completion's dropped counts name.
+    /// Buckets the completion's dropped counts name. Zero makes the HEAD
+    /// check unknown, and the served-set check when it serves any object:
+    /// nothing then says where the request's rewrites are.
     pub completion_buckets: usize,
     /// The request's event window, when the `.dreq` is present and has one.
     pub window_start_ns: Option<i64>,
@@ -1454,6 +1456,10 @@ struct Superseded {
     /// Buckets whose superseded set could not be enumerated in full, with the
     /// reason. HEAD entries in them that the walk cannot clear are unknown.
     incomplete: BTreeMap<(u32, u32), String>,
+    /// Set when the completion names no bucket: then nothing says where the
+    /// request's rewrites are, and an empty `objects` is no evidence that
+    /// they superseded nothing.
+    unenumerable: bool,
     could_not_read: Vec<Finding>,
 }
 
@@ -1520,10 +1526,15 @@ impl Superseded {
     }
 }
 
+/// Why every check that relies on the superseded set, or on finding the
+/// request's rewrites, reads unknown when the completion names no bucket.
+pub const NO_COMPLETION_BUCKET_REASON: &str =
+    "the completion names no bucket, so what its rewrites superseded cannot be enumerated";
+
 /// List each bucket the completion names, find the rewrite records there that
 /// applied `request_id`, and collect what each superseded: its own inputs and,
 /// down its `superseded_record_key` chain, every older record's parts and
-/// inputs.
+/// inputs. A completion that names no bucket leaves the set unenumerable.
 async fn gather_superseded(
     store: &dyn ObjectStoreBackend,
     cache: &mut RecordCache,
@@ -1538,6 +1549,7 @@ async fn gather_superseded(
         .iter()
         .map(|d| (d.shard, d.ingest_hour_bucket))
         .collect();
+    out.unenumerable = buckets.is_empty();
     for (shard, hour) in buckets {
         let prefix = match keys::commit_shard_hour_prefix(tenant_hash, signal, shard, hour) {
             Ok(prefix) => prefix,
@@ -2047,6 +2059,16 @@ async fn verify_served_set(
                 )
                 .await
                 {
+                    ChainAnswer::Applied if superseded.unenumerable => {
+                        check.findings.unknown.push(Finding::keyed(
+                            segment.data_object_key.clone(),
+                            format!(
+                                "an output of a rewrite chain that applied the request, but \
+                                 {NO_COMPLETION_BUCKET_REASON}, so whether a later rewrite that \
+                                 applied the request superseded it is unknown"
+                            ),
+                        ));
+                    }
                     ChainAnswer::Applied => check.rewritten += 1,
                     ChainAnswer::NotApplied(reason) | ChainAnswer::Unknown(reason) => {
                         check.findings.unknown.push(Finding::keyed(
@@ -2073,6 +2095,15 @@ async fn verify_served_set(
                 ));
             }
         }
+    }
+    // Every served object is first checked against the superseded set; with
+    // no bucket named that set is empty for want of evidence, not by proof.
+    if superseded.unenumerable && check.objects_checked > 0 {
+        check.findings.unknown.push(Finding::unkeyed(format!(
+            "{} served object(s) could not be checked against what the request's rewrites \
+             superseded: {NO_COMPLETION_BUCKET_REASON}",
+            check.objects_checked
+        )));
     }
     check.verdict = check.findings.verdict();
     check
@@ -2136,6 +2167,12 @@ async fn verify_head(
         superseded_objects: superseded.objects.len() as u64,
         findings: Findings::default(),
     };
+    if superseded.unenumerable {
+        check
+            .findings
+            .unknown
+            .push(Finding::unkeyed(NO_COMPLETION_BUCKET_REASON));
+    }
     let head_key = crate::catalog::head_key(tenant_hash, signal);
     let head = match store.get(&head_key, GetRange::Full).await {
         Ok(got) => match ravel_catalog::decode_head(got.data.as_ref()) {
@@ -2165,9 +2202,10 @@ async fn verify_head(
             }
         },
         Err(StoreError::NotFound) => {
-            // No HEAD names nothing, whatever the gather could not enumerate.
+            // No HEAD names nothing, whatever a named bucket's gather could
+            // not enumerate; with no bucket named, the check stays unknown.
             check.head_present = Some(false);
-            check.verdict = Verdict::Verified;
+            check.verdict = check.findings.verdict();
             return (check, shards);
         }
         Err(err) => {
@@ -4740,6 +4778,192 @@ mod verify_tests {
         assert_eq!(value["head"]["superseded_objects"], 2);
     }
 
+    /// A `.done` built field for field as the server's
+    /// `write_erasure_completion` builds it: no `bucket_drops`, the request's
+    /// acknowledgement time, the deferral cause unspecified. The predicate
+    /// hash is the server's private function of the `.dreq`; verify never
+    /// reads it.
+    async fn put_server_done(store: &dyn ObjectStoreBackend) {
+        let record = ErasureCompletion {
+            format_version: erasure::FORMAT_VERSION,
+            tenant_hash: tenant_hash().0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            request_id: REQUEST.to_string(),
+            predicate_hash: vec![9u8; 32],
+            bucket_drops: Vec::new(),
+            requested_unix_ns: ACK_NS,
+            completed_unix_ns: (ACK_NS + 2 * NS).max(ACK_NS),
+            deferral_cause: ErasureDeferralCause::Unspecified as i32,
+        };
+        erasure::validate_completion(&record).expect("valid completion");
+        let key = keys::erasure_completion_key_for(&record).expect("completion key");
+        store
+            .put(
+                &key,
+                erasure::encode_completion(&record),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put done");
+    }
+
+    /// The key a served L1 output of `rewrite` carries.
+    fn rewrite_part_key(rewrite: &Rewrite) -> String {
+        keys::reconstruct_rewrite_part_key(&rewrite.record, &rewrite.record.parts[0])
+            .expect("part key")
+    }
+
+    /// A completion the server wrote names no bucket, so what the request's
+    /// rewrites superseded cannot be enumerated. HEAD still names input `a`,
+    /// which the applying rewrite superseded, in an hour it retired, so no
+    /// resolve serves it. Before the fix the superseded set was empty with
+    /// nothing marking it incomplete: the HEAD check cleared every entry, the
+    /// served set cleared `c` and `d`, and the run verified with exit 0. Now
+    /// both checks are unknown and so is the run.
+    #[tokio::test]
+    async fn a_completion_naming_no_bucket_never_verifies_a_stale_head() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_server_done(mem.as_ref()).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.c.entry()],
+            vec![H_OLD],
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert_eq!(report.request.completion_buckets, 0);
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (2, 0, 1, 1));
+        assert!(served.findings.failed.is_empty());
+        assert_eq!(served.findings.unknown.len(), 1, "{served:?}");
+        assert_eq!(served.findings.unknown[0].key, None);
+        assert!(
+            served.findings.unknown[0]
+                .reason
+                .contains(NO_COMPLETION_BUCKET_REASON),
+            "{served:?}"
+        );
+
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.head_present, Some(true));
+        assert_eq!((head.parts_read, head.entries_checked), (1, 2));
+        assert_eq!((head.applying_rewrites, head.superseded_objects), (0, 0));
+        assert!(head.findings.failed.is_empty());
+        assert_eq!(
+            head.findings.unknown,
+            vec![Finding::unkeyed(NO_COMPLETION_BUCKET_REASON)]
+        );
+
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // The same request with the bucket named fails naming `a`: the
+        // fixture holds the evidence, only the completion's pointer to it
+        // is missing.
+        let named = store();
+        let fx = seed(named.as_ref()).await;
+        put_dreq(named.as_ref(), window()).await;
+        put_done(named.as_ref(), &[H_OLD]).await;
+        put_head(
+            named.as_ref(),
+            H_OTHER,
+            vec![fx.a.entry(), fx.c.entry()],
+            vec![H_OLD],
+        )
+        .await;
+        let report = run(named).await;
+        assert_eq!(keys_of(&report.head.findings.failed), vec![fx.a.data_key]);
+        assert_eq!(report.exit_code, VERIFY_EXIT_FAILED);
+    }
+
+    /// With no bucket named, a served output of the applying rewrite is not
+    /// cleared as rewritten: the clearing relies on the request's rewrites,
+    /// and a later one may have superseded it. The served set is unknown
+    /// naming the part, HEAD is unknown whether present or absent, and the
+    /// run never verifies.
+    #[tokio::test]
+    async fn a_completion_naming_no_bucket_clears_no_rewrite_output() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_server_done(mem.as_ref()).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem.clone()).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (3, 0, 1, 1));
+        assert!(served.findings.failed.is_empty());
+        assert_eq!(
+            keys_of(&served.findings.unknown),
+            vec![rewrite_part_key(&fx.rewrite)]
+        );
+        assert_eq!(served.findings.unknown.len(), 2, "{served:?}");
+        assert!(
+            served
+                .findings
+                .unknown
+                .iter()
+                .all(|f| f.reason.contains(NO_COMPLETION_BUCKET_REASON)),
+            "{served:?}"
+        );
+        assert_eq!(report.head.verdict, Verdict::Unknown);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // The report and --json say how many buckets the completion named,
+        // and why the checks are unknown.
+        let mut text = Vec::new();
+        write_verify_report(&mut text, &report, false).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("; 0 completion bucket(s); "), "{text}");
+        assert!(
+            text.contains(&format!("    UNKNOWN: {NO_COMPLETION_BUCKET_REASON}\n")),
+            "{text}"
+        );
+        let mut json = Vec::new();
+        write_verify_report(&mut json, &report, true).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["request"]["completion_buckets"], 0);
+        assert_eq!(value["served_set"]["verdict"], "unknown");
+        assert_eq!(value["head"]["verdict"], "unknown");
+        assert_eq!(value["verdict"], "unknown");
+        assert_eq!(value["exit_code"], VERIFY_EXIT_UNKNOWN);
+
+        // With no HEAD at all, the HEAD check still does not verify.
+        let mem = store();
+        seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_server_done(mem.as_ref()).await;
+        let report = run(mem).await;
+        assert_eq!(report.head.head_present, Some(false));
+        assert_eq!(report.head.verdict, Verdict::Unknown);
+        assert_eq!(
+            report.head.findings.unknown,
+            vec![Finding::unkeyed(NO_COMPLETION_BUCKET_REASON)]
+        );
+        assert_eq!(report.served_set.verdict, Verdict::Unknown);
+        assert_eq!(report.served_set.rewritten, 0);
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
     /// The served-set counts as `(objects, rewritten, after, outside)`.
     fn counts(served: &ServedSetCheck) -> (u64, u64, u64, u64) {
         (
@@ -5066,8 +5290,14 @@ mod verify_tests {
         assert_eq!(overall_verdict(CouldNotRead, NotRun, NotRun), CouldNotRead);
         assert_eq!(overall_verdict(CouldNotRead, Failed, Verified), Failed);
         assert_eq!(overall_verdict(CouldNotRead, Verified, Failed), Failed);
-        assert_eq!(overall_verdict(CouldNotRead, Verified, Verified), CouldNotRead);
-        assert_eq!(overall_verdict(CouldNotRead, Unknown, Verified), CouldNotRead);
+        assert_eq!(
+            overall_verdict(CouldNotRead, Verified, Verified),
+            CouldNotRead
+        );
+        assert_eq!(
+            overall_verdict(CouldNotRead, Unknown, Verified),
+            CouldNotRead
+        );
         assert_eq!(overall_verdict(Pending, Failed, Failed), Pending);
         assert_eq!(overall_verdict(Verified, Verified, Verified), Verified);
     }
