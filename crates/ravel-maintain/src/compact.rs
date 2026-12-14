@@ -55,6 +55,14 @@ pub enum CompactionOutcome {
     /// ([`CompactionInputSkipReason`]) and fewer than the minimum remain;
     /// `count` is then the number of writable inputs left, 0 when none is.
     BelowMinInputs { count: usize },
+    /// The late-commit fence is on, the bucket's listing held at least one
+    /// commit record, and every one was stamped at or after the bucket's
+    /// late-commit cutoff, so the plan had no input (ADR-4561, ADR-5060
+    /// decision 5.1). `count` is the number of late commit records. Nothing
+    /// was written and the records are still served. A store that re-stamped
+    /// its objects on copy or restore leaves a bucket like this; it compacts
+    /// only under `--late-commit-fence off`.
+    AllInputsLate { count: usize },
     /// An input object carries a format version outside this build's reader
     /// window, and its bytes match its commit record's content hash, so it is
     /// intact data another build can read (ADR-2708 D5b). The bucket is left
@@ -2200,6 +2208,14 @@ async fn compact_bucket_scoped(
     // ADR-4561 R4: the on-time commit records are the whole L0 set, for the
     // minimum, the load and the identities the record names.
     let planning_keys = listing.planning_commit_keys();
+    if planning_keys.is_empty() && !listing.late_commit_keys.is_empty() {
+        return Ok((
+            ClaimedCompaction::Ran(CompactionOutcome::AllInputsLate {
+                count: listing.late_commit_keys.len(),
+            }),
+            None,
+        ));
+    }
     if planning_keys.len() < config.min_compaction_inputs {
         return Ok((
             ClaimedCompaction::Ran(CompactionOutcome::BelowMinInputs {

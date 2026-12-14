@@ -2063,8 +2063,14 @@ already holds one.
 What you see:
 
 - `ravel_maintain_late_commit_records_total{signal}` counts the late records
-  each plan left out, and a warn line names each one. A late record stays in
-  its bucket, so every pass that plans the bucket counts it again.
+  each plan left out. Each plan that leaves records out logs one warn line
+  for the bucket with their count, and a debug line names each record's key.
+  A late record stays in its bucket, so every pass that plans the bucket
+  counts it again.
+- `ravel_maintain_all_inputs_late_buckets_total{signal}` counts the buckets a
+  maintenance pass did not compact because every commit record in them is
+  late; see
+  [a bucket whose every commit record is late](#a-bucket-whose-every-commit-record-is-late).
 - `ravel_maintain_store_clock_unobserved_total{signal}` counts the plans that
   got no store clock reading. Those plans rely on this process's clock alone.
   The S3 adapter reads the store's clock from every response, so this counter
@@ -2128,6 +2134,56 @@ one legal-hold notice for the tenant and signal; see
 window, so a new rewrite covers the L1 segments. If you have no record of a
 completed request's matchers, keep the fence on for that tenant: its late
 buckets stay uncompacted, which costs read performance, not correctness.
+
+### A bucket whose every commit record is late
+
+When a bucket lists at least one commit record and every one of them is
+late, its compaction reports the outcome `AllInputsLate` with the number of
+late records (ADR-5060 decision 5.1). A bucket that is merely small still
+reports `BelowMinInputs`. With the fence on, such a bucket does not compact.
+That is the fence working as designed (ADR-4561): the records are still
+served, kept by the sweep, held by a legal hold and expired by retention.
+
+What you see:
+
+- On every pass, the maintain log carries one warn line for the bucket,
+  naming `tenant_hash`, `signal`, `shard`, `ingest_hour_bucket` and
+  `late_commit_records`, the count. The key of each late record is logged
+  at debug.
+- `ravel_maintain_all_inputs_late_buckets_total{signal}` rises by one for
+  the bucket on every pass. The loop plans such a bucket again on every pass
+  rather than remembering it as done, so the counter keeps rising while the
+  bucket stays as it is, at the cost of one LIST of the bucket per pass.
+- The shipped alert `RavelMaintainAllInputsLateBuckets` fires when that
+  counter increases. Its `for:` is 5 minutes, one pass at the default
+  `--maintain-interval-secs` of 300.
+- `ravel-cli maintain compact-bucket` prints `outcome: AllInputsLate`, and
+  `compact-tenant` prints `outcome=AllInputsLate late_commit_records=<n>`
+  for the bucket and counts it under `below_min`.
+
+Likely causes:
+
+- The store was copied or restored by a path that gives every object a new
+  `LastModified`. Every commit record the copy wrote is stamped at the time
+  of the copy, so every bucket whose cutoff had passed before the copy
+  reports `AllInputsLate`.
+- A writer's clock runs far behind the store's. It writes commit records
+  into an hour whose cutoff the store's clock has already passed.
+
+Safe responses:
+
+- Do not delete the commit records to clear the alert. They are how
+  readers find the data, which is still served.
+- For a writer clock, fix the clock. The buckets it already wrote stay late.
+- To compact the affected buckets, follow the fence-off procedure in
+  [commit records that land after the seal](#commit-records-that-land-after-the-seal),
+  including its check for completed erasure requests: run the affected
+  shards' maintenance once with `--late-commit-fence off` after the writers
+  for those hours are gone, resubmit every completed erasure request, then
+  go back to the default. A compacted bucket reports `AlreadyCompacted`
+  and stops counting. If you have no record of a completed request's
+  matchers, keep the fence on: the buckets stay uncompacted, which costs
+  read performance, not correctness.
 
 ### Measuring the compaction backlog
 

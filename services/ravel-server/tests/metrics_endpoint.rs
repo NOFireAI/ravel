@@ -681,6 +681,47 @@ async fn metrics_render_the_unknown_section_hold_apart_from_out_of_window() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// ADR-5060 decision 5.1: the AllInputsLate bucket counter reaches a maintain
+/// process's scrape with its HELP and TYPE once and one `mode="maintain"`
+/// sample per maintained signal, each reading its own library counter.
+#[tokio::test]
+async fn metrics_render_the_all_inputs_late_bucket_counter_per_signal() {
+    let running = start_test_server(Mode::Maintain, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    let family = "ravel_maintain_all_inputs_late_buckets_total";
+    let help = format!(
+        "# HELP {family} Buckets a maintenance pass did not compact because every commit \
+         record in them is stamped at or after the bucket's late-commit cutoff (outcome \
+         AllInputsLate), by signal, counted once per pass that finds each bucket, since \
+         process start (ADR-4561, ADR-5060 decision 5.1)."
+    );
+    assert_eq!(
+        body.matches(&help).count(),
+        1,
+        "{family} HELP once:\n{body}"
+    );
+    assert_eq!(
+        body.matches(&format!("# TYPE {family} counter\n")).count(),
+        1,
+        "{family} TYPE once:\n{body}"
+    );
+    for (signal, label) in [
+        (ravel_types::Signal::Metrics, "metrics"),
+        (ravel_types::Signal::Logs, "logs"),
+        (ravel_types::Signal::Spans, "spans"),
+    ] {
+        let value = ravel_maintain::all_inputs_late_buckets_total(signal);
+        let series = format!("{family}{{mode=\"maintain\",signal=\"{label}\"}} {value}\n");
+        assert_eq!(body.matches(&series).count(), 1, "{series}:\n{body}");
+    }
+    assert_eq!(
+        body.matches(&format!("\n{family}{{")).count(),
+        3,
+        "{family} renders one series per maintained signal:\n{body}"
+    );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// The held catalog object gauge's HELP line says which legal holds pause an
 /// erasure: a hold scoped to catalog keys only pauses neither the rewrite, the
 /// refold nor the request's `.done`, and a hold that also covers the bucket's

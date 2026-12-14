@@ -520,6 +520,32 @@ groups:
             The guide states this condition with no duration, so no for: is
             set.
           runbook: docs/guides/operations/troubleshooting.md#maintenance-is-not-running-or-not-finishing
+      - alert: RavelMaintainAllInputsLateBuckets
+        # One maintenance pass at the defaults: --maintain-interval-secs 300
+        # (default_value_t in services/ravel-server/src/config.rs) plus up to
+        # 10% jitter. Every pass re-plans such a bucket and counts it again,
+        # so the 15m window holds at least two passes and for: 5m, one
+        # default interval, fires within one pass of the first increase.
+        expr: |
+          increase(ravel_maintain_all_inputs_late_buckets_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            A Ravel bucket for the {{ $labels.signal }} signal does not
+            compact because every commit record in it is late
+          description: >-
+            Every commit record in the bucket is stamped at or after its
+            hour's late-commit cutoff, so the fence keeps the whole bucket out
+            of compaction. The fence is working as designed and the records
+            are still served. The usual cause is a store copied or restored by
+            a path that re-stamps objects, or a writer clock far behind the
+            store's. The maintain log names each bucket in one WARN line per
+            pass. Never delete the records; read the guide's section before
+            switching the fence off, since that run can serve erased rows
+            again.
+          runbook: docs/guides/operations/maintenance.md#a-bucket-whose-every-commit-record-is-late
       - alert: RavelMaintainLegalHoldRefreshFailing
         expr: |
           increase(ravel_maintain_legal_hold_refresh_failures_total[15m]) > 0

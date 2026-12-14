@@ -1467,7 +1467,7 @@
       "id": 23,
       "type": "timeseries",
       "title": "Reclaim and safety brakes",
-      "description": "Physical deletes by kind, against the four brakes that stop the sweeper and the superseded-input sweep's refusals and holds. The breaker, the conservation aborts and the loop panics each mean reclaim stopped on purpose or on a crash, not that there was nothing to reclaim. A refused superseded delete is a store deny policy on part of the keyspace. A held superseded input with reason named waits for the fold; reason unreadable_head needs an operator. Holds by legal hold, and erasure requests held by superseded inputs, last as long as the hold or the held inputs do. The superseded refusal and hold series plot increase over 6 h, the default full-sweep interval (interior_reverify_ns), not a rate: an interior hour is swept only on that cadence, so a rate spikes once per full sweep and reads zero between. Widen the window if interior_reverify_ns is set longer. The erasure-request series is decided every tick and uses the same window so the four read on one scale.",
+      "description": "Physical deletes by kind, against the four brakes that stop the sweeper and the superseded-input sweep's refusals and holds. The breaker, the conservation aborts and the loop panics each mean reclaim stopped on purpose or on a crash, not that there was nothing to reclaim. A refused superseded delete is a store deny policy on part of the keyspace. A held superseded input with reason named waits for the fold; reason unreadable_head needs an operator. Holds by legal hold, and erasure requests held by superseded inputs, last as long as the hold or the held inputs do. The superseded refusal and hold series plot increase over 6 h, the default full-sweep interval (interior_reverify_ns), not a rate: an interior hour is swept only on that cadence, so a rate spikes once per full sweep and reads zero between. Widen the window if interior_reverify_ns is set longer. The erasure-request series is decided every tick and uses the same window so the four read on one scale. The all-inputs-late series is buckets the late-commit fence keeps from compacting because every commit record in them is late; see the maintenance guide.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1572,6 +1572,15 @@
           },
           "legendFormat": "erasure requests held by superseded inputs",
           "expr": "sum(increase(ravel_maintain_dreq_held_by_superseded_inputs_total[6h]))"
+        },
+        {
+          "refId": "K",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "all-inputs-late buckets {{signal}}",
+          "expr": "sum by (signal) (rate(ravel_maintain_all_inputs_late_buckets_total[$__rate_interval]))"
         }
       ]
     },
