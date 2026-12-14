@@ -70,10 +70,21 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
 - `load` runs these steps in order, each one to completion:
   1. Sum the row counts that the footers of `$SEARCHBENCH_DATA_DIR/part_*.parquet`
      declare (`parquet_rows.py`, standard library only).
-  2. Run `ravel-cli load --parquet <part> --signal logs --mapping
+  2. Run `typed-attr-column set --from-mapping otel_logs.mapping.toml
+     --key-index service.name --readers-rolled-out`, before any data is
+     written. On a fresh tenant this creates the tenant config record. The
+     declaration comes first because the flush writes each object's KEY_IDX
+     section from the declaration in force when it runs, and the fold builds
+     its `.kidx` leaf from those sections. With the index, a pure
+     `"service.name"` equality plans from KEY_IDX instead of reading every
+     object whole (ADR-5086 decision 2). A tenant
+     loaded without the declaration cannot gain the index without a reload.
+     A failed declaration fails the load. Its time is `phases.declare` in
+     `load.json`.
+  3. Run `ravel-cli load --parquet <part> --signal logs --mapping
      otel_logs.mapping.toml` for each file, and require the `rows_written`
      total to equal the footer total.
-  3. Run `maintain compact-tenant --max-flush-lifetime 0s --late-commit-fence
+  4. Run `maintain compact-tenant --max-flush-lifetime 0s --late-commit-fence
      off` (with `--scratch-dir` when `RAVEL_SB_SCRATCH_DIR` is set), and
      repeat it every `RAVEL_SB_SEAL_POLL` seconds until it reports
      `not_sealed: 0`. A bucket seals only after its hour ends plus the
@@ -86,8 +97,7 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
      spent waiting for the seal between passes is in `load.json` as
      `phases.seal_wait`, apart from the passes themselves
      (`phases.compact`); both fall inside the driver's load time.
-  4. Run `catalog fold --writers-stopped`.
-  5. Run `typed-attr-column set --from-mapping`.
+  5. Run `catalog fold --writers-stopped`.
   6. Restart the server, then wait until a statement that names
      `"service.name"`, `"scope.name"` and `"k8s.pod.name"` is accepted. A
      running server reads a new declaration only after its staleness

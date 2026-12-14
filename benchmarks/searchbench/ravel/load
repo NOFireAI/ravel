@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Load $SEARCHBENCH_DATA_DIR/part_*.parquet into the tenant, synchronously and
-# in order: ravel-cli load per file, maintain compact-tenant repeated until no
-# bucket is unsealed (sb_compact_until_sealed in lib.sh), catalog fold
-# --writers-stopped, typed-attr-column set --from-mapping, a server restart,
-# then SELECT count(*) FROM logs over the query window. Fails unless the count, and
+# in order: typed-attr-column set --from-mapping --key-index service.name
+# --readers-rolled-out, ravel-cli load per file, maintain compact-tenant
+# repeated until no bucket is unsealed (sb_compact_until_sealed in lib.sh),
+# catalog fold --writers-stopped, a server restart and a probe naming every
+# declared column, then SELECT count(*) FROM logs over the query window. Fails unless the count, and
 # the loader's own rows_written total, equal the rows the files' Parquet
 # footers declare.
 #
@@ -40,6 +41,17 @@ rm -f "$state/window.json" "$state/load.json"
 load_start="$(now)"
 printf '%s load start files=%s expected_rows=%s\n' "$(sb_utc_now)" "${#parts[@]}" "$expected" >>"$state/stamps.log"
 
+# The flush writes each object's KEY_IDX section from the declaration in force
+# when it runs, so the columns and the service.name key index are declared
+# before the first load: a tenant loaded without them gains no index short of a
+# reload. On a fresh tenant this also creates the tenant config record.
+t="$(now)"
+sb_cli typed-attr-column set "$RAVEL_SB_TENANT" --from-mapping "$SB_MAPPING" \
+  --key-index service.name --readers-rolled-out >"$state/load-declare.out" 2>&1 \
+  || { tail -n 20 "$state/load-declare.out" >&2
+       sb_die "typed-attr-column set --key-index service.name failed before the load; see $state/load-declare.out"; }
+declare_s="$(since "$t")"
+
 written=0
 t="$(now)"
 i=0
@@ -67,11 +79,6 @@ sb_cli catalog fold --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --si
   || { tail -n 20 "$state/load-fold.out" >&2; sb_die "catalog fold failed"; }
 fold_s="$(since "$t")"
 
-t="$(now)"
-sb_cli typed-attr-column set "$RAVEL_SB_TENANT" --from-mapping "$SB_MAPPING" \
-  >"$state/load-declare.out" 2>&1 \
-  || { tail -n 20 "$state/load-declare.out" >&2; sb_die "typed-attr-column set failed"; }
-declare_s="$(since "$t")"
 load_end="$(now)"
 
 # Rows bucket by load time, not by their own Timestamp, so the window reaches
@@ -103,9 +110,9 @@ if [[ "$retired" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     || sb_die "cannot write $state/server-cpu-carry"
 fi
 "$SB_HERE/stop" >"$state/load-restart.out" 2>&1 \
-  || { tail -n 20 "$state/load-restart.out" >&2; sb_die "stop after the declaration failed"; }
+  || { tail -n 20 "$state/load-restart.out" >&2; sb_die "stop before the declaration probe failed"; }
 "$SB_HERE/start" >>"$state/load-restart.out" 2>&1 \
-  || { tail -n 20 "$state/load-restart.out" >&2; sb_die "start after the declaration failed"; }
+  || { tail -n 20 "$state/load-restart.out" >&2; sb_die "start before the declaration probe failed"; }
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
 deadline=$(($(date +%s) + ${RAVEL_SB_DECLARE_WAIT:-240}))
