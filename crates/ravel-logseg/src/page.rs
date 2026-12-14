@@ -29,11 +29,28 @@ pub struct PageDesc {
 /// The zstd frame the envelope stores for `encoded`, or `None` when it stays
 /// raw: below [`COMPRESSION_FLOOR`], when zstd is not strictly smaller, or on a
 /// compression backend error.
+///
+/// The frame comes from a compression context the calling thread keeps
+/// ([`ravel_codec::zstd_frame::compress`]), not one built for the page.
+/// Between calls a thread holds at most 8 MiB of contexts. At level 3, the
+/// default, one is about 90 KB while the thread's pages are near 4 KB and
+/// about 1.3 MB after a page of 1 MiB to 16 MiB. A thread keeps its contexts
+/// until it exits.
+///
+/// The threads that hold one are those that have sealed a page. Compaction
+/// encodes under the read gate and the ingest flush under the write gate
+/// (`ravel-cpu-gate`): each runs its jobs on tokio's blocking pool, at most
+/// its permit count at a time (`default_read_permits` is `max(1, cores - 1)`
+/// and `default_write_permits` is `max(1, cores / 2)`), and runs a job below
+/// its inline floor on the calling thread. The permits bound the encodes
+/// running at once, not the pool threads that have run one, so the bound on
+/// threads holding a context is the pool's live thread count plus the
+/// callers' threads.
 fn compress_if_smaller(encoded: &[u8], zstd_level: i32) -> Option<Vec<u8>> {
     if encoded.len() < COMPRESSION_FLOOR {
         return None;
     }
-    match zstd::bulk::compress(encoded, zstd_level) {
+    match ravel_codec::zstd_frame::compress(encoded, zstd_level) {
         Ok(z) if z.len() < encoded.len() => Some(z),
         _ => None,
     }
@@ -372,6 +389,59 @@ mod tests {
             encoded
         );
     }
+
+    #[test]
+    fn stored_bytes_equal_a_context_per_page_across_sizes() {
+        // On one thread: a page after a larger one, after an empty one, after
+        // one under the floor, and after one of its own size.
+        let sizes = [4_000, 90_000, 600, 0, 4_000, 4_000, 100, 7_000, 513];
+        std::thread::spawn(move || {
+            for level in [1, 3] {
+                for (i, len) in sizes.into_iter().enumerate() {
+                    // Four byte values in xorshift order: zstd shrinks it,
+                    // and which matches it takes depends on the level.
+                    let mut state = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    let encoded: Vec<u8> = (0..len)
+                        .map(|_| {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            (state % 4) as u8
+                        })
+                        .collect();
+                    let (comp, stored) = context_per_page(&encoded, level);
+                    assert_eq!(comp == COMP_ZSTD, len >= COMPRESSION_FLOOR, "page {i}");
+
+                    let mut written = Vec::new();
+                    let desc = write_page(&mut written, 0, Enc::Plain, &encoded, level);
+                    assert_eq!(desc.comp, comp, "level {level} page {i}");
+                    assert!(written == stored, "level {level} page {i} of {len} bytes");
+                    let sealed = seal_page(Enc::Plain, encoded, level);
+                    assert_eq!(sealed.comp, comp, "level {level} page {i}");
+                    assert!(sealed.stored == stored, "level {level} page {i} sealed");
+                }
+            }
+            // Seven compressed pages a level, each through `write_page` and
+            // `seal_page`: 28 frames on two contexts.
+            assert_eq!(ravel_codec::zstd_frame::compress_context_stats().built, 2);
+        })
+        .join()
+        .expect("test thread");
+    }
+}
+
+/// What the envelope stores for `encoded` with a compression context built
+/// and freed for the page: the reference the reused context is held to.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+fn context_per_page(encoded: &[u8], zstd_level: i32) -> (u8, Vec<u8>) {
+    if encoded.len() >= COMPRESSION_FLOOR {
+        let z = zstd::bulk::compress(encoded, zstd_level).expect("compress");
+        if z.len() < encoded.len() {
+            return (COMP_ZSTD, z);
+        }
+    }
+    (COMP_NONE, encoded.to_vec())
 }
 
 /// Any encoded page round-trips through the envelope, and read_page never
@@ -382,7 +452,38 @@ mod proptests {
     use super::*;
     use proptest::prelude::*;
 
+    /// The round-trip corpus, and pages from a four-value alphabet, which
+    /// zstd shrinks where it stores the corpus's arbitrary bytes raw.
+    fn page() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..8192),
+            proptest::collection::vec(0u8..4, 0..8192),
+        ]
+    }
+
     proptest! {
+        #[test]
+        fn a_page_sequence_stores_what_a_context_per_page_stores(
+            pages in proptest::collection::vec(page(), 1..6),
+            level in proptest::sample::select(vec![1, 3, 9]),
+        ) {
+            for encoded in &pages {
+                let (comp, stored) = context_per_page(encoded, level);
+                let mut written = Vec::new();
+                let desc = write_page(&mut written, 3, Enc::Plain, encoded, level);
+                prop_assert_eq!(desc.comp, comp);
+                prop_assert_eq!(&written, &stored, "level {}, {} bytes", level, encoded.len());
+                let sealed = seal_page(Enc::Plain, encoded.clone(), level);
+                prop_assert_eq!((sealed.comp, &sealed.stored), (comp, &stored));
+                // The frame itself, which the envelope drops when it is not
+                // smaller and never asks for under the floor.
+                prop_assert_eq!(
+                    ravel_codec::zstd_frame::compress(encoded, level).expect("reused"),
+                    zstd::bulk::compress(encoded, level).expect("fresh")
+                );
+            }
+        }
+
         #[test]
         fn write_then_read_roundtrips(encoded in proptest::collection::vec(any::<u8>(), 0..8192)) {
             let mut buf = Vec::new();

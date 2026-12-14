@@ -4,7 +4,8 @@
 //! the normative word tokenizer. `ravel-logseg` re-exports all four so its
 //! own callers see no change. It also holds the KEY_IDX exact-key section
 //! grammar (`key_idx`, ADR-2707 decision 1), shared by RLOG and RSPAN, and
-//! the reused-context zstd frame decompression the read paths share
+//! the reused-context zstd frame decompression the read paths share and
+//! the reused-context frame compression RLOG pages go through
 //! (`zstd_frame`).
 //! `ravel-rspan` will depend on this crate directly rather than growing a
 //! second copy of the tokenizer, which is
