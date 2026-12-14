@@ -21,10 +21,10 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 const KEYS: u32 = 20_000;
 const WINDOWS: usize = 5;
-/// The arena is allocated at 256 bytes and grown by half 17 times to hold
-/// 20,000 16-byte entries (18 allocations), the
+/// The arena is allocated at 256 bytes and grown by half 19 times to hold
+/// 20,000 24-byte entries (20 allocations), the
 /// slot table doubles from 16 to 32,768 slots (12), and the key front cache
-/// is allocated once: 31 in all, measured. The bound leaves room for a
+/// is allocated once: 33 in all, measured. The bound leaves room for a
 /// growth policy change; one allocation per key is 20,000.
 const MAX_ALLOCATIONS: u64 = 64;
 

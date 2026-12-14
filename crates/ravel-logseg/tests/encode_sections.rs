@@ -2,9 +2,11 @@
 //! split by section and the staging counts of its block blooms.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use ravel_logseg::footer::open;
+use ravel_logseg::tokenizer::tokens;
 use ravel_logseg::writer::{BloomStaging, EncodeStats};
 use ravel_logseg::{AttrValue, ColumnarLogBatch, LogRecord, RlogConfig, RlogWriter};
 use ravel_types::logstream::log_stream_id;
@@ -142,7 +144,8 @@ fn token_records() -> Vec<LogRecord> {
 }
 
 /// The staging counts are sums over the part's blocks, each block with a
-/// bloom of its own.
+/// bloom of its own, and `hashed` counts each distinct key of the part once:
+/// the 3 blocks stage the same 13 keys, and one builder serves them all.
 ///
 /// Per block: the body and the severity text are each tokenized once into
 /// their one word and their exact bytes, 2 keys of which the second hits the
@@ -186,11 +189,12 @@ fn bloom_staging_counts_are_exact_sums_over_the_parts_blocks() {
         keys_cached: 18,
         probes: 39,
         staged: 39,
-        hashed: 39,
+        hashed: 13,
     };
     assert_eq!(expected.keys, BLOCKS as u64 * per_block_keys);
     assert_eq!(expected.keys_cached, BLOCKS as u64 * per_block_cached);
     assert_eq!(expected.staged, BLOCKS as u64 * per_block_staged);
+    assert_eq!(expected.hashed, per_block_staged);
     assert_eq!(col_stats.bloom, expected);
 
     // No value of this corpus repeats in consecutive rows, so the row path
@@ -204,16 +208,46 @@ fn bloom_staging_counts_are_exact_sums_over_the_parts_blocks() {
     assert_eq!(row_stats.bloom, expected);
 }
 
+/// The bloom keys of `records`, by field: each word token of the body, the
+/// severity text and every string attribute, and the value itself when it is
+/// at most 64 bytes. Counted here from the records, not read from a builder.
+fn bloom_keys(records: &[LogRecord]) -> HashSet<(String, Vec<u8>)> {
+    let mut keys = HashSet::new();
+    let mut add = |field: String, value: &str| {
+        for token in tokens(value) {
+            keys.insert((field.clone(), token));
+        }
+        if value.len() <= 64 {
+            keys.insert((field, value.as_bytes().to_vec()));
+        }
+    };
+    for r in records {
+        add("body".to_string(), &r.body);
+        add("severity_text".to_string(), &r.severity_text);
+        for (name, value) in &r.attrs {
+            if let AttrValue::Str(s) = value {
+                add(format!("attr.{name}"), s);
+            }
+        }
+    }
+    keys
+}
+
 /// The cluster fixture's counts, where probes exceed staged keys, so each
 /// `BloomStaging` field is told from the others: the figures
-/// `bloom_staging_cluster.rs` pins for the same object's builders.
+/// `bloom_staging_cluster.rs` pins for the same object's blocks.
+///
+/// `hashed` is the object's distinct keys, 48,100, not the 52,763 its two
+/// blocks stage between them: 4,663 keys of the second block were staged by
+/// the first, and the object's one builder hashed them there. Both figures
+/// are counted from the records as well.
 #[test]
 fn bloom_staging_maps_each_staging_count_on_the_cluster_fixture() {
     let records = cluster_records(RECORDS);
     let mut w = RlogWriter::new(RlogConfig::default(), identity());
     w.push_columnar(ColumnarLogBatch::from_records(&records))
         .expect("push_columnar");
-    let (_, stats) = compacted(w);
+    let (bytes, stats) = compacted(w);
     assert_eq!(
         stats.bloom,
         BloomStaging {
@@ -221,7 +255,24 @@ fn bloom_staging_maps_each_staging_count_on_the_cluster_fixture() {
             keys_cached: 85_992,
             probes: 324_119,
             staged: 52_763,
-            hashed: 52_763,
+            hashed: 48_100,
         }
+    );
+
+    // The fixture is sorted as the writer sorts it, so the object's two
+    // blocks are the two halves of `records`.
+    assert_eq!(open(&bytes).expect("open").block_count, 2);
+    let (first, second) = records.split_at(RECORDS / 2);
+    let (first, second) = (bloom_keys(first), bloom_keys(second));
+    assert_eq!(
+        (first.len() + second.len()) as u64,
+        stats.bloom.staged,
+        "each block's distinct keys, summed"
+    );
+    assert_eq!(first.intersection(&second).count(), 4_663);
+    assert_eq!(
+        first.union(&second).count() as u64,
+        stats.bloom.hashed,
+        "the object's distinct keys"
     );
 }
