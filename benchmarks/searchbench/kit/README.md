@@ -77,24 +77,34 @@ leaves out each try's `resolve` phase bytes: a cold try follows a restart and
 reads the catalog, which hot tries are served from the catalog cache. It
 also leaves out statements with a LIMIT and no ORDER BY, whose read set varies
 from try to try, and reports how many it left out as `leak_unchecked`
-(ADR-4991, LIMIT leak-check amendment). It compares data bytes only: each
-try's S3 wire bytes less its `resolve` bytes and less its plan phase's
-tail-section bytes (`planTailSectionWireBytes`, 0 where a stats line has
-none) and its probe phase's tail-section bytes (`probeTailSectionWireBytes`,
-0 where a stats line has none: the tail sections a scan reads live, which the
-read cache serves a hot try, issue #5121), so a whole-object plan read served
-from a cache is still a leak (ADR-5087 decision 4). Every other byte counts as
-data, including plan reads such as `.cstat`, the probe phase's whole-object
-reads and its reads issued before their footer was parsed, and every phase
-other than `resolve`. That is wider than
-ADR-5087's data bytes (the scan, probe, keyIndex and fetch phases plus the
-plan phase's whole-object and bridged-gap bytes), so while a hot try reads no
-more of the extra bytes than `leak_ratio` of its cold try's, the check flags
-every leak the ADR's definition flags and possibly more.
-`hot_tail_section_ratio` sums each common-set statement's larger hot try's
-plan plus probe tail-section bytes, as a fraction of the cold tries' same sum; a
-1B run fails above 0.05, and any run fails when the cold sum is 0, which
-leaves the figure not computable.
+(ADR-4991, LIMIT leak-check amendment). It compares data bytes only, as
+ADR-5087 decision 4 as amended on 2026-12-14 defines them: each try's S3 wire
+bytes less its `resolve` bytes, less its plan phase's tail-section bytes
+(`planTailSectionWireBytes`), less its probe phase's tail-section bytes
+(`probeTailSectionWireBytes`: the tail sections a scan reads live, issue
+#5121) and less its keyIndex phase's bytes (`keyIndexS3GetWireBytes`: KEY_IDX
+and the catalog's key-index leaf ranges, issue #5132). Each of the three counts
+0 where a stats line has none. A whole-object plan read served from a cache
+is still a leak. Every other byte counts as data, including plan reads such as
+`.cstat`, the probe phase's whole-object reads and its reads issued before
+their footer was parsed, and the scan and fetch phases. The known remaining
+gaps (issue #5133) are tail sections still counted as data: the fetch phase's
+tail reads and a suffix probe the scan issues. While a hot try reads no more
+of those bytes than `leak_ratio` of its cold try's (none, when the cache
+serves them) they can only over-flag a leak, never hide one. A gap read live
+on every try, such as a suffix probe that overlaps BLOCKS (issue #5115), adds
+the same bytes to both tries and dilutes the drop. A LEAK on a TopK or
+late-materialization statement is inspected per phase before it is believed.
+
+The tail-cache ratio is judged per phase: `hot_tail_section_ratio_plan`,
+`hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex` each sum
+the common-set statements' larger hot try's bytes for that phase, as a
+fraction of the cold tries' same sum, so a large phase the cache served cannot
+dilute a small one it did not. A 1B run fails any of them above 0.05. A phase
+whose cold sum is 0 prints as `N/A` (not applicable: not judged, not a failure,
+not 0). The pooled `hot_tail_section_ratio` over all three phases is printed as
+REPORT and never judged. Any run fails when every phase's cold sum is 0, which
+leaves no ratio computable.
 
 A box that fails at step `body-precheck` has found a log body the loader
 refuses. `out/body-precheck.json` holds the count and the longest length.

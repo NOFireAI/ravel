@@ -74,6 +74,7 @@ stats_line() {
          resolveS3GetWireBytes: ([$s.phases[]? | select(.phase == "resolve") | .s3GetWireBytes // 0] | add // 0),
          planTailSectionWireBytes: ([$s.phases[]? | select(.phase == "plan") | .tailSectionWireBytes // 0] | add // 0),
          probeTailSectionWireBytes: ([$s.phases[]? | select(.phase == "probe") | .tailSectionWireBytes // 0] | add // 0),
+         keyIndexS3GetWireBytes: ([$s.phases[]? | select(.phase == "keyIndex") | .s3GetWireBytes // 0] | add // 0),
          segmentsPruned: ([$s.signals[]? | .segmentsPruned | numbers] | add)}' "$body")" \
       || stats='{}'
   fi
