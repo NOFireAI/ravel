@@ -1082,6 +1082,65 @@ mod tests {
         );
     }
 
+    /// Four blocks of one object, each staging the same 100 keys and 10 of
+    /// its own, every key three times: 140 distinct keys in the object, 110
+    /// in a block, 440 summed over the blocks.
+    fn object_blocks() -> Vec<Vec<Vec<u8>>> {
+        (0..4u32)
+            .map(|block| {
+                let shared = (0..100u32).map(|i| format!("shared-{i}").into_bytes());
+                let own = (0..10u32).map(|i| format!("block-{block}-{i}").into_bytes());
+                let keys: Vec<Vec<u8>> = shared.chain(own).collect();
+                keys.iter().cycle().take(3 * keys.len()).cloned().collect()
+            })
+            .collect()
+    }
+
+    /// One builder over an object's blocks hashes each distinct key of the
+    /// object once, 140 times, where a builder per block hashes each block's
+    /// distinct keys, 440 times; both finish every block to the same bytes.
+    #[test]
+    fn one_builder_hashes_each_key_of_an_object_once() {
+        let blocks = object_blocks();
+
+        hash_calls::reset();
+        let per_block: Vec<Vec<u8>> = blocks
+            .iter()
+            .map(|keys| {
+                let mut b = BloomBuilder::new(9);
+                for key in keys {
+                    b.insert(5, key);
+                }
+                assert_eq!(b.staging_counts().staged, 110);
+                b.finish_exact()
+            })
+            .collect();
+        assert_eq!(hash_calls::count(), 440, "a builder per block");
+
+        hash_calls::reset();
+        let mut reused = BloomBuilder::new(9);
+        for (block, keys) in blocks.iter().enumerate() {
+            let before = hash_calls::count();
+            for key in keys {
+                reused.insert(5, key);
+            }
+            assert_eq!(hash_calls::count(), before, "insert must not hash");
+            assert_eq!(
+                reused.staging_counts().staged,
+                110,
+                "block {block} stages its own distinct keys"
+            );
+            assert_eq!(reused.finish_exact_reset(), per_block[block], "block {block}");
+            assert_eq!(
+                hash_calls::count(),
+                100 + 10 * (block as u64 + 1),
+                "block {block} hashes only the keys new to the object"
+            );
+            assert_eq!(reused.keys_hashed(), hash_calls::count());
+        }
+        assert_eq!(hash_calls::count(), 140, "one builder for the object");
+    }
+
     #[test]
     fn parse_rejects_corrupt_entries() {
         // Truncated: empty buffer.
@@ -1679,6 +1738,126 @@ mod front_cache_tests {
         );
     }
 
+    /// A key and a text value staged in one block are staged again in the
+    /// next: a front-cache slot filled by an earlier block answers nothing.
+    /// Per block, `alpha` twice is 2 keys, 1 of them cached and 1 staged, and
+    /// the value twice is 1 text tokenized into 5 keys (4 words and its exact
+    /// bytes) and 1 skipped. The object holds 6 distinct keys, hashed once.
+    #[test]
+    fn the_front_caches_start_each_block_empty() {
+        let value = "GET /api/v1/orders";
+        let mut builder = BloomBuilder::new(23);
+        for block in 0..3 {
+            for _ in 0..2 {
+                builder.insert(1, b"alpha");
+                builder.insert_text_str(2, value, EXACT_MAX);
+            }
+            assert_eq!(
+                builder.staging_counts(),
+                StagingCounts {
+                    texts: 2,
+                    texts_skipped: 1,
+                    keys: 7,
+                    keys_cached: 1,
+                    probes: 6,
+                    staged: 6,
+                },
+                "block {block}"
+            );
+            let entry = builder.finish_exact_reset();
+            assert_eq!(builder.staging_counts(), StagingCounts::default());
+            let view = BloomView::parse_exact(&entry).expect("parse_exact");
+            assert!(view.may_contain(1, b"alpha"), "block {block}");
+            assert!(view.may_contain(2, value.as_bytes()), "block {block}");
+            for token in crate::tokenizer::tokens(value) {
+                assert!(view.may_contain(2, &token), "block {block}");
+            }
+            let ops = [
+                Op::Key {
+                    column_id: 1,
+                    token: b"alpha".to_vec(),
+                },
+                text(2, value.as_bytes()),
+            ];
+            let (_, (_, oracle)) = finish_both(23, &ops);
+            assert_eq!(entry, oracle, "block {block}");
+        }
+        assert_eq!(builder.keys_hashed(), 6);
+    }
+
+    /// What an object's blocks did through reused builders and through a new
+    /// builder and a new oracle per block.
+    struct Object {
+        /// Per block, the reused builders' bytes in both forms.
+        reused: Vec<Finished>,
+        /// Per block, a new oracle's bytes in both forms.
+        oracle: Vec<Finished>,
+        /// The last block finished by value on a builder that finished the
+        /// earlier blocks with a reset, and the oracle's bytes for it.
+        last_by_value: (Vec<u8>, Vec<u8>),
+        /// Per block, the reused builder's counts and a new builder's.
+        counts: Vec<(StagingCounts, StagingCounts)>,
+        /// `key_hash` calls in the reused exact-form builder's finishes, and
+        /// the builder's own count of them.
+        reused_hashes: (u64, u64),
+        /// `key_hash` calls in the finishes of a new builder per block.
+        per_block_hashes: u64,
+        /// Distinct keys of the object, and of each block summed.
+        distinct: (u64, u64),
+    }
+
+    fn finish_object(seed: u64, blocks: &[Vec<Op>]) -> Object {
+        let mut a = BloomBuilder::new(seed);
+        let mut b = BloomBuilder::new(seed);
+        let mut by_value = BloomBuilder::new(seed);
+        let mut object: HashSet<Box<[u8]>> = HashSet::new();
+        let mut out = Object {
+            reused: Vec::new(),
+            oracle: Vec::new(),
+            last_by_value: (Vec::new(), Vec::new()),
+            counts: Vec::new(),
+            reused_hashes: (0, 0),
+            per_block_hashes: 0,
+            distinct: (0, 0),
+        };
+        for (i, ops) in blocks.iter().enumerate() {
+            let mut o1 = OracleBuilder::new(seed);
+            let mut o2 = OracleBuilder::new(seed);
+            apply_oracle(&mut o1, ops);
+            apply_oracle(&mut o2, ops);
+            out.distinct.1 += o2.staged.len() as u64;
+            object.extend(o2.staged.iter().cloned());
+            let oracle = (o1.finish_sized(pow2), o2.finish_sized(exact));
+
+            let mut fresh = BloomBuilder::new(seed);
+            apply_new(&mut fresh, ops);
+            apply_new(&mut a, ops);
+            apply_new(&mut b, ops);
+            out.counts
+                .push((b.staging_counts(), fresh.staging_counts()));
+            let before = hash_calls::count();
+            let _ = fresh.finish_exact();
+            out.per_block_hashes += hash_calls::count() - before;
+            let pow2_bytes = a.finish_sized_reset(pow2);
+            let before = hash_calls::count();
+            let exact_bytes = b.finish_exact_reset();
+            out.reused_hashes.0 += hash_calls::count() - before;
+            out.reused.push((pow2_bytes, exact_bytes));
+
+            apply_new(&mut by_value, ops);
+            if i + 1 < blocks.len() {
+                let _ = by_value.finish_exact_reset();
+            } else {
+                out.last_by_value.1.clone_from(&oracle.1);
+            }
+            out.oracle.push(oracle);
+        }
+        out.reused_hashes.1 = b.keys_hashed();
+        out.distinct.0 = object.len() as u64;
+        out.last_by_value.0 = by_value.finish_exact();
+        out
+    }
+
     /// The struct doc's arithmetic: 72-byte slots, 512 + 256 of them, 55,296
     /// bytes, allocated once and not grown by further staging, plus 96 inline
     /// bytes of `Vec` headers and counters: 55,392 in all.
@@ -1767,6 +1946,38 @@ mod front_cache_tests {
             let (mine, oracle) = finish_both(seed, &ops);
             prop_assert_eq!(mine.0, oracle.0);
             prop_assert_eq!(mine.1, oracle.1);
+        }
+
+        // An object of 1 to 8 blocks drawn from one pool, so blocks share
+        // keys and values: a builder reused over the blocks finishes each
+        // block, in both forms, to the bytes of a new oracle given that block
+        // alone, with the staging counts of a new builder given that block
+        // alone, and a by-value finish after resets does the same. Its
+        // finishes hash each distinct key of the object once, where a new
+        // builder per block hashes each block's distinct keys.
+        #[test]
+        fn a_reused_builder_matches_a_new_oracle_per_block(
+            pool in proptest::collection::vec(op_strategy(), 1..60usize),
+            blocks in proptest::collection::vec(
+                proptest::collection::vec(any::<usize>(), 0..200usize),
+                1..8usize,
+            ),
+            seed in any::<u64>(),
+        ) {
+            let blocks: Vec<Vec<Op>> = blocks
+                .iter()
+                .map(|picks| picks.iter().map(|&i| pool[i % pool.len()].clone()).collect())
+                .collect();
+            let object = finish_object(seed, &blocks);
+            prop_assert_eq!(&object.reused, &object.oracle);
+            prop_assert_eq!(&object.last_by_value.0, &object.last_by_value.1);
+            for (reused, fresh) in &object.counts {
+                prop_assert_eq!(reused, fresh);
+            }
+            let (object_keys, block_keys) = object.distinct;
+            prop_assert_eq!(object.reused_hashes, (object_keys, object_keys));
+            prop_assert_eq!(object.per_block_hashes, block_keys);
+            prop_assert!(object_keys <= block_keys);
         }
     }
 }
@@ -2015,6 +2226,270 @@ mod staged_keys_tests {
             prop_assert_eq!(mine.1, current.1);
             prop_assert_eq!(mine_counts, current_counts);
         }
+    }
+
+    /// What an object's blocks did through reused arena builders and through
+    /// a new current builder per block.
+    struct Blocks {
+        /// Per block: the reused builders' bytes in both forms, a new
+        /// current builder's, and the two builders' counts.
+        per_block: Vec<(Finished, Finished, (StagingCounts, StagingCounts))>,
+        /// The reused exact-form builder's `keys_hashed`.
+        keys_hashed: u64,
+        /// Distinct keys of the object, and of each block summed.
+        distinct: (u64, u64),
+    }
+
+    /// `blocks` through two builders reused over them, in the given staging
+    /// mode and with the given retain limit, and through new current
+    /// builders for every block.
+    fn run_blocks(
+        seed: u64,
+        limit: usize,
+        collide: bool,
+        retain: usize,
+        blocks: &[Vec<Op>],
+    ) -> Blocks {
+        let mut a = BloomBuilder::with_staging(seed, limit, collide);
+        let mut b = BloomBuilder::with_staging(seed, limit, collide);
+        a.retain_limit = retain;
+        b.retain_limit = retain;
+        let mut object: HashSet<Box<[u8]>> = HashSet::new();
+        let mut out = Blocks {
+            per_block: Vec::new(),
+            keys_hashed: 0,
+            distinct: (0, 0),
+        };
+        for ops in blocks {
+            let mut c = CurrentBuilder::new(seed);
+            let mut d = CurrentBuilder::new(seed);
+            for op in ops {
+                match op {
+                    Op::Key(col, tok) => {
+                        a.insert(*col, tok);
+                        b.insert(*col, tok);
+                        c.insert(*col, tok);
+                        d.insert(*col, tok);
+                    }
+                    Op::Text(col, v) => {
+                        a.insert_text(*col, v, EXACT_MAX);
+                        b.insert_text(*col, v, EXACT_MAX);
+                        c.insert_text(*col, v, EXACT_MAX);
+                        d.insert_text(*col, v, EXACT_MAX);
+                    }
+                }
+            }
+            out.distinct.1 += d.staged.len() as u64;
+            object.extend(d.staged.iter().cloned());
+            let counts = (b.staging_counts(), d.counts);
+            out.per_block.push((
+                (a.finish_sized_reset(pow2), b.finish_exact_reset()),
+                (c.finish_sized(pow2), d.finish_sized(exact)),
+                counts,
+            ));
+        }
+        out.keys_hashed = b.keys_hashed();
+        out.distinct.0 = object.len() as u64;
+        out
+    }
+
+    proptest! {
+        // An object of 1 to 8 blocks drawn from one pool: builders reused
+        // over the blocks finish each block to a new current builder's bytes
+        // in both forms, with its staging counts, in every staging mode:
+        // equal tags, keys in the overflow map, and a retain limit low enough
+        // that the set is freed between some blocks. While the set is kept
+        // (the default limit), the finishes hash each distinct key of the
+        // object once; a freed set hashes a key again, at most once a block.
+        #[test]
+        fn a_reused_arena_matches_a_new_current_builder_per_block(
+            pool in pool_strategy(),
+            blocks in proptest::collection::vec(
+                proptest::collection::vec(any::<usize>(), 0..200usize),
+                1..8usize,
+            ),
+            seed in any::<u64>(),
+            collide in any::<bool>(),
+            limit in prop_oneof![
+                3 => Just(ARENA_LIMIT),
+                1 => 0usize..2_000,
+            ],
+            retain in prop_oneof![
+                2 => Just(OBJECT_STAGING_MAX_BYTES),
+                1 => 0usize..20_000,
+            ],
+        ) {
+            let blocks: Vec<Vec<Op>> = blocks
+                .iter()
+                .map(|picks| picks.iter().map(|&i| pool[i % pool.len()].clone()).collect())
+                .collect();
+            let out = run_blocks(seed, limit, collide, retain, &blocks);
+            for (mine, current, (mine_counts, current_counts)) in &out.per_block {
+                prop_assert_eq!(mine, current);
+                prop_assert_eq!(mine_counts, current_counts);
+            }
+            let (object_keys, block_keys) = out.distinct;
+            if retain == OBJECT_STAGING_MAX_BYTES {
+                prop_assert_eq!(out.keys_hashed, object_keys);
+            } else {
+                prop_assert!(
+                    object_keys <= out.keys_hashed && out.keys_hashed <= block_keys,
+                    "{} hashed, {} in the object, {} over its blocks",
+                    out.keys_hashed, object_keys, block_keys
+                );
+            }
+        }
+    }
+
+    /// A key of an earlier block is staged again by its stamp alone: the
+    /// arena, the key count and the triples do not grow, and its ordinal
+    /// joins the block's list once.
+    #[test]
+    fn a_key_of_an_earlier_block_is_stamped_not_appended() {
+        let triple = |column_id: u32, token: &[u8]| {
+            let h = key_hash(7, column_id, token);
+            (h.block, h.g1, h.g2)
+        };
+        let mut staged = StagedKeys::new();
+        assert!(staged.insert(1, b"alpha"));
+        assert!(staged.insert(1, b"omega"));
+        assert_eq!(staged.hash_new(7, 0), 2);
+        staged.next_block(usize::MAX);
+        assert_eq!((staged.bytes.len(), staged.keys), (2 * (13 + 5), 2));
+
+        assert!(staged.insert(1, b"omega"), "new to the block");
+        assert!(!staged.insert(1, b"omega"), "already in the block");
+        assert_eq!((staged.bytes.len(), staged.keys), (2 * (13 + 5), 2));
+        assert!(staged.insert(2, b"omega"), "new to the object");
+        assert!(!staged.insert(2, b"omega"));
+        assert_eq!(staged.block_repeats, vec![1], "omega's ordinal, once");
+        assert_eq!((staged.bytes.len(), staged.keys), (3 * (13 + 5), 3));
+
+        assert_eq!(staged.hash_new(7, 0), 1, "only the new key is hashed");
+        assert_eq!(
+            staged.triples,
+            vec![triple(1, b"alpha"), triple(1, b"omega"), triple(2, b"omega")]
+        );
+        let mut block = Vec::new();
+        staged.block_triples(&mut block);
+        assert_eq!(block, vec![triple(1, b"omega"), triple(2, b"omega")]);
+    }
+
+    /// Stages `(0, key-NNNN)` for each `NNNN` of `keys`: 8-byte tokens.
+    fn stage_numbered(b: &mut BloomBuilder, keys: std::ops::Range<u32>) {
+        for i in keys {
+            b.insert(0, format!("key-{i:04}").as_bytes());
+        }
+    }
+
+    /// The staged set outlives a block while it holds at most the retain
+    /// limit by capacity, and the block that ends above the limit frees it:
+    /// the next block's keys are then appended and hashed again. The filters
+    /// are the same either way.
+    #[test]
+    fn the_staged_set_is_freed_above_the_retain_limit() {
+        assert_eq!(OBJECT_STAGING_MAX_BYTES, 16 * 1024 * 1024);
+        let mut probe = BloomBuilder::new(3);
+        assert_eq!(probe.retain_limit, OBJECT_STAGING_MAX_BYTES);
+        stage_numbered(&mut probe, 0..1_000);
+        let _ = probe.finish_exact_reset();
+        assert_eq!(probe.staged.keys, 1_000, "kept under the default limit");
+        // 1,000 keys: the arena, 2,048 slots and 1,000 triples.
+        let held = probe.staged.retained_bytes();
+        assert_eq!(
+            held,
+            probe.staged.bytes.capacity() + 2_048 * 8 + 1_000 * 24
+        );
+        assert_eq!(probe.staged.bytes.len(), 1_000 * (13 + 8));
+
+        for (limit, kept) in [(held, true), (held - 1, false)] {
+            let mut b = BloomBuilder::new(3);
+            b.retain_limit = limit;
+            stage_numbered(&mut b, 0..1_000);
+            let first = b.finish_exact_reset();
+            assert_eq!(b.keys_hashed(), 1_000);
+            assert_eq!(
+                (b.staged.keys, b.staged.retained_bytes()),
+                if kept { (1_000, held) } else { (0, 0) },
+                "limit {limit} of {held}"
+            );
+            stage_numbered(&mut b, 0..1_000);
+            assert_eq!(b.staging_counts().staged, 1_000);
+            assert_eq!(b.finish_exact_reset(), first, "same keys, same filter");
+            assert_eq!(b.keys_hashed(), if kept { 1_000 } else { 2_000 });
+        }
+    }
+
+    /// The block after the last stamp value frees the set instead of
+    /// stamping a key with a block number an older key may still carry.
+    #[test]
+    fn a_spent_block_counter_frees_the_set() {
+        let mut b = BloomBuilder::new(3);
+        b.staged.block = u32::MAX - 1;
+        b.insert(0, b"alpha");
+        let first = b.finish_exact_reset();
+        assert_eq!((b.staged.block, b.staged.keys), (u32::MAX, 1));
+        b.insert(0, b"alpha");
+        assert_eq!(b.finish_exact_reset(), first);
+        assert_eq!(
+            (b.staged.block, b.staged.keys, b.keys_hashed()),
+            (0, 0, 1),
+            "the key was hashed once while the set was kept"
+        );
+        b.insert(0, b"alpha");
+        assert_eq!(b.staging_counts().staged, 1);
+        assert_eq!(b.finish_exact_reset(), first);
+        assert_eq!(b.keys_hashed(), 2);
+    }
+
+    /// The struct doc's per-key arithmetic on a builder kept over 40 blocks
+    /// of new keys: `13 + token.len()` arena bytes and one triple per key,
+    /// the triples' capacity at most half again their length.
+    #[test]
+    fn a_kept_set_holds_one_entry_and_one_triple_per_key() {
+        let mut b = BloomBuilder::new(3);
+        let mut next = 0u32;
+        for block in 0..40u32 {
+            let add = 1 + (block * 37) % 300;
+            stage_numbered(&mut b, next..next + add);
+            next += add;
+            let _ = b.finish_exact_reset();
+            let keys = next as usize;
+            let (len, capacity) = (b.staged.triples.len(), b.staged.triples.capacity());
+            assert_eq!((b.staged.keys, len), (keys, keys), "block {block}");
+            assert_eq!(b.staged.bytes.len(), keys * (13 + 8), "block {block}");
+            assert!(
+                capacity * 2 <= len * 3,
+                "block {block}: {capacity} triples reserved for {len}"
+            );
+        }
+        assert_eq!(b.keys_hashed(), u64::from(next));
+    }
+
+    /// Keys in the overflow map keep their block stamp and their triple over
+    /// blocks too: with every key there, three blocks of the same 50 keys
+    /// hash 50 keys and finish to an arena builder's bytes.
+    #[test]
+    fn overflow_keys_are_hashed_once_over_an_objects_blocks() {
+        let keys: Vec<(u32, Vec<u8>)> = (0..50u32)
+            .map(|i| (i % 3, format!("token-{i}").into_bytes()))
+            .collect();
+        let mut want = BloomBuilder::new(9);
+        for (c, t) in &keys {
+            want.insert(*c, t);
+        }
+        let want = want.finish_exact();
+        let mut b = BloomBuilder::with_staging(9, 0, false);
+        for block in 0..3 {
+            for (c, t) in keys.iter().chain(&keys) {
+                b.insert(*c, t);
+            }
+            assert_eq!(b.staging_counts().staged, 50, "block {block}");
+            assert_eq!(b.finish_exact_reset(), want, "block {block}");
+            assert_eq!(b.keys_hashed(), 50, "block {block}");
+        }
+        assert!(b.staged.bytes.is_empty());
+        assert_eq!(b.staged.overflow.len(), 50);
     }
 
     /// Two different keys with the same tag are both staged: with every tag

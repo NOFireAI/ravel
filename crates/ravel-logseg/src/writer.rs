@@ -325,7 +325,8 @@ pub struct EncodeSections {
     pub sort_group_ns: u64,
     /// Dynamic column assignment, `attrs_raw`, the dictionary fast path, each
     /// block's row materialization and stamp (KEY_IDX key collection
-    /// included), and the release of the per-row arrays.
+    /// included), and the release of the per-row arrays and of the bloom
+    /// builder.
     pub column_build_ns: u64,
     /// Each block's page staging, page choice and sealing, the sealing's zstd
     /// included.
@@ -2665,12 +2666,12 @@ impl RlogWriter {
             clock.lap(Section::GroupLayout);
         }
         bloom_staging.hashed = builder.keys_hashed();
-        drop(builder);
-        clock.lap(Section::Bloom);
 
         // Everything per row is read for the last time in or before the loop
         // above: the gathered row arrays, the permutation, the dictionaries
-        // and their per-row ids, and the per-batch column metadata.
+        // and their per-row ids, and the per-batch column metadata. So is the
+        // bloom builder.
+        drop(builder);
         drop(perm);
         drop(g_ts);
         drop(g_obs);
