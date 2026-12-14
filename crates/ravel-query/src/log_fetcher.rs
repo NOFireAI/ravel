@@ -20238,6 +20238,106 @@ mod tail_scope_range_class_tests {
         );
         drop(placed);
     }
+
+    /// Issue #5093 under `tail`: two opens of the object by one partition of
+    /// one statement. BLOCKS bytes are never admitted, so the second open
+    /// fetches its block data again and re-fetches all of it either way. A
+    /// suffix probe exactly the tail is admitted when it settles, so the
+    /// second open is served it from the cache and re-fetches nothing more; a
+    /// probe reaching 16 bytes into BLOCKS is fetched live and not admitted,
+    /// so the second open's probe GET is a re-fetch of every probe byte.
+    /// Every figure is charged to the scan entry whose handle counted the GET.
+    ///
+    /// Fails against a tracker fed cache hits (the admitted run re-fetches the
+    /// probe too) and against one that drops live re-reads of a probe (the
+    /// unadmitted run re-fetches no probe byte).
+    #[tokio::test]
+    async fn tail_scope_refetches_an_unadmitted_probe_and_not_an_admitted_one() {
+        let (bytes, tail_len) = rlog_object();
+        let size = bytes.len() as u64;
+        let seg = seg_ref_sized(size);
+        let backend = store_with(bytes).await;
+        for (suffix, admitted) in [(tail_len, true), (tail_len + 16, false)] {
+            let cache = Arc::new(Cache::new(limits()));
+            let statement = PhaseAccounting::new();
+            let mut fetcher = BlockRangeFetcher::new(Arc::clone(&backend))
+                .with_cache(Arc::clone(&cache))
+                .with_cache_admission(CacheAdmission::Tail)
+                .with_whole_object_threshold(0)
+                .with_coverage_threshold(2.0)
+                .with_suffix_len(suffix);
+            fetcher.refetch = Some(statement.refetch_scope(
+                QueryPhase::Scan,
+                Some(crate::RefetchPartition {
+                    scan: 0,
+                    partition: 0,
+                }),
+            ));
+            let open = || async {
+                let (placed, stats) = fetcher
+                    .fetch_object(&seg, TENANT, i64::MIN, i64::MAX, statement.scan())
+                    .await
+                    .expect("open");
+                drop(placed);
+                stats
+            };
+
+            let first = open().await;
+            assert_eq!(first.probe_gets, 1, "{suffix}: {first:?}");
+            assert!(first.data_gets > 0, "{suffix}: {first:?}");
+            assert_eq!(
+                resident(&cache, size - suffix, suffix),
+                admitted,
+                "{suffix}: the probe settles only when it is all tail"
+            );
+            let one = statement.snapshot();
+            let second = open().await;
+            let two = statement.snapshot();
+
+            let gets = |s: &crate::PhaseAccountingSnapshot| {
+                (
+                    s.scan.s3_requests(AccountedOp::Get),
+                    s.scan.s3_bytes(AccountedOp::Get),
+                )
+            };
+            let refetched = |s: &crate::PhaseAccountingSnapshot| {
+                (
+                    s.refetch.phase_gets(QueryPhase::Scan),
+                    s.refetch.phase_bytes(QueryPhase::Scan),
+                )
+            };
+            let (gets_1, bytes_1) = gets(&one);
+            let (gets_2, bytes_2) = gets(&two);
+            let (refetch_gets_1, refetch_bytes_1) = refetched(&one);
+            let (refetch_gets_2, refetch_bytes_2) = refetched(&two);
+            assert_eq!(second.probe_gets, u64::from(!admitted), "{suffix}");
+            assert_eq!(second.data_gets, first.data_gets, "{suffix}");
+            let probe_bytes = if admitted { 0 } else { suffix };
+            assert_eq!(
+                bytes_2 - bytes_1,
+                bytes_1 - suffix + probe_bytes,
+                "{suffix}: the second open fetches the block data and the unadmitted probe"
+            );
+            assert_eq!(refetch_gets_2 - refetch_gets_1, gets_2 - gets_1, "{suffix}");
+            assert_eq!(
+                refetch_bytes_2 - refetch_bytes_1,
+                bytes_2 - bytes_1,
+                "{suffix}: every byte the second open fetched is a re-fetch"
+            );
+            assert_eq!(
+                two.refetch.cause_bytes(crate::RefetchCause::SamePartition),
+                refetch_bytes_2,
+                "{suffix}"
+            );
+            for phase in QueryPhase::ALL {
+                assert!(
+                    two.refetch.phase_bytes(phase) <= two.phase(phase).s3_bytes(AccountedOp::Get),
+                    "{suffix}: {}",
+                    phase.name()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
