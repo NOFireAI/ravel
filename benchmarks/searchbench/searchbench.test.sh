@@ -108,6 +108,38 @@ probe_names_every_mapped_key() {
 check "load: the step 6 declaration probe names every attribute the mapping declares" \
   probe_names_every_mapped_key
 
+# logical_lines FILE: each shell command of FILE on one line, backslash
+# continuations joined, prefixed with the line number the command starts on.
+logical_lines() {
+  awk '
+    { line = $0; if (buf == "") start = NR }
+    /\\$/ { sub(/\\$/, "", line); buf = buf line " "; next }
+    { print start ": " buf line; buf = "" }
+  ' "$1"
+}
+# The flush writes KEY_IDX only from the declaration in force when it runs, so
+# the declaration with its key index has to come before the first load.
+declares_key_index_before_load() {
+  local lines decl load fold after
+  lines="$(logical_lines "$ADAPTER/load")"
+  decl="$(printf '%s\n' "$lines" | grep -E '^[0-9]+: *sb_cli typed-attr-column set ')"
+  [ "$(printf '%s\n' "$decl" | grep -c .)" -eq 1 ] \
+    || { echo "     want exactly one typed-attr-column set command, got: $decl"; return 1; }
+  case "$decl" in *'--from-mapping "$SB_MAPPING"'*) ;; *) echo "     no --from-mapping \"\$SB_MAPPING\": $decl"; return 1 ;; esac
+  case "$decl" in *'--key-index service.name'*) ;; *) echo "     no --key-index service.name: $decl"; return 1 ;; esac
+  case "$decl" in *'--readers-rolled-out'*) ;; *) echo "     no --readers-rolled-out: $decl"; return 1 ;; esac
+  load="$(printf '%s\n' "$lines" | grep -E '^[0-9]+: *sb_cli load ' | head -n 1 | cut -d: -f1)"
+  fold="$(printf '%s\n' "$lines" | grep -E '^[0-9]+: *sb_cli catalog fold ' | head -n 1 | cut -d: -f1)"
+  [ -n "$load" ] || { echo "     no sb_cli load line"; return 1; }
+  [ -n "$fold" ] || { echo "     no sb_cli catalog fold line"; return 1; }
+  [ "${decl%%:*}" -lt "$load" ] \
+    || { echo "     typed-attr-column set is on line ${decl%%:*}, the first ravel-cli load on line $load"; return 1; }
+  after="$(awk -v f="$fold" 'NR > f && /typed-attr-column set/' "$ADAPTER/load")"
+  [ -z "$after" ] || { echo "     typed-attr-column set after the fold (line $fold): $after"; return 1; }
+}
+check "load: typed-attr-column set --key-index service.name --readers-rolled-out runs before the first ravel-cli load, none after the fold" \
+  declares_key_index_before_load
+
 # --- query against a stub /api/v1/sql ---------------------------------------
 
 STUB="$TMP/stub"
