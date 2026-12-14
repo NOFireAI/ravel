@@ -84,6 +84,9 @@ pub struct CensusConfig {
     pub row_sets: bool,
     /// Keep every encoded layer in [`Census::encoded`], for tests.
     pub keep_encoded: bool,
+    /// With `indexing` on: also split the base layers ([`Census::splits`]),
+    /// in a phase of [`CensusBuilder::finish_timed`] timed apart.
+    pub splits: bool,
     /// Words to answer from the finished index.
     pub query_terms: Vec<String>,
 }
@@ -92,15 +95,18 @@ pub struct CensusConfig {
 /// term. Classes are tested in the order listed, so in a unit of fewer than 272
 /// blocks the third class is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum RowSetClass {
     /// One block.
+    #[serde(rename = "df_1")]
     Df1,
     /// 2 to 16 blocks.
+    #[serde(rename = "df_2_16")]
     Df2To16,
     /// 17 blocks up to 1/16 of the unit's blocks.
+    #[serde(rename = "df_17_to_1_16")]
     Df17To1_16,
     /// More than 1/16 of the unit's blocks.
+    #[serde(rename = "df_above_1_16")]
     DfAbove1_16,
 }
 
@@ -162,6 +168,247 @@ impl LayerBytes {
     }
 }
 
+/// The postings form a term's block postings take: a bitset when the term is
+/// in more than `blocks / BITSET_DIVISOR` blocks, else packed gaps. It differs
+/// from [`RowSetClass`] in a unit of fewer than 272 blocks, where a term in 2
+/// to 16 blocks can take a bitset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostingsForm {
+    Bitset,
+    Packed,
+}
+
+impl PostingsForm {
+    pub const ALL: [PostingsForm; 2] = [PostingsForm::Bitset, PostingsForm::Packed];
+
+    pub fn of(df: u64, blocks: u64) -> Self {
+        if df * BITSET_DIVISOR > blocks {
+            PostingsForm::Bitset
+        } else {
+            PostingsForm::Packed
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PostingsForm::Bitset => "bitset",
+            PostingsForm::Packed => "packed",
+        }
+    }
+}
+
+/// What a token's bytes hold, tested in the order listed. The tokenizer's
+/// ASCII tokens are alphanumeric, so the three classes cover every token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenClass {
+    /// At least one ASCII digit.
+    Digit,
+    /// At least one non-ASCII byte and no ASCII digit.
+    NonAscii,
+    /// ASCII letters only.
+    Letters,
+}
+
+impl TokenClass {
+    /// In the order the figures report them.
+    pub const ALL: [TokenClass; 3] = [TokenClass::Digit, TokenClass::Letters, TokenClass::NonAscii];
+
+    pub fn of(token: &[u8]) -> Self {
+        if token.iter().any(u8::is_ascii_digit) {
+            TokenClass::Digit
+        } else if !token.is_ascii() {
+            TokenClass::NonAscii
+        } else {
+            TokenClass::Letters
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TokenClass::Digit => "digit",
+            TokenClass::Letters => "letters",
+            TokenClass::NonAscii => "non_ascii",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            TokenClass::Digit => 0,
+            TokenClass::Letters => 1,
+            TokenClass::NonAscii => 2,
+        }
+    }
+}
+
+/// A token's length in bytes, by bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenLength {
+    Len1To4,
+    Len5To8,
+    Len9To16,
+    Len17Plus,
+}
+
+impl TokenLength {
+    pub const ALL: [TokenLength; 4] = [
+        TokenLength::Len1To4,
+        TokenLength::Len5To8,
+        TokenLength::Len9To16,
+        TokenLength::Len17Plus,
+    ];
+
+    pub fn of(token: &[u8]) -> Self {
+        match token.len() {
+            0..=4 => TokenLength::Len1To4,
+            5..=8 => TokenLength::Len5To8,
+            9..=16 => TokenLength::Len9To16,
+            _ => TokenLength::Len17Plus,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TokenLength::Len1To4 => "len_1_4",
+            TokenLength::Len5To8 => "len_5_8",
+            TokenLength::Len9To16 => "len_9_16",
+            TokenLength::Len17Plus => "len_17_plus",
+        }
+    }
+}
+
+/// The terms of one split of the base index and their part of it. Over one
+/// family of splits, `terms`, `pairs`, `postings_bytes` and `counts_bytes` sum
+/// to the base index's; `dictionary_bytes` is a dictionary encoded from the
+/// split's terms alone, and front coding and zstd blocks do not add, so the
+/// splits' dictionaries do not sum to the base dictionary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitFigures {
+    pub terms: u64,
+    /// `(term, block)` pairs.
+    pub pairs: u64,
+    pub postings_bytes: u64,
+    pub counts_bytes: u64,
+    pub dictionary_bytes: u64,
+}
+
+impl SplitFigures {
+    fn add(&mut self, o: &SplitFigures) {
+        self.terms += o.terms;
+        self.pairs += o.pairs;
+        self.postings_bytes += o.postings_bytes;
+        self.counts_bytes += o.counts_bytes;
+        self.dictionary_bytes += o.dictionary_bytes;
+    }
+
+    /// Each figure with its name, in report order.
+    pub fn named(&self) -> [(&'static str, u64); 5] {
+        [
+            ("terms", self.terms),
+            ("pairs", self.pairs),
+            ("postings_bytes", self.postings_bytes),
+            ("counts_bytes", self.counts_bytes),
+            ("dictionary_bytes", self.dictionary_bytes),
+        ]
+    }
+}
+
+/// The base layers split four ways, each family indexed in its `ALL` order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Splits {
+    /// By [`RowSetClass`], the term's frequency class in its unit.
+    pub frequency: [SplitFigures; 4],
+    /// By [`PostingsForm`].
+    pub postings_form: [SplitFigures; 2],
+    /// By [`TokenClass`].
+    pub token_class: [SplitFigures; 3],
+    /// By [`TokenLength`].
+    pub token_length: [SplitFigures; 4],
+}
+
+impl Splits {
+    /// Each family's name and its splits' names and figures, in report order.
+    pub fn families(&self) -> [(&'static str, Vec<(&'static str, SplitFigures)>); 4] {
+        [
+            (
+                "frequency",
+                RowSetClass::ALL
+                    .iter()
+                    .zip(self.frequency)
+                    .map(|(c, f)| (c.name(), f))
+                    .collect(),
+            ),
+            (
+                "postings_form",
+                PostingsForm::ALL
+                    .iter()
+                    .zip(self.postings_form)
+                    .map(|(c, f)| (c.name(), f))
+                    .collect(),
+            ),
+            (
+                "token_class",
+                TokenClass::ALL
+                    .iter()
+                    .zip(self.token_class)
+                    .map(|(c, f)| (c.name(), f))
+                    .collect(),
+            ),
+            (
+                "token_length",
+                TokenLength::ALL
+                    .iter()
+                    .zip(self.token_length)
+                    .map(|(c, f)| (c.name(), f))
+                    .collect(),
+            ),
+        ]
+    }
+
+    /// Family `family` in [`Self::families`] order.
+    fn family_mut(&mut self, family: usize) -> &mut [SplitFigures] {
+        match family {
+            0 => &mut self.frequency,
+            1 => &mut self.postings_form,
+            2 => &mut self.token_class,
+            _ => &mut self.token_length,
+        }
+    }
+
+    fn add(&mut self, o: &Splits) {
+        let mut o = *o;
+        for family in 0..4 {
+            for (mine, theirs) in self.family_mut(family).iter_mut().zip(o.family_mut(family)) {
+                mine.add(theirs);
+            }
+        }
+    }
+
+    /// `Err` naming the first family whose terms, pairs, postings bytes or
+    /// counts bytes do not sum to `terms`, `pairs` and `layers`'.
+    pub fn check_sums(&self, terms: u64, pairs: u64, layers: &LayerBytes) -> Result<(), String> {
+        let want = (terms, pairs, layers.block_postings, layers.counts);
+        for (family, splits) in self.families() {
+            let mut got = (0, 0, 0, 0);
+            for (_, s) in &splits {
+                got.0 += s.terms;
+                got.1 += s.pairs;
+                got.2 += s.postings_bytes;
+                got.3 += s.counts_bytes;
+            }
+            if got != want {
+                return Err(format!(
+                    "{family} splits sum to (terms, pairs, postings, counts) {got:?}, \
+                     the base index holds {want:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Row sets of one class.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowSetFigures {
@@ -184,17 +431,32 @@ pub struct ObjectEntry {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryAnswer {
     /// The word is exactly one token: the blocks holding it and the rows
-    /// holding it, summed from the counts.
+    /// holding it, summed from the counts; the summed stored body length of
+    /// those blocks, from the locators; and each unit holding it.
     Single {
         term: String,
         token: String,
         blocks: u64,
         rows: u64,
+        scan_floor_bytes: u64,
+        units: Vec<TermInUnit>,
     },
     /// The word tokenizes to nothing: no token, nothing counted.
     TokenizesToNothing { term: String },
     /// The word is a phrase; a block count does not answer it.
     NotSingleToken { term: String, tokens: Vec<String> },
+}
+
+/// One query term in one unit that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermInUnit {
+    /// `None` for a [`CensusUnit::Single`] census.
+    pub output: Option<OutputKey>,
+    pub blocks: u64,
+    /// The stored body length of the unit's blocks holding the term.
+    pub scan_floor_bytes: u64,
+    /// The term's frequency class in the unit.
+    pub class: RowSetClass,
 }
 
 /// Every layer as encoded, kept when [`CensusConfig::keep_encoded`] is set.
@@ -215,6 +477,8 @@ pub struct Census {
     pub rows: u64,
     pub blocks: u64,
     pub layers: LayerBytes,
+    /// The base layers split by term; zero unless [`CensusConfig::splits`].
+    pub splits: Splits,
     /// Indexed by [`RowSetClass`] in [`RowSetClass::ALL`] order.
     pub row_sets: [RowSetFigures; 4],
     pub distinct_terms: u64,
@@ -266,6 +530,7 @@ impl Census {
             total.layers.counts += c.layers.counts;
             total.layers.locators += c.layers.locators;
             total.layers.metadata += c.layers.metadata;
+            total.splits.add(&c.splits);
             for (t, r) in total.row_sets.iter_mut().zip(c.row_sets) {
                 t.bytes += r.bytes;
                 t.pairs += r.pairs;
@@ -273,19 +538,39 @@ impl Census {
             total.distinct_terms += c.distinct_terms;
             total.distinct_term_blocks += c.distinct_term_blocks;
             total.peak_tracked_bytes = total.peak_tracked_bytes.max(c.peak_tracked_bytes);
+            let mut queries = c.queries;
+            for q in &mut queries {
+                if let QueryAnswer::Single { units, .. } = q {
+                    for u in units {
+                        u.output = Some(key);
+                    }
+                }
+            }
             if total.queries.is_empty() {
-                total.queries = c.queries;
+                total.queries = queries;
             } else {
-                for (t, q) in total.queries.iter_mut().zip(c.queries) {
+                for (t, q) in total.queries.iter_mut().zip(queries) {
                     if let (
-                        QueryAnswer::Single { blocks, rows, .. },
                         QueryAnswer::Single {
-                            blocks: b, rows: r, ..
+                            blocks,
+                            rows,
+                            scan_floor_bytes,
+                            units,
+                            ..
+                        },
+                        QueryAnswer::Single {
+                            blocks: b,
+                            rows: r,
+                            scan_floor_bytes: f,
+                            units: u,
+                            ..
                         },
                     ) = (t, q)
                     {
                         *blocks += b;
                         *rows += r;
+                        *scan_floor_bytes += f;
+                        units.extend(u);
                     }
                 }
             }
@@ -618,7 +903,15 @@ impl CensusBuilder {
     }
 
     /// Encodes every layer and returns the census of this one unit.
-    pub fn finish(mut self) -> Result<Census, String> {
+    pub fn finish(self) -> Result<Census, String> {
+        self.finish_timed(&mut || 0.0).map(|(c, _)| c)
+    }
+
+    /// [`finish`](Self::finish), also returning the seconds `clock` advanced
+    /// over the split phase ([`CensusConfig::splits`]). The phase runs after
+    /// every base layer is encoded, so a caller timing the finish can take it
+    /// out. Its buffers are not in [`Census::peak_tracked_bytes`].
+    pub fn finish_timed(mut self, clock: &mut dyn FnMut() -> f64) -> Result<(Census, f64), String> {
         let blocks = self.locators.len() as u64;
         let mut census = Census {
             rows: self.rows,
@@ -628,7 +921,7 @@ impl CensusBuilder {
         if !self.cfg.indexing {
             census.units = vec![self.unit_figures()];
             census.objects = self.objects;
-            return Ok(census);
+            return Ok((census, 0.0));
         }
 
         let terms = std::mem::take(&mut self.terms);
@@ -639,14 +932,13 @@ impl CensusBuilder {
         self.note_peak(order_bytes);
 
         let mut out = EncodedLayers::default();
-        let mut sparse = Vec::new();
-        put_uvarint(&mut sparse, order.len().div_ceil(DICT_BLOCK_TERMS) as u64);
-        let mut dict_raw = Vec::new();
-        let mut prev: &[u8] = &[];
+        let mut dict = DictEncoder::new(order.len());
+        // Each term's postings and counts lengths, in `order`, for the splits.
+        let mut lens: Vec<(u64, u64)> = Vec::new();
         let mut block_list = Vec::new();
         let mut count_list = Vec::new();
         let mut packed = Vec::new();
-        let mut answers: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
+        let mut answers: HashMap<Vec<u8>, TermAnswer> = HashMap::new();
         let wanted: Vec<Vec<u8>> = self
             .queries
             .iter()
@@ -656,18 +948,9 @@ impl CensusBuilder {
             })
             .collect();
 
-        for (n, (term, id)) in order.iter().enumerate() {
-            if n % DICT_BLOCK_TERMS == 0 {
-                if n > 0 {
-                    seal_dict_block(&mut dict_raw, &mut out.dictionary_blocks)?;
-                }
-                put_uvarint(&mut sparse, term.len() as u64);
-                sparse.extend_from_slice(term);
-                put_uvarint(&mut sparse, out.dictionary_blocks.len() as u64);
-                put_uvarint(&mut dict_raw, out.block_postings.len() as u64);
-                put_uvarint(&mut dict_raw, out.counts.len() as u64);
-                prev = &[];
-                self.note_peak(order_bytes + encoded_capacity(&out) + dict_raw.capacity() as u64);
+        for (term, id) in &order {
+            if dict.begin(term, Some(&mut out.dictionary_blocks))? {
+                self.note_peak(order_bytes + encoded_capacity(&out) + dict.raw.capacity() as u64);
             }
             let st = &mut self.states[*id as usize];
             let postings = std::mem::take(&mut st.postings);
@@ -685,7 +968,7 @@ impl CensusBuilder {
             }
 
             let p0 = out.block_postings.len();
-            if st.df * BITSET_DIVISOR > blocks {
+            if PostingsForm::of(st.df, blocks) == PostingsForm::Bitset {
                 let base = out.block_postings.len();
                 out.block_postings
                     .resize(base + blocks.div_ceil(8) as usize, 0);
@@ -704,32 +987,34 @@ impl CensusBuilder {
             let c0 = out.counts.len();
             pack_runs(&count_list, &mut out.counts);
 
-            let shared = prev
-                .iter()
-                .zip(term.iter())
-                .take_while(|(a, b)| a == b)
-                .count();
-            put_uvarint(&mut dict_raw, shared as u64);
-            put_uvarint(&mut dict_raw, (term.len() - shared) as u64);
-            dict_raw.extend_from_slice(&term[shared..]);
-            put_uvarint(&mut dict_raw, st.df);
-            put_uvarint(&mut dict_raw, (out.block_postings.len() - p0) as u64);
-            put_uvarint(&mut dict_raw, (out.counts.len() - c0) as u64);
-            prev = term;
+            let plen = (out.block_postings.len() - p0) as u64;
+            let clen = (out.counts.len() - c0) as u64;
+            dict.entry(term, st.df, plen, clen);
+            if self.cfg.splits {
+                lens.push((plen, clen));
+            }
 
-            let class = RowSetClass::of(st.df, blocks).index();
-            census.row_sets[class].bytes += st.row_set_bytes;
-            census.row_sets[class].pairs += st.row_set_pairs;
+            let class = RowSetClass::of(st.df, blocks);
+            census.row_sets[class.index()].bytes += st.row_set_bytes;
+            census.row_sets[class.index()].pairs += st.row_set_pairs;
             census.distinct_term_blocks += st.df;
             if wanted.iter().any(|w| w.as_slice() == &term[..]) {
-                answers.insert(term.to_vec(), (st.df, st.rows));
+                let scan_floor_bytes = block_list
+                    .iter()
+                    .map(|&b| self.locators[b as usize].body_len)
+                    .sum();
+                answers.insert(
+                    term.to_vec(),
+                    TermAnswer {
+                        blocks: st.df,
+                        rows: st.rows,
+                        scan_floor_bytes,
+                        class,
+                    },
+                );
             }
         }
-        if !dict_raw.is_empty() {
-            seal_dict_block(&mut dict_raw, &mut out.dictionary_blocks)?;
-        }
-        out.dictionary_index = zstd::bulk::compress(&sparse, ZSTD_LEVEL)
-            .map_err(|e| format!("zstd dictionary index: {e}"))?;
+        out.dictionary_index = dict.finish(Some(&mut out.dictionary_blocks))?;
 
         let mut loc_raw = Vec::new();
         for l in &self.locators {
@@ -778,24 +1063,224 @@ impl CensusBuilder {
             .map(|q| match q {
                 Query::Answered(a) => a.clone(),
                 Query::Single { term, token } => {
-                    let (blocks, rows) = answers.get(token.as_slice()).copied().unwrap_or((0, 0));
+                    let a = answers.get(token.as_slice());
                     QueryAnswer::Single {
                         term: term.clone(),
                         token: String::from_utf8_lossy(token).into_owned(),
-                        blocks,
-                        rows,
+                        blocks: a.map_or(0, |a| a.blocks),
+                        rows: a.map_or(0, |a| a.rows),
+                        scan_floor_bytes: a.map_or(0, |a| a.scan_floor_bytes),
+                        units: a
+                            .map(|a| TermInUnit {
+                                output: None,
+                                blocks: a.blocks,
+                                scan_floor_bytes: a.scan_floor_bytes,
+                                class: a.class,
+                            })
+                            .into_iter()
+                            .collect(),
                     }
                 }
             })
             .collect();
         self.note_peak(order_bytes + encoded_capacity(&out));
         census.peak_tracked_bytes = self.peak;
+
+        let split_start = clock();
+        if self.cfg.splits {
+            census.splits = split_layers(&order, &self.states, &lens, blocks)?;
+            census.splits.check_sums(
+                census.distinct_terms,
+                census.distinct_term_blocks,
+                &census.layers,
+            )?;
+        }
+        let split_s = clock() - split_start;
+
         census.units = vec![self.unit_figures()];
         census.objects = self.objects;
         if self.cfg.keep_encoded {
             census.encoded = Some(out);
         }
-        Ok(census)
+        Ok((census, split_s))
+    }
+}
+
+struct TermAnswer {
+    blocks: u64,
+    rows: u64,
+    scan_floor_bytes: u64,
+    class: RowSetClass,
+}
+
+/// The base layers of one unit split four ways: `order` is the unit's sorted
+/// terms, `lens` each term's postings and counts lengths in that order.
+fn split_layers(
+    order: &[(Box<[u8]>, u32)],
+    states: &[TermState],
+    lens: &[(u64, u64)],
+    blocks: u64,
+) -> Result<Splits, String> {
+    if lens.len() != order.len() {
+        return Err(format!(
+            "{} postings lengths for {} terms",
+            lens.len(),
+            order.len()
+        ));
+    }
+    let split_of = |term: &[u8], df: u64| -> [usize; 4] {
+        [
+            RowSetClass::of(df, blocks).index(),
+            PostingsForm::of(df, blocks) as usize,
+            TokenClass::of(term).index(),
+            TokenLength::of(term) as usize,
+        ]
+    };
+    let mut splits = Splits::default();
+    let mut counts = [[0usize; 4]; 4];
+    for (term, id) in order {
+        for (family, at) in split_of(term, states[*id as usize].df)
+            .into_iter()
+            .enumerate()
+        {
+            counts[family][at] += 1;
+        }
+    }
+    let mut encoders: Vec<Vec<DictEncoder>> = (0..4)
+        .map(|family| {
+            counts[family][..splits.family_mut(family).len()]
+                .iter()
+                .map(|&n| DictEncoder::new(n))
+                .collect()
+        })
+        .collect();
+    for ((term, id), &(plen, clen)) in order.iter().zip(lens) {
+        let df = states[*id as usize].df;
+        for (family, at) in split_of(term, df).into_iter().enumerate() {
+            let figures = &mut splits.family_mut(family)[at];
+            figures.terms += 1;
+            figures.pairs += df;
+            figures.postings_bytes += plen;
+            figures.counts_bytes += clen;
+            let enc = &mut encoders[family][at];
+            enc.begin(term, None)?;
+            enc.entry(term, df, plen, clen);
+        }
+    }
+    for (family, encs) in encoders.into_iter().enumerate() {
+        for (figures, enc) in splits.family_mut(family).iter_mut().zip(encs) {
+            figures.dictionary_bytes = enc.finish_len()?;
+        }
+    }
+    Ok(splits)
+}
+
+/// The dictionary layer's encoder: sorted terms front coded in blocks of
+/// [`DICT_BLOCK_TERMS`], each block zstd compressed and headed by the layer
+/// offsets of its first term's postings and counts, and a zstd compressed
+/// sparse index of each block's first term and offset. The offsets count the
+/// postings and counts of the terms given to it, in the order given.
+struct DictEncoder {
+    sparse: Vec<u8>,
+    raw: Vec<u8>,
+    blocks_len: u64,
+    terms: usize,
+    prev: Vec<u8>,
+    postings_at: u64,
+    counts_at: u64,
+}
+
+impl DictEncoder {
+    /// An encoder for a dictionary of `terms` terms.
+    fn new(terms: usize) -> Self {
+        let mut sparse = Vec::new();
+        put_uvarint(&mut sparse, terms.div_ceil(DICT_BLOCK_TERMS) as u64);
+        DictEncoder {
+            sparse,
+            raw: Vec::new(),
+            blocks_len: 0,
+            terms: 0,
+            prev: Vec::new(),
+            postings_at: 0,
+            counts_at: 0,
+        }
+    }
+
+    /// Starts a block when `term` is the first of one, sealing the one before
+    /// into `blocks` (`None`: only its length is kept). True when it started
+    /// one.
+    fn begin(&mut self, term: &[u8], blocks: Option<&mut Vec<u8>>) -> Result<bool, String> {
+        if self.terms % DICT_BLOCK_TERMS != 0 {
+            return Ok(false);
+        }
+        if self.terms > 0 {
+            self.seal(blocks)?;
+        }
+        put_uvarint(&mut self.sparse, term.len() as u64);
+        self.sparse.extend_from_slice(term);
+        put_uvarint(&mut self.sparse, self.blocks_len);
+        put_uvarint(&mut self.raw, self.postings_at);
+        put_uvarint(&mut self.raw, self.counts_at);
+        self.prev.clear();
+        Ok(true)
+    }
+
+    /// Adds `term`, held in `df` blocks, with `plen` bytes of postings and
+    /// `clen` of counts. [`Self::begin`] comes first.
+    fn entry(&mut self, term: &[u8], df: u64, plen: u64, clen: u64) {
+        let shared = self
+            .prev
+            .iter()
+            .zip(term.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        put_uvarint(&mut self.raw, shared as u64);
+        put_uvarint(&mut self.raw, (term.len() - shared) as u64);
+        self.raw.extend_from_slice(&term[shared..]);
+        put_uvarint(&mut self.raw, df);
+        put_uvarint(&mut self.raw, plen);
+        put_uvarint(&mut self.raw, clen);
+        self.prev.clear();
+        self.prev.extend_from_slice(term);
+        self.terms += 1;
+        self.postings_at += plen;
+        self.counts_at += clen;
+    }
+
+    fn seal(&mut self, blocks: Option<&mut Vec<u8>>) -> Result<(), String> {
+        let z = zstd::bulk::compress(&self.raw, ZSTD_LEVEL)
+            .map_err(|e| format!("zstd dictionary: {e}"))?;
+        let mut len_only = Vec::new();
+        let out = blocks.unwrap_or(&mut len_only);
+        let start = out.len();
+        put_uvarint(out, z.len() as u64);
+        out.extend_from_slice(&z);
+        self.blocks_len += (out.len() - start) as u64;
+        self.raw.clear();
+        Ok(())
+    }
+
+    /// Seals the last block into `blocks` and returns the compressed sparse
+    /// index.
+    fn finish(mut self, blocks: Option<&mut Vec<u8>>) -> Result<Vec<u8>, String> {
+        if !self.raw.is_empty() {
+            self.seal(blocks)?;
+        }
+        zstd::bulk::compress(&self.sparse, ZSTD_LEVEL)
+            .map_err(|e| format!("zstd dictionary index: {e}"))
+    }
+
+    /// The dictionary's encoded bytes, blocks and sparse index; 0 when it
+    /// holds no term, since a split with no term writes no dictionary.
+    fn finish_len(mut self) -> Result<u64, String> {
+        if self.terms == 0 {
+            return Ok(0);
+        }
+        if !self.raw.is_empty() {
+            self.seal(None)?;
+        }
+        let blocks_len = self.blocks_len;
+        Ok(blocks_len + self.finish(None)?.len() as u64)
     }
 }
 
@@ -806,14 +1291,6 @@ fn encoded_capacity(out: &EncodedLayers) -> u64 {
         + out.counts.capacity()
         + out.locators.capacity()
         + out.metadata.capacity()) as u64
-}
-
-fn seal_dict_block(raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), String> {
-    let z = zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(|e| format!("zstd dictionary: {e}"))?;
-    put_uvarint(out, z.len() as u64);
-    out.extend_from_slice(&z);
-    raw.clear();
-    Ok(())
 }
 
 /// Appends `values` in runs of [`PACK_RUN`]: per run one byte naming the bit
@@ -1003,6 +1480,71 @@ pub const FIGURES: &[&str] = &[
     "row_set_cpu_us_per_row",
     "distinct_terms",
     "distinct_term_blocks",
+    "split_terms.frequency.df_1",
+    "split_pairs.frequency.df_1",
+    "split_postings_bytes.frequency.df_1",
+    "split_counts_bytes.frequency.df_1",
+    "split_dictionary_bytes.frequency.df_1",
+    "split_terms.frequency.df_2_16",
+    "split_pairs.frequency.df_2_16",
+    "split_postings_bytes.frequency.df_2_16",
+    "split_counts_bytes.frequency.df_2_16",
+    "split_dictionary_bytes.frequency.df_2_16",
+    "split_terms.frequency.df_17_to_1_16",
+    "split_pairs.frequency.df_17_to_1_16",
+    "split_postings_bytes.frequency.df_17_to_1_16",
+    "split_counts_bytes.frequency.df_17_to_1_16",
+    "split_dictionary_bytes.frequency.df_17_to_1_16",
+    "split_terms.frequency.df_above_1_16",
+    "split_pairs.frequency.df_above_1_16",
+    "split_postings_bytes.frequency.df_above_1_16",
+    "split_counts_bytes.frequency.df_above_1_16",
+    "split_dictionary_bytes.frequency.df_above_1_16",
+    "split_terms.postings_form.bitset",
+    "split_pairs.postings_form.bitset",
+    "split_postings_bytes.postings_form.bitset",
+    "split_counts_bytes.postings_form.bitset",
+    "split_dictionary_bytes.postings_form.bitset",
+    "split_terms.postings_form.packed",
+    "split_pairs.postings_form.packed",
+    "split_postings_bytes.postings_form.packed",
+    "split_counts_bytes.postings_form.packed",
+    "split_dictionary_bytes.postings_form.packed",
+    "split_terms.token_class.digit",
+    "split_pairs.token_class.digit",
+    "split_postings_bytes.token_class.digit",
+    "split_counts_bytes.token_class.digit",
+    "split_dictionary_bytes.token_class.digit",
+    "split_terms.token_class.letters",
+    "split_pairs.token_class.letters",
+    "split_postings_bytes.token_class.letters",
+    "split_counts_bytes.token_class.letters",
+    "split_dictionary_bytes.token_class.letters",
+    "split_terms.token_class.non_ascii",
+    "split_pairs.token_class.non_ascii",
+    "split_postings_bytes.token_class.non_ascii",
+    "split_counts_bytes.token_class.non_ascii",
+    "split_dictionary_bytes.token_class.non_ascii",
+    "split_terms.token_length.len_1_4",
+    "split_pairs.token_length.len_1_4",
+    "split_postings_bytes.token_length.len_1_4",
+    "split_counts_bytes.token_length.len_1_4",
+    "split_dictionary_bytes.token_length.len_1_4",
+    "split_terms.token_length.len_5_8",
+    "split_pairs.token_length.len_5_8",
+    "split_postings_bytes.token_length.len_5_8",
+    "split_counts_bytes.token_length.len_5_8",
+    "split_dictionary_bytes.token_length.len_5_8",
+    "split_terms.token_length.len_9_16",
+    "split_pairs.token_length.len_9_16",
+    "split_postings_bytes.token_length.len_9_16",
+    "split_counts_bytes.token_length.len_9_16",
+    "split_dictionary_bytes.token_length.len_9_16",
+    "split_terms.token_length.len_17_plus",
+    "split_pairs.token_length.len_17_plus",
+    "split_postings_bytes.token_length.len_17_plus",
+    "split_counts_bytes.token_length.len_17_plus",
+    "split_dictionary_bytes.token_length.len_17_plus",
     "peak_tracked_bytes",
     "decode_cpu_s_median",
     "tokenize_cpu_s_median",
@@ -1095,6 +1637,13 @@ pub fn figures(
         "distinct_term_blocks".into(),
         Some(census.distinct_term_blocks as f64),
     );
+    for (family, splits) in census.splits.families() {
+        for (split, f) in splits {
+            for (metric, v) in f.named() {
+                put(format!("split_{metric}.{family}.{split}"), Some(v as f64));
+            }
+        }
+    }
     put(
         "peak_tracked_bytes".into(),
         Some(census.peak_tracked_bytes as f64),
@@ -1276,6 +1825,7 @@ mod tests {
             tokenize: false,
             row_sets: true,
             keep_encoded: true,
+            splits: true,
             query_terms: query_terms.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -1335,6 +1885,29 @@ mod tests {
             indexing(&["disk", "ERROR", "  ", "ok ok", "İstanbul", "absent"]),
         )
         .unwrap()
+    }
+
+    /// The stored length of each fixture block's body pages, read from each
+    /// object's PAGE_DIR, blocks numbered across both objects.
+    fn fixture_body_lens() -> Vec<u64> {
+        let mut out = Vec::new();
+        for bytes in fixture_objects().unwrap() {
+            let reader = RlogReader::new(&bytes, &RlogConfig::default()).unwrap();
+            let scan = reader
+                .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+                .unwrap();
+            for b in 0..scan.page_dir().block_count() {
+                let pages = scan.page_dir().block_pages(b as u32).unwrap();
+                out.push(
+                    pages
+                        .iter()
+                        .filter(|p| p.desc.column_id == COL_BODY)
+                        .map(|p| p.desc.len)
+                        .sum(),
+                );
+            }
+        }
+        out
     }
 
     #[test]
@@ -1460,37 +2033,42 @@ mod tests {
     #[test]
     fn query_terms_are_answered_and_empty_ones_never_counted() {
         let c = fixture_census();
+        // Each block's stored body length, from PAGE_DIR, in block order.
+        let body = fixture_body_lens();
+        let answer = |term: &str, token: &str, rows: u64, held: &[usize]| {
+            let floor: u64 = held.iter().map(|&b| body[b]).sum();
+            QueryAnswer::Single {
+                term: term.into(),
+                token: token.into(),
+                blocks: held.len() as u64,
+                rows,
+                scan_floor_bytes: floor,
+                units: vec![TermInUnit {
+                    output: None,
+                    blocks: held.len() as u64,
+                    scan_floor_bytes: floor,
+                    class: RowSetClass::Df2To16,
+                }],
+            }
+        };
         assert_eq!(
             c.queries,
             vec![
-                QueryAnswer::Single {
-                    term: "disk".into(),
-                    token: "disk".into(),
-                    blocks: 3,
-                    rows: 3
-                },
-                QueryAnswer::Single {
-                    term: "ERROR".into(),
-                    token: "error".into(),
-                    blocks: 2,
-                    rows: 3
-                },
+                answer("disk", "disk", 3, &[0, 1, 2]),
+                answer("ERROR", "error", 3, &[0, 1]),
                 QueryAnswer::TokenizesToNothing { term: "  ".into() },
                 QueryAnswer::NotSingleToken {
                     term: "ok ok".into(),
                     tokens: vec!["ok".into(), "ok".into()]
                 },
-                QueryAnswer::Single {
-                    term: "İstanbul".into(),
-                    token: "istanbul".into(),
-                    blocks: 2,
-                    rows: 2
-                },
+                answer("İstanbul", "istanbul", 2, &[1, 2]),
                 QueryAnswer::Single {
                     term: "absent".into(),
                     token: "absent".into(),
                     blocks: 0,
-                    rows: 0
+                    rows: 0,
+                    scan_floor_bytes: 0,
+                    units: Vec::new(),
                 },
             ]
         );
@@ -1740,6 +2318,302 @@ mod tests {
         let l = grouped.largest_unit().unwrap();
         assert_eq!((l.output, l.objects, l.rows), (Some(S1), 1, 30));
         assert_eq!(grouped.units.len(), 3);
+    }
+
+    /// #5116: each group's peak is its own builder's, reset per group, so a
+    /// small group built after a large one reports its own smaller peak.
+    #[test]
+    fn a_group_reports_its_own_peak_not_the_peak_before_it() {
+        let (_, y) = two_hours();
+        let bodies: Vec<String> = (0..30).map(|i| format!("big{i} tail{}", i % 7)).collect();
+        let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let big = rlog_object(&refs, 20_000, 3).unwrap();
+        let grouped =
+            census_outputs(&[(H0, "big", &big[..]), (H1, "y", &y[..])], indexing(&[])).unwrap();
+        let alone = |o: &[u8]| {
+            census(&[("o", o)], indexing(&[]))
+                .unwrap()
+                .peak_tracked_bytes
+        };
+        let peaks: Vec<(Option<OutputKey>, u64)> = grouped
+            .units
+            .iter()
+            .map(|u| (u.output, u.peak_tracked_bytes))
+            .collect();
+        assert_eq!(peaks, [(Some(H0), alone(&big)), (Some(H1), alone(&y))]);
+        assert!(peaks[1].1 < peaks[0].1, "{peaks:?}");
+        assert_eq!(grouped.peak_tracked_bytes, peaks[0].1);
+        assert_eq!(grouped.largest_unit().unwrap().output, Some(H0));
+    }
+
+    /// One unit of 300 blocks, one row each plus a second `disk` row in block
+    /// 0. Block `b`'s body page is at `b * 1000`, `100 + b` bytes long.
+    ///
+    /// | term | blocks | frequency | postings | token class | length |
+    /// |---|---|---|---|---|---|
+    /// | a1 | 0 | df_1 | packed | digit | 1-4 |
+    /// | authenticationfailure | 299 | df_1 | packed | letters | 17+ |
+    /// | café | 5, 9 | df_2_16 | packed | non_ascii | 5-8 |
+    /// | connection | 0, 15, .., 270 (19) | df_above_1_16 | bitset | letters | 9-16 |
+    /// | disk | all 300 | df_above_1_16 | bitset | letters | 1-4 |
+    /// | timeout | 0, 10, .., 160 (17) | df_17_to_1_16 | packed | letters | 5-8 |
+    fn class_fixture(cfg: CensusConfig) -> Census {
+        let mut b = CensusBuilder::new(cfg);
+        let o = b.begin_object("k", b"object").unwrap();
+        for blk in 0..300u64 {
+            let mut toks = vec!["disk"];
+            if blk == 0 {
+                toks.push("a1");
+            }
+            if blk == 5 || blk == 9 {
+                toks.push("café");
+            }
+            if blk % 10 == 0 && blk <= 160 {
+                toks.push("timeout");
+            }
+            if blk % 15 == 0 && blk <= 270 {
+                toks.push("connection");
+            }
+            if blk == 299 {
+                toks.push("authenticationfailure");
+            }
+            let row = toks.join(" ");
+            let mut rows = vec![row.as_bytes()];
+            if blk == 0 {
+                rows.push(b"disk");
+            }
+            b.add_block(o, (blk * 1000, 100 + blk), rows.into_iter().map(Some))
+                .unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    fn split(terms: u64, pairs: u64, postings: u64, counts: u64, dict: u64) -> SplitFigures {
+        SplitFigures {
+            terms,
+            pairs,
+            postings_bytes: postings,
+            counts_bytes: counts,
+            dictionary_bytes: dict,
+        }
+    }
+
+    /// Every family's terms, pairs, postings and counts sum to the base.
+    fn assert_splits_sum(c: &Census) {
+        c.splits
+            .check_sums(c.distinct_terms, c.distinct_term_blocks, &c.layers)
+            .unwrap();
+        for (family, splits) in c.splits.families() {
+            let sum = |f: fn(&SplitFigures) -> u64| splits.iter().map(|(_, s)| f(s)).sum::<u64>();
+            assert_eq!(sum(|s| s.terms), c.distinct_terms, "{family}");
+            assert_eq!(sum(|s| s.pairs), c.distinct_term_blocks, "{family}");
+            assert_eq!(
+                sum(|s| s.postings_bytes),
+                c.layers.block_postings,
+                "{family}"
+            );
+            assert_eq!(sum(|s| s.counts_bytes), c.layers.counts, "{family}");
+        }
+    }
+
+    #[test]
+    fn splits_by_frequency_and_token_class_on_the_class_fixture() {
+        let c = class_fixture(indexing(&["Timeout", "connection"]));
+        assert_eq!(
+            (c.blocks, c.distinct_terms, c.distinct_term_blocks),
+            (300, 6, 340)
+        );
+        // Postings: a1 1 (width byte, value 0 at width 0), authenticationfailure
+        // 3 (299 at width 9), café 2 (5, 3 at width 3), connection 38 and disk
+        // 38 (300-block bitsets), timeout 10 (0 then sixteen 9s at width 4).
+        assert_eq!(c.layers.block_postings, 1 + 3 + 2 + 38 + 38 + 10);
+        // Counts: one width byte per run of 128; disk's first run holds the
+        // 1 of block 0 at width 1 (1 + 16 bytes), then two zero runs.
+        assert_eq!(c.layers.counts, 1 + 1 + 1 + 1 + 19 + 1);
+        assert_splits_sum(&c);
+        let s = &c.splits;
+        // The dictionary bytes are each split's own front-coded, zstd level 3
+        // dictionary, as zstd encodes it; they do not sum to the base's.
+        assert_eq!(
+            s.frequency,
+            [
+                split(2, 2, 1 + 3, 2, 58),
+                split(1, 2, 2, 1, 39),
+                split(1, 17, 10, 1, 43),
+                split(2, 319, 76, 20, 59),
+            ]
+        );
+        // 300 blocks are past 272: here the postings form follows the class.
+        assert_eq!(
+            s.postings_form,
+            [split(2, 319, 76, 20, 59), split(4, 21, 16, 4, 80)]
+        );
+        assert_eq!(
+            s.token_class,
+            [
+                split(1, 1, 1, 1, 33),
+                split(4, 337, 89, 22, 108),
+                split(1, 2, 2, 1, 39),
+            ]
+        );
+        assert_eq!(
+            s.token_length,
+            [
+                split(2, 301, 39, 20, 43),
+                split(2, 19, 12, 2, 51),
+                split(1, 19, 38, 1, 49),
+                split(1, 1, 3, 1, 71),
+            ]
+        );
+
+        // The scan floor: timeout's 17 blocks, each 100 + b bytes of body.
+        let timeout_floor: u64 = (0..=160).step_by(10).map(|b| 100 + b).sum();
+        assert_eq!(timeout_floor, 3060);
+        let connection_floor: u64 = (0..=270).step_by(15).map(|b| 100 + b).sum();
+        assert_eq!(connection_floor, 4465);
+        let floors: Vec<(u64, u64, Vec<TermInUnit>)> = c
+            .queries
+            .iter()
+            .map(|q| match q {
+                QueryAnswer::Single {
+                    blocks,
+                    scan_floor_bytes,
+                    units,
+                    ..
+                } => (*blocks, *scan_floor_bytes, units.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            floors,
+            [
+                (
+                    17,
+                    3060,
+                    vec![TermInUnit {
+                        output: None,
+                        blocks: 17,
+                        scan_floor_bytes: 3060,
+                        class: RowSetClass::Df17To1_16,
+                    }]
+                ),
+                (
+                    19,
+                    4465,
+                    vec![TermInUnit {
+                        output: None,
+                        blocks: 19,
+                        scan_floor_bytes: 4465,
+                        class: RowSetClass::DfAbove1_16,
+                    }]
+                ),
+            ]
+        );
+    }
+
+    /// In 200 blocks a term in 13 or more blocks takes a bitset (13 * 16 >
+    /// 200), so a term in 13 to 16 blocks is df_2_16 by class and a bitset by
+    /// postings form: `rare`, in 14.
+    #[test]
+    fn under_272_blocks_the_postings_form_and_the_class_differ() {
+        let mut b = CensusBuilder::new(indexing(&[]));
+        let o = b.begin_object("k", b"o").unwrap();
+        for blk in 0..200u64 {
+            let mut toks = vec!["all"];
+            if blk % 15 == 0 {
+                toks.push("rare");
+            }
+            if blk == 3 || blk == 7 {
+                toks.push("few");
+            }
+            let row = toks.join(" ");
+            b.add_block(o, (0, 0), [Some(row.as_bytes())]).unwrap();
+        }
+        let c = b.finish().unwrap();
+        assert_splits_sum(&c);
+        // all: a 25-byte bitset, counts in runs of 128 and 72 at width 0.
+        // rare (0, 15, .., 195; 14 blocks): a 25-byte bitset, one count run.
+        // few: 3 then 7 - 3 - 1 = 3 at width 2, 1 + 1 bytes.
+        assert_eq!(c.layers.block_postings, 25 + 25 + 2);
+        let s = &c.splits;
+        assert_eq!(s.frequency[RowSetClass::Df2To16.index()].terms, 2);
+        assert_eq!(
+            s.frequency
+                .map(|f| (f.terms, f.pairs, f.postings_bytes, f.counts_bytes)),
+            [(0, 0, 0, 0), (2, 16, 27, 2), (0, 0, 0, 0), (1, 200, 25, 2)]
+        );
+        assert_eq!(
+            s.postings_form
+                .map(|f| (f.terms, f.pairs, f.postings_bytes, f.counts_bytes)),
+            [(2, 214, 50, 3), (1, 2, 2, 1)]
+        );
+    }
+
+    #[test]
+    fn splits_leave_the_base_layers_and_the_peak_byte_identical() {
+        let with = class_fixture(indexing(&["disk"]));
+        let without = class_fixture(CensusConfig {
+            splits: false,
+            ..indexing(&["disk"])
+        });
+        assert_eq!(without.splits, Splits::default());
+        assert_ne!(with.splits, Splits::default());
+        assert_eq!(with.layers, without.layers);
+        assert_eq!(with.encoded, without.encoded);
+        assert_eq!(with.queries, without.queries);
+        assert_eq!(with.peak_tracked_bytes, without.peak_tracked_bytes);
+        assert_eq!(with.row_sets, without.row_sets);
+
+        // A split that holds every term encodes the base dictionary itself.
+        let f = fixture_census();
+        assert_splits_sum(&f);
+        assert_eq!(
+            f.splits.postings_form[0],
+            split(6, 13, 6, 7, DICTIONARY_BYTES)
+        );
+        assert_eq!(f.splits.token_class[1].dictionary_bytes, DICTIONARY_BYTES);
+        // A split with no term writes no dictionary.
+        assert_eq!(f.splits.postings_form[1], SplitFigures::default());
+    }
+
+    #[test]
+    fn a_split_family_that_misses_the_base_is_refused() {
+        let c = class_fixture(indexing(&[]));
+        let mut off = c.splits;
+        off.token_length[0].postings_bytes += 1;
+        let err = off
+            .check_sums(c.distinct_terms, c.distinct_term_blocks, &c.layers)
+            .unwrap_err();
+        assert!(err.starts_with("token_length splits sum"), "{err}");
+    }
+
+    #[test]
+    fn token_class_and_length_are_functions_of_the_bytes() {
+        let cases: &[(&str, TokenClass, TokenLength)] = &[
+            ("a", TokenClass::Letters, TokenLength::Len1To4),
+            ("disk", TokenClass::Letters, TokenLength::Len1To4),
+            ("error", TokenClass::Letters, TokenLength::Len5To8),
+            ("404", TokenClass::Digit, TokenLength::Len1To4),
+            ("err42abc", TokenClass::Digit, TokenLength::Len5To8),
+            ("é1", TokenClass::Digit, TokenLength::Len1To4),
+            ("café", TokenClass::NonAscii, TokenLength::Len5To8),
+            ("١٢٣", TokenClass::NonAscii, TokenLength::Len5To8),
+            ("connection", TokenClass::Letters, TokenLength::Len9To16),
+            (
+                "abcdefghijklmnop",
+                TokenClass::Letters,
+                TokenLength::Len9To16,
+            ),
+            (
+                "abcdefghijklmnopq",
+                TokenClass::Letters,
+                TokenLength::Len17Plus,
+            ),
+        ];
+        for (tok, class, len) in cases {
+            assert_eq!(TokenClass::of(tok.as_bytes()), *class, "{tok}");
+            assert_eq!(TokenLength::of(tok.as_bytes()), *len, "{tok}");
+        }
     }
 
     #[test]
