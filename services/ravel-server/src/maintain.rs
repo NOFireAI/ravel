@@ -117,7 +117,9 @@ use ravel_maintain::{
     sweep_unreferenced_catalog_objects, write_memo_snapshot,
 };
 use ravel_object_store::{ObjectStoreBackend, PutOptions, StoreError};
-use ravel_proto::commit::v1::{ErasureCompletion, ErasureDeferralCause, ErasureRequest};
+use ravel_proto::commit::v1::{
+    ErasureBucketDrop, ErasureCompletion, ErasureDeferralCause, ErasureRequest, RewriteRecord,
+};
 use ravel_types::{Signal, TenantHash};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -4377,6 +4379,20 @@ struct ErasureRewritePass {
     /// equals the union of the values of `blocked_by_head`, and is kept as
     /// the pass-level set the tick sends.
     refold_hours: std::collections::BTreeSet<u32>,
+    /// The rewrite records heading each gathered bucket's chains, for every
+    /// bucket whose gather determined them and found at least one, in shard
+    /// then hour order. [`erasure_bucket_drops`] reads a completing request's
+    /// `bucket_drops` from these.
+    rewrite_heads: Vec<BucketRewriteHeads>,
+}
+
+/// The keys of the rewrite records heading one bucket's chains
+/// ([`ravel_maintain::erasure_rewrite::GatheredErasureCompletion::heads`]).
+#[derive(Debug, PartialEq, Eq)]
+struct BucketRewriteHeads {
+    shard: u32,
+    ingest_hour_bucket: u32,
+    heads: Vec<String>,
 }
 
 impl ErasureRewritePass {
@@ -4671,6 +4687,15 @@ async fn erasure_rewrite_pass(
             .collect();
         sights.retain_gathered(&heads);
     }
+    pass.rewrite_heads = gathered
+        .iter()
+        .filter(|found| found.heads_determined() && !found.heads().is_empty())
+        .map(|found| BucketRewriteHeads {
+            shard: found.bucket().shard,
+            ingest_hour_bucket: found.bucket().ingest_hour_bucket,
+            heads: found.heads().to_vec(),
+        })
+        .collect();
     pass
 }
 
@@ -4720,19 +4745,18 @@ fn tally_claim(pass: &mut ErasureRewritePass, claim: Option<ravel_maintain::Clai
 /// identifier, which is the entire reason `.dreq` and `.done` are separate
 /// objects.
 ///
-/// `bucket_drops` is left empty: the authoritative per-bucket dropped counts
-/// are durable in each bucket's own `RewriteRecord.drops`, and
-/// `ErasureRewriteOutcome` does not surface them to a driver (the live-record
-/// resolution that would read them back is private to ravel-maintain).
-/// Fabricating zeroes here would put wrong counts in a permanent audit record,
-/// so the field stays empty until ravel-maintain returns real ones; flagged as
-/// a follow-up.
+/// `bucket_drops` is the list [`erasure_bucket_drops`] read for the request:
+/// one entry per bucket with a rewrite record naming the request in its
+/// `drops`, including a bucket where it named it with `dropped_count` 0. A
+/// bucket with no such record is not listed. An empty list is still a valid
+/// completion, and a reader treats it as naming no bucket.
 async fn write_erasure_completion(
     store: &dyn ObjectStoreBackend,
     now_ns: i64,
     tenant: &TenantHash,
     signal: Signal,
     request: &ErasureRequest,
+    bucket_drops: Vec<ErasureBucketDrop>,
 ) -> Result<bool, MaintainError> {
     let completion = ErasureCompletion {
         format_version: ravel_commit::erasure::FORMAT_VERSION,
@@ -4740,7 +4764,7 @@ async fn write_erasure_completion(
         signal: ravel_commit::signal::to_proto(signal) as i32,
         request_id: request.request_id.clone(),
         predicate_hash: erasure_predicate_hash(request).to_vec(),
-        bucket_drops: Vec::new(),
+        bucket_drops,
         requested_unix_ns: request.created_unix_ns,
         // A completion can never precede its own request in the durable
         // record (the codec rejects that pair outright), so a backwards or
@@ -4758,6 +4782,94 @@ async fn write_erasure_completion(
         Ok(_) => Ok(true),
         Err(StoreError::AlreadyExists) => Ok(false),
         Err(err) => Err(err.into()),
+    }
+}
+
+/// The `bucket_drops` of `request_id`'s completion: one [`ErasureBucketDrop`]
+/// for each bucket in `heads` where a rewrite record on a chain below one of
+/// its heads names the request in its `drops`, in shard then hour order.
+///
+/// `dropped_count` is the sum of the request's `drops` entries over every
+/// such record in the bucket. A later rewrite of a bucket names a request an
+/// earlier generation already applied with `dropped_count` 0 (ADR-0064
+/// section 4, the sibling case), so the head alone would undercount. A record
+/// naming the request with 0 still lists the bucket, as `RewriteRecord.drops`
+/// records a request that matched nothing as applied. A bucket the request's
+/// window did not reach has no record naming it and is not listed, nor is a
+/// bucket whose heads the gather did not determine (a retention tombstone, a
+/// legal hold, a refused chain walk, a bucket not yet judgeable).
+///
+/// From each head the walk follows `superseded_record_key` while it names a
+/// rewrite record, so it stops at a compaction record or raw L0 inputs. It
+/// issues one GET per rewrite record not already in `cache` and no LIST. A
+/// head that is missing or unreadable is an error, so the caller writes no
+/// completion this tick; a superseded generation already swept ends its
+/// chain.
+async fn erasure_bucket_drops(
+    store: &dyn ObjectStoreBackend,
+    signal: Signal,
+    heads: &[BucketRewriteHeads],
+    request_id: &str,
+    cache: &mut std::collections::HashMap<String, RewriteRecord>,
+) -> Result<Vec<ErasureBucketDrop>, MaintainError> {
+    let wanted = canonical_erasure_request_id(request_id);
+    let mut out = Vec::new();
+    for bucket in heads {
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut named = false;
+        let mut dropped: u64 = 0;
+        for head in &bucket.heads {
+            let mut key = head.clone();
+            let mut is_head = true;
+            while visited.insert(key.clone()) {
+                if !cache.contains_key(&key) {
+                    let body = match store.get(&key, ravel_object_store::GetRange::Full).await {
+                        Ok(got) => got.data,
+                        Err(StoreError::NotFound) if !is_head => break,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let record = ravel_commit::erasure::decode_rewrite(&body)?;
+                    cache.insert(key.clone(), record);
+                }
+                let Some(record) = cache.get(&key) else {
+                    break;
+                };
+                for drop in &record.drops {
+                    if canonical_erasure_request_id(&drop.request_id) == wanted {
+                        named = true;
+                        dropped = dropped.checked_add(drop.dropped_count).ok_or_else(|| {
+                            MaintainError::Invariant(format!(
+                                "dropped_count sum for request {request_id} overflows u64 in {key}"
+                            ))
+                        })?;
+                    }
+                }
+                let next = &record.superseded_record_key;
+                if next.is_empty() || keys::parse_rewrite_record_key(next).is_err() {
+                    break;
+                }
+                key = next.clone();
+                is_head = false;
+            }
+        }
+        if named {
+            out.push(ErasureBucketDrop {
+                signal: ravel_commit::signal::to_proto(signal) as i32,
+                shard: bucket.shard,
+                ingest_hour_bucket: bucket.ingest_hour_bucket,
+                dropped_count: dropped,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A request id in one spelling for comparison: the hyphenated lowercase form
+/// when it parses as a UUID, else as written.
+fn canonical_erasure_request_id(id: &str) -> String {
+    match Uuid::parse_str(id) {
+        Ok(uuid) => uuid.hyphenated().to_string(),
+        Err(_) => id.to_string(),
     }
 }
 
@@ -5061,6 +5173,7 @@ pub(crate) async fn run_erasure_pass(
                 } else {
                     std::collections::HashMap::new()
                 };
+                let mut rewrite_cache = std::collections::HashMap::new();
                 for entry in completing {
                     let _verdict = served_now.get(&entry.request.request_id).copied().flatten();
                     ravel_invariant::inv_always_if_known!(
@@ -5080,12 +5193,36 @@ pub(crate) async fn run_erasure_pass(
                             ("tenant", tenant.to_hex()),
                         ])
                     );
+                    let bucket_drops = match erasure_bucket_drops(
+                        store,
+                        signal,
+                        &pass.rewrite_heads,
+                        &entry.request.request_id,
+                        &mut rewrite_cache,
+                    )
+                    .await
+                    {
+                        Ok(drops) => drops,
+                        Err(err) => {
+                            tracing::warn!(
+                                tenant = %tenant.to_hex(),
+                                signal = ?signal,
+                                request_id = %entry.request.request_id,
+                                error = %err,
+                                "maintenance: erasure completion could not read the rewrite \
+                                 records naming the request; no .done written, the request \
+                                 stays pending and is retried next tick"
+                            );
+                            continue;
+                        }
+                    };
                     match write_erasure_completion(
                         store,
                         clock.now_ns(),
                         tenant,
                         signal,
                         &entry.request,
+                        bucket_drops,
                     )
                     .await
                     {
@@ -10215,9 +10352,16 @@ mod tests {
         .await;
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(
-            write_erasure_completion(store.as_ref(), t1, &tenant, Signal::Metrics, &r1)
-                .await
-                .expect("put R1's .done"),
+            write_erasure_completion(
+                store.as_ref(),
+                t1,
+                &tenant,
+                Signal::Metrics,
+                &r1,
+                Vec::new()
+            )
+            .await
+            .expect("put R1's .done"),
             "the t1 tick wrote no .done of its own"
         );
 
@@ -10251,9 +10395,16 @@ mod tests {
             "R2's record supersedes R1's"
         );
         assert!(
-            write_erasure_completion(store.as_ref(), t2, &tenant, Signal::Metrics, &r2)
-                .await
-                .expect("put R2's .done")
+            write_erasure_completion(
+                store.as_ref(),
+                t2,
+                &tenant,
+                Signal::Metrics,
+                &r2,
+                Vec::new()
+            )
+            .await
+            .expect("put R2's .done")
         );
 
         let r3 = submit_windowed_request(
