@@ -1723,6 +1723,7 @@ impl LogSegmentFetcher {
                             "GetLimiter semaphore closed unexpectedly".to_string(),
                         ))
                     })?;
+                    accounting.record_s3_request(AccountedOp::Get);
                     self.store
                         .get(key, GetRange::Range(start, end))
                         .in_get_phase(phase.into())
@@ -1730,7 +1731,6 @@ impl LogSegmentFetcher {
                         .map_err(store_error)?
                 };
                 let len = got.data.len() as u64;
-                accounting.record_s3_request(AccountedOp::Get);
                 accounting.add_s3_bytes(AccountedOp::Get, len);
                 self.wire_bytes.record(phase, len);
                 note_get(
@@ -2219,6 +2219,7 @@ impl LogSegmentFetcher {
                                 "GetLimiter semaphore closed unexpectedly".to_string(),
                             ),
                         })?;
+                accounting.record_s3_request(AccountedOp::Get);
                 self.store
                     .get(key, GetRange::Full)
                     .in_get_phase(ReadPhases::SCAN.blocks.into())
@@ -2232,7 +2233,6 @@ impl LogSegmentFetcher {
             .await?;
             let total_size = got.total_size;
             let bytes = attach_reservation(got.data, reservation);
-            accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, bytes.len() as u64);
             // #913: a data read, so the whole object's wire bytes are the
             // scan phase's (`ReadPhases::SCAN.blocks`).
@@ -4226,6 +4226,7 @@ impl LogSegmentFetcher {
                                 "GetLimiter semaphore closed unexpectedly".to_string(),
                             ),
                         })?;
+                accounting.record_s3_request(AccountedOp::Get);
                 self.store
                     .get(key, GetRange::Full)
                     .in_get_phase(phase.into())
@@ -4237,7 +4238,6 @@ impl LogSegmentFetcher {
             }
             .instrument(fetch_span.clone())
             .await?;
-            accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
             note_get(
@@ -4267,12 +4267,12 @@ impl LogSegmentFetcher {
                             "GetLimiter semaphore closed unexpectedly".to_string(),
                         )
                     })?;
+                    accounting.record_s3_request(AccountedOp::Get);
                     let got = self
                         .store
                         .get(key, GetRange::Full)
                         .in_get_phase(phase.into())
                         .await?;
-                    accounting.record_s3_request(AccountedOp::Get);
                     accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                     self.wire_bytes.record(phase, got.data.len() as u64);
                     note_get(
@@ -6954,6 +6954,7 @@ impl BlockRangeFetcher {
                     "GetLimiter semaphore closed unexpectedly".to_string(),
                 ),
             })?;
+        accounting.record_s3_request(AccountedOp::Get);
         let got = self
             .store
             .get(key, range)
@@ -6963,7 +6964,6 @@ impl BlockRangeFetcher {
                 key: key.to_string(),
                 source,
             })?;
-        accounting.record_s3_request(AccountedOp::Get);
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         self.wire_bytes.record(phase, got.data.len() as u64);
         note_get(
@@ -19440,6 +19440,62 @@ mod version_refusal_tests {
         out
     }
 
+    /// Issue #5129: the hash re-read's GET failing is one request and zero
+    /// bytes on the refusing read's handle. Unfaulted, a ranged plan's suffix
+    /// probe and its one-chunk re-read are two GETs, of `PROBE` bytes and the
+    /// object's size; failing the re-read leaves two requests and the probe's
+    /// bytes.
+    ///
+    /// Fails against Ok-only charging (one request) and against charging the
+    /// re-read's requested range on failure (the object's size appears).
+    #[tokio::test]
+    async fn a_failed_hash_reread_is_one_request_and_no_bytes() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        let (store, seg, _) = stamped(true).await;
+        let size = seg.object_size;
+        let q = LogQuery::new(0, 10);
+        let gets = |acc: &QueryAccounting| {
+            let snap = acc.snapshot();
+            (
+                snap.s3_requests(AccountedOp::Get),
+                snap.s3_bytes(AccountedOp::Get),
+            )
+        };
+
+        let reference = QueryAccounting::new();
+        let err = ranged(Arc::clone(&store))
+            .plan_segment(&seg, TENANT, &q, &reference)
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(gets(&reference), (2, PROBE + size));
+
+        let plan = FaultPlan::default().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(KEY)
+                .with_occurrence(Occurrence::Nth(2)),
+        );
+        let fault = Arc::new(FaultStore::new(store, plan));
+        let failed = QueryAccounting::new();
+        let err = LogSegmentFetcher::new(fault.clone())
+            .with_block_range_threshold(0)
+            .with_projection_break_even_bytes(Some(0))
+            .with_suffix_len(PROBE)
+            .plan_segment(&seg, TENANT, &q, &failed)
+            .await
+            .err()
+            .expect("the re-read fails");
+        assert!(matches!(err, LogFetchError::Store { .. }), "{err:?}");
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&failed), (2, PROBE));
+    }
+
     /// The footer probe the ranged cost tests read first: wide enough to hold
     /// the trailer, narrower than the object, so the open is a ranged one.
     const PROBE: u64 = 64;
@@ -21166,5 +21222,380 @@ mod refetch_whole_object_tests {
         assert_eq!(snap.scan.s3_requests(AccountedOp::Get), 1);
         assert_eq!(snap.scan.cache_hits, 3, "the cache served the re-reads");
         assert_eq!(snap.refetch, crate::RefetchCounts::default());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod failed_get_accounting_tests {
+    //! Issue #5129: an RLOG GET that fails is charged one request and no bytes
+    //! on the handle of the phase that issued it, and records nothing in the
+    //! statement's re-fetch tracker. One test per GET site class: the
+    //! whole-object read (uncached and through the read cache), the
+    //! untenanted whole-object fetch, the ranged footer probe, the ranged
+    //! BLOCKS read, the key-index leaf range and the version re-read.
+
+    use super::plan_block_stats_tests::RangeRecordingStore;
+    use super::*;
+    use ravel_catalog::SegmentLevel;
+    use ravel_logseg::writer::ObjectIdentity;
+    use ravel_logseg::{RlogWriter, stream_attrs_bytes};
+    use ravel_object_store::PutOptions;
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_types::logstream::log_stream_id;
+    use uuid::Uuid;
+
+    use crate::PhaseAccountingSnapshot;
+
+    const TENANT: TenantHash = TenantHash([6u8; 16]);
+    const KEY: &str = "t/failed.rlog";
+
+    fn object() -> Vec<u8> {
+        let identity = ObjectIdentity {
+            tenant_hash: TENANT.0,
+            shard: 0,
+            writer_id: [3u8; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+        };
+        let resource = vec![("service.name".to_string(), AttrValue::Str("svc".into()))];
+        let mut w = RlogWriter::new(RlogConfig::default(), identity);
+        w.push(LogRecord {
+            stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
+            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            ts_ns: 0,
+            observed_ts_ns: 0,
+            severity_num: 9,
+            severity_text: "INFO".into(),
+            body: "hello world".into(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        })
+        .expect("push");
+        w.finish().expect("finish")
+    }
+
+    fn seg_ref(size: u64) -> SegmentRef {
+        SegmentRef {
+            data_object_key: KEY.to_string(),
+            object_size: size,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+            ingest_hour_bucket: 0,
+            sample_count: 1,
+            series_count: 0,
+            shard: 0,
+            content_hash: [8u8; 32],
+            writer_id: Uuid::from_u128(3),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: u32::from(footer::VERSION),
+            declared_column_stats: Default::default(),
+        }
+    }
+
+    async fn memory_with(bytes: &[u8]) -> Arc<MemoryStore> {
+        let store = Arc::new(MemoryStore::new());
+        store
+            .put(KEY, Bytes::copy_from_slice(bytes), PutOptions::default())
+            .await
+            .expect("put");
+        store
+    }
+
+    /// A store whose `nth` GET of [`KEY`] fails permanently.
+    async fn failing_nth(bytes: &[u8], nth: u64) -> Arc<FaultStore<Arc<MemoryStore>>> {
+        let plan = FaultPlan::default().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(KEY)
+                .with_occurrence(Occurrence::Nth(nth)),
+        );
+        Arc::new(FaultStore::new(memory_with(bytes).await, plan))
+    }
+
+    fn gets(snap: &QueryAccountingSnapshot) -> (u64, u64) {
+        (
+            snap.s3_requests(AccountedOp::Get),
+            snap.s3_bytes(AccountedOp::Get),
+        )
+    }
+
+    /// The ranged open the BLOCKS and footer tests drive: every read is a
+    /// range, the suffix probe holds the whole footer, and no coverage
+    /// promotion turns the BLOCKS read into a whole-object one.
+    fn ranged(store: Arc<dyn ObjectStoreBackend>, obj: &[u8]) -> LogSegmentFetcher {
+        let trailer = &obj[obj.len() - footer::TRAILER_LEN..];
+        let footer_len = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        LogSegmentFetcher::new(Arc::clone(&store))
+            .with_block_range_threshold(0)
+            .with_block_range(
+                BlockRangeFetcher::new(store)
+                    .with_suffix_len(u64::from(footer_len) + footer::TRAILER_LEN as u64)
+                    .with_whole_object_threshold(0)
+                    .with_coverage_threshold(2.0),
+            )
+    }
+
+    /// Opens a ranged scan of [`KEY`] on the statement's scan handle and
+    /// decodes every block.
+    async fn ranged_scan(
+        f: &LogSegmentFetcher,
+        seg: &SegmentRef,
+        statement: &PhaseAccounting,
+    ) -> Result<(), LogFetchError> {
+        let mut scan = f
+            .scan_accounted_with_tenant(
+                seg,
+                TENANT,
+                &LogQuery::new(i64::MIN, i64::MAX),
+                &ColumnSelection::all(),
+                statement.scan(),
+            )
+            .await?
+            .expect("relevant");
+        while scan.next_block()?.is_some() {}
+        Ok(())
+    }
+
+    async fn whole_scan(
+        f: &LogSegmentFetcher,
+        seg: &SegmentRef,
+        statement: &PhaseAccounting,
+    ) -> Result<(), LogFetchError> {
+        f.scan_whole_accounted_with_tenant(
+            seg,
+            TENANT,
+            &LogQuery::new(i64::MIN, i64::MAX),
+            &ColumnSelection::all(),
+            statement.scan(),
+        )
+        .await?
+        .expect("relevant");
+        Ok(())
+    }
+
+    fn range_len(range: &GetRange, size: u64) -> u64 {
+        match *range {
+            GetRange::Full => size,
+            GetRange::Range(start, end) => end - start,
+            GetRange::Suffix(n) => n.min(size),
+        }
+    }
+
+    /// Whole-object read, with and without the read cache: the first scan's
+    /// GET fails and is charged one request and zero bytes to the scan handle;
+    /// the second scan's GET returns the object. The tracker sees only the
+    /// second, so it records no re-fetch.
+    ///
+    /// Fails against charging on the Ok path only (the first scan reads 0
+    /// requests), against charging the requested length on failure (the first
+    /// scan reads `size` bytes), and against noting the failed range in the
+    /// tracker (the second scan reads as a `size`-byte re-fetch).
+    #[tokio::test]
+    async fn a_failed_whole_object_get_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        assert!(
+            size < DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD,
+            "whole-object path"
+        );
+        for cached in [false, true] {
+            let fault = failing_nth(&bytes, 1).await;
+            let mut f = LogSegmentFetcher::new(fault.clone());
+            if cached {
+                f = f.with_cache(Arc::new(ravel_cache::Cache::new(
+                    ravel_cache::CacheLimits::new(16 * 1024 * 1024, 100, 16 * 1024 * 1024),
+                )));
+            }
+            let statement = PhaseAccounting::new();
+            let f = f.with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+            let seg = seg_ref(size);
+
+            let err = whole_scan(&f, &seg, &statement).await;
+            assert!(
+                err.is_err(),
+                "cached {cached}: the injected failure surfaces"
+            );
+            assert_eq!(
+                fault.fault_count(Op::Get, FaultKind::Permanent),
+                1,
+                "cached {cached}: the fault fired"
+            );
+            let failed = statement.snapshot();
+            assert_eq!(gets(&failed.scan), (1, 0), "cached {cached}");
+            assert_eq!(failed.pooled().total_s3_requests(), 1, "cached {cached}");
+
+            whole_scan(&f, &seg, &statement).await.expect("second scan");
+            let snap = statement.snapshot();
+            assert_eq!(gets(&snap.scan), (2, size), "cached {cached}");
+            assert_eq!(
+                snap.refetch,
+                crate::RefetchCounts::default(),
+                "cached {cached}: a failed GET is not a fetch"
+            );
+        }
+    }
+
+    /// The untenanted `fetch_accounted` funnel: its failed whole-object GET
+    /// reaches the caller's handle as one request and zero bytes.
+    #[tokio::test]
+    async fn a_failed_fetch_accounted_get_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        let fault = failing_nth(&bytes, 1).await;
+        let f = LogSegmentFetcher::new(fault.clone());
+        let seg = seg_ref(size);
+        let query = LogQuery::new(i64::MIN, i64::MAX);
+
+        let caller = QueryAccounting::new();
+        assert!(f.fetch_accounted(&seg, &query, &caller).await.is_err());
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&caller.snapshot()), (1, 0));
+
+        f.fetch_accounted(&seg, &query, &caller)
+            .await
+            .expect("second fetch")
+            .expect("relevant");
+        assert_eq!(gets(&caller.snapshot()), (2, size));
+    }
+
+    /// The reference ranged scan: the ranges it reads, in order, and its
+    /// figures. Asserts the fixture's shape: the last GET is the only BLOCKS
+    /// read (the wire counter's one scan-phase request, of that range's
+    /// length).
+    async fn ranged_reference(bytes: &[u8]) -> (Vec<GetRange>, PhaseAccountingSnapshot) {
+        let size = bytes.len() as u64;
+        let recording = Arc::new(RangeRecordingStore::new(memory_with(bytes).await));
+        let f = ranged(recording.clone(), bytes);
+        let statement = PhaseAccounting::new();
+        ranged_scan(&f, &seg_ref(size), &statement)
+            .await
+            .expect("reference scan");
+        let ranges = recording.ranges();
+        assert!(ranges.len() >= 2, "a probe and a BLOCKS read: {ranges:?}");
+        assert!(
+            ranges.iter().all(|r| !matches!(r, GetRange::Full)),
+            "every read is ranged: {ranges:?}"
+        );
+        let wire = f.phase_wire_byte_counter().snapshot();
+        assert_eq!(wire.phase_requests(QueryPhase::Scan), 1, "one BLOCKS read");
+        let last = range_len(ranges.last().expect("a GET"), size);
+        assert_eq!(wire.phase(QueryPhase::Scan), last, "the last GET is BLOCKS");
+        (ranges, statement.snapshot())
+    }
+
+    /// Ranged BLOCKS read: the scan's last GET, the only BLOCKS range, fails.
+    /// The attempt is charged every GET the reference issued, and every byte
+    /// but that range's. A second scan on the same fetcher re-reads the ranges
+    /// the attempt fetched, which are re-fetches, and the BLOCKS range, which
+    /// is not: the failed GET fetched nothing.
+    ///
+    /// Fails against Ok-only charging (one request short), against charging
+    /// the requested length on failure (the BLOCKS range's bytes appear), and
+    /// against noting the failed range (the re-fetch figures gain that range).
+    #[tokio::test]
+    async fn a_failed_blocks_range_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        let (ranges, reference) = ranged_reference(&bytes).await;
+        let n = ranges.len() as u64;
+        let (ref_gets, ref_bytes) = gets(&reference.scan);
+        assert_eq!(ref_gets, n, "every reference GET is on the scan handle");
+        let blocks_len = range_len(ranges.last().expect("a GET"), size);
+
+        let fault = failing_nth(&bytes, n).await;
+        let statement = PhaseAccounting::new();
+        let f = ranged(fault.clone(), &bytes)
+            .with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let seg = seg_ref(size);
+        assert!(ranged_scan(&f, &seg, &statement).await.is_err());
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        let failed = statement.snapshot();
+        assert_eq!(gets(&failed.scan), (n, ref_bytes - blocks_len));
+        assert_eq!(failed.refetch, crate::RefetchCounts::default());
+
+        ranged_scan(&f, &seg, &statement)
+            .await
+            .expect("second scan");
+        let snap = statement.snapshot();
+        assert_eq!(gets(&snap.scan), (2 * n, 2 * ref_bytes - blocks_len));
+        assert_eq!(
+            snap.refetch.phase_bytes(QueryPhase::Scan),
+            ref_bytes - blocks_len,
+            "only the ranges the failed attempt fetched are re-fetched"
+        );
+        assert_eq!(snap.refetch.phase_gets(QueryPhase::Scan), n - 1);
+    }
+
+    /// Ranged footer probe: the scan's first GET fails, so the attempt is one
+    /// request and zero bytes, and the retry re-fetches nothing.
+    ///
+    /// Fails against Ok-only charging (zero requests), against charging the
+    /// suffix length on failure, and against noting the failed suffix (the
+    /// retry's probe reads as a re-fetch).
+    #[tokio::test]
+    async fn a_failed_footer_probe_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        let (ranges, reference) = ranged_reference(&bytes).await;
+        let n = ranges.len() as u64;
+        let (_, ref_bytes) = gets(&reference.scan);
+
+        let fault = failing_nth(&bytes, 1).await;
+        let statement = PhaseAccounting::new();
+        let f = ranged(fault.clone(), &bytes)
+            .with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let seg = seg_ref(size);
+        assert!(ranged_scan(&f, &seg, &statement).await.is_err());
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&statement.snapshot().scan), (1, 0));
+
+        ranged_scan(&f, &seg, &statement)
+            .await
+            .expect("second scan");
+        let snap = statement.snapshot();
+        assert_eq!(gets(&snap.scan), (n + 1, ref_bytes));
+        assert_eq!(snap.refetch, crate::RefetchCounts::default());
+    }
+
+    /// Key-index leaf range, uncached and cached: a failed read is one
+    /// key-index request and zero bytes, and the retry is no re-fetch.
+    #[tokio::test]
+    async fn a_failed_leaf_range_is_one_request_and_no_bytes() {
+        let bytes = object();
+        for cached in [false, true] {
+            let fault = failing_nth(&bytes, 1).await;
+            let mut f = LogSegmentFetcher::new(fault.clone());
+            if cached {
+                f = f.with_cache(Arc::new(ravel_cache::Cache::new(
+                    ravel_cache::CacheLimits::new(16 * 1024 * 1024, 100, 16 * 1024 * 1024),
+                )));
+            }
+            let statement = PhaseAccounting::new();
+            let f = f.with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+            let read = || f.read_leaf_range(KEY, [8u8; 32], TENANT, 4, 16, statement.key_index());
+            assert!(read().await.is_err(), "cached {cached}");
+            assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+            assert_eq!(
+                gets(&statement.snapshot().key_index),
+                (1, 0),
+                "cached {cached}"
+            );
+            read().await.expect("second read");
+            let snap = statement.snapshot();
+            assert_eq!(gets(&snap.key_index), (2, 16), "cached {cached}");
+            assert_eq!(
+                snap.refetch,
+                crate::RefetchCounts::default(),
+                "cached {cached}"
+            );
+        }
     }
 }
