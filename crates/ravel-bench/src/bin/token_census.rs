@@ -10,7 +10,9 @@
 //! `(shard, ingest_hour_bucket)` pair get their own index, outputs ordered by
 //! shard then hour, and one output's builders are finished and dropped before
 //! the next starts. Tenant figures sum over outputs; peak memory is the
-//! largest output's. Each object is read whole once per repeat. Prints one stamp line,
+//! largest output's. The base index pass also splits its layers by term
+//! (issue #5165), in a phase whose CPU is taken out of that pass's.
+//! Each object is read whole once per repeat. Prints one stamp line,
 //! one `figure` line per figure and one `query` line per `--term`, and writes a
 //! JSON report.
 //!

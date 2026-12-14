@@ -40,6 +40,15 @@
 //! bitset over the block's rows. Not compressed. Their bytes are reported by
 //! term frequency class ([`RowSetClass`]).
 //!
+//! Splits are optional ([`CensusConfig::splits`]): the base layers split by
+//! term four ways ([`Splits`]), by frequency class ([`RowSetClass`]), by
+//! postings form ([`PostingsForm`]), by [`TokenClass`] and by
+//! [`TokenLength`]. Within a family each split's terms, pairs, postings bytes
+//! and counts bytes sum to the base index's ([`Splits::check_sums`]); each
+//! split's dictionary is encoded from its terms alone and carries no sum rule.
+//! A single-token query also reports its scan floor: the stored body length of
+//! the blocks holding the token, from the locators.
+//!
 //! Counting is from the tokenizer's output with a per-term marker of the last
 //! row that counted it, so a row holding a token twice counts once and no
 //! cache stands between a token and its count.
@@ -122,7 +131,7 @@ impl RowSetClass {
         match df {
             0 | 1 => RowSetClass::Df1,
             2..=16 => RowSetClass::Df2To16,
-            _ if df * BITSET_DIVISOR > blocks => RowSetClass::DfAbove1_16,
+            _ if PostingsForm::of(df, blocks) == PostingsForm::Bitset => RowSetClass::DfAbove1_16,
             _ => RowSetClass::Df17To1_16,
         }
     }
@@ -1210,7 +1219,7 @@ impl DictEncoder {
     /// into `blocks` (`None`: only its length is kept). True when it started
     /// one.
     fn begin(&mut self, term: &[u8], blocks: Option<&mut Vec<u8>>) -> Result<bool, String> {
-        if self.terms % DICT_BLOCK_TERMS != 0 {
+        if !self.terms.is_multiple_of(DICT_BLOCK_TERMS) {
             return Ok(false);
         }
         if self.terms > 0 {
