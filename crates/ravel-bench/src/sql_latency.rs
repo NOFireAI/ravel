@@ -718,7 +718,9 @@ pub struct RunAccounting {
     /// by the reconciliation's exact-sum check rather than asserted to zero:
     /// the catalog snapshot resolve issues its commit-record GETs through
     /// `ravel-catalog`, which has no per-phase channel, so the residual is
-    /// never zero on a real statement. Attributing those resolve GETs is epic
+    /// never zero on a real statement. RLOG GETs that failed or were dropped
+    /// mid-flight land here too: the phase accounting counts them when issued,
+    /// the per-phase wire counter only when they return. Attributing those resolve GETs is epic
     /// #996 workstream E; when it lands this residual shrinks toward zero and
     /// the reconciliation needs no change.
     ///
