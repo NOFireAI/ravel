@@ -2357,12 +2357,23 @@ mod tests {
     #[cfg(feature = "stage-timing")]
     #[test]
     fn negative_section_row_fails_the_report() {
+        // The unattributed-share check compares wall-clock times, so on a
+        // loaded runner it can fail the small fixture on its own (#5123).
+        // This test pins the negative-row failure only.
+        let not_wall_share = |failures: Vec<String>| -> Vec<String> {
+            failures
+                .into_iter()
+                .filter(|f| !f.contains("of the measured encode unattributed"))
+                .collect()
+        };
         let (mut results, mismatches) = measure(small_fixture());
         assert!(mismatches.is_empty(), "{mismatches:?}");
         let (_, failures) = encode_sections_report(&results);
+        let failures = not_wall_share(failures);
         assert!(failures.is_empty(), "{failures:?}");
         results[0].sections[0].replay_dict_s += 1e3;
         let (doc, failures) = encode_sections_report(&results);
+        let failures = not_wall_share(failures);
         assert_eq!(failures.len(), 1, "{failures:?} {doc}");
         assert!(
             failures[0].contains("page_encoding_and_page_choice"),
