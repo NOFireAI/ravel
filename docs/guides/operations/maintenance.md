@@ -2145,8 +2145,10 @@ its compaction reports the outcome `AllInputsLate` with the number of late
 records. A bucket that is merely small still reports `BelowMinInputs`, and
 so does an all-late bucket with fewer records than the minimum, since it
 would not compact on time either; its count is then the late records. Such
-a below-minimum bucket logs no warn line, only the debug line for each late
-record. Neither shape adds to `ravel_maintain_l0_records_pending`: a record
+a below-minimum bucket logs no warn line from its compaction pass, only the
+debug line for each late record. The minimum applies to the compaction
+pass's warn only: a migration or erasure-rewrite plan of the same bucket
+still logs its one all-late warn line. Neither shape adds to `ravel_maintain_l0_records_pending`: a record
 the fence left out is not waiting on a flush. With
 the fence on, an `AllInputsLate` bucket does not compact. That is
 the late-commit fence working as designed: the records are still served,
