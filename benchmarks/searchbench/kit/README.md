@@ -77,7 +77,14 @@ leaves out each try's `resolve` phase bytes: a cold try follows a restart and
 reads the catalog, which hot tries are served from the catalog cache. It
 also leaves out statements with a LIMIT and no ORDER BY, whose read set varies
 from try to try, and reports how many it left out as `leak_unchecked`
-(ADR-4991, LIMIT leak-check amendment).
+(ADR-4991, LIMIT leak-check amendment). It compares data bytes only: each
+try's S3 wire bytes less its `resolve` bytes and less its plan phase's
+tail-section bytes (`planTailSectionWireBytes`, 0 where a stats line has
+none), so a whole-object plan read served from a cache is still a leak
+(ADR-5087 decision 4). `hot_tail_section_ratio` is the hot tries' plan
+tail-section bytes over the common set as a fraction of the cold tries'; a
+1B run fails above 0.05, and any run fails when the cold sum is 0, which
+leaves the figure not computable.
 
 A box that fails at step `body-precheck` has found a log body the loader
 refuses. `out/body-precheck.json` holds the count and the longest length.
