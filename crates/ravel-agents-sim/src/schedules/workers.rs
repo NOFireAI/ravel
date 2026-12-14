@@ -187,6 +187,77 @@ fn worker_killed_after_commit_cas() {
     });
 }
 
+/// `w1` is held at its commit's HEAD read while its lease runs out and `w2`
+/// takes op 1 over. `w1`'s commit is fenced, then `w2`'s applies with its
+/// answer lost and `w2` dies on the settle read, still HEAD's owner. The
+/// reference has to answer `w2`'s commit, which follows a stale owner's.
+#[test]
+fn a_new_owner_killed_after_its_commit_cas_past_a_fenced_stale_commit() {
+    let rig = Rig::new(FaultPlan::empty());
+    create_with_inputs(&rig, 1);
+    let w1 = worker(&rig, "w1", 10, |p| async move {
+        p.work(1).await;
+        Ok(())
+    })
+    .with_gates(vec![gate(Op::Get, "/head", 4)]);
+    let clock = rig.clock.clone();
+    let (w2, faults) = faulty(
+        &rig,
+        Role::Worker,
+        "w2",
+        20,
+        duplicate("/head", 2),
+        move |p| async move {
+            clock.advance_ms(crate::drive::PAST_LEASE_MS);
+            p.work(1).await;
+            Ok(())
+        },
+    );
+    let w2 = w2.with_gates(vec![
+        gate(Op::List, "", 1),
+        gate(Op::Get, "/o/", 1),
+        gate(Op::Get, "/head", 5),
+    ]);
+    let out = run(
+        &rig,
+        1,
+        ScheduleScript::new(vec![
+            ScriptStep::Release(1),
+            ScriptStep::Release(0),
+            ScriptStep::Release(1),
+            ScriptStep::Crash(1),
+        ]),
+        vec![w1, w2],
+    )
+    .expect("schedule");
+    let run = rig.build().expect("build");
+    sim_assert!(out, run.unmappable.is_empty(), "{:?}", run.unmappable);
+    sim_assert_eq!(out, run.inferred, vec![("w2".to_string(), completed(1))]);
+    sim_assert_eq!(
+        out,
+        past_known_divergences(&run),
+        Ok(Known {
+            stale_owner: 1,
+            false_negatives: 0,
+        })
+    );
+    sim_assert_eq!(
+        out,
+        all_fired(&faults),
+        vec![((Op::Put, FaultKind::DuplicateDelivery), 1)]
+    );
+    let head = rig.head().expect("head");
+    one_terminal_result_per_input(&head).unwrap_or_else(|e| panic!("{e}"));
+    let w1 = rig.proc_named("w1").expect("w1").co.metrics();
+    let w2 = rig.proc_named("w2").expect("w2").co.metrics();
+    sim_assert_eq!(
+        out,
+        (w1.turns_committed, w1.ownership_lost_refusals),
+        (0, 1)
+    );
+    sim_assert_eq!(out, (w2.takeovers, head.epoch), (1, 2));
+}
+
 /// Two clients send two inputs each while two workers run; workers crash
 /// at random and `w1`'s `k`-th HEAD write loses its answer. A replacement
 /// drains.
