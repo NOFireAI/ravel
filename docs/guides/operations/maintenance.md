@@ -1219,29 +1219,40 @@ budget by its last fragment and a segment its target by its last row.
 
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the
-group memory. While the worker decodes one input it keeps the GETs of the
-group's next inputs in flight, so their fetch time runs beside the decode
-instead of after it. The first input of a group is waited for with
-nothing to decode; a later input is waited for only for the part of its
-fetch that the decodes before it did not cover. The read-ahead issues the
-same GETs, one per row group, each once: it changes when they are sent, not
-how many or how many bytes. Two limits bound it, and the core share is not
-one of them:
+group memory less the largest input's fetched bytes. While the worker
+decodes one input it keeps the GETs of the group's next inputs in flight,
+so their fetch time runs beside the decode instead of after it. Once the
+GETs of its group are all sent, the worker also claims its next group and
+fetches that group's first input, so that fetch runs beside the rest of
+the current group. A group whose first input was not fetched that way
+starts by waiting for it with nothing to decode: each worker's first
+group, the last groups of the unit (one fewer than the spill workers,
+which stay unclaimed for whichever worker is free first), and a group
+whose first input the memory limit below holds back. Any other input is
+waited for only for the part of its fetch that the work before it did not
+cover. A group claimed that way stays with its worker. The read-ahead
+issues the same GETs, one per row group, each once: it changes when they
+are sent, not how many or how many bytes. Two limits bound it, and the
+core share is not one of them:
 
 - **Requests.** A worker has at most `input_read_concurrency` GETs in
-  flight, the input it is waiting for included. That compactor setting is 32
-  by default and `ravel-server` has no flag for it.
-- **Memory.** A worker reads ahead only inside its current group, and
-  fetches an input ahead only when the input's fetched bytes are no more
-  than the decode estimate the group memory already counts for it. The
-  bytes held ahead take room the sizing above already counts, so
-  read-ahead reserves no memory, changes neither the worker count nor the
-  group memory, and refuses no unit. A smaller ceiling gives a smaller
-  group memory, shorter groups and less read-ahead, and none for a group of
-  one input.
+  flight, the input it is waiting for and the next group's first input
+  included. That compactor setting is 32 by default and `ravel-server` has
+  no flag for it.
+- **Memory.** Inside its current group a worker fetches an input ahead
+  only when the input's fetched bytes are no more than the decode estimate
+  the group memory already counts for it. It fetches the next group's
+  first input only under the same condition and only when those bytes,
+  added to the current group's estimates, fit the group memory; groups are
+  cut short of the group memory by the largest input's fetched bytes to
+  leave that room. So read-ahead reserves no memory past the group
+  memory, changes neither the worker count nor the group memory, and
+  refuses no unit. A smaller ceiling gives a smaller group memory, shorter
+  groups and less read-ahead inside a group, and none for a group of one
+  input.
 
 A spill worker that stops partway through a group drops the requests it had
-in flight and releases the bytes it held ahead.
+in flight, the next group's included, and releases the bytes it held ahead.
 
 The `scatter spill wrote the unit's rows to scratch` line reports what the
 read-ahead did:
@@ -1250,13 +1261,14 @@ read-ahead did:
 |---|---|
 | `spill_wall_ns` | The spill's wall time. |
 | `fetch_wait_ns` | The time the workers waited for a GET while they had nothing to decode, summed over the workers, so it can reach `spill_wall_ns` times the worker count. Near that product the spill is waiting on the store; near zero it is bound by decode. |
-| `read_ahead_inputs_max` | The most inputs any one worker had fetched, or in flight, ahead of the input it was decoding or waiting for. 0 when no input was fetched ahead, as when every group holds one input. |
-| `read_ahead_bytes_peak` | The most fetched bytes any one worker held for such inputs at once. Each input enters it at no more than its decode estimate, and a group's estimates fit `group_memory_bytes`. |
+| `read_ahead_inputs_max` | The most inputs any one worker had fetched, or in flight, ahead of the input it was decoding or waiting for, the next group's first input included. 0 when no input was fetched ahead. |
+| `read_ahead_bytes_peak` | The most fetched bytes any one worker held for such inputs at once. Each input enters it at no more than its decode estimate. A group of two or more inputs has estimates that fit `group_memory_bytes`, and the next group's first input enters only while its bytes fit there beside them. |
+| `spill_carry_inputs` | The groups whose first input a worker requested ahead, while it still worked on the group before. `groups` less this figure is the groups that started with their first input not yet requested. |
 
 `inputs` over `groups` on the same line is the average group length. The
-`scatter route built the unit` line repeats the four figures as
-`spill_wall_ns`, `spill_fetch_wait_ns`, `read_ahead_inputs_max` and
-`read_ahead_bytes_peak`. The route model's spill constant of the
+`scatter route built the unit` line repeats the five figures as
+`spill_wall_ns`, `spill_fetch_wait_ns`, `read_ahead_inputs_max`,
+`read_ahead_bytes_peak` and `spill_carry_inputs`. The route model's spill constant of the
 compaction lifetime section below was measured before the spill read ahead,
 so the route's `estimate_over_lifetime` check is expected to overestimate
 the spill by whatever fetch wait the read-ahead removes. No run has

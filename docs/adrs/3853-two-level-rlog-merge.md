@@ -1658,7 +1658,9 @@ bytes.
   8 vCPU (comments 7455624886 and 7455939326). It covers everything the
   process holds while the unit runs: the largest stream's ordering window
   (S2), the input reads in prefetch (as built, the row groups of a spill
-  worker's read window; see the spill read-ahead amendment below), the
+  worker's read window; see the spill read-ahead amendment below; and of
+  its carry, the next group's first input; see the spill carry amendment
+  below), the
   in-flight part encoders, the
   spill buffers that batch fragment writes, and allocator and runtime
   overhead. It is a target, not a bound the route enforces: it is not
@@ -1667,7 +1669,8 @@ bytes.
   `MergeMemoryTracker` and the same unit ceiling `U` as the other routes
   only the categories that tracker already accounts: fetched block bytes
   (the input reads in prefetch; what the spill fetches ahead and what
-  bounds it is in the spill read-ahead amendment below), decoded
+  bounds it is in the spill read-ahead amendment below, and for the next
+  group's first input in the spill carry amendment below), decoded
   residency (the ordering window's
   fragments held for the stream being emitted), and the writer's buffer
   estimate (each in-flight part encoder). Spill buffers and allocator
@@ -1854,7 +1857,9 @@ range worker's share `U / W` and `P` the memory split target.
   largest input alone passes `U`, the route refuses with `worker_memory`
   for the spill stage. (That count prices decoded bytes only. The fetched
   bytes a worker holds beside them, and why reading ahead adds no term to
-  it, are in the spill read-ahead amendment below.)
+  it, are in the spill read-ahead amendment below. The spill carry
+  amendment below cuts the groups at that group memory less the largest
+  input's fetched bytes; the count and the group memory are as here.)
 - **The after-plan estimate.** The sized counts can be lower than the core
   share, so the estimate of issue #4927 at those counts can pass the
   lifetime where it did not before (the route lifetime model amendment
@@ -3243,7 +3248,9 @@ it cannot overlap the two, whatever the fetch costs.
 1. **The window.** Inside the group it holds, a spill worker keeps a window
    of the inputs after the one it is decoding, in canonical order, with
    their row group GETs issued. The first input of a group is fetched with
-   nothing to decode. The workers claim groups from one shared counter, so
+   nothing to decode. (No longer always: the spill carry amendment below
+   has a worker claim its next group early and fetch that input ahead.)
+   The workers claim groups from one shared counter, so
    a worker does not know its next group while it works on one, and that
    group's inputs are not counted in this group's memory. The window does
    not reach past its group.
@@ -3273,7 +3280,9 @@ it cannot overlap the two, whatever the fetch costs.
    it. The spill's sizing, `W` and `G`, is unchanged. A smaller `U` gives a
    smaller `G`, shorter groups and a shorter window, down to none for a
    group of one input. An input over its estimate is fetched once it is the
-   current input. Nothing is refused.
+   current input. Nothing is refused. (The spill carry amendment below
+   keeps `W` and `G` and cuts the groups at `G` less the largest input's
+   fetched bytes.)
 5. **A stopped worker.** A worker checks the level's stop token and the
    spill's first error before it hands each input to its decode, as well as
    before each group. A worker that stops or fails inside a group drops its
@@ -3449,3 +3458,159 @@ flag resolves a share of exactly 0.375 and plans 3 of 8 cores. The
 ravel-maintain pacing tests of the CPU share amendment run at a share of
 0.25 stated in the test, not at the default, so they keep pinning what that
 amendment says about a share of 2.
+
+## Amendment (2026-12-14): the spill carry amendment, a spill worker fetches its next group's first input ahead (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling|Amendment (2026-12-13): the spill read-ahead amendment, a spill worker fetches its group's next inputs while it decodes (#3853)" pointer="spill carry amendment" -->
+<!-- amendment-supersedes: phrase="The first input of a group is fetched with nothing to decode" pointer="spill carry amendment" -->
+
+The spill read-ahead amendment keeps a worker's read window inside the
+group it holds, so each group's first input was fetched with no decode
+running. S5 and that amendment describe the spill's fetches that way. This
+amendment has a worker claim its next group before it is done with the
+current one and fetch that group's first input ahead, and it corrects both
+descriptions.
+
+**Why.** With the read window in place, a full-hour unit at 3 spill workers
+still reported a fetch wait of about 15 ms per input, about 144 s summed
+over its workers (`spill_fetch_wait_ns`; issue #3853 comment 7691181615).
+About one input in six is a group's first, and a group's first input is
+waited for over its whole GET, about 78 ms: about 1,600 groups make about
+125 s of the 144 s. One input's decode takes about 94 ms, longer than the
+GET, so a GET issued one decode earlier has landed by the time its input
+is needed. The figures are that comment's. None was measured again for
+this amendment.
+
+**Decision.** `crates/ravel-maintain/src/rlog/scatter_spill.rs`:
+
+1. **The carry.** A worker claims the next unclaimed group from the shared
+   counter and admits that group's first input once all of these hold: its
+   window has issued every GET of its own group, it holds no such input
+   already, one of its `input_read_concurrency` GETs is free, it is not
+   stopped, and rules 4 and 5 allow it. Admitting the input charges its
+   fetched bytes and issues its row group GETs as the cap allows. That
+   input is the worker's carry. A worker holds one at most. When the
+   worker has pushed its group, the window of the claimed group starts
+   with the carried input as its first, its GETs landed or still in
+   flight and its charge moved to the window.
+2. **Polling.** The carry's GETs are polled in the loop that polls the
+   decode and the window's GETs, the window's first, and beside the
+   group's push, which the worker is otherwise parked on.
+3. **The request cap.** The carry's GETs count against
+   `input_read_concurrency` with the window's, so a worker still has at
+   most that many in flight, the count the claim renewal spacing allows
+   for. A landed row group of the carry counts toward that spacing as one
+   of the window's does.
+4. **The byte rule.** An input is carried only while `raw <= estimate`
+   for it, as for an input ahead inside a group, and `group_estimate + raw
+   <= G`, where `group_estimate` sums the estimates of the group the
+   worker holds and `G` is the group memory. To leave that room the group
+   plan cuts groups at `G - R` instead of `G`, where `R` is the largest
+   fetched bytes of any one input of the unit. A group still holds at
+   least one input, so a group of one input priced over `G - R` can leave
+   less than the next input's fetched bytes, and that input is then not
+   carried. `W` and `G` are sized as before. An input with no row group to
+   fetch is not carried.
+5. **Which groups.** A worker claims a group ahead only when it may carry
+   the group's first input; any other group stays on the shared counter
+   for the worker that asks next. The last `W - 1` groups are never
+   claimed ahead: with as many groups as workers each worker takes one,
+   where a worker claiming ahead would take two and leave another worker
+   with none. A group claimed ahead stays with its worker even when
+   another worker runs out of groups first. A fixed queue of groups per
+   worker was rejected: it gives up that balancing for every group, where
+   the carry gives it up for one group per worker at a time.
+6. **A stopped worker.** A worker that stops or fails drops its carry with
+   its window: the carry's GETs in flight are dropped unfinished, its
+   landed row groups are freed and its charge is released. A carry GET
+   that fails while the worker pushes a group fails the worker once the
+   push has returned its state.
+7. **Figures.** The `scatter spill wrote the unit's rows to scratch` line
+   and the `scatter route built the unit` line gain `spill_carry_inputs`,
+   the inputs admitted to a carry. `read_ahead_inputs_max` and
+   `read_ahead_bytes_peak` count a worker's carry with the inputs ahead in
+   its window.
+8. **The route model.** `ROUTE_MODEL_SPILL_WORKER_US_PER_ROW` stays 13.1,
+   measured before the read window and before the carry. It is
+   recalibrated from a run, not from the prediction below.
+
+**Predicted effect.** No run has measured the carry yet.
+
+| figure | value | source |
+|---|---|---|
+| fetch wait per input with the read window | about 15 ms | issue #3853 comment 7691181615 |
+| fetch wait summed over the workers, a full-hour unit at 3 spill workers | about 144 s | issue #3853 comment 7691181615 |
+| groups in that unit | about 1,600 | issue #3853 comment 7691181615 |
+| one row group GET | about 78 ms | issue #3853 comment 7691181615 |
+| one input's decode | about 94 ms | issue #3853 comment 7691181615 |
+| wait on group-first inputs | about 125 s of worker time, about 42 s of wall at 3 workers | predicted: 1,600 groups at 78 ms, and that over 3 |
+| fetch wait left when every group's first input is carried and has landed in time | about 19 s | predicted: 144 s less 125 s |
+
+The last row is a floor, not an expectation. Each worker's first group,
+the last `W - 1` groups and any input the byte rule refuses keep their
+wait, and a carry admitted late in a short group can still be in flight
+when its group starts. `spill_carry_inputs` over `groups` on a unit's
+spill line says how many groups were carried, and `fetch_wait_ns` what
+wait was left.
+
+**Unchanged.** The spill issues the same GETs, one per row group holding a
+candidate block, each once, for the same bytes. The cap on GETs in flight,
+the core share, `W`, `G`, the scratch need percentage and the route
+model's constants are as they were, and the route publishes the same
+bytes. Three things change besides when a GET is issued. Groups are cut at
+`G - R`, so a unit can be cut into more groups, and so more fragments,
+than before; the scratch bytes at the new cut were not measured. A group
+claimed ahead is bound to its worker. And a worker's tracked peak can rise
+by its carry's fetched bytes, which rule 4 holds within `G` together with
+the group's estimates. As before the carry, a group of one input holds its
+own fetched bytes beside its whole estimate, so its tracked peak can pass
+`G` by those bytes with or without a carry.
+
+**Tests.** In `crates/ravel-maintain/src/rlog/scatter_spill.rs`, over six
+inputs of one row group and one estimate each unless stated:
+
+- `a_worker_fetches_the_next_groups_first_input_while_it_decodes`: hold
+  gates on the store's GETs, one worker, groups of two inputs. Inputs 0, 1
+  and 2 are held before any is released. With the runtime's one blocking
+  thread parked so that input 1's decode cannot finish, the only GET held
+  is input 2's, the next group's first. A worker with no carry holds none
+  there. Two inputs are carried over the three groups.
+- `the_next_groups_first_fetch_overlaps_on_the_clock`: one-input groups,
+  each GET a 40 ms delay on a paused clock. The spill's wall time and
+  fetch wait are exactly 3 delays, 120 ms, with five inputs carried, where
+  a worker with no carry takes 6 delays, 240 ms. At
+  `input_read_concurrency` 1 it takes exactly 6 delays and the store never
+  has two GETs in flight.
+- `a_group_is_claimed_ahead_only_while_a_get_is_free` and
+  `the_request_cap_spans_the_window_and_the_carry`: at a cap of 2 over
+  groups of two inputs, the next group's first input is neither fetched
+  nor charged while both GETs are in flight; and 41 inputs of 120 row
+  groups in 11 groups at a cap of 3 keep at most 3 GETs in flight, with
+  each row group fetched once, 10 inputs carried and the tracked peak
+  within the group memory.
+- `an_input_is_carried_within_its_estimate_and_the_share` and
+  `an_input_over_its_estimate_is_not_carried`: the byte rule as a table,
+  and an input priced one byte under its fetched bytes, which is not
+  carried: four inputs carried in exactly 4 delays where five take 3.
+- `the_group_share_bounds_the_inputs_read_ahead`: a group memory of `k`
+  estimates and `R` cuts groups of `k` inputs and carries 1, 2 and 5
+  inputs at `k` of 4, 2 and 1; one of 4 estimates cuts groups of 3; one of
+  a single estimate carries nothing. The tracked peak is within the group
+  memory for groups of two or more inputs.
+- `the_carry_is_fetched_while_its_worker_pushes`: with the worker's push
+  held inside the scratch allowance, the carry's released GET reaches the
+  store.
+- `a_worker_leaves_the_last_groups_to_the_other_workers`: three workers
+  over three groups each write fragments and carry nothing.
+- `a_stop_drops_the_carry_and_its_charges` and
+  `a_failed_carry_get_fails_the_spill_and_releases_its_charges`: the
+  level's stop token set, or the carry's GET failed by the store, with
+  three GETs in flight. The tracker's live terms return to zero and the
+  GETs still gated never reach the store.
+
+The differential tests of
+`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`
+are unchanged and compare the route's objects with the two-level merge's.
+Their settings include group memories that cut several groups per worker:
+one run of them with a temporary marker at the admission (2026-12-14)
+admitted 115 inputs to a carry. No test pins that count.

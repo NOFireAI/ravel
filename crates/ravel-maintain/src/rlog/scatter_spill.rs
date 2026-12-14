@@ -10,7 +10,8 @@
 //! worker:
 //!
 //! 1. fetches each input's row groups with one ranged GET each, the next
-//!    inputs' while the current one decodes (see Read-ahead below), decodes
+//!    inputs' while the current one decodes and the next group's first
+//!    input's once the group's own are issued (see Read-ahead below), decodes
 //!    each block once and gathers all its rows in run form with the ranged
 //!    gatherer's `gather_runs` under [`SpillParams::runs`], so no `LogRecord`
 //!    is built and a cell constant over a stream's run of rows, when the
@@ -81,32 +82,49 @@
 //!
 //! While one input of a group decodes, the worker keeps the GETs of the
 //! group's next inputs in flight ([`ReadWindow`]), so an input's fetch
-//! overlaps the decodes before it. The first input of a group is waited
-//! for with nothing to decode: groups are taken from a shared counter, so a
-//! worker does not know its next group while it works on one, and that
-//! group's inputs are not counted in this group's memory.
+//! overlaps the decodes before it.
 //!
-//! Two things bound the window, and the core share is neither:
+//! Once the window has issued every GET of its group, the worker claims the
+//! next group from the shared counter and fetches that group's first input
+//! as well (the *carry*, [`Carry`]), so that input's fetch overlaps the
+//! current group's remaining decodes and its push. A worker holds one carry
+//! at most. It claims a group ahead only when it may carry the group's
+//! first input, and never one of the last `workers - 1` groups
+//! ([`SpillContext::claim_ahead`]); a group no worker claims ahead goes to
+//! the worker that asks for one next. A group claimed ahead stays with its
+//! worker, even when another worker runs out of groups first. A group
+//! whose first input was not carried starts by waiting for that input with
+//! nothing to decode.
+//!
+//! Two things bound the window and the carry, and the core share is
+//! neither:
 //!
 //! - **Requests.** A worker has at most `input_read_concurrency` GETs in
-//!   flight, the current input's included, which is the count
-//!   [`lease_renewal_spacing`] sizes the fetch spacing for.
+//!   flight, the current input's and the carry's included, which is the
+//!   count [`lease_renewal_spacing`] sizes the fetch spacing for. A group
+//!   is claimed ahead only while one of those GETs is free.
 //! - **Bytes.** The window stays inside its group, and an input is fetched
 //!   ahead only while its fetched bytes are within its own group price
 //!   ([`admit_ahead`]). The group plan counts every input of the group at
-//!   that price against [`SpillParams::group_memory_bytes`], and an input
-//!   ahead has decoded nothing, so the bytes ahead take room the plan
-//!   already counts and the spill reserves nothing for them. A smaller
-//!   share cuts shorter groups and so a shorter window, down to none for a
-//!   group of one input. An input over its price is fetched once it is the
-//!   worker's current input, the one it waits for with no decode running.
+//!   that price, and an input ahead has decoded nothing, so the bytes ahead
+//!   take room the plan already counts. The carry belongs to the next
+//!   group, so the plan leaves room for it: groups are cut at
+//!   [`SpillParams::group_memory_bytes`] less the largest input's fetched
+//!   bytes, and an input is carried only while its fetched bytes are within
+//!   its own price and, added to the current group's prices, within the
+//!   whole share ([`admit_carry`]). The spill reserves nothing past the
+//!   share for either. A smaller share cuts shorter groups and so a shorter
+//!   window, down to none for a group of one input. An input over its price
+//!   is fetched once it is the worker's current input, the one it waits for
+//!   with no decode running.
 //!
-//! The window changes when a GET is issued, not which GETs are: one per row
-//! group holding a candidate block, each once. [`Spilled::fetch_wait_ns`],
-//! [`Spilled::read_ahead_inputs_max`] and [`Spilled::read_ahead_bytes_peak`]
-//! report what it did. A worker that stops inside a group drops its window:
-//! the GETs in flight are dropped unfinished, the row groups landed and not
-//! yet decoded are freed, and their charges are released
+//! The window and the carry change when a GET is issued, not which GETs
+//! are: one per row group holding a candidate block, each once.
+//! [`Spilled::fetch_wait_ns`], [`Spilled::read_ahead_inputs_max`],
+//! [`Spilled::read_ahead_bytes_peak`] and [`Spilled::carry_inputs`] report
+//! what they did. A worker that stops inside a group drops its window and
+//! its carry: the GETs in flight are dropped unfinished, the row groups
+//! landed and not yet decoded are freed, and their charges are released
 //! ([`read_group`]).
 //!
 //! [`super::scatter::scatter_merge`] runs this stage when
@@ -306,6 +324,9 @@ pub(super) struct Spilled {
     /// The most fetched bytes any one worker held charged at once for
     /// inputs ahead of its current input.
     pub(super) read_ahead_bytes_peak: u64,
+    /// The groups whose first input a worker admitted to a [`Carry`] while
+    /// it still held the group before.
+    pub(super) carry_inputs: usize,
 }
 
 /// What the fragments a spill pushed hold, in run form, summed over them.
@@ -479,6 +500,20 @@ fn plan_groups(estimates: &[u64], share: u64) -> Vec<Range<usize>> {
 /// enter on the slack of an earlier one and outlast it.
 fn admit_ahead(ahead_raw: u64, ahead_estimate: u64, raw: u64, estimate: u64) -> bool {
     raw <= estimate && ahead_raw.saturating_add(raw) <= ahead_estimate.saturating_add(estimate)
+}
+
+/// Whether a worker holding a group priced at `group_estimate` (its inputs'
+/// [`InputPlan::estimate`], summed) may fetch the next group's first input,
+/// of `raw` fetched bytes and price `estimate`, before it is done with its
+/// own group. `share` is [`SpillParams::group_memory_bytes`].
+///
+/// The input's fetched bytes must be within its own price, as for an input
+/// ahead inside a group ([`admit_ahead`]), and within what the worker's
+/// group leaves of the share. The group plan cuts groups at the share less
+/// the largest input's fetched bytes, so the second condition holds for
+/// every group but one of a single input priced over that cut.
+fn admit_carry(group_estimate: u64, share: u64, raw: u64, estimate: u64) -> bool {
+    raw <= estimate && group_estimate.saturating_add(raw) <= share
 }
 
 /// Whether `ranges` cover `0..streams` exactly: ascending, disjoint and with
@@ -968,13 +1003,15 @@ impl SpillHalt {
     }
 }
 
-/// What the workers' read windows measured, for [`Spilled::fetch_wait_ns`],
-/// [`Spilled::read_ahead_inputs_max`] and [`Spilled::read_ahead_bytes_peak`].
+/// What the workers' read windows and carries measured, for
+/// [`Spilled::fetch_wait_ns`], [`Spilled::read_ahead_inputs_max`],
+/// [`Spilled::read_ahead_bytes_peak`] and [`Spilled::carry_inputs`].
 #[derive(Debug, Default)]
 struct WindowMeter {
     fetch_wait_ns: AtomicU64,
     inputs_max: AtomicUsize,
     bytes_peak: AtomicU64,
+    carry_inputs: AtomicUsize,
 }
 
 /// What every worker of one spill shares.
@@ -985,7 +1022,12 @@ struct SpillContext<'a> {
     plans: Arc<[InputPlan]>,
     stream_ids: Arc<[LogStreamId]>,
     groups: Vec<Range<usize>>,
+    /// The index of the next group no worker has claimed.
     next: AtomicUsize,
+    /// [`SpillParams::group_memory_bytes`].
+    share: u64,
+    /// The decode workers running.
+    workers: usize,
     pair_cap: usize,
     renew_every_fetches: usize,
     renew_every_blocks: usize,
@@ -1014,6 +1056,41 @@ impl SpillContext<'_> {
         match (self.catalogs.get(input), self.plans.get(input)) {
             (Some(catalog), Some(plan)) => Ok((catalog, plan)),
             _ => Err(invariant(format!("input {input} past the unit"))),
+        }
+    }
+
+    /// Claim the next unclaimed group for a worker whose current group is
+    /// priced at `group_estimate`, if that worker may carry the group's
+    /// first input ([`admit_carry`]), the input has a row group to fetch
+    /// and the group is not one of the last `workers - 1`. `None` leaves
+    /// the counter as it was, so the group goes to the worker that asks for
+    /// one next.
+    ///
+    /// The last `workers - 1` groups stay unclaimed so that a busy worker
+    /// never holds a group back from another worker that has none: with as
+    /// many groups as workers, each worker still takes one.
+    fn claim_ahead(&self, group_estimate: u64) -> Option<Range<usize>> {
+        let mut index = self.next.load(Ordering::Relaxed);
+        loop {
+            if index.saturating_add(self.workers) > self.groups.len() {
+                return None;
+            }
+            let group = self.groups.get(index)?;
+            let plan = self.plans.get(group.start)?;
+            if plan.groups.is_empty()
+                || !admit_carry(group_estimate, self.share, plan.raw, plan.estimate)
+            {
+                return None;
+            }
+            match self.next.compare_exchange_weak(
+                index,
+                index + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(group.clone()),
+                Err(now) => index = now,
+            }
         }
     }
 }
@@ -1098,7 +1175,12 @@ async fn spill_planned(
     started: tokio::time::Instant,
 ) -> Result<Spilled, SpillError> {
     let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
-    let groups = plan_groups(&estimates, params.group_memory_bytes);
+    // Room for a carry beside any group: no input fetches more than this.
+    let largest_raw = plans.iter().map(|p| p.raw).max().unwrap_or(0);
+    let groups = plan_groups(
+        &estimates,
+        params.group_memory_bytes.saturating_sub(largest_raw),
+    );
     let workers = params.decode_workers.max(1).min(groups.len());
     let mut largest_group = 0u64;
     let mut largest_block = 0u64;
@@ -1161,6 +1243,8 @@ async fn spill_planned(
         stream_ids: Arc::from(stream_ids),
         groups,
         next: AtomicUsize::new(0),
+        share: params.group_memory_bytes,
+        workers,
         pair_cap: params.column_pair_cap,
         renew_every_fetches,
         renew_every_blocks,
@@ -1205,6 +1289,7 @@ async fn spill_planned(
         fetch_wait_ns: ctx.windows.fetch_wait_ns.load(Ordering::Relaxed),
         read_ahead_inputs_max: ctx.windows.inputs_max.load(Ordering::Relaxed),
         read_ahead_bytes_peak: ctx.windows.bytes_peak.load(Ordering::Relaxed),
+        carry_inputs: ctx.windows.carry_inputs.load(Ordering::Relaxed),
     };
     let mut costs_recorded = 0usize;
     for (reader, tally) in finished {
@@ -1261,6 +1346,7 @@ async fn spill_planned(
         fetch_wait_ns = spilled.fetch_wait_ns,
         read_ahead_inputs_max = spilled.read_ahead_inputs_max,
         read_ahead_bytes_peak = spilled.read_ahead_bytes_peak,
+        spill_carry_inputs = spilled.carry_inputs,
         "scatter spill wrote the unit's rows to scratch"
     );
     Ok(spilled)
@@ -1327,35 +1413,71 @@ async fn spill_worker(
 
 /// Take groups until none is left, the spill halts or the caller stops it.
 /// `slot` holds the worker's state except while a blocking job has it.
-async fn worker_groups(
-    ctx: &SpillContext<'_>,
+///
+/// A group comes from the worker's [`Carry`] when it claimed one ahead, and
+/// from the shared counter otherwise. The carry's GETs are polled beside
+/// the group's push, which the worker is otherwise parked on. Any return
+/// with an error drops the carry, which drops its GETs and releases its
+/// charges.
+async fn worker_groups<'f>(
+    ctx: &'f SpillContext<'_>,
     slot: &mut Option<WorkerState>,
 ) -> Result<(), SpillError> {
     let mut fetch_renewal = RenewalSpacing::new(ctx.renew_every_fetches);
     let mut block_renewal = RenewalSpacing::new(ctx.renew_every_blocks);
     let lost = || invariant("scatter spill worker lost its state".to_string());
+    let mut carry: Option<Carry<'f>> = None;
     loop {
         if let Some(stopped) = ctx.stopped() {
             return Err(stopped);
         }
-        let index = ctx.next.fetch_add(1, Ordering::Relaxed);
-        let Some(group) = ctx.groups.get(index).cloned() else {
-            return Ok(());
+        let window = match carry.take() {
+            Some(ahead) => ReadWindow::seeded(ctx, ahead)?,
+            None => {
+                let index = ctx.next.fetch_add(1, Ordering::Relaxed);
+                let Some(group) = ctx.groups.get(index).cloned() else {
+                    return Ok(());
+                };
+                ReadWindow::new(ctx, group)?
+            }
         };
-        let blocks = read_group(ctx, slot, group, &mut fetch_renewal, &mut block_renewal).await?;
+        let blocks = read_group(
+            ctx,
+            slot,
+            window,
+            &mut carry,
+            &mut fetch_renewal,
+            &mut block_renewal,
+        )
+        .await?;
         let mut state = slot.take().ok_or_else(lost)?;
         let stream_ids = Arc::clone(&ctx.stream_ids);
-        let (mut state, pushed) = blocking(move || {
+        let mut push = std::pin::pin!(blocking(move || {
             let pushed = state.push_group(blocks, &stream_ids);
             (state, pushed)
+        }));
+        // A carry GET that fails is kept until the push returns the state.
+        let mut carry_failed: Option<SpillError> = None;
+        let joined = poll_fn(|cx| {
+            if let Some(ahead) = carry.as_mut()
+                && let Err(e) = ahead.poll_landings(cx)
+            {
+                carry = None;
+                carry_failed = Some(e);
+            }
+            push.as_mut().poll(cx)
         })
-        .await?;
+        .await;
+        let (mut state, pushed) = joined?;
         let written = state.scratch_bytes_since_noted();
         *slot = Some(state);
         if let Some(l) = &ctx.config.request_ledger {
             l.record_scratch_write(written);
         }
         pushed?;
+        if let Some(e) = carry_failed {
+            return Err(e);
+        }
         crate::claim_guard::checkpoint(
             ctx.config,
             ctx.store,
@@ -1382,29 +1504,31 @@ enum GroupEvent {
     Failed(SpillError),
 }
 
-/// Fetch and decode the inputs of `group`, in canonical order, and return
-/// their gathered blocks in that order. While one input decodes on the
-/// blocking pool the worker keeps the GETs of the group's next inputs in
-/// flight through a [`ReadWindow`].
+/// Fetch and decode the inputs of `window`'s group, in canonical order, and
+/// return their gathered blocks in that order. While one input decodes on
+/// the blocking pool the worker keeps the GETs of the group's next inputs
+/// in flight through the [`ReadWindow`], and once those are all issued it
+/// claims the next group and fetches its first input into `carry`.
 ///
-/// On any error the window is dropped first, which drops its GETs in flight
-/// and the row groups it holds and releases their charges, and then a
-/// decode still running is waited for, so `slot` holds the worker's state
-/// again when this returns.
-async fn read_group(
-    ctx: &SpillContext<'_>,
+/// On any error the window and the carry are dropped first, which drops
+/// their GETs in flight and the row groups they hold and releases their
+/// charges, and then a decode still running is waited for, so `slot` holds
+/// the worker's state again when this returns.
+async fn read_group<'f>(
+    ctx: &'f SpillContext<'_>,
     slot: &mut Option<WorkerState>,
-    group: Range<usize>,
+    mut window: ReadWindow<'f>,
+    carry: &mut Option<Carry<'f>>,
     fetch_renewal: &mut RenewalSpacing,
     block_renewal: &mut RenewalSpacing,
 ) -> Result<Vec<GatheredBlock>, SpillError> {
-    let mut window = ReadWindow::new(ctx, group);
     let mut decode: Option<DecodeJob> = None;
     let mut blocks: Vec<GatheredBlock> = Vec::new();
     let read = drive_group(
         ctx,
         slot,
         &mut window,
+        carry,
         &mut decode,
         &mut blocks,
         fetch_renewal,
@@ -1412,6 +1536,9 @@ async fn read_group(
     )
     .await;
     drop(window);
+    if read.is_err() {
+        *carry = None;
+    }
     if let Some(job) = decode.take()
         && let Ok((state, _)) = job.await
     {
@@ -1420,15 +1547,17 @@ async fn read_group(
     read.map(|()| blocks)
 }
 
-/// [`read_group`]'s loop. The decode's join handle and the window's GETs
-/// are polled together in one `poll_fn`: a GET issued ahead advances only
-/// when something polls it, and the worker is otherwise parked on the
-/// decode. `decode` is `None` whenever no decode is running, so the caller
-/// can tell whether one is left to wait for.
+/// [`read_group`]'s loop. The decode's join handle, the window's GETs and
+/// the carry's are polled together in one `poll_fn`: a GET issued ahead
+/// advances only when something polls it, and the worker is otherwise
+/// parked on the decode. `decode` is `None` whenever no decode is running,
+/// so the caller can tell whether one is left to wait for.
+#[allow(clippy::too_many_arguments)]
 async fn drive_group<'f>(
     ctx: &'f SpillContext<'_>,
     slot: &mut Option<WorkerState>,
-    window: &mut ReadWindow<'f, '_>,
+    window: &mut ReadWindow<'f>,
+    carry: &mut Option<Carry<'f>>,
     decode: &mut Option<DecodeJob>,
     blocks: &mut Vec<GatheredBlock>,
     fetch_renewal: &mut RenewalSpacing,
@@ -1442,7 +1571,10 @@ async fn drive_group<'f>(
             Some(stopped) if decode.is_none() => return Err(stopped),
             // A decode is still running: issue nothing more and wait for it.
             Some(_) => {}
-            None => window.issue(decode.is_some())?,
+            None => {
+                window.issue(ctx, decode.is_some())?;
+                window.carry_ahead(ctx, carry)?;
+            }
         }
         if decode.is_none() {
             if let Some((input, fetched, charged)) = window.take_landed() {
@@ -1469,10 +1601,15 @@ async fn drive_group<'f>(
                 )));
             }
         }
-        window.note(decode.is_some());
+        window.note(ctx, decode.is_some(), carry.as_ref());
         let waiting = decode.is_none().then(tokio::time::Instant::now);
         let event = poll_fn(|cx| {
-            let landed = match window.poll_landings(cx) {
+            // The group's own GETs first, in the order they were issued.
+            let landed = window.poll_landings(cx).and_then(|landed| {
+                let carried = carry.as_mut().map_or(Ok(0), |a| a.poll_landings(cx))?;
+                Ok(landed + carried)
+            });
+            let landed = match landed {
                 Ok(landed) => landed,
                 Err(e) => return Poll::Ready(GroupEvent::Failed(e)),
             };
@@ -1504,7 +1641,8 @@ async fn drive_group<'f>(
                 Some(decoded?)
             }
         };
-        for _ in 0..window.take_landings() {
+        let carried = carry.as_mut().map_or(0, Carry::take_landings);
+        for _ in 0..window.take_landings() + carried {
             fetch_renewal.tick(ctx.config, ctx.store).await?;
         }
         if let Some(decoded) = decoded {
@@ -1521,7 +1659,7 @@ async fn drive_group<'f>(
 /// One row group GET, boxed so a window can hold GETs of several inputs.
 type GroupFetch<'f> = Pin<Box<dyn Future<Output = Result<Bytes, MaintainError>> + Send + 'f>>;
 
-/// One planned row group of an input in a [`ReadWindow`].
+/// One planned row group of an input in a [`ReadWindow`] or a [`Carry`].
 enum GroupSlot<'f> {
     /// Not issued: the worker's GETs in flight were at the cap.
     Queued,
@@ -1530,7 +1668,7 @@ enum GroupSlot<'f> {
     Landed(Bytes),
 }
 
-/// One input of a [`ReadWindow`].
+/// One input of a [`ReadWindow`], or the one a [`Carry`] holds.
 struct WindowInput<'f> {
     /// The input's index in canonical order.
     input: usize,
@@ -1547,6 +1685,168 @@ struct WindowInput<'f> {
     estimate: u64,
 }
 
+impl<'f> WindowInput<'f> {
+    /// `input` as admitted, no GET issued. The caller charges `plan.raw`.
+    fn admitted(input: usize, plan: &InputPlan) -> Self {
+        WindowInput {
+            input,
+            slots: plan.groups.iter().map(|_| GroupSlot::Queued).collect(),
+            issued: 0,
+            missing: plan.groups.len(),
+            charged: plan.raw,
+            estimate: plan.estimate,
+        }
+    }
+
+    fn all_issued(&self) -> bool {
+        self.issued >= self.slots.len()
+    }
+
+    /// Issue the GET of the next row group not issued. The caller counts it
+    /// in flight.
+    fn issue_next(&mut self, ctx: &'f SpillContext<'_>) -> Result<(), SpillError> {
+        let (catalog, plan) = ctx.input(self.input)?;
+        let (Some((loc, _)), Some(slot)) = (
+            plan.groups.get(self.issued),
+            self.slots.get_mut(self.issued),
+        ) else {
+            return Err(invariant(format!(
+                "input {} row group {} past its plan",
+                self.input, self.issued
+            )));
+        };
+        *slot = GroupSlot::InFlight(
+            loc.byte_len(),
+            Box::pin(fetch_block(
+                ctx.store,
+                &catalog.object_key,
+                loc,
+                ctx.config.request_ledger.as_ref(),
+            )),
+        );
+        self.issued += 1;
+        Ok(())
+    }
+
+    /// Poll the input's GETs in flight, in the order issued, and keep what
+    /// landed, each taken off `in_flight` and its charge in `charges` set to
+    /// the landed length. Returns the row groups that landed in this call,
+    /// or the first GET error.
+    fn poll_landings(
+        &mut self,
+        cx: &mut Context<'_>,
+        charges: &mut SpillCharges,
+        in_flight: &mut usize,
+    ) -> Result<usize, SpillError> {
+        let mut landed = 0usize;
+        if self.missing == 0 {
+            return Ok(landed);
+        }
+        let issued = self.issued;
+        for slot in self.slots.iter_mut().take(issued) {
+            let GroupSlot::InFlight(asked, fetch) = slot else {
+                continue;
+            };
+            let Poll::Ready(got) = fetch.as_mut().poll(cx) else {
+                continue;
+            };
+            let asked = *asked;
+            *in_flight -= 1;
+            let data = match got {
+                Ok(data) => data,
+                Err(e) => {
+                    *slot = GroupSlot::Queued;
+                    return Err(e.into());
+                }
+            };
+            let len = data.len() as u64;
+            if len > asked {
+                charges.fetched(len - asked);
+            } else {
+                charges.release_fetched(asked - len);
+            }
+            self.charged = self.charged.saturating_sub(asked).saturating_add(len);
+            *slot = GroupSlot::Landed(data);
+            self.missing -= 1;
+            landed += 1;
+        }
+        Ok(landed)
+    }
+}
+
+/// The first input of the group a worker claimed ahead, admitted while the
+/// worker still holds the group before it, with its row group GETs.
+///
+/// A worker admits it once its [`ReadWindow`] has issued every GET of its
+/// group, a GET is free under `input_read_concurrency` and
+/// [`SpillContext::claim_ahead`] hands it a group. The carry's GETs count
+/// against that cap with the window's. Its fetched bytes are charged when
+/// it is admitted and set right as each row group lands. The next
+/// [`ReadWindow`] takes it over as its first input
+/// ([`ReadWindow::seeded`]); dropping it instead drops its GETs and its
+/// landed row groups and releases what it has charged.
+struct Carry<'f> {
+    /// The group claimed, whose first input `held` is.
+    group: Range<usize>,
+    held: WindowInput<'f>,
+    /// GETs issued and not landed.
+    in_flight: usize,
+    /// Row groups landed since [`Self::take_landings`] was last called.
+    landings: usize,
+    charges: SpillCharges,
+}
+
+impl<'f> Carry<'f> {
+    /// The carry of `group`'s first input, charged and with no GET issued.
+    fn admit(ctx: &'f SpillContext<'_>, group: Range<usize>) -> Result<Self, SpillError> {
+        let (_, plan) = ctx.input(group.start)?;
+        let mut charges = SpillCharges::new(
+            ctx.config.merge_memory_tracker.clone(),
+            Arc::clone(&ctx.meter),
+        );
+        charges.fetched(plan.raw);
+        Ok(Carry {
+            held: WindowInput::admitted(group.start, plan),
+            group,
+            in_flight: 0,
+            landings: 0,
+            charges,
+        })
+    }
+
+    /// Issue the input's GETs, in planned order, while the worker has fewer
+    /// than `input_read_concurrency` in flight: these and the `others` its
+    /// window has.
+    fn issue(&mut self, ctx: &'f SpillContext<'_>, others: usize) -> Result<(), SpillError> {
+        let cap = ctx.config.input_read_concurrency.max(1);
+        while !self.held.all_issued() && others.saturating_add(self.in_flight) < cap {
+            self.held.issue_next(ctx)?;
+            self.in_flight += 1;
+        }
+        Ok(())
+    }
+
+    /// Poll the GETs in flight and keep what landed. Returns the row groups
+    /// that landed in this call, or the first GET error, after which the
+    /// carry is only fit to be dropped.
+    fn poll_landings(&mut self, cx: &mut Context<'_>) -> Result<usize, SpillError> {
+        if self.in_flight == 0 {
+            return Ok(0);
+        }
+        let landed = self
+            .held
+            .poll_landings(cx, &mut self.charges, &mut self.in_flight)?;
+        self.landings += landed;
+        Ok(landed)
+    }
+
+    /// The row groups landed since the last call, for the claim renewal
+    /// spacing.
+    fn take_landings(&mut self) -> usize {
+        std::mem::take(&mut self.landings)
+    }
+}
+
 /// One worker's reads of one group: the inputs it has admitted and not yet
 /// handed to a decode, in canonical order, with their row group GETs.
 ///
@@ -1561,18 +1861,21 @@ struct WindowInput<'f> {
 /// At most `input_read_concurrency` GETs are in flight for the whole
 /// window, the current input's included. GETs are issued in (canonical
 /// input, planned row group) order, and an input is admitted only once the
-/// one before it has every row group issued.
+/// one before it has every row group issued. Once the group's last GET is
+/// issued the window issues nothing more, and the GETs the cap leaves free
+/// go to the worker's [`Carry`] ([`Self::carry_ahead`]).
 ///
 /// An input's fetched bytes are charged when it is admitted and set right
 /// as each row group lands. Dropping the window drops its GETs and its
 /// landed row groups and releases what it still has charged.
-struct ReadWindow<'f, 'a> {
-    ctx: &'f SpillContext<'a>,
+struct ReadWindow<'f> {
     inputs: VecDeque<WindowInput<'f>>,
     /// The next input of the group to admit.
     next: usize,
     /// The group's end.
     end: usize,
+    /// The group's inputs' [`InputPlan::estimate`], summed.
+    group_estimate: u64,
     /// GETs issued and not landed.
     in_flight: usize,
     /// `charged` and `estimate` summed over `inputs`.
@@ -1583,13 +1886,20 @@ struct ReadWindow<'f, 'a> {
     charges: SpillCharges,
 }
 
-impl<'f, 'a> ReadWindow<'f, 'a> {
-    fn new(ctx: &'f SpillContext<'a>, group: Range<usize>) -> Self {
-        ReadWindow {
-            ctx,
+impl<'f> ReadWindow<'f> {
+    fn new(ctx: &SpillContext<'_>, group: Range<usize>) -> Result<Self, SpillError> {
+        let end = group.end.max(group.start);
+        let plans = ctx
+            .plans
+            .get(group.start..end)
+            .ok_or_else(|| invariant(format!("group {group:?} past the unit")))?;
+        Ok(ReadWindow {
             inputs: VecDeque::new(),
             next: group.start,
-            end: group.end.max(group.start),
+            end,
+            group_estimate: plans
+                .iter()
+                .fold(0u64, |a, plan| a.saturating_add(plan.estimate)),
             in_flight: 0,
             raw: 0,
             estimate: 0,
@@ -1598,12 +1908,66 @@ impl<'f, 'a> ReadWindow<'f, 'a> {
                 ctx.config.merge_memory_tracker.clone(),
                 Arc::clone(&ctx.meter),
             ),
-        }
+        })
+    }
+
+    /// The window of the group `carry` claimed, with the carried input as
+    /// its first: admitted, its GETs issued so far still in flight or
+    /// landed, and its charge moved to the window.
+    fn seeded(ctx: &SpillContext<'_>, carry: Carry<'f>) -> Result<Self, SpillError> {
+        let Carry {
+            group,
+            held,
+            in_flight,
+            landings,
+            mut charges,
+        } = carry;
+        let mut window = Self::new(ctx, group)?;
+        let charged = charges.fetched;
+        charges.hand_fetched(&mut window.charges, charged);
+        window.next += 1;
+        window.in_flight = in_flight;
+        window.landings = landings;
+        window.raw = held.charged;
+        window.estimate = held.estimate;
+        window.inputs.push_back(held);
+        Ok(window)
     }
 
     /// The group's inputs not yet handed to a decode.
     fn left(&self) -> usize {
         self.inputs.len() + (self.end - self.next)
+    }
+
+    /// Whether every GET of the group has been issued.
+    fn all_issued(&self) -> bool {
+        self.next >= self.end && self.inputs.back().is_none_or(WindowInput::all_issued)
+    }
+
+    /// Once every GET of the group is issued: claim the next group and
+    /// admit its first input into `carry`, if the worker holds no carry, a
+    /// GET is free under the cap and [`SpillContext::claim_ahead`] allows
+    /// it; then issue the carry's GETs the cap leaves free. The caller has
+    /// checked that the worker is not stopped.
+    fn carry_ahead(
+        &self,
+        ctx: &'f SpillContext<'_>,
+        carry: &mut Option<Carry<'f>>,
+    ) -> Result<(), SpillError> {
+        if !self.all_issued() {
+            return Ok(());
+        }
+        if carry.is_none()
+            && self.in_flight < ctx.config.input_read_concurrency.max(1)
+            && let Some(group) = ctx.claim_ahead(self.group_estimate)
+        {
+            *carry = Some(Carry::admit(ctx, group)?);
+            ctx.windows.carry_inputs.fetch_add(1, Ordering::Relaxed);
+        }
+        match carry.as_mut() {
+            Some(ahead) => ahead.issue(ctx, self.in_flight),
+            None => Ok(()),
+        }
     }
 
     /// The inputs ahead, their charged bytes and their estimates, with a
@@ -1619,43 +1983,31 @@ impl<'f, 'a> ReadWindow<'f, 'a> {
         }
     }
 
-    /// Record what is ahead on the spill's window meter.
-    fn note(&self, decoding: bool) {
-        let (inputs, raw, _) = self.ahead(decoding);
-        let windows = &self.ctx.windows;
-        windows.inputs_max.fetch_max(inputs, Ordering::Relaxed);
-        windows.bytes_peak.fetch_max(raw, Ordering::Relaxed);
+    /// Record what is ahead on the spill's window meter: the window's
+    /// inputs ahead and the worker's carry.
+    fn note(&self, ctx: &SpillContext<'_>, decoding: bool, carry: Option<&Carry<'_>>) {
+        let (mut inputs, mut raw, _) = self.ahead(decoding);
+        if let Some(ahead) = carry {
+            inputs += 1;
+            raw = raw.saturating_add(ahead.held.charged);
+        }
+        ctx.windows.inputs_max.fetch_max(inputs, Ordering::Relaxed);
+        ctx.windows.bytes_peak.fetch_max(raw, Ordering::Relaxed);
     }
 
     /// Issue every GET the cap allows and admit every input the cap and
     /// [`admit_ahead`] allow, in order, stopping at the first that has to
     /// wait.
-    fn issue(&mut self, decoding: bool) -> Result<(), SpillError> {
-        let ctx = self.ctx;
+    fn issue(&mut self, ctx: &'f SpillContext<'_>, decoding: bool) -> Result<(), SpillError> {
         let cap = ctx.config.input_read_concurrency.max(1);
-        let ledger = ctx.config.request_ledger.as_ref();
         loop {
             if let Some(last) = self.inputs.back_mut()
-                && last.issued < last.slots.len()
+                && !last.all_issued()
             {
                 if self.in_flight >= cap {
                     return Ok(());
                 }
-                let (catalog, plan) = ctx.input(last.input)?;
-                let (Some((loc, _)), Some(slot)) = (
-                    plan.groups.get(last.issued),
-                    last.slots.get_mut(last.issued),
-                ) else {
-                    return Err(invariant(format!(
-                        "input {} row group {} past its plan",
-                        last.input, last.issued
-                    )));
-                };
-                *slot = GroupSlot::InFlight(
-                    loc.byte_len(),
-                    Box::pin(fetch_block(ctx.store, &catalog.object_key, loc, ledger)),
-                );
-                last.issued += 1;
+                last.issue_next(ctx)?;
                 self.in_flight += 1;
                 continue;
             }
@@ -1675,14 +2027,7 @@ impl<'f, 'a> ReadWindow<'f, 'a> {
             self.charges.fetched(plan.raw);
             self.raw = self.raw.saturating_add(plan.raw);
             self.estimate = self.estimate.saturating_add(plan.estimate);
-            self.inputs.push_back(WindowInput {
-                input,
-                slots: plan.groups.iter().map(|_| GroupSlot::Queued).collect(),
-                issued: 0,
-                missing: plan.groups.len(),
-                charged: plan.raw,
-                estimate: plan.estimate,
-            });
+            self.inputs.push_back(WindowInput::admitted(input, plan));
             self.next += 1;
         }
     }
@@ -1696,38 +2041,10 @@ impl<'f, 'a> ReadWindow<'f, 'a> {
             if self.in_flight == 0 {
                 break;
             }
-            if held.missing == 0 {
-                continue;
-            }
-            let issued = held.issued;
-            for slot in held.slots.iter_mut().take(issued) {
-                let GroupSlot::InFlight(asked, fetch) = slot else {
-                    continue;
-                };
-                let Poll::Ready(got) = fetch.as_mut().poll(cx) else {
-                    continue;
-                };
-                let asked = *asked;
-                self.in_flight -= 1;
-                let data = match got {
-                    Ok(data) => data,
-                    Err(e) => {
-                        *slot = GroupSlot::Queued;
-                        return Err(e.into());
-                    }
-                };
-                let len = data.len() as u64;
-                if len > asked {
-                    self.charges.fetched(len - asked);
-                } else {
-                    self.charges.release_fetched(asked - len);
-                }
-                held.charged = held.charged.saturating_sub(asked).saturating_add(len);
-                self.raw = self.raw.saturating_sub(asked).saturating_add(len);
-                *slot = GroupSlot::Landed(data);
-                held.missing -= 1;
-                landed += 1;
-            }
+            let before = held.charged;
+            let polled = held.poll_landings(cx, &mut self.charges, &mut self.in_flight);
+            self.raw = self.raw.saturating_sub(before).saturating_add(held.charged);
+            landed += polled?;
         }
         self.landings += landed;
         Ok(landed)
@@ -1779,7 +2096,9 @@ mod tests {
         AttrValue, ColumnarLogBatch, FieldType, LogRecord, ObjectIdentity, Predicate, RlogConfig,
         RlogReader, RlogWriter, stream_attrs_bytes,
     };
-    use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, GateHandle, Occurrence, Op, Rule, ScriptedFault,
+    };
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{
         Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
@@ -3194,7 +3513,13 @@ mod tests {
 
     /// `f`'s objects on a [`FaultStore`] over a fresh [`CountingStore`].
     async fn gated_store(f: &Fixture) -> Arc<FaultStore<CountingStore>> {
-        let store = FaultStore::new(CountingStore::default(), FaultPlan::empty());
+        faulted_store(f, FaultPlan::empty()).await
+    }
+
+    /// `f`'s objects on a [`FaultStore`] under `plan`, over a fresh
+    /// [`CountingStore`]. `plan` must let the PUTs through.
+    async fn faulted_store(f: &Fixture, plan: FaultPlan) -> Arc<FaultStore<CountingStore>> {
+        let store = FaultStore::new(CountingStore::default(), plan);
         for (catalog, bytes) in f.catalogs.iter().zip(&f.objects) {
             store
                 .put(&catalog.object_key, bytes.clone(), PutOptions::default())
@@ -3217,6 +3542,18 @@ mod tests {
         config: CompactorConfig,
         params: SpillParams,
     ) -> Spawned {
+        let allowance = Arc::new(ByteAllowance::new(u64::MAX));
+        spawn_spill_with(store, f, config, params, allowance)
+    }
+
+    /// [`spawn_spill`] charging its extent writes to `allowance`.
+    fn spawn_spill_with(
+        store: Arc<dyn ObjectStoreBackend>,
+        f: &Fixture,
+        config: CompactorConfig,
+        params: SpillParams,
+        allowance: Arc<dyn ScratchAllowance>,
+    ) -> Spawned {
         let unit = unit_dir();
         let stop = Arc::new(LevelStop::new(1));
         let (catalogs, stream_ids) = (Arc::clone(&f.catalogs), f.stream_ids.clone());
@@ -3229,7 +3566,7 @@ mod tests {
                 &stream_ids,
                 &dir,
                 &ranges_of(stream_ids.len(), 7),
-                Arc::new(ByteAllowance::new(u64::MAX)),
+                allowance,
                 &params,
                 &token,
             )
@@ -3519,10 +3856,16 @@ mod tests {
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
-    /// The group share bounds the window: with the share pinned at 4, 2 and
-    /// 1 inputs' estimates, over six inputs of one estimate, a worker has
-    /// at most 3, 1 and 0 inputs ahead, holding the fetched bytes of the
-    /// largest group less its first input, within the share.
+    /// The group share bounds the window and the carry. Over six inputs of
+    /// one estimate `E`, one row group each and at most `R` fetched bytes,
+    /// a share of `k E + R` cuts groups of `k` inputs, and one worker has
+    /// the other `k - 1` inputs of its group ahead and the next group's
+    /// first input carried: 4, 2 and 1 inputs ahead at `k` of 4, 2 and 1,
+    /// with 1, 2 and 5 inputs carried. A share of `4 E` cuts groups of 3,
+    /// since the plan keeps `R` back, and one of `E` cuts groups of one
+    /// input and carries nothing, since the group's price leaves no room in
+    /// the share. The bytes ahead are the fetched bytes of the largest such
+    /// set, within the share less the current input's estimate.
     #[tokio::test]
     async fn the_group_share_bounds_the_inputs_read_ahead() {
         let f = cluster_fixture().await;
@@ -3536,26 +3879,61 @@ mod tests {
             assert_eq!((plan.estimate, plan.groups.len()), (estimate, 1));
             assert!(plan.raw <= plan.estimate, "{plan:?}");
         }
+        let largest_raw = plans.iter().map(|p| p.raw).max().expect("inputs");
         let estimates = vec![estimate; plans.len()];
-        for (share_inputs, groups, ahead) in [(4u64, 2usize, 3usize), (2, 3, 1), (1, 6, 0)] {
-            let share = estimate * share_inputs;
+        // (share, groups, inputs ahead at most, inputs carried)
+        for (share, groups, ahead, carried) in [
+            (estimate * 4 + largest_raw, 2usize, 4usize, 1usize),
+            (estimate * 2 + largest_raw, 3, 2, 2),
+            (estimate + largest_raw, 6, 1, 5),
+            (estimate * 4, 2, 3, 1),
+            (estimate, 6, 0, 0),
+        ] {
             let (spilled, unit) = spill(&f, &params(share, 1)).await;
-            let bytes = plan_groups(&estimates, share)
-                .into_iter()
-                .map(|g| plans[g.start + 1..g.end].iter().map(|p| p.raw).sum::<u64>())
+            let cut = plan_groups(&estimates, share - largest_raw);
+            let bytes = cut
+                .iter()
+                .enumerate()
+                .map(|(g, group)| {
+                    let window: u64 = plans[group.start + 1..group.end]
+                        .iter()
+                        .map(|p| p.raw)
+                        .sum();
+                    let carry = match cut.get(g + 1) {
+                        Some(next) if carried > 0 => plans[next.start].raw,
+                        _ => 0,
+                    };
+                    window + carry
+                })
                 .max()
                 .expect("groups");
             assert_eq!(
                 (
                     spilled.groups,
                     spilled.read_ahead_inputs_max,
-                    spilled.read_ahead_bytes_peak
+                    spilled.read_ahead_bytes_peak,
+                    spilled.carry_inputs
                 ),
-                (groups, ahead, bytes),
-                "a share of {share_inputs} inputs"
+                (groups, ahead, bytes, carried),
+                "a share of {share} at an estimate of {estimate}"
             );
             assert!(bytes <= share - estimate, "{bytes} ahead of {share}");
             assert_eq!(bytes == 0, ahead == 0);
+            // The share prices decoded bytes. A group of two or more inputs
+            // holds its charges within it, the carry's included. A group
+            // of one input holds its own fetched bytes beside its whole
+            // estimate, carry or none, so its peak is within the share
+            // plus one input's fetched bytes.
+            let room = if spilled.groups == plans.len() {
+                share + largest_raw
+            } else {
+                share
+            };
+            assert!(
+                spilled.peak_tracked_bytes <= room,
+                "a peak of {} at a share of {share}",
+                spilled.peak_tracked_bytes
+            );
             assert_rows(
                 &per_stream(&read_back(&spilled), f.stream_ids.len()),
                 &f.expected,
@@ -3661,7 +4039,7 @@ mod tests {
         assert_eq!(
             tracker.live_bytes().fetched,
             raws[..4].iter().sum::<u64>(),
-            "an input's fetched bytes are charged when its GET is issued"
+            "an input's fetched bytes are charged when it enters the window"
         );
         assert!(gate.release(gate.held()[0]));
         assert_eq!(held_keys(&gate, 4).await, keys(1..5));
@@ -3709,6 +4087,693 @@ mod tests {
             .collect();
         reached.sort();
         assert_eq!(reached, keys(0..2), "the dropped GETs reached the store");
+        assert_eq!(std::fs::read_dir(&spawned.unit).expect("unit").count(), 0);
+        std::fs::remove_dir_all(&spawned.unit).expect("cleanup");
+    }
+
+    fn cluster_key(i: usize) -> String {
+        format!("spill/cluster-{i:04}.rlog")
+    }
+
+    /// A gate on every GET of [`cluster_fixture`]'s inputs.
+    fn cluster_gate(store: &FaultStore<CountingStore>) -> GateHandle {
+        store.hold(
+            Op::Get,
+            Some("spill/cluster-".to_string()),
+            Occurrence::Always,
+        )
+    }
+
+    /// The group share that cuts [`cluster_fixture`]'s six inputs into
+    /// groups of `inputs` and leaves room for a carry: `inputs` estimates
+    /// and the largest input's fetched bytes.
+    fn cluster_share(f: &Fixture, inputs: u64) -> u64 {
+        let largest_raw = input_raws(f).into_iter().max().expect("inputs");
+        input_estimate(f) * inputs + largest_raw
+    }
+
+    /// The tracker's live fetched bytes once they are `want`, or what they
+    /// are after five seconds of waiting for a decode on the blocking pool
+    /// to release its input.
+    async fn fetched_settles(tracker: &MergeMemoryTracker, want: u64) -> u64 {
+        for _ in 0..5_000 {
+            if tracker.live_bytes().fetched == want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        tracker.live_bytes().fetched
+    }
+
+    /// [`admit_carry`]: the next group's first input is carried while its
+    /// fetched bytes are within its own estimate and, added to the current
+    /// group's price, within the share.
+    #[test]
+    fn an_input_is_carried_within_its_estimate_and_the_share() {
+        // (group_estimate, share, raw, estimate), admitted
+        let table = [
+            ((0, 0, 0, 0), true),
+            ((10, 15, 5, 5), true),
+            ((10, 15, 4, 5), true),
+            // Over its own estimate, with room left in the share.
+            ((10, 100, 6, 5), false),
+            // One byte past the share, from the group and from the share.
+            ((11, 15, 5, 5), false),
+            ((10, 14, 5, 5), false),
+            // A group priced at the whole share leaves room for nothing.
+            ((15, 15, 1, 1), false),
+            ((15, 15, 0, 0), true),
+            ((u64::MAX, u64::MAX, 1, 1), true),
+        ];
+        for ((group_estimate, share, raw, estimate), want) in table {
+            assert_eq!(
+                admit_carry(group_estimate, share, raw, estimate),
+                want,
+                "{raw} of {estimate} beside {group_estimate} of {share}"
+            );
+        }
+    }
+
+    /// While a group's last input decodes, the worker has the next group's
+    /// first input in flight and nothing else. One worker over three groups
+    /// of two inputs at `input_read_concurrency` 4, every GET gated: the
+    /// GETs of inputs 0 and 1 and of input 2, the next group's first, are
+    /// held before any is released. With input 0 decoded, the runtime's one
+    /// blocking thread parked and input 1 released, input 1's decode is
+    /// handed to the pool and cannot finish: the only GET held is input
+    /// 2's, charged beside input 1's bytes. Once the decode runs, group 1
+    /// starts from that GET, with input 3 and input 4, the last group's
+    /// first, behind it. Two inputs are carried, each row group is fetched
+    /// once and every row comes back.
+    #[test]
+    fn a_worker_fetches_the_next_groups_first_input_while_it_decodes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let f = cluster_fixture().await;
+            let raws = input_raws(&f);
+            let store = gated_store(&f).await;
+            let gate = cluster_gate(&store);
+            let tracker = MergeMemoryTracker::new();
+            let config = CompactorConfig {
+                input_read_concurrency: 4,
+                merge_memory_tracker: Some(tracker.clone()),
+                ..CompactorConfig::default()
+            };
+            let spawned = spawn_spill(
+                Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
+                &f,
+                config,
+                params(cluster_share(&f, 2), 1),
+            );
+            let keys = |inputs: Range<usize>| inputs.map(cluster_key).collect::<Vec<_>>();
+            let reached = || {
+                let mut keys: Vec<String> = store
+                    .inner()
+                    .ranged()
+                    .into_iter()
+                    .map(|((key, ..), n)| {
+                        assert_eq!(n, 1, "{key}");
+                        key
+                    })
+                    .collect();
+                keys.sort();
+                keys
+            };
+            assert_eq!(held_keys(&gate, 3).await, keys(0..3));
+            assert_eq!(tracker.live_bytes().fetched, raws[..3].iter().sum::<u64>());
+
+            // Input 0 decodes and gives back its fetched bytes.
+            assert!(gate.release(gate.held()[0]));
+            let ahead = raws[1] + raws[2];
+            assert_eq!(fetched_settles(&tracker, ahead).await, ahead);
+            assert_eq!(held_keys(&gate, 2).await, keys(1..3));
+
+            // Input 1's decode queues behind a job that holds the pool's
+            // one thread, so the worker stays parked on it.
+            let (unpark, parked) = std::sync::mpsc::channel::<()>();
+            let parking = tokio::task::spawn_blocking(move || parked.recv().is_ok());
+            assert!(gate.release(gate.held()[0]));
+            assert_eq!(
+                held_keys(&gate, 1).await,
+                keys(2..3),
+                "GETs held while the group's last input decodes"
+            );
+            assert_eq!(reached(), keys(0..2));
+            assert_eq!(tracker.live_bytes().fetched, ahead);
+
+            unpark.send(()).expect("unpark");
+            assert!(parking.await.expect("join"));
+            assert_eq!(held_keys(&gate, 3).await, keys(2..5));
+            assert_eq!(
+                tracker.live_bytes().fetched,
+                raws[2..5].iter().sum::<u64>(),
+                "the carried input stays charged as the next window's first"
+            );
+            assert!(gate.release(gate.held()[0]));
+            assert!(gate.release(gate.held()[0]));
+            assert_eq!(held_keys(&gate, 2).await, keys(4..6));
+            assert!(gate.release(gate.held()[0]));
+            assert!(gate.release(gate.held()[0]));
+
+            let spilled = spawned.task.await.expect("join").expect("spill");
+            assert_eq!(
+                (
+                    spilled.groups,
+                    spilled.workers,
+                    spilled.carry_inputs,
+                    spilled.fetches
+                ),
+                (3, 1, 2, 6)
+            );
+            assert_eq!(reached(), keys(0..6));
+            let live = tracker.live_bytes();
+            assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
+            assert_rows(
+                &per_stream(&read_back(&spilled), f.stream_ids.len()),
+                &f.expected,
+                "carried",
+            );
+            drop(spilled);
+            std::fs::remove_dir_all(&spawned.unit).expect("cleanup");
+        });
+    }
+
+    /// A group is claimed ahead only while a GET is free under the cap. One
+    /// worker over groups of two inputs at `input_read_concurrency` 2 has
+    /// inputs 0 and 1 in flight and charged and nothing else: input 2, the
+    /// next group's first, is neither fetched nor charged. Once input 0 has
+    /// landed and decoded, input 2's GET is held behind input 1's and its
+    /// bytes are charged. Two inputs are carried over the three groups.
+    #[tokio::test]
+    async fn a_group_is_claimed_ahead_only_while_a_get_is_free() {
+        let f = cluster_fixture().await;
+        let raws = input_raws(&f);
+        let store = gated_store(&f).await;
+        let gate = cluster_gate(&store);
+        let tracker = MergeMemoryTracker::new();
+        let config = CompactorConfig {
+            input_read_concurrency: 2,
+            merge_memory_tracker: Some(tracker.clone()),
+            ..CompactorConfig::default()
+        };
+        let spawned = spawn_spill(
+            Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
+            &f,
+            config,
+            params(cluster_share(&f, 2), 1),
+        );
+        let keys = |inputs: Range<usize>| inputs.map(cluster_key).collect::<Vec<_>>();
+        assert_eq!(held_keys(&gate, 2).await, keys(0..2));
+        assert_eq!(tracker.live_bytes().fetched, raws[..2].iter().sum::<u64>());
+
+        assert!(gate.release(gate.held()[0]));
+        let ahead = raws[1] + raws[2];
+        assert_eq!(fetched_settles(&tracker, ahead).await, ahead);
+        assert_eq!(held_keys(&gate, 2).await, keys(1..3));
+
+        while !spawned.task.is_finished() {
+            for id in gate.held() {
+                assert!(gate.release(id));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let spilled = spawned.task.await.expect("join").expect("spill");
+        assert_eq!(
+            (spilled.groups, spilled.carry_inputs, spilled.fetches),
+            (3, 2, 6)
+        );
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "claimed under the cap",
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&spawned.unit).expect("cleanup");
+    }
+
+    /// A scratch allowance that admits every write and, once armed, holds
+    /// the next one until `release` gets a message or loses its sender.
+    struct HeldAllowance {
+        armed: AtomicBool,
+        entered: tokio::sync::Notify,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HeldAllowance {
+        /// Whether a write is held, waiting up to five seconds for one.
+        async fn holds_a_write(&self) -> bool {
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.entered.notified())
+                .await
+                .is_ok()
+        }
+    }
+
+    impl ScratchAllowance for HeldAllowance {
+        fn charge(&self, _bytes: u64) -> bool {
+            if self.armed.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                let _ = self.release.lock().expect("lock").recv();
+            }
+            true
+        }
+    }
+
+    /// The carry's GET advances while its worker is parked on a group's
+    /// push. One worker over groups of two inputs, every extent write
+    /// charged at once, has inputs 0 and 1 decoded and its push of group 0
+    /// held inside the scratch allowance, with input 2's GET, the carry,
+    /// the only one held. Released, that GET reaches the store while the
+    /// push is still held. Once the push returns, group 1 starts from the
+    /// carried input, with input 3 and the next carry, input 4, in flight.
+    #[tokio::test]
+    async fn the_carry_is_fetched_while_its_worker_pushes() {
+        let f = cluster_fixture().await;
+        let raws = input_raws(&f);
+        let store = gated_store(&f).await;
+        let gate = cluster_gate(&store);
+        let tracker = MergeMemoryTracker::new();
+        let config = CompactorConfig {
+            input_read_concurrency: 4,
+            merge_memory_tracker: Some(tracker.clone()),
+            ..CompactorConfig::default()
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let allowance = Arc::new(HeldAllowance {
+            armed: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: Mutex::new(held),
+        });
+        let mut spill_params = params(cluster_share(&f, 2), 1);
+        spill_params.extent.buffer_budget_bytes = 1;
+        let spawned = spawn_spill_with(
+            Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
+            &f,
+            config,
+            spill_params,
+            Arc::clone(&allowance) as Arc<dyn ScratchAllowance>,
+        );
+        let keys = |inputs: Range<usize>| inputs.map(cluster_key).collect::<Vec<_>>();
+        let reached = || {
+            let mut keys: Vec<String> = store
+                .inner()
+                .ranged()
+                .into_iter()
+                .map(|((key, ..), _)| key)
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(held_keys(&gate, 3).await, keys(0..3));
+
+        allowance.armed.store(true, Ordering::Release);
+        assert!(gate.release(gate.held()[0]));
+        assert!(gate.release(gate.held()[0]));
+        assert!(
+            allowance.holds_a_write().await,
+            "group 0's push charged no extent write"
+        );
+        assert_eq!(held_keys(&gate, 1).await, keys(2..3));
+        assert_eq!(reached(), keys(0..2));
+
+        assert!(gate.release(gate.held()[0]));
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            reached(),
+            keys(0..3),
+            "the carry's GET reached the store during the push"
+        );
+        assert_eq!(gate.held_count(), 0, "no GET was issued during the push");
+        assert_eq!(tracker.live_bytes().fetched, raws[2]);
+
+        release.send(()).expect("release the push");
+        assert_eq!(held_keys(&gate, 2).await, keys(3..5));
+        assert!(gate.release(gate.held()[0]));
+        assert!(gate.release(gate.held()[0]));
+        assert_eq!(held_keys(&gate, 1).await, keys(5..6));
+        assert!(gate.release(gate.held()[0]));
+        let spilled = spawned.task.await.expect("join").expect("spill");
+        assert_eq!(
+            (spilled.groups, spilled.carry_inputs, spilled.fetches),
+            (3, 2, 6)
+        );
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "pushed",
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&spawned.unit).expect("cleanup");
+    }
+
+    /// One worker over six groups of one input each, every GET taking a
+    /// fixed delay `d` of 40 ms on a paused clock. The worker fetches each
+    /// group's first input with the group before it, so the GETs land two
+    /// at a time: the spill's wall time and its fetch wait are exactly 3
+    /// `d`, 120 ms, with five inputs carried and two GETs in flight at
+    /// most. With no carry each input is waited for in turn, 6 `d`. At
+    /// `input_read_concurrency` 1 the carry's GET waits for the current
+    /// input's, so the spill takes 6 `d`, 240 ms, with the same five inputs
+    /// carried, and the store never has two GETs in flight.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_groups_first_fetch_overlaps_on_the_clock() {
+        let f = cluster_fixture().await;
+        let share = cluster_share(&f, 1);
+        let delay = std::time::Duration::from_millis(40);
+        f.store.set_delay(delay);
+        // (input_read_concurrency, delays, GETs in flight at most)
+        for (concurrency, delays, flying) in [(32usize, 3u32, 2usize), (1, 6, 1)] {
+            f.store.reset();
+            let config = CompactorConfig {
+                input_read_concurrency: concurrency,
+                ..CompactorConfig::default()
+            };
+            let unit = unit_dir();
+            let started = tokio::time::Instant::now();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(share, 1),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            let want = delay * delays;
+            // hygiene-allow: wall-clock -- start_paused: elapsed() reads tokio's injected clock
+            assert_eq!(started.elapsed(), want, "at {concurrency} GETs in flight");
+            let want_ns = want.as_nanos() as u64;
+            assert_eq!(
+                (
+                    spilled.spill_wall_ns,
+                    spilled.fetch_wait_ns,
+                    spilled.groups,
+                    spilled.carry_inputs,
+                    spilled.read_ahead_inputs_max
+                ),
+                (want_ns, want_ns, 6, 5, 1),
+                "at {concurrency} GETs in flight"
+            );
+            assert_eq!(
+                f.store.flying_max(),
+                flying,
+                "at {concurrency} GETs in flight"
+            );
+            let got = f.store.ranged();
+            assert_eq!(
+                (got.len(), got.values().sum::<u64>(), spilled.fetches),
+                (6, 6, 6)
+            );
+            assert_rows(
+                &per_stream(&read_back(&spilled), f.stream_ids.len()),
+                &f.expected,
+                "carried on the clock",
+            );
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    /// An input whose fetched bytes pass its group price is not carried,
+    /// as it is not fetched ahead inside a group. The six one-input groups
+    /// of the test above with input 1 priced one byte under its fetched
+    /// bytes: the worker waits for input 0 alone, fetches input 1 once it
+    /// is its current input and carries inputs 2 to 5, four inputs, in
+    /// exactly 4 delays, 160 ms, where five inputs carried take 3.
+    #[tokio::test(start_paused = true)]
+    async fn an_input_over_its_estimate_is_not_carried() {
+        let f = cluster_fixture().await;
+        let delay = std::time::Duration::from_millis(40);
+        f.store.set_delay(delay);
+        let (spilled, unit) = spill_priced(&f, &params(cluster_share(&f, 1), 1), |i, plan| {
+            assert!(plan.raw <= plan.estimate, "input {i}: {plan:?}");
+            if i == 1 { plan.raw - 1 } else { plan.estimate }
+        })
+        .await;
+        let want_ns = (delay * 4).as_nanos() as u64;
+        assert_eq!(
+            (
+                spilled.spill_wall_ns,
+                spilled.fetch_wait_ns,
+                spilled.groups,
+                spilled.carry_inputs
+            ),
+            (want_ns, want_ns, 6, 4)
+        );
+        assert_eq!(spilled.fetches, 6);
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "priced carry",
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// The cap on GETs in flight spans a window and the carry beside it.
+    /// Over 41 inputs of two or more row groups each, 120 in all, cut into
+    /// 11 groups, with every GET taking a fixed delay on a paused clock,
+    /// one worker at `input_read_concurrency` 3 carries the first input of
+    /// every group after the first, never has more than 3 GETs in flight,
+    /// issues each row group's GET once, and so takes no fewer than one
+    /// delay per 3 row groups, 40 delays.
+    #[tokio::test(start_paused = true)]
+    async fn the_request_cap_spans_the_window_and_the_carry() {
+        let f = build(main_spec()).await;
+        let plans: Vec<InputPlan> = f
+            .catalogs
+            .iter()
+            .map(|c| plan_input(c, &f.stream_ids).expect("plan"))
+            .collect();
+        for plan in &plans {
+            assert!(plan.groups.len() >= 2 && plan.raw <= plan.estimate);
+        }
+        let row_groups: usize = plans.iter().map(|p| p.groups.len()).sum();
+        assert_eq!(row_groups, 120, "the fixture's row groups");
+        let largest_raw = plans.iter().map(|p| p.raw).max().expect("inputs");
+        let share = input_estimate(&f) * 3 + largest_raw;
+        let delay = std::time::Duration::from_millis(40);
+        f.store.set_delay(delay);
+        let config = CompactorConfig {
+            input_read_concurrency: 3,
+            ..CompactorConfig::default()
+        };
+        let unit = unit_dir();
+        let started = tokio::time::Instant::now();
+        let spilled = spill_with(
+            &f,
+            &config,
+            &params(share, 1),
+            &unit,
+            Arc::new(ByteAllowance::new(u64::MAX)),
+        )
+        .await
+        .expect("spill");
+        assert_eq!(f.store.flying_max(), 3);
+        let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
+        assert_eq!(plan_groups(&estimates, share - largest_raw).len(), 11);
+        assert_eq!(
+            (spilled.groups, spilled.workers, spilled.carry_inputs),
+            (11, 1, 10)
+        );
+        let got = f.store.ranged();
+        assert_eq!(
+            (got.len(), got.values().sum::<u64>(), spilled.fetches),
+            (row_groups, row_groups as u64, row_groups as u64)
+        );
+        // hygiene-allow: wall-clock -- start_paused: elapsed() reads tokio's injected clock
+        assert!(started.elapsed() >= delay * 40, "{:?}", started.elapsed());
+        assert!(spilled.peak_tracked_bytes <= share);
+        assert_rows(
+            &per_stream(&read_back(&spilled), f.stream_ids.len()),
+            &f.expected,
+            "capped carry",
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// The last `workers - 1` groups are not claimed ahead. Three workers
+    /// over three groups each take one group, so each worker's reader holds
+    /// fragments and no input is carried; over six groups a worker claims
+    /// ahead, and every row comes back either way.
+    #[tokio::test]
+    async fn a_worker_leaves_the_last_groups_to_the_other_workers() {
+        let f = cluster_fixture().await;
+        for (share_inputs, groups) in [(2u64, 3usize), (1, 6)] {
+            let (spilled, unit) = spill(&f, &params(cluster_share(&f, share_inputs), 3)).await;
+            assert_eq!((spilled.groups, spilled.workers), (groups, 3));
+            let frags = read_back(&spilled);
+            if groups == 3 {
+                assert_eq!(spilled.carry_inputs, 0);
+                for w in 0..3 {
+                    assert!(frags.iter().any(|fr| fr.reader == w), "worker {w}");
+                }
+            } else {
+                assert!(
+                    (1..=4).contains(&spilled.carry_inputs),
+                    "{} inputs carried",
+                    spilled.carry_inputs
+                );
+            }
+            assert_rows(
+                &per_stream(&frags, f.stream_ids.len()),
+                &f.expected,
+                "three workers",
+            );
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    /// A stop drops the carry with the window. One worker over groups of
+    /// two inputs at `input_read_concurrency` 4 has inputs 0 and 1 in
+    /// flight and input 2, the next group's first, carried, all three
+    /// charged. The level's stop token is set and input 0's GET released:
+    /// the spill returns the stop, the tracker's live terms are zero, the
+    /// GETs of inputs 1 and 2 never reach the store, no further GET was
+    /// issued and the writer's directory is gone.
+    #[tokio::test]
+    async fn a_stop_drops_the_carry_and_its_charges() {
+        let f = cluster_fixture().await;
+        let raws = input_raws(&f);
+        let store = gated_store(&f).await;
+        let gate = cluster_gate(&store);
+        let tracker = MergeMemoryTracker::new();
+        let config = CompactorConfig {
+            input_read_concurrency: 4,
+            merge_memory_tracker: Some(tracker.clone()),
+            ..CompactorConfig::default()
+        };
+        let spawned = spawn_spill(
+            Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
+            &f,
+            config,
+            params(cluster_share(&f, 2), 1),
+        );
+        let keys = |inputs: Range<usize>| inputs.map(cluster_key).collect::<Vec<_>>();
+        assert_eq!(held_keys(&gate, 3).await, keys(0..3));
+        assert_eq!(
+            tracker.live_bytes().fetched,
+            raws[..3].iter().sum::<u64>(),
+            "the carried input's fetched bytes are charged with the group's"
+        );
+
+        spawned.stop.fail(MaintainError::ClaimLost {
+            at: "deadline_between_levels",
+        });
+        assert!(gate.release(gate.held()[0]));
+        let result = spawned.task.await.expect("join");
+        assert!(
+            matches!(
+                &result,
+                Err(SpillError::Maintain(MaintainError::Invariant(m)))
+                    if m.contains("stopped by another worker")
+            ),
+            "{result:?}"
+        );
+        let live = tracker.live_bytes();
+        assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
+
+        let dropped = gate.held_details();
+        assert_eq!(
+            dropped
+                .iter()
+                .map(|(_, _, key)| key.clone())
+                .collect::<Vec<_>>(),
+            keys(1..3),
+            "no GET was issued after the stop"
+        );
+        for (id, ..) in dropped {
+            assert!(gate.release(id));
+        }
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        let reached: Vec<String> = store
+            .inner()
+            .ranged()
+            .into_iter()
+            .map(|((key, ..), n)| {
+                assert_eq!(n, 1, "{key}");
+                key
+            })
+            .collect();
+        assert_eq!(reached, keys(0..1), "the dropped GETs reached the store");
+        assert_eq!(std::fs::read_dir(&spawned.unit).expect("unit").count(), 0);
+        std::fs::remove_dir_all(&spawned.unit).expect("cleanup");
+    }
+
+    /// A carry GET that fails fails the spill. One worker over groups of
+    /// two inputs has inputs 0 and 1 in flight and input 2 carried, whose
+    /// GET the store fails once it is released: the spill returns that
+    /// error, the fault fired once, the tracker's live terms are zero, the
+    /// GETs of inputs 0 and 1 never reach the store and the writer's
+    /// directory is gone.
+    #[tokio::test]
+    async fn a_failed_carry_get_fails_the_spill_and_releases_its_charges() {
+        let f = cluster_fixture().await;
+        let raws = input_raws(&f);
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("carry lost".to_string()))
+                .with_key_contains(cluster_key(2)),
+        );
+        let store = faulted_store(&f, plan).await;
+        let gate = cluster_gate(&store);
+        let tracker = MergeMemoryTracker::new();
+        let config = CompactorConfig {
+            input_read_concurrency: 4,
+            merge_memory_tracker: Some(tracker.clone()),
+            ..CompactorConfig::default()
+        };
+        let spawned = spawn_spill(
+            Arc::clone(&store) as Arc<dyn ObjectStoreBackend>,
+            &f,
+            config,
+            params(cluster_share(&f, 2), 1),
+        );
+        let keys = |inputs: Range<usize>| inputs.map(cluster_key).collect::<Vec<_>>();
+        assert_eq!(held_keys(&gate, 3).await, keys(0..3));
+        assert_eq!(tracker.live_bytes().fetched, raws[..3].iter().sum::<u64>());
+
+        assert!(gate.release(gate.held()[2]));
+        let result = spawned.task.await.expect("join");
+        assert!(
+            matches!(&result, Err(SpillError::Maintain(e)) if e.to_string().contains("carry lost")),
+            "{result:?}"
+        );
+        assert_eq!(
+            store
+                .counters_snapshot()
+                .get(&(Op::Get, FaultKind::Permanent)),
+            Some(&1)
+        );
+        let live = tracker.live_bytes();
+        assert_eq!((live.fetched, live.decoded, live.pass_rows), (0, 0, 0));
+
+        let dropped = gate.held_details();
+        assert_eq!(
+            dropped
+                .iter()
+                .map(|(_, _, key)| key.clone())
+                .collect::<Vec<_>>(),
+            keys(0..2)
+        );
+        for (id, ..) in dropped {
+            assert!(gate.release(id));
+        }
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            store.inner().ranged().is_empty(),
+            "no GET reached the store"
+        );
         assert_eq!(std::fs::read_dir(&spawned.unit).expect("unit").count(), 0);
         std::fs::remove_dir_all(&spawned.unit).expect("cleanup");
     }
