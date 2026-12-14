@@ -11,9 +11,10 @@ use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 /// under a `FilterExec` with a fetch, through pass-through nodes only, with no
 /// TopK above (ADR-3326, serve-if-fits amendment).
 ///
-/// A `LIKE` is never exact, so a `FilterExec` stays above its scan and
-/// DataFusion's `LimitPushdown` stops there: `FilterExec` takes the fetch and
-/// does not push it further. The scan's own `fetch` is an exact per-partition
+/// A `LIKE` on an attribute column is never exact (a body `LIKE` is, pushed as
+/// a `BodyMatch` arm), so a `FilterExec` stays above its scan and DataFusion's
+/// `LimitPushdown` stops there: `FilterExec` takes the fetch and does not push
+/// it further. The scan's own `fetch` is an exact per-partition
 /// cap and cannot be set below an inexact filter, so this rule copies the
 /// filter's fetch into the scan's separate `limit_hint`, which never truncates
 /// output and only spares the whole-segment fast path its verdict.

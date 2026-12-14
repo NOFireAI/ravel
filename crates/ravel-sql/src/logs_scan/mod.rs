@@ -1454,8 +1454,8 @@ pub struct LogsScanExec {
     ts_min: i64,
     ts_max: i64,
     /// Content predicates handed to `RlogReader::scan_pruned` as its per-row
-    /// filter: `has_word` arms, exact, and `Contains` arms, which only drop
-    /// rows the residual `LIKE` would drop too.
+    /// filter: `has_word` and `BodyMatch` arms, exact, and `Contains` arms,
+    /// which only drop rows the residual `LIKE` would drop too.
     content: Arc<Vec<Predicate>>,
     /// Prune-only predicates (attribute equalities) handed to the fetch as
     /// `LogQuery::prune`. They drive POSTINGS block pruning inside the reader
@@ -1680,15 +1680,16 @@ impl LeafDecodeBudget for PoolLeafBudget {
 
 /// [`LogQuery::is_block_predicate_free`] for route selection, reading a prune
 /// list of only `NumNotEq` arms as empty ([`prune_is_rewrite_neutral`]) and a
-/// content list of only `Contains` arms as empty ([`content_is_route_neutral`]).
+/// content list of only `Contains` and `BodyMatch` arms as empty
+/// ([`content_is_route_neutral`]).
 ///
 /// Neither list may move a scan onto the planned route. A `NumNotEq` arm
-/// saves less decode than a plan pass costs in wall time, and a `Contains`
-/// arm excludes no block in a plan pass at all, since no index covers it. The
-/// whole-segment open still carries both: the reader skips every block whose
-/// stat proves min == max == the `NumNotEq` literal, from the skip index the
-/// open reads anyway, and evaluates the `Contains` arm per row of every block
-/// it decodes. The scan records that open's survivor list for row refs. A
+/// saves less decode than a plan pass costs in wall time, and a `Contains` or
+/// `BodyMatch` arm excludes no block in a plan pass at all, since no index
+/// covers it. The whole-segment open still carries both: the reader skips
+/// every block whose stat proves min == max == the `NumNotEq` literal, from
+/// the skip index the open reads anyway, and evaluates the `Contains` and
+/// `BodyMatch` arms per row of every block it decodes. The scan records that open's survivor list for row refs. A
 /// content list holding any other arm (`HasWord`, `Equals`) keeps rejecting.
 fn route_predicate_free(query: &LogQuery) -> bool {
     let clear_prune = !query.prune.is_empty() && prune_is_rewrite_neutral(&query.prune);
@@ -1720,12 +1721,13 @@ enum FastPathRejection {
     /// The snapshot carries a pending selective erasure (ADR-0064 decision 2).
     PendingErasure,
     /// The query carries a stream-attribute arm, a content arm other than
-    /// `Contains`, or a prune-only arm other than `NumNotEq`, so the plan phase
-    /// can exclude a block and the survivor count is not the block count. A
-    /// `NumNotEq`-only prune list and a `Contains`-only content list do not
-    /// reject (`route_predicate_free`): the fast path takes them, the open
-    /// itself drops the blocks the `NumNotEq` arm rules out, and the reader
-    /// evaluates the `Contains` arm per row of every block it decodes.
+    /// `Contains` or `BodyMatch`, or a prune-only arm other than `NumNotEq`,
+    /// so the plan phase can exclude a block and the survivor count is not the
+    /// block count. A `NumNotEq`-only prune list and a content list of only
+    /// `Contains` and `BodyMatch` arms do not reject (`route_predicate_free`):
+    /// the fast path takes them, the open itself drops the blocks the
+    /// `NumNotEq` arm rules out, and the reader evaluates the content arms per
+    /// row of every block it decodes.
     BlockPredicate,
     /// Some relevant segment is not fully contained in the query window (a
     /// partial ts overlap), or its catalog span is ill-formed (`min > max`), so
@@ -2814,8 +2816,9 @@ impl LogsScanExec {
     ///   `[i64::MIN, i64::MAX]`. `self.segments` is already the ts-relevant
     ///   (overlapping) subset the provider resolved, so a fully-out-of-range
     ///   segment never reaches this check;
-    /// - no content predicate (`LogsPushdown::content`: `has_word` arms and
-    ///   `Contains` arms, each evaluated per row and able to drop rows);
+    /// - no content predicate (`LogsPushdown::content`: `has_word`,
+    ///   `Contains` and `BodyMatch` arms, each evaluated per row and able to
+    ///   drop rows);
     /// - no attribute-equality prune predicate (`LogsPushdown::prune`); a prune
     ///   is block-only and widen-safe, so it never changes the row count, but a
     ///   present prune means a predicate was pushed, so treat it as not-exact
@@ -3200,8 +3203,8 @@ impl LogsScanExec {
     ///   carries no block-level predicate
     ///   ([`LogQuery::is_block_predicate_free`]: no content, prune-only,
     ///   stream-attribute, pending-erasure, or exact-key arm), a prune list of
-    ///   only `NumNotEq` arms and a content list of only `Contains` arms
-    ///   excepted ([`route_predicate_free`]), and
+    ///   only `NumNotEq` arms and a content list of only `Contains` and
+    ///   `BodyMatch` arms excepted ([`route_predicate_free`]), and
     /// - every relevant segment has a well-formed span (`min <= max`) and is
     ///   fully CONTAINED in the window
     ///   (`ts_min <= seg.min && seg.max <= ts_max`). Containment is
