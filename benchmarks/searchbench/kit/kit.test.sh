@@ -412,6 +412,9 @@ for r in (1, 2, 3):
                 # check that counts tail-section bytes as data flags it.
                 resolve = 200000 if k == 0 else 0
                 tail = 300000 if k == 0 else int(300000 * float(opts.get("hottail", 0)))
+                # hottailbytes=N: N tail-section bytes on each hot try.
+                if k > 0 and "hottailbytes" in opts:
+                    tail = int(opts["hottailbytes"])
                 if opts.get("coldtail0"):
                     tail = 0
                 data = 1000000
@@ -511,6 +514,11 @@ judge_case "judge reports hot over cold tail-section bytes as 0" 0 '^PASS +hot_t
 # passing, which is what a figure judged against no band would do.
 judge_case "judge fails hot tail-section bytes at 10% of cold" 1 '^MISS +hot_tail_section_ratio +0\.1000 ' hottail=0.1
 # Catches: a cold sum of 0 reported as a ratio of 0, which the band passes.
+# Catches: a ratio rounded before the band check. 15000 of 300000 is exactly
+# the band's 0.05; 15013 is 0.050043, which rounds to 0.0500 and must still
+# fail.
+judge_case "judge passes hot tail-section bytes at exactly 5% of cold" 0 '^PASS +hot_tail_section_ratio +0\.0500 ' hottailbytes=15000
+judge_case "judge fails hot tail-section bytes just above 5% of cold, though it prints 0.0500" 1 '^MISS +hot_tail_section_ratio +0\.0500 ' hottailbytes=15013
 judge_case "judge fails a 0 cold tail-section sum as not computable" 1 '^ERROR +hot_tail_section_ratio not computable' coldtail0=1
 judge_case "judge reports the not-computable ratio as missing, not 0" 1 '^MISSING hot_tail_section_ratio' coldtail0=1
 # Catches: a stats line with no tail-section key refused as unreadable, or

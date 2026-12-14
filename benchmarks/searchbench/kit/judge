@@ -340,7 +340,7 @@ def s3_figures(j, rounds, common, leak_ratio):
         j.error("hot_tail_section_ratio not computable: the cold tries' plan tail-section bytes over the "
                 "common set sum to 0 (hot tries: %d)" % hot_tail)
         return
-    j.emit("hot_tail_section_ratio", round(hot_tail / cold_tail, 4))
+    j.emit("hot_tail_section_ratio", hot_tail / cold_tail)
 
 
 def load_figures(j, out):
