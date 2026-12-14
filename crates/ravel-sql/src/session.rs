@@ -3341,7 +3341,7 @@ mod tests {
                 regex::Regex::new(r"\w{1000}{1000}"),
                 Err(regex::Error::CompiledTooBig(_))
             ));
-            for call in [r"v, '\w{1000}{1000}'",r"v, '\w{1000}{1000}', 'i'"] {
+            for call in [r"v, '\w{1000}{1000}'", r"v, '\w{1000}{1000}', 'i'"] {
                 let sql = format!(
                     "SELECT regexp_like({call}) AS m \
                      FROM (SELECT column1 AS v FROM (VALUES ('a'))) AS t"
