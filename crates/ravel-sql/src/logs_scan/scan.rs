@@ -270,12 +270,11 @@ fn open_segment_subset(
 /// `NumNotEq` arms also takes this path; the open then drops the blocks whose
 /// skip-index stats rule the arm out, and the caller takes the survivor list
 /// from [`LogSegmentScan::survivor_block_indices`]. So does a content list
-/// holding only `Contains` arms: `ctx.query` carries it into the open, the
-/// reader evaluates it per row of every block, and the caller takes the
-/// survivor list the same way. Also used for a segment at
-/// or under the plan bound (ADR-2677 decision 2), which has one owner and no
-/// plan: the open
-/// prunes blocks from the directory the whole read holds, and the caller takes
+/// holding only `Contains` and `BodyMatch` arms: `ctx.query` carries it into
+/// the open, the reader evaluates it per row of every block, and the caller
+/// takes the survivor list the same way. Also used for a segment at or under
+/// the plan bound (ADR-2677 decision 2), which has one owner and no plan: the
+/// open prunes blocks from the directory the whole read holds, and the caller takes
 /// the survivor list from [`LogSegmentScan::survivor_block_indices`].
 fn open_segment_whole(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
     Box::pin(async move {
@@ -312,8 +311,8 @@ fn open_segment_whole(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
 /// yields are the rows [`open_segment_whole`] would have yielded. Under a
 /// `NumNotEq`-only prune list the open itself drops the blocks the arm rules
 /// out, in both entry points alike, and records the survivor list; a
-/// `Contains`-only content list is evaluated per row by the reader in both
-/// alike.
+/// content list of only `Contains` and `BodyMatch` arms is evaluated per row
+/// by the reader in both alike.
 fn open_segment_ranged(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
@@ -1172,11 +1171,10 @@ pub(super) struct RowRefRange {
 ///
 /// The whole-segment fast path has no plan-phase survivor list. When its query
 /// carries a prune or content list (only `NumNotEq` prune arms and `Contains`
-/// content arms reach it, `route_predicate_free`), the open's own survivor
-/// list is passed, so it resolves like an unplanned segment. Otherwise it
-/// passes `None`, and late
-/// materialization resolves the row-ref as a position among the blocks its
-/// own reopen keeps. The two agree only while the open has pruned no block
+/// and `BodyMatch` content arms reach it, `route_predicate_free`), the open's
+/// own survivor list is passed, so it resolves like an unplanned segment.
+/// Otherwise it passes `None`, and late materialization resolves the row-ref
+/// as a position among the blocks its own reopen keeps. The two agree only while the open has pruned no block
 /// before this one, so the decoded block must equal `cursor`, the block's
 /// position in this scan's drain. A block that follows one the open pruned
 /// (its skip index disagreeing with the catalog's bounds) fails with a typed
@@ -1552,7 +1550,8 @@ impl LogScanStream {
     /// the open's survivor list, not the whole segment, is what a row ref
     /// indexes. It tests only that the prune or content list is non-empty:
     /// `route_predicate_free` is the one way onto the fast path with either,
-    /// and it admits only `NumNotEq` prune arms and `Contains` content arms.
+    /// and it admits only `NumNotEq` prune arms and `Contains` and `BodyMatch`
+    /// content arms.
     fn fast_path_records_survivors(&self) -> bool {
         self.fast_whole_segment
             && !(self.ctx.query.prune.is_empty() && self.ctx.query.content.is_empty())

@@ -12,8 +12,8 @@
 //!   scan reports `fetch() == Some(10)`.
 //! - `fetch_pushdown_returns_exact_counts_and_correct_rows`: over four
 //!   partitions, a LIMIT below, at, and above the row count returns exactly
-//!   `min(k, total)` written rows, for a plain scan, `ORDER BY`, and a
-//!   residual `WHERE`.
+//!   `min(k, total)` written rows, for a plain scan, `ORDER BY`, a body
+//!   `LIKE` the scan evaluates under its own fetch, and a residual `WHERE`.
 //! - `single_partition_fetch_is_exact_with_no_limit_above_the_scan`: with one
 //!   partition no limit operator is left above the scan, and the scan alone
 //!   returns exactly `min(k, total)` rows, including a limit that ends inside a
@@ -292,8 +292,8 @@ const TOTAL: usize = SEGS * PER_SEG;
 /// Records whose `ts` interleaves across segments (`i * SEGS + s`, not
 /// `s`-then-`i`), so concatenating segments in snapshot order is not
 /// ts-ascending and the `ORDER BY` case below is non-vacuous. Each body
-/// carries "even"/"odd" by ts parity so a `WHERE body LIKE '%odd%'` residual
-/// has a real, known-size matching subset.
+/// carries "even"/"odd" by ts parity so a `WHERE` on `odd` has a real,
+/// known-size matching subset.
 fn seg_records(s: usize) -> Vec<LogRecord> {
     (0..PER_SEG)
         .map(|i| {
@@ -402,9 +402,13 @@ async fn fetch_pushdown_returns_exact_counts_and_correct_rows() {
         );
     }
 
-    // Case C: a residual WHERE above the scan (a LIKE pattern the scan does
-    // not push as a content prune) plus LIMIT returns exactly the right count
-    // out of the matching subset, never fewer.
+    // Case C: a WHERE plus LIMIT returns exactly the right count out of the
+    // matching subset, never fewer, in both shapes a body filter takes. A body
+    // `LIKE` is pushed Exact as a `BodyMatch` arm, so no `FilterExec` is left
+    // and the LIMIT lands on the scan, whose fetch must count only the rows
+    // its own arm keeps. `strpos` is not pushed, so it stays a residual
+    // `FilterExec` above the scan, which takes the LIMIT and leaves the scan
+    // without a fetch.
     let matching: BTreeSet<(i64, String)> = want
         .iter()
         .filter(|(_, b)| b.contains("odd"))
@@ -414,28 +418,48 @@ async fn fetch_pushdown_returns_exact_counts_and_correct_rows() {
         !matching.is_empty() && matching.len() < TOTAL,
         "fixture must have a proper, nonempty odd/even split"
     );
-    for k in [2usize, matching.len(), matching.len() + 3] {
-        let batches = ctx
-            .sql(&format!(
-                "SELECT ts, body FROM logs WHERE body LIKE '%odd%' LIMIT {k}"
-            ))
-            .await
-            .expect("plan")
-            .collect()
-            .await
-            .expect("collect");
-        let want_count = k.min(matching.len());
-        assert_eq!(
-            total_rows(&batches),
-            want_count,
-            "WHERE body LIKE '%odd%' LIMIT {k} must return exactly {want_count} \
-             matching rows, never fewer"
-        );
-        let got = batches_to_rows(&batches);
-        assert!(
-            got.is_subset(&matching),
-            "every WHERE + LIMIT row must satisfy the residual predicate; got {got:?}"
-        );
+    for (filter, residual) in [
+        ("body LIKE '%odd%'", false),
+        ("strpos(body, 'odd') > 0", true),
+    ] {
+        for k in [2usize, matching.len(), matching.len() + 3] {
+            let plan = ctx
+                .sql(&format!(
+                    "SELECT ts, body FROM logs WHERE {filter} LIMIT {k}"
+                ))
+                .await
+                .expect("plan")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let shown = displayable(plan.as_ref()).indent(true).to_string();
+            assert_eq!(
+                find_by_name(&plan, "FilterExec").is_some(),
+                residual,
+                "WHERE {filter}: a FilterExec above the scan iff the filter is residual; \
+                 plan:\n{shown}"
+            );
+            let scan = find_by_name(&plan, "LogsScanExec").expect("a LogsScanExec leaf");
+            assert_eq!(
+                scan.fetch(),
+                (!residual).then_some(k),
+                "WHERE {filter}: the LIMIT reaches the scan iff no filter is left; \
+                 plan:\n{shown}"
+            );
+            let batches = collect_plan(plan).await;
+            let want_count = k.min(matching.len());
+            assert_eq!(
+                total_rows(&batches),
+                want_count,
+                "WHERE {filter} LIMIT {k} must return exactly {want_count} \
+                 matching rows, never fewer"
+            );
+            let got = batches_to_rows(&batches);
+            assert!(
+                got.is_subset(&matching),
+                "every WHERE {filter} LIMIT {k} row must satisfy the predicate; got {got:?}"
+            );
+        }
     }
 }
 
