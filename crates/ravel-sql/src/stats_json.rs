@@ -46,10 +46,11 @@ use crate::{
 /// its `s3GetWireBytes` unless the statement also loaded a logs `.cstat`.
 ///
 /// Every entry carries `refetchWireBytes` and `refetchGetRequests` (issue
-/// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this phase's GETs
+/// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this entry's GETs
 /// fetched that the statement had already fetched for the same object, and
-/// the GETs that fetched any. They are inside `s3GetWireBytes` and
-/// `s3GetRequests`, not added to them.
+/// the GETs that fetched any. A re-fetch is charged to the entry whose handle
+/// counted the GET ([`ravel_query::RefetchScope::entry`]), so both are inside
+/// the same entry's `s3GetWireBytes` and `s3GetRequests`, not added to them.
 pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
     QueryPhase::ALL
         .iter()

@@ -518,8 +518,8 @@ mod tests {
     }
 
     /// A plan read and a scan read of overlapping bytes: the scan's share of
-    /// the overlap is `OtherPhase` and is charged to the scan phase, the phase
-    /// that issued the re-fetching GET. The uncovered tail is stored under the
+    /// the overlap is `OtherPhase` and is charged to the scan entry, the entry
+    /// of the re-fetching GET. The uncovered tail is stored under the
     /// scan's origin, so a later plan re-read of it is `OtherPhase` too.
     #[test]
     fn another_phase_is_charged_to_the_refetching_phase() {

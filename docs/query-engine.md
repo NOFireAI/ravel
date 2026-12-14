@@ -4648,15 +4648,24 @@ fetched more than once for the same object. They are accounting only:
 nothing about what is fetched changes. The PromQL rendering does not carry
 them.
 
-- `refetchWireBytes`: wire bytes this phase's GETs fetched that an earlier
-  GET of the same statement had already fetched for the same object key.
-- `refetchGetRequests`: this phase's GETs that fetched at least one such
+- `refetchWireBytes`: wire bytes of this entry's GETs that an earlier GET
+  of the same statement had already fetched for the same object key.
+- `refetchGetRequests`: this entry's GETs that fetched at least one such
   byte.
 
-Both are inside the entry's `s3GetWireBytes` and `s3GetRequests`, not added
-to them. A GET is charged to the phase that issued it: a scan that re-reads
-bytes its plan read charges them to `scan` (or to `probe`, for a data
-read's metadata GET).
+A GET's re-fetch is charged to the entry whose accounting handle counted
+the GET's request and bytes, so both figures are inside the same entry's
+`s3GetWireBytes` and `s3GetRequests`, not added to them. The fetcher does
+not see which entry a handle feeds, so the caller that picks the handle
+names it on the fetcher clone's re-fetch scope (`RefetchScope::entry`). The
+SQL logs scan passes its scan handle to every segment open, so an open's
+suffix probe, footer chase and directory GETs are charged to `scan`, beside
+its block reads, though the fetcher's per-phase wire-byte label calls them
+probe reads; its plan pass reads through a clone charging `plan`, the entry
+its plan handle feeds; and its row fetch charges `fetch`. A KEY_IDX GET is
+charged to `keyIndex`, because the fetcher counts those GETs on the call's
+separate key-index handle. A scan that re-reads bytes its plan read charges
+them to `scan`.
 
 What is tracked: every live GET the RLOG fetcher (`LogSegmentFetcher` and
 its `BlockRangeFetcher`) issues through a fetcher clone that carries the
@@ -4671,7 +4680,7 @@ catalog reads and the PromQL engine carry no scope, so their figures are 0.
 
 How overlap is counted: the tracker keeps, per object key, the union of
 the byte intervals the statement has fetched, each byte tagged with the
-phase and partition of the GET that first fetched it. A GET's overlap is
+entry and partition of the GET that first fetched it. A GET's overlap is
 taken against that union, so three reads of the same bytes count those bytes
 twice. A GET is recorded when it completes, so of two concurrent GETs of
 the same bytes the one that completes second is the re-fetch. The tracker
@@ -4682,17 +4691,21 @@ reports the attempt that succeeded.
 `stats.refetch` splits the re-fetched bytes by cause, comparing the
 re-fetching GET with the GET that first fetched the bytes:
 
-- `otherPhaseWireBytes`: the first fetch was in another phase (a plan read,
-  then a scan read of the same bytes).
-- `otherPartitionWireBytes`: same phase, another partition.
-- `samePartitionWireBytes`: same phase, same partition.
+- `otherPhaseWireBytes`: the first fetch was charged to another entry (a
+  plan read, then a scan open of the same bytes).
+- `otherPartitionWireBytes`: same entry, another partition.
+- `samePartitionWireBytes`: same entry, same partition.
 - `unattributedGetRequests` and `unattributedWireBytes`: the GETs, and their
   wire bytes, the tracker's bound kept it from storing or comparing.
 
 The three cause figures sum to the phases' `refetchWireBytes`. The
-partition is the DataFusion partition whose execution issued the GET. The
-shared plan pass runs inside whichever partition polls it first, so plan
-reads carry that partition.
+partition is the DataFusion partition whose execution issued the GET, keyed
+by its scan as well as its index: partition 0 of one scan and partition 0 of
+another scan of the same statement (a self-join, a `UNION ALL`) are two
+partitions, so re-reads between them are `otherPartition`. A re-executed
+partition of one scan is the same partition. The shared plan pass runs
+inside whichever partition polls it first, so plan reads carry that
+partition. The row fetch carries no partition.
 
 The bound: the tracker stores at most 8,192 intervals per object and
 131,072 per statement (`REFETCH_MAX_INTERVALS_PER_OBJECT`,
@@ -4704,15 +4717,30 @@ count is nonzero every re-fetch figure is a lower bound. The intervals are
 dropped with the attempt's accounting handles at statement end.
 
 `refetch::tests` (`crates/ravel-query/src/refetch.rs`) pins the union, the
-cause rules and both bounds;
+cause rules, the scope's entry over the read label, the scan-keyed
+partition and both bounds;
 `refetch_whole_object_tests::uncached_reads_report_each_cause_exactly`
 (`log_fetcher.rs`) pins one object's size per cause on the whole-object
 path, and `cache_hits_are_not_refetches` pins zero with a read cache;
+`owned_block_plan_tests::an_open_after_its_plan_refetches_the_plans_bytes`
+pins a ranged open's re-fetch of its plan's bytes on `scan` under the SQL
+wiring;
+`tail_scope_range_class_tests::tail_scope_refetches_an_unadmitted_probe_and_not_an_admitted_one`
+pins that under `--cache-admit tail` a suffix probe reaching into BLOCKS is
+fetched again by the next open and counted, and one that settled is served
+from the cache and not;
 `a_reexecuted_partition_refetches_everything_it_reads`
-(`crates/ravel-sql/src/logs_scan/scan.rs`) pins that a partition's GETs
-reach the tracker; and `stats_signals_is_rendered_in_the_json_response` in
-`services/ravel-server/tests/sql_endpoint.rs` pins the rendered fields and
-`stats.refetch`'s key set on the response.
+(`crates/ravel-sql/src/logs_scan/scan.rs`) pins zero on a partition's first
+execution and every byte of its second as `samePartition`;
+`logs_refetch_accounting` (`crates/ravel-sql/tests/`) pins the exact
+per-entry figures of a planned ranged open through the SQL logs scan
+(`plan` 248 bytes in 1 GET, `scan` 3,754 bytes in 5 GETs, all inside each
+entry's GET figures) and the `otherPartition` re-reads of two scans'
+partition 0; and `stats_signals_is_rendered_in_the_json_response` in
+`services/ravel-server/tests/sql_endpoint.rs` pins the rendered fields,
+`stats.refetch`'s key set, and on a `UNION ALL` reading the logs object
+twice the scan entry's one re-fetched GET of the object's bytes,
+`otherPartition`.
 
 Every table's reads record into an accounting handle of its own, Parquet
 tables share one more, and a statement handle takes the charge that belongs

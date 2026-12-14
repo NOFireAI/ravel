@@ -650,7 +650,7 @@ pub struct PhaseAccountingSnapshot {
     pub plan_wire: PlanWireSplit,
     /// The bytes and GETs the statement fetched more than once for one object
     /// (issue #5093). Not part of [`pooled`](Self::pooled): every re-fetched
-    /// byte is already in the GET bytes of the phase that issued it.
+    /// byte is already in the GET bytes of the phase whose handle counted it.
     pub refetch: RefetchCounts,
 }
 
