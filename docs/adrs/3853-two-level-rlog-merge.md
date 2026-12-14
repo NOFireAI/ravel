@@ -1535,7 +1535,9 @@ and 2:
 4. **Encode.** Each range is encoded once through the existing
    `RlogWriter::push_columnar` (`crates/ravel-logseg/src/writer.rs`; now
    `push_runs` on that writer, see the run-space input amendment below) and
-   published by the existing part sink and compaction record path.
+   published by the existing part sink and compaction record path. (The
+   route's build does not land its parts as the part sink does: each part
+   is PUT when its encode ends; see the early part PUT amendment below.)
 
 Step 3's order is the order the existing merger already pushes for an
 unkeyed bucket: `(ts, input_index)` with each input's rows in their stored
@@ -1724,7 +1726,9 @@ describe what was built. This correction states what runs. S3 and S6 stand.
   builds the rest. This version has no per-range fallback. A refusal sends
   the whole unit to the two-level merge. The route first closes its scratch
   unit and gives back its reservation, and every refusal comes before its
-  first part PUT. A unit is never split between the two routes, so
+  first part PUT. (When the build PUTs a part has since changed, and this
+  statement stands under it; see the early part PUT amendment below.) A
+  unit is never split between the two routes, so
   `scatter_rows` and `fallback_rows` each count whole units. The window
   budget is checked for every stream by a planning pass over the spilled
   fragments (`plan_windows`) before the build starts. The pass lists one
@@ -3344,3 +3348,138 @@ In `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
 `f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes`:
 60 inputs in one group with 59 ahead publish the two-level merge's
 objects, with one block read per input.
+
+## Amendment (2026-12-14): the early part PUT amendment, a route part's PUT starts when its encode ends (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4963 correction, the scatter route as built" pointer="early part PUT amendment" -->
+
+S1's step 4 has the route publish through "the existing part sink", and
+the build stage #4963 wrote shared that sink's landing sequence. A range
+worker handed each closed part to an encode task and went on cutting, but
+the part's PUT started only when the worker landed the part: when more
+than `max(E - 1, 1)` closed parts were queued behind the open one, or at
+the worker's finish. The worker ran that PUT itself and cut no rows until
+it returned. The first test named under Tests below, run against that
+build, finds no PUT at the store while the worker is still cutting.
+
+**Why.** A full-hour route unit at 3 range workers spent about 333 s in its
+build, with the workers' waits on part PUTs about 20% of range worker time.
+The build cost per row and worker rose from 7.3 to 7.6 microseconds at 2
+range workers to 9.2 to 9.6 at 3 (issue #3853 comment 7691181615,
+2026-12-14). A worker that PUTs each part itself cannot cut while the store
+answers.
+
+**Decision.** `crates/ravel-maintain/src/rlog/scatter_build.rs`:
+
+1. **The part's task.** The task that encodes a closed part goes on to
+   `finalize_part` for it: the footer read-back and content hash, the stop
+   token check, the run deadline check, and the PUT with its retries. So a
+   part's PUT starts when its encode ends, whatever the part's place in the
+   worker's queue.
+2. **Landing order.** The worker lands its parts in part-index order, as
+   before. It waits for the oldest queued part's task when more than
+   `max(E - 1, 1)` closed parts are queued, and for every part left at its
+   finish. Landing a part releases its in-flight charge, passes the
+   part-boundary claim checkpoint and counts the bytes the part keeps
+   resident, on the worker, where those steps ran before.
+3. **The bound.** The queue rule and `E` are unchanged, so one worker has
+   at most `max(E - 1, 1) + 1` closed parts not yet landed, and at most
+   that many part PUTs in flight. A part stays charged as writer bytes in
+   flight until it has landed, as before, so the tracked figures do not
+   move.
+4. **The store.** Every range worker is a task of its own, a single worker
+   included, and the workers and their parts' tasks reach the target store
+   through the `StoreProxy` the unit's task serves. Before this, a build
+   with one range worker ran that worker on the unit's task and called the
+   store directly.
+5. **Where each check runs.** All three run inside `finalize_part`, which
+   now runs on the part's task rather than on the worker.
+   - *Retry.* `put_part_with_ledger` retries a retryable failure with the
+     same attempts and waits, and consults the claim checkpoint and the
+     stop token between attempts.
+   - *Request ledger.* `put_part_once` counts each attempt under
+     `part_put` and times it at the same call site, around the proxied
+     `put`. A unit's request lines still report as many timed part PUTs as
+     part PUTs.
+   - *Deadline.* `check_run_deadline` at `before_part_put` runs when the
+     part's encode ends, before its PUT. For a part queued behind others
+     that is earlier in the run than before. Several part tasks can meet
+     the check past the lifetime; the run still counts and logs one
+     abandon, through the run deadline's first-abandon flag.
+6. **A failed PUT.** The part's task returns the error and the worker
+   returns it when it lands that part, in part-index order, so the unit
+   fails with the same error as before. What can differ is what is left in
+   the store: the parts queued behind the failed one, at most
+   `max(E - 1, 1)` of them, may already have been PUT. With the parts
+   landed before it they are `l1/` objects that no compaction record
+   names, since the run publishes nothing. A part task stopped inside its
+   PUT has already handed the request to the unit's task, which may still
+   complete it.
+7. **Figures.** The `scatter route built the unit` line gains four
+   figures, each measured per range worker and summed over the workers:
+   `worker_wall_ns` (the worker's start to its last part landed),
+   `encode_wait_ns` (waiting for a part's encode to end), `put_wait_ns`
+   (waiting for a part's PUT whose encode had ended) and
+   `window_handoff_ns` (a window load's wait less the read and key
+   building time the load measured itself). The first three are on the
+   tokio clock.
+
+**Unchanged.** The route issues one PUT per part, for the same keys and
+bytes, and publishes the same compaction record. The derivation of the
+range workers, `E` and the window budget, the tracker's charges, and the
+two-level merge's own part sink are as they were: a level-2 range worker
+of that merge still PUTs a part when its queue lands it.
+
+**Not measured.** No run has measured the build with this change. A unit's
+`put_wait_ns` over its `worker_wall_ns` is the share of range worker time
+still spent waiting on part PUTs.
+
+**Tests.** In `crates/ravel-maintain/src/rlog/scatter_build.rs`, on a
+fixture one range worker cuts into 8 parts:
+
+- `a_parts_put_starts_at_its_encodes_end_while_the_worker_still_cuts`:
+  hold gates on the store's PUTs, and the worker parked with its second
+  part closed and not yet queued. The store holds exactly one PUT, part
+  0's, and one encode has finished. Released, each part is PUT once and the
+  parts are the row path's.
+- `a_workers_puts_overlap_on_the_clock_up_to_its_landing_queue`: each PUT
+  takes 40 ms on a paused clock. At `E = 9` all 8 PUTs are in flight at
+  once and the build takes exactly 40 ms; at `E = 1` two are and it takes
+  160 ms. A build that PUTs a part as it lands takes 320 ms at either. The
+  workers' PUT wait equals their wall time, their encode wait is zero, and
+  the ledger times 8 part PUTs at 40 ms each.
+- `parts_land_in_part_index_order_when_puts_complete_in_reverse`: part `i`
+  takes `(8 - i)` times 40 ms, so the PUTs complete last part first. The
+  parts come back in part-index order after 320 ms.
+- `a_refused_put_fails_the_build_and_leaves_the_earlier_parts_put`: part
+  2's PUT is refused at `E = 3`. The build fails with the store's error,
+  parts 0 and 1 are in the store, part 2 is not, and nothing else is there
+  but parts 3 and 4, the two that could be queued behind it.
+- `a_retryable_put_failure_is_retried_and_counted`: part 1's first PUT
+  attempt fails retryably. The build succeeds and the ledger counts 9 part
+  PUTs, all timed, one of them a retry.
+
+In `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
+on F1 under one range worker:
+
+- `f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of_order`:
+  part PUTs delayed by 3, 1 or 2 delays by part index complete out of part
+  order, each part is PUT once, and the route publishes the two-level
+  merge's objects. The unit's request lines count one timed part PUT per
+  part.
+- `f1_scatter_past_its_deadline_before_a_part_put_abandons_once`: the
+  deadline passes as the first part PUT completes. The run is abandoned
+  with nothing published, logs one abandon line and counts
+  `before_part_put` once, and has PUT some parts and not all.
+
+The objects item 6 leaves are the ones a failed run already left, and
+this change adds no test for them. A later run over the same inputs PUTs
+the same content-addressed keys and takes `AlreadyExists` as success
+(`put_part_once` in `crates/ravel-maintain/src/build.rs`). The existing
+`unreferenced_part_swept_only_after_age_gate`
+(`crates/ravel-maintain/tests/sweep_crash_matrix.rs`) covers the sweep: an
+`l1/` object older than the age gate that no compaction record names, in a
+bucket that holds a record, is deleted. The sweep classifies each listed
+object by its own key (`sweep_unreferenced_parts_impl` in
+`crates/ravel-maintain/src/sweep.rs`), so a part PUT ahead of a failed one
+is the same case to it as a part PUT before it.

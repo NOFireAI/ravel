@@ -1187,6 +1187,33 @@ encoding segments. The batch of rows between them is not tracked while it
 fills, and is handed on at the end of each window. A window can pass its
 budget by its last fragment and a segment its target by its last row.
 
+**Segment PUTs in the build.** A range worker closes a segment, hands it to
+a task that encodes it, and goes on with the next rows. That task PUTs the
+segment as soon as its encode ends, so the PUT runs beside the worker
+instead of holding it. The worker still takes its segments in segment order:
+it waits for its oldest unfinished segment only when more than
+`max(encode_tasks - 1, 1)` closed segments are queued, and when it has no
+rows left. So one worker has at most `max(encode_tasks - 1, 1) + 1` segment
+PUTs in flight, and a closed segment stays counted in the worker's tracked
+memory until the worker has taken it. Each segment is PUT once, with the
+retries, the request ledger's count and latency, and the lifetime check
+before the PUT that any segment PUT has. When a segment's PUT fails, the
+unit fails with that error. The segments queued behind it may already have
+been PUT. Like the ones before it they are unreferenced objects of a run
+that published nothing, left to the unreferenced-part sweep as any
+abandoned run's segments are.
+
+The `scatter route built the unit` line reports where the range workers
+waited. Each figure is summed over the workers, so each can reach the
+build's wall time times `range_workers`:
+
+| Field | Meaning |
+|---|---|
+| `worker_wall_ns` | Each range worker's wall time, from its start to its last segment taken. |
+| `encode_wait_ns` | The time the workers waited for a segment's encode to end. |
+| `put_wait_ns` | The time the workers waited for a segment's PUT after its encode had ended. Near `worker_wall_ns` the build is waiting on the store. |
+| `window_handoff_ns` | The time the workers waited for a window's fragments beyond the read and key building the load itself timed (`read_ns` and part of `order_ns`): the hand-off to the blocking thread pool and back. |
+
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the
 group memory. While the worker decodes one input it keeps the GETs of the

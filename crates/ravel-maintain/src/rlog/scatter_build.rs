@@ -32,12 +32,17 @@
 //! and equal adjacent runs join. The batch is taken at [`EMIT_BATCH_ROWS`]
 //! rows and at each window's end, and cut into parts by [`PartCutter`],
 //! which closes each part at the row `PartSink` closes it at and hands each
-//! part's rows to its writer through [`RlogWriter::push_runs`]. Closed parts
-//! encode on their own tasks through
-//! the read gate, at most `max(E - 1, 1)` per worker waiting beside the open
-//! part as `PartSink`'s pipeline allows, and land through `finalize_part` in
-//! part-index order. A reader
-//! range's scratch is released once every stream in it is built.
+//! part's rows to its writer through [`RlogWriter::push_runs`]. Each closed
+//! part encodes on its own task through the read gate, and that task then
+//! PUTs the part through `finalize_part`, so a part's PUT starts when its
+//! encode ends and the worker goes on cutting meanwhile. The worker lands
+//! its parts in part-index order: it waits for the oldest part's task once
+//! more than `max(E - 1, 1)` closed parts are queued beside the open part,
+//! the depth `PartSink`'s pipeline allows, and at its finish. A part stays
+//! charged as writer bytes in flight until it has landed. Every range worker
+//! is a task of its own and reaches the target store through a
+//! [`StoreProxy`] that the caller's task serves. A reader range's scratch is
+//! released once every stream in it is built.
 //!
 //! [`super::scatter::scatter_merge`] runs this stage when
 //! `CompactorConfig::rlog_scatter_route` is on, after [`plan_windows`] has
@@ -559,6 +564,11 @@ where
 }
 
 fn elapsed_ns(since: std::time::Instant) -> u64 {
+    duration_ns(since.elapsed())
+}
+
+/// The time since `since` on tokio's clock, which a test can pause.
+fn clock_elapsed_ns(since: tokio::time::Instant) -> u64 {
     duration_ns(since.elapsed())
 }
 
@@ -1899,7 +1909,7 @@ async fn build_worker_ranges(
     stats.encode_ns = encode_ns.load(Ordering::Relaxed);
     stats.encode_wait_ns = duration_ns(waits.encode);
     stats.put_wait_ns = duration_ns(waits.put);
-    stats.worker_wall_ns = duration_ns(started.elapsed());
+    stats.worker_wall_ns = clock_elapsed_ns(started);
     Ok((parts, stats))
 }
 
@@ -1948,7 +1958,7 @@ async fn build_stream(
             emit.stats.read_ns += read_ns;
             emit.stats.order_ns += key_ns;
             emit.stats.window_handoff_ns +=
-                window_handoff_ns(duration_ns(asked.elapsed()), read_ns, key_ns);
+                window_handoff_ns(clock_elapsed_ns(asked), read_ns, key_ns);
             for h in loaded {
                 emit.charges.decoded(0, h.charge());
                 emit.stats.largest_fragment_bytes =
@@ -3598,7 +3608,7 @@ mod tests {
     }
 
     /// The unit of the part PUT tests: its fixture, the config that cuts it
-    /// into at least 5 parts, and the row path's parts.
+    /// into 8 parts, and the row path's parts.
     struct PutUnit {
         fx: Fixture,
         config: CompactorConfig,
@@ -3613,7 +3623,7 @@ mod tests {
                 ..config(fx.estimate() / 8, fx.total(), false)
             };
             let reference = row_path(&fx, 1, &config).await;
-            assert!(reference.len() >= 5, "{} parts", reference.len());
+            assert_eq!(reference.len(), 8);
             PutUnit {
                 fx,
                 config,
@@ -3644,7 +3654,16 @@ mod tests {
                     encode,
                 })
             };
-            scatter_path(&self.fx, readers, &unit.0, &plan, &self.config, store, false).await
+            scatter_path(
+                &self.fx,
+                readers,
+                &unit.0,
+                &plan,
+                &self.config,
+                store,
+                false,
+            )
+            .await
         }
     }
 

@@ -902,7 +902,10 @@ async fn f1_scatter_publishes_the_two_level_bytes_when_part_puts_complete_out_of
         settings.knobs(),
     )
     .await;
-    assert!(oracle.run.report.level1_groups > 0, "the oracle ran two levels");
+    assert!(
+        oracle.run.report.level1_groups > 0,
+        "the oracle ran two levels"
+    );
     let (part_keys, oracle_out) = published(&oracle.store).await;
     let parts = part_keys.len();
     assert!(parts >= 4, "{parts} segments");
@@ -1050,8 +1053,10 @@ async fn f1_scatter_past_its_deadline_before_a_part_put_abandons_once() {
         store: Arc::clone(&store),
         lifetime_ns: config.max_compaction_lifetime_ns,
     });
-    let pacing = crate::compact::UnitPacing::new(clock)
-        .with_admission(crate::compact::DEFAULT_ADMISSION_SAFETY_FRACTION, Some(CORES));
+    let pacing = crate::compact::UnitPacing::new(clock).with_admission(
+        crate::compact::DEFAULT_ADMISSION_SAFETY_FRACTION,
+        Some(CORES),
+    );
     let on = CompactorConfig {
         rlog_scatter_route: true,
         unit_pacing: Some(Arc::new(pacing)),

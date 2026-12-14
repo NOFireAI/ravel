@@ -6225,6 +6225,34 @@ struct LandWaits {
     put: std::time::Duration,
 }
 
+impl LandWaits {
+    fn add_encode_wait(&mut self, asked: tokio::time::Instant) {
+        let encode_wait = asked.elapsed();
+        self.encode += encode_wait;
+    }
+
+    fn add_put_wait(&mut self, asked: tokio::time::Instant) {
+        let put_wait = asked.elapsed();
+        self.put += put_wait;
+    }
+
+    /// Add the wait since `asked` for a part's task whose encode ended at
+    /// `encoded_at`: an encode that ended before the wait began cost it
+    /// nothing, and one that never ended took all of it.
+    fn add_task_wait(
+        &mut self,
+        asked: tokio::time::Instant,
+        encoded_at: Option<tokio::time::Instant>,
+    ) {
+        let task_wait = asked.elapsed();
+        let encode_wait = encoded_at.map_or(task_wait, |at| {
+            at.saturating_duration_since(asked).min(task_wait)
+        });
+        self.encode += encode_wait;
+        self.put += task_wait.saturating_sub(encode_wait);
+    }
+}
+
 impl PartLanding<'_> {
     /// Wait for `part`'s encode and its PUT, adding both waits to `waits`,
     /// release its in-flight charge whether or not that succeeded, then pass
@@ -6252,24 +6280,17 @@ impl PartLanding<'_> {
 
     async fn put(&self, part: PendingPart, waits: &mut LandWaits) -> Result<BuiltPart> {
         let started = tokio::time::Instant::now();
-        let waited = match part.encoded {
+        let encoded = match part.encoded {
             PendingEncode::Put(put) => {
                 let joined = put.task.await;
-                let waited = started.elapsed();
-                // An encode that ended before the wait began cost it nothing;
-                // one that never ended took all of it.
-                let encode = put.encoded_at.get().map_or(waited, |at| {
-                    at.saturating_duration_since(started).min(waited)
-                });
-                waits.encode += encode;
-                waits.put += waited.saturating_sub(encode);
+                waits.add_task_wait(started, put.encoded_at.get().copied());
                 return PendingEncode::joined(joined);
             }
             PendingEncode::Ready(encoded) => Ok(encoded),
             PendingEncode::Task(task) => PendingEncode::joined(task.await),
         };
-        waits.encode += started.elapsed();
-        let (object, stats) = waited?;
+        waits.add_encode_wait(started);
+        let (object, stats) = encoded?;
         let started = tokio::time::Instant::now();
         let built = finalize_part(
             self.store,
@@ -6287,7 +6308,7 @@ impl PartLanding<'_> {
             self.stop,
         )
         .await;
-        waits.put += started.elapsed();
+        waits.add_put_wait(started);
         built
     }
 }
@@ -6349,9 +6370,7 @@ impl PendingEncode {
         }
     }
 
-    fn joined<T>(
-        joined: std::result::Result<Result<T>, tokio::task::JoinError>,
-    ) -> Result<T> {
+    fn joined<T>(joined: std::result::Result<Result<T>, tokio::task::JoinError>) -> Result<T> {
         match joined {
             Ok(done) => done,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
