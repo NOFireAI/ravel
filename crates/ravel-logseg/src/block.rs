@@ -2369,6 +2369,23 @@ impl PlainColumn {
 impl StrColumn {
     /// A per-block dictionary column over `entries`, one id per row, every
     /// row present, built as the decode builds one. Test constructor.
+    /// A per-block dictionary column over `entries`, one id per row, `None`
+    /// for an absent row. Test constructor.
+    #[cfg(test)]
+    pub(crate) fn dict_with_absent_for_test(
+        entries: &[Vec<u8>],
+        ids: &[Option<u32>],
+    ) -> Result<Self, LogSegError> {
+        let values = Arc::new(DictValues::from_entries(entries)?);
+        let present: Vec<bool> = ids.iter().map(Option::is_some).collect();
+        Ok(StrColumn::Dict(DictColumn::new(
+            values,
+            &present,
+            ids.iter().flatten().copied().collect(),
+            false,
+        )?))
+    }
+
     #[cfg(test)]
     pub(crate) fn dict_for_test(entries: &[Vec<u8>], ids: &[u32]) -> Result<Self, LogSegError> {
         let values = Arc::new(DictValues::from_entries(entries)?);
@@ -3176,6 +3193,15 @@ impl DecodedBlock {
             int_values_buffers: 0,
             str_cells_validated: 0,
         }
+    }
+
+    /// A block of `record_count` rows holding only string column
+    /// `column_id`, for tests that need cells the writer does not produce.
+    #[cfg(test)]
+    pub(crate) fn with_str_column(record_count: usize, column_id: u32, col: StrColumn) -> Self {
+        let mut block = Self::with_i64_columns(record_count, Vec::new());
+        block.str_cols.insert(column_id, col);
+        block
     }
 
     /// The dictionary form of string column `column_id`: its shared dictionary

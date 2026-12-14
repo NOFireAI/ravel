@@ -480,8 +480,13 @@ impl Precheck {
                 kept.push(n);
             }
         }
+        Precheck::with_needles(kept)
+    }
+
+    /// The pre-check for `needles`, each `(bytes, ascii_case_insensitive)`.
+    fn with_needles(needles: Vec<(Vec<u8>, bool)>) -> Self {
         Precheck {
-            needles: kept
+            needles: needles
                 .into_iter()
                 .map(|(bytes, ascii_ci)| Needle {
                     finder: memchr::memmem::Finder::new(&bytes).into_owned(),
@@ -661,6 +666,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::block::PlainColumn;
+    use crate::dict_values::DictValues;
 
     fn needles(m: &BodyMatch) -> Vec<(String, bool)> {
         m.precheck_needles()
@@ -914,8 +921,162 @@ mod tests {
         proptest::collection::vec(proptest::sample::select(LIKE), 0..6).prop_map(|p| p.concat())
     }
 
+    /// Bytes a generated cell draws from besides the needles' own: a
+    /// separator, a letter no needle holds, and bytes above 0x7F.
+    const EXTRA: &[u8] = b" z\xc3\xa9\xff\x80";
+
+    /// One to three needles of 1 to 4 bytes from a small alphabet, so they
+    /// share bytes and overlap, each case-sensitive or not.
+    fn arb_needles() -> impl Strategy<Value = Vec<(Vec<u8>, bool)>> {
+        let byte = proptest::sample::select(b"abAB-\xc3\xa9".to_vec());
+        proptest::collection::vec(
+            (proptest::collection::vec(byte, 1..5), any::<bool>()),
+            1..=3,
+        )
+    }
+
+    /// Where an injected needle copy goes: the first or last bytes of a
+    /// cell, split over a cell and the next, or split over a cell and the
+    /// one after an absent row.
+    #[derive(Clone, Copy, Debug)]
+    enum Place {
+        First,
+        Last,
+        Split,
+        SplitOverAbsent,
+    }
+
+    /// `needle` with the case of each ASCII letter flipped where `mask` has
+    /// its bit set.
+    fn recase(needle: &[u8], mask: u64) -> Vec<u8> {
+        needle
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if mask >> (i % 64) & 1 == 1 && b.is_ascii_alphabetic() {
+                    b ^ 0x20
+                } else {
+                    b
+                }
+            })
+            .collect()
+    }
+
+    /// Needles and a page: cells drawn mostly from the needles' bytes in
+    /// both cases, empty and absent ones among them, then needle copies
+    /// injected at the first and last positions and split over adjacent
+    /// cells.
+    #[allow(clippy::type_complexity)]
+    fn arb_page() -> impl Strategy<Value = (Vec<(Vec<u8>, bool)>, Vec<Option<Vec<u8>>>)> {
+        arb_needles().prop_flat_map(|needles| {
+            let mut alphabet: Vec<u8> = Vec::new();
+            for (n, _) in &needles {
+                for &b in n {
+                    for _ in 0..3 {
+                        alphabet.push(b.to_ascii_lowercase());
+                        alphabet.push(b.to_ascii_uppercase());
+                    }
+                }
+            }
+            alphabet.extend_from_slice(EXTRA);
+            let cell = proptest::option::weighted(
+                0.85,
+                proptest::collection::vec(proptest::sample::select(alphabet), 0..8),
+            );
+            let place = proptest::sample::select(vec![
+                Place::First,
+                Place::Last,
+                Place::Split,
+                Place::SplitOverAbsent,
+            ]);
+            let injection = (
+                any::<proptest::sample::Index>(),
+                place,
+                any::<proptest::sample::Index>(),
+                any::<u64>(),
+            );
+            (
+                Just(needles),
+                proptest::collection::vec(cell, 0..40),
+                proptest::collection::vec(injection, 0..6),
+            )
+                .prop_map(|(needles, mut cells, injections)| {
+                    for (row, place, which, mask) in injections {
+                        if cells.is_empty() {
+                            break;
+                        }
+                        let r = row.index(cells.len());
+                        let n = recase(&which.get(&needles).0, mask);
+                        let k = 1 + (mask as usize >> 8) % n.len().max(2).saturating_sub(1);
+                        let k = k.min(n.len());
+                        let skip = usize::from(matches!(place, Place::SplitOverAbsent));
+                        match place {
+                            Place::First => {
+                                let c = cells[r].get_or_insert_with(Vec::new);
+                                c.splice(0..0, n.iter().copied());
+                            }
+                            Place::Last => cells[r].get_or_insert_with(Vec::new).extend(&n),
+                            Place::Split | Place::SplitOverAbsent => {
+                                let Some(next) =
+                                    r.checked_add(1 + skip).filter(|&x| x < cells.len())
+                                else {
+                                    continue;
+                                };
+                                if skip == 1 {
+                                    cells[r + 1] = None;
+                                }
+                                cells[r].get_or_insert_with(Vec::new).extend(&n[..k]);
+                                let c = cells[next].get_or_insert_with(Vec::new);
+                                c.splice(0..0, n[k..].iter().copied());
+                            }
+                        }
+                    }
+                    (needles, cells)
+                })
+        })
+    }
+
+    fn bit(words: &[u64], i: usize) -> bool {
+        words.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+    }
+
+    /// A pre-check with no needles passes every row of a page.
+    #[test]
+    fn no_needles_pass_every_row() {
+        let col = PlainColumn::from_cells(&[Some(b"x".to_vec()), None, Some(Vec::new())])
+            .expect("column");
+        let mut scratch = PageScratch::default();
+        let pass = Precheck::default().passes_page(col.page(), &mut scratch);
+        assert_eq!(pass, [0b111]);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        /// The page-level pre-check answers for every row exactly what the
+        /// per-cell one does, an absent row read as the empty cell, over a
+        /// plain page and over a dictionary's entries. One scratch serves
+        /// both pages, so a buffer left from the first cannot leak into the
+        /// second.
+        #[test]
+        fn page_precheck_equals_per_cell((needles, cells) in arb_page()) {
+            let pc = Precheck::with_needles(needles.clone());
+            let mut scratch = PageScratch::default();
+            let col = PlainColumn::from_cells(&cells).expect("column");
+            let pass = pc.passes_page(col.page(), &mut scratch).to_vec();
+            prop_assert_eq!(pass.len(), cells.len().div_ceil(64));
+            for (row, cell) in cells.iter().enumerate() {
+                let want = pc.passes(cell.as_deref().unwrap_or_default());
+                prop_assert_eq!(bit(&pass, row), want, "row {} of {:?}, needles {:?}", row, cells, needles);
+            }
+            prop_assert!(pass.last().is_none_or(|w| cells.len() % 64 == 0 || w >> (cells.len() % 64) == 0));
+            let entries: Vec<Vec<u8>> = cells.iter().flatten().cloned().collect();
+            let dict = DictValues::from_entries(&entries).expect("dictionary");
+            let pass = pc.passes_page(dict.page(), &mut scratch);
+            for (k, entry) in entries.iter().enumerate() {
+                prop_assert_eq!(bit(pass, k), pc.passes(entry), "entry {} of {:?}, needles {:?}", k, entries, needles);
+            }
+        }
 
         /// The pre-check never rejects a row the regex matches, under any
         /// flags, including KELVIN SIGN and LONG S bodies under `i`.

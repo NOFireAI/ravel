@@ -5044,6 +5044,140 @@ mod tests {
         );
     }
 
+    /// The rows `body_kernel` keeps, by the production density rule.
+    fn body_kernel_rows(m: &BodyMatch, block: &DecodedBlock, mut sel: RowSelection) -> Vec<usize> {
+        body_kernel(
+            m,
+            0,
+            block,
+            &mut DictArmMemo::default(),
+            &mut sel,
+            BODY_PAGE_DENSITY,
+        )
+        .expect("kernel");
+        let mut rows = Vec::new();
+        sel.extend_rows(&mut rows);
+        rows
+    }
+
+    fn body_counters() -> (u64, u64) {
+        use crate::body_match::{PRECHECK_REJECTS, REGEX_RUNS};
+        (
+            PRECHECK_REJECTS.with(std::cell::Cell::get),
+            REGEX_RUNS.with(std::cell::Cell::get),
+        )
+    }
+
+    fn body_cells_strategy() -> impl proptest::strategy::Strategy<Value = Vec<Option<String>>> {
+        use proptest::prelude::*;
+        const WORDS: &[&str] = &[
+            "charg", "CHARGE", "xcharg", "ch", "arg", "conn", "Conn", "ab", "AB", "c", " ", "-",
+            "é", "",
+        ];
+        proptest::collection::vec(
+            proptest::option::weighted(
+                0.8,
+                proptest::collection::vec(proptest::sample::select(WORDS), 0..4)
+                    .prop_map(|w| w.concat()),
+            ),
+            0..200,
+        )
+    }
+
+    /// Patterns with one ASCII case-insensitive needle, a case-sensitive one,
+    /// two needles, a `LIKE` and an `ILIKE`, each plain and negated.
+    fn body_matchers() -> Vec<BodyMatch> {
+        let mut out = Vec::new();
+        for negated in [false, true] {
+            out.push(
+                BodyMatch::regex(r"(^|[^\p{Alphabetic}\p{N}])charg", Some("i"), negated)
+                    .expect("re"),
+            );
+            out.push(BodyMatch::regex("conn", None, negated).expect("re"));
+            out.push(BodyMatch::regex("ab.*ch", Some("i"), negated).expect("re"));
+            out.push(BodyMatch::like("%arg%", '\\', false, negated).expect("like"));
+            out.push(BodyMatch::like("%Conn%", '\\', true, negated).expect("like"));
+        }
+        out
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// `body_kernel` keeps exactly the selected rows whose cell
+        /// `matches_cell` accepts, absent rows read as the empty cell, on a
+        /// plain page and a dictionary page, for a dense selection (the
+        /// page-level pre-check) and a sparse one (per cell), negated and
+        /// not. On the plain page the pre-check rejects and regex runs are
+        /// the per-row counts too.
+        #[test]
+        fn body_kernel_equals_per_row_matches(
+            cells in body_cells_strategy(),
+            sparse_from in 0usize..64,
+        ) {
+            use crate::body_match::{PRECHECK_REJECTS, REGEX_RUNS};
+            let n = cells.len();
+            let bytes: Vec<Option<Vec<u8>>> =
+                cells.iter().map(|c| c.as_ref().map(|s| s.as_bytes().to_vec())).collect();
+            let plain = DecodedBlock::with_str_column(
+                n,
+                COL_BODY,
+                StrColumn::Plain(Arc::new(
+                    crate::block::PlainColumn::from_cells(&bytes).expect("plain"),
+                )),
+            );
+            let mut entries: Vec<Vec<u8>> = bytes.iter().flatten().cloned().collect();
+            entries.sort();
+            entries.dedup();
+            let ids: Vec<Option<u32>> = bytes
+                .iter()
+                .map(|c| c.as_ref().map(|c| entries.binary_search(c).expect("entry") as u32))
+                .collect();
+            let dict = DecodedBlock::with_str_column(
+                n,
+                COL_BODY,
+                StrColumn::dict_with_absent_for_test(&entries, &ids).expect("dict"),
+            );
+            let sparse = || {
+                let mut sel = RowSelection { words: vec![0; n.div_ceil(64)] };
+                for row in (sparse_from..n).step_by(64) {
+                    sel.words[row / 64] |= 1 << (row % 64);
+                }
+                sel
+            };
+            for m in body_matchers() {
+                for (label, sel) in [("dense", RowSelection::all(n)), ("sparse", sparse())] {
+                    let mut selected = Vec::new();
+                    sel.extend_rows(&mut selected);
+                    PRECHECK_REJECTS.with(|c| c.set(0));
+                    REGEX_RUNS.with(|c| c.set(0));
+                    let want: Vec<usize> = selected
+                        .iter()
+                        .copied()
+                        .filter(|&r| m.matches_cell(bytes[r].as_deref().unwrap_or_default()).expect("match"))
+                        .collect();
+                    let want_counts = body_counters();
+                    PRECHECK_REJECTS.with(|c| c.set(0));
+                    REGEX_RUNS.with(|c| c.set(0));
+                    let got = body_kernel_rows(&m, &plain, RowSelection { words: sel.words.clone() });
+                    proptest::prop_assert_eq!(&got, &want, "plain {} {:?} on {:?}", label, m, cells);
+                    proptest::prop_assert_eq!(body_counters(), want_counts, "plain {} {:?} counters", label, m);
+                    let got = body_kernel_rows(&m, &dict, sel);
+                    proptest::prop_assert_eq!(&got, &want, "dict {} {:?} on {:?}", label, m, cells);
+                }
+            }
+        }
+    }
+
+    /// The selection densities the kernel test relies on take the paths it
+    /// names: a full selection is dense, one row in 64 is not.
+    #[test]
+    fn body_page_density_splits_dense_from_sparse() {
+        let n = 200;
+        assert!(RowSelection::all(n).count() * BODY_PAGE_DENSITY >= n);
+        assert!(RowSelection::every(n, 64).count() * BODY_PAGE_DENSITY < n);
+    }
+
     /// The on-object stored bytes of a section (`[offset, offset+len)`).
     fn section_stored<'a>(obj: &'a [u8], desc: &SectionDesc) -> &'a [u8] {
         let start = desc.offset as usize;
