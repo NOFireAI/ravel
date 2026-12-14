@@ -699,8 +699,83 @@ def features_available():
     return names
 
 
+_TOML_STRING_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'')
+
+
+def _strip_toml_comment(line):
+    in_quote = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if in_quote:
+            if ch == in_quote:
+                in_quote = None
+        elif ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _server_feature_implications():
+    """Return {feature: [implied, ...]} from services/ravel-server/Cargo.toml."""
+    manifest = os.path.join(REPO_ROOT, "services", "ravel-server", "Cargo.toml")
+    if not os.path.isfile(manifest):
+        return {}
+    implications = {}
+    in_features = False
+    current_name = None
+    buf = []
+    bracket_depth = 0
+    with open(manifest, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            clean = _strip_toml_comment(raw).strip()
+            if not clean:
+                continue
+            if current_name is None and clean.startswith("["):
+                in_features = clean == "[features]"
+                continue
+            if not in_features:
+                continue
+            if current_name is None:
+                m = _FEATURE_LINE_RE.match(clean)
+                if not m:
+                    continue
+                current_name = m.group(1)
+                rhs = clean.split("=", 1)[1]
+            else:
+                rhs = clean
+            buf.append(rhs)
+            bracket_depth += rhs.count("[") - rhs.count("]")
+            if bracket_depth <= 0:
+                joined = " ".join(buf)
+                implications[current_name] = [
+                    a or b for a, b in _TOML_STRING_RE.findall(joined)
+                ]
+                current_name = None
+                buf = []
+                bracket_depth = 0
+    return implications
+
+
+def _normalize_server_feature(tok):
+    if tok.startswith("ravel-server/"):
+        return tok[len("ravel-server/"):]
+    return tok
+
+
 def dockerfile_features():
-    """Features passed to ``cargo build -p ravel-server`` in ``Dockerfile``."""
+    """Features enabled for ``cargo build -p ravel-server`` in ``Dockerfile``.
+
+    Parses ``--features`` / ``-F`` from the ``ravel-server`` build command,
+    strips any ``ravel-server/`` crate prefix, and expands transitive
+    implications through ``services/ravel-server/Cargo.toml`` ``[features]``.
+    """
     dockerfile = os.path.join(REPO_ROOT, "Dockerfile")
     if not os.path.isfile(dockerfile):
         raise CheckError(f"cannot read Dockerfile: {dockerfile} missing")
@@ -767,7 +842,18 @@ def dockerfile_features():
         raise CheckError(
             f"no 'cargo build ... -p ravel-server' command found in {dockerfile}"
         )
-    return features
+
+    expanded = {_normalize_server_feature(f) for f in features}
+    implications = _server_feature_implications()
+    queue = list(expanded)
+    while queue:
+        feat = queue.pop()
+        for target in implications.get(feat, ()):
+            norm = _normalize_server_feature(target)
+            if norm in implications and norm not in expanded:
+                expanded.add(norm)
+                queue.append(norm)
+    return expanded
 
 
 def _split_row(row):
