@@ -110,11 +110,77 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         // Each single-block output's terms are df 1 there: 2 + 15 + 8.
         "figure row_set_bytes.df_1 25",
         "figure row_set_bytes.df_2_16 26",
-        // "error" in both blocks of A and in the shard-1 object.
-        "query \"ERROR\" token=\"error\" blocks=3 rows=4",
+        // The splits, summed over the three outputs. Each output has 1 or 3
+        // blocks, so every term takes a bitset; a term in 1 of a single-block
+        // output's blocks is df_1, and A and B's terms in 2 or 3 of 3 blocks
+        // are df_2_16. Every term is ASCII letters.
+        "figure split_terms.frequency.df_1 10",
+        "figure split_pairs.frequency.df_1 10",
+        "figure split_postings_bytes.frequency.df_1 10",
+        "figure split_counts_bytes.frequency.df_1 12",
+        "figure split_dictionary_bytes.frequency.df_1 181",
+        "figure split_terms.frequency.df_2_16 5",
+        "figure split_pairs.frequency.df_2_16 12",
+        "figure split_postings_bytes.frequency.df_2_16 5",
+        "figure split_counts_bytes.frequency.df_2_16 6",
+        "figure split_dictionary_bytes.frequency.df_2_16 77",
+        // A split holding every term of each output encodes each output's
+        // base dictionary: 230, as layer_bytes.dictionary.
+        "figure split_terms.postings_form.bitset 15",
+        "figure split_dictionary_bytes.postings_form.bitset 230",
+        "figure split_terms.postings_form.packed 0",
+        "figure split_dictionary_bytes.postings_form.packed 0",
+        "figure split_dictionary_bytes.token_class.letters 230",
+        "figure split_terms.token_class.digit 0",
+        "figure split_terms.token_length.len_1_4 7",
+        "figure split_pairs.token_length.len_1_4 11",
+        "figure split_postings_bytes.token_length.len_1_4 7",
+        "figure split_counts_bytes.token_length.len_1_4 8",
+        "figure split_dictionary_bytes.token_length.len_1_4 141",
+        "figure split_terms.token_length.len_5_8 8",
+        "figure split_dictionary_bytes.token_length.len_5_8 172",
+        // "error" in both blocks of A and in the shard-1 object: df_2_16 in
+        // the first output, df_1 in the third.
+        "query \"ERROR\" token=\"error\" blocks=3 rows=4 scan_floor_bytes=86 units.df_1=1 \
+         units.df_2_16=1 units.df_17_to_1_16=0 units.df_above_1_16=0",
         "query \"  \" tokenizes to nothing; not counted",
     ] {
         assert!(lines.contains(&want), "{want}: {stdout}");
+    }
+    // Every family's terms, pairs, postings and counts sum to the base's.
+    let value = |name: &str| -> u64 {
+        let prefix = format!("figure {name} ");
+        lines
+            .iter()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("{name}: {stdout}"))
+            .parse()
+            .unwrap()
+    };
+    for (family, splits) in [
+        (
+            "frequency",
+            &["df_1", "df_2_16", "df_17_to_1_16", "df_above_1_16"][..],
+        ),
+        ("postings_form", &["bitset", "packed"]),
+        ("token_class", &["digit", "letters", "non_ascii"]),
+        (
+            "token_length",
+            &["len_1_4", "len_5_8", "len_9_16", "len_17_plus"],
+        ),
+    ] {
+        for (metric, base) in [
+            ("terms", "distinct_terms"),
+            ("pairs", "distinct_term_blocks"),
+            ("postings_bytes", "layer_bytes.block_postings"),
+            ("counts_bytes", "layer_bytes.counts"),
+        ] {
+            let sum: u64 = splits
+                .iter()
+                .map(|s| value(&format!("split_{metric}.{family}.{s}")))
+                .sum();
+            assert_eq!(sum, value(base), "{metric} over {family}");
+        }
     }
     assert!(!stdout.contains("refused:"), "{stdout}");
     let decide: Vec<&&str> = lines.iter().filter(|l| l.starts_with("decide ")).collect();
@@ -204,6 +270,26 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         .collect();
     assert_eq!(peaks.iter().sum::<u64>(), 4443);
     assert_eq!(peaks.iter().max(), Some(&1686));
+    // Each group's own peak (#5116): the two single-object groups after the
+    // largest report their smaller peaks, not the one before them.
+    assert_eq!(peaks, [1686, 1554, 1203]);
+    // The query's scan floor and class per output that holds the term.
+    let units: Vec<(u64, u64, u64, u64, &str)> = report["queries"][0]["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u["output"]["shard"].as_u64().unwrap(),
+                u["output"]["ingest_hour_bucket"].as_u64().unwrap(),
+                u["blocks"].as_u64().unwrap(),
+                u["scan_floor_bytes"].as_u64().unwrap(),
+                u["class"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(units, [(0, 0, 2, 62, "df_2_16"), (1, 1, 1, 24, "df_1")]);
+    assert_eq!(report["queries"][0]["scan_floor_bytes"].as_u64(), Some(86));
     let names: Vec<&str> = report["figures"]
         .as_array()
         .unwrap()

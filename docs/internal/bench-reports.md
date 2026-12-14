@@ -859,6 +859,44 @@ of one output holding the term, tested in this order: 1 block, 2 to 16, more
 than 1/16 of the output's blocks, and 17 up to 1/16. A block of more than 8,192 rows fails the run,
 because a 13-bit offset cannot name its rows.
 
+The base index pass also splits its layers by term (issue #5165, report
+only: no layer changes encoding). Each term of an output falls in one split
+of each of four families:
+
+- `frequency`: the term's frequency class in its output, the four classes
+  the row sets use (`df_1`, `df_2_16`, `df_17_to_1_16`, `df_above_1_16`).
+- `postings_form`: `bitset` when the term's block postings are a bitset
+  (more than 1/16 of the output's blocks), else `packed`. In an output of
+  fewer than 272 blocks this is not the frequency class: a term in 2 to 16
+  blocks can take a bitset there
+  (`token_census::tests::under_272_blocks_the_postings_form_and_the_class_differ`).
+- `token_class`: `digit` when the token holds an ASCII digit, else
+  `non_ascii` when it holds a non-ASCII byte, else `letters` (the
+  tokenizer's ASCII tokens are alphanumeric, so the three cover every token).
+- `token_length`: the token's length in bytes, `len_1_4`, `len_5_8`,
+  `len_9_16` or `len_17_plus`.
+
+Each split reports its terms, `(term, block)` pairs, block postings bytes and
+counts bytes; over one family these sum to `distinct_terms`,
+`distinct_term_blocks`, `layer_bytes.block_postings` and `layer_bytes.counts`
+exactly, and a unit whose splits do not fails the run
+(`token_census::tests::splits_by_frequency_and_token_class_on_the_class_fixture`,
+`a_split_family_that_misses_the_base_is_refused`). Each split also reports
+`dictionary_bytes`: a dictionary encoded as the base one is, from that split's
+terms alone, with postings and counts offsets over that split's terms. These
+carry no sum rule: front coding shares prefixes only between neighbouring
+terms, and each zstd block and sparse index has its own framing, so the
+splits' dictionaries do not add up to the base dictionary. A split that holds
+every term of an output reports that output's `layer_bytes.dictionary`, since
+it runs the same encoder over the same terms, and a split that holds no term of an output writes no dictionary there
+(`token_census::tests::splits_leave_the_base_layers_and_the_peak_byte_identical`).
+The splits change no base layer byte, query answer, row set or
+`peak_tracked_bytes` (same test). The split phase runs after the base layers
+are encoded; the binary reads the CPU clock around it and takes that time out
+of the index pass's CPU, and its buffers (each term's postings and counts
+lengths, 16 bytes per term, and each split's dictionary encoder) are not in
+`peak_tracked_bytes`.
+
 Counting reads the tokenizer's output directly, with a per-term marker of the
 last row that counted the term: a row holding a token twice counts once, and no
 cache sits between a token and its count. It does not go through
@@ -929,10 +967,20 @@ the figures it leaves out are not reported missing
 - `distinct_terms`, `distinct_term_blocks`: distinct terms and distinct
   (term, block) pairs of each output, summed, so a term in two outputs counts
   twice.
+- `split_<figure>.<family>.<split>`, for each figure `terms`, `pairs`,
+  `postings_bytes`, `counts_bytes` and `dictionary_bytes` of each split above
+  (65 figures), summed over outputs, in the order: family (`frequency`,
+  `postings_form`, `token_class`, `token_length`), split as listed, figure as
+  listed. Printed and asserted present exactly once like every figure
+  (`token_census_cli`).
 - `peak_tracked_bytes`: the most bytes the base index pass's own structures
   held at once for any one output, from their capacities, with no row set
   built (`token_census::tests::peak_is_the_largest_outputs_not_the_sum`). It is
-  an accounting, not the process RSS.
+  an accounting, not the process RSS. Each output's builders start empty, so
+  the peak of an output in the report's `groups` array is that output's own,
+  never one carried from an output built before it (#5116;
+  `token_census::tests::a_group_reports_its_own_peak_not_the_peak_before_it`,
+  and the fixture's groups report 1686, 1554 and 1203 in `token_census_cli`).
 - `decode_cpu_s_median`, `tokenize_cpu_s_median`, `index_cpu_s_median`:
   process CPU time of three passes over the same bytes, each the median over
   `--repeat` passes (default 5): decode only; decode plus the tokenizer over
@@ -961,7 +1009,17 @@ the gate below.
 
 A `--term WORD` adds one `query` line: the blocks and rows the index gives for
 the word when it is one token, and `not counted` when it tokenizes to nothing
-or to more than one token. Each repeat GETs every object once and runs the
+or to more than one token. For one token the line also carries
+`scan_floor_bytes`, the summed stored body length of the blocks holding it,
+from each block's locator (the bytes a scan of its body pages must read at
+least), and `units.<class>=N`, how many outputs hold the token in each
+frequency class; the JSON report's `queries` entry lists each output holding
+it with its blocks, scan floor and class
+(`token_census::tests::splits_by_frequency_and_token_class_on_the_class_fixture`,
+`query_terms_are_answered_and_empty_ones_never_counted`, `token_census_cli`).
+On the fixture, `query "ERROR" token="error" blocks=3 rows=4
+scan_floor_bytes=86 units.df_1=1 units.df_2_16=1 units.df_17_to_1_16=0
+units.df_above_1_16=0`. Each repeat GETs every object once and runs the
 passes on those bytes (decode, decode and tokenize, index, and row sets unless
 `--row-sets false`), so a run moves `--repeat` times the tenant's live bytes
 over the wire.
@@ -990,7 +1048,7 @@ the run prints `refused:`, takes no decision, writes `refused` into the JSON
 report, and exits 1. The diagnostic CPU figures never refuse
 (`token_census::tests::a_share_past_the_stop_bound_stops_whatever_the_cpu_figures`,
 `a_negative_gated_figure_at_a_go_share_refuses`,
-`a_negative_diagnostic_figure_never_refuses`). The fixture's share is 0.147433,
+`a_negative_diagnostic_figure_never_refuses`). The fixture's share is 0.219302,
 so its run decides STOP on any machine (`token_census_cli`).
 
 ```sh

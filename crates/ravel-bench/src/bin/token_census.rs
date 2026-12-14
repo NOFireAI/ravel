@@ -10,7 +10,9 @@
 //! `(shard, ingest_hour_bucket)` pair get their own index, outputs ordered by
 //! shard then hour, and one output's builders are finished and dropped before
 //! the next starts. Tenant figures sum over outputs; peak memory is the
-//! largest output's. Each object is read whole once per repeat. Prints one stamp line,
+//! largest output's. The base index pass also splits its layers by term
+//! (issue #5165), in a phase whose CPU is taken out of that pass's.
+//! Each object is read whole once per repeat. Prints one stamp line,
 //! one `figure` line per figure and one `query` line per `--term`, and writes a
 //! JSON report.
 //!
@@ -25,8 +27,8 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use ravel_bench::token_census::{
-    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, QueryAnswer, complete,
-    figure_line, figures, gate,
+    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, QueryAnswer, RowSetClass,
+    complete, figure_line, figures, gate,
 };
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
@@ -228,6 +230,7 @@ async fn run(args: &Args) -> Result<bool, String> {
         let census = Census::combine(built);
         if let Some(prev) = &kept
             && (prev.layers != census.layers
+                || prev.splits != census.splits
                 || prev.row_sets != census.row_sets
                 || prev.distinct_term_blocks != census.distinct_term_blocks)
         {
@@ -371,11 +374,13 @@ async fn census_output(
     spent: &mut [f64; 4],
 ) -> Result<Census, String> {
     let cfg = RlogConfig::default();
+    // The base index pass splits its layers; the row-set pass does not.
     let index_cfg = |row_sets: bool| CensusConfig {
         indexing: true,
         tokenize: false,
         row_sets,
         keep_encoded: false,
+        splits: !row_sets,
         query_terms: args.terms.clone(),
     };
     let sides = if args.row_sets { 4 } else { 3 };
@@ -415,8 +420,10 @@ async fn census_output(
     let mut done = Vec::with_capacity(sides);
     for (side, b) in builders.into_iter().enumerate() {
         let t0 = process_cpu_s();
-        done.push(b.finish()?);
-        spent[side] += process_cpu_s() - t0;
+        let (census, split_s) = b.finish_timed(&mut process_cpu_s)?;
+        // The split phase is report work, not index work.
+        spent[side] += process_cpu_s() - t0 - split_s;
+        done.push(census);
     }
     let row_set_pass = if args.row_sets { done.pop() } else { None };
     let mut census = done.pop().ok_or("no index pass")?;
@@ -441,7 +448,22 @@ fn query_line(q: &QueryAnswer) -> String {
             token,
             blocks,
             rows,
-        } => format!("query {term:?} token={token:?} blocks={blocks} rows={rows}"),
+            scan_floor_bytes,
+            units,
+        } => {
+            let classes: Vec<String> = RowSetClass::ALL
+                .iter()
+                .map(|c| {
+                    let n = units.iter().filter(|u| u.class == *c).count();
+                    format!("units.{}={n}", c.name())
+                })
+                .collect();
+            format!(
+                "query {term:?} token={token:?} blocks={blocks} rows={rows} \
+                 scan_floor_bytes={scan_floor_bytes} {}",
+                classes.join(" ")
+            )
+        }
         QueryAnswer::TokenizesToNothing { term } => {
             format!("query {term:?} tokenizes to nothing; not counted")
         }
