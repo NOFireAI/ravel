@@ -21,7 +21,7 @@
 #![cfg(feature = "sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -681,12 +681,17 @@ async fn cache_admit_all_serves_blocks_on_the_repeat() {
 /// (BLOOM and the footer region) live in the scan's probe-labelled reads, and
 /// those reads are admitted. The cold statement's probe entry reports exactly
 /// those GETs as tail-section bytes, each clear of BLOCKS, with no
-/// whole-object or other byte; the hot statement is served them from the
-/// cache and reports 0. The hot scan entry's GET bytes fall by exactly the
-/// cold probe tail bytes, which is the drop the searchbench judge exempts.
+/// whole-object or other byte, and each is admitted. The hot statement is
+/// served them from the cache and fetches no tail byte of those objects; it
+/// reads live only the tails of an object the cold statement carried, whose
+/// tails were never fetched clear of BLOCKS (the carried set is scheduling-
+/// dependent, issue #5145), and its probe entry reports exactly those GETs.
+/// The hot scan entry's GET bytes fall by exactly the cold probe tail bytes
+/// less the hot ones, which is the drop the searchbench judge exempts.
 ///
 /// Fails against counting no probe read as tail (cold tail 0, every byte in
-/// `otherWireBytes`).
+/// `otherWireBytes`), and against admitting none of the scan's tail reads
+/// (the hot scan reads an object the cold scan read).
 #[tokio::test]
 async fn cache_admit_tail_splits_probe_tail_sections_out() {
     let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -745,21 +750,63 @@ async fn cache_admit_tail_splits_probe_tail_sections_out() {
         assert_eq!(phase(&first, "probe", field), want, "cold {field}: {first}");
     }
 
+    // Every tail extent the cold scan fetched was admitted under its own key.
+    let hash_of: BTreeMap<&str, [u8; 32]> = objects
+        .iter()
+        .map(|(hash, o)| (o.key.as_str(), *hash))
+        .collect();
+    let admitted: BTreeSet<([u8; 32], u64, u64)> =
+        admitted_keys(cache_dir.path()).into_iter().collect();
+    for g in &cold {
+        assert!(
+            admitted.contains(&(hash_of[g.key.as_str()], g.start, g.end - g.start)),
+            "cold probe GET {g:?} is admitted"
+        );
+    }
+
+    // Which objects carry their plan's tail bytes into the scan is the first
+    // `--sql-partition-count` to complete their plan read, in an order the
+    // disk tier's blocking lookups decide, so the hot statement may carry a
+    // different set. An object the cold statement carried had its tails
+    // fetched only in its plan probe, which reaches BLOCKS and is not
+    // admitted, so a hot scan that does not carry it reads them live. An
+    // object the cold scan read its tails for is served them from the cache.
+    let cold_objects: BTreeSet<&str> = cold.iter().map(|g| g.key.as_str()).collect();
+    let hot_objects: BTreeSet<&str> = hot.iter().map(|g| g.key.as_str()).collect();
     assert!(
-        hot.is_empty(),
-        "the hot scan's tails come from the cache: {hot:?}"
+        hot_objects.is_disjoint(&cold_objects),
+        "the hot scan's tails come from the cache for every object the cold scan admitted: \
+         hot {hot:?}, cold {cold:?}"
     );
-    for field in [
-        "tailSectionWireBytes",
-        "tailSectionGetRequests",
-        "wholeObjectWireBytes",
-        "otherWireBytes",
+    assert!(
+        hot_objects.len() <= OBJECTS - cold_objects.len(),
+        "only objects the cold statement carried are read live: hot {hot:?}, cold {cold:?}"
+    );
+    for g in &hot {
+        let object = by_key[g.key.as_str()];
+        assert!(
+            !object.reaches_blocks(g.start, g.end - g.start),
+            "hot probe GET {g:?} lies clear of BLOCKS {:?}",
+            object.blocks
+        );
+    }
+    let hot_bytes: u64 = hot.iter().map(|g| g.end - g.start).sum();
+    for (field, want) in [
+        ("tailSectionWireBytes", hot_bytes),
+        ("tailSectionGetRequests", hot.len() as u64),
+        ("wholeObjectWireBytes", 0),
+        ("otherWireBytes", 0),
     ] {
-        assert_eq!(phase(&second, "probe", field), 0, "hot {field}: {second}");
+        assert_eq!(
+            phase(&second, "probe", field),
+            want,
+            "hot {field}: {second}"
+        );
     }
     assert_eq!(
         phase(&first, "scan", "s3GetWireBytes") - phase(&second, "scan", "s3GetWireBytes"),
-        cold_bytes,
-        "the hot scan's drop is the cold probe tail bytes: first {first}, second {second}"
+        cold_bytes - hot_bytes,
+        "the hot scan's drop is the cold probe tail bytes less the hot ones: \
+         first {first}, second {second}"
     );
 }
