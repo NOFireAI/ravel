@@ -28,12 +28,12 @@ use crate::field_dir::FieldDir;
 use crate::footer::{COMP_ZSTD, LogFooter, SectionDesc, kind, open_source};
 use crate::page::{DEFAULT_MAX_UNCOMP, read_page};
 use crate::page_dir::{PageDir, PageLoc};
-pub use crate::phrase::{AnyPhraseMatcher, PhraseMatcher, phrase_match};
+pub use crate::phrase::{AnyPhraseMatcher, PhraseMatcher, WordTreeMatcher, phrase_match};
 use crate::postings::{POSTINGS_VERSION_V1, PostingsSection, term_key};
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
     COL_SPAN_ID, COL_STREAM_REF, COL_TRACE_ID, COL_TS, FieldSel, FieldType, LogRecord, Predicate,
-    resolve_value,
+    WordTree, resolve_value,
 };
 use crate::rlog_bloom::RlogBloomSection;
 use crate::rlog_codec::decode_dict_page;
@@ -457,8 +457,8 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
     /// later scans address is read through `source`, so a sparse source must
     /// hold the footer and trailer, STREAM_DIR, FIELD_DIR, SKIP_IDX, PAGE_DIR,
     /// and the pages of every block a scan decodes, plus BLOOM for a scan
-    /// with a `HasWord` arm or an `Equals` arm on a string of at most 64
-    /// bytes, and POSTINGS (when present) for a scan with an `Equals` arm on
+    /// with a `HasWord`, `AnyHasWord` or `HasWordTree` arm or an `Equals` arm
+    /// on a string of at most 64 bytes, and POSTINGS (when present) for a scan with an `Equals` arm on
     /// an attribute it can probe. A range it does not hold fails with
     /// [`LogSegError::Unplaced`].
     ///
@@ -1028,6 +1028,8 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
     /// string column), whose column `section` does not cover, or with a word
     /// that has no tokens, is omitted so it never prunes. An AnyHasWord with no
     /// words has no alternative, so it prunes every block: it matches no row.
+    /// A HasWordTree on a covered column yields its [`BloomTree`], and none
+    /// when the whole tree is unknown.
     fn bloom_arms(&self, arms: &[&Predicate], section: &RlogBloomSection<'_>) -> Vec<BloomArm> {
         let covered_column =
             |field: &FieldSel| self.word_column(field).filter(|&cid| section.covers(cid));
@@ -1038,7 +1040,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                     if let Some(cid) = covered_column(field) {
                         let toks = tokens(word);
                         if !toks.is_empty() {
-                            out.push((cid, vec![toks]));
+                            out.push(BloomArm::Any(cid, vec![toks]));
                         }
                     }
                 }
@@ -1047,7 +1049,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                         let alternatives: Vec<Vec<Vec<u8>>> =
                             words.iter().map(|w| tokens(w)).collect();
                         if alternatives.iter().all(|toks| !toks.is_empty()) {
-                            out.push((cid, alternatives));
+                            out.push(BloomArm::Any(cid, alternatives));
                         }
                     }
                 }
@@ -1056,7 +1058,15 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                     value: AttrValue::Str(s),
                 } if s.len() <= 64 => {
                     if let Some(cid) = covered_column(field) {
-                        out.push((cid, vec![vec![s.clone().into_bytes()]]));
+                        out.push(BloomArm::Any(cid, vec![vec![s.clone().into_bytes()]]));
+                    }
+                }
+                Predicate::HasWordTree { field, tree } => {
+                    if let Some(cid) = covered_column(field) {
+                        let tree = BloomTree::new(tree);
+                        if !matches!(tree, BloomTree::Unknown) {
+                            out.push(BloomArm::Tree(cid, tree));
+                        }
                     }
                 }
                 Predicate::And(_)
@@ -1187,11 +1197,14 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
             // A corrupt entry cannot prune: scan the block instead.
             Err(_) => return false,
         };
-        for (cid, alternatives) in arms {
-            if !alternatives
-                .iter()
-                .any(|toks| toks.iter().all(|t| view.may_contain(*cid, t)))
-            {
+        for arm in arms {
+            let possible = match arm {
+                BloomArm::Any(cid, alternatives) => alternatives
+                    .iter()
+                    .any(|toks| toks.iter().all(|t| view.may_contain(*cid, t))),
+                BloomArm::Tree(cid, tree) => tree.possibly_true(&|t| view.may_contain(*cid, t)),
+            };
+            if !possible {
                 return true;
             }
         }
@@ -1300,7 +1313,10 @@ impl FilterSectionReads {
                     self.add(a, content);
                 }
             }
-            Predicate::HasWord { .. } | Predicate::AnyHasWord { .. } | Predicate::Equals { .. } => {
+            Predicate::HasWord { .. }
+            | Predicate::AnyHasWord { .. }
+            | Predicate::HasWordTree { .. }
+            | Predicate::Equals { .. } => {
                 self.bloom |= content && bloom_shaped(arm);
                 self.postings |= postings_shaped(arm);
             }
@@ -1326,11 +1342,13 @@ fn postings_shaped(arm: &Predicate) -> bool {
 }
 
 /// Whether `arm` has a shape [`RlogReader::bloom_arms`] can map to BLOOM:
-/// `HasWord` or `AnyHasWord` on any field, or `Equals` on a string of at most
-/// 64 bytes.
+/// `HasWord`, `AnyHasWord` or `HasWordTree` on any field, or `Equals` on a
+/// string of at most 64 bytes.
 fn bloom_shaped(arm: &Predicate) -> bool {
     match arm {
-        Predicate::HasWord { .. } | Predicate::AnyHasWord { .. } => true,
+        Predicate::HasWord { .. }
+        | Predicate::AnyHasWord { .. }
+        | Predicate::HasWordTree { .. } => true,
         Predicate::Equals {
             value: AttrValue::Str(s),
             ..
@@ -1339,9 +1357,58 @@ fn bloom_shaped(arm: &Predicate) -> bool {
     }
 }
 
-/// One bloom-pruning arm: a column and its alternatives, each a list of key
-/// tokens that must all probe positive (see [`RlogReader::bloom_arms`]).
-type BloomArm = (u32, Vec<Vec<Vec<u8>>>);
+/// One bloom-pruning arm on a column (see [`RlogReader::bloom_arms`]).
+#[derive(Clone, Debug)]
+enum BloomArm {
+    /// Alternatives, each a list of key tokens that must all probe positive;
+    /// the block survives when one alternative does.
+    Any(u32, Vec<Vec<Vec<u8>>>),
+    /// A `HasWordTree`; the block survives unless the tree is provably false.
+    Tree(u32, BloomTree),
+}
+
+/// A [`WordTree`] as the bloom reads it (ADR-5086 decision 3). The bloom can
+/// prove a token absent but never present, so a `Not` subtree is unknown,
+/// and so is a leaf whose word has no tokens (it matches every value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BloomTree {
+    Unknown,
+    /// A word's tokens: possibly true when every one probes positive.
+    Leaf(Vec<Vec<u8>>),
+    And(Vec<BloomTree>),
+    Or(Vec<BloomTree>),
+}
+
+impl BloomTree {
+    fn new(tree: &WordTree) -> Self {
+        match tree {
+            WordTree::Leaf(word) => {
+                let toks = tokens(word);
+                if toks.is_empty() {
+                    BloomTree::Unknown
+                } else {
+                    BloomTree::Leaf(toks)
+                }
+            }
+            WordTree::Not(_) => BloomTree::Unknown,
+            WordTree::And(children) => BloomTree::And(children.iter().map(Self::new).collect()),
+            WordTree::Or(children) => BloomTree::Or(children.iter().map(Self::new).collect()),
+        }
+    }
+
+    /// Whether the tree may be true for some row of a block whose bloom
+    /// answers `may_contain`: false only when the bloom proves it false. An
+    /// `And` is provably false when some child is, an `Or` when every child
+    /// is (so an empty `Or`, which matches no row, is provably false).
+    fn possibly_true(&self, may_contain: &impl Fn(&[u8]) -> bool) -> bool {
+        match self {
+            BloomTree::Unknown => true,
+            BloomTree::Leaf(toks) => toks.iter().all(|t| may_contain(t)),
+            BloomTree::And(children) => children.iter().all(|c| c.possibly_true(may_contain)),
+            BloomTree::Or(children) => children.iter().any(|c| c.possibly_true(may_contain)),
+        }
+    }
+}
 
 /// Which surviving block to decode: its whole-object block index, resolved to
 /// the block's pages through the [`BlockScan`]'s shared PAGE_DIR at decode time
@@ -2294,12 +2361,13 @@ fn verify_and_read(
 
 // --- per-block evaluation (ADR-2773 decision D2) ----------------------------
 
-/// The tokenized query of a `HasWord` or `AnyHasWord` arm, built once per
-/// scan.
+/// The tokenized query of a `HasWord`, `AnyHasWord` or `HasWordTree` arm,
+/// built once per scan.
 #[derive(Clone, Debug)]
 enum WordQuery {
     One(PhraseMatcher),
     Any(AnyPhraseMatcher),
+    Tree(WordTreeMatcher),
 }
 
 impl WordQuery {
@@ -2307,6 +2375,7 @@ impl WordQuery {
         match self {
             WordQuery::One(m) => m.matches(value),
             WordQuery::Any(m) => m.matches(value),
+            WordQuery::Tree(m) => m.matches(value),
         }
     }
 }
@@ -2343,7 +2412,7 @@ enum Arm {
         col: u32,
         target: bool,
     },
-    /// `HasWord` or `AnyHasWord` on a string column, its query tokenized once
+    /// `HasWord`, `AnyHasWord` or `HasWordTree` on a string column, its query tokenized once
     /// per scan.
     Word {
         col: u32,
@@ -2364,7 +2433,7 @@ enum Arm {
     /// An attribute arm whose field has no FIELD_DIR column of the type the
     /// value resolves to: evaluated per row against `attrs_raw`.
     Overflow(Predicate),
-    /// `HasWord` or `AnyHasWord` on attribute `name` with no FIELD_DIR `Str`
+    /// `HasWord`, `AnyHasWord` or `HasWordTree` on attribute `name` with no FIELD_DIR `Str`
     /// column: evaluated per row against `attrs_raw`, with its query tokenized
     /// once per scan.
     OverflowWord {
@@ -2426,6 +2495,11 @@ fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate
                 field_dir,
                 field,
                 WordQuery::Any(AnyPhraseMatcher::new(words)),
+            ),
+            Predicate::HasWordTree { field, tree } => word_arm(
+                field_dir,
+                field,
+                WordQuery::Tree(WordTreeMatcher::new(tree)),
             ),
             Predicate::Equals { field, value } => match field {
                 FieldSel::Body | FieldSel::SeverityText => {
@@ -3509,6 +3583,13 @@ fn eval(
             let value = field_text(field_dir, field, block, row)?;
             match value {
                 Some(bytes) => AnyPhraseMatcher::new(words).matches(&bytes),
+                None => false,
+            }
+        }
+        Predicate::HasWordTree { field, tree } => {
+            let value = field_text(field_dir, field, block, row)?;
+            match value {
+                Some(bytes) => WordTreeMatcher::new(tree).matches(&bytes),
                 None => false,
             }
         }
@@ -5239,6 +5320,119 @@ mod tests {
         let (ts, stats) = scan(&["absent", " - "]);
         assert_eq!(ts.len(), 20);
         assert_eq!(stats.blocks_after_bloom, 20);
+    }
+
+    fn leaf(w: &str) -> WordTree {
+        WordTree::Leaf(w.to_string())
+    }
+
+    fn not(t: WordTree) -> WordTree {
+        WordTree::Not(Box::new(t))
+    }
+
+    /// The bloom rule of a `HasWordTree` (ADR-5086 decision 3), over a probe
+    /// that knows exactly which tokens a block holds: a leaf is possibly true
+    /// when every token passes, `Not` and a token-less leaf are unknown, an
+    /// `And` is false when any child is, an `Or` only when every child is.
+    #[test]
+    fn bloom_tree_proves_false_only_through_and_or_and_whole_leaves() {
+        let block: &[&[u8]] = &[b"alpha", b"beta"];
+        let may = |t: &[u8]| block.contains(&t);
+        let possible = |t: &WordTree| BloomTree::new(t).possibly_true(&may);
+
+        assert!(possible(&leaf("alpha")));
+        assert!(possible(&leaf("Alpha BETA")));
+        assert!(!possible(&leaf("gamma")));
+        assert!(!possible(&leaf("alpha gamma")), "every token must pass");
+        assert!(possible(&leaf(" - ")), "a token-less leaf is unknown");
+        assert_eq!(BloomTree::new(&leaf(" - ")), BloomTree::Unknown);
+
+        // AND: false when any child is.
+        assert!(possible(&WordTree::And(vec![leaf("alpha"), leaf("beta")])));
+        assert!(!possible(&WordTree::And(vec![
+            leaf("alpha"),
+            leaf("gamma")
+        ])));
+        assert!(possible(&WordTree::And(Vec::new())));
+        // OR: false only when every child is.
+        assert!(possible(&WordTree::Or(vec![leaf("gamma"), leaf("alpha")])));
+        assert!(possible(&WordTree::Or(vec![leaf("alpha"), leaf("gamma")])));
+        assert!(!possible(&WordTree::Or(vec![leaf("gamma"), leaf("delta")])));
+        assert!(!possible(&WordTree::Or(Vec::new())));
+        // NOT is unknown whatever its child, so it never prunes, and an
+        // unknown child keeps an OR and does not falsify an AND.
+        assert!(possible(&not(leaf("gamma"))));
+        assert!(possible(&not(leaf("alpha"))));
+        assert!(possible(&WordTree::Or(vec![
+            leaf("gamma"),
+            not(leaf("alpha"))
+        ])));
+        assert!(!possible(&WordTree::And(vec![
+            leaf("gamma"),
+            not(leaf("alpha"))
+        ])));
+        assert_eq!(BloomTree::new(&not(leaf("gamma"))), BloomTree::Unknown);
+        // Depth 2: (gamma AND alpha) OR (delta AND beta) is false; flip one
+        // inner AND to OR and it is possible.
+        assert!(!possible(&WordTree::Or(vec![
+            WordTree::And(vec![leaf("gamma"), leaf("alpha")]),
+            WordTree::And(vec![leaf("delta"), leaf("beta")]),
+        ])));
+        assert!(possible(&WordTree::Or(vec![
+            WordTree::And(vec![leaf("gamma"), leaf("alpha")]),
+            WordTree::Or(vec![leaf("delta"), leaf("beta")]),
+        ])));
+    }
+
+    /// A `HasWordTree` arm through the reader's scan: its bloom keeps a block
+    /// unless the tree is provably false there, its rows are the tree's, and
+    /// a NOT at the root prunes no block.
+    #[test]
+    fn has_word_tree_prunes_by_bloom_and_matches_rows() {
+        let cfg = RlogConfig {
+            block_target_records: 1,
+            ..RlogConfig::default()
+        };
+        let mut recs: Vec<LogRecord> = (0..20).map(|i| rec(0, i, "delta epsilon")).collect();
+        recs[3].body = "alpha one".into();
+        recs[8].body = "beta two".into();
+        recs[12].body = "gamma three".into();
+        recs[16].body = "alpha beta".into();
+        let obj = build(cfg, recs);
+        let reader = RlogReader::new(&obj, &cfg).expect("open");
+        let scan = |tree: WordTree| {
+            let (rows, stats) = reader
+                .scan(&Predicate::HasWordTree {
+                    field: FieldSel::Body,
+                    tree,
+                })
+                .expect("scan");
+            let ts: Vec<i64> = rows.iter().map(|r| r.ts_ns).collect();
+            (ts, stats)
+        };
+
+        // (alpha AND beta) OR gamma: block 16 for the AND, 12 for gamma; 3
+        // and 8 each hold one side of the AND and are pruned.
+        let (ts, stats) = scan(WordTree::Or(vec![
+            WordTree::And(vec![leaf("alpha"), leaf("beta")]),
+            leaf("gamma"),
+        ]));
+        assert_eq!(ts, vec![12, 16]);
+        assert_eq!(stats.blocks_total, 20);
+        assert_eq!(stats.blocks_after_bloom, 2);
+
+        // alpha AND NOT beta: the NOT prunes nothing, alpha keeps 3 and 16,
+        // and the row match drops 16.
+        let (ts, stats) = scan(WordTree::And(vec![leaf("alpha"), not(leaf("beta"))]));
+        assert_eq!(ts, vec![3]);
+        assert_eq!(stats.blocks_after_bloom, 2);
+
+        // NOT at the root: no block is pruned, and the rows are every row
+        // but those holding alpha.
+        let (ts, stats) = scan(not(leaf("alpha")));
+        assert_eq!(stats.blocks_after_bloom, 20);
+        assert_eq!(ts.len(), 18);
+        assert!(!ts.contains(&3) && !ts.contains(&16));
     }
 
     #[test]

@@ -1124,7 +1124,9 @@ change that. Inside an object:
 
 - An equality on an indexed field or a typed attribute column prunes blocks
   through the POSTINGS index before decode.
-- `has_word` prunes through the token bloom filter.
+- `has_word` prunes through the token bloom filter, and so does a
+  combination of `has_word` calls with `AND`, `OR` and `NOT` on the same one
+  of `body` or `severity_text`. A `NOT` never prunes a block.
 - Ravel applies any other attribute predicate to the decoded records.
 
 ### Exact-key `IN` lists
