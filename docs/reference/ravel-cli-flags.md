@@ -531,6 +531,18 @@ Report an erasure request's state: pending (a `.dreq`, no `.done`), completed (a
 | `--signal` |  |  |  |
 | `--tenant` |  |  |  |
 
+### erase verify
+
+Report what the catalog HEAD and the served set establish today for one erasure request, reading object storage only (ADR-5060 decision 5.4). Three checks, each with its own verdict: the request (its `.dreq` and `.done`); the served set (no served object is one the request's rewrites superseded, and every served object is a rewrite output that applied the request, ingested after the request, or outside its event window); and HEAD (no snapshot entry names an object the request's rewrites superseded). Anything with no evidence either way is unknown, with the reason; it is never reported verified
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--json` |  |  | Print the report as one JSON document with the same fields |
+| `--request-id` |  |  |  |
+| `--shards` |  |  | The tenant's shard count for the served-set resolve. Defaults to the provisioning record's current ceiling; when both are present they must agree. A count below a shard HEAD or the completion names makes the served-set check unknown |
+| `--signal` |  |  |  |
+| `--tenant` |  |  |  |
+
 ## ipcrypt
 
 IPCrypt pseudonymization (ADR-2993): encrypt or decrypt addresses under a tenant's key, and set the bucket's `sys/ipcrypt/policy` marker. Every subcommand reads the deployment key from the global `--tenant-hash-key-file`

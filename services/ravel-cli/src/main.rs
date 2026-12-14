@@ -1898,6 +1898,52 @@ enum EraseCommand {
         #[arg(long)]
         request_id: Option<String>,
     },
+    /// Report what the catalog HEAD and the served set establish today for
+    /// one erasure request, reading object storage only (ADR-5060 decision
+    /// 5.4). Three checks, each with its own verdict: the request (its
+    /// `.dreq` and `.done`); the served set (no served
+    /// object is one the request's rewrites superseded, and every served
+    /// object is a rewrite output that applied the request, ingested after
+    /// the request, or outside its event window); and HEAD (no snapshot entry
+    /// names an object the request's rewrites superseded). Anything with no
+    /// evidence either way is unknown, with the reason; it is never reported
+    /// verified.
+    ///
+    /// A rewrite applied the request when its record's drops name the request
+    /// id; the record holds no matchers. An object was ingested after the
+    /// request when its writer-pinned ingest hour opened after the
+    /// acknowledgement plus the compactor's default clock-skew allowance.
+    ///
+    /// Verified means the served set and HEAD agree with the completion. It
+    /// does not mean the bucket is clean: superseded inputs stay until the
+    /// superseded-input sweep deletes them (longer under a legal hold), and
+    /// noncurrent object versions remain. Backups and copied or restored
+    /// buckets are outside it, and HEAD's postings and other index or
+    /// statistics objects are not checked.
+    ///
+    /// Exit codes: 0 verified; 3 unknown (no check failed, at least one has
+    /// no evidence); 4 failed (an object the completion's rewrites
+    /// superseded is still served or named by HEAD); 5 pending (a `.dreq`
+    /// and no `.done`; the other checks do not run); 6 could-not-read (a
+    /// store read failed and no check failed); 2 for an argument error; 1 for
+    /// any other error before a check runs, such as an invalid request id.
+    Verify {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long, value_enum)]
+        signal: SignalArg,
+        #[arg(long)]
+        request_id: String,
+        /// The tenant's shard count for the served-set resolve. Defaults to
+        /// the provisioning record's current ceiling; when both are present
+        /// they must agree. A count below a shard HEAD or the completion
+        /// names makes the served-set check unknown.
+        #[arg(long)]
+        shards: Option<u32>,
+        /// Print the report as one JSON document with the same fields.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -4721,6 +4767,33 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             };
             ravel_cli::erase::status(store::build_store(&cli.store)?, &tenant, signal, request_id)
                 .await
+        }
+        Command::Erase {
+            command:
+                EraseCommand::Verify {
+                    tenant,
+                    signal,
+                    request_id,
+                    shards,
+                    json,
+                },
+        } => {
+            let request_id = uuid::Uuid::parse_str(&request_id)
+                .map_err(|_| anyhow::anyhow!("--request-id {request_id:?} is not a valid UUID"))?;
+            let report = ravel_cli::erase::verify(
+                store::build_store(&cli.store)?,
+                &tenant,
+                signal,
+                request_id,
+                shards,
+                now_ns()?,
+            )
+            .await;
+            ravel_cli::erase::write_verify_report(&mut std::io::stdout().lock(), &report, json)?;
+            if report.exit_code != ravel_cli::erase::VERIFY_EXIT_VERIFIED {
+                std::process::exit(report.exit_code);
+            }
+            Ok(())
         }
         Command::Agents { command } => run_agents(command, &cli.store, &cli.tenancy).await,
         Command::Idem {
