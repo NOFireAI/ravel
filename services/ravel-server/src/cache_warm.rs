@@ -206,6 +206,9 @@ pub struct LogsMetadataWarm {
     projection_break_even_bytes: Option<u64>,
     max_fetch_run_bytes: u64,
     cache_max_bytes: u64,
+    /// `--cache-admit`, so a warm read admits only what a statement's read of
+    /// the same extent would (ADR-5087 decision 1).
+    cache_admission: ravel_query::CacheAdmission,
 }
 
 impl LogsMetadataWarm {
@@ -219,6 +222,7 @@ impl LogsMetadataWarm {
             projection_break_even_bytes: engine.logs_projection_break_even_bytes,
             max_fetch_run_bytes: engine.logs_max_fetch_run_bytes,
             cache_max_bytes,
+            cache_admission: engine.logs_cache_admission,
         }
     }
 }
@@ -290,6 +294,10 @@ struct WarmProgress {
     /// signal) cap. For logs these are parts at or under the plan bound, which
     /// the metadata pass does not read either.
     parts_beyond_cap: AtomicU64,
+    /// Logs parts the whole-part step did not fetch because
+    /// `--cache-admit tail` admits no whole-object read (ADR-5087 decision
+    /// 1): fetching them would cost GETs and leave nothing in the cache.
+    logs_parts_skipped_by_admission: AtomicU64,
     metadata_objects_warmed: AtomicU64,
     metadata_bytes_warmed: AtomicU64,
     /// The bytes the whole-part warm holds against its share of the cache:
@@ -317,6 +325,11 @@ impl WarmProgress {
 
     fn part_above_plan_bound(&self) {
         self.parts_above_plan_bound.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn logs_parts_skipped_by_admission(&self, parts: usize) {
+        self.logs_parts_skipped_by_admission
+            .fetch_add(parts as u64, Ordering::Relaxed);
     }
 
     fn parts_beyond_cap(&self, parts: usize) {
@@ -515,6 +528,7 @@ async fn warm_cache_inner(
         .with_request_cost_bytes(logs_metadata.request_cost_bytes)
         .with_projection_break_even_bytes(logs_metadata.projection_break_even_bytes)
         .with_cache(cache)
+        .with_cache_admission(logs_metadata.cache_admission)
         .with_get_limiter(get_limiter.clone())
         .with_memory_budget(memory_budget)
         .with_read_gate(read_gate);
@@ -675,6 +689,15 @@ async fn warm_cache_inner(
         metadata_pass_elapsed_ms,
     ) = futures::join!(resolution, whole_part_warm, metadata);
 
+    if logs_metadata.cache_admission == ravel_query::CacheAdmission::Tail {
+        tracing::info!(
+            logs_parts_skipped_by_admission = progress
+                .logs_parts_skipped_by_admission
+                .load(Ordering::Relaxed),
+            "cache warmup: --cache-admit tail skipped the whole-part warm of logs parts"
+        );
+    }
+
     let metadata = metadata_pass
         .as_ref()
         .map_or_else(MetadataWarmed::default, |pass| pass.total);
@@ -747,7 +770,8 @@ impl LogsMetadataPass {
             .with_get_limiter(get_limiter)
             .with_memory_budget(memory_budget)
             .with_read_gate(read_gate)
-            .with_cache(cache);
+            .with_cache(cache)
+            .with_cache_admission(shape.cache_admission);
         if shape.max_fetch_run_bytes != 0 {
             fetcher = match fetcher.with_max_fetch_run_bytes(shape.max_fetch_run_bytes) {
                 Ok(fetcher) => fetcher,
@@ -1290,6 +1314,13 @@ async fn warm_log_parts(
         } else {
             whole.push(part.clone());
         }
+    }
+
+    // Every read below is a whole-object read, which `--cache-admit tail`
+    // never admits: skip it rather than spend GETs that warm nothing.
+    if fetcher.cache_admission() == ravel_query::CacheAdmission::Tail {
+        progress.logs_parts_skipped_by_admission(whole.len());
+        whole.clear();
     }
 
     let mut warmed = warm_whole_parts(
@@ -4183,6 +4214,142 @@ mod tests {
                 field_values(&complete[0], field),
                 [value],
                 "{field}: {}",
+                complete[0]
+            );
+        }
+    }
+
+    /// ADR-5087 decision 1 (issue #5100): under `--cache-admit tail` the
+    /// whole-part step fetches no logs part, since the scope would admit none
+    /// of a whole-object read, and the one skip line counts it. The metadata
+    /// pass still reads the large part's footer and directories, the same
+    /// GETs a reference pass makes. Under `all` the same tenant's small part
+    /// is still read whole once and no skip line is logged.
+    #[tokio::test(start_paused = true)]
+    async fn under_tail_admission_the_warm_up_reads_no_logs_part_whole() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        const SKIPPED: &str =
+            "cache warmup: --cache-admit tail skipped the whole-part warm of logs parts";
+        for admission in [
+            ravel_query::CacheAdmission::All,
+            ravel_query::CacheAdmission::Tail,
+        ] {
+            let memory = MemoryStore::new();
+            let tenant = TenantId::new("acme").hash();
+            let now = now_ns();
+            publish_log_segment_hashed(&memory, tenant, now - NS_PER_MIN, [1; 32]).await;
+            let at = now - 2 * NS_PER_MIN;
+            publish_log_segment_sized(&memory, tenant, at, at / NS_PER_HOUR, [2; 32], 900_000)
+                .await;
+
+            let store = Arc::new(RecordsGets::new(memory, Duration::from_secs(5)));
+            let dyn_store: Arc<dyn ObjectStoreBackend> = store.clone();
+            let (parts, _) =
+                most_recent_parts(&catalog_for(dyn_store.clone()), tenant, Signal::Logs, now).await;
+            assert_eq!(parts.len(), 2);
+            let engine = EngineConfig {
+                logs_cache_admission: admission,
+                ..EngineConfig::default()
+            };
+            let shape = LogsMetadataWarm::new(&engine, 16 * 1024 * 1024);
+            let limiter = Arc::new(ravel_query::GetLimiter::new(8).expect("nonzero permits"));
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let gate = crate::cpu_gates::CpuGates::new(Default::default()).read;
+            let reference = LogsMetadataPass::new(
+                dyn_store.clone(),
+                ReadCache::Ram(Arc::new(Cache::new(CacheLimits::new(
+                    16 * 1024 * 1024,
+                    1024,
+                    1024 * 1024,
+                )))),
+                limiter.clone(),
+                budget.clone(),
+                gate.clone(),
+                shape,
+            )
+            .expect("valid fetch bound");
+            let bound = reference.fetcher.plan_whole_object_bound();
+            let small_key = parts
+                .iter()
+                .find(|part| part.object_size <= bound)
+                .expect("one part at or under the bound")
+                .data_object_key
+                .clone();
+            let large = parts
+                .iter()
+                .find(|part| part.object_size > bound)
+                .expect("one part above the bound");
+            let large_key = large.data_object_key.clone();
+            reference
+                .fetcher
+                .block_range_fetcher()
+                .fetch_plan_directories(large, tenant, &warm_accounting())
+                .await
+                .expect("directories");
+            let metadata_reads = store.ranges(&large_key);
+            assert!(!metadata_reads.is_empty());
+            assert!(!metadata_reads.contains(&GetRange::Full));
+            store.clear();
+
+            let capture = EventCapture::default();
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let _guard = capture_on_this_thread(subscriber);
+            warm_cache_within(
+                Duration::from_secs(1),
+                dyn_store.clone(),
+                catalog_for(dyn_store),
+                ReadCache::Ram(Arc::new(Cache::new(CacheLimits::new(
+                    16 * 1024 * 1024,
+                    1024,
+                    1024 * 1024,
+                )))),
+                &FixedClock(now),
+                limiter,
+                budget,
+                gate,
+                shape,
+            )
+            .await;
+
+            assert_eq!(
+                store.ranges(&large_key),
+                metadata_reads,
+                "{admission:?}: the part above the bound is read only by the metadata pass"
+            );
+            let complete = capture.events(PASS_COMPLETE);
+            assert_eq!(complete.len(), 1, "one pass-complete line: {complete:?}");
+            let skipped = capture.events(SKIPPED);
+            match admission {
+                ravel_query::CacheAdmission::All => {
+                    assert_eq!(
+                        store.ranges(&small_key),
+                        [GetRange::Full],
+                        "all: the part at or under the bound is read whole once"
+                    );
+                    assert_eq!(field_values(&complete[0], "parts_warmed"), ["1"]);
+                    assert_eq!(skipped, Vec::<String>::new(), "all: no skip line");
+                }
+                ravel_query::CacheAdmission::Tail => {
+                    assert_eq!(
+                        store.ranges(&small_key),
+                        Vec::<GetRange>::new(),
+                        "tail: the part at or under the bound is not fetched at all"
+                    );
+                    assert_eq!(field_values(&complete[0], "parts_warmed"), ["0"]);
+                    assert_eq!(skipped.len(), 1, "tail: one skip line: {skipped:?}");
+                    assert_eq!(
+                        field_values(&skipped[0], "logs_parts_skipped_by_admission"),
+                        ["1"],
+                        "{}",
+                        skipped[0]
+                    );
+                }
+            }
+            assert_eq!(
+                field_values(&complete[0], "metadata_objects_warmed"),
+                ["1"],
+                "{admission:?}: {}",
                 complete[0]
             );
         }

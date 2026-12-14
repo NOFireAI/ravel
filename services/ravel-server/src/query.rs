@@ -1998,7 +1998,11 @@ fn build_sql_state_inner(
         .with_projection_break_even_bytes(config.engine.logs_projection_break_even_bytes)
         .with_max_fetch_run_bytes(config.engine.logs_max_fetch_run_bytes)
         .map_err(|err| anyhow::anyhow!("invalid logs fetch bound: {err}"))?
-        .with_memory_budget(process_memory_budget.clone());
+        .with_memory_budget(process_memory_budget.clone())
+        // `--cache-admit` (ADR-5087 decision 1): which of this fetcher's reads
+        // the shared read cache below admits. The samples and spans fetchers
+        // take no scope and admit as before.
+        .with_cache_admission(config.engine.logs_cache_admission);
     // The spans fetcher (RSPAN) reads the same object store, with the default
     // RspanConfig (ADR-0045 decision 5), and shares the process read cache
     // below (ADR-2707 decision 10): a trace lookup's ranged reads are keyed

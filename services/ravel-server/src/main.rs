@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
         .resolve_performance(host)
         .context("failed to resolve the host-derived performance defaults")?;
     performance.emit(host);
+    cli.emit_cache_admission();
     configure_allocator();
     // ADR-2633 task 2, amended for issue #2806: the memory gate's floors on
     // host available memory, from the same host profile the budget resolved
