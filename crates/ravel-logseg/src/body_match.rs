@@ -42,6 +42,13 @@
 //! non-ASCII letter end the run: an ASCII-only search for `mass` would reject
 //! `maſſ`, which `(?i)mass` matches.
 //!
+//! When enough of a page's rows are selected, the reader runs the pre-check
+//! over the page's whole value buffer instead of cell by cell
+//! (`BodyMatch::precheck_page`): one search per needle, an ASCII
+//! case-insensitive needle over one lowercased copy of the buffer, a hit
+//! counting for a row only when it lies wholly inside the row's cell. Its
+//! answer for every row is the per-cell one's.
+//!
 //! The regex runs only on rows that pass the pre-check, so a body that is not
 //! UTF-8 is reported as corrupt only when it passes; a rejected one is
 //! dropped unread, as the `has_word` arms drop it.
@@ -519,10 +526,12 @@ impl Precheck {
     ) -> &'s [u64] {
         let PageScratch { lower, pass, hits } = scratch;
         let rows = page.offsets.len().saturating_sub(1);
+        let words = rows.div_ceil(64);
         pass.clear();
-        pass.resize(rows.div_ceil(64), u64::MAX);
+        pass.reserve_exact(words);
+        pass.resize(words, u64::MAX);
         if let Some(last) = pass.last_mut()
-            && rows % 64 != 0
+            && !rows.is_multiple_of(64)
         {
             *last = (1u64 << (rows % 64)) - 1;
         }
@@ -530,11 +539,13 @@ impl Precheck {
         let mut lowered = false;
         for n in &self.needles {
             hits.clear();
-            hits.resize(pass.len(), 0);
+            hits.reserve_exact(words);
+            hits.resize(words, 0);
             let len = n.bytes.len();
             if n.ascii_ci {
                 if !lowered {
                     lower.clear();
+                    lower.reserve_exact(values.len());
                     lower.extend_from_slice(values);
                     lower.make_ascii_lowercase();
                     lowered = true;
@@ -583,8 +594,9 @@ impl PageOffset for i32 {
     }
 }
 
-/// Buffers the page-level pre-check reuses from page to page. Each grows to
-/// the largest page it has served and no further.
+/// Buffers the page-level pre-check reuses from page to page. Each is reserved
+/// exactly, so it holds what the largest page it has served needed: its value
+/// bytes, or one bit per row.
 #[derive(Default)]
 pub(crate) struct PageScratch {
     /// The page's value buffer ASCII-lowercased.

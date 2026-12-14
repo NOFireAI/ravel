@@ -2957,8 +2957,9 @@ fn apply_arm(
 /// A body page is pre-checked whole, one search per needle over its value
 /// buffer, when at least one row in this many is selected (for a dictionary,
 /// when the selected rows are at least this fraction of its entries), and
-/// cell by cell otherwise. The crossover the crate's `body_kernel` bench
-/// measured on a plain page is about one row in 7.
+/// cell by cell otherwise. On a plain page the crate's `body_kernel` bench
+/// measured the whole-page pre-check faster at one row in 4 and slower at one
+/// in 8 (x86_64, 2026-12-14).
 const BODY_PAGE_DENSITY: usize = 7;
 
 /// Whether bit `i` of `words` is set.

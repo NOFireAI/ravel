@@ -124,7 +124,7 @@ fn bodies(n: usize, needle: &str, percent: usize, seed: u64) -> Vec<String> {
     ];
     (0..n)
         .map(|i| {
-            let len = if next(&mut state) % 16 == 0 {
+            let len = if next(&mut state).is_multiple_of(16) {
                 64 + next(&mut state) % 120
             } else {
                 20 + next(&mut state) % 37
