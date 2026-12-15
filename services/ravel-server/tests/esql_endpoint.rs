@@ -475,6 +475,12 @@ mod with_esql {
                 .is_some_and(|n| n > 0),
             "a statement over ingested logs reads the store: {stats}"
         );
+        // ADR-5171 decision 4: the fixture's `MemoryStore` issues no HTTP
+        // request, so the figure is one per store call.
+        assert_eq!(
+            stats["accounting"]["s3GetHttpRequests"], stats["accounting"]["s3GetRequests"],
+            "{stats}"
+        );
         assert!(
             stats["pruning"]["segments"].as_u64().is_some_and(|n| n > 0),
             "{stats}"
@@ -728,6 +734,7 @@ mod with_esql {
         keys.sort_unstable();
         assert_eq!(keys, ["accounting", "estimate"], "{body}");
         assert_eq!(body["stats"]["accounting"]["s3GetRequests"], 0);
+        assert_eq!(body["stats"]["accounting"]["s3GetHttpRequests"], 0);
         assert_eq!(body["stats"]["estimate"]["estimatedRequests"], 0);
         assert_eq!(
             fx.ops.query_reads(),
