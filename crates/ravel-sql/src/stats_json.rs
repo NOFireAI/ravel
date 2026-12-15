@@ -30,7 +30,8 @@ use ravel_types::accounting::{AccessIntent, AccountedOp};
 use serde_json::{Value as Json, json};
 
 use crate::{
-    DecodedCacheStats, IntentCacheCounts, KeyIndexStats, SignalStats, SqlStats, StatementCacheStats,
+    DecodedCacheStats, IntentCacheCounts, KeyIndexStats, PhaseCosts, SignalStats, SqlStats,
+    StatementCacheStats,
 };
 
 /// One entry per [`QueryPhase`], in [`QueryPhase::ALL`] order, each phase
@@ -68,7 +69,21 @@ use crate::{
 /// `s3GetHttpRequests` is that count plus the HTTP requests the entry's
 /// charge sites counted beyond one per call
 /// ([`ravel_types::accounting::QueryAccountingSnapshot::s3_get_extra_requests`]).
-pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
+///
+/// The `scan` entry carries the logs scans' GETs split by the kind of open
+/// that issued them (ADR-5173 decision 6, [`crate::ScanWireSplit`]):
+/// `thresholdUnitWireBytes` with `thresholdUnitGetRequests` for the opens of
+/// planned units under a confirmed TopK, and `unplannedWireBytes` with
+/// `unplannedGetRequests` for the opens of unplanned units. Each byte figure
+/// is wire bytes as those GETs transferred them, the bytes a coalesced range
+/// bridged included and cache-served bytes excluded; each GET figure counts
+/// store GET calls. Both pairs are inside the entry's `s3GetWireBytes` and
+/// `s3GetRequests` and count a GET, a retried one included, as those two
+/// count it. The entry's bytes in neither pair are those of its other reads,
+/// among them the opens of a whole-segment fast-path scan and of planned
+/// units in a scan with no confirmed TopK.
+pub fn phase_costs_json(costs: &PhaseCosts) -> Vec<Json> {
+    let snapshot = &costs.phases;
     QueryPhase::ALL
         .iter()
         .map(|phase| {
@@ -119,6 +134,19 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
                     ("wholeObjectGetRequests", split.whole_object_gets),
                     ("otherWireBytes", split.other_bytes),
                     ("otherGetRequests", split.other_gets),
+                ] {
+                    fields.insert(key.into(), value.into());
+                }
+            }
+            if *phase == QueryPhase::Scan
+                && let Some(fields) = entry.as_object_mut()
+            {
+                let split = &costs.scan_wire;
+                for (key, value) in [
+                    ("thresholdUnitWireBytes", split.threshold_unit_bytes),
+                    ("thresholdUnitGetRequests", split.threshold_unit_gets),
+                    ("unplannedWireBytes", split.unplanned_bytes),
+                    ("unplannedGetRequests", split.unplanned_gets),
                 ] {
                     fields.insert(key.into(), value.into());
                 }
@@ -309,6 +337,7 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "blocksSkippedBeforeFetch": stats.blocks_skipped_before_fetch,
         "thresholdUnitsFetched": stats.threshold_units_fetched,
         "thresholdUnitsDecoded": stats.threshold_units_decoded,
+        "unplannedSegmentsOpened": stats.unplanned_segments_opened,
         "blocksPredicateDropped": stats.blocks_predicate_dropped,
         "rowsPredicateEvaluated": stats.rows_predicate_evaluated,
         "containsCellsTested": stats.contains_cells_tested,
@@ -448,7 +477,7 @@ mod tests {
     fn phase_costs_json_names_every_phase_exactly_once() {
         let phases = PhaseAccounting::new();
         let snapshot = phases.snapshot();
-        let entries = phase_costs_json(&snapshot);
+        let entries = phase_costs_json(&snapshot.into());
         let names: Vec<&str> = entries
             .iter()
             .map(|e| e["phase"].as_str().expect("phase is a string"))
@@ -478,7 +507,7 @@ mod tests {
         }
 
         let snapshot = phases.snapshot();
-        let entries = phase_costs_json(&snapshot);
+        let entries = phase_costs_json(&snapshot.into());
         let total_bytes: u64 = entries
             .iter()
             .map(|e| e["s3GetWireBytes"].as_u64().expect("u64"))
@@ -633,13 +662,23 @@ mod tests {
     /// that rendering leaves out by the same decision. Exact set
     /// equality, not a per-key `contains`, so a stray extra key fails this
     /// the same way a missing one does. The `plan` entry alone adds the six
-    /// plan wire split keys, for the same reason, and the `probe` entry alone
-    /// the six probe wire split keys (issue #5121).
+    /// plan wire split keys, for the same reason, the `probe` entry alone
+    /// the six probe wire split keys (issue #5121), and the `scan` entry
+    /// alone the four unit split keys (ADR-5173 decision 6), each carrying
+    /// its own [`crate::ScanWireSplit`] field.
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
-        let snapshot = phases.snapshot();
-        let entries = phase_costs_json(&snapshot);
+        let costs = PhaseCosts {
+            phases: phases.snapshot(),
+            scan_wire: crate::ScanWireSplit {
+                threshold_unit_bytes: 71,
+                threshold_unit_gets: 73,
+                unplanned_bytes: 79,
+                unplanned_gets: 83,
+            },
+        };
+        let entries = phase_costs_json(&costs);
         let expected: std::collections::BTreeSet<&str> = [
             "phase",
             "s3GetRequests",
@@ -678,6 +717,14 @@ mod tests {
             "otherWireBytes",
             "otherGetRequests",
         ]);
+        let scan_split = [
+            ("thresholdUnitWireBytes", 71),
+            ("thresholdUnitGetRequests", 73),
+            ("unplannedWireBytes", 79),
+            ("unplannedGetRequests", 83),
+        ];
+        let mut scan_expected = expected.clone();
+        scan_expected.extend(scan_split.map(|(key, _)| key));
         for entry in &entries {
             let object = entry.as_object().expect("phase entry renders an object");
             let keys: std::collections::BTreeSet<&str> =
@@ -686,6 +733,11 @@ mod tests {
                 assert_eq!(keys, plan_expected);
             } else if object["phase"] == "probe" {
                 assert_eq!(keys, probe_expected);
+            } else if object["phase"] == "scan" {
+                assert_eq!(keys, scan_expected);
+                for (key, value) in scan_split {
+                    assert_eq!(object[key].as_u64(), Some(value), "{key}: {entry}");
+                }
             } else {
                 assert_eq!(keys, expected);
             }
@@ -714,7 +766,7 @@ mod tests {
         phases.plan().record_s3_request(AccountedOp::List);
         phases.plan().record_s3_request(AccountedOp::Head);
 
-        let entries = phase_costs_json(&phases.snapshot());
+        let entries = phase_costs_json(&phases.snapshot().into());
         let figures: Vec<(&str, u64, u64)> = entries
             .iter()
             .map(|e| {
@@ -767,7 +819,7 @@ mod tests {
         read(&p0, 250, 252, QueryPhase::Probe);
         let snapshot = phases.snapshot();
 
-        let entries = phase_costs_json(&snapshot);
+        let entries = phase_costs_json(&snapshot.into());
         let figures: Vec<(u64, u64)> = entries
             .iter()
             .map(|e| {
@@ -808,7 +860,7 @@ mod tests {
         scope.record_wire_kind(QueryPhase::Probe, WireKind::WholeObject, 20);
         scope.record_wire_kind(QueryPhase::Probe, WireKind::Other, 5);
         scope.record_wire_kind(QueryPhase::Scan, WireKind::TailSection, 1_000);
-        let entries = phase_costs_json(&phases.snapshot());
+        let entries = phase_costs_json(&phases.snapshot().into());
         let probe = &entries[2];
         assert_eq!(probe["phase"], "probe");
         for (key, want) in [
@@ -841,7 +893,7 @@ mod tests {
                 table: "samples",
                 segments: 3,
                 segments_pruned: 2,
-                phases: samples.snapshot(),
+                phases: samples.snapshot().into(),
                 budgets: None,
                 key_index: None,
             },
@@ -849,7 +901,7 @@ mod tests {
                 table: "logs",
                 segments: 1,
                 segments_pruned: 0,
-                phases: logs.snapshot(),
+                phases: logs.snapshot().into(),
                 budgets: None,
                 key_index: None,
             },
@@ -931,7 +983,7 @@ mod tests {
                 table: "spans",
                 segments: 0,
                 segments_pruned: 0,
-                phases: spans.snapshot(),
+                phases: spans.snapshot().into(),
                 budgets: None,
                 key_index: Some(KeyIndexStats::default()),
             },
@@ -939,7 +991,7 @@ mod tests {
                 table: "logs",
                 segments: 0,
                 segments_pruned: 0,
-                phases: logs.snapshot(),
+                phases: logs.snapshot().into(),
                 budgets: None,
                 key_index: None,
             },
@@ -1123,6 +1175,7 @@ mod tests {
             blocks_skipped_before_fetch: 59,
             threshold_units_fetched: 61,
             threshold_units_decoded: 67,
+            unplanned_segments_opened: 89,
             blocks_predicate_dropped: 17,
             rows_predicate_evaluated: 19,
             contains_cells_tested: 31,
@@ -1225,8 +1278,8 @@ mod tests {
         }
     }
 
-    /// `pruning_json`'s key set is exactly the twenty counters below, each
-    /// carrying its own `SqlStats` field.
+    /// `pruning_json`'s key set is exactly the twenty-one counters below,
+    /// each carrying its own `SqlStats` field.
     #[test]
     fn pruning_json_names_every_field_exactly_once() {
         let rendered = pruning_json(&distinct_stats());
@@ -1245,6 +1298,7 @@ mod tests {
             "blocksSkippedBeforeFetch",
             "thresholdUnitsFetched",
             "thresholdUnitsDecoded",
+            "unplannedSegmentsOpened",
             "blocksPredicateDropped",
             "rowsPredicateEvaluated",
             "containsCellsTested",
@@ -1270,6 +1324,7 @@ mod tests {
             ("blocksSkippedBeforeFetch", 59),
             ("thresholdUnitsFetched", 61),
             ("thresholdUnitsDecoded", 67),
+            ("unplannedSegmentsOpened", 89),
             ("blocksPredicateDropped", 17),
             ("rowsPredicateEvaluated", 19),
             ("containsCellsTested", 31),

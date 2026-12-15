@@ -132,6 +132,8 @@ mod logs_refetch_accounting;
 mod logs_request_cost_knob_routing;
 #[path = "logs_scan_fetch_pushdown.rs"]
 mod logs_scan_fetch_pushdown;
+#[path = "logs_scan_live_accounting.rs"]
+mod logs_scan_live_accounting;
 #[path = "logs_selective_scan_amplification.rs"]
 mod logs_selective_scan_amplification;
 #[path = "logs_stamp_guards.rs"]

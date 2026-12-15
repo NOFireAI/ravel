@@ -1365,10 +1365,12 @@ async fn stats_signals_sum_to_totals_per_phase() {
         let total_fields = rendered_fields(&total[index]);
         // Fifteen figures per phase, the two re-fetch figures, the HEAD
         // count and `s3GetHttpRequests` among them; the plan entry adds the
-        // six plan wire split fields, and the probe entry the six probe wire
-        // split fields.
+        // six plan wire split fields, the probe entry the six probe wire
+        // split fields, and the scan entry the four fields of its unit and
+        // unplanned split.
         let fields = match phase {
             QueryPhase::Plan | QueryPhase::Probe => 21,
+            QueryPhase::Scan => 19,
             _ => 15,
         };
         assert_eq!(

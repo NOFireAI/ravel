@@ -503,15 +503,16 @@ async fn compute_fast_path_verdict(
                 return Ok::<(usize, u64, bool), SqlError>((idx, bytes, false));
             }
             let plan = ctx.phase_accounting.plan();
-            let reads = QueryAccounting::new();
-            reads.set_access_intent(plan.access_intent());
+            // A child of the plan entry's handle: the read charges the plan
+            // entry as it happens, and the child keeps this read's own
+            // figures for the wire split below.
+            let reads = plan.child();
             let read = ctx
                 .plan_fetcher()
                 .block_range_fetcher()
                 .fetch_plan_directories(seg, ctx.tenant_hash, &reads)
                 .await;
             let charged = reads.snapshot();
-            plan.merge_snapshot(&charged);
             let (footer, dirs, fetch) = read.map_err(SqlError::from)?;
             ctx.phase_accounting
                 .add_plan_wire(&fetch.plan_wire_split(&charged));
@@ -965,13 +966,14 @@ async fn compute_plan_counts(
             let read = if probe_only {
                 // The probe reads the footer and nothing else on the plan
                 // handle, so every plan byte it moves is a tail-section byte.
-                let probe = QueryAccounting::new();
-                probe.set_access_intent(plan.access_intent());
+                // It charges a child of that handle: the plan entry holds
+                // each read as it happens, and the child this probe's own
+                // figures for the wire split.
+                let probe = plan.child();
                 let read = fetcher
                     .probe_segment_keyed(seg, ctx.tenant_hash, plan_query, &probe, key_index)
                     .await;
                 let probed = probe.snapshot();
-                plan.merge_snapshot(&probed);
                 ctx.phase_accounting
                     .add_plan_wire(&BlockRangeStats::default().plan_wire_split(&probed));
                 read.map(PlanPassRead::Probed)
