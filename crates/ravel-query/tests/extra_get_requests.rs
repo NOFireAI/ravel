@@ -723,6 +723,13 @@ async fn a_log_leaf_read_through_the_cache_charges_cold_and_adds_nothing_hot() {
     );
 }
 
+// The single-flight tests below fail when the two reads stop sharing one
+// flight: the store then serves two calls, one of them the follower's.
+// They do not tell a tally inside the cache's fetch closure from one around
+// the whole cached read: a tally counts only requests polled under its own
+// scope on its own task, and the cache runs the fetch closure only under the
+// leader's poll, so either placement gives the follower 0.
+
 /// Two reads of one leaf range overlap on a shared cache: the first leads the
 /// cache's single flight and issues the one store call; the second follows
 /// it. The leader's handle takes the call's extra requests and the follower's
