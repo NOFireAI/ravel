@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Judge a lane session's OUT directory against lanes-prereg.toml (issue 5194).
+
+usage: lanes-judge OUT_DIR PREREG_TOML
+
+Reads OUT_DIR/tries.jsonl and OUT_DIR/environment.json (lanes.sh writes both).
+Prints one line per figure, PASS, FAIL or REPORT, then one VERDICT line:
+LANES PERMITS|PARTITIONS|BOTH, NETWORK_CAPS_TOPK, NEITHER or INCONCLUSIVE.
+Any FAIL makes the verdict INCONCLUSIVE.
+
+Exit 0 when no line is FAIL, 1 on any FAIL, 64 on usage, 69 when a file it
+needs cannot be read.
+"""
+
+import json
+import os
+import statistics
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import sbkit  # noqa: E402
+
+# Figures every try carries: a missing or null one is a FAIL. The peak receive
+# rate (needs a statement of at least half a second) and the allowance counter
+# (needs ethtool and the counter) may be null and print N/A.
+REQUIRED = ("elapsed", "hits", "s3GetWireBytes", "s3GetRequests", "rx_bytes",
+            "cpu_busy_fraction", "vm_hwm_kb")
+
+NEEDED = ("cells", "statements", "tries", "baseline_cell", "both_cell", "permits_cell",
+          "partitions_cell", "topk_tag", "count_tag", "rise_ratio", "flat_low", "flat_high",
+          "bytes_tolerance", "wall_tolerance", "rate_tolerance", "max_rss_fraction")
+
+fails = 0
+
+
+def emit(kind, text):
+    global fails
+    if kind == "FAIL":
+        fails += 1
+    print("%s %s" % (kind, text))
+
+
+def num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def median(xs):
+    return statistics.median(xs)
+
+
+def fmt(v):
+    if v is None:
+        return "N/A"
+    if isinstance(v, float):
+        return "%.4g" % v
+    return str(v)
+
+
+def within(value, expected, tol):
+    return expected * (1 - tol) <= value <= expected * (1 + tol)
+
+
+def load(out, prereg_path):
+    try:
+        prereg = sbkit.parse_toml(prereg_path)
+        for k in NEEDED:
+            if k not in prereg:
+                raise ValueError("%s lacks %s" % (prereg_path, k))
+        for tag in prereg["statements"]:
+            t = prereg.get("statements.%s" % tag)
+            if not isinstance(t, dict) or not num(t.get("wire_bytes")) or not num(t.get("cold_s")):
+                raise ValueError("%s lacks [statements.%s] wire_bytes and cold_s" % (prereg_path, tag))
+        with open(os.path.join(out, "environment.json")) as f:
+            env = json.load(f)
+        if not num(env.get("mem_total_kb")):
+            raise ValueError("environment.json lacks mem_total_kb")
+        rows = []
+        with open(os.path.join(out, "tries.jsonl")) as f:
+            for n, line in enumerate(f, 1):
+                if line.strip():
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError as e:
+                        raise ValueError("tries.jsonl line %d: %s" % (n, e))
+    except (OSError, ValueError, sbkit.Refusal) as e:
+        sys.stderr.write("lanes-judge: %s\n" % e)
+        sys.exit(69)
+    return prereg, env, rows
+
+
+def classify(prereg, base, cell):
+    """RISE, FLAT or INCONCLUSIVE for one cell's tries against the baseline's."""
+    ratio = median(cell) / median(base)
+    if ratio >= prereg["rise_ratio"] and min(cell) > max(base):
+        return "RISE", ratio
+    if prereg["flat_low"] <= ratio <= prereg["flat_high"]:
+        return "FLAT", ratio
+    return "INCONCLUSIVE", ratio
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.stderr.write("usage: lanes-judge OUT_DIR PREREG_TOML\n")
+        return 64
+    prereg, env, rows = load(sys.argv[1], sys.argv[2])
+    cells, stmts, ntries = prereg["cells"], prereg["statements"], prereg["tries"]
+
+    by_key = {}
+    for row in rows:
+        key = (row.get("cell"), row.get("tag"), row.get("try"))
+        by_key.setdefault(key, []).append(row)
+    wanted = set()
+    for c in cells:
+        for s in stmts:
+            for t in range(1, ntries + 1):
+                key = (c, s, t)
+                wanted.add(key)
+                n = len(by_key.get(key, []))
+                if n != 1:
+                    emit("FAIL", "try %s %s try %d present %d times, expected once" % (c, s, t, n))
+    for key in sorted(by_key, key=str):
+        if key not in wanted:
+            emit("FAIL", "try %s %s try %s is not in the prereg" % key)
+
+    for name in ("baseline_cell", "both_cell", "permits_cell", "partitions_cell"):
+        if prereg[name] not in cells:
+            emit("FAIL", "prereg %s %s is not one of its cells %s" % (name, prereg[name], cells))
+    for fig in REQUIRED:
+        bad = [r for r in rows if not num(r.get(fig))]
+        if bad:
+            emit("FAIL", "figure %s is missing or null on %d of %d tries (first: %s %s try %s)"
+                 % (fig, len(bad), len(rows), bad[0].get("cell"), bad[0].get("tag"), bad[0].get("try")))
+
+    # Tries the figures below can read: exactly-once keys with usable numbers.
+    good = {}
+    for key in wanted:
+        recs = by_key.get(key, [])
+        if len(recs) != 1:
+            continue
+        r = recs[0]
+        label = "%s %s try %d" % key
+        if r.get("ok") is not True:
+            emit("FAIL", "ok %s: the query did not succeed" % label)
+            continue
+        if not (num(r.get("elapsed")) and r["elapsed"] > 0 and num(r.get("s3GetWireBytes"))):
+            emit("FAIL", "figures %s: elapsed or s3GetWireBytes is missing or not positive" % label)
+            continue
+        good[key] = r
+
+    mem = env["mem_total_kb"]
+    rss_start = fails
+    for key in sorted(by_key, key=str):
+        for r in by_key[key]:
+            hwm = r.get("vm_hwm_kb")
+            label = "%s %s try %s" % key
+            if num(hwm) and hwm >= prereg["max_rss_fraction"] * mem:
+                emit("FAIL", "rss %s: vm_hwm_kb %s is not under %s of MemTotal %s kB"
+                     % (label, hwm, prereg["max_rss_fraction"], mem))
+    if fails == rss_start and all(num(r.get("vm_hwm_kb")) for v in by_key.values() for r in v):
+        emit("PASS", "rss vm_hwm_kb under %s of MemTotal %s kB on all %d tries"
+             % (prereg["max_rss_fraction"], mem, sum(len(v) for v in by_key.values())))
+
+    for s in stmts:
+        hits = set()
+        for c in cells:
+            for t in range(1, ntries + 1):
+                r = good.get((c, s, t))
+                if r is not None:
+                    hits.add(r.get("hits"))
+        if len(hits) == 1 and None not in hits:
+            emit("PASS", "hits %s identical on every try: %s" % (s, fmt(next(iter(hits)))))
+        else:
+            emit("FAIL", "hits %s differ or are missing across tries: %s"
+                 % (s, sorted(str(h) for h in hits)))
+
+    def cell_tries(c, s):
+        return [good[(c, s, t)] for t in range(1, ntries + 1) if (c, s, t) in good]
+
+    def rates(rs):
+        return [r["s3GetWireBytes"] / r["elapsed"] for r in rs]
+
+    base_cell = prereg["baseline_cell"]
+    for s in stmts:
+        b = cell_tries(base_cell, s)
+        if not b:
+            emit("FAIL", "baseline %s has no usable try in cell %s" % (s, base_cell))
+            continue
+        exp = prereg["statements.%s" % s]
+        wire = median([r["s3GetWireBytes"] for r in b])
+        wall = median([r["elapsed"] for r in b])
+        rate = median(rates(b))
+        if wire <= 0 or wall <= 0:
+            emit("FAIL", "baseline %s median wire bytes %s and wall %s must both be positive" % (s, fmt(wire), fmt(wall)))
+            continue
+        exp_rate = exp["wire_bytes"] / exp["cold_s"]
+        for name, got, want, tol in (("wire-bytes", wire, exp["wire_bytes"], prereg["bytes_tolerance"]),
+                                     ("wall-s", wall, exp["cold_s"], prereg["wall_tolerance"]),
+                                     ("rate-bytes-per-s", rate, exp_rate, prereg["rate_tolerance"])):
+            emit("PASS" if within(got, want, tol) else "FAIL",
+                 "baseline-%s %s median %s, band %s +-%s%% of %s"
+                 % (name, s, fmt(got), fmt(want), fmt(tol * 100), fmt(want)))
+
+    classes = {}
+    for s in stmts:
+        b = cell_tries(base_cell, s)
+        for c in cells:
+            if c == base_cell:
+                continue
+            t = cell_tries(c, s)
+            if not b or not t or median(rates(b)) <= 0:
+                classes[(c, s)] = "INCONCLUSIVE"
+                emit("REPORT", "class %s %s INCONCLUSIVE (no usable tries or a zero baseline rate)" % (c, s))
+                continue
+            cls, ratio = classify(prereg, rates(b), rates(t))
+            classes[(c, s)] = cls
+            emit("REPORT", "class %s %s %s rate-ratio %.4f (rise>=%s with lowest try above baseline highest, flat %s..%s)"
+                 % (c, s, cls, ratio, prereg["rise_ratio"], prereg["flat_low"], prereg["flat_high"]))
+            bb = median([r["s3GetWireBytes"] for r in b])
+            bc = median([r["s3GetWireBytes"] for r in t])
+            if abs(bc - bb) > prereg["bytes_tolerance"] * bb:
+                emit("REPORT", "bytes-moved %s %s median wire bytes %s against baseline %s"
+                     % (c, s, fmt(bc), fmt(bb)))
+
+    for s in stmts:
+        for c in cells:
+            rs = cell_tries(c, s)
+            if not rs:
+                continue
+
+            def med(key):
+                vals = [r[key] for r in rs if num(r.get(key))]
+                return median(vals) if vals else None
+            tag = "%s %s" % (c, s)
+            emit("REPORT", "gets %s median s3GetRequests %s" % (tag, fmt(med("s3GetRequests"))))
+            emit("REPORT", "rx-peak %s median peak bytes/s (1 Hz /proc/net/dev) %s" % (tag, fmt(med("rx_peak_bytes_per_s"))))
+            emit("REPORT", "cpu-busy %s median fraction %s" % (tag, fmt(med("cpu_busy_fraction"))))
+            emit("REPORT", "allowance-delta %s median bw_in_allowance_exceeded delta %s"
+                 % (tag, fmt(med("bw_in_allowance_exceeded_delta"))))
+
+    top, cnt = prereg["topk_tag"], prereg["count_tag"]
+    both = prereg["both_cell"]
+    top_cls = classes.get((both, top))
+    cnt_cls = classes.get((both, cnt))
+    verdict = "INCONCLUSIVE"
+    if fails == 0:
+        if top_cls == "RISE":
+            single = [classes.get((prereg["permits_cell"], top)) == "RISE",
+                      classes.get((prereg["partitions_cell"], top)) == "RISE"]
+            if single == [True, False]:
+                verdict = "LANES PERMITS"
+            elif single == [False, True]:
+                verdict = "LANES PARTITIONS"
+            else:
+                verdict = "LANES BOTH"
+        elif top_cls == "FLAT" and cnt_cls == "RISE":
+            verdict = "NETWORK_CAPS_TOPK"
+        elif top_cls == "FLAT" and cnt_cls == "FLAT":
+            verdict = "NEITHER"
+    print("VERDICT %s" % verdict)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
