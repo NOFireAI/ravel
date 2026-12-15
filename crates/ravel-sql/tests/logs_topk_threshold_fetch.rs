@@ -7,6 +7,12 @@
 //! tell a block skipped before its fetch from one skipped after. This file
 //! records every GET with its range.
 //!
+//! Task T2: on the threshold route (a confirmed TopK on `ts` and a read
+//! cache) an object at or under the plan bound is one unplanned unit at every
+//! partition count. Its tests run the fixture at twelve partitions, more
+//! than the eight such objects it holds, where the partition-count rule of
+//! ADR-2677 decision 2 would plan each of them.
+//!
 //! # The fixture
 //!
 //! Twelve objects, three streams each, blocks of four records, row groups of
