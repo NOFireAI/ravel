@@ -52,6 +52,13 @@
 //! Counting is from the tokenizer's output with a per-term marker of the last
 //! row that counted it, so a row holding a token twice counts once and no
 //! cache stands between a token and its count.
+//!
+//! The count index ([`count_index`], issue #5165) is optional
+//! ([`CensusConfig::count_index`]): per unit, the per-block counts of its
+//! frequent terms, encoded from the base pass's postings in a phase of
+//! [`CensusBuilder::finish_timed`] timed apart, with no base layer changed.
+
+pub mod count_index;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -96,6 +103,9 @@ pub struct CensusConfig {
     /// With `indexing` on: also split the base layers ([`Census::splits`]),
     /// in a phase of [`CensusBuilder::finish_timed`] timed apart.
     pub splits: bool,
+    /// With `indexing` on: also build the count index figures
+    /// ([`Census::count_index`]), in the timed-apart phase the splits use.
+    pub count_index: bool,
     /// Words to answer from the finished index.
     pub query_terms: Vec<String>,
 }
@@ -503,6 +513,8 @@ pub struct Census {
     pub unit: CensusUnit,
     /// Each unit the census built, in build order.
     pub units: Vec<UnitFigures>,
+    /// The count index figures; zero unless [`CensusConfig::count_index`].
+    pub count_index: count_index::CountIndexCensus,
 }
 
 impl Census {
@@ -546,6 +558,7 @@ impl Census {
             }
             total.distinct_terms += c.distinct_terms;
             total.distinct_term_blocks += c.distinct_term_blocks;
+            total.count_index.add(&c.count_index);
             total.peak_tracked_bytes = total.peak_tracked_bytes.max(c.peak_tracked_bytes);
             let mut queries = c.queries;
             for q in &mut queries {
@@ -917,9 +930,11 @@ impl CensusBuilder {
     }
 
     /// [`finish`](Self::finish), also returning the seconds `clock` advanced
-    /// over the split phase ([`CensusConfig::splits`]). The phase runs after
-    /// every base layer is encoded, so a caller timing the finish can take it
-    /// out. Its buffers are not in [`Census::peak_tracked_bytes`].
+    /// over the report phase: the splits ([`CensusConfig::splits`]) and the
+    /// count index ([`CensusConfig::count_index`]). The phase runs after every
+    /// base layer is encoded, so a caller timing the finish can take it out.
+    /// Its buffers, and the postings the count index keeps past their encode,
+    /// are not in [`Census::peak_tracked_bytes`].
     pub fn finish_timed(mut self, clock: &mut dyn FnMut() -> f64) -> Result<(Census, f64), String> {
         let blocks = self.locators.len() as u64;
         let mut census = Census {
@@ -947,6 +962,9 @@ impl CensusBuilder {
         let mut block_list = Vec::new();
         let mut count_list = Vec::new();
         let mut packed = Vec::new();
+        // Each term's postings, in `order`, kept past their encode for the
+        // count index phase; not in the tracked peak.
+        let mut kept_postings: Vec<Vec<u8>> = Vec::new();
         let mut answers: HashMap<Vec<u8>, TermAnswer> = HashMap::new();
         let wanted: Vec<Vec<u8>> = self
             .queries
@@ -1021,6 +1039,9 @@ impl CensusBuilder {
                         class,
                     },
                 );
+            }
+            if self.cfg.count_index {
+                kept_postings.push(postings);
             }
         }
         out.dictionary_index = dict.finish(Some(&mut out.dictionary_blocks))?;
@@ -1102,6 +1123,35 @@ impl CensusBuilder {
                 census.distinct_terms,
                 census.distinct_term_blocks,
                 &census.layers,
+            )?;
+        }
+        if self.cfg.count_index {
+            let dfs: Vec<u64> = order
+                .iter()
+                .map(|(_, id)| self.states[*id as usize].df)
+                .collect();
+            let object_blocks: Vec<u32> = self.objects.iter().map(|o| o.blocks).collect();
+            let queries: Vec<count_index::UnitTerm<'_>> = self
+                .queries
+                .iter()
+                .filter_map(|q| match q {
+                    Query::Single { term, token } => Some(count_index::UnitTerm {
+                        term,
+                        token,
+                        census: answers
+                            .get(token.as_slice())
+                            .map(|a| (a.rows, a.blocks, a.scan_floor_bytes)),
+                    }),
+                    Query::Answered(_) => None,
+                })
+                .collect();
+            census.count_index = count_index::unit_count_index(
+                &order,
+                &dfs,
+                &kept_postings,
+                &object_blocks,
+                blocks,
+                &queries,
             )?;
         }
         let split_s = clock() - split_start;
@@ -1189,6 +1239,10 @@ fn split_layers(
 /// offsets of its first term's postings and counts, and a zstd compressed
 /// sparse index of each block's first term and offset. The offsets count the
 /// postings and counts of the terms given to it, in the order given.
+///
+/// A count-index encoder ([`Self::new_count`]) front codes the same way; its
+/// block header carries one offset, of the first term's payload, and its
+/// entries a block count, a payload form and a payload length.
 struct DictEncoder {
     sparse: Vec<u8>,
     raw: Vec<u8>,
@@ -1197,6 +1251,7 @@ struct DictEncoder {
     prev: Vec<u8>,
     postings_at: u64,
     counts_at: u64,
+    count_index: bool,
 }
 
 impl DictEncoder {
@@ -1212,7 +1267,20 @@ impl DictEncoder {
             prev: Vec::new(),
             postings_at: 0,
             counts_at: 0,
+            count_index: false,
         }
+    }
+
+    /// A count-index dictionary of `terms` terms.
+    fn new_count(terms: usize) -> Self {
+        DictEncoder {
+            count_index: true,
+            ..DictEncoder::new(terms)
+        }
+    }
+
+    fn capacity(&self) -> u64 {
+        (self.sparse.capacity() + self.raw.capacity() + self.prev.capacity()) as u64
     }
 
     /// Starts a block when `term` is the first of one, sealing the one before
@@ -1229,14 +1297,15 @@ impl DictEncoder {
         self.sparse.extend_from_slice(term);
         put_uvarint(&mut self.sparse, self.blocks_len);
         put_uvarint(&mut self.raw, self.postings_at);
-        put_uvarint(&mut self.raw, self.counts_at);
+        if !self.count_index {
+            put_uvarint(&mut self.raw, self.counts_at);
+        }
         self.prev.clear();
         Ok(true)
     }
 
-    /// Adds `term`, held in `df` blocks, with `plen` bytes of postings and
-    /// `clen` of counts. [`Self::begin`] comes first.
-    fn entry(&mut self, term: &[u8], df: u64, plen: u64, clen: u64) {
+    /// Front codes `term` against the term before it.
+    fn front_code(&mut self, term: &[u8]) {
         let shared = self
             .prev
             .iter()
@@ -1246,14 +1315,30 @@ impl DictEncoder {
         put_uvarint(&mut self.raw, shared as u64);
         put_uvarint(&mut self.raw, (term.len() - shared) as u64);
         self.raw.extend_from_slice(&term[shared..]);
-        put_uvarint(&mut self.raw, df);
-        put_uvarint(&mut self.raw, plen);
-        put_uvarint(&mut self.raw, clen);
         self.prev.clear();
         self.prev.extend_from_slice(term);
         self.terms += 1;
+    }
+
+    /// Adds `term`, held in `df` blocks, with `plen` bytes of postings and
+    /// `clen` of counts. [`Self::begin`] comes first.
+    fn entry(&mut self, term: &[u8], df: u64, plen: u64, clen: u64) {
+        self.front_code(term);
+        put_uvarint(&mut self.raw, df);
+        put_uvarint(&mut self.raw, plen);
+        put_uvarint(&mut self.raw, clen);
         self.postings_at += plen;
         self.counts_at += clen;
+    }
+
+    /// Adds a count-index `term`, held in `df` blocks, whose payload of form
+    /// `form` is `len` bytes. [`Self::begin`] comes first.
+    fn entry_count(&mut self, term: &[u8], df: u64, form: u64, len: u64) {
+        self.front_code(term);
+        put_uvarint(&mut self.raw, df);
+        put_uvarint(&mut self.raw, form);
+        put_uvarint(&mut self.raw, len);
+        self.postings_at += len;
     }
 
     fn seal(&mut self, blocks: Option<&mut Vec<u8>>) -> Result<(), String> {
@@ -1360,6 +1445,20 @@ pub fn census_object(
     cfg: &RlogConfig,
 ) -> Result<(), String> {
     let object = builder.begin_object(key, bytes)?;
+    scan_object(key, bytes, cfg, |page, view| {
+        let rows = view.surviving_count();
+        builder.add_block(object, page, (0..rows).map(|i| view.body(i)))
+    })
+}
+
+/// Decodes the body column of every block of one RLOG object and hands `f`
+/// each block's body page extent from PAGE_DIR and its decoded view.
+fn scan_object(
+    key: &str,
+    bytes: &[u8],
+    cfg: &RlogConfig,
+    mut f: impl FnMut((u64, u64), &ravel_logseg::ColumnarBlockView<'_>) -> Result<(), String>,
+) -> Result<(), String> {
     let reader = RlogReader::new(bytes, cfg).map_err(|e| format!("{key}: open: {e}"))?;
     let mut scan = reader
         .scan_blocks(
@@ -1383,8 +1482,7 @@ pub fn census_object(
         else {
             break;
         };
-        let rows = view.surviving_count();
-        builder.add_block(object, page, (0..rows).map(|i| view.body(i)))?;
+        f(page, &view)?;
     }
     Ok(())
 }
@@ -1560,6 +1658,27 @@ pub const FIGURES: &[&str] = &[
     "index_cpu_s_median",
     "build_cpu_us_per_row_incl_tokenize",
     "build_cpu_us_per_row",
+    // count_index::CI_FIGURES, in its order.
+    "ci_bytes.d16",
+    "ci_share.d16",
+    "ci_bytes.d64",
+    "ci_share.d64",
+    "ci_bytes.d256",
+    "ci_share.d256",
+    "ci_terms_passing_total.d16",
+    "ci_terms_passing_largest.d16",
+    "ci_terms_indexed_total.d16",
+    "ci_cap_left_out_block_share_max.d16",
+    "ci_per_object_bytes.cap1024",
+    "ci_per_object_share.cap1024",
+    "ci_per_object_bytes.cap4096",
+    "ci_per_object_share.cap4096",
+    "ci_bounded_candidates_total",
+    "ci_bounded_cpu_s_median",
+    "ci_bounded_cpu_us_per_row",
+    "ci_bounded_peak_tracked_bytes",
+    "ci_bounded_process_hwm_bytes",
+    "ci_count_mismatches",
 ];
 
 /// The figures of [`FIGURES`] reported only when row sets are built.
@@ -1600,7 +1719,9 @@ pub struct Figure {
 /// The figures of `census` over `live_bytes`, with the build CPU medians of
 /// the decode-only, decode-and-tokenize and base index passes, and, when row
 /// sets were built, of the index-with-row-sets pass. Without it the figures of
-/// [`ROW_SET_FIGURES`] are left out.
+/// [`ROW_SET_FIGURES`] are left out. The count index figures follow
+/// ([`count_index::ci_figures`]), from `census.count_index` and `bounded`,
+/// then one set of [`count_index::CI_TERM_FIGURES`] per single-token query.
 pub fn figures(
     census: &Census,
     live_bytes: u64,
@@ -1608,6 +1729,7 @@ pub fn figures(
     tokenize_cpu_s: &[f64],
     index_cpu_s: &[f64],
     row_set_cpu_s: Option<&[f64]>,
+    bounded: &count_index::BoundedRun,
 ) -> Vec<Figure> {
     let share = |b: u64| (live_bytes > 0).then(|| b as f64 / live_bytes as f64);
     let index = crate::t13::median(index_cpu_s);
@@ -1667,7 +1789,27 @@ pub fn figures(
         per_row(decode, index),
     );
     put("build_cpu_us_per_row".into(), per_row(tokenize, index));
+    for (name, value) in count_index::ci_figures(
+        &census.count_index,
+        bounded,
+        live_bytes,
+        census.rows,
+        tokenize_cpu_s,
+    ) {
+        put(name, value);
+    }
     out
+}
+
+/// The tokens of `census`'s single-token queries, in query order: the
+/// suffixes of the per-term count index figures.
+pub fn query_tokens(census: &Census) -> Vec<String> {
+    census
+        .count_index
+        .terms
+        .iter()
+        .map(|t| t.token.clone())
+        .collect()
 }
 
 /// The CPU figure the gate reads: the base index over a decode-and-tokenize
@@ -1676,10 +1818,11 @@ pub const GATED_CPU_FIGURE: &str = "build_cpu_us_per_row";
 
 /// The differences of CPU medians, marked noisy when negative or not finite.
 /// Only [`GATED_CPU_FIGURE`] can stop a decision; the others are diagnostic.
-pub const CPU_PER_ROW_FIGURES: [&str; 3] = [
+pub const CPU_PER_ROW_FIGURES: [&str; 4] = [
     "row_set_cpu_us_per_row",
     "build_cpu_us_per_row_incl_tokenize",
     GATED_CPU_FIGURE,
+    "ci_bounded_cpu_us_per_row",
 ];
 
 /// The gate over `figures`, with the share and gated CPU figure it read.
@@ -1706,10 +1849,15 @@ pub fn gate(figures: &[Figure]) -> Result<Option<(Decision, f64, Option<f64>)>, 
     Ok(Some((decide(s, c), s, Some(c))))
 }
 
-/// True when every name of [`figure_names`]`(row_sets)` appears exactly once
-/// with a value and nothing else appears.
-pub fn complete(figures: &[Figure], row_sets: bool) -> bool {
-    let names = figure_names(row_sets);
+/// True when every name of [`figure_names`]`(row_sets)`, and every per-term
+/// count index figure of `tokens`, appears exactly once with a value and
+/// nothing else appears.
+pub fn complete(figures: &[Figure], row_sets: bool, tokens: &[String]) -> bool {
+    let mut names: Vec<String> = figure_names(row_sets)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    names.extend(count_index::term_figure_names(tokens));
     figures.len() == names.len()
         && names.iter().all(|name| {
             let mut hits = figures.iter().filter(|f| f.name == *name);
@@ -1835,7 +1983,18 @@ mod tests {
             row_sets: true,
             keep_encoded: true,
             splits: true,
+            count_index: true,
             query_terms: query_terms.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// A bounded pass of 4 s per repeat with a process high-water read, so
+    /// every count index figure has a value.
+    fn bounded() -> count_index::BoundedRun {
+        count_index::BoundedRun {
+            cpu_s: vec![4.0],
+            process_hwm_bytes: Some(1 << 20),
+            ..count_index::BoundedRun::default()
         }
     }
 
@@ -2100,9 +2259,9 @@ mod tests {
         assert_eq!(empty.layers.block_postings, 0);
         assert_eq!(empty.layers.counts, 0);
         assert_eq!(single(&empty, 0), (0, 0));
-        let f = figures(&empty, 0, &[0.0], &[0.0], &[0.0], Some(&[0.0]));
+        let f = figures(&empty, 0, &[0.0], &[0.0], &[0.0], Some(&[0.0]), &bounded());
         assert!(
-            !complete(&f, true),
+            !complete(&f, true, &query_tokens(&empty)),
             "no live bytes leaves every share missing"
         );
         assert_eq!(figure(&f, "base_index_share"), None);
@@ -2663,7 +2822,7 @@ mod tests {
     fn gate_on(decode: f64, tokenize: f64, index: f64) -> Result<Option<Decision>, String> {
         let c = fixture_census();
         let live = c.layers.base() * 100;
-        let f = figures(&c, live, &[decode], &[tokenize], &[index], None);
+        let f = figures(&c, live, &[decode], &[tokenize], &[index], None, &bounded());
         gate(&f).map(|g| g.map(|(d, _, _)| d))
     }
 
@@ -2706,6 +2865,7 @@ mod tests {
             &[tokenize],
             &[index],
             None,
+            &bounded(),
         );
         gate(&f).map(|g| g.map(|(d, _, _)| d))
     }
@@ -2761,11 +2921,25 @@ mod tests {
             &[2.5, 2.0, 3.0],
             &[2.0, 3.0, 4.0],
             Some(&[3.5, 3.0, 4.0]),
+            &bounded(),
         );
-        assert!(complete(&f, true));
-        assert!(!complete(&f, false));
+        let tokens = query_tokens(&c);
+        assert_eq!(tokens, ["disk", "error", "istanbul", "absent"]);
+        assert!(complete(&f, true, &tokens));
+        assert!(!complete(&f, false, &tokens));
+        assert!(!complete(&f, true, &tokens[..3]));
         let names: Vec<&str> = f.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, FIGURES);
+        let term_names = count_index::term_figure_names(&tokens);
+        assert_eq!(names[..FIGURES.len()], *FIGURES);
+        assert_eq!(names[FIGURES.len()..], term_names);
+        assert_eq!(term_names.len(), 4 * count_index::CI_TERM_FIGURES.len());
+        assert_eq!(
+            FIGURES[FIGURES.len() - count_index::CI_FIGURES.len()..],
+            count_index::CI_FIGURES
+        );
+        // The bounded pass's 4 s over the tokenize median 2.5 s, per row.
+        assert_eq!(figure(&f, "ci_bounded_cpu_s_median"), Some(4.0));
+        assert_eq!(figure(&f, "ci_bounded_cpu_us_per_row"), Some(1.5e6 / 8.0));
         assert_eq!(figure(&f, "tokenize_cpu_s_median"), Some(2.5));
         assert_eq!(
             figure(&f, "build_cpu_us_per_row_incl_tokenize"),
@@ -2777,18 +2951,37 @@ mod tests {
         assert!(f.iter().all(|x| !x.noisy));
         let mut twice = f.clone();
         twice.push(f[0].clone());
-        assert!(!complete(&twice, true));
+        assert!(!complete(&twice, true, &tokens));
         let mut short = f.clone();
         short.pop();
-        assert!(!complete(&short, true));
+        assert!(!complete(&short, true, &tokens));
+        // A process high-water that could not be read is missing, and the
+        // run incomplete.
+        let no_hwm = figures(
+            &c,
+            10_000,
+            &[1.0],
+            &[1.0],
+            &[1.0],
+            Some(&[1.0]),
+            &count_index::BoundedRun {
+                process_hwm_bytes: None,
+                ..bounded()
+            },
+        );
+        assert_eq!(figure(&no_hwm, "ci_bounded_process_hwm_bytes"), None);
+        assert!(!complete(&no_hwm, true, &tokens));
 
         // Without row sets their figures are left out, not reported missing.
-        let f = figures(&c, 10_000, &[1.0], &[1.0], &[1.0], None);
-        assert!(complete(&f, false));
-        assert!(!complete(&f, true));
+        let f = figures(&c, 10_000, &[1.0], &[1.0], &[1.0], None, &bounded());
+        assert!(complete(&f, false, &tokens));
+        assert!(!complete(&f, true, &tokens));
         let names: Vec<&str> = f.iter().map(|x| x.name.as_str()).collect();
-        assert_eq!(names, figure_names(false));
-        assert_eq!(names.len(), FIGURES.len() - ROW_SET_FIGURES.len());
+        assert_eq!(names[..names.len() - term_names.len()], figure_names(false));
+        assert_eq!(
+            names.len(),
+            FIGURES.len() - ROW_SET_FIGURES.len() + term_names.len()
+        );
     }
 
     #[test]
@@ -2796,7 +2989,16 @@ mod tests {
         let c = fixture_census();
         // index - decode = -1 s, index - tokenize = NaN, row sets - index =
         // -0.5 s, over 8 rows.
-        let f = figures(&c, 10_000, &[3.0], &[f64::NAN], &[2.0], Some(&[1.5]));
+        // The bounded pass's 4 s over the NaN tokenize median is NaN too.
+        let f = figures(
+            &c,
+            10_000,
+            &[3.0],
+            &[f64::NAN],
+            &[2.0],
+            Some(&[1.5]),
+            &bounded(),
+        );
         let noisy: Vec<&str> = f
             .iter()
             .filter(|x| x.noisy)
@@ -2807,7 +3009,8 @@ mod tests {
             [
                 "row_set_cpu_us_per_row",
                 "build_cpu_us_per_row_incl_tokenize",
-                "build_cpu_us_per_row"
+                "build_cpu_us_per_row",
+                "ci_bounded_cpu_us_per_row",
             ]
         );
         let lines: Vec<String> = f.iter().filter(|x| x.noisy).map(figure_line).collect();
@@ -2817,16 +3020,29 @@ mod tests {
                 "figure row_set_cpu_us_per_row -62500 noisy",
                 "figure build_cpu_us_per_row_incl_tokenize -125000 noisy",
                 "figure build_cpu_us_per_row NaN noisy",
+                "figure ci_bounded_cpu_us_per_row NaN noisy",
             ]
         );
-        let json = serde_json::to_value(&f[f.len() - 2]).unwrap();
+        let at = |name: &str| f.iter().position(|x| x.name == name).unwrap();
+        let json = serde_json::to_value(&f[at("build_cpu_us_per_row_incl_tokenize")]).unwrap();
         assert_eq!(json["noisy"], serde_json::Value::Bool(true));
         assert_eq!(json["value"].as_f64(), Some(-125000.0));
-        let json = serde_json::to_value(&f[f.len() - 1]).unwrap();
+        let json = serde_json::to_value(&f[at("build_cpu_us_per_row")]).unwrap();
         assert_eq!(json["noisy"], serde_json::Value::Bool(true));
         assert!(json["value"].is_null(), "{json}");
         // Zero is a cost, not noise.
-        let f = figures(&c, 10_000, &[1.0], &[1.0], &[1.0], Some(&[1.0]));
+        let f = figures(
+            &c,
+            10_000,
+            &[1.0],
+            &[1.0],
+            &[1.0],
+            Some(&[1.0]),
+            &count_index::BoundedRun {
+                cpu_s: vec![1.0],
+                ..bounded()
+            },
+        );
         assert!(f.iter().all(|x| !x.noisy));
     }
 

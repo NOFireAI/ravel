@@ -10,25 +10,32 @@
 //! `(shard, ingest_hour_bucket)` pair get their own index, outputs ordered by
 //! shard then hour, and one output's builders are finished and dropped before
 //! the next starts. Tenant figures sum over outputs; peak memory is the
-//! largest output's. The base index pass also splits its layers by term
-//! (issue #5165), in a phase whose CPU is taken out of that pass's.
-//! Each object is read whole once per repeat. Prints one stamp line,
-//! one `figure` line per figure and one `query` line per `--term`, and writes a
-//! JSON report.
+//! largest output's. The base index pass also splits its layers by term and
+//! encodes the count index of each output from its postings (issue #5165), in
+//! a phase whose CPU is taken out of that pass's. After an output's passes,
+//! with their builders dropped, the bounded count index builder reads the
+//! output's objects twice more (a sketch pass and an exact pass), and its
+//! counts are checked against the base pass's. Each object is read whole three
+//! times per repeat. Prints one stamp line, one `figure` line per figure, one
+//! `query` line per `--term`, the ADR-5165 bands and one count index decision
+//! line per cell, and writes a JSON report.
 //!
 //! A CPU-per-row figure that is negative or not finite is printed with a
-//! `noisy` marker. Exit codes: 0 when every figure is present exactly once and
+//! `noisy` marker. Exit codes: 0 when every figure is present exactly once,
 //! the gate does not refuse (it refuses only when `base_index_share` is within
-//! the stop bound and `build_cpu_us_per_row` is noisy), 1 otherwise or on any
-//! error.
+//! the stop bound and `build_cpu_us_per_row` is noisy) and every count index
+//! count compared equal, 1 otherwise or on any error.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
+use ravel_bench::token_census::count_index::{
+    self, BoundedCiBuilder, BoundedRun, CiRule, count_mismatches,
+};
 use ravel_bench::token_census::{
-    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, QueryAnswer, RowSetClass,
-    complete, figure_line, figures, gate,
+    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
+    RowSetClass, complete, figure_line, figures, gate, query_tokens,
 };
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
@@ -85,6 +92,10 @@ struct Args {
     /// Print GO, EXPERIMENTAL or STOP against ADR-5060 decision 1's gate.
     #[arg(long)]
     decide: bool,
+    /// Cells per row of the bounded count index builder's sketch, rounded up
+    /// to a power of two; the sketch holds four rows of 4-byte counts.
+    #[arg(long, default_value_t = count_index::CI_SKETCH_WIDTH)]
+    ci_sketch_width: usize,
 }
 
 #[derive(Serialize)]
@@ -115,6 +126,24 @@ struct Stamp {
     peak_tracked_bytes_sum: u64,
     profile: &'static str,
     cpu_clock: &'static str,
+    /// The bounded count index builder's sketch row width.
+    ci_sketch_width: usize,
+    /// True when the process high-water was reset before each output's
+    /// bounded build (`/proc/self/clear_refs`); false when it could not be,
+    /// and `ci_bounded_process_hwm_bytes` is the process's since start.
+    ci_hwm_reset: bool,
+}
+
+/// One output's bounded count index build.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct CiGroup {
+    output: OutputKey,
+    terms_passing: u64,
+    candidates: u64,
+    peak_tracked_bytes: u64,
+    /// The process's resident high-water over this output's bounded build.
+    process_hwm_bytes: Option<u64>,
+    mismatches: u64,
 }
 
 #[derive(Serialize)]
@@ -129,6 +158,10 @@ struct Report<'a> {
     queries: &'a [QueryAnswer],
     objects: &'a [token_census::ObjectEntry],
     groups: &'a [token_census::UnitFigures],
+    ci_groups: &'a [CiGroup],
+    ci_terms: &'a [count_index::CiTermFigures],
+    ci_decisions: &'a [String],
+    ci_exact: bool,
 }
 
 const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
@@ -168,6 +201,18 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
 async fn run(args: &Args) -> Result<bool, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
+    }
+    // Each single token names its count index figures, so two --term values
+    // with the same token would print each of them twice.
+    let mut tokens_seen = std::collections::BTreeSet::new();
+    for t in &args.terms {
+        if let Some(tok) = count_index::single_token(t)
+            && !tokens_seen.insert(tok)
+        {
+            return Err(format!(
+                "--term {t:?} is the same token as an earlier --term; name each token once"
+            ));
+        }
     }
     let (store, tenant, now_ns): (Arc<dyn ObjectStoreBackend>, TenantHash, i64) = if args.fixture {
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
@@ -218,14 +263,57 @@ async fn run(args: &Args) -> Result<bool, String> {
     let sides = if args.row_sets { 4 } else { 3 };
     let mut cpu: [Vec<f64>; 4] = Default::default();
     let mut kept: Option<Census> = None;
+    let mut bounded = BoundedRun::default();
+    let mut ci_groups: Vec<CiGroup> = Vec::new();
+    let mut hwm_reset = true;
+    let (mut hwm_max, mut hwm_missing) = (0u64, outputs.is_empty());
     for pass in 0..args.repeat {
         let mut spent = [0.0f64; 4];
+        let mut ci_spent = 0.0f64;
         let mut built = Vec::with_capacity(outputs.len());
+        let mut groups = Vec::with_capacity(outputs.len());
         // One output at a time: its builders and object bytes are dropped
         // before the next output starts, so memory is bounded by the largest.
         for (key, segs) in &outputs {
-            let census = census_output(store.as_ref(), segs, args, pass, &mut spent).await?;
+            let (census, group, reset) = census_output(
+                store.as_ref(),
+                *key,
+                segs,
+                args,
+                pass,
+                &mut spent,
+                &mut ci_spent,
+            )
+            .await?;
+            hwm_reset &= reset;
             built.push((*key, census));
+            groups.push(group);
+        }
+        bounded.cpu_s.push(ci_spent);
+        for g in &groups {
+            match g.process_hwm_bytes {
+                Some(b) => hwm_max = hwm_max.max(b),
+                None => hwm_missing = true,
+            }
+        }
+        if pass == 0 {
+            ci_groups = groups;
+        } else if groups.iter().zip(&ci_groups).any(|(a, b)| {
+            (
+                a.terms_passing,
+                a.candidates,
+                a.peak_tracked_bytes,
+                a.mismatches,
+            ) != (
+                b.terms_passing,
+                b.candidates,
+                b.peak_tracked_bytes,
+                b.mismatches,
+            )
+        }) {
+            return Err(format!(
+                "pass {pass}'s bounded count index differs from pass 0's"
+            ));
         }
         let census = Census::combine(built);
         if let Some(prev) = &kept
@@ -243,6 +331,14 @@ async fn run(args: &Args) -> Result<bool, String> {
     }
     let census = kept.ok_or("no pass ran")?;
     let [decode_cpu, tokenize_cpu, index_cpu, row_set_cpu] = &cpu;
+    bounded.process_hwm_bytes = (!hwm_missing).then_some(hwm_max);
+    bounded.candidates_total = ci_groups.iter().map(|g| g.candidates).sum();
+    bounded.peak_tracked_bytes = ci_groups
+        .iter()
+        .map(|g| g.peak_tracked_bytes)
+        .max()
+        .unwrap_or(0);
+    bounded.mismatches = ci_groups.iter().map(|g| g.mismatches).sum();
 
     let (git, arch, nproc, mem_total_kib) = token_census::host();
     let largest = census.largest_unit();
@@ -272,12 +368,15 @@ async fn run(args: &Args) -> Result<bool, String> {
             "release"
         },
         cpu_clock: CPU_CLOCK,
+        ci_sketch_width: args.ci_sketch_width.max(64).next_power_of_two(),
+        ci_hwm_reset: hwm_reset,
     };
     println!(
         "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
          shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
          objects_l0={} objects_l1={} live_bytes={} unit={} groups={} largest_group_rows={} \
-         largest_group_objects={} peak_tracked_bytes_sum={} profile={}",
+         largest_group_objects={} peak_tracked_bytes_sum={} profile={} ci_sketch_width={} \
+         ci_hwm_reset={}",
         stamp.git,
         stamp.arch,
         stamp.nproc,
@@ -297,7 +396,9 @@ async fn run(args: &Args) -> Result<bool, String> {
         stamp.largest_group_rows,
         stamp.largest_group_objects,
         stamp.peak_tracked_bytes_sum,
-        stamp.profile
+        stamp.profile,
+        stamp.ci_sketch_width,
+        stamp.ci_hwm_reset,
     );
 
     let figs = figures(
@@ -307,6 +408,7 @@ async fn run(args: &Args) -> Result<bool, String> {
         tokenize_cpu,
         index_cpu,
         args.row_sets.then_some(row_set_cpu.as_slice()),
+        &bounded,
     );
     for f in &figs {
         println!("{}", figure_line(f));
@@ -314,7 +416,15 @@ async fn run(args: &Args) -> Result<bool, String> {
     for q in &census.queries {
         println!("{}", query_line(q));
     }
-    let ok = complete(&figs, args.row_sets);
+    let ok = complete(&figs, args.row_sets, &query_tokens(&census));
+    for line in count_index::band_lines() {
+        println!("{line}");
+    }
+    let ci_decisions = count_index::decision_lines(&figs, &census.count_index, &bounded);
+    for line in &ci_decisions {
+        println!("{line}");
+    }
+    let ci_exact = count_index::exact(&census.count_index, &bounded);
     let (decision, refused) = match gate(&figs) {
         Ok(d) => (d, None),
         Err(e) => (None, Some(e)),
@@ -353,34 +463,90 @@ async fn run(args: &Args) -> Result<bool, String> {
         queries: &census.queries,
         objects: &census.objects,
         groups: &census.units,
+        ci_groups: &ci_groups,
+        ci_terms: &census.count_index.terms,
+        ci_decisions: &ci_decisions,
+        ci_exact,
     };
     let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
     std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
     if !ok {
         println!("incomplete: a figure is missing or repeated");
     }
-    Ok(ok && refused.is_none())
+    if !ci_exact {
+        println!(
+            "inexact: a bounded count index count differs from the full census's, or a term's \
+             indexed and unindexed rows do not sum to its total"
+        );
+    }
+    Ok(ok && refused.is_none() && ci_exact)
+}
+
+/// Resets the process's resident high-water mark to its current resident
+/// set; false when the kernel refuses or has no such file.
+fn reset_hwm() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// The process's resident high-water mark (`VmHWM`), in bytes.
+fn vm_hwm_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kib: u64 = line
+        .trim_start_matches("VmHWM:")
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
+}
+
+/// The object `seg` names, read whole and checked against the snapshot's size.
+async fn get_object(
+    store: &dyn ObjectStoreBackend,
+    seg: &SegmentRef,
+) -> Result<bytes::Bytes, String> {
+    let key = &seg.data_object_key;
+    let got = store
+        .get(key, GetRange::Full)
+        .await
+        .map_err(|e| format!("get {key}: {e}"))?;
+    if got.data.len() as u64 != seg.object_size {
+        return Err(format!(
+            "{key}: read {} bytes, the snapshot names {}",
+            got.data.len(),
+            seg.object_size
+        ));
+    }
+    Ok(got.data)
 }
 
 /// One compaction output's census in pass `pass`: every side's builder over
 /// `segs`, each object GET once and its bytes dropped before the next, the
 /// builders finished and dropped before returning. Adds each side's CPU to
-/// `spent`; returns the base index census with the row-set pass's row sets.
+/// `spent`; returns the base index census with the row-set pass's row sets,
+/// the output's bounded count index build (its CPU added to `ci_spent`), and
+/// whether the process high-water was reset before that build.
 async fn census_output(
     store: &dyn ObjectStoreBackend,
+    output: OutputKey,
     segs: &[&SegmentRef],
     args: &Args,
     pass: usize,
     spent: &mut [f64; 4],
-) -> Result<Census, String> {
+    ci_spent: &mut f64,
+) -> Result<(Census, CiGroup, bool), String> {
     let cfg = RlogConfig::default();
-    // The base index pass splits its layers; the row-set pass does not.
+    // The base index pass splits its layers and encodes the count index; the
+    // row-set pass does neither.
     let index_cfg = |row_sets: bool| CensusConfig {
         indexing: true,
         tokenize: false,
         row_sets,
         keep_encoded: false,
         splits: !row_sets,
+        count_index: !row_sets,
         query_terms: args.terms.clone(),
     };
     let sides = if args.row_sets { 4 } else { 3 };
@@ -397,32 +563,22 @@ async fn census_output(
     }
     for seg in segs {
         let key = &seg.data_object_key;
-        let got = store
-            .get(key, GetRange::Full)
-            .await
-            .map_err(|e| format!("get {key}: {e}"))?;
-        if got.data.len() as u64 != seg.object_size {
-            return Err(format!(
-                "{key}: read {} bytes, the snapshot names {}",
-                got.data.len(),
-                seg.object_size
-            ));
-        }
+        let data = get_object(store, seg).await?;
         // Rotate which pass meets the bytes first, so none always runs on a
         // cold cache.
         for step in 0..sides {
             let side = (pass + step) % sides;
             let t0 = process_cpu_s();
-            token_census::census_object(&mut builders[side], key, &got.data, &cfg)?;
+            token_census::census_object(&mut builders[side], key, &data, &cfg)?;
             spent[side] += process_cpu_s() - t0;
         }
     }
     let mut done = Vec::with_capacity(sides);
     for (side, b) in builders.into_iter().enumerate() {
         let t0 = process_cpu_s();
-        let (census, split_s) = b.finish_timed(&mut process_cpu_s)?;
-        // The split phase is report work, not index work.
-        spent[side] += process_cpu_s() - t0 - split_s;
+        let (census, report_s) = b.finish_timed(&mut process_cpu_s)?;
+        // The split and count index phase is report work, not index work.
+        spent[side] += process_cpu_s() - t0 - report_s;
         done.push(census);
     }
     let row_set_pass = if args.row_sets { done.pop() } else { None };
@@ -438,7 +594,48 @@ async fn census_output(
         }
         census.row_sets = rs.row_sets;
     }
-    Ok(census)
+    drop(done);
+
+    // The bounded count index build, alone: every other builder of this
+    // output is dropped, and the high-water is reset, so its peak is its own.
+    let reset = reset_hwm();
+    let mut b = BoundedCiBuilder::new(CiRule::APPROVED, args.ci_sketch_width);
+    for exact_pass in [false, true] {
+        if exact_pass {
+            let t0 = process_cpu_s();
+            b.start_exact()?;
+            *ci_spent += process_cpu_s() - t0;
+        }
+        for seg in segs {
+            let data = get_object(store, seg).await?;
+            let t0 = process_cpu_s();
+            count_index::bounded_object(&mut b, &seg.data_object_key, &data, &cfg)?;
+            *ci_spent += process_cpu_s() - t0;
+        }
+    }
+    let t0 = process_cpu_s();
+    let built = b.finish()?;
+    *ci_spent += process_cpu_s() - t0;
+    let process_hwm_bytes = vm_hwm_bytes();
+    if (built.rows, built.blocks) != (census.rows, census.blocks) {
+        return Err(format!(
+            "the bounded count index saw {} rows in {} blocks, the census {} in {}",
+            built.rows, built.blocks, census.rows, census.blocks
+        ));
+    }
+    let mut mismatches = count_mismatches(&built.passing, &census.count_index.passing);
+    if built.encoded.digest() != census.count_index.approved_digest {
+        mismatches += 1;
+    }
+    let group = CiGroup {
+        output,
+        terms_passing: built.terms_passing,
+        candidates: built.candidates,
+        peak_tracked_bytes: built.peak_tracked_bytes,
+        process_hwm_bytes,
+        mismatches,
+    };
+    Ok((census, group, reset))
 }
 
 fn query_line(q: &QueryAnswer) -> String {
