@@ -20,7 +20,8 @@
 //!     can overlap, `fold_wall_ms` is under the midpoint of the serial time
 //!     (sum over buckets of records x N) and the concurrent bound (sum over
 //!     buckets of ceil(records / min(bound, records)) x N).
-//! - Both flags are refused (exit 2) with any scenario but `resolve`.
+//! - Both flags are refused (exit 2) with `--scenario gate`, the one scenario
+//!   that does not run the fold; `resolve` and the default `all` accept them.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
