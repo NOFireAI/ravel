@@ -1212,10 +1212,11 @@ read it whole, or drop it on an absent key, before the TopK has a bound that
 could exclude it. Every partition takes its units from one shared queue, so
 the unit goes to the next partition that asks. The cost is the one the count
 rule avoids off the route: the one partition that takes the unit decodes all
-of the segment's blocks, and a scan whose queue holds fewer units than
+of the segment's surviving blocks, and a scan whose queue holds fewer units than
 partitions leaves the other partitions without one. Such a segment is one unit, tested on its catalog span when
 a partition takes it: the scan reads it with one whole-object GET when the
-bound does not exclude the span, and issues no GET for it when the bound does.
+bound does not exclude the span (none on a warm read-cache hit, more on a
+retry that reopens it), and issues no GET for it when the bound does.
 An inverted span is not excluded. For a keyed statement the KEY_IDX probe of
 the paragraph above still runs first on such a segment above the block-range
 threshold. In `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`,
@@ -1228,9 +1229,11 @@ on a scan with twelve partitions and eight such segments, and
 probe there. Off the route the count stands: a statement with no `ORDER BY`, a
 TopK on another column, a TopK the scan does not confirm, and a `ts` TopK with
 no read cache plan those eight segments at twelve partitions
-(`without_a_topk_the_count_rule_stands`). A scan on the route that leaves a
-segment unplanned is not served from the decoded cache by the serve-if-fits
-rule below, as off the route
+(`without_a_topk_the_count_rule_stands`). On the route, a scan with one or more
+such segments is not served from the decoded cache by the serve-if-fits rule
+below, whether or not a segment ends up unplanned (a KEY_IDX probe can drop
+them all), and its large planned segments are not served either; this skips
+a cache lookup and changes no row
 (`sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route` in
 `plan.rs`).
 

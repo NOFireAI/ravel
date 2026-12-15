@@ -784,7 +784,7 @@ Two limits on that paragraph, which is ADR-5173's text. The shared queue
 decides which partition takes a unit, not how many units there are: a scan
 whose queue holds fewer units than partitions leaves the other partitions
 without one, on this route as off it, and the one partition that takes such
-a segment decodes all of its blocks. The route accepts that so that no plan
+a segment decodes all of its surviving blocks. The route accepts that so that no plan
 read of the segment precedes the bound. And "read whole at most once" is
 about the scan's units: the row fetch of a late-materialized statement
 reads its winners' rows afterwards, in the fetch phase, and that read is
