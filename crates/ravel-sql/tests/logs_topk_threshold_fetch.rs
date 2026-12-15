@@ -67,10 +67,12 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::common::config::ConfigNonZeroUsize;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{Expr, Operator, TableType};
 use datafusion::physical_expr::expressions::{BinaryExpr, DynamicFilterPhysicalExpr, Literal, col};
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -86,25 +88,29 @@ use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
 use ravel_commit::publish::RetryPolicy;
 use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
+use ravel_logseg::decoded_cache::{DecodedCacheSnapshot, DecodedColumnCache};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::reader::RlogReader;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
     PageToken, PutOptions, PutOutcome, StoreError,
 };
 use ravel_query::{
-    CacheFetchError, LogSegmentFetcher, PhaseAccounting, QueryPhase, SegmentFetcher,
+    CacheFetchError, DEFAULT_LOG_REQUEST_COST_BYTES, LogSegmentFetcher, LogsFetchPolicy,
+    PhaseAccounting, QueryPhase, SegmentFetcher, resolve_logs_fetch,
 };
 use ravel_sql::{
     CeilingBreach, DeclaredColumn, DeclaredType, KeyIndexDeclaration, LogsScanExec,
     LogsTableProvider, SessionTable, SpanSegmentFetcher, SpillDecision, SqlConfig, SqlExecutor,
     SqlRequest, StaticDeclaredColumns, TenantDelegatingPool, TenantMemoryAccountant, TsBound,
-    build_session, topk_filter_bound,
+    build_session, logs_schema_with_declared, topk_filter_bound,
 };
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
+use ravel_types::cost_profile::StoreCostProfile;
 use ravel_types::{Signal, TenantHash, TenantId, TimeRange};
 use uuid::Uuid;
 
@@ -170,6 +176,123 @@ fn stream_position(stream: usize) -> usize {
     (0..STREAMS)
         .filter(|&other| stream_id(other) < stream_id(stream))
         .count()
+}
+
+/// Which objects a fixture holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Layout {
+    /// The twelve objects of the file header. Their catalog spans overlap.
+    #[default]
+    Overlapping,
+    /// ADR-5173 task T3: [`DISJOINT_OUTSIDE`] large objects that all hold the
+    /// same `ts` offsets, 0 to 53, then [`DISJOINT_INSIDE`] large objects
+    /// whose spans are pairwise disjoint: the one of rank `r` starts at offset
+    /// `DISJOINT_ORIGIN + DISJOINT_STEP * r` and spans 54. The second group
+    /// is written in the rank order `(5i + 3) % 64`.
+    Disjoint,
+    /// ADR-5173 task T3: six large objects that start 8 apart and two small
+    /// objects among them, so that all eight catalog spans hold the offsets
+    /// 42 to 47. Fewer objects at or under the plan bound than the four
+    /// partitions the tests run it at, and more spans sharing an instant
+    /// than that.
+    Stacked,
+}
+
+const DISJOINT_OUTSIDE: usize = 8;
+const DISJOINT_INSIDE: usize = 64;
+const DISJOINT_ORIGIN: i64 = 1_000;
+const DISJOINT_STEP: i64 = 100;
+
+/// The inclusive `ts` window, as offsets, that holds every object of the
+/// second group of [`Layout::Disjoint`] whole and none of the first.
+const DISJOINT_WINDOW: (i64, i64) = (
+    DISJOINT_ORIGIN,
+    DISJOINT_ORIGIN + DISJOINT_STEP * DISJOINT_INSIDE as i64 - 1,
+);
+
+/// The partition count the tests run [`Layout::Stacked`] at.
+const STACKED_PARTITIONS: usize = 4;
+
+/// `per_stream(class)` rows in each stream, the `i`-th of stream `j` at
+/// offset `origin + 3i + j` plus the stream's shift, as [`object_rows`] lays
+/// them out. `label` names the object in each body.
+fn rows_from(class: Class, origin: i64, label: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for stream in 0..STREAMS {
+        for i in 0..per_stream(class) {
+            rows.push(Row {
+                ts: origin + (3 * i + stream) as i64 + STREAM_SHIFT[stream_position(stream)],
+                body: format!("line {label} j{stream} i{i:02}"),
+                uid: stream_position(stream) as i64,
+                severity: if (i + stream) % 4 == 1 { 5 } else { 9 },
+                stream,
+            });
+        }
+    }
+    rows
+}
+
+/// The class and rows of every object of `layout`, in snapshot order.
+fn layout_objects(layout: Layout) -> Vec<(Class, Vec<Row>)> {
+    match layout {
+        Layout::Overlapping => (0..OBJECTS)
+            .map(|object| (class_of(object), object_rows(object)))
+            .collect(),
+        Layout::Disjoint => (0..DISJOINT_OUTSIDE + DISJOINT_INSIDE)
+            .map(|object| {
+                let rows = match object.checked_sub(DISJOINT_OUTSIDE) {
+                    None => rows_from(Class::Large, 0, &format!("out{object}")),
+                    Some(inside) => {
+                        let rank = (5 * inside + 3) % DISJOINT_INSIDE;
+                        rows_from(
+                            Class::Large,
+                            DISJOINT_ORIGIN + DISJOINT_STEP * rank as i64,
+                            &format!("r{rank:02}"),
+                        )
+                    }
+                };
+                (Class::Large, rows)
+            })
+            .collect(),
+        Layout::Stacked => [
+            (Class::Large, 24),
+            (Class::Small, 20),
+            (Class::Large, 0),
+            (Class::Large, 40),
+            (Class::Large, 16),
+            (Class::Small, 30),
+            (Class::Large, 8),
+            (Class::Large, 32),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(object, (class, origin))| (class, rows_from(class, origin, &format!("s{object}"))))
+        .collect(),
+    }
+}
+
+/// How a fixture's fetcher places its objects against the plan bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Bounds {
+    /// From the written sizes: only a large object is above the plan bound.
+    #[default]
+    ByClass,
+    /// The plan bound is the largest object's size, so the plan pass plans no
+    /// object.
+    NothingPlanned,
+    /// As the `request-minimal` fetch policy resolves them
+    /// (`resolve_logs_fetch`): the block-range threshold and the request cost
+    /// both saturate, so no object is planned and every read is whole.
+    RequestMinimal,
+}
+
+/// What a fixture is built with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Setup {
+    layout: Layout,
+    bounds: Bounds,
+    /// Whether the fetcher has a decoded-column cache (ADR-3326), of 1 GiB.
+    decoded_cache: bool,
 }
 
 /// One fixture row, as the statements see it. `ts` is an offset from
@@ -388,6 +511,10 @@ struct Fixture {
     phases: PhaseAccounting,
     /// The read cache the fetcher is built with.
     cache: ReadCache,
+    setup: Setup,
+    /// The decoded-column cache the fetcher is built with, when
+    /// `setup.decoded_cache`.
+    decoded: Option<Arc<DecodedColumnCache>>,
     segments: Vec<SegmentRef>,
     objects: Vec<ObjectModel>,
     /// The largest small object's size.
@@ -401,7 +528,12 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The fixture of the file header.
     async fn build() -> Fixture {
+        Fixture::build_with(Setup::default()).await
+    }
+
+    async fn build_with(setup: Setup) -> Fixture {
         let store = Arc::new(RecordingStore {
             inner: MemoryStore::new(),
             gets: Mutex::new(Vec::new()),
@@ -410,8 +542,7 @@ impl Fixture {
         let cfg = rlog_config();
         let mut segments = Vec::new();
         let mut objects = Vec::new();
-        for object in 0..OBJECTS {
-            let rows = object_rows(object);
+        for (object, (class, rows)) in layout_objects(setup.layout).into_iter().enumerate() {
             let identity = ObjectIdentity {
                 tenant_hash: TENANT,
                 shard: 0,
@@ -426,7 +557,7 @@ impl Fixture {
             }
             let bytes = writer.finish().expect("finish");
             let key = format!("logs/o{object:02}.rlog");
-            let model = read_back(&key, class_of(object), &bytes, &rows);
+            let model = read_back(&key, class, &bytes, &rows);
             segments.push(SegmentRef {
                 data_object_key: key.clone(),
                 object_size: bytes.len() as u64,
@@ -464,17 +595,25 @@ impl Fixture {
             sizes(Class::Medium),
             sizes(Class::Large),
         );
-        let block_range_threshold = *small.iter().max().unwrap();
-        let plan_bound = *medium.iter().max().unwrap();
+        // With no medium object the plan bound is the block-range threshold,
+        // and with no small one either both sit just under the large objects.
+        let smallest_large = *large.iter().min().unwrap();
+        let block_range_threshold = small.iter().max().copied().unwrap_or(smallest_large - 1);
+        let plan_bound = medium
+            .iter()
+            .max()
+            .copied()
+            .unwrap_or(block_range_threshold);
         assert!(
-            block_range_threshold < *medium.iter().min().unwrap()
-                && plan_bound < *large.iter().min().unwrap(),
+            medium.iter().all(|&size| block_range_threshold < size) && plan_bound < smallest_large,
             "the three size classes do not overlap: {small:?} {medium:?} {large:?}"
         );
-        assert_eq!(
-            objects.iter().map(|o| o.blocks.len()).sum::<usize>(),
-            TOTAL_BLOCKS
-        );
+        if setup.layout == Layout::Overlapping {
+            assert_eq!(
+                objects.iter().map(|o| o.blocks.len()).sum::<usize>(),
+                TOTAL_BLOCKS
+            );
+        }
         let tail_probe = objects
             .iter()
             .filter(|o| o.class == Class::Large)
@@ -485,6 +624,13 @@ impl Fixture {
             store,
             phases: PhaseAccounting::new(),
             cache: ReadCache::Admits,
+            setup,
+            decoded: setup.decoded_cache.then(|| {
+                Arc::new(DecodedColumnCache::new(
+                    1 << 30,
+                    Some(Arc::new(MemoryBudget::unlimited())),
+                ))
+            }),
             segments,
             objects,
             block_range_threshold,
@@ -493,12 +639,45 @@ impl Fixture {
         }
     }
 
+    /// Whether the plan pass plans `object`: it is above the plan bound.
+    fn planned(&self, object: &ObjectModel) -> bool {
+        self.setup.bounds == Bounds::ByClass && object.class == Class::Large
+    }
+
     fn fetcher(&self) -> LogSegmentFetcher {
         let fetcher =
             LogSegmentFetcher::new(Arc::clone(&self.store) as Arc<dyn ObjectStoreBackend>)
-                .with_block_range_threshold(self.block_range_threshold)
-                .with_projection_break_even_bytes(Some(self.plan_bound))
                 .with_suffix_len(self.tail_probe);
+        let fetcher = match self.setup.bounds {
+            Bounds::ByClass => fetcher
+                .with_block_range_threshold(self.block_range_threshold)
+                .with_projection_break_even_bytes(Some(self.plan_bound)),
+            Bounds::NothingPlanned => {
+                let largest = self.objects.iter().map(|o| o.size).max().unwrap();
+                fetcher
+                    .with_block_range_threshold(self.block_range_threshold)
+                    .with_projection_break_even_bytes(Some(largest))
+            }
+            Bounds::RequestMinimal => {
+                let resolved = resolve_logs_fetch(
+                    LogsFetchPolicy::RequestMinimal,
+                    &StoreCostProfile::reference(),
+                    None,
+                    DEFAULT_LOG_REQUEST_COST_BYTES,
+                    self.block_range_threshold,
+                    Some(self.block_range_threshold),
+                );
+                assert_eq!(resolved.block_range_threshold, u64::MAX);
+                fetcher
+                    .with_request_cost_bytes(resolved.request_cost_bytes)
+                    .with_block_range_threshold(resolved.block_range_threshold)
+                    .with_projection_break_even_bytes(resolved.projection_break_even_bytes)
+            }
+        };
+        let fetcher = match &self.decoded {
+            Some(decoded) => fetcher.with_decoded_cache(Arc::clone(decoded)),
+            None => fetcher,
+        };
         let fetcher = match self.cache {
             ReadCache::Absent => fetcher,
             ReadCache::Admits | ReadCache::AdmitsNothing => {
@@ -514,12 +693,15 @@ impl Fixture {
             }
         };
         assert_eq!(fetcher.has_cache(), self.cache != ReadCache::Absent);
-        assert_eq!(fetcher.plan_whole_object_bound(), self.plan_bound);
+        if self.setup.bounds == Bounds::ByClass {
+            assert_eq!(fetcher.plan_whole_object_bound(), self.plan_bound);
+        }
         for (segment, object) in self.segments.iter().zip(&self.objects) {
             assert_eq!(
                 fetcher.plans_segment(segment),
-                object.class == Class::Large,
-                "only a large object is above the plan bound: {}",
+                self.planned(object),
+                "only a large object is above the plan bound, and none is when nothing is \
+                 planned: {}",
                 object.key
             );
         }
@@ -714,6 +896,56 @@ fn metric(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
         .sum()
 }
 
+/// The counter each reason the whole-segment fast path refuses a scan for is
+/// published under, in the order the scan tests them.
+const REJECTIONS: [&str; 5] = [
+    "fast_path_rejected_pending_erasure",
+    "fast_path_rejected_block_predicate",
+    "fast_path_rejected_segment_not_contained",
+    "fast_path_rejected_fewer_segments_than_partitions",
+    "fast_path_rejected_topk_threshold",
+];
+
+/// ADR-5173's reason: a `ts` TopK whose catalog spans do not separate its
+/// objects.
+const REJECTED_TOPK: &str = "fast_path_rejected_topk_threshold";
+
+/// The reasons the scans of `plan` recorded for leaving the fast path, with
+/// their counts: one per partition that struck out. Empty when every scan
+/// took the fast path.
+fn rejections(plan: &Arc<dyn ExecutionPlan>) -> BTreeMap<&'static str, usize> {
+    REJECTIONS
+        .into_iter()
+        .map(|name| (name, metric(plan, name)))
+        .filter(|&(_, count)| count > 0)
+        .collect()
+}
+
+/// The `overlap_depth=` field of the scan line of `explain`, if it has one.
+fn explained_depth(explain: &str) -> Option<usize> {
+    let line = explain.lines().find(|l| l.contains("LogsScanExec"))?;
+    let rest = line.split("overlap_depth=").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some(digits.parse().expect("a depth"))
+}
+
+/// The overlap depth of ADR-5173 decision 2 as the fixture models it: the
+/// most objects relevant to `window` whose spans hold one common offset,
+/// tried at every span end.
+fn model_depth(fixture: &Fixture, window: Option<(i64, i64)>) -> usize {
+    let relevant: Vec<&ObjectModel> = fixture
+        .objects
+        .iter()
+        .filter(|o| window.is_none_or(|(lo, hi)| o.min <= hi && lo <= o.max))
+        .collect();
+    relevant
+        .iter()
+        .flat_map(|o| [o.min, o.max])
+        .map(|t| relevant.iter().filter(|o| o.min <= t && t <= o.max).count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn find<T: ExecutionPlan>(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     if plan.downcast_ref::<T>().is_some() {
         return Some(Arc::clone(plan));
@@ -826,6 +1058,8 @@ struct Statement {
     /// Whether the fetcher has a read cache. Without one no statement is on
     /// the threshold route.
     read_cache: bool,
+    /// The fixture the statement runs over.
+    setup: Setup,
     skips: Skips,
 }
 
@@ -844,6 +1078,7 @@ impl Statement {
             erasure: false,
             refetches: false,
             read_cache: true,
+            setup: Setup::default(),
             skips,
         }
     }
@@ -931,7 +1166,8 @@ impl Run {
     }
 }
 
-/// Runs `sql` over a fresh fixture whose fetcher has the read cache `cache`.
+/// Runs `sql` over a fresh fixture of the file header whose fetcher has the
+/// read cache `cache`.
 async fn run_cached(
     sql: &str,
     partitions: usize,
@@ -939,7 +1175,20 @@ async fn run_cached(
     erasure: bool,
     cache: ReadCache,
 ) -> Run {
-    let mut fixture = Fixture::build().await;
+    run_setup(Setup::default(), sql, partitions, pushdown, erasure, cache).await
+}
+
+/// Runs `sql` over a fresh fixture built with `setup` whose fetcher has the
+/// read cache `cache`.
+async fn run_setup(
+    setup: Setup,
+    sql: &str,
+    partitions: usize,
+    pushdown: bool,
+    erasure: bool,
+    cache: ReadCache,
+) -> Run {
+    let mut fixture = Fixture::build_with(setup).await;
     fixture.cache = cache;
     let ctx = session(fixture.provider(erasure), partitions, pushdown);
     let plan = ctx
@@ -1025,9 +1274,11 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
     } else {
         (ReadCache::Absent, ReadCache::Absent)
     };
-    let oracle = run_cached(&sql, partitions, false, statement.erasure, admitting).await;
-    let skipping = run_cached(&sql, partitions, true, statement.erasure, admitting).await;
-    let matching = run_cached(
+    let setup = statement.setup;
+    let oracle = run_setup(setup, &sql, partitions, false, statement.erasure, admitting).await;
+    let skipping = run_setup(setup, &sql, partitions, true, statement.erasure, admitting).await;
+    let matching = run_setup(
+        setup,
         &statement.matching_sql(),
         partitions,
         false,
@@ -1099,10 +1350,14 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
         .filter(|r| fixture.is_data_read(r))
         .map(|r| r.key.as_str())
         .collect();
+    // On the whole-segment fast path every object is one unit, as an object
+    // the plan pass does not plan is on the planned route.
+    let fast = rejections(&skipping.plan).is_empty();
+    let whole_unit = |o: &ObjectModel| fast || !fixture.planned(o);
     let unread_sub_bound: usize = fixture
         .objects
         .iter()
-        .filter(|o| o.class != Class::Large && !data_read.contains(o.key.as_str()))
+        .filter(|o| whole_unit(o) && !data_read.contains(o.key.as_str()))
         .map(|o| survivors[o.key.as_str()].len())
         .sum();
     let (scanned, after_fetch, before_fetch) = (
@@ -1114,7 +1369,7 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
         scanned + after_fetch + before_fetch + unread_sub_bound,
         surviving,
         "{case}: decoded {scanned}, skipped after a fetch {after_fetch}, skipped before a \
-         fetch {before_fetch}, in unplanned objects never read {unread_sub_bound}\n{}",
+         fetch {before_fetch}, in whole-object units never read {unread_sub_bound}\n{}",
         skipping.explain
     );
     let rows_in_window: usize = fixture
@@ -1146,12 +1401,19 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
     let sub_bound_relevant = fixture
         .objects
         .iter()
-        .filter(|o| o.class != Class::Large && statement.relevant(o))
+        .filter(|o| !fixture.planned(o) && statement.relevant(o))
         .count();
     let on_route = statement.read_cache && skipping.explain.contains("topk_threshold=ts");
-    if (on_route || sub_bound_relevant >= partitions) && !statement.refetches {
+    if fast {
+        // No unit of the fast path has a block list.
+        assert_eq!(
+            before_fetch, 0,
+            "{case}: the whole-segment fast path publishes no planned unit\n{}",
+            skipping.explain
+        );
+    } else if (on_route || sub_bound_relevant >= partitions) && !statement.refetches {
         let mut unread_blocks = 0;
-        for object in fixture.objects.iter().filter(|o| o.class == Class::Large) {
+        for object in fixture.objects.iter().filter(|o| fixture.planned(o)) {
             let reads: Vec<&Read> = skipping
                 .reads
                 .iter()
@@ -1192,7 +1454,8 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
         .then(|| oracle.rows.last().expect("k rows").0);
     let uncached = [("the oracle", false, None), ("the skipping run", true, cut)];
     for (label, pushdown, cut) in uncached {
-        let run = run_cached(
+        let run = run_setup(
+            setup,
             &sql,
             partitions,
             pushdown,
@@ -1249,7 +1512,7 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
 
 /// `ts` offset `offset` as a SQL timestamp literal.
 fn ts_literal(offset: i64) -> String {
-    assert!((0..1_000).contains(&offset));
+    assert!((0..1_000_000_000).contains(&offset));
     format!("TIMESTAMP '2023-11-14 22:13:20.{offset:09}'")
 }
 
@@ -1454,8 +1717,71 @@ fn oracle_statements() -> Vec<Statement> {
     ]
 }
 
+/// The statements task T3 moves off the whole-segment fast path on the
+/// fixture of the file header, whose overlap depth is 5: at one and at two
+/// partitions they run the planned route, at eight they keep the fast path.
+/// Each with its figures at one partition.
+fn moved_statements() -> Vec<Statement> {
+    vec![
+        Statement {
+            predicate: String::new(),
+            total_order: true,
+            // The figures of "descending": the same units under the same
+            // bounds.
+            ..Statement::new("moved, no predicate", "ts DESC, body", 12, skips(34, 2))
+        },
+        Statement {
+            // Two streams of three match, and neither late row, so the heap
+            // fills later than under "ascending": six units are read where
+            // that statement reads four.
+            predicate: "regexp_like(body, ' j[02] ')".to_string(),
+            total_order: true,
+            ..Statement::new(
+                "moved, a body regex, ascending",
+                "ts, body",
+                12,
+                skips(26, 6),
+            )
+        },
+        Statement {
+            // A `Contains` arm, which gets a serve-if-fits verdict where a
+            // decoded cache is wired. One stream of three matches, and
+            // neither late row: six units are read before twelve matching
+            // rows are held.
+            predicate: "c00 LIKE '% j1 %'".to_string(),
+            total_order: true,
+            setup: Setup {
+                decoded_cache: true,
+                ..Setup::default()
+            },
+            ..Statement::new(
+                "moved, a LIKE with a decoded cache",
+                "ts DESC, body",
+                12,
+                skips(29, 6),
+            )
+        },
+    ]
+}
+
+/// The serve-if-fits verdict (ADR-3326) a run's scan recorded: the
+/// decoded-set estimate, when one was made, and whether the scan serves its
+/// `Contains`-deferred columns from the decoded cache.
+fn verdict(run: &Run) -> (Option<u64>, bool) {
+    let snapshot: DecodedCacheSnapshot = run.fixture.phases.decoded_cache().snapshot();
+    (
+        snapshot.deferred_set_estimate_bytes,
+        snapshot.deferred_served,
+    )
+}
+
 /// End to end through `ravel_sql::build_session`, at 1, 2 and 8 partitions.
 /// The HTTP entry point is ADR-5173's T4.
+///
+/// Task T3 adds the three statements of [`moved_statements`], which leave
+/// the fast path at one and at two partitions and keep it at eight, and for
+/// the one with a decoded cache the verdict each route records ("What the
+/// review could not determine", item 4): see the end of the test.
 ///
 /// Fails against a pair read from level 0 by a block's position in the
 /// survivor list (once KEY_IDX prunes a block, a unit is tested on another
@@ -1473,13 +1799,62 @@ fn oracle_statements() -> Vec<Statement> {
 /// block with two data GETs).
 #[tokio::test]
 async fn threshold_fetch_returns_the_oracle_rows() {
-    let statements = oracle_statements();
+    let mut statements = oracle_statements();
+    let moved: Vec<&'static str> = moved_statements().iter().map(|s| s.name).collect();
+    statements.extend(moved_statements());
+    // The overlap depth of the fixture: a moved statement leaves the fast
+    // path at fewer partitions than this.
+    const DEPTH: usize = 5;
+    // The decoded-set estimate of the statement with a decoded cache, per
+    // partition count.
+    let mut estimates: BTreeMap<usize, u64> = BTreeMap::new();
     // Every statement's figures at one partition that are not the pinned
     // ones, collected so one run names them all.
     let mut unpinned: Vec<String> = Vec::new();
     for partitions in [1, 2, 8] {
         for statement in &statements {
             let run = assert_matches_oracle(statement, partitions).await;
+            if moved.contains(&statement.name) {
+                assert_eq!(model_depth(&run.fixture, None), DEPTH);
+                let refused = partitions < DEPTH;
+                assert_eq!(
+                    (rejections(&run.plan), explained_depth(&run.explain)),
+                    (
+                        if refused {
+                            BTreeMap::from([(REJECTED_TOPK, partitions)])
+                        } else {
+                            BTreeMap::new()
+                        },
+                        Some(DEPTH)
+                    ),
+                    "{} at {partitions} partitions: the route\n{}",
+                    statement.name,
+                    run.explain
+                );
+                if statement.setup.decoded_cache {
+                    // On the planned route the verdict is the plan pass's,
+                    // over the objects it plans, and a scan that leaves an
+                    // object unplanned is not served. On the fast path it
+                    // covers every object, and fits the 1 GiB cache.
+                    let (estimate, served) = verdict(&run);
+                    let estimate = estimate.unwrap_or_else(|| {
+                        panic!("{}: a Contains scan makes a verdict", statement.name)
+                    });
+                    assert_eq!(
+                        served, !refused,
+                        "{} at {partitions} partitions: served",
+                        statement.name
+                    );
+                    estimates.insert(partitions, estimate);
+                } else {
+                    assert_eq!(
+                        verdict(&run),
+                        (None, false),
+                        "{}: no decoded cache, no verdict",
+                        statement.name
+                    );
+                }
+            }
             if partitions == 1 {
                 let measured = (
                     run.metric("blocks_skipped_before_fetch"),
@@ -1593,6 +1968,56 @@ async fn threshold_fetch_returns_the_oracle_rows() {
         unpinned.is_empty(),
         "figures at one partition that are not the pinned ones:\n{}",
         unpinned.join("\n")
+    );
+
+    // The verdict of the moved `LIKE` statement. The planned route estimates
+    // the four objects it plans, the same at one and at two partitions; the
+    // fast path estimates all twelve.
+    assert!(
+        estimates[&1] == estimates[&2] && estimates[&1] < estimates[&8],
+        "the decoded-set estimates per partition count: {estimates:?}"
+    );
+
+    // Where every object is above the plan bound the two routes reach the
+    // same verdict. `Layout::Disjoint` with no window has an overlap depth of
+    // 8, so the statement is moved at four partitions and keeps the fast path
+    // at eight.
+    let statement = Statement {
+        predicate: "c00 LIKE '% j1 %'".to_string(),
+        total_order: true,
+        setup: Setup {
+            layout: Layout::Disjoint,
+            decoded_cache: true,
+            ..Setup::default()
+        },
+        // Not read: a statement's figures are pinned at one partition.
+        ..Statement::new(
+            "a LIKE with a decoded cache, every object planned",
+            "ts DESC, body",
+            12,
+            skips(0, 0),
+        )
+    };
+    let mut verdicts = Vec::new();
+    for (partitions, refused) in [(4, true), (8, false)] {
+        let run = assert_matches_oracle(&statement, partitions).await;
+        assert_eq!(model_depth(&run.fixture, None), DISJOINT_OUTSIDE);
+        assert_eq!(
+            rejections(&run.plan),
+            if refused {
+                BTreeMap::from([(REJECTED_TOPK, partitions)])
+            } else {
+                BTreeMap::new()
+            },
+            "{} at {partitions} partitions\n{}",
+            statement.name,
+            run.explain
+        );
+        verdicts.push(verdict(&run));
+    }
+    assert!(
+        verdicts[0] == verdicts[1] && verdicts[0].0.is_some() && verdicts[0].1,
+        "the planned route's verdict and the fast path's: {verdicts:?}"
     );
 }
 
@@ -1768,7 +2193,25 @@ struct HandDriven {
     scan: Arc<dyn ExecutionPlan>,
 }
 
-async fn hand_driven(descending: bool, second_key: bool, limit: usize) -> HandDriven {
+/// The predicate of the statements tasks T1 and T2 drive: every row matches
+/// it, and the fast path refuses it as a block predicate.
+const HAS_WORD: &str = "has_word(body, 'line')";
+
+/// `WHERE predicate `, or nothing for an empty predicate.
+fn where_clause(predicate: &str) -> String {
+    if predicate.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {predicate} ")
+    }
+}
+
+async fn hand_driven(
+    predicate: &str,
+    descending: bool,
+    second_key: bool,
+    limit: usize,
+) -> HandDriven {
     let direction = if descending { "ts DESC" } else { "ts" };
     let keys = if second_key {
         format!("{direction}, body")
@@ -1776,7 +2219,8 @@ async fn hand_driven(descending: bool, second_key: bool, limit: usize) -> HandDr
         direction.to_string()
     };
     let sql = format!(
-        "SELECT ts, body FROM logs WHERE has_word(body, 'line') ORDER BY {keys} LIMIT {limit}"
+        "SELECT ts, body FROM logs {}ORDER BY {keys} LIMIT {limit}",
+        where_clause(predicate)
     );
     hand_driven_scan(Fixture::build().await, &sql, 1, descending).await
 }
@@ -1874,14 +2318,19 @@ fn strict_bound(
 /// test publishes, through the sort's own dynamic filter and once the first
 /// `n` units of the queue are emitted, the bound a TopK of `k` holding those
 /// rows would publish.
-async fn drive(descending: bool, second_key: bool, publish: Option<(usize, usize)>) -> Driven {
+async fn drive(
+    predicate: &str,
+    descending: bool,
+    second_key: bool,
+    publish: Option<(usize, usize)>,
+) -> Driven {
     let limit = publish.map_or(TOTAL_ROWS, |(_, k)| k);
     let HandDriven {
         fixture,
         ctx,
         filter,
         scan,
-    } = hand_driven(descending, second_key, limit).await;
+    } = hand_driven(predicate, descending, second_key, limit).await;
     let units = queue(&fixture, descending);
     let mut stream: SendableRecordBatchStream =
         scan.execute(0, ctx.task_ctx()).expect("scan executes");
@@ -2018,8 +2467,8 @@ fn discriminating_point(fixture: &Fixture, descending: bool, touching: bool) -> 
 /// A run with no bound published reads the units in queue order: a planned
 /// unit as one range inside each run of adjacent row groups it owns, an
 /// unplanned object whole. Returns each unit's reads.
-async fn reads_per_unit(descending: bool, second_key: bool) -> Vec<Vec<Read>> {
-    let run = drive(descending, second_key, None).await;
+async fn reads_per_unit(predicate: &str, descending: bool, second_key: bool) -> Vec<Vec<Read>> {
+    let run = drive(predicate, descending, second_key, None).await;
     let fixture = &run.fixture;
     let units = queue(fixture, descending);
     let reads = fixture.data_reads(&run.reads);
@@ -2085,11 +2534,16 @@ async fn reads_per_unit(descending: bool, second_key: bool) -> Vec<Vec<Read>> {
     per_unit
 }
 
-/// One hand-driven case: publishes at the fixture's first discriminating
-/// point and asserts, exactly, what the scan reads and counts after it.
-async fn assert_excluded_units_are_never_fetched(descending: bool, second_key: bool) {
+/// One hand-driven case over a statement under `predicate`, which every row
+/// matches: publishes at the fixture's first discriminating point and
+/// asserts, exactly, what the scan reads and counts after it.
+async fn assert_excluded_units_are_never_fetched(
+    predicate: &str,
+    descending: bool,
+    second_key: bool,
+) {
     let case = format!(
-        "{} {}",
+        "[{predicate}] {} {}",
         if descending {
             "descending"
         } else {
@@ -2101,7 +2555,7 @@ async fn assert_excluded_units_are_never_fetched(descending: bool, second_key: b
             "on ts alone"
         }
     );
-    let per_unit = reads_per_unit(descending, second_key).await;
+    let per_unit = reads_per_unit(predicate, descending, second_key).await;
     let point = {
         let fixture = Fixture::build().await;
         discriminating_point(&fixture, descending, second_key)
@@ -2111,7 +2565,7 @@ async fn assert_excluded_units_are_never_fetched(descending: bool, second_key: b
         point.n, point.k, point.t, point.excluded, point.excluded_planned
     );
     assert!(point.excluded_planned > 0, "{case}");
-    let run = drive(descending, second_key, Some((point.n, point.k))).await;
+    let run = drive(predicate, descending, second_key, Some((point.n, point.k))).await;
     let fixture = &run.fixture;
     let units = queue(fixture, descending);
     let t = point.t;
@@ -2241,7 +2695,7 @@ async fn assert_excluded_units_are_never_fetched(descending: bool, second_key: b
 async fn a_unit_the_bound_excludes_is_never_fetched() {
     for descending in [true, false] {
         for second_key in [false, true] {
-            assert_excluded_units_are_never_fetched(descending, second_key).await;
+            assert_excluded_units_are_never_fetched(HAS_WORD, descending, second_key).await;
         }
     }
 }
@@ -2262,7 +2716,7 @@ async fn a_unit_fetched_and_then_excluded_is_counted_fetched_and_not_decoded() {
         ctx,
         filter,
         scan,
-    } = hand_driven(true, false, 12).await;
+    } = hand_driven(HAS_WORD, true, false, 12).await;
     let units = queue(&fixture, true);
     let target = units
         .iter()
@@ -2425,10 +2879,12 @@ fn whole_object_gets(fixture: &Fixture, reads: &[Read], object: &ObjectModel) ->
     data.len()
 }
 
-/// `SELECT ts, body` under `predicate`, ordered by `ts` alone.
+/// `SELECT ts, body` under `predicate`, or every row for an empty one,
+/// ordered by `ts` alone.
 fn ordered_sql(predicate: &str, descending: bool) -> String {
     format!(
-        "SELECT ts, body FROM logs WHERE {predicate} ORDER BY ts{} LIMIT 12",
+        "SELECT ts, body FROM logs {}ORDER BY ts{} LIMIT 12",
+        where_clause(predicate),
         if descending { " DESC" } else { "" }
     )
 }
@@ -3144,6 +3600,788 @@ async fn without_a_topk_the_count_rule_stands() {
         "figures at one partition that are not the pinned ones:\n{}",
         unpinned.join("\n")
     );
+}
+
+// ---- the fast path's refusal (ADR-5173 task T3) ------------------------------
+
+/// The statement shapes the whole-segment fast path takes when no TopK
+/// moves them, as `(name, predicate)`: no predicate; a body `LIKE` and a
+/// body regex, each pushed as a `BodyMatch` arm, which the plan pass strips,
+/// so their plan is the directory-only one; and a `LIKE` on a declared `Str`
+/// column, pushed as a `Contains` arm, which the plan decides from the skip
+/// index. Every fixture row matches each of them.
+const MOVED_SHAPES: [(&str, &str); 4] = [
+    ("no predicate", ""),
+    ("a body LIKE", "body LIKE '%line%'"),
+    ("a body regex", "regexp_like(body, '^line ')"),
+    ("a LIKE on a declared column", "c00 LIKE '%line%'"),
+];
+
+/// The most of `objects` whose spans hold one common offset.
+fn depth_of(objects: &[&ObjectModel]) -> usize {
+    objects
+        .iter()
+        .flat_map(|o| [o.min, o.max])
+        .map(|t| objects.iter().filter(|o| o.min <= t && t <= o.max).count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The keys of `reads`, in order, each of which must read its object whole.
+fn whole_reads(fixture: &Fixture, reads: &[Read]) -> Vec<String> {
+    reads
+        .iter()
+        .map(|read| {
+            assert!(
+                is_whole_read(fixture.object(&read.key), read),
+                "a read that is not of a whole object: {read:?}"
+            );
+            read.key.clone()
+        })
+        .collect()
+}
+
+/// The objects a one-partition scan on the whole-segment fast path opens
+/// under `ORDER BY ts [DESC] LIMIT k` when every row matches, in order: the
+/// objects in the visit order of the confirmed TopK (descending maximum, or
+/// ascending minimum, ties by snapshot index), less each one whose catalog
+/// span the bound excludes when its turn comes. The bound is the `ts` of the
+/// `k`-th best row of the objects opened so far, once they hold `k` rows.
+fn fast_path_opens(fixture: &Fixture, descending: bool, k: usize) -> Vec<String> {
+    let mut order: Vec<usize> = (0..fixture.objects.len()).collect();
+    if descending {
+        order.sort_by_key(|&o| (std::cmp::Reverse(fixture.objects[o].max), o));
+    } else {
+        order.sort_by_key(|&o| (fixture.objects[o].min, o));
+    }
+    let mut seen: Vec<i64> = Vec::new();
+    let mut opened = Vec::new();
+    for o in order {
+        let object = &fixture.objects[o];
+        if seen.len() >= k {
+            seen.sort_unstable();
+            let t = if descending {
+                seen[seen.len() - k]
+            } else {
+                seen[k - 1]
+            };
+            if excluded(descending, t, (object.min, object.max)) {
+                continue;
+            }
+        }
+        seen.extend(object.blocks.iter().flat_map(|b| &b.rows).map(|r| r.ts));
+        opened.push(object.key.clone());
+    }
+    opened
+}
+
+/// The text of `EXPLAIN ANALYZE sql` on `ctx`.
+async fn explain_analyze(ctx: &SessionContext, sql: &str) -> String {
+    let batches = ctx
+        .sql(&format!("EXPLAIN ANALYZE {sql}"))
+        .await
+        .expect("explain analyze plans")
+        .collect()
+        .await
+        .expect("explain analyze runs");
+    pretty_format_batches(&batches).expect("render").to_string()
+}
+
+/// ADR-5173 decision 2, task T3: the whole-segment fast path refuses a scan
+/// under a confirmed `ts` TopK with a read cache when the plan pass plans one
+/// of its objects and more of their catalog spans than it has partitions
+/// share an instant. The statement then runs the planned route, where a take
+/// tests each unit on its own pair.
+///
+/// The fixture of the file header: five of its twelve spans share an
+/// instant, three of them of objects above the plan bound, so at one and at
+/// two partitions the three conditions hold. For a statement with no
+/// predicate, one with a body `LIKE`, one with a body regex and one with a
+/// `LIKE` on a declared column:
+///
+/// - end to end through `ravel_sql::build_session`, the scan records
+///   `fast_path_rejected_topk_threshold` once per partition and no other
+///   reason, its explain line carries the overlap depth, and it returns the
+///   rows of the same statement run with the TopK's filter not pushed, which
+///   takes the fast path ([`assert_matches_oracle`]);
+/// - driven by hand at one partition, under a bound published through the
+///   sort's own filter, the data GETs after the publish are exactly the runs
+///   of the units whose pair the bound does not exclude, in queue order
+///   ([`assert_excluded_units_are_never_fetched`], as task T1 asserts them
+///   for a statement that was planned before this task).
+///
+/// A statement another reason already refuses keeps reporting that reason:
+/// a partial window, a `has_word` predicate and a pending erasure, each over
+/// the same objects at one partition, where the three conditions hold too.
+/// The fourth reason, fewer relevant objects than partitions, cannot hold
+/// with them: the overlap depth is at most the count of relevant objects.
+///
+/// Fails against a refusal tested ahead of the four existing reasons (the
+/// partial window reports `fast_path_rejected_topk_threshold`), and against a
+/// refusal that never fires (the counter is 0, and a planned object is read
+/// whole where the list holds a row group's run).
+#[tokio::test]
+async fn overlapping_spans_refuse_the_fast_path_under_a_topk() {
+    let (depth, planned_depth) = {
+        let fixture = Fixture::build().await;
+        let all: Vec<&ObjectModel> = fixture.objects.iter().collect();
+        let planned: Vec<&ObjectModel> =
+            all.iter().copied().filter(|o| fixture.planned(o)).collect();
+        assert_eq!(depth_of(&all), model_depth(&fixture, None));
+        (depth_of(&all), depth_of(&planned))
+    };
+    assert_eq!(
+        (depth, planned_depth),
+        (5, 3),
+        "spans that share an instant: of all twelve objects, and of the four above the plan \
+         bound"
+    );
+
+    for (name, predicate) in MOVED_SHAPES {
+        // The exact scan-phase GET list under a hand-published bound.
+        for descending in [true, false] {
+            assert_excluded_units_are_never_fetched(predicate, descending, false).await;
+        }
+
+        for partitions in [1, 2] {
+            assert!(planned_depth > partitions);
+            let statement = Statement {
+                predicate: predicate.to_string(),
+                ..Statement::new(name, "ts DESC", 12, skips(34, 2))
+            };
+            let sql = statement.sql();
+            // What the moved run is compared with: without the TopK's filter
+            // the same statement takes the fast path.
+            let unpushed = run_cached(&sql, partitions, false, false, ReadCache::Admits).await;
+            assert_eq!(
+                (
+                    rejections(&unpushed.plan),
+                    unpushed.metric("fast_path_whole_object_segments")
+                        + unpushed.metric("fast_path_ranged_segments"),
+                    explained_depth(&unpushed.explain),
+                ),
+                (BTreeMap::new(), OBJECTS, None),
+                "{name} at {partitions}: with no threshold the statement takes the fast path \
+                 and shows no depth\n{}",
+                unpushed.explain
+            );
+
+            let run = assert_matches_oracle(&statement, partitions).await;
+            assert_eq!(
+                rejections(&run.plan),
+                BTreeMap::from([(REJECTED_TOPK, partitions)]),
+                "{name} at {partitions}: one refusal per partition, for this reason alone\n{}",
+                run.explain
+            );
+            assert_eq!(
+                explained_depth(&run.explain),
+                Some(depth),
+                "{name} at {partitions}: {}",
+                run.explain
+            );
+            assert_eq!(
+                (
+                    run.metric("fast_path_whole_object_segments"),
+                    run.metric("fast_path_ranged_segments"),
+                    plan_whole_reads(&run.fixture, &run.plan),
+                ),
+                (0, 0, (0, 0, 0)),
+                "{name} at {partitions}: no fast-path open, and the plan reads no object whole"
+            );
+            if partitions == 1 {
+                // The figures of "descending" in `oracle_statements`: the
+                // same units, taken in the same order under the same bounds.
+                assert_eq!(
+                    (
+                        run.metric("blocks_skipped_before_fetch"),
+                        run.gets(QueryPhase::Scan),
+                    ),
+                    statement.skips.at_one_partition(),
+                    "{name}: (blocks skipped before fetch, scan-phase GETs)"
+                );
+            }
+        }
+    }
+
+    // The surface a reader is sent to: `EXPLAIN ANALYZE` prints the counter
+    // and the depth on the scan's line.
+    {
+        let fixture = Fixture::build().await;
+        let ctx = session(fixture.provider(false), 2, true);
+        let text =
+            explain_analyze(&ctx, "SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 12").await;
+        let line = text
+            .lines()
+            .find(|l| l.contains("LogsScanExec"))
+            .unwrap_or_else(|| panic!("a scan line:\n{text}"));
+        assert!(
+            line.contains("topk_threshold=ts DESC, overlap_depth=5")
+                && line.contains("fast_path_rejected_topk_threshold=2"),
+            "{text}"
+        );
+    }
+
+    // A statement an earlier reason refuses reports that reason, though the
+    // three conditions hold for it too.
+    let window = (95, 150);
+    let windowed = format!(
+        "ts >= {} AND ts <= {}",
+        ts_literal(window.0),
+        ts_literal(window.1)
+    );
+    for (reason, predicate, erasure, window) in [
+        (
+            "fast_path_rejected_segment_not_contained",
+            windowed.as_str(),
+            false,
+            Some(window),
+        ),
+        ("fast_path_rejected_block_predicate", HAS_WORD, false, None),
+        ("fast_path_rejected_pending_erasure", "", true, None),
+    ] {
+        let sql = ordered_sql(predicate, true);
+        let run = run_cached(&sql, 1, true, erasure, ReadCache::Admits).await;
+        let relevant: Vec<&ObjectModel> = run
+            .fixture
+            .objects
+            .iter()
+            .filter(|o| window.is_none_or(|(lo, hi)| o.min <= hi && lo <= o.max))
+            .collect();
+        assert!(
+            relevant.iter().any(|o| run.fixture.planned(o)) && depth_of(&relevant) > 1,
+            "{reason}: an object is planned and more spans than partitions share an instant"
+        );
+        assert_eq!(
+            explained_depth(&run.explain),
+            Some(model_depth(&run.fixture, window)),
+            "{reason}: the depth is counted over the objects relevant to the window\n{}",
+            run.explain
+        );
+        assert_eq!(
+            rejections(&run.plan),
+            BTreeMap::from([(reason, 1)]),
+            "{sql}\n{}",
+            run.explain
+        );
+    }
+}
+
+/// A table whose scan is a [`LogsScanExec`] over every segment of a
+/// fixture's snapshot under a fixed `ts` window. `LogsTableProvider` drops
+/// the segments outside a statement's window before it builds its scan, so
+/// through it no scan holds one; other callers build a scan over a segment
+/// list they did not prune.
+struct WholeSnapshotTable {
+    fetcher: LogSegmentFetcher,
+    segments: Vec<SegmentRef>,
+    partitions: usize,
+    /// Inclusive, in nanoseconds.
+    window: (i64, i64),
+    phases: PhaseAccounting,
+    schema: SchemaRef,
+}
+
+impl std::fmt::Debug for WholeSnapshotTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WholeSnapshotTable")
+            .field("segments", &self.segments.len())
+            .field("window", &self.window)
+            .finish()
+    }
+}
+
+#[async_trait]
+impl TableProvider for WholeSnapshotTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(LogsScanExec::new(
+            TenantHash(TENANT),
+            self.fetcher.clone(),
+            &self.segments,
+            self.partitions,
+            self.window.0,
+            self.window.1,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            projection,
+            self.phases.clone(),
+            Arc::clone(&self.schema),
+            Arc::new(declared_columns()),
+        )?))
+    }
+}
+
+/// ADR-5173 decision 2, task T3: a `ts` TopK whose catalog spans separate its
+/// objects keeps the whole-segment fast path, its visit order and its
+/// segment-span skip, and pays no plan read.
+///
+/// [`Layout::Disjoint`] at four partitions: 64 objects above the plan bound
+/// with pairwise disjoint spans inside the statement's window, and 8 objects
+/// outside it whose spans all overlap one another. `ORDER BY ts DESC, body
+/// LIMIT 5` with no predicate but the window: the newest object alone holds
+/// the five rows. The scan issues no plan-phase GET, touches at most 8
+/// objects (two per partition, decision 2's predicted band at this size),
+/// records no refusal, and shows an overlap depth of 1 on its explain line.
+///
+/// The statement runs twice. Through `LogsTableProvider`, which drops the 8
+/// objects outside the window before it builds the scan, and through
+/// [`assert_matches_oracle`]. Then over a scan that holds all 72 segments
+/// under the same window ([`WholeSnapshotTable`]), which is where a depth
+/// counted over the whole segment list differs from one counted over the
+/// relevant segments.
+///
+/// Fails against a refusal for every confirmed TopK with a read cache (the
+/// plan pass probes all 64 objects), and against a depth counted over every
+/// segment the scan holds (the second run shows a depth of 8, is refused and
+/// probes all 64).
+#[tokio::test]
+async fn time_disjoint_objects_keep_the_fast_path() {
+    const PARTITIONS: usize = 4;
+    const K: usize = 5;
+    let setup = Setup {
+        layout: Layout::Disjoint,
+        ..Setup::default()
+    };
+    let window = DISJOINT_WINDOW;
+    let statement = Statement {
+        predicate: format!(
+            "ts >= {} AND ts <= {}",
+            ts_literal(window.0),
+            ts_literal(window.1)
+        ),
+        window: Some(window),
+        total_order: true,
+        setup,
+        // Not read: a statement's figures are pinned at one partition.
+        ..Statement::new("time-disjoint objects", "ts DESC, body", K, skips(0, 0))
+    };
+
+    // What the fixture holds, from the model.
+    let inside = |fixture: &Fixture| -> BTreeSet<String> {
+        fixture
+            .objects
+            .iter()
+            .filter(|o| statement.relevant(o))
+            .map(|o| o.key.clone())
+            .collect()
+    };
+    {
+        let fixture = Fixture::build_with(setup).await;
+        let relevant: Vec<&ObjectModel> = fixture
+            .objects
+            .iter()
+            .filter(|o| statement.relevant(o))
+            .collect();
+        let outside: Vec<&ObjectModel> = fixture
+            .objects
+            .iter()
+            .filter(|o| !statement.relevant(o))
+            .collect();
+        assert_eq!(
+            (relevant.len(), outside.len()),
+            (DISJOINT_INSIDE, DISJOINT_OUTSIDE)
+        );
+        assert!(
+            relevant
+                .iter()
+                .all(|o| fixture.planned(o) && window.0 <= o.min && o.max <= window.1),
+            "every object in the window is above the plan bound and whole inside it"
+        );
+        assert_eq!(
+            (
+                depth_of(&relevant),
+                depth_of(&outside),
+                model_depth(&fixture, Some(window)),
+                model_depth(&fixture, None),
+            ),
+            (1, DISJOINT_OUTSIDE, 1, DISJOINT_OUTSIDE),
+            "disjoint inside the window; the 8 outside all overlap"
+        );
+        const { assert!(DISJOINT_OUTSIDE > PARTITIONS) };
+        let newest = relevant.iter().max_by_key(|o| o.max).expect("an object");
+        let rows: usize = newest.blocks.iter().map(|b| b.rows.len()).sum();
+        let next_newest = relevant
+            .iter()
+            .filter(|o| o.key != newest.key)
+            .map(|o| o.max)
+            .max()
+            .expect("another object");
+        assert!(
+            rows >= K && next_newest < newest.min,
+            "the newest object alone holds the k rows"
+        );
+    }
+
+    // Through the provider.
+    let run = assert_matches_oracle(&statement, PARTITIONS).await;
+    let touched: BTreeSet<String> = run.reads.iter().map(|r| r.key.clone()).collect();
+    assert_eq!(
+        (
+            run.gets(QueryPhase::Plan) + run.gets(QueryPhase::KeyIndex),
+            run.metric(REJECTED_TOPK),
+            rejections(&run.plan),
+            explained_depth(&run.explain),
+        ),
+        (0, 0, BTreeMap::new(), Some(1)),
+        "no plan-phase GET, no refusal, and an overlap depth of 1\n{}",
+        run.explain
+    );
+    assert!(
+        !touched.is_empty()
+            && touched.len() <= 2 * PARTITIONS
+            && touched.is_subset(&inside(&run.fixture)),
+        "at most 8 objects touched, each inside the window: {touched:?}"
+    );
+    assert_eq!(
+        run.metric("fast_path_whole_object_segments") + run.metric("fast_path_ranged_segments"),
+        touched.len(),
+        "every object touched was opened on the fast path"
+    );
+
+    // Over a scan that holds every segment of the snapshot.
+    let fixture = Fixture::build_with(setup).await;
+    let ctx = session(fixture.provider(false), PARTITIONS, true);
+    let table = WholeSnapshotTable {
+        fetcher: fixture.fetcher(),
+        segments: fixture.segments.clone(),
+        partitions: PARTITIONS,
+        window: (TS_BASE + window.0, TS_BASE + window.1),
+        phases: fixture.phases.clone(),
+        schema: logs_schema_with_declared(&declared_columns()),
+    };
+    ctx.register_table("whole_snapshot", Arc::new(table))
+        .expect("the table registers");
+    let sql = format!("SELECT ts, body FROM whole_snapshot ORDER BY ts DESC, body LIMIT {K}");
+    let plan = ctx
+        .sql(&sql)
+        .await
+        .expect("statement plans")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .expect("statement runs");
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    let mut nodes = Vec::new();
+    scans(&plan, &mut nodes);
+    assert_eq!(nodes.len(), 1, "{explain}");
+    let scan = nodes[0]
+        .downcast_ref::<LogsScanExec>()
+        .expect("a logs scan");
+    assert!(explain.contains("topk_threshold=ts DESC"), "{explain}");
+    assert_eq!(
+        rendered_rows(&batches),
+        run.rows,
+        "the rows of the statement run through the provider"
+    );
+    let plan_gets = |phase: QueryPhase| {
+        fixture.phases.snapshot().phase(phase).s3_requests[AccountedOp::Get.index()] as usize
+    };
+    let touched: BTreeSet<String> = fixture
+        .store
+        .reads()
+        .iter()
+        .map(|r| r.key.clone())
+        .collect();
+    assert_eq!(
+        (
+            plan_gets(QueryPhase::Plan) + plan_gets(QueryPhase::KeyIndex),
+            rejections(&plan),
+            explained_depth(&explain),
+        ),
+        (0, BTreeMap::new(), Some(1)),
+        "over the whole snapshot: no plan-phase GET, no refusal, and a depth of 1, counted \
+         over the 64 segments relevant to the window\n{explain}"
+    );
+    assert!(
+        !touched.is_empty()
+            && touched.len() <= 2 * PARTITIONS
+            && touched.is_subset(&inside(&fixture)),
+        "over the whole snapshot: at most 8 objects touched, each inside the window: \
+         {touched:?}"
+    );
+    assert_eq!(
+        scan.rows_consumed(),
+        fixture
+            .objects
+            .iter()
+            .map(|o| o.blocks.iter().map(|b| b.rows.len()).sum::<usize>())
+            .sum::<usize>(),
+        "the rows of the 8 segments outside the window are counted once"
+    );
+}
+
+/// ADR-5173 decision 2, "What is read before a threshold exists": the plan of
+/// a statement task T3 moves off the fast path reads no BLOCKS byte beyond a
+/// suffix probe, on each plan branch.
+///
+/// [`Layout::Stacked`] at four partitions: eight spans share an instant, six
+/// of them of objects above the plan bound, and two objects are at or under
+/// it, fewer than the partitions. The four shapes of [`MOVED_SHAPES`] are
+/// moved (the scan records `fast_path_rejected_topk_threshold` in every
+/// partition): no predicate, the body `LIKE` and the body regex plan from the
+/// directories alone, once the plan's query has dropped the `BodyMatch` arm,
+/// and the `LIKE` on a declared column is decided from the skip index. A
+/// `has_word` statement, which was planned before this task, takes the keyed
+/// tail branch.
+///
+/// Under a bound that excludes every unit, every GET of the run is the plan
+/// pass's: one suffix probe of the pinned length for each object above the
+/// plan bound and nothing for the two under it. No GET reads an object whole
+/// and none starts in BLOCKS, and the plan entry's `wholeObjectWireBytes` is
+/// 0. Each statement then runs end to end through [`assert_matches_oracle`].
+///
+/// Fails against a `BodyMatch` arm left in the plan's query (the body `LIKE`
+/// and the body regex read every object above the plan bound whole in the
+/// plan), and against the partition-count rule left in force on the route,
+/// as before task T2 (the plan reads the two small objects whole).
+#[tokio::test]
+async fn a_moved_statement_plans_from_its_tail_on_every_branch() {
+    let setup = Setup {
+        layout: Layout::Stacked,
+        ..Setup::default()
+    };
+    let shapes = MOVED_SHAPES
+        .into_iter()
+        .map(|(name, predicate)| (name, predicate, REJECTED_TOPK))
+        .chain([("has_word", HAS_WORD, "fast_path_rejected_block_predicate")]);
+    for (name, predicate, reason) in shapes {
+        for descending in [true, false] {
+            let case = format!("{name}, descending {descending}");
+            let fixture = Fixture::build_with(setup).await;
+            let all: Vec<&ObjectModel> = fixture.objects.iter().collect();
+            let planned = all.iter().filter(|o| fixture.planned(o)).count();
+            assert_eq!(
+                (all.len() - planned, planned, depth_of(&all)),
+                (2, 6, 8),
+                "{case}: fewer objects at or under the plan bound than partitions, and more \
+                 spans sharing an instant"
+            );
+            assert!(
+                all.len() - planned < STACKED_PARTITIONS && STACKED_PARTITIONS < depth_of(&all)
+            );
+            let beyond = if descending {
+                all.iter().map(|o| o.max).max().unwrap() + 1
+            } else {
+                all.iter().map(|o| o.min).min().unwrap() - 1
+            };
+            let run = drain_under_bound(
+                fixture,
+                &ordered_sql(predicate, descending),
+                STACKED_PARTITIONS,
+                descending,
+                Some(beyond),
+            )
+            .await;
+            let fixture = &run.fixture;
+            assert_eq!(
+                rejections(&run.scan),
+                BTreeMap::from([(reason, STACKED_PARTITIONS)]),
+                "{case}: the reason each partition left the fast path for"
+            );
+            let phase_gets = |phase: QueryPhase| {
+                fixture.phases.snapshot().phase(phase).s3_requests[AccountedOp::Get.index()]
+                    as usize
+            };
+            let mut plan_reads: BTreeMap<Class, Vec<Vec<ReadRange>>> = BTreeMap::new();
+            for object in &fixture.objects {
+                let reads: Vec<ReadRange> = run
+                    .reads
+                    .iter()
+                    .filter(|r| r.key == object.key)
+                    .map(|r| r.range)
+                    .collect();
+                for &range in &reads {
+                    let in_tail = match range {
+                        ReadRange::Full => false,
+                        ReadRange::Range(start, _) => start >= object.blocks_end(),
+                        ReadRange::Suffix(n) => n == fixture.tail_probe,
+                    };
+                    assert!(
+                        in_tail,
+                        "{case}: a plan GET of {} reads BLOCKS beyond a suffix probe: {range:?} \
+                         (BLOCKS end at {}, the probe is {} bytes)",
+                        object.key,
+                        object.blocks_end(),
+                        fixture.tail_probe
+                    );
+                }
+                plan_reads.entry(object.class).or_default().push(reads);
+            }
+            assert_eq!(
+                (
+                    phase_gets(QueryPhase::Plan) + phase_gets(QueryPhase::KeyIndex),
+                    phase_gets(QueryPhase::Scan),
+                    metric(&run.scan, "segments_unplanned"),
+                ),
+                (run.reads.len(), 0, 0),
+                "{case}: every GET the store saw is charged to the plan pass, and no unit is \
+                 opened"
+            );
+            assert_eq!(
+                plan_whole_reads(fixture, &run.scan),
+                (0, 0, 0),
+                "{case}: the plan pass reads no object whole"
+            );
+            let probe = vec![ReadRange::Suffix(fixture.tail_probe)];
+            assert_eq!(
+                plan_reads,
+                BTreeMap::from([
+                    (Class::Large, vec![probe; 6]),
+                    (Class::Small, vec![Vec::new(); 2]),
+                ]),
+                "{case}: one suffix probe per object above the plan bound, and no read of an \
+                 object at or under it"
+            );
+            assert!(run.emitted.is_empty(), "{case}: {:?}", run.emitted);
+        }
+
+        let statement = Statement {
+            predicate: predicate.to_string(),
+            total_order: true,
+            setup,
+            // Not read: a statement's figures are pinned at one partition.
+            ..Statement::new(name, "ts DESC, body", 12, skips(0, 0))
+        };
+        let run = assert_matches_oracle(&statement, STACKED_PARTITIONS).await;
+        assert_eq!(
+            (
+                rejections(&run.plan),
+                plan_whole_reads(&run.fixture, &run.plan),
+            ),
+            (BTreeMap::from([(reason, STACKED_PARTITIONS)]), (0, 0, 0)),
+            "{name}: the route, and a plan pass that reads no object whole\n{}",
+            run.explain
+        );
+    }
+}
+
+/// ADR-5173 decision 2, second condition: with no object for the plan pass to
+/// plan, a `ts` TopK keeps the whole-segment fast path, though it has a read
+/// cache and more of its spans than partitions share an instant.
+///
+/// The fixture of the file header with the plan bound at the largest object's
+/// size, and again with the bounds the `request-minimal` policy resolves.
+/// For each shape of [`MOVED_SHAPES`], in both directions, at one partition:
+/// the scan records no refusal, opens no unplanned unit, issues no plan-phase
+/// GET, and the store sees exactly the fast path's reads, one whole-object GET
+/// per object in the TopK's visit order less the objects whose span the bound
+/// excludes ([`fast_path_opens`]). The same statement over a fetcher with no
+/// read cache, which is off the threshold route, issues the same list. At two
+/// partitions the oracle's checks apply.
+///
+/// Fails against a refusal that does not test `plans_segment`: the scan
+/// records `fast_path_rejected_topk_threshold`, and opens every object as an
+/// unplanned unit of the planned route. The GET list alone does not tell the
+/// two apart at one partition, since that route's queue of unplanned objects
+/// is in the same order under the same span test.
+#[tokio::test]
+async fn the_fast_path_stays_when_nothing_is_planned() {
+    const K: usize = 12;
+    for bounds in [Bounds::NothingPlanned, Bounds::RequestMinimal] {
+        let setup = Setup {
+            bounds,
+            ..Setup::default()
+        };
+        for (name, predicate) in MOVED_SHAPES {
+            for descending in [true, false] {
+                let case = format!("{bounds:?}, {name}, descending {descending}");
+                let statement = Statement {
+                    predicate: predicate.to_string(),
+                    total_order: true,
+                    setup,
+                    // Not read: the figures asserted here are the GET lists.
+                    ..Statement::new(
+                        name,
+                        if descending {
+                            "ts DESC, body"
+                        } else {
+                            "ts, body"
+                        },
+                        K,
+                        skips(0, 0),
+                    )
+                };
+                let run = assert_matches_oracle(&statement, 1).await;
+                let fixture = &run.fixture;
+                let depth = model_depth(fixture, None);
+                assert!(
+                    depth > 2,
+                    "{case}: more spans than partitions share an instant"
+                );
+                assert_eq!(
+                    explained_depth(&run.explain),
+                    Some(depth),
+                    "{case}: on the threshold route\n{}",
+                    run.explain
+                );
+                let opened = fast_path_opens(fixture, descending, K);
+                assert!(
+                    opened.len() < fixture.objects.len(),
+                    "{case}: the span skip excludes an object"
+                );
+                assert_eq!(
+                    whole_reads(fixture, &run.reads),
+                    opened,
+                    "{case}: the fast path's GET list"
+                );
+                assert_eq!(
+                    (
+                        rejections(&run.plan),
+                        run.metric("fast_path_whole_object_segments"),
+                        run.metric("fast_path_ranged_segments"),
+                        run.metric("segments_unplanned"),
+                        run.gets(QueryPhase::Plan) + run.gets(QueryPhase::KeyIndex),
+                        run.gets(QueryPhase::Scan),
+                    ),
+                    (BTreeMap::new(), opened.len(), 0, 0, 0, opened.len()),
+                    "{case}: no refusal, every open a fast-path one, no plan-phase GET\n{}",
+                    run.explain
+                );
+
+                // The same statement off the threshold route.
+                let uncached =
+                    run_setup(setup, &statement.sql(), 1, true, false, ReadCache::Absent).await;
+                assert_eq!(
+                    (
+                        explained_depth(&uncached.explain),
+                        rejections(&uncached.plan),
+                        whole_reads(&uncached.fixture, &uncached.reads),
+                    ),
+                    (None, BTreeMap::new(), opened),
+                    "{case}: with no read cache the fast path issues the same GET list\n{}",
+                    uncached.explain
+                );
+
+                let run = assert_matches_oracle(&statement, 2).await;
+                assert_eq!(
+                    (
+                        rejections(&run.plan),
+                        run.metric("segments_unplanned"),
+                        run.gets(QueryPhase::Plan) + run.gets(QueryPhase::KeyIndex),
+                    ),
+                    (BTreeMap::new(), 0, 0),
+                    "{case} at 2 partitions\n{}",
+                    run.explain
+                );
+            }
+        }
+    }
 }
 
 // ---- the TopK's filter -----------------------------------------------------

@@ -604,8 +604,12 @@ type PlanSegmentResult = Option<(
 /// (`stripe_blocks`). `None` off the route. It is the one test of the route
 /// in the plan: [`PlanCounts::assemble`] publishes in [`global_order`]
 /// exactly when it is `Some`, and [`skips_sub_bound_plans`] reads the same
-/// answer.
-fn threshold_route(stripe_blocks: bool, topk: Option<TopKDirection>) -> Option<TopKDirection> {
+/// answer. [`LogsScanExec::whole_segment_fast_path`] reads it too, so the
+/// refusal that sends a scan to the plan and the plan agree on the route.
+pub(super) fn threshold_route(
+    stripe_blocks: bool,
+    topk: Option<TopKDirection>,
+) -> Option<TopKDirection> {
     topk.filter(|_| stripe_blocks)
 }
 
