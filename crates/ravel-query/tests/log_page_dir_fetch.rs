@@ -3764,6 +3764,61 @@ async fn ts_on_demand_ordinal_path_resolves_the_same_blocks_and_rows() {
     }
 }
 
+/// The ordinal path's settled winners (positions ending at the last
+/// candidate) weigh the coverage crossover on the pages the fetch really
+/// reads: at a threshold between the winners' flagged and eager footprints,
+/// the eager read crosses over to one whole-object GET and the flagged one
+/// stays ranged, with the same rows.
+///
+/// Non-vacuity: weighing the settled winners on extents that ignore the flag
+/// sends the flagged read to the whole-object GET.
+#[tokio::test]
+async fn ts_on_demand_ordinal_crossover_weighs_the_settled_pages() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let window = cut_window(&bytes);
+    let query = LogQuery::new(window.0, window.1);
+    // Positions 1 and 3 of the survivors [1, 2, 3, 4]: blocks 2 and 4, both
+    // contained, and the last position is the last candidate.
+    let positions = [1usize, 3];
+    let winners = [2usize, 4];
+    let flagged_bytes = extent_bytes(&on_demand_pages(&bytes, &winners, &[]));
+    let eager_bytes = extent_bytes(&on_demand_pages(&bytes, &winners, &winners));
+    assert!(eager_bytes > flagged_bytes);
+    let (_, blocks_len) = blocks_extent(&bytes);
+    let threshold = (flagged_bytes + eager_bytes) as f64 / 2.0 / blocks_len as f64;
+    let mut runs = Vec::new();
+    for sel in [ts_on_demand_selection(), ts_eager_selection()] {
+        let recording = RecordingStore::new(store_with(&bytes).await);
+        let fetcher = ts_fetcher(&recording, &bytes, Some(threshold));
+        let seg = l1_seg_ref(bytes.len() as u64, &recs);
+        let mut scan = fetcher
+            .scan_accounted_with_tenant_subset(
+                &seg,
+                TENANT,
+                &query,
+                &sel,
+                &positions,
+                None,
+                None,
+                ProbePhase::Scan,
+                &QueryAccounting::new(),
+            )
+            .await
+            .expect("ordinal open")
+            .expect("relevant segment");
+        let rows = drain_columnar(&mut scan).expect("decode");
+        drop(scan);
+        runs.push((recording.full_gets(), rows));
+    }
+    assert_eq!(runs[0].0, 0, "the flagged winners stay ranged");
+    assert_eq!(runs[1].0, 1, "the eager winners cross over");
+    assert_eq!(without_ts(&runs[0].1), without_ts(&runs[1].1));
+    let mut decoded: Vec<usize> = runs[0].1.iter().map(|r| r.0).collect();
+    decoded.dedup();
+    assert_eq!(decoded, winners);
+}
+
 /// A narrow read of every block under the flag stays ranged and reads no `ts`
 /// page, since an unbounded window contains every block. The coverage
 /// crossover weighs those bytes: at a threshold between the flagged and the

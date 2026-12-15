@@ -43,11 +43,11 @@
 //! in PAGE_DIR (ADR-0699), so a block is not a byte range at all: the ranges
 //! are the surviving blocks' pages inside each projected column's chunk, and
 //! the [`ColumnSelection`] the scan passes to decode is the fetch selection too
-//! (decision 5). That includes its per-block `ts` rule: under
-//! [`ColumnSelection::with_ts_on_demand`] a candidate block whose SKIP_IDX
-//! bounds lie inside the decode's ts window ([`ravel_logseg::scan_ts_window`] of
-//! the predicate the decode is given) is fetched without its `ts` pages, as the
-//! decode reads it. Every GET of either shape is routed through ADR-0046's
+//! (decision 5). That includes its per-block `ts` rule: under a selection that
+//! reads `ts` on demand ([`ColumnSelection::reads_ts_on_demand`]) a candidate
+//! block whose well-formed SKIP_IDX bounds lie inside the decode's ts window
+//! ([`ravel_logseg::scan_ts_window`] of the predicate the decode is given) is
+//! fetched without its `ts` pages, as the decode reads it. Every GET of either shape is routed through ADR-0046's
 //! read cache when one is wired, keyed by the extent it fetched, so concurrent
 //! callers for the same extent collapse onto one request. The untenanted
 //! [`LogSegmentFetcher::fetch`]/[`LogSegmentFetcher::fetch_accounted`] entry

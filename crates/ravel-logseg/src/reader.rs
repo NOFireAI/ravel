@@ -685,7 +685,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let reads = FilterSectionReads::for_scan([content], prune);
 
         // Coarse ts range: intersect every TsRange arm.
-        let (ts_min, ts_max) = ts_window_of_arms(&arms);
+        let (ts_min, ts_max) = scan_ts_window(content);
         if ts_min > ts_max {
             return Ok(self.empty_scan(stats, columns));
         }
@@ -4406,11 +4406,6 @@ pub fn decode_section_accounted(
 pub fn scan_ts_window(content: &Predicate) -> (i64, i64) {
     let mut arms: Vec<&Predicate> = Vec::new();
     flatten(content, &mut arms);
-    ts_window_of_arms(&arms)
-}
-
-/// [`scan_ts_window`] over already flattened arms.
-fn ts_window_of_arms(arms: &[&Predicate]) -> (i64, i64) {
     let mut ts_min = i64::MIN;
     let mut ts_max = i64::MAX;
     for a in arms {
