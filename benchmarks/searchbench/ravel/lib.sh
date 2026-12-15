@@ -54,6 +54,17 @@ sb_store_env() {
   fi
 }
 
+# sb_refuse_nonempty_tenant: refuses, through sb_die, a tenant that holds
+# objects, and one whose size data-size cannot measure. A second load into a
+# tenant that holds a corpus counts every row twice. Call it after sb_store_env
+# and before anything is stopped, cleared, read or written.
+sb_refuse_nonempty_tenant() {
+  local size
+  size="$("$SB_HERE/data-size")" || sb_die "cannot measure the tenant's objects before the load"
+  [ "$size" = 0 ] \
+    || sb_die "tenant $RAVEL_SB_TENANT already holds $size bytes in s3://$RAVEL_SB_BUCKET; load into a fresh RAVEL_SB_TENANT"
+}
+
 # sb_aws ARGS...: the AWS CLI against the configured store, in a subshell so
 # the AWS_* variables stay out of the caller. Call sb_store_env first.
 sb_aws() {
