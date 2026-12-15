@@ -467,9 +467,11 @@ than what the calibration run linked from decision 2 already computes. (The
 cgroup-capped effective memory minus an overhead reserve. The caches keep
 hard eviction caps carved from it (they cannot shed, so they cannot share);
 the catalog's column-statistics cache is the third such carve, see the
-column-statistics carve amendment below, and the catalog's record caches were
-the fourth until the record-cache charge amendment below made them charge the
-shared budget instead (see the record-cache carve amendment below);
+column-statistics carve amendment below. The catalog's record caches were
+the fourth (see the record-cache carve amendment below) until the
+record-cache charge amendment below: they still cannot shed, so instead of a
+carve they charge the shared budget only for the bytes they hold and decline
+an entry that does not fit;
 SQL and fetch draw from the remainder through the accountant (the catalog's
 decodes draw from it as fetch, see the catalog decode charge amendment
 below), with the

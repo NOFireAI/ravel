@@ -359,7 +359,11 @@ finds evictable and so picks the scan's victim
 <!-- amendment-applies: sections="Amendment (2026-12-11, #3853): the process-wide budget amendment" pointer="record-cache charge amendment" -->
 
 This is the record-cache charge amendment. It retires D5 of the process-wide
-budget amendment and leaves D1 to D4 and D6 as they are.
+budget amendment and leaves D1 to D4 and D6 as they are, with one note on D1:
+its 10% band on a memory budget below 900,000,000 bytes stays, but the reason
+D1 gives for it, that the four carves would otherwise reach a small budget,
+no longer holds once `B` is not a carve. The band now keeps the caches from
+charging more than 10% of a small budget.
 
 **Why.** D5 carved `B` out of the shared SQL and fetch remainder whether or
 not the record caches held anything, and checked only the 32 GB reference
@@ -369,14 +373,24 @@ up to `B`, and the shared pool's limit shrinks by `B` on every host. On the
 ClickBench kit (c6a.4xlarge, `--memory-budget-bytes 25769803776`, `B`
 515,396,075) the shared pool's limit fell from 17,781,164,607 to
 17,265,768,532 bytes and `sql_max_query_bytes` from 16,003,048,146 to
-15,539,191,678. q33 (`GROUP BY "WatchID", "ClientIP"`), whose aggregation
-peaks at 11,853,825,600 intermediate bytes in memory on 0.37.0, was refused
-by the process budget about 2.6 s into each hot try and answered by the
-spill retry: 7.37 s and 7.69 s hot against 3.30 s and 3.29 s, in two paired
-runs. With `--catalog-record-cache-max-bytes 90000000` it ran in memory
-again at 3.31 s against 3.26 s. The record caches held the tenant's few
-thousand records at about 900 bytes each, so nearly all of `B` was carved
-for nothing (issue #5247; runs `clickbench-20261215T155436Z-92217-21884`,
+15,539,191,678. q33 (`GROUP BY "WatchID", "ClientIP"`) was refused by the
+process budget, whose limit is the shared pool's, about 2.6 s into each hot
+try, when the statement's first attempt had asked 9,353,725,360 bytes of the
+SQL accountant (`first_attempt_asked_bytes` on the spill-retry log line),
+and was answered by the spill retry: 7.37 s and 7.69 s hot against 3.30 s
+and 3.29 s, in two paired runs. On 0.37.0 the same statement ran in memory,
+its aggregate's intermediate bytes as the SQL accountant tracks them
+(`peakIntermediateBytes`) reaching 11,853,825,600. Neither figure is the
+pool's high-water mark: the rest of the pool at the refusal was held by the
+scan's fetch reservations and the catalog's decoded caches, which the
+evidence does not split, so the figures do not by themselves show the carve
+flipping the statement. The run that does is the third: with
+`--catalog-record-cache-max-bytes 90000000` the statement ran in memory
+again at 3.31 s against 3.26 s, every other figure unchanged. The record
+caches' own bytes were not sampled; the tenant has about 1,400 data objects
+and their commit records at about 900 bytes each, so they held on the order
+of a megabyte of a 515,396,075-byte carve (issue #5247; runs
+`clickbench-20261215T155436Z-92217-21884`,
 `clickbench-20261215T155448Z-92425-8800` and
 `clickbench-20261215T194056Z-8971-19409`).
 
@@ -392,12 +406,18 @@ that `B` is charged to the shared budget, not carved.
 process memory budget, each admission reserves the entry's charged bytes on
 the process budget before it takes the record caches' lock, with a call that
 never runs the budget's evictor and counts no refusal, as a fallback that
-fails nothing (`MemoryBudget::reserve_best_effort`). The reservation is
-released when the entry leaves the caches, by eviction under `B` or the
-per-tenant ceiling, by prefix invalidation or by tenant removal, for exactly
-the bytes it was charged. A refused reservation makes the caches decline the
-entry: the resolve returns its record uncached and fails nothing, and the
-decline is counted (`ravel_catalog_record_cache_declined_total{cache}`). An
+fails nothing (`MemoryBudget::reserve_best_effort`). An admission that finds
+the key already held charges nothing and releases its reservation at once.
+Every later growth of an entry's charged bytes reserves the same way first:
+a stored derivation (`store_derivation`, which adds the L0 decode's resident
+bytes to the entry) reserves what it adds, and when that reservation is
+refused the derivation is not stored and the entry keeps its record. The
+reservations are released when the entry leaves the caches, by eviction
+under `B` or the per-tenant ceiling, by prefix invalidation or by tenant
+removal, for exactly the bytes it was charged, derivations included. A
+refused admission makes the caches decline the entry: the resolve returns
+its record uncached and fails nothing, and the decline is counted
+(`ravel_catalog_record_cache_declined_total{cache}`). An
 entry inside a tenant's floor is charged and can be declined like any other:
 the floor bounds eviction, not admission. With no known budget, under
 `--disable-cache` or in `--mode gateway`, nothing changes.
@@ -409,9 +429,13 @@ cached tail (130,000 records, about 117 MB at 896 bytes each), which is the
 reason `B` exists; it is refused or spills against the bytes the caches
 really hold instead.
 
-**What this does not change.** The ingest buffer is held outside the memory
-budget, in its overhead reserve (ADR-1170's amendment of 2026-10-05, #2607),
-so the caches' reservations do not move ingest's shed point. A decline
+**What this does not change.** The ingest buffer is outside the memory budget
+and bounded by its own flag; the caches reserve only on the budget, so they
+do not move ingest's shed point. On a derived budget the overhead reserve
+subtracted before the budget covers the buffer (ADR-1170's amendment of
+2026-10-05, #2607); an explicit `--memory-budget-bytes` subtracts no reserve,
+and the operator sizing it leaves the buffer's room, as before this
+amendment. A decline
 happens only while the shared pool is full at that moment; the next resolve
 of the same record admits it once the pool has room, so a decline adds a GET
 per poll only while the pool stays full across polls.
@@ -420,7 +444,8 @@ per poll only while the pool stays full across polls.
 evictor take record-cache bytes would give a heavy statement a few more MB
 on a host where the caches are small, and on the logs benchmark node would
 evict the 117 MB tail to its floor, 10,000 entries per cache, so the next
-polls would GET about 105,000 records each, the load `B` was built to stop.
+polls would GET about 120,000 records each (the 130,000-record tail less
+the 10,000-entry floor), the load `B` was built to stop.
 
 **Rejected: a smaller default `B`.** A carve of any size moves the edge
 without removing it: a statement within the carve of the limit still
@@ -428,7 +453,8 @@ spills, and the caches still carve what they do not hold.
 
 **Tests the implementation adds.** The remainder and the SQL pools equal the
 figures with `B` unset, on a known budget; the budget's reserved bytes equal
-the caches' charged total exactly after admissions, evictions, invalidation
-and tenant removal; a budget with no room declines the admission, the resolve
-returns its record, and reserved bytes do not move; the pressure evictor
-frees no record-cache byte.
+the caches' charged total exactly after admissions, a repeated admission of
+a held key, stored derivations, evictions, invalidation and tenant removal; a
+budget with no room declines the admission, and a refused derivation is not
+stored, the resolve returning its record either way while reserved bytes do
+not move; the pressure evictor frees no record-cache byte.
