@@ -1143,11 +1143,25 @@ marker (ADR-2993, erasure amendment):
 
   **A completion record's bucket list is informational only.** No part of this
   rule reads `bucket_drops`: not the hold decision, and not the scope of the
-  observation. The field is optional on the wire, is written empty by the
-  production completion writer, and a writer that does populate it is not
-  obliged to enumerate every bucket it touched, so a present list can be
-  partial. Narrowing either the decision or the observation by such a list
-  would release the filter over a bucket the request did touch. The
+  observation. The field is optional on the wire and completions written by
+  older servers carry it empty. The production completion writer lists every
+  bucket its pass reached whose rewrite chain has a record naming the
+  request, including a bucket whose heads the completion gather did not
+  determine (a retention-tombstoned bucket, or one not yet judgeable): it
+  lists such a bucket once more to find them. When it cannot walk every such
+  chain (a LIST or GET fails, or a record's key does not match the record or
+  the bucket) it writes no `.done` that pass, and the request stays pending.
+  Request ids compare in canonical UUID spelling, as the completion gather
+  compares them. Each entry's `dropped_count` is the largest, over the
+  bucket's chains, of the request's drops summed along one chain: the
+  generations of one chain drop disjoint records, while two live sibling
+  rewrites over the same superseded record or raw inputs drop the same
+  ones, so a sibling set counts once. The count is a lower bound where the
+  siblings read different inputs, and where a superseded generation was
+  already swept. A bucket whose rewrite records retention has already
+  deleted has no chain left and is not listed. Narrowing either the decision
+  or the observation by the list would still be wrong: an empty list from an
+  older server names no bucket, though the request did touch some. The
   observation is therefore always whole-signal: one listing of the commit
   keyspace enumerates the signal's shards, and every shard is observed across
   every hour. A shard with no commit key holds nothing, so that scope costs
