@@ -692,7 +692,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
             }
         }
         if ts_min > ts_max {
-            return Ok(self.empty_scan(stats));
+            return Ok(self.empty_scan(stats, columns));
         }
 
         // Stream filter: intersect every StreamIn arm's resolved refs.
@@ -712,7 +712,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
             }
         }
         if stream_refs.as_ref().is_some_and(|r| r.is_empty()) {
-            return Ok(self.empty_scan(stats));
+            return Ok(self.empty_scan(stats, columns));
         }
 
         // Numeric-range prune arms (ADR-0095 decision 6): resolved from the
@@ -869,17 +869,27 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         // A body arm reads an undecoded body as empty, so the body is always
         // decoded for one.
         let body_arm = compiled.iter().any(|a| matches!(a, Arm::Body(_)));
+        let resolved: Option<ColumnIdSet> = columns.resolve(&self.field_dir).map(|s| {
+            let mut set: ColumnIdSet = s.into_iter().collect();
+            if body_arm {
+                set.insert(COL_BODY);
+            }
+            set
+        });
+        let columns_without_ts = resolved.as_ref().map(|s| {
+            let mut set = s.clone();
+            set.remove(&COL_TS);
+            set
+        });
         Ok(BlockScan {
             stream_dir: self.stream_dir.clone(),
             field_dir: self.field_dir.clone(),
             plans: self.plans(),
-            columns: columns.resolve(&self.field_dir).map(|s| {
-                let mut set: ColumnIdSet = s.into_iter().collect();
-                if body_arm {
-                    set.insert(COL_BODY);
-                }
-                set
-            }),
+            columns: resolved,
+            columns_without_ts,
+            ts_window: (ts_min, ts_max),
+            ts_on_demand: columns.reads_ts_on_demand(),
+            ts_omitted: false,
             arms: compiled,
             deferred,
             blocks,
@@ -1003,13 +1013,19 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
 
     /// A cursor over zero surviving blocks, for the two pre-decode short
     /// circuits (an empty ts range, an empty resolved stream set). Draining it
-    /// yields nothing, which is what those paths returned before.
-    fn empty_scan(&self, stats: ScanStats) -> BlockScan {
+    /// yields nothing, which is what those paths returned before. It keeps
+    /// the selection's ts on demand flag, so the record exit refuses it as it
+    /// refuses any other scan under that flag.
+    fn empty_scan(&self, stats: ScanStats, columns: &ColumnSelection) -> BlockScan {
         BlockScan {
             stream_dir: self.stream_dir.clone(),
             field_dir: self.field_dir.clone(),
             plans: Vec::new(),
             columns: None,
+            columns_without_ts: None,
+            ts_window: (i64::MIN, i64::MAX),
+            ts_on_demand: columns.reads_ts_on_demand(),
+            ts_omitted: false,
             arms: Vec::new(),
             deferred: Vec::new(),
             blocks: Vec::new(),
@@ -1480,6 +1496,17 @@ pub struct BlockScan {
     /// re-collects `resolve`'s std `HashSet<u32>` into the crate's faster set
     /// rather than paying SipHash on every page of every block decoded.
     columns: Option<ColumnIdSet>,
+    /// [`Self::columns`] without `ts`, for a block [`Self::decode_block`]
+    /// reads without it. `None` exactly when `columns` is.
+    columns_without_ts: Option<ColumnIdSet>,
+    /// The scan's inclusive ts window: every `TsRange` arm intersected,
+    /// `(i64::MIN, i64::MAX)` with none.
+    ts_window: (i64, i64),
+    /// [`ColumnSelection::reads_ts_on_demand`] for the scan's selection.
+    ts_on_demand: bool,
+    /// Whether [`Self::current`] was decoded without its `ts` pages, because
+    /// its stored ts bounds lie inside [`Self::ts_window`].
+    ts_omitted: bool,
     /// The exact content filter, its arms resolved against the directories
     /// once per scan and evaluated per decoded block ([`block_survivors`]).
     arms: Vec<Arm>,
@@ -1610,11 +1637,23 @@ impl BlockScan {
     /// Returning `Some(vec![])` is normal and distinct from `None`: a block can
     /// survive pruning and still have no row matching the exact filter. Only
     /// `None` means the scan is finished.
+    ///
+    /// A scan whose selection reads `ts` on demand
+    /// ([`ColumnSelection::with_ts_on_demand`]) is refused with
+    /// [`LogSegError::LimitExceeded`] before anything is decoded: a rebuilt
+    /// record carries `ts`, which such a scan may not have read.
     pub fn next_block<S: ByteSource + ?Sized>(
         &mut self,
         object_bytes: &S,
     ) -> Result<Option<Vec<LogRecord>>, LogSegError> {
-        if !self.decode_block(object_bytes, false)? {
+        if self.ts_on_demand {
+            return Err(LogSegError::LimitExceeded(
+                "the record exit needs ts in every block; a ts on demand scan \
+                 reads it only where a row can fail the ts window"
+                    .into(),
+            ));
+        }
+        if !self.decode_block(object_bytes, false, false)? {
             return Ok(None);
         }
         let Some(decoded) = self.current.take() else {
@@ -1653,6 +1692,9 @@ impl BlockScan {
     /// resolves to a STREAM_DIR entry. The row path rejects both while building
     /// each record; this exit builds nothing, so it checks them up front rather
     /// than handing out a view whose `ts` and stream identity read as absent.
+    /// The one exception is a block a ts on demand scan read without `ts`
+    /// ([`ColumnSelection::block_reads_ts`]): its `ts` presence is not
+    /// checked, and the view reads its `ts` as absent.
     ///
     /// The returned view borrows this cursor, so it must be dropped before the
     /// next call. The decoded block is released on the next call to either
@@ -1661,7 +1703,7 @@ impl BlockScan {
         &mut self,
         object_bytes: &S,
     ) -> Result<Option<ColumnarBlockView<'_>>, LogSegError> {
-        if !self.decode_block(object_bytes, true)? {
+        if !self.decode_block(object_bytes, true, true)? {
             return Ok(None);
         }
         let Some(decoded) = self.current.as_ref() else {
@@ -1672,6 +1714,7 @@ impl BlockScan {
         // slices, and the error text stays identical to the per-cell `i64_at`.
         let stream_refs = decoded.i64_column(COL_STREAM_REF);
         let ts = decoded.i64_column(COL_TS);
+        let check_ts = !self.ts_omitted;
         let entries = self.stream_dir.entries();
         for &row in &self.surviving {
             let raw = stream_refs.and_then(|c| c.get(row)).ok_or_else(|| {
@@ -1682,8 +1725,10 @@ impl BlockScan {
             if entries.get(sref as usize).is_none() {
                 return Err(LogSegError::Corrupted("stream_ref out of range".into()));
             }
-            ts.and_then(|c| c.get(row))
-                .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {COL_TS}")))?;
+            if check_ts {
+                ts.and_then(|c| c.get(row))
+                    .ok_or_else(|| LogSegError::Corrupted(format!("missing i64 col {COL_TS}")))?;
+            }
         }
         Ok(Some(
             ColumnarBlockView::new(&self.stream_dir, &self.field_dir, decoded, &self.surviving)
@@ -1704,7 +1749,9 @@ impl BlockScan {
     /// cell, which the caller sees when it decodes the cell
     /// ([`ColumnarBlockView::decode_attrs_raw_into`]). A block that would
     /// have failed `next_block` therefore fails here, before a caller builds
-    /// anything from it.
+    /// anything from it. A block a ts on demand scan read without `ts`
+    /// ([`ColumnSelection::block_reads_ts`]) skips the `ts` check only, and
+    /// its view reads `ts` as absent.
     ///
     /// Unlike the columnar exit the block is moved out, so the cursor holds
     /// nothing while the caller drains it, as after [`Self::next_block`].
@@ -1712,7 +1759,7 @@ impl BlockScan {
         &mut self,
         object_bytes: &S,
     ) -> Result<Option<RowBlock>, LogSegError> {
-        if !self.decode_block(object_bytes, false)? {
+        if !self.decode_block(object_bytes, false, true)? {
             return Ok(None);
         }
         let Some(block) = self.current.take() else {
@@ -1721,7 +1768,7 @@ impl BlockScan {
         let rows = std::mem::take(&mut self.surviving);
         let strict = self.columns.is_none();
         for &row in &rows {
-            check_row(&self.stream_dir, &block, row, strict)?;
+            check_row(&self.stream_dir, &block, row, strict, self.ts_omitted)?;
         }
         Ok(Some(RowBlock {
             stream_dir: Arc::clone(&self.stream_dir),
@@ -1762,14 +1809,22 @@ impl BlockScan {
     /// non-interactive first touch included, is validated per cell by its
     /// reader, and every other deferred dictionary is built unvalidated, which
     /// `offer` refuses.
+    ///
+    /// With `may_omit_ts` set, a scan that reads `ts` on demand decodes a
+    /// block whose stored ts bounds lie inside its window without `ts`
+    /// ([`ColumnSelection::block_reads_ts`]): `ts` is neither looked up in nor
+    /// offered to the cache, its pages are skipped, and the block's `Ts` arms
+    /// hold for it ([`Arm::holds_for_block`]). [`Self::ts_omitted`] records it.
     fn decode_block<S: ByteSource + ?Sized>(
         &mut self,
         object_bytes: &S,
         columnar: bool,
+        may_omit_ts: bool,
     ) -> Result<bool, LogSegError> {
         // Release the previous block before decoding the next, so peak resident
         // decoded memory stays one block rather than two.
         self.current = None;
+        self.ts_omitted = false;
         self.surviving.clear();
         self.served.clear();
         self.pins.clear();
@@ -1783,6 +1838,14 @@ impl BlockScan {
             return Ok(false);
         };
         self.next += 1;
+        let omit_ts = may_omit_ts
+            && self.ts_on_demand
+            && ColumnSelection::bounds_inside(self.ts_window, (loc.min_ts, loc.max_ts));
+        let columns = if omit_ts {
+            self.columns_without_ts.as_ref()
+        } else {
+            self.columns.as_ref()
+        };
         // Resolve the block's pages now, from the shared PAGE_DIR, rather than
         // from a per-block list built at scan time (issue #760). `block_pages`
         // returns offsets relative to the BLOCKS section; shift them to
@@ -1801,7 +1864,7 @@ impl BlockScan {
             let serve_deferred = attach.serve_deferred;
             for p in &pages {
                 let cid = p.desc.column_id;
-                let projected = self.columns.as_ref().is_none_or(|s| s.contains(&cid));
+                let projected = columns.is_none_or(|s| s.contains(&cid));
                 if !projected
                     || (!serve_deferred && self.deferred.contains(&cid))
                     || self.served.contains(&cid)
@@ -1854,7 +1917,7 @@ impl BlockScan {
             &validate,
             &cached,
             &self.plans,
-            self.columns.as_ref(),
+            columns,
         )?;
         drop(cached);
         if let Some(attach) = cache {
@@ -1897,6 +1960,7 @@ impl BlockScan {
             &self.field_dir,
             &self.arms,
             &loc,
+            omit_ts,
             &decoded,
             &mut self.dict_memo,
             &mut self.stats,
@@ -1911,6 +1975,7 @@ impl BlockScan {
             &mut self.stats,
         )?;
         self.current = Some(decoded);
+        self.ts_omitted = omit_ts;
         Ok(true)
     }
 }
@@ -2007,11 +2072,14 @@ impl RowBlock {
 
 /// Every fault [`rebuild_record_projected`] reports for `row` other than a
 /// corrupt `attrs_raw` cell, as the same error, without building the record.
+/// `ts_omitted` (a block a ts on demand scan read without `ts`) skips the
+/// `ts` check only.
 fn check_row(
     stream_dir: &StreamDir,
     block: &DecodedBlock,
     row: usize,
     strict: bool,
+    ts_omitted: bool,
 ) -> Result<(), LogSegError> {
     let sref = u32::try_from(i64_at(block, COL_STREAM_REF, row)?)
         .map_err(|_| LogSegError::Corrupted("stream_ref range".into()))?;
@@ -2034,7 +2102,9 @@ fn check_row(
             return Err(LogSegError::Corrupted(what.into()));
         }
     }
-    i64_at(block, COL_TS, row)?;
+    if !ts_omitted {
+        i64_at(block, COL_TS, row)?;
+    }
     for col in [COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_FLAGS] {
         i64_projected(block, col, row, strict)?;
     }
@@ -2617,8 +2687,10 @@ impl Arm {
     /// Whether the block's skip-index bounds prove this arm true for every
     /// row, so it can be left out of the block's evaluation. A block whose
     /// `ts` or `stream_ref` column has an absent cell keeps the arm, so the
-    /// kernel still reports that cell as corrupt.
-    fn holds_for_block(&self, loc: &BlockLoc, block: &DecodedBlock) -> bool {
+    /// kernel still reports that cell as corrupt. A block decoded without
+    /// `ts` (`ts_omitted`) has no `ts` cell to check: its `Ts` arm holds on
+    /// the bounds test alone, which the scan already passed to omit `ts`.
+    fn holds_for_block(&self, loc: &BlockLoc, ts_omitted: bool, block: &DecodedBlock) -> bool {
         let n = block.record_count();
         let complete = |col: u32| {
             block
@@ -2630,7 +2702,7 @@ impl Arm {
                 loc.min_ts <= loc.max_ts
                     && *min <= loc.min_ts
                     && loc.max_ts <= *max
-                    && complete(COL_TS)
+                    && (ts_omitted || complete(COL_TS))
             }
             Arm::Stream { refs } => {
                 let (lo, hi) = (loc.min_stream_ref, loc.max_stream_ref);
@@ -2742,13 +2814,15 @@ fn dict_slot<'m, T>(
 /// column arms run as kernels over the decoded column buffers, each clearing
 /// rows from one selection bitmap in arm order. Overflow arms run last, per
 /// row, on the rows the column arms kept. `memo` carries dictionary work
-/// between the blocks of one scan.
+/// between the blocks of one scan. `ts_omitted` is whether the block was
+/// decoded without `ts` ([`Arm::holds_for_block`]).
 #[allow(clippy::too_many_arguments)]
 fn block_survivors(
     stream_dir: &StreamDir,
     field_dir: &FieldDir,
     arms: &[Arm],
     loc: &BlockLoc,
+    ts_omitted: bool,
     block: &DecodedBlock,
     memo: &mut DictArmMemo,
     stats: &mut ScanStats,
@@ -2758,7 +2832,7 @@ fn block_survivors(
     let live: Vec<(usize, &Arm)> = arms
         .iter()
         .enumerate()
-        .filter(|(_, a)| !a.holds_for_block(loc, block))
+        .filter(|(_, a)| !a.holds_for_block(loc, ts_omitted, block))
         .collect();
     if live.is_empty() {
         stats.blocks_predicate_dropped += 1;
@@ -9942,6 +10016,19 @@ mod tests {
             loc: &BlockLoc,
             block: &DecodedBlock,
         ) -> Result<Vec<usize>, LogSegError> {
+            kernel_omitting(sd, fd, pred, loc, false, block)
+        }
+
+        /// [`kernel`] for a block decoded with (`ts_omitted == false`) or
+        /// without `ts`.
+        fn kernel_omitting(
+            sd: &StreamDir,
+            fd: &FieldDir,
+            pred: &Predicate,
+            loc: &BlockLoc,
+            ts_omitted: bool,
+            block: &DecodedBlock,
+        ) -> Result<Vec<usize>, LogSegError> {
             let mut flat = Vec::new();
             flatten(pred, &mut flat);
             let arms = compile_arms(sd, fd, &flat);
@@ -9951,6 +10038,7 @@ mod tests {
                 fd,
                 &arms,
                 loc,
+                ts_omitted,
                 block,
                 &mut DictArmMemo::default(),
                 &mut ScanStats::default(),

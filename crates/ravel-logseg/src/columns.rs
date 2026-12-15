@@ -7,11 +7,23 @@
 //! form -- fixed columns by name, dynamic columns by *attribute* name -- which
 //! [`RlogReader`](crate::RlogReader) resolves against the object it opened.
 //!
-//! Two columns are always decoded, whatever the selection says: `ts` and
-//! `stream_ref`. Every predicate evaluation path and every rebuilt record needs
-//! them (`ts` for the exact ts-range re-check, `stream_ref` to resolve a record
-//! back to its stream identity and its resource/scope attributes), so naming
-//! them would be noise and forgetting them would be a bug.
+//! Two columns are in every resolved selection, whatever the selection says:
+//! `ts` and `stream_ref`. Every predicate evaluation path and every rebuilt
+//! record needs them (`ts` for the exact ts-range re-check, `stream_ref` to
+//! resolve a record back to its stream identity and its resource/scope
+//! attributes), so naming them would be noise and forgetting them would be a
+//! bug.
+//!
+//! One opt-in narrows `ts` per block: [`ColumnSelection::with_ts_on_demand`].
+//! Under it a scan reads a block without its `ts` pages exactly when
+//! [`ColumnSelection::block_reads_ts`] is false, which needs the block's
+//! SKIP_IDX ts bounds (well-formed, `min <= max`) to lie inside the scan's ts
+//! window, so no row of that block can fail the window; every other block
+//! still reads `ts` and re-checks it per row. The opt-in has no effect on a
+//! selection that decodes every column or that names `observed_ts` (a tag 11
+//! `observed_ts` page copies the decoded `ts`, ADR-0087's ts on demand
+//! amendment). [`ColumnSelection::resolve`] is unchanged by it: the resolved
+//! set stays the widest a scan may read, `ts` included.
 //!
 //! A record's resource and scope attributes are *not* a block column at all:
 //! they live in STREAM_DIR and are reached through `stream_ref`. They therefore
@@ -40,6 +52,9 @@ pub struct ColumnSelection {
     fixed: BTreeSet<u32>,
     /// Requested dynamic attribute names, resolved per object against FIELD_DIR.
     attrs: BTreeSet<String>,
+    /// Read `ts` only in blocks whose bounds the scan window does not contain
+    /// ([`Self::with_ts_on_demand`]).
+    ts_on_demand: bool,
 }
 
 impl ColumnSelection {
@@ -53,6 +68,7 @@ impl ColumnSelection {
             all_attrs: false,
             fixed: BTreeSet::new(),
             attrs: BTreeSet::new(),
+            ts_on_demand: false,
         }
     }
 
@@ -65,6 +81,7 @@ impl ColumnSelection {
             all_attrs: false,
             fixed: BTreeSet::new(),
             attrs: BTreeSet::new(),
+            ts_on_demand: false,
         }
     }
 
@@ -154,6 +171,47 @@ impl ColumnSelection {
         self
     }
 
+    /// Read `ts` on demand: a scan with this selection reads a block without
+    /// its `ts` pages when [`Self::block_reads_ts`] says the block's bounds
+    /// make the per-row ts re-check redundant, and reads it in every other
+    /// block. Ignored by a selection that decodes every column or names
+    /// `observed_ts` (see [`Self::reads_ts_on_demand`]).
+    ///
+    /// The record exit ([`BlockScan::next_block`](crate::BlockScan::next_block))
+    /// refuses a scan under this flag, since a rebuilt record carries `ts`.
+    #[must_use]
+    pub fn with_ts_on_demand(mut self) -> Self {
+        self.ts_on_demand = true;
+        self
+    }
+
+    /// True when the scan may leave `ts` unread in some blocks: the flag is
+    /// set, the selection is not [`Self::all`], and it does not name
+    /// `observed_ts`.
+    #[must_use]
+    pub fn reads_ts_on_demand(&self) -> bool {
+        self.ts_on_demand && !self.all && !self.fixed.contains(&COL_OBSERVED_TS)
+    }
+
+    /// Whether a scan with this selection reads `ts` for a block whose stored
+    /// SKIP_IDX bounds are `block` (`(min_ts, max_ts)`), under the scan's
+    /// inclusive ts window `window` (`(min, max)`).
+    ///
+    /// False only when [`Self::reads_ts_on_demand`] holds, the bounds are
+    /// well-formed (`block.0 <= block.1`), and the window contains them
+    /// (`window.0 <= block.0` and `block.1 <= window.1`). True in every other
+    /// case, so stored bounds with min above max always read `ts`.
+    #[must_use]
+    pub fn block_reads_ts(&self, window: (i64, i64), block: (i64, i64)) -> bool {
+        !(self.reads_ts_on_demand() && Self::bounds_inside(window, block))
+    }
+
+    /// Whether well-formed block bounds lie inside an inclusive window: the
+    /// bounds half of [`Self::block_reads_ts`], shared with the scan.
+    pub(crate) fn bounds_inside(window: (i64, i64), block: (i64, i64)) -> bool {
+        block.0 <= block.1 && window.0 <= block.0 && block.1 <= window.1
+    }
+
     fn with_fixed(mut self, column_id: u32) -> Self {
         self.fixed.insert(column_id);
         self
@@ -172,6 +230,9 @@ impl ColumnSelection {
     /// Resolve to the concrete block column ids for one object, or `None` when
     /// every column is wanted (which the block decode,
     /// [`crate::block::read_block_pages_with_dicts`], takes as "no filter").
+    ///
+    /// The set includes `ts` with or without [`Self::with_ts_on_demand`]: it
+    /// is the widest set a scan may read, and the scan narrows it per block.
     ///
     /// Public because ADR-0699 decision 5 makes this selection a *fetch*
     /// selection as well as a decode one: `ravel-query`'s version-4 fetcher
@@ -310,6 +371,84 @@ mod tests {
         // `n` is a different key and is not decoded.
         let n = field_dir.column("n", FieldType::I64).expect("n column");
         assert!(!got.contains(&n.column_id));
+    }
+
+    #[test]
+    fn ts_on_demand_leaves_resolve_unchanged() {
+        let field_dir = dir();
+        for base in [
+            ColumnSelection::fixed_only(),
+            ColumnSelection::fixed_only().with_body().with_attr("k"),
+            ColumnSelection::fixed_only().with_observed_ts(),
+            ColumnSelection::fixed_only().with_all_attrs(),
+        ] {
+            let flagged = base.clone().with_ts_on_demand();
+            let got = flagged.resolve(&field_dir).expect("a filter");
+            assert_eq!(Some(got.clone()), base.resolve(&field_dir));
+            assert!(got.contains(&COL_TS), "ts stays in the widest set");
+        }
+        assert!(
+            ColumnSelection::all()
+                .with_ts_on_demand()
+                .resolve(&field_dir)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reads_ts_on_demand_only_for_a_flagged_narrow_selection_without_observed_ts() {
+        assert!(!ColumnSelection::fixed_only().reads_ts_on_demand());
+        assert!(
+            ColumnSelection::fixed_only()
+                .with_body()
+                .with_ts_on_demand()
+                .reads_ts_on_demand()
+        );
+        assert!(
+            !ColumnSelection::all()
+                .with_ts_on_demand()
+                .reads_ts_on_demand()
+        );
+        assert!(
+            !ColumnSelection::fixed_only()
+                .with_observed_ts()
+                .with_ts_on_demand()
+                .reads_ts_on_demand()
+        );
+        assert!(
+            !ColumnSelection::fixed_only()
+                .with_ts_on_demand()
+                .with_observed_ts()
+                .reads_ts_on_demand()
+        );
+    }
+
+    #[test]
+    fn block_reads_ts_is_false_only_for_well_formed_bounds_inside_the_window() {
+        let on = ColumnSelection::fixed_only().with_ts_on_demand();
+        // Contained, including both inclusive edges.
+        assert!(!on.block_reads_ts((0, 100), (10, 20)));
+        assert!(!on.block_reads_ts((10, 20), (10, 20)));
+        assert!(!on.block_reads_ts((i64::MIN, i64::MAX), (5, 5)));
+        // One nanosecond short at either edge.
+        assert!(on.block_reads_ts((11, 20), (10, 20)));
+        assert!(on.block_reads_ts((10, 19), (10, 20)));
+        // Disjoint and overlapping.
+        assert!(on.block_reads_ts((30, 40), (10, 20)));
+        assert!(on.block_reads_ts((15, 40), (10, 20)));
+        // Stored bounds with min above max, even under the widest window.
+        assert!(on.block_reads_ts((i64::MIN, i64::MAX), (21, 20)));
+        assert!(on.block_reads_ts((0, 100), (1, 0)));
+        // Every selection the flag does not apply to reads ts everywhere.
+        for sel in [
+            ColumnSelection::fixed_only(),
+            ColumnSelection::all().with_ts_on_demand(),
+            ColumnSelection::fixed_only()
+                .with_observed_ts()
+                .with_ts_on_demand(),
+        ] {
+            assert!(sel.block_reads_ts((0, 100), (10, 20)), "{sel:?}");
+        }
     }
 
     #[test]
