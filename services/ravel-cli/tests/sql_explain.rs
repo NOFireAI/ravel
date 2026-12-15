@@ -118,6 +118,7 @@ fn options(sql: &str, analyze: bool) -> ExplainOptions {
         deadline: Duration::from_secs(30),
         max_rows: None,
         sql_partitions: None,
+        sql_max_query_bytes: None,
     }
 }
 
@@ -268,6 +269,35 @@ async fn analyze_runs_a_statement_over_two_signal_tables() {
     let join = operator_line(&output, "HashJoinExec");
     assert_eq!(metric(join, "output_rows"), Some(3), "{output}");
     assert_eq!(output.lines().last(), Some("rows: 3"), "{output}");
+}
+
+/// Ten one-byte bodies become 270 MiB of join keys on each side. One
+/// partition keeps the build side in a single hash table.
+#[tokio::test]
+async fn analyze_can_raise_the_query_memory_limit_above_256_mib() {
+    let store = loaded_store().await;
+    let mut opts = options(
+        "SELECT l.ts FROM logs l JOIN logs r ON repeat(l.body, 28311552) = repeat(r.body, 28311552)",
+        true,
+    );
+    opts.sql_partitions = Some(1);
+    opts.sql_max_query_bytes = Some(256 * 1024 * 1024);
+    let err = explain(Arc::clone(&store), &opts)
+        .await
+        .expect_err("the join exceeds 256 MiB");
+    assert!(
+        matches!(
+            err.downcast_ref::<SqlError>(),
+            Some(SqlError::ResourcesExhausted(_))
+        ),
+        "{err:#}"
+    );
+    assert!(format!("{err:#}").contains("268435456"), "{err:#}");
+
+    opts.sql_max_query_bytes = Some(1024 * 1024 * 1024);
+    let output = explain(store, &opts).await.expect("join with raised limit");
+    let join = operator_line(&output, "HashJoinExec");
+    assert_eq!(metric(join, "output_rows"), Some(30), "{output}");
 }
 
 /// Without `--analyze` the command prints the plan the executor's `explain`
@@ -533,4 +563,5 @@ fn help_says_no_audit_record_is_written() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("No query-audit record is written"), "{help}");
     assert!(help.contains("--unaudited"), "{help}");
+    assert!(help.contains("--sql-max-query-bytes <BYTES>"), "{help}");
 }

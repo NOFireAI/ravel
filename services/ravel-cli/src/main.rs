@@ -1281,6 +1281,10 @@ enum SqlCommand {
         /// it.
         #[arg(long)]
         sql_partitions: Option<usize>,
+        /// Per-query SQL memory limit in bytes. Defaults to the server's
+        /// calculation on this host, with a 256 MiB fallback.
+        #[arg(long, value_name = "BYTES")]
+        sql_max_query_bytes: Option<usize>,
     },
 }
 
@@ -5055,6 +5059,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     deadline,
                     max_rows,
                     sql_partitions,
+                    sql_max_query_bytes,
                 },
         } => {
             let opts = ravel_cli::sql_explain::ExplainOptions {
@@ -5069,6 +5074,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 deadline,
                 max_rows,
                 sql_partitions,
+                sql_max_query_bytes,
             };
             ravel_cli::sql_explain::run(
                 store::build_store(&cli.store)?,
