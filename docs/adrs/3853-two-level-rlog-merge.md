@@ -3829,7 +3829,7 @@ cores:
 | Ingest cost | 26 to 27 core-microseconds per log line | issue #3853 comments 7708324800, 7711001564 and 7708833018 |
 | Compaction cost | 24 to 28 core-microseconds per row | issue #3853 comments 7708324800, 7711001564 and 7708833018 |
 | Cores ingest needs at 140,000 log lines/s | about 3.7 | the first row times 140,000: 3.64 to 3.78 |
-| Cores left idle beside ingest and a unit on its share | about 1.3 of 8 | 8 less 3.7 less 3 |
+| Cores left idle beside ingest and a unit on its share | about 1.3 of 8 vCPUs; no physical core of 4 under the measured idle CPU amendment | 8 less 3.7 less 3 |
 | Time to compact an hour ingested at 140,000 log lines/s | 4,103 s, against the 3,600 s it arrives in | issue #3853 comments 7708324800, 7711001564 and 7708833018 |
 
 **Decision.**
@@ -3846,7 +3846,9 @@ share's permits are B1's, per unit and unchanged. The idle tier has no
 permits of its own: the process bounds it. The process counts the permits
 held under every budgeted unit, of either tier (`ProcessCpu` in
 `crates/ravel-maintain/src/unit_cpu.rs`), and hands out an idle permit only
-while that count is below the usable cores. A unit whose share is every
+while that count is below the usable cores (and, since the measured idle
+CPU amendment below, only while the process's measured CPU leaves an idle
+physical core beyond the idle permits held). A unit whose share is every
 usable core has no idle tier. A step of B2 that asks while a share permit
 of its unit is free takes it. One that finds none free takes an idle permit
 when the process's count allows one. One that is refused waits for a share
@@ -3880,7 +3882,9 @@ thread sets its own nice value to 19 before it takes a job, through
 `rustix::process::setpriority_process`, with no `unsafe` code; on Linux that
 call applies to the calling thread. On any other target the nice value is
 left as it is, and the pool runs its jobs at the priority its threads
-started with. The pool owns its threads for the life of the process and
+started with (but no idle permit is handed out off Linux since the measured
+idle CPU amendment, so there the pool runs no step). The pool owns its
+threads for the life of the process and
 never borrows one of tokio's blocking pool: an unprivileged thread cannot
 lower its nice value again (the planning read for issue #3853, fleet task
 a0fd3a82; no test here checks it), and the blocking pool also runs the
@@ -3916,7 +3920,9 @@ step is the invariant error of B6 on either tier. The pool's thread
 outlives a panicking step and the step's permit is given back.
 
 I7. *The fields.* The `scatter route built the unit` line carries three
-more fields, all 0 with the setting off:
+more fields, all 0 with the setting off (five since the measured idle CPU
+amendment, which adds `cpu_idle_busy_oncpu_ns` and, beside B7's
+`cpu_busy_ns`, `cpu_busy_oncpu_ns`):
 
 | Field | Meaning |
 |---|---|
@@ -4083,3 +4089,115 @@ budget off and pin the default model's figures as that amendment states
 them. In
 `services/ravel-server/src/config.rs`,
 `maintain_unit_cpu_idle_cores_need_the_unit_cpu_budget` pins I1.
+
+## Amendment (2026-12-15): the measured idle CPU amendment, the idle tier admits a step only on measured idle physical cores (#5202)
+
+<!-- amendment-applies: sections="Amendment (2026-12-14): the idle cores amendment, a route unit may run above its share on idle low-priority cores (#3853)" pointer="measured idle CPU amendment" -->
+<!-- amendment-supersedes: phrase="the pool runs its jobs at the priority its threads started with" pointer="measured idle CPU amendment" -->
+<!-- amendment-supersedes: phrase="carries three more fields" pointer="measured idle CPU amendment" -->
+
+The idle cores amendment bounds the idle tier by a count of permits alone.
+Ingest holds no permit, so its load was invisible to that count: on the
+8-vCPU, 4-core node of the def7 run, ingest used about 4 vCPU while units
+held up to 5 idle permits, and one unit's idle steps ran 1,984 s of wall
+time for 524 s on a CPU (issue #5202). ADR-5213 decision 10 puts this fix
+in scope as task T9, before the cluster run. Both flags stay off by
+default; this amendment changes nothing at default configuration.
+
+**Decision.**
+
+M1. *A second condition.* The process (`ProcessCpu` in
+`crates/ravel-maintain/src/unit_cpu.rs`) hands out an idle permit only
+while I2's count allows one and its CPU source measures at least one idle
+core more than the idle permits already held, over every budget. A step
+asks the source only when it finds no share permit of its unit free; a
+waiter asks again when a permit is given back and once per 250 ms window.
+With the budget or the idle setting off, no step asks.
+
+M2. *The measurement.* On Linux the source (`ProcSelfCpu`) reads the
+process's user and system time from `/proc/self/stat`, less the time of the
+`ravel-maint-cpu-N` threads from `/proc/self/task/<tid>/stat`, over the
+window between two reads on the process's monotonic clock, at least 250 ms
+apart. It measures the process and not the node, since the usable cores
+are the process's and nice 19 orders threads only within one cgroup. A
+read more than two windows after the last one starts a new window and
+gives no measurement, so no figure averages a stretch with no ask. Until
+two reads a window apart have succeeded there is no measurement, and with
+none no idle permit is handed out.
+
+M3. *Share steps the figure has not seen.* The figure lags: a share step
+that started after its window began ran for at most part of that window.
+The process counts the share steps running, each from its first
+instruction on the thread it runs on to its return or unwind, not from
+when its permit was handed out, and the source records that count with
+each read it takes. Before the comparison of M1, the figure loses one core
+for each share step more running now than when the window began:
+max(0, running now - running at the window's start). Steps that return and
+are replaced inside the window take nothing off, since the window already
+counted their slots' CPU, and a permit handed out before the window began
+whose step waits at the read gate or in the blocking pool's queue counts
+once its step starts. Idle permits need no such step: the figure leaves
+the pool's threads out, and M1 already counts every idle permit held.
+
+M4. *Capacity.* The idle CPU is the capacity less the measured load. The
+capacity is the physical cores that the CPUs of the process's affinity
+mask (`sched_getaffinity`) sit on, one per distinct
+`/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list`, capped by
+the usable cores. The usable cores are `available_parallelism`, the lower
+of the mask's CPUs and the cgroup CPU quota floored to whole cores (at
+least 1), so the cap is the quota: 4 on a host of 8 vCPUs on 4 cores that the process owns whole, 4
+under a quota of 4 cores on a 64-vCPU, 32-core host, and 4 for a mask of
+one vCPU on each of 4 cores. A nice-19 step on the SMT sibling of a busy
+core takes execution units from the thread beside it, which nice cannot
+arbitrate, so siblings are not counted twice. With the mask or the topology
+unreadable the capacity is the usable cores, logged once.
+
+M5. *Off Linux.* The source (`NoCpuSource`) measures nothing, so a unit is
+built with no idle tier and the pool of I3 is not started: every step
+waits for a share permit, as under the budget alone, and `cpu_idle_cores`
+is 0.
+
+M6. *The fields.* Each timed step also records its thread's on-CPU time
+from `CLOCK_THREAD_CPUTIME_ID`, read inside its wall interval. The
+`scatter route built the unit` line carries `cpu_busy_oncpu_ns` beside
+`cpu_busy_ns` and `cpu_idle_busy_oncpu_ns` beside `cpu_idle_busy_ns`, all
+0 with no budget and off Linux. A step's on-CPU time is at most its wall
+time up to the skew between the two clocks.
+
+**Consequence.** On the 8-vCPU, 4-core node at the default share of 3, the
+capacity is 4 cores. An idle request comes only when the unit's 3 share
+permits are all held. With its 3 CPU-bound share steps running through the
+window, the measured load holds them and ingest, and M3 takes nothing more
+off: the idle CPU is about 4 - 3 - 3.7 for ingest at 140,000 log lines/s,
+below zero, read as none, so no idle permit is handed out while ingest runs
+at that rate. The predicted ingest rates in the idle cores amendment's
+Predicted effect table assumed about 1.3 idle vCPUs and do not hold under
+M4. On a host of 8 cores that are not SMT siblings, the same unit beside
+ingest using 2 cores leaves about 8 - 3 - 2 = 3 idle cores, so up to 3
+idle permits, with 6 permits held against I2's 8 usable cores.
+
+**Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`:
+`no_idle_permit_while_the_cpu_source_reports_the_cores_busy` and
+`idle_permits_stop_at_the_measured_idle_capacity_not_at_the_usable_cores_less_the_share`
+pin M1; `a_waiting_step_takes_an_idle_permit_once_the_source_measures_one`
+the window re-ask; `a_budget_with_no_idle_tier_never_asks_the_cpu_source`
+the flags off;
+`the_proc_source_measures_the_process_less_its_idle_tier_threads_on_physical_cores`
+and `the_host_source_measures_this_process` M2's arithmetic and the host
+read; `a_read_more_than_two_windows_after_the_last_gives_no_idle_permit` the
+window bound, and it fails with the bound removed;
+`share_steps_started_since_the_window_began_count_against_the_measured_idle_cpu`,
+`share_steps_replaced_inside_the_window_take_no_core_off_the_measured_idle_cpu`
+and `a_share_permit_handed_out_before_the_window_counts_once_its_step_starts`
+pin M3, the last two failing against a count of share permits handed out
+since the window began, and
+`the_share_steps_running_return_to_zero_once_every_step_returns` its
+count;
+`capacity_is_the_physical_cores_of_the_affinity_mask_capped_by_the_usable_cores`
+pins M4 on fixture topologies;
+`a_process_that_cannot_measure_its_cpu_hands_out_no_idle_permit` and
+`a_process_that_cannot_measure_its_cpu_builds_no_idle_tier` pin M5;
+and `a_step_reports_its_on_cpu_time_beside_its_wall_time` pins M6. The
+scatter differential test
+`f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time` pins
+M1 and M6 through the route's own line.

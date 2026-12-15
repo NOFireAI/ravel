@@ -2464,15 +2464,19 @@ pub struct CompactorConfig {
     /// budget has a second, idle tier, which the process bounds and not the
     /// unit: a step that finds no share permit of its unit free may take an
     /// idle permit while the permits held under every budgeted unit of the
-    /// process, of either tier, are fewer than the usable cores. It then
-    /// runs on the process's maintenance CPU pool, whose threads run at
-    /// nice 19 on Linux and at their starting priority elsewhere; a part
-    /// encode or read-back that does so runs without the read gate. The
-    /// most idle permits one unit can hold is the usable cores less its
-    /// share, a bound it shares with the units beside it. Share permits are
-    /// handed out as with this off, whatever the process's count is.
-    /// Nothing reserves the idle cores:
-    /// the route's lifetime estimate prices a unit on its share alone.
+    /// process, of either tier, are fewer than the usable cores, and the
+    /// process's measured CPU, sized on the physical cores it owns, shows at
+    /// least one idle core more than the idle permits held, after a core is
+    /// taken off for each share permit handed out since the measured window
+    /// began (issue #5202). Off Linux the CPU is not measured and no idle
+    /// permit is handed out, so no step runs on the idle tier there. On
+    /// Linux an idle step runs on the process's maintenance CPU pool, whose
+    /// threads run at nice 19; a part encode or read-back that does so runs
+    /// without the read gate. The most idle permits one unit can hold is the
+    /// usable cores less its share, a bound it shares with the units beside
+    /// it. Share permits are handed out as with this off, whatever the
+    /// process's count is. Nothing reserves the idle cores: the route's
+    /// lifetime estimate prices a unit on its share alone.
     /// Without [`Self::rlog_unit_cpu_budget`] it changes nothing. Default
     /// `false`; ravel-server sets it from `--maintain-unit-cpu-idle-cores`.
     pub rlog_unit_cpu_idle_cores: bool,

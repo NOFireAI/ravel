@@ -155,7 +155,7 @@ visible:
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build is predicted, not measured, to take longer, and unit admission does not price that. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19 (Linux), while the budgeted units of the process together hold fewer permits than there are usable cores. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -1265,7 +1265,7 @@ worker reads its windows, orders and cuts them, and keeps its own closed
 segments encoding, so a unit planned on 3 cores can use more than 3. One unit
 of 68,539,087 rows, planned at 3 range workers and 3 encode tasks on a share
 of 3 cores, used about 5.2 cores over a 263 s build, and ingest at 140,000
-and at 160,000 log lines/s on that 8-core node dropped lines during every
+and at 160,000 log lines/s on that 8-vCPU node dropped lines during every
 unit's build (measured 2026-12-14).
 
 `--maintain-unit-cpu-budget` gives each unit the route builds as many
@@ -1299,17 +1299,25 @@ The `scatter route built the unit` line reports the budget:
 
 | Field | Meaning |
 |---|---|
-| `cpu_budget_cores` | The unit's permits, its core share. 0 with the flag off, and then the three fields below are 0 too. |
+| `cpu_budget_cores` | The unit's permits, its core share. 0 with the flag off, and then the four fields below are 0 too. |
 | `cpu_peak_running` | The most of those permits held at once, at most `cpu_budget_cores`. |
 | `cpu_wait_ns` | The time steps waited for a permit, summed over the steps. Near zero, no step waited for a core. |
 | `cpu_busy_ns` | The time the steps ran under those permits, summed over the steps. It leaves out the wait for a permit, for a blocking thread and for the read gate. |
+| `cpu_busy_oncpu_ns` | The time the threads those steps ran on spent on a CPU, over the same intervals as `cpu_busy_ns`, from each thread's CPU clock. It is at most `cpu_busy_ns` up to the skew between the two clocks, and the gap is the time the steps were runnable or blocked but off a CPU. 0 off Linux. |
 
 **Idle cores above the share.** A budgeted unit leaves idle whatever cores
-neither it nor ingest uses. On the node above, ingest at 140,000 log
-lines/s needs about 3.7 cores and a unit holds 3, which leaves about 1.3 of
-the 8 idle, and an hour ingested at that rate took 4,103 s to compact.
-`--maintain-unit-cpu-idle-cores`, given with
+neither it nor ingest uses. `--maintain-unit-cpu-idle-cores`, given with
 `--maintain-unit-cpu-budget`, lets a unit use those cores at low priority.
+The idle cores are counted in physical cores, not vCPUs (below), so on a
+node with SMT there can be none to use: the node above has 8 vCPUs on 4
+physical cores, ingest at 140,000 log lines/s uses about 3.7 vCPU, and a
+unit busy on its share of 3 uses 3 more. The measured load holds both, so
+the idle figure is 4 - 3 - 3.7, below zero, read as none: the flag hands
+out no idle permit there. An hour ingested at that rate took 4,103 s to
+compact. On a host of 8 cores without SMT, the same unit busy on its share
+of 3 beside ingest using 2 cores leaves 8 - 3 - 2 = 3 cores idle, so the
+unit can take up to 3 idle permits, and 6 permits held stay below the 8
+usable cores.
 Without `--maintain-unit-cpu-budget` the server refuses to start:
 
 ```text
@@ -1318,14 +1326,39 @@ Without `--maintain-unit-cpu-budget` the server refuses to start:
 
 With both flags a step that finds every permit of its unit's share taken
 may take an idle permit instead. The idle permits belong to the process and
-not to a unit: one is handed out only while the permits held by every
-budgeted unit of the process, share and idle together, are fewer than the
-usable cores. Four units with a share of 2 each on 8 usable cores, the
-share `--maintain-unit-concurrency 4` gives a unit that is planned on the
-whole machine, hold 8 permits when each keeps both of its share permits
-busy, and no idle permit is handed out. One such unit running alone reports
-a `cpu_idle_cores` of 6. A step that is refused waits for a permit of its
-share or for room on the process, whichever comes first.
+not to a unit: one is handed out only while both of these hold.
+
+- The permits held by every budgeted unit of the process, share and idle
+  together, are fewer than the usable cores. Four units with a share of 2
+  each on 8 usable cores, the share `--maintain-unit-concurrency 4` gives a
+  unit that is planned on the whole machine, hold 8 permits when each keeps
+  both of its share permits busy, and no idle permit is handed out. One such
+  unit running alone reports a `cpu_idle_cores` of 6.
+- The process's measured CPU leaves at least one idle core beyond the idle
+  permits already held. The process reads its own CPU time from
+  `/proc/self/stat` over a 250 ms window, less the CPU the
+  `ravel-maint-cpu-N` threads used, and takes it from its capacity: the
+  physical cores that the CPUs in its affinity mask sit on (from
+  `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list`), capped by
+  the usable cores, so by a cgroup CPU quota floored to whole cores. A
+  process owning all 8 vCPUs of 4 SMT cores has a capacity of 4; one under a
+  quota of 4 cores on a 64-vCPU, 32-core host has 4, as does one pinned to
+  one vCPU of each of 4 cores. The figure then loses one core for each share
+  step more running now than when its window began, since the window counted
+  a step that started inside it for at most part of its length. A share step
+  counts from its start on the thread it runs on to its return, not from
+  when its permit was handed out: steps that return and are replaced inside
+  the window take nothing off, as the window already counted the CPU of
+  their slots, and a permit handed out before the window began whose step
+  waited at the read gate counts once the step starts. Until the first
+  window ends there is no figure, and a window whose two reads are more than
+  two windows apart, after a stretch with no idle request, gives none
+  either: no idle permit is handed out without one. With the affinity mask or the topology unreadable
+  the capacity is the usable cores, and the process logs that once.
+
+A step that is refused waits for a permit of its share or for an idle
+permit, whichever comes first, and asks again when any permit is given back
+and once per 250 ms window.
 
 The process does not bound the share's permits: a step takes a free permit
 of its unit's share as it does under the budget alone. So when a unit
@@ -1337,8 +1370,10 @@ A step under an idle permit runs on a pool of threads named
 `ravel-maint-cpu-N`, which the first unit with idle cores starts, with as
 many threads as there are usable cores, each with a 2 MiB stack. On Linux
 each of those threads sets itself to nice 19, so ingest and queries are
-meant to win any core they also want. On other systems the threads keep the
-priority they started with, and the flag only adds permits. A segment's
+meant to win any core they also want. On other systems the process cannot
+measure its CPU, so a unit gets no idle tier and the pool is not started:
+every step waits for a permit of its share, as under the budget alone, and
+`cpu_idle_cores` is 0. A segment's
 encode or read-back that runs this way takes no read gate permit, so it
 cannot hold one a query is waiting for. A step that gets a permit of the
 share runs as it does under the budget alone. The segments published are
@@ -1348,9 +1383,10 @@ The route's line reports the idle tier:
 
 | Field | Meaning |
 |---|---|
-| `cpu_idle_cores` | An upper bound, shared with the other units: the usable cores less the unit's core share, the most idle permits the unit could hold at once. The units running beside it draw on the same cores, so it is not what the unit gets. 0 with the flag off, and for a unit planned on every usable core. |
-| `cpu_idle_peak_running` | The most idle permits the unit held at once. 0 beside a `cpu_idle_cores` above 0 means no step of the unit found its share's permits all taken while the process had room for an idle one. |
+| `cpu_idle_cores` | An upper bound, shared with the other units: the usable cores less the unit's core share. The measured capacity, at most the physical cores the process owns, caps the idle tier below it, and the units running beside it draw on the same cores, so it is not what the unit gets. 0 with the flag off, off Linux, and for a unit planned on every usable core. |
+| `cpu_idle_peak_running` | The most idle permits the unit held at once. 0 beside a `cpu_idle_cores` above 0 means no step found its share's permits all taken while the process had room, or every such step found the measured CPU without an idle core. |
 | `cpu_idle_busy_ns` | The time the unit's steps ran under idle permits, summed over the steps. `cpu_busy_ns` beside it counts only the steps under the share's permits. |
+| `cpu_idle_busy_oncpu_ns` | The time the threads of the steps under idle permits spent on a CPU, over the same intervals as `cpu_idle_busy_ns`. The gap to `cpu_idle_busy_ns` is the time those steps were runnable or blocked but off a CPU, which at nice 19 includes waiting for cores other work held. 0 off Linux. |
 
 Nothing reserves the idle cores. The route's estimate prices a budgeted unit
 on its share alone, and how much a unit gets above it depends on what

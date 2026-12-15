@@ -57,8 +57,10 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
-# statvfs for the two-level merge's scratch headroom check (ADR-3853 D2).
-rustix = { workspace = true }
+# statvfs for the two-level merge's scratch headroom check (ADR-3853 D2);
+# the thread CPU clock, the clock tick rate and thread ids for the unit CPU
+# budget's on-CPU figures and measured idle tier (issue #5202).
+rustix = { workspace = true, features = ["param", "thread", "time"] }
 
 [dev-dependencies]
 # The dev edge only adds `test-support`, so a test can store a key no

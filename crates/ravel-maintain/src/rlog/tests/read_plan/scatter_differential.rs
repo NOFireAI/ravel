@@ -2169,6 +2169,120 @@ async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_it
     }
 }
 
+/// The two on-CPU fields of a route line, each of which the line carries
+/// exactly once: `cpu_busy_oncpu_ns` and `cpu_idle_busy_oncpu_ns`.
+fn cpu_oncpu_fields(line: &str) -> [u64; 2] {
+    ["cpu_busy_oncpu_ns", "cpu_idle_busy_oncpu_ns"].map(|name| log_field_once(line, name))
+}
+
+/// Issue #5202: F2 built by the route on a unit share of 2 of 8 cores with
+/// 4 spill workers, under the budget and
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`], so through the route's own
+/// `UnitCpu::for_unit_with_idle`, on a process whose CPU source the test
+/// sets. With the source measuring the cores busy, the route asks it and no
+/// step runs on the idle tier: the line's idle peak, idle wall time and idle
+/// on-CPU time are 0, beside 6 idle cores. With it measuring 6 idle cores,
+/// steps run there. With no budget the two on-CPU fields are 0. The line
+/// carries `cpu_busy_oncpu_ns` and `cpu_idle_busy_oncpu_ns` once each; on
+/// Linux each tier that ran steps reports on-CPU time above 0 and no more
+/// than its wall time plus 1 ms of skew between the thread CPU clock and
+/// the monotonic clock. The three legs leave the same objects.
+#[tokio::test]
+async fn f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time() {
+    let source = crate::unit_cpu::FakeCpuSource::reporting(0);
+    let (process, _own_process) = crate::unit_cpu::ProcessCpu::scoped_with_source(Arc::clone(
+        &source,
+    )
+        as Arc<dyn crate::unit_cpu::CpuSource>);
+    let fixture = f2();
+    let route = CompactorConfig {
+        rlog_scatter_route: true,
+        unit_concurrency: 4,
+        ..f2_config(&fixture).await
+    };
+    let knobs = || Knobs {
+        cores: Some(8),
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(4),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let built = |leg: &Leg| {
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture));
+        leg.run.line("scatter route built the unit")
+    };
+
+    let off = leg(
+        &fixture,
+        &route,
+        fresh_scratch("scatter-oncpu-off"),
+        knobs(),
+    )
+    .await;
+    let line = built(&off);
+    assert_eq!(cpu_oncpu_fields(&line), [0, 0], "{line}");
+    let reference = snapshot(&off.store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+    let same_objects = |name: &str, objects: &BTreeMap<String, Bytes>| {
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>(),
+            "{name}: the same keys"
+        );
+        for (key, bytes) in &reference {
+            assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+        }
+    };
+    // Each tier that ran steps spent some of its wall time on a CPU, up to
+    // the skew between the two clocks.
+    let on_cpu_within_wall = |name: &str, line: &str, oncpu: u64, wall: u64| {
+        assert!(oncpu <= wall + 1_000_000, "{name}: {line}");
+        if cfg!(target_os = "linux") {
+            assert!(oncpu > 0, "{name}: {line}");
+        }
+    };
+
+    let on_idle = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        rlog_unit_cpu_idle_cores: true,
+        ..route.clone()
+    };
+    let name = "scatter-oncpu-measured-busy";
+    let busy = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
+    let line = built(&busy);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [6, 0, 0], "{name}: {line}");
+    let [oncpu_ns, idle_oncpu_ns] = cpu_oncpu_fields(&line);
+    on_cpu_within_wall(name, &line, oncpu_ns, busy_ns);
+    assert_eq!(idle_oncpu_ns, 0, "{name}: {line}");
+    assert!(
+        source.asked() > 0,
+        "{name}: the route never asked the source"
+    );
+    assert_eq!(process.snapshot().idle_peak_running, 0, "{name}");
+    same_objects(name, &snapshot(&busy.store).await);
+
+    source.set(6000);
+    let name = "scatter-oncpu-measured-idle";
+    let idle = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
+    let line = built(&idle);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    let [idle_cores, idle_peak, idle_busy_ns] = cpu_idle_fields(&line);
+    assert_eq!(idle_cores, 6, "{name}: {line}");
+    assert!((1..=6).contains(&idle_peak), "{name}: {line}");
+    let [oncpu_ns, idle_oncpu_ns] = cpu_oncpu_fields(&line);
+    on_cpu_within_wall(name, &line, oncpu_ns, busy_ns);
+    on_cpu_within_wall(name, &line, idle_oncpu_ns, idle_busy_ns);
+    same_objects(name, &snapshot(&idle.store).await);
+    println!(
+        "{name}: share {busy_ns} ns wall, {oncpu_ns} ns on-CPU; idle {idle_busy_ns} ns wall, \
+         {idle_oncpu_ns} ns on-CPU"
+    );
+}
+
 /// The three idle tier fields of a route line, each of which the line
 /// carries exactly once: `cpu_idle_cores`, `cpu_idle_peak_running` and
 /// `cpu_idle_busy_ns`.

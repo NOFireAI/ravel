@@ -461,7 +461,8 @@ struct RoutePlan {
     /// The unit's CPU budget of `share` permits under
     /// [`CompactorConfig::rlog_unit_cpu_budget`], else none, with an idle
     /// tier under [`CompactorConfig::rlog_unit_cpu_idle_cores`], bounded
-    /// over every budgeted unit of the process at the usable cores. The
+    /// over every budgeted unit of the process at the usable cores and at
+    /// the idle CPU the process measures (issue #5202). The
     /// spill and the build take their permits from this one budget.
     cpu: UnitCpu,
 }
@@ -905,6 +906,7 @@ pub(super) async fn scatter_merge(
             }
             let cpu = plan.cpu.snapshot();
             let cpu_idle = plan.cpu.idle_snapshot();
+            let cpu_oncpu = plan.cpu.oncpu_snapshot();
             tracing::info!(
                 signal = ?unit.bucket.signal,
                 shard = unit.bucket.shard,
@@ -962,9 +964,11 @@ pub(super) async fn scatter_merge(
                 cpu_peak_running = cpu.peak_running,
                 cpu_wait_ns = cpu.wait_ns,
                 cpu_busy_ns = cpu.busy_ns,
+                cpu_busy_oncpu_ns = cpu_oncpu.busy_ns,
                 cpu_idle_cores = cpu_idle.cores,
                 cpu_idle_peak_running = cpu_idle.peak_running,
                 cpu_idle_busy_ns = cpu_idle.busy_ns,
+                cpu_idle_busy_oncpu_ns = cpu_oncpu.idle_busy_ns,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
