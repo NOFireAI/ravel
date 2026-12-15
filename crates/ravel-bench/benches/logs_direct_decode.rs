@@ -785,6 +785,12 @@ mod utf8_census {
                 let req = req.clone();
                 let projected = project_log_resolved_label_bytes(&req, &limits, &rules);
                 let out = normalize_logs_projected(req, &limits, &rules, ingest_ts_ns, projected);
+                if !out.rejected.is_empty() || out.body_conversions != 0 {
+                    anyhow::bail!(
+                        "utf8 census: normalize rejected or converted part of a request; \
+                         arm R would bail on this fixture"
+                    );
+                }
                 for r in out.records {
                     groups[shard_for_log(&r.stream_id, shards) as usize].push(r);
                 }
@@ -976,6 +982,13 @@ mod utf8_census {
                 empty as f64 / calls,
                 us_per_line(ns, lines),
             );
+        }
+        if residual_rows != 0 {
+            eprintln!(
+                "utf8 census: {residual_rows} rows carry residual attributes, a UTF-8 \
+                 caller this census does not count"
+            );
+            return Ok(false);
         }
         Ok(true)
     }

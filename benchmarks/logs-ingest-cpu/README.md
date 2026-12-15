@@ -13,7 +13,9 @@ batches, `logs_direct_decode` (issue #4978), and its measurement against
 the row path are in [direct-decode-2026-12-07.md](direct-decode-2026-12-07.md).
 Its rerun on x86_64, with gzip request bodies inflated as the server does,
 is in [direct-decode-x86-2026-12-07.md](direct-decode-x86-2026-12-07.md).
-Its re-measurement on main, with ordered direct arms and UTF-8 cost by caller, is in [direct-decode-main-2026-12-15.md](direct-decode-main-2026-12-15.md).
+Its re-measurement on main, with ordered direct arms and UTF-8 cost by
+caller, is in
+[direct-decode-main-2026-12-15.md](direct-decode-main-2026-12-15.md).
 
 ## Running it
 

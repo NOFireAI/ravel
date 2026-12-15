@@ -302,9 +302,10 @@ twin (DG-x-sorted). Medians over the 9 rounds.
 | D-N-sorted encode over R encode by more than 5% of R | **holds**: 7.324 - 6.507 = 0.817 against 0.751; paired 0.800 [0.724, 0.862], over 5% of the round's R in 7 of 9 rounds |
 
 **Killed under the task spec's wording**, by the encode criterion, 0.066
-µs/line over its threshold. No direct arm passes all three: D-1-wo's encode
-is below R's, but its saving, 1.515, is 0.013 above the 10% line (1.502) and
-it is not the best arm. **Not killed under the registered wording**
+µs/line over its threshold. D-1-wo trips none of the three (its encode is
+below R's, its objects are byte-equal, and its saving, 1.515, is above the
+10% line of 1.502), but it is not the best arm, so the criteria are not
+evaluated on it, and its saving clears the line by only 0.013. **Not killed under the registered wording**
 (comment 7732742407 on #5213), which fires only when no ordered arm
 recovers the encode difference. D-1-wo recovers it. See ADR-5213, Context,
 "Stage 0 on main".
