@@ -442,11 +442,12 @@ fn class_unit(class: &Class) -> Option<Unit> {
 /// subset is sound.
 const MAX_NEEDLES: usize = 3;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Precheck {
     needles: Vec<Needle>,
 }
 
+#[derive(Clone)]
 struct Needle {
     bytes: Vec<u8>,
     /// Searched ASCII case-insensitively.
@@ -525,16 +526,33 @@ impl Precheck {
         page: ValuePage<'_, O>,
         scratch: &'s mut PageScratch,
     ) -> &'s [u64] {
+        self.page_bits(page, scratch, Combine::All)
+    }
+
+    /// One bit per row of `page`: under [`Combine::All`] the row's cell holds
+    /// every needle, under [`Combine::Any`] at least one. An empty needle is
+    /// skipped under either.
+    fn page_bits<'s, O: PageOffset>(
+        &self,
+        page: ValuePage<'_, O>,
+        scratch: &'s mut PageScratch,
+        combine: Combine,
+    ) -> &'s [u64] {
         let PageScratch { lower, pass, hits } = scratch;
         let rows = page.offsets.len().saturating_sub(1);
         let words = rows.div_ceil(64);
         pass.clear();
         pass.reserve_exact(words);
-        pass.resize(words, u64::MAX);
-        if let Some(last) = pass.last_mut()
-            && !rows.is_multiple_of(64)
-        {
-            *last = (1u64 << (rows % 64)) - 1;
+        match combine {
+            Combine::All => {
+                pass.resize(words, u64::MAX);
+                if let Some(last) = pass.last_mut()
+                    && !rows.is_multiple_of(64)
+                {
+                    *last = (1u64 << (rows % 64)) - 1;
+                }
+            }
+            Combine::Any => pass.resize(words, 0),
         }
         let values = page.values;
         let mut lowered = false;
@@ -560,11 +578,145 @@ impl Precheck {
                     n.finder.find(values.get(pos..)?).map(|o| pos + o)
                 });
             }
-            for (p, h) in pass.iter_mut().zip(hits.iter()) {
-                *p &= *h;
+            match combine {
+                Combine::All => {
+                    for (p, h) in pass.iter_mut().zip(hits.iter()) {
+                        *p &= *h;
+                    }
+                }
+                Combine::Any => {
+                    for (p, h) in pass.iter_mut().zip(hits.iter()) {
+                        *p |= *h;
+                    }
+                }
             }
         }
         pass
+    }
+}
+
+/// How [`Precheck::page_bits`] combines its needles' hits for a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Combine {
+    /// Every needle is required.
+    All,
+    /// One needle is enough.
+    Any,
+}
+
+/// Words an any-of [`WordPrecheck`] is built for; a longer list gets none.
+const MAX_ANY_WORDS: usize = 8;
+
+/// A byte pre-check for a `HasWord` or `AnyHasWord` arm over a whole page
+/// (ADR-5009, 2026-12-15 amendment): which rows' cells hold the query
+/// tokens' bytes, ASCII case-insensitively, as the query requires.
+///
+/// It may only reject. For a cell that is all ASCII, the tokenizer emits the
+/// ASCII-lowercased bytes of each alphanumeric run cut at 64 bytes, so a
+/// query token it emits for that cell occurs in the cell ASCII
+/// case-insensitively: a clear bit then proves no match. A cell with a byte
+/// at or above 0x80 can hold a token without holding its bytes (U+212A KELVIN
+/// SIGN lowercases to `k`, U+0130 to `i`), so the caller rejects on a clear
+/// bit only for an all-ASCII cell. A set bit proves nothing; the matcher
+/// decides that row.
+#[derive(Clone)]
+pub(crate) struct WordPrecheck {
+    needles: Precheck,
+    combine: Combine,
+}
+
+impl fmt::Debug for WordPrecheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let needles: Vec<String> = self
+            .needles
+            .needles
+            .iter()
+            .map(|n| String::from_utf8_lossy(&n.bytes).into_owned())
+            .collect();
+        f.debug_struct("WordPrecheck")
+            .field("needles", &needles)
+            .field("combine", &self.combine)
+            .finish()
+    }
+}
+
+impl WordPrecheck {
+    /// The pre-check for one phrase given its query tokens: each of its
+    /// distinct tokens is required, longest first, at most [`MAX_NEEDLES`] of
+    /// them. `None` when the phrase has no tokens.
+    pub(crate) fn all(tokens: &[Vec<u8>]) -> Option<Self> {
+        let mut needles: Vec<Vec<u8>> = tokens.iter().filter(|t| !t.is_empty()).cloned().collect();
+        needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        needles.dedup();
+        needles.truncate(MAX_NEEDLES);
+        Self::with_needles(needles, Combine::All)
+    }
+
+    /// The pre-check for a list of phrases given each one's query tokens: a
+    /// row needs the longest token of at least one phrase. `None` for no
+    /// phrases, more than [`MAX_ANY_WORDS`], or any phrase with no tokens
+    /// (which matches every value).
+    pub(crate) fn any_of<'a>(
+        mut words: impl ExactSizeIterator<Item = &'a [Vec<u8>]>,
+        any_empty: bool,
+    ) -> Option<Self> {
+        if any_empty || words.len() > MAX_ANY_WORDS {
+            return None;
+        }
+        let mut needles: Vec<Vec<u8>> = Vec::with_capacity(words.len());
+        for tokens in words.by_ref() {
+            let longest = tokens
+                .iter()
+                .filter(|t| !t.is_empty())
+                .reduce(|a, b| if b.len() > a.len() { b } else { a })?;
+            needles.push(longest.clone());
+        }
+        needles.sort();
+        needles.dedup();
+        Self::with_needles(needles, Combine::Any)
+    }
+
+    fn with_needles(needles: Vec<Vec<u8>>, combine: Combine) -> Option<Self> {
+        if needles.is_empty() {
+            return None;
+        }
+        Some(WordPrecheck {
+            needles: Precheck::with_needles(needles.into_iter().map(|n| (n, true)).collect()),
+            combine,
+        })
+    }
+
+    /// One bit per row of `page`: bit `r` is set when row `r`'s cell holds the
+    /// needles as the mode requires, each searched in one ASCII-lowercased
+    /// copy of the page and counted only wholly inside the cell. An absent
+    /// row's bit is clear.
+    pub(crate) fn page_pass<'s, O: PageOffset>(
+        &self,
+        page: ValuePage<'_, O>,
+        scratch: &'s mut PageScratch,
+    ) -> &'s [u64] {
+        self.needles.page_bits(page, scratch, self.combine)
+    }
+
+    /// Whether `cell` holds the needles as the mode requires, searched ASCII
+    /// case-insensitively: what [`Self::page_pass`] answers for its row.
+    #[cfg(test)]
+    pub(crate) fn cell_passes(&self, cell: &[u8]) -> bool {
+        let hit = |n: &Needle| contains_ascii_ci(cell, &n.bytes);
+        match self.combine {
+            Combine::All => self.needles.needles.iter().all(hit),
+            Combine::Any => self.needles.needles.iter().any(hit),
+        }
+    }
+
+    /// The needles, in search order.
+    #[cfg(test)]
+    pub(crate) fn needle_bytes(&self) -> Vec<Vec<u8>> {
+        self.needles
+            .needles
+            .iter()
+            .map(|n| n.bytes.clone())
+            .collect()
     }
 }
 
