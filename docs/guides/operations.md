@@ -45,8 +45,9 @@ When you budget host memory, remember the catalog's two record caches. By
 default one process-wide budget covers both caches of every tenant,
 `--catalog-record-cache-max-bytes`, derived at 2% of the process memory budget
 and never below 90,000,000 bytes (10% of a memory budget below 900,000,000
-bytes), and carved from that budget like the read
-caches. Past it, the least recently used entries are evicted across tenants,
+bytes). It is not carved from that budget like the read caches: the caches
+charge the shared SQL and fetch memory budget for the bytes they hold, and
+decline an entry it has no room for. Past it, the least recently used entries are evicted across tenants,
 never below a floor of 9,000,000 bytes per cache per tenant, so with more
 actively-queried tenants than the budget holds floors for, the caches hold up
 to 18,000,000 bytes per tenant above it. Where the process has no
