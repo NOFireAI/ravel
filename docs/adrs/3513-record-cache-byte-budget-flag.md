@@ -406,12 +406,17 @@ that `B` is charged to the shared budget, not carved.
 process memory budget, each admission reserves the entry's charged bytes on
 the process budget before it takes the record caches' lock, with a call that
 never runs the budget's evictor and counts no refusal, as a fallback that
-fails nothing (`MemoryBudget::reserve_best_effort`). An admission that finds
-the key already held charges nothing and releases its reservation at once.
-Every later growth of an entry's charged bytes reserves the same way first:
-a stored derivation (`store_derivation`, which adds the L0 decode's resident
-bytes to the entry) reserves what it adds, and when that reservation is
-refused the derivation is not stored and the entry keeps its record. The
+fails nothing (`MemoryBudget::reserve_best_effort`). Every later growth of
+an entry's charged bytes reserves the same way first: a stored derivation
+(`store_derivation`, which adds the L0 decode's resident bytes to the
+entry) reserves what it adds, and when that reservation is refused the
+derivation is not stored and the entry keeps its record. One rule covers
+every reservation taken before the lock: once the lock is held, the
+reservation is cut to the bytes the call actually charged, and released in
+full when it charged nothing. An admission charges nothing when the key is
+already held; a derivation charges nothing when its entry was evicted
+before the store, holds a different decode, or already carries a
+derivation. The
 reservations are released when the entry leaves the caches, by eviction
 under `B` or the per-tenant ceiling, by prefix invalidation or by tenant
 removal, for exactly the bytes it was charged, derivations included. A
@@ -454,7 +459,9 @@ spills, and the caches still carve what they do not hold.
 **Tests the implementation adds.** The remainder and the SQL pools equal the
 figures with `B` unset, on a known budget; the budget's reserved bytes equal
 the caches' charged total exactly after admissions, a repeated admission of
-a held key, stored derivations, evictions, invalidation and tenant removal; a
+a held key, stored derivations, a derivation that stores nothing (its entry
+evicted first, or already carrying one), evictions, invalidation and tenant
+removal; a
 budget with no room declines the admission, and a refused derivation is not
 stored, the resolve returning its record either way while reserved bytes do
 not move; the pressure evictor frees no record-cache byte.

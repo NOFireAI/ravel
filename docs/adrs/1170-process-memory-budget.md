@@ -2027,15 +2027,17 @@ and the measurement behind it. The hard carves are three again: the fetcher,
 catalog byte and column-statistics caches. `memory_hard_caps_bytes` no longer
 includes the record caches' process-wide budget `B`, so the remainder and the
 derived SQL pools are the figures from before the carve. On the ClickBench
-kit's `--memory-budget-bytes 25769803776` the carve had lowered the shared
-pool's limit from 17,781,164,607 to 17,265,768,532 bytes and the SQL pools
-from 16,003,048,146 to 15,539,191,678, and a GROUP BY that peaked near the
-old limit spilled (issue #5247).
+kit the carve lowered the shared pool's limit and the SQL pools by up to
+`B`, a GROUP BY was refused by the process budget and answered by the spill
+retry, and a run with `B` set to 90,000,000 is what ties the refusal to the
+carve; ADR-3513's amendment has the figures and their basis (issue #5247).
 
 The record caches now draw on the shared remainder like the catalog's
-decodes, but only for the bytes they hold: each admission reserves its
-charged bytes, without running the evictor, and a refused reservation makes
-the caches decline the entry rather than fail the resolve. The pressure
+decodes, but only for the bytes they hold: each admission and each stored
+derivation reserves its bytes before the caches' lock, without running the
+evictor, keeps only what it actually charged, and a refused reservation makes
+the caches decline the entry or skip the derivation rather than fail the
+resolve. The pressure
 evictor does not take record-cache bytes. The startup refusal no longer
 counts a derived `B`, and refuses an explicit `--catalog-record-cache-max-bytes`
 above the remainder.
