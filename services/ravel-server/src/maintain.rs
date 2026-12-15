@@ -4900,9 +4900,6 @@ async fn read_chain_record(
     is_head: bool,
     cache: &mut std::collections::HashMap<String, RewriteRecord>,
 ) -> Result<bool, MaintainError> {
-    if cache.contains_key(key) {
-        return Ok(true);
-    }
     let in_bucket = keys::parse_rewrite_record_key(key).is_ok_and(|parsed| {
         parsed.tenant_hash == bucket.tenant_hash
             && parsed.signal == bucket.signal
@@ -4915,6 +4912,11 @@ async fn read_chain_record(
              hour {}",
             bucket.shard, bucket.ingest_hour_bucket
         )));
+    }
+    // After the bucket check, so a key another bucket cached this pass is
+    // still refused here.
+    if cache.contains_key(key) {
+        return Ok(true);
     }
     let body = match store.get(key, ravel_object_store::GetRange::Full).await {
         Ok(got) => got.data,

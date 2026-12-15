@@ -2225,8 +2225,9 @@ the list. Each count is the records dropped along the bucket's chain of
 rewrites, summed over its generations; two live sibling rewrites of one
 bucket count once, as the larger of their chains. The count can read low
 when a superseded generation was already swept or the siblings read
-different inputs. A completion written by an older server lists no bucket. After the request lines it can print
-one legal-hold notice for the tenant and signal; see
+different inputs. A completion written by an older server lists no bucket.
+After the request lines it can print one legal-hold notice for the tenant
+and signal; see
 [Catalog objects under a hold](#catalog-objects-under-a-hold). After the run, resubmit every
 `COMPLETED` request with `ravel-cli erase submit` and those same matchers and
 window, so a new rewrite covers the L1 segments. If you have no record of a
