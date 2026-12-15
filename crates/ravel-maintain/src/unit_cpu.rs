@@ -17,37 +17,112 @@
 //!
 //! With [`crate::config::CompactorConfig::rlog_unit_cpu_idle_cores`] on as
 //! well, the budget has a second, idle tier, which has no permits of its
-//! own: it is bounded by the process. A [`ProcessCpu`] counts the permits
-//! held under every budget of the process, of either tier, and a step may
-//! start on the idle tier only while that count is below the usable cores.
+//! own: it is bounded by the process, on two counts (issue #5202). A
+//! [`ProcessCpu`] counts the permits held under every budget of the
+//! process, of either tier, and asks its [`CpuSource`] for the idle CPU it
+//! measured. It hands out an idle permit only while both allow one: the
+//! permits held are fewer than the usable cores, and the measured idle CPU
+//! is at least one core more than the idle permits already held, over every
+//! budget (`ProcessCpu::try_idle_slot`; the tests
+//! `no_idle_permit_while_the_cpu_source_reports_the_cores_busy` and
+//! `idle_permits_stop_at_the_measured_idle_capacity_not_at_the_usable_cores_less_the_share`).
+//! The measured figure first loses one core for each share step more
+//! running now than when its window began, since the figure counts a step
+//! that started inside the window for at most part of it. Share steps are
+//! counted from their first instruction on the thread they run on to their
+//! return, not from when their permit was handed out, so a permit waiting
+//! at the read gate or in the blocking pool's queue counts once its step
+//! starts, and steps that return and are replaced inside the window add
+//! nothing (`share_steps_started_since_the_window_began_count_against_the_measured_idle_cpu`,
+//! `share_steps_replaced_inside_the_window_take_no_core_off_the_measured_idle_cpu`,
+//! `a_share_permit_handed_out_before_the_window_counts_once_its_step_starts`).
+//! The source is asked on every request that finds no share permit of its
+//! unit free, not once per unit: the request polls for a free share permit
+//! first and asks the source only when there is none
+//! (`no_idle_permit_while_the_cpu_source_reports_the_cores_busy` counts the
+//! asks, `a_request_granted_a_share_permit_does_not_ask_the_cpu_source`).
+//!
 //! A step that asks while a share permit of its unit is free takes it and
 //! runs as above. One that finds none free takes an idle permit when the
-//! process's count allows one, and otherwise waits for a share permit of
-//! its unit or for the count to allow an idle permit, whichever comes
-//! first. A step holds one permit, of one tier. Under an idle permit it
-//! runs on the process's [`MaintainCpuPool`], whose threads set themselves
-//! to nice [`MAINTAIN_CPU_NICE`] on Linux, and a part encode or read-back
+//! process allows one, and otherwise waits for a share permit of its unit
+//! or for an idle permit, whichever comes first. Such a waiter asks again
+//! when any permit is given back and, since the measured idle CPU can grow
+//! with no permit given back, once per [`CPU_WINDOW`]
+//! (`a_waiting_step_takes_an_idle_permit_once_the_source_measures_one`).
+//! A step holds one permit, of one tier. Under an idle permit it runs on
+//! the process's [`MaintainCpuPool`], whose threads set themselves to nice
+//! [`MAINTAIN_CPU_NICE`] on Linux, and a part encode or read-back
 //! ([`UnitCpu::run_gated`]) runs there without the read gate.
 //!
+//! The process's source is `ProcSelfCpu` on Linux and `NoCpuSource`
+//! elsewhere, where the idle tier hands out no permit
+//! (`a_process_that_cannot_measure_its_cpu_hands_out_no_idle_permit`), and
+//! a unit built with the idle tier on gets its share alone, with no pool
+//! started (`a_process_that_cannot_measure_its_cpu_builds_no_idle_tier`).
+//! `ProcSelfCpu` measures the process, from `/proc/self/stat`, and not the
+//! node from `/proc/stat`: the usable cores it is compared against are the
+//! process's (`available_parallelism`, which follows the cgroup quota and
+//! the affinity mask), and nice 19 orders the pool's threads only against
+//! threads of the same cgroup, so a node figure would count load the pool
+//! does not yield to and cores the process cannot use. It leaves out the
+//! CPU the pool's own threads used (`/proc/self/task/<tid>/stat`), so a
+//! running idle step counts against the idle tier once, as its permit, and
+//! not twice. It measures over a [`CPU_WINDOW`] between two reads: a read
+//! more than two windows after the last one starts a new window and gives
+//! no figure (`a_read_more_than_two_windows_after_the_last_gives_no_idle_permit`),
+//! and until the first window ends there is none either.
+//!
+//! The idle tier is sized on physical cores, not logical CPUs: its capacity
+//! is the physical cores the CPUs of the process's affinity mask sit on
+//! (`sched_getaffinity`, and
+//! `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` for each),
+//! capped by the usable cores, so by the cgroup CPU quota floored to whole
+//! cores (at least 1); the measured
+//! idle CPU is that capacity less the measured load. A nice-19 step on the
+//! SMT sibling of a busy core takes that core's execution units from the
+//! thread beside it, which nice cannot arbitrate, so a sibling of a busy
+//! core is not idle capacity. The 8-vCPU, 4-core node of issue #5202 thus
+//! has no idle core while ingest uses 4 vCPU (the test
+//! `the_proc_source_measures_the_process_less_its_idle_tier_threads_on_physical_cores`
+//! pins the arithmetic, and
+//! `capacity_is_the_physical_cores_of_the_affinity_mask_capped_by_the_usable_cores`
+//! the capacity under a quota and under an affinity mask). With the mask or
+//! the topology unreadable the source sizes on the usable cores and logs
+//! that once.
+//!
 //! The share tier is not bounded by the process: a step takes a free share
-//! permit of its unit whatever the process's count is, as it does with the
-//! idle tier off. So share permits taken after idle permits were handed out
-//! can take the process's count above the usable cores, until those idle
-//! steps return; no idle permit is handed out while it is.
+//! permit of its unit whatever the process's count or the measured CPU is,
+//! as it does with the idle tier off. So share permits taken after idle
+//! permits were handed out can take the process's count above the usable
+//! cores, until those idle steps return; no idle permit is handed out while
+//! it is.
 //!
 //! Counters, on an injected [`MonotonicClock`]: per tier, the most permits
 //! held at once and the time steps ran, from a step's first instruction on
 //! the thread it runs on to its return or unwind; and the time callers
-//! waited for a permit of either tier. The wait for a thread of either pool
+//! waited for a permit of either tier. Beside each tier's wall time, the
+//! on-CPU time of the same steps, from the thread CPU clock of the thread
+//! each ran on (`CLOCK_THREAD_CPUTIME_ID`), read inside the wall interval.
+//! A step's on-CPU time is thus at most its wall time, up to the skew
+//! between the thread CPU clock and the process's monotonic clock, and the
+//! gap is the time it was runnable or blocked but off a CPU
+//! (`a_step_reports_its_on_cpu_time_beside_its_wall_time`). Off
+//! Linux the on-CPU figures are 0, and the first step logs that on-CPU time
+//! is unavailable (`thread_cpu_ns`). The wait for a thread of either pool
 //! and, for an encode, the wait at the read gate are in no figure.
 //!
 //! [`UnitCpu`] is what a route stage carries: a budget or none. With none,
 //! every call site runs its step where it ran before the budget existed.
 
 use std::any::Any;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
+use std::time::Duration;
 
 use ravel_cpu_gate::{InstantClock, MonotonicClock, ReadSite};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -174,6 +249,8 @@ impl MaintainCpuPool {
             tracing::warn!(%error, "a maintenance CPU pool thread could not lower its priority");
             return;
         }
+        #[cfg(target_os = "linux")]
+        let _counted = LowPriorityThread::register(LowPriorityThreads::process());
         loop {
             let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
             match job {
@@ -214,6 +291,548 @@ impl MaintainCpuPool {
             Ok(Err(payload)) => Err(PoolJobError::Panic(payload)),
             Err(_) => Err(PoolJobError::Gone),
         }
+    }
+}
+
+/// The calling thread's CPU time in nanoseconds, from its CPU clock
+/// (`CLOCK_THREAD_CPUTIME_ID`). Only differences between two reads on one
+/// thread mean anything.
+#[cfg(target_os = "linux")]
+fn thread_cpu_ns() -> Option<u64> {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u64::try_from(ts.tv_nsec).ok()?;
+    Some(secs.saturating_mul(1_000_000_000).saturating_add(nanos))
+}
+
+/// No thread CPU clock is read off Linux: `None`, and the first call logs
+/// that the on-CPU figures are 0.
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu_ns() -> Option<u64> {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::warn!(
+            "on-CPU time is unavailable on this target; compaction units report \
+             cpu_busy_oncpu_ns and cpu_idle_busy_oncpu_ns as 0"
+        );
+    });
+    None
+}
+
+/// How long a [`ProcSelfCpu`] measures over, and how often a step waiting
+/// for an idle permit asks its process's source again.
+pub(crate) const CPU_WINDOW: Duration = Duration::from_millis(250);
+
+/// What a [`CpuSource`] measured over its most recent window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CpuMeasure {
+    /// The idle CPU, in thousandths of a core.
+    pub(crate) idle_millicores: u64,
+    /// The share steps running when the window began, read by the source
+    /// as it took the sample that began it. A share step that started since
+    /// ran for at most part of the window, so the figure undercounts it.
+    pub(crate) share_steps_at_start: u64,
+}
+
+/// Where a [`ProcessCpu`] learns how much CPU is idle (issue #5202).
+pub(crate) trait CpuSource: Send + Sync {
+    /// The idle CPU measured over the source's most recent window on a
+    /// process of `usable_cores` usable cores, leaving out the CPU the idle
+    /// tier's own threads used. `share_steps` counts the share steps of the
+    /// process running now; the source reads it with each sample it takes.
+    /// `None` when the source has no measurement, which the idle tier reads
+    /// as no idle CPU.
+    fn measure(&self, usable_cores: usize, share_steps: &AtomicU64) -> Option<CpuMeasure>;
+
+    /// Whether the source can ever give a measurement. A process whose
+    /// source cannot builds no idle tier.
+    fn can_measure(&self) -> bool {
+        true
+    }
+}
+
+/// The threads of the process that run at nice [`MAINTAIN_CPU_NICE`], by
+/// thread id: the [`MaintainCpuPool`] threads, which register themselves
+/// once their priority is lowered and leave when they exit.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub(crate) struct LowPriorityThreads {
+    tids: Mutex<Vec<i32>>,
+}
+
+#[cfg(target_os = "linux")]
+static LOW_PRIORITY_THREADS: OnceLock<Arc<LowPriorityThreads>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+impl LowPriorityThreads {
+    /// The process's.
+    pub(crate) fn process() -> Arc<Self> {
+        Arc::clone(LOW_PRIORITY_THREADS.get_or_init(Arc::default))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<i32>> {
+        self.tids.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, tid: i32) {
+        self.lock().push(tid);
+    }
+
+    fn remove(&self, tid: i32) {
+        self.lock().retain(|t| *t != tid);
+    }
+
+    fn tids(&self) -> Vec<i32> {
+        self.lock().clone()
+    }
+}
+
+/// The calling thread, counted in a [`LowPriorityThreads`] until dropped.
+#[cfg(target_os = "linux")]
+struct LowPriorityThread {
+    threads: Arc<LowPriorityThreads>,
+    tid: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl LowPriorityThread {
+    fn register(threads: Arc<LowPriorityThreads>) -> Self {
+        let tid = rustix::thread::gettid().as_raw_nonzero().get();
+        threads.add(tid);
+        LowPriorityThread { threads, tid }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LowPriorityThread {
+    fn drop(&mut self) {
+        self.threads.remove(self.tid);
+    }
+}
+
+/// The source of a process with no way to measure its CPU: it reports no
+/// measurement, so the idle tier hands out no permit, and the first ask
+/// logs that. A process built on it builds no idle tier
+/// ([`CpuSource::can_measure`]), so normally nothing asks.
+#[cfg(any(test, not(target_os = "linux")))]
+#[derive(Debug, Default)]
+pub(crate) struct NoCpuSource {
+    logged: AtomicBool,
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+impl CpuSource for NoCpuSource {
+    fn measure(&self, _usable_cores: usize, _share_steps: &AtomicU64) -> Option<CpuMeasure> {
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "the process's CPU cannot be measured on this target; the unit CPU budget's \
+                 idle tier hands out no permit"
+            );
+        }
+        None
+    }
+
+    fn can_measure(&self) -> bool {
+        false
+    }
+}
+
+/// The CPUs of a kernel CPU list such as `0-3,8-11`, in order.
+#[cfg(target_os = "linux")]
+fn parse_cpu_list(text: &str) -> Result<Vec<u32>, String> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let parse = |n: &str| {
+            n.parse::<u32>()
+                .map_err(|e| format!("CPU list {text:?}: {e}"))
+        };
+        let (first, last) = (parse(first)?, parse(last)?);
+        if last < first {
+            return Err(format!("CPU list {text:?}: range {part} runs backwards"));
+        }
+        cpus.extend(first..=last);
+    }
+    if cpus.is_empty() {
+        return Err(format!("CPU list {text:?} is empty"));
+    }
+    Ok(cpus)
+}
+
+/// The physical cores the CPUs `cpus` sit on, under `cpu_root`
+/// (`/sys/devices/system/cpu` on a host): one per distinct
+/// `thread_siblings_list` among them.
+#[cfg(target_os = "linux")]
+fn owned_cores(cpu_root: &Path, cpus: &[u32]) -> Result<u64, String> {
+    if cpus.is_empty() {
+        return Err("the affinity mask holds no CPU".to_string());
+    }
+    let mut cores = BTreeSet::new();
+    for cpu in cpus {
+        let siblings = cpu_root
+            .join(format!("cpu{cpu}"))
+            .join("topology")
+            .join("thread_siblings_list");
+        let text = std::fs::read_to_string(&siblings)
+            .map_err(|e| format!("{}: {e}", siblings.display()))?;
+        cores.insert(parse_cpu_list(&text)?);
+    }
+    Ok(cores.len() as u64)
+}
+
+/// The CPUs in the calling thread's affinity mask, which the threads it
+/// starts inherit.
+#[cfg(target_os = "linux")]
+fn affinity_cpus() -> Result<Vec<u32>, String> {
+    let set =
+        rustix::thread::sched_getaffinity(None).map_err(|e| format!("sched_getaffinity: {e}"))?;
+    Ok((0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|cpu| set.is_set(*cpu))
+        .filter_map(|cpu| u32::try_from(cpu).ok())
+        .collect())
+}
+
+/// The user and system CPU time, in clock ticks, of a `/proc` `stat` file's
+/// text: its 14th and 15th fields, counted after the parenthesised command
+/// name, which may itself hold spaces and parentheses.
+#[cfg(target_os = "linux")]
+fn parse_stat_ticks(text: &str) -> Result<u64, String> {
+    let (_, after) = text
+        .rsplit_once(')')
+        .ok_or_else(|| "stat has no command name".to_string())?;
+    // The first field after the name is the 3rd, the state.
+    let mut fields = after.split_whitespace().skip(14 - 3);
+    let mut tick = |name: &str| {
+        fields
+            .next()
+            .ok_or_else(|| format!("stat has no {name} field"))?
+            .parse::<u64>()
+            .map_err(|e| format!("stat {name}: {e}"))
+    };
+    let user = tick("utime")?;
+    let system = tick("stime")?;
+    Ok(user.saturating_add(system))
+}
+
+#[cfg(target_os = "linux")]
+fn read_stat_ticks(path: &Path) -> Result<u64, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_stat_ticks(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One read of the process's CPU and its low-priority threads'.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct CpuSample {
+    at_ns: u64,
+    /// The share steps running as the sample was taken.
+    share_steps: u64,
+    process_ticks: u64,
+    /// Each low-priority thread's ticks, by thread id.
+    threads: Vec<(i32, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+struct ProcSelfState {
+    last: Option<CpuSample>,
+    /// The share steps running when the window that ended at `last` began,
+    /// and the load over it in thousandths of a core.
+    load: Option<(u64, u64)>,
+}
+
+/// The Linux [`CpuSource`]: the process's CPU from `<proc_self>/stat`, less
+/// its low-priority threads' from `<proc_self>/task/<tid>/stat`, over the
+/// window between two reads on `clock` at least `window_ns` and at most
+/// twice that apart. A read within the window returns the last window's
+/// figure. A read more than two windows after the last one starts a new
+/// window and gives no measurement, so no figure averages a long stretch
+/// with no ask. A read that fails gives no measurement, and the first
+/// failure is logged: a measurement needs two successful reads a window
+/// apart. Each read also records the share steps running then, and a
+/// measurement carries the count recorded when its window began.
+///
+/// The capacity the load is taken from is the physical cores the
+/// affinity mask's CPUs sit on (`thread_siblings_list` under `cpu_root`),
+/// capped by the usable cores; with the mask or the topology unreadable it
+/// is the usable cores.
+#[cfg(target_os = "linux")]
+pub(crate) struct ProcSelfCpu {
+    proc_self: PathBuf,
+    /// The physical cores the affinity mask's CPUs sit on.
+    owned_cores: Option<u64>,
+    ticks_per_second: u64,
+    threads: Arc<LowPriorityThreads>,
+    clock: Arc<dyn MonotonicClock>,
+    window_ns: u64,
+    state: Mutex<ProcSelfState>,
+    warned: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for ProcSelfCpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcSelfCpu")
+            .field("proc_self", &self.proc_self)
+            .field("owned_cores", &self.owned_cores)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ProcSelfCpu {
+    /// A source over `proc_self`, sized on the physical cores that the
+    /// `affinity` CPUs sit on under `cpu_root`, which takes its first read
+    /// now, with `share_steps` running, so it has a measurement one window
+    /// later.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        proc_self: PathBuf,
+        cpu_root: &Path,
+        affinity: Result<Vec<u32>, String>,
+        ticks_per_second: u64,
+        threads: Arc<LowPriorityThreads>,
+        clock: Arc<dyn MonotonicClock>,
+        window: Duration,
+        share_steps: &AtomicU64,
+    ) -> Self {
+        let owned_cores = match affinity.and_then(|cpus| owned_cores(cpu_root, &cpus)) {
+            Ok(cores) => Some(cores),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not read the CPUs this process owns; the unit CPU budget's idle tier \
+                     is sized on the usable cores"
+                );
+                None
+            }
+        };
+        let source = ProcSelfCpu {
+            proc_self,
+            owned_cores,
+            ticks_per_second: ticks_per_second.max(1),
+            threads,
+            clock,
+            window_ns: u64::try_from(window.as_nanos()).unwrap_or(u64::MAX),
+            state: Mutex::new(ProcSelfState::default()),
+            warned: AtomicBool::new(false),
+        };
+        let first = source.read(source.clock.now_nanos(), share_steps);
+        source.lock().last = first;
+        source
+    }
+
+    /// The process's own, on `clock`, with `share_steps` running.
+    fn host(clock: Arc<dyn MonotonicClock>, share_steps: &AtomicU64) -> Self {
+        ProcSelfCpu::new(
+            PathBuf::from("/proc/self"),
+            Path::new("/sys/devices/system/cpu"),
+            affinity_cpus(),
+            rustix::param::clock_ticks_per_second(),
+            LowPriorityThreads::process(),
+            clock,
+            CPU_WINDOW,
+            share_steps,
+        )
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ProcSelfState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn read(&self, at_ns: u64, share_steps: &AtomicU64) -> Option<CpuSample> {
+        let share_steps = share_steps.load(Ordering::SeqCst);
+        let sampled = read_stat_ticks(&self.proc_self.join("stat")).map(|process_ticks| {
+            let threads = self
+                .threads
+                .tids()
+                .into_iter()
+                .filter_map(|tid| {
+                    let stat = self
+                        .proc_self
+                        .join("task")
+                        .join(tid.to_string())
+                        .join("stat");
+                    // A thread that exited since it was listed is left out.
+                    read_stat_ticks(&stat).ok().map(|ticks| (tid, ticks))
+                })
+                .collect();
+            CpuSample {
+                at_ns,
+                share_steps,
+                process_ticks,
+                threads,
+            }
+        });
+        match sampled {
+            Ok(sample) => Some(sample),
+            Err(error) => {
+                if !self.warned.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        %error,
+                        "could not read the process's CPU; the unit CPU budget's idle tier hands \
+                         out no permit until two reads a window apart succeed"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// The thousandths of a core the process used between `before` and
+    /// `after`, less what its low-priority threads seen in both used.
+    fn load_millicores(&self, before: &CpuSample, after: &CpuSample) -> Option<u64> {
+        let elapsed_ns = after.at_ns.checked_sub(before.at_ns).filter(|e| *e > 0)?;
+        let low: u64 = after
+            .threads
+            .iter()
+            .filter_map(|(tid, ticks)| {
+                let (_, was) = before.threads.iter().find(|(t, _)| t == tid)?;
+                Some(ticks.saturating_sub(*was))
+            })
+            .sum();
+        let ticks = after
+            .process_ticks
+            .saturating_sub(before.process_ticks)
+            .saturating_sub(low);
+        // ticks / ticks_per_second seconds of CPU over elapsed_ns, in
+        // thousandths of a core.
+        let millicores = u128::from(ticks) * 1_000_000_000_000
+            / (u128::from(self.ticks_per_second) * u128::from(elapsed_ns));
+        Some(u64::try_from(millicores).unwrap_or(u64::MAX))
+    }
+
+    /// The process's capacity, in thousandths of a core: the physical cores
+    /// its affinity mask's CPUs sit on, capped by `usable_cores`. The usable
+    /// cores are `available_parallelism`, the lower of the mask's CPUs and
+    /// the cgroup CPU quota floored to whole cores (at least 1), so the cap
+    /// is the quota: a process
+    /// owning whole SMT cores counts each once, and one whose quota is below
+    /// its physical cores counts the quota, not half of it.
+    fn capacity_millicores(&self, usable_cores: usize) -> u64 {
+        let usable = usable_cores as u64;
+        self.owned_cores
+            .map_or(usable, |owned| owned.min(usable))
+            .saturating_mul(1000)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CpuSource for ProcSelfCpu {
+    fn measure(&self, usable_cores: usize, share_steps: &AtomicU64) -> Option<CpuMeasure> {
+        let now = self.clock.now_nanos();
+        let mut state = self.lock();
+        let elapsed = state
+            .last
+            .as_ref()
+            .map(|last| now.saturating_sub(last.at_ns));
+        if elapsed.is_none_or(|elapsed| elapsed >= self.window_ns) {
+            let stale = elapsed.is_some_and(|elapsed| elapsed > self.window_ns.saturating_mul(2));
+            let next = self.read(now, share_steps);
+            state.load = match (&state.last, &next) {
+                (Some(before), Some(after)) if !stale => self
+                    .load_millicores(before, after)
+                    .map(|load| (before.share_steps, load)),
+                _ => None,
+            };
+            state.last = next;
+        }
+        let (share_steps_at_start, load) = state.load?;
+        Some(CpuMeasure {
+            idle_millicores: self.capacity_millicores(usable_cores).saturating_sub(load),
+            share_steps_at_start,
+        })
+    }
+}
+
+/// This host's [`ProcSelfCpu`], built on the first measurement, so a
+/// process whose idle tier is off reads no `/proc` or `/sys` file. The
+/// first measurement starts the first window and has no figure.
+#[cfg(target_os = "linux")]
+struct HostCpu {
+    clock: Arc<dyn MonotonicClock>,
+    source: OnceLock<ProcSelfCpu>,
+}
+
+#[cfg(target_os = "linux")]
+impl CpuSource for HostCpu {
+    fn measure(&self, usable_cores: usize, share_steps: &AtomicU64) -> Option<CpuMeasure> {
+        self.source
+            .get_or_init(|| ProcSelfCpu::host(Arc::clone(&self.clock), share_steps))
+            .measure(usable_cores, share_steps)
+    }
+}
+
+/// The source of this host's process: [`ProcSelfCpu`] on Linux,
+/// [`NoCpuSource`] elsewhere.
+fn host_cpu_source() -> Arc<dyn CpuSource> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(HostCpu {
+            clock: Arc::new(InstantClock::new()),
+            source: OnceLock::new(),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(NoCpuSource::default())
+    }
+}
+
+/// A source a test sets, which counts how often it was asked to measure.
+/// Until a test begins a window, each measurement's window began with the
+/// share steps running as it is asked, so none counts as started since.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FakeCpuSource {
+    /// [`u64::MAX`] for no measurement.
+    idle_millicores: AtomicU64,
+    /// The share steps running when the window began; [`u64::MAX`] for a
+    /// window that begins at each ask.
+    share_steps_at_start: AtomicU64,
+    asked: AtomicU64,
+}
+
+#[cfg(test)]
+impl FakeCpuSource {
+    /// One reporting `idle_millicores`.
+    pub(crate) fn reporting(idle_millicores: u64) -> Arc<Self> {
+        Arc::new(FakeCpuSource {
+            idle_millicores: AtomicU64::new(idle_millicores),
+            share_steps_at_start: AtomicU64::new(u64::MAX),
+            asked: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn set(&self, idle_millicores: u64) {
+        self.idle_millicores
+            .store(idle_millicores, Ordering::SeqCst);
+    }
+
+    /// Its window begins now, with `process`'s share steps running now.
+    pub(crate) fn begin_window(&self, process: &ProcessCpu) {
+        self.share_steps_at_start
+            .store(process.share_steps.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl CpuSource for FakeCpuSource {
+    fn measure(&self, _usable_cores: usize, share_steps: &AtomicU64) -> Option<CpuMeasure> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let idle = self.idle_millicores.load(Ordering::SeqCst);
+        let at_start = match self.share_steps_at_start.load(Ordering::SeqCst) {
+            u64::MAX => share_steps.load(Ordering::SeqCst),
+            at_start => at_start,
+        };
+        (idle != u64::MAX).then_some(CpuMeasure {
+            idle_millicores: idle,
+            share_steps_at_start: at_start,
+        })
     }
 }
 
@@ -300,9 +919,11 @@ struct Counters {
     peak_running: AtomicU64,
     wait_ns: AtomicU64,
     busy_ns: AtomicU64,
+    busy_oncpu_ns: AtomicU64,
     idle_running: AtomicU64,
     idle_peak_running: AtomicU64,
     idle_busy_ns: AtomicU64,
+    idle_busy_oncpu_ns: AtomicU64,
     #[cfg(test)]
     granted: AtomicU64,
     /// Encodes and read-backs that ran under an idle permit, so without the
@@ -323,6 +944,13 @@ impl Counters {
         match tier {
             Tier::Share => &self.busy_ns,
             Tier::Idle => &self.idle_busy_ns,
+        }
+    }
+
+    fn busy_oncpu_ns(&self, tier: Tier) -> &AtomicU64 {
+        match tier {
+            Tier::Share => &self.busy_oncpu_ns,
+            Tier::Idle => &self.idle_busy_oncpu_ns,
         }
     }
 }
@@ -360,17 +988,40 @@ impl ProcessState {
     }
 }
 
-/// The permits held under every unit's budget in one process, which is what
-/// bounds the idle tier (issue #3853): [`Self::idle_slot`] hands out an idle
-/// permit only while the share permits held and the idle permits held, over
-/// every budget built on this, are fewer than the asking unit's usable
-/// cores. It does not bound the share tier.
-#[derive(Default)]
+/// The permits held under every unit's budget in one process and the CPU
+/// it measures, which is what bounds the idle tier (issues #3853, #5202):
+/// [`Self::idle_slot`] hands out an idle permit only while the share
+/// permits held and the idle permits held, over every budget built on
+/// this, are fewer than the asking unit's usable cores, and its source
+/// measures at least one idle core more than the idle permits held, once a
+/// core is taken off the figure for each share step more running now than
+/// when the measured window began. It does not bound the share tier.
 pub(crate) struct ProcessCpu {
     state: Mutex<ProcessState>,
+    /// Share steps running over every budget built on this, each from its
+    /// first instruction on the thread it runs on to its return or unwind
+    /// ([`UnitCpuBusy`]), not from when its permit was handed out.
+    share_steps: AtomicU64,
     /// Wakes the callers waiting in [`Self::idle_slot`] when a permit of
     /// either tier is given back.
     freed: Notify,
+    /// The measured idle CPU; `None` only for the counts-only process the
+    /// tests that predate the source build ([`Default`]).
+    source: Option<Arc<dyn CpuSource>>,
+}
+
+/// A process that bounds the idle tier on its permit count alone, as before
+/// issue #5202, for the tests written against that count.
+#[cfg(test)]
+impl Default for ProcessCpu {
+    fn default() -> Self {
+        ProcessCpu {
+            state: Mutex::default(),
+            share_steps: AtomicU64::new(0),
+            freed: Notify::new(),
+            source: None,
+        }
+    }
 }
 
 static PROCESS_CPU: OnceLock<Arc<ProcessCpu>> = OnceLock::new();
@@ -419,7 +1070,25 @@ impl ProcessCpu {
         if let Some(own) = PROCESS_CPU_OVERRIDE.with(|o| o.borrow().clone()) {
             return own;
         }
-        Arc::clone(PROCESS_CPU.get_or_init(Arc::default))
+        Arc::clone(PROCESS_CPU.get_or_init(|| Arc::new(ProcessCpu::with_source(host_cpu_source()))))
+    }
+
+    /// One whose idle tier is also bounded by what `source` measures.
+    pub(crate) fn with_source(source: Arc<dyn CpuSource>) -> Self {
+        ProcessCpu {
+            state: Mutex::default(),
+            share_steps: AtomicU64::new(0),
+            freed: Notify::new(),
+            source: Some(source),
+        }
+    }
+
+    /// [`Self::scoped`], measuring with `source`.
+    #[cfg(test)]
+    pub(crate) fn scoped_with_source(source: Arc<dyn CpuSource>) -> (Arc<Self>, ProcessCpuScope) {
+        let own = Arc::new(ProcessCpu::with_source(source));
+        PROCESS_CPU_OVERRIDE.with(|o| *o.borrow_mut() = Some(Arc::clone(&own)));
+        (own, ProcessCpuScope(()))
     }
 
     /// A fresh one that [`Self::process`] returns on this thread until the
@@ -442,13 +1111,53 @@ impl ProcessCpu {
         state.shares.push((cores, Arc::downgrade(semaphore)));
     }
 
+    /// Whether an idle permit can ever be handed out: not when the source
+    /// can never measure ([`CpuSource::can_measure`]).
+    fn can_grant_idle(&self) -> bool {
+        self.source.as_ref().is_none_or(|s| s.can_measure())
+    }
+
+    /// Share steps running now.
+    #[cfg(test)]
+    pub(crate) fn share_steps_running(&self) -> u64 {
+        self.share_steps.load(Ordering::SeqCst)
+    }
+
     /// An idle permit, when fewer than `usable_cores` permits of either
-    /// tier are held.
+    /// tier are held and the source, asked now, measures at least one idle
+    /// core more than the idle permits held. The measured figure first
+    /// loses a core for each share step more running now than when its
+    /// window began: the net growth, since a step that started inside the
+    /// window ran for at most part of it, and one that started and returned
+    /// inside it, or started before it, is in the figure. A share permit
+    /// handed out but whose step has not started (at the read gate, or in
+    /// the blocking pool's queue) counts once the step starts. An idle step
+    /// needs no such correction, as the figure leaves the idle tier's
+    /// threads out and every idle permit held is counted in full.
     fn try_idle_slot(self: &Arc<Self>, usable_cores: usize) -> Option<IdleSlot> {
+        // Asked before the lock is taken: a source may read files.
+        let measured = self
+            .source
+            .as_ref()
+            .map(|source| source.measure(usable_cores, &self.share_steps));
         let mut state = self.lock();
         let running = state.share_running() + state.idle_running;
         if running >= usable_cores {
             return None;
+        }
+        if let Some(measured) = measured {
+            let measured = measured?;
+            let grown = self
+                .share_steps
+                .load(Ordering::SeqCst)
+                .saturating_sub(measured.share_steps_at_start);
+            let idle = measured
+                .idle_millicores
+                .saturating_sub(grown.saturating_mul(1000));
+            let wanted = (state.idle_running as u64 + 1).saturating_mul(1000);
+            if idle < wanted {
+                return None;
+            }
         }
         state.idle_running += 1;
         #[cfg(test)]
@@ -462,9 +1171,9 @@ impl ProcessCpu {
         })
     }
 
-    /// Wait for an idle permit: until fewer than `usable_cores` permits of
-    /// either tier are held. A waiter dropped before it holds one takes
-    /// none.
+    /// Wait for an idle permit ([`Self::try_idle_slot`]), asking again
+    /// when a permit is given back and, with a source, once per
+    /// [`CPU_WINDOW`]. A waiter dropped before it holds one takes none.
     async fn idle_slot(self: &Arc<Self>, usable_cores: usize) -> IdleSlot {
         loop {
             let freed = self.freed.notified();
@@ -475,7 +1184,15 @@ impl ProcessCpu {
             if let Some(slot) = self.try_idle_slot(usable_cores) {
                 return slot;
             }
-            freed.await;
+            if self.source.is_some() {
+                // The measured idle CPU can grow with no permit given back.
+                tokio::select! {
+                    () = freed.as_mut() => {}
+                    () = tokio::time::sleep(CPU_WINDOW) => {}
+                }
+            } else {
+                freed.await;
+            }
         }
     }
 
@@ -560,14 +1277,28 @@ pub(crate) struct UnitCpuSnapshot {
 /// A budget's idle tier at one instant, all zero with no idle tier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UnitCpuIdleSnapshot {
-    /// The most idle permits the budget's steps could hold at once: the
-    /// usable cores less the share. Every budget of the process draws on
-    /// the same bound ([`ProcessCpu`]), so it is not reserved for this one.
+    /// An upper bound on the idle permits the budget's steps could hold at
+    /// once: the usable cores less the share. The measured idle capacity,
+    /// at most the owned physical cores, caps the tier below it, and every
+    /// budget of the process draws on the same bound ([`ProcessCpu`]), so it
+    /// is not reserved for this one.
     pub(crate) cores: usize,
     /// The most idle permits this budget's steps held at once.
     pub(crate) peak_running: u64,
     /// Nanoseconds steps ran under an idle permit, summed over the steps.
     pub(crate) busy_ns: u64,
+}
+
+/// The on-CPU time of a budget's steps at one instant, per tier: the time
+/// the threads they ran on spent on a CPU over the same intervals as
+/// [`UnitCpuSnapshot::busy_ns`] and [`UnitCpuIdleSnapshot::busy_ns`]. All
+/// zero with no budget, and off Linux.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnitCpuOnCpuSnapshot {
+    /// Nanoseconds on a CPU of steps under a share permit.
+    pub(crate) busy_ns: u64,
+    /// Nanoseconds on a CPU of steps under an idle permit.
+    pub(crate) idle_busy_ns: u64,
 }
 
 /// What a caller of [`UnitCpuBudget::permit`] was handed.
@@ -599,8 +1330,9 @@ impl UnitCpuBudget {
     }
 
     /// [`Self::new`], with an idle tier whose steps run on `pool` and start
-    /// only while `process` counts fewer than `usable_cores` permits held.
-    /// No idle tier when `usable_cores` is not above the share.
+    /// only while `process` allows an idle permit on `usable_cores`
+    /// ([`ProcessCpu::try_idle_slot`]). No idle tier when `usable_cores` is
+    /// not above the share.
     pub(crate) fn with_idle(
         cores: usize,
         usable_cores: usize,
@@ -627,8 +1359,8 @@ impl UnitCpuBudget {
     }
 
     /// Wait for a permit: a share permit when one is free, else an idle
-    /// permit when the budget has an idle tier and the process's count
-    /// allows one, else whichever of the two comes first. A waiter dropped
+    /// permit when the budget has an idle tier and the process allows one,
+    /// else whichever of the two comes first. A waiter dropped
     /// before it holds one takes none.
     pub(crate) async fn permit(&self) -> Result<UnitCpuPermit, UnitCpuError> {
         let wait_started = self.clock.now_nanos();
@@ -683,7 +1415,7 @@ impl UnitCpuBudget {
     /// time to the returned guard's drop is added to the share's busy
     /// figure.
     pub(crate) fn busy(&self) -> UnitCpuBusy {
-        UnitCpuBusy::start(&self.counters, &self.clock, Tier::Share)
+        UnitCpuBusy::start(&self.counters, &self.clock, &self.process, Tier::Share)
     }
 
     /// The idle tier's figures, read once; all zero with no idle tier.
@@ -692,6 +1424,14 @@ impl UnitCpuBudget {
             cores: self.idle_cores(),
             peak_running: self.counters.idle_peak_running.load(Ordering::Acquire),
             busy_ns: self.counters.idle_busy_ns.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Both tiers' on-CPU figures, read once.
+    pub(crate) fn oncpu_snapshot(&self) -> UnitCpuOnCpuSnapshot {
+        UnitCpuOnCpuSnapshot {
+            busy_ns: self.counters.busy_oncpu_ns.load(Ordering::Relaxed),
+            idle_busy_ns: self.counters.idle_busy_oncpu_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -789,7 +1529,12 @@ impl UnitCpuPermit {
             // Declared before the timer, so the step's time is recorded
             // before the permit is given back.
             let permit = self;
-            let _busy = UnitCpuBusy::start(&permit.counters, &permit.clock, permit.tier());
+            let _busy = UnitCpuBusy::start(
+                &permit.counters,
+                &permit.clock,
+                &permit.process,
+                permit.tier(),
+            );
             step()
         };
         match pool {
@@ -834,31 +1579,61 @@ impl Drop for UnitCpuPermit {
     }
 }
 
-/// Times one step from its construction to its drop, unwinds included.
+/// Times one step from its construction to its drop, unwinds included, in
+/// wall time and in the on-CPU time of the thread it is built and dropped
+/// on. The thread CPU clock is read inside the wall interval. A share
+/// step is counted as running on its process over the same interval
+/// ([`ProcessCpu::try_idle_slot`]).
 pub(crate) struct UnitCpuBusy {
     counters: Arc<Counters>,
     clock: Arc<dyn MonotonicClock>,
+    /// The process a share step is counted running on; `None` for an idle
+    /// step.
+    share_on: Option<Arc<ProcessCpu>>,
     tier: Tier,
     started_at: u64,
+    started_oncpu: Option<u64>,
 }
 
 impl UnitCpuBusy {
-    fn start(counters: &Arc<Counters>, clock: &Arc<dyn MonotonicClock>, tier: Tier) -> Self {
+    fn start(
+        counters: &Arc<Counters>,
+        clock: &Arc<dyn MonotonicClock>,
+        process: &Arc<ProcessCpu>,
+        tier: Tier,
+    ) -> Self {
+        let share_on = (tier == Tier::Share).then(|| {
+            process.share_steps.fetch_add(1, Ordering::SeqCst);
+            Arc::clone(process)
+        });
+        let started_at = clock.now_nanos();
         UnitCpuBusy {
             counters: Arc::clone(counters),
             clock: Arc::clone(clock),
+            share_on,
             tier,
-            started_at: clock.now_nanos(),
+            started_at,
+            started_oncpu: thread_cpu_ns(),
         }
     }
 }
 
 impl Drop for UnitCpuBusy {
     fn drop(&mut self) {
+        let oncpu = self
+            .started_oncpu
+            .zip(thread_cpu_ns())
+            .map_or(0, |(started, now)| now.saturating_sub(started));
         let ran = self.clock.now_nanos().saturating_sub(self.started_at);
         self.counters
             .busy_ns(self.tier)
             .fetch_add(ran, Ordering::Relaxed);
+        self.counters
+            .busy_oncpu_ns(self.tier)
+            .fetch_add(oncpu, Ordering::Relaxed);
+        if let Some(process) = self.share_on.take() {
+            process.share_steps.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -888,14 +1663,16 @@ impl UnitCpu {
     }
 
     /// [`Self::for_unit`], with an idle tier bounded by the process's
-    /// [`ProcessCpu`] at `usable_cores`, whose steps run on the process's
-    /// [`MaintainCpuPool`]. The first unit to get here starts that pool
-    /// with `usable_cores` threads. No idle tier when `cores` is every
-    /// usable core, or when the pool could not start.
+    /// [`ProcessCpu`] at `usable_cores` and by the idle CPU its source
+    /// measures, whose steps run on the process's [`MaintainCpuPool`]. The
+    /// first unit to get here starts that pool with `usable_cores` threads.
+    /// No idle tier, and no pool started, when `cores` is every usable core
+    /// or the process's source can never measure (off Linux); no idle tier
+    /// when the pool could not start.
     pub(crate) fn for_unit_with_idle(cores: usize, usable_cores: usize) -> Self {
         let clock = Arc::new(InstantClock::new());
         let process = ProcessCpu::process();
-        let pool = if usable_cores > cores.max(1) {
+        let pool = if usable_cores > cores.max(1) && process.can_grant_idle() {
             MaintainCpuPool::process(usable_cores)
         } else {
             None
@@ -928,6 +1705,13 @@ impl UnitCpu {
         self.budget
             .as_ref()
             .map_or_else(UnitCpuIdleSnapshot::default, |b| b.idle_snapshot())
+    }
+
+    /// The budget's on-CPU figures, all zero with no budget.
+    pub(crate) fn oncpu_snapshot(&self) -> UnitCpuOnCpuSnapshot {
+        self.budget
+            .as_ref()
+            .map_or_else(UnitCpuOnCpuSnapshot::default, |b| b.oncpu_snapshot())
     }
 
     /// Wait for a permit of the budget, for a step the caller runs under it
@@ -2202,5 +2986,834 @@ mod tests {
         assert_eq!(pool.threads(), 1);
         let name = pool.run_joined(thread_name).await.expect("job");
         assert_eq!(name, "ravel-maint-cpu-0");
+    }
+
+    /// The process's source as the trait object a [`ProcessCpu`] holds.
+    fn as_source(source: &Arc<FakeCpuSource>) -> Arc<dyn CpuSource> {
+        Arc::clone(source) as Arc<dyn CpuSource>
+    }
+
+    /// Issue #5202. A unit of 2 share permits on 8 usable cores, built by
+    /// the constructor the scatter route calls with both flags on, on a
+    /// process whose source reports the cores busy. With both share permits
+    /// held, 2 of the 8 usable cores' permits are, so the count alone would
+    /// hand out an idle permit; the source refuses it, and refuses it at
+    /// 999 thousandths of an idle core. Once the source reports one idle
+    /// core, the next request of the same unit gets an idle permit. Each
+    /// request made with no share permit of the unit free asks the source
+    /// once.
+    #[tokio::test]
+    async fn no_idle_permit_while_the_cpu_source_reports_the_cores_busy() {
+        let source = FakeCpuSource::reporting(0);
+        let (process, _own_process) = ProcessCpu::scoped_with_source(as_source(&source));
+        let cpu = UnitCpu::for_unit_with_idle(2, 8);
+        assert_eq!(cpu.idle_snapshot().cores, 6);
+        let budget = Arc::clone(cpu.budget().expect("budget"));
+        let mut share = Vec::new();
+        for _ in 0..2 {
+            let permit = cpu.permit().await.expect("permit").expect("budget");
+            assert!(!permit.is_idle());
+            share.push(permit);
+        }
+        assert_eq!(held(&budget), (2, 0, 0, 6), "the count allows 6 more");
+
+        for busy in [0, 999] {
+            source.set(busy);
+            let asked = source.asked();
+            let waiter = cpu.permit();
+            tokio::pin!(waiter);
+            assert!(
+                futures::poll!(waiter.as_mut()).is_pending(),
+                "an idle permit with {busy} thousandths of a core measured idle"
+            );
+            assert_eq!(source.asked(), asked + 1, "the request asked the source");
+            assert_eq!(held(&budget), (2, 0, 0, 6));
+        }
+
+        source.set(1000);
+        let asked = source.asked();
+        let request = cpu.permit();
+        tokio::pin!(request);
+        let std::task::Poll::Ready(idle) = futures::poll!(request.as_mut()) else {
+            panic!("no permit with one core measured idle");
+        };
+        let idle = idle.expect("permit").expect("budget");
+        assert!(
+            idle.is_idle(),
+            "one core measured idle gives an idle permit"
+        );
+        assert_eq!(source.asked(), asked + 1);
+        assert_eq!(held(&budget), (2, 0, 1, 5));
+        assert_eq!(process.snapshot().idle_peak_running, 1);
+    }
+
+    /// Issue #5202. A unit of 2 share permits on 8 usable cores reports 6
+    /// idle cores, the most the count would allow, but with the source
+    /// measuring 2.5 idle cores it gets 2 idle permits and the third
+    /// request waits, though the count would allow 4 more. At 3 idle cores
+    /// it gets a third, and at 3.999 not a fourth: idle permits stop at the
+    /// whole idle cores measured.
+    #[tokio::test]
+    async fn idle_permits_stop_at_the_measured_idle_capacity_not_at_the_usable_cores_less_the_share()
+     {
+        let source = FakeCpuSource::reporting(2500);
+        let process = Arc::new(ProcessCpu::with_source(as_source(&source)));
+        let pool = MaintainCpuPool::start(6).expect("pool");
+        let budget = unit_on(&process, 8, &pool);
+        assert_eq!(budget.idle_snapshot().cores, 6);
+        let mut permits = Vec::new();
+        for taken in 1..=4 {
+            let permit = budget.permit().await.expect("permit");
+            assert_eq!(permit.is_idle(), taken > 2, "permit {taken}");
+            permits.push(permit);
+        }
+        assert_eq!(held(&budget), (2, 0, 2, 4), "the count allows 4 more");
+        {
+            let third = budget.permit();
+            tokio::pin!(third);
+            assert!(futures::poll!(third.as_mut()).is_pending());
+        }
+
+        source.set(3000);
+        let third = budget.permit().await.expect("permit");
+        assert!(third.is_idle());
+        permits.push(third);
+        source.set(3999);
+        let fourth = budget.permit();
+        tokio::pin!(fourth);
+        assert!(futures::poll!(fourth.as_mut()).is_pending());
+        assert_eq!(held(&budget), (2, 0, 3, 3));
+        assert_eq!(process.snapshot().idle_peak_running, 3);
+    }
+
+    /// A step waiting for an idle permit gets one when the source starts
+    /// measuring an idle core, with no permit given back to wake it: it asks
+    /// again within a [`CPU_WINDOW`].
+    #[tokio::test]
+    async fn a_waiting_step_takes_an_idle_permit_once_the_source_measures_one() {
+        let source = FakeCpuSource::reporting(0);
+        let process = Arc::new(ProcessCpu::with_source(as_source(&source)));
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let budget = unit_on(&process, 8, &pool);
+        let _share = (
+            budget.permit().await.expect("permit"),
+            budget.permit().await.expect("permit"),
+        );
+        let waiter = budget.permit();
+        tokio::pin!(waiter);
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        source.set(1000);
+        let got = tokio::time::timeout(Duration::from_secs(30), waiter)
+            .await
+            .expect("the waiter asked the source again")
+            .expect("permit");
+        assert!(got.is_idle());
+        assert_eq!(held(&budget), (2, 0, 1, 5));
+    }
+
+    /// With the idle tier off nothing asks the source: a budget of 2 with no
+    /// idle tier (the route's budget alone, or a share of every usable
+    /// core) on a process measuring 8 idle cores holds 2 permits and makes
+    /// the third request wait, as with no source.
+    #[tokio::test]
+    async fn a_budget_with_no_idle_tier_never_asks_the_cpu_source() {
+        let source = FakeCpuSource::reporting(8000);
+        let (_process, _own_process) = ProcessCpu::scoped_with_source(as_source(&source));
+        for cpu in [UnitCpu::for_unit(2), UnitCpu::for_unit_with_idle(2, 2)] {
+            assert_eq!(cpu.idle_snapshot(), UnitCpuIdleSnapshot::default());
+            let _held = (
+                cpu.permit().await.expect("permit").expect("budget"),
+                cpu.permit().await.expect("permit").expect("budget"),
+            );
+            let third = cpu.permit();
+            tokio::pin!(third);
+            assert!(futures::poll!(third.as_mut()).is_pending());
+        }
+        assert!(UnitCpu::off().permit().await.expect("permit").is_none());
+        assert_eq!(source.asked(), 0);
+    }
+
+    /// A unit of 3 share permits on 8 usable cores, on a process measuring
+    /// with `source`, its idle steps on a pool of 1.
+    fn three_of_eight(source: &Arc<FakeCpuSource>) -> (Arc<ProcessCpu>, UnitCpu) {
+        let process = Arc::new(ProcessCpu::with_source(as_source(source)));
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let cpu = UnitCpu::budgeted(UnitCpuBudget::with_idle(
+            3,
+            8,
+            Arc::clone(&process),
+            pool,
+            Arc::new(InstantClock::new()),
+        ));
+        (process, cpu)
+    }
+
+    /// Take a share permit of `cpu` and start a step under it that waits
+    /// inside its body; returns once the step is inside.
+    async fn start_share_step(
+        cpu: &UnitCpu,
+        entered_tx: &tokio::sync::mpsc::UnboundedSender<()>,
+        entered: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) -> HeldStep {
+        let permit = cpu.permit().await.expect("permit").expect("budget");
+        assert!(!permit.is_idle());
+        let step = hold_step(cpu, permit, entered_tx);
+        entered.recv().await.expect("entered");
+        step
+    }
+
+    async fn release(step: HeldStep) {
+        step.0.send(()).expect("release");
+        step.1.await.expect("step");
+    }
+
+    /// Issue #5202. The measured figure lags share steps started after its
+    /// window began, so each share step more running now than then takes a
+    /// core off it. A unit of 3 share permits on 8 usable cores, on a
+    /// process whose source measured 3 idle cores over a window that began
+    /// with no share step running: with 2 share steps running 1 idle core
+    /// is left and an idle permit is handed out, with all 3 none is, and the
+    /// unit's next request waits. Once a window that began with the 3
+    /// running reports the same 3 idle cores, the figure already holds them
+    /// and the request gets an idle permit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn share_steps_started_since_the_window_began_count_against_the_measured_idle_cpu() {
+        let source = FakeCpuSource::reporting(3000);
+        let (process, cpu) = three_of_eight(&source);
+        source.begin_window(&process);
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let mut steps = Vec::new();
+        for _ in 0..2 {
+            steps.push(start_share_step(&cpu, &entered_tx, &mut entered).await);
+        }
+        assert!(
+            process.try_idle_slot(8).is_some(),
+            "3 idle cores less 2 share steps started since leave 1"
+        );
+        steps.push(start_share_step(&cpu, &entered_tx, &mut entered).await);
+        assert_eq!(process.share_steps_running(), 3);
+        assert!(
+            process.try_idle_slot(8).is_none(),
+            "3 idle cores less 3 share steps started since leave none"
+        );
+        {
+            let request = cpu.permit();
+            tokio::pin!(request);
+            assert!(futures::poll!(request.as_mut()).is_pending());
+        }
+        assert_eq!(process.snapshot().idle_running, 0);
+
+        source.begin_window(&process);
+        let idle = cpu.permit().await.expect("permit").expect("budget");
+        assert!(
+            idle.is_idle(),
+            "a window begun with the 3 running measured them"
+        );
+        assert_eq!(process.snapshot().idle_running, 1);
+        drop(idle);
+        for step in steps {
+            release(step).await;
+        }
+    }
+
+    /// Issue #5202. Share steps that return and are replaced inside the
+    /// window take no core off the measured figure: the load already holds
+    /// their slots' CPU. A unit of 3 share permits on 8 usable cores, on a
+    /// process measuring 1 idle core over a window that began with 3 share
+    /// steps running. Each of the 3 returns and a new step takes its permit
+    /// and starts, all inside the window, so 3 run again and every share
+    /// permit held was handed out after the window began: the net growth is
+    /// 0 and the 1 idle core gives an idle permit. Counting share permits
+    /// handed out since the window began took 3 cores off and gave none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn share_steps_replaced_inside_the_window_take_no_core_off_the_measured_idle_cpu() {
+        let source = FakeCpuSource::reporting(1000);
+        let (process, cpu) = three_of_eight(&source);
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let mut steps = Vec::new();
+        for _ in 0..3 {
+            steps.push(start_share_step(&cpu, &entered_tx, &mut entered).await);
+        }
+        source.begin_window(&process);
+        for step in std::mem::take(&mut steps) {
+            release(step).await;
+            steps.push(start_share_step(&cpu, &entered_tx, &mut entered).await);
+        }
+        assert_eq!(process.share_steps_running(), 3);
+        assert!(
+            process.try_idle_slot(8).is_some(),
+            "3 share steps replaced inside the window leave the 1 idle core"
+        );
+        for step in steps {
+            release(step).await;
+        }
+    }
+
+    /// Issue #5202. A share permit handed out before the window began whose
+    /// step starts only after it (held at the read gate or in the blocking
+    /// pool's queue meanwhile) counts against the figure once its step
+    /// starts. A unit of 3 share permits on 8 usable cores, on a process
+    /// measuring 1 idle core over a window that began with that permit held
+    /// and no share step running: before the step starts the idle core
+    /// gives an idle permit, and once it starts none, since none of its CPU
+    /// is in the figure. Counting share permits handed out since the window
+    /// began left the idle core in place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_share_permit_handed_out_before_the_window_counts_once_its_step_starts() {
+        let source = FakeCpuSource::reporting(1000);
+        let (process, cpu) = three_of_eight(&source);
+        let permit = cpu.permit().await.expect("permit").expect("budget");
+        assert!(!permit.is_idle());
+        source.begin_window(&process);
+        assert_eq!(process.share_steps_running(), 0);
+        assert!(
+            process.try_idle_slot(8).is_some(),
+            "a permit whose step has not started uses no CPU yet"
+        );
+        let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+        let step = hold_step(&cpu, permit, &entered_tx);
+        entered.recv().await.expect("entered");
+        assert_eq!(process.share_steps_running(), 1);
+        assert!(
+            process.try_idle_slot(8).is_none(),
+            "a share step started since the window began takes the idle core"
+        );
+        release(step).await;
+        assert_eq!(process.share_steps_running(), 0);
+    }
+
+    /// Issue #5202. The count of share steps running returns to 0 once
+    /// every step returns: 64 rounds of a unit of 2 share permits on 4
+    /// usable cores, each round running one share step through
+    /// [`UnitCpuPermit::run`], one through [`UnitCpuPermit::run_joined`]
+    /// that panics, one through [`UnitCpu::run_gated`], one idle step, and
+    /// dropping one share permit whose step never ran. A share step counts
+    /// 1 while it runs, and a permit held with no step running counts 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_share_steps_running_return_to_zero_once_every_step_returns() {
+        let process = Arc::new(ProcessCpu::default());
+        let pool = MaintainCpuPool::start(2).expect("pool");
+        let cpu = UnitCpu::budgeted(UnitCpuBudget::with_idle(
+            2,
+            4,
+            Arc::clone(&process),
+            pool,
+            Arc::new(InstantClock::new()),
+        ));
+        let gate = MaintainReadGate::default();
+        for _ in 0..64 {
+            let permit = cpu.permit().await.expect("permit").expect("budget");
+            assert!(!permit.is_idle());
+            assert_eq!(process.share_steps_running(), 0, "a permit with no step");
+            let inside = Arc::clone(&process);
+            let seen = permit
+                .run(move || inside.share_steps_running())
+                .await
+                .expect("step");
+            assert_eq!(seen, 1, "a share step counts while it runs");
+
+            let permit = cpu.permit().await.expect("permit").expect("budget");
+            let panicked = permit
+                .run_joined(|| panic!("a share step that panics"))
+                .await;
+            assert!(panicked.is_err_and(|e| e.is_panic()));
+
+            let inside = Arc::clone(&process);
+            let seen = cpu
+                .run_gated(&gate, 0, "test", move || inside.share_steps_running())
+                .await
+                .expect("gated step");
+            assert_eq!(seen, 1, "a gated share step counts while it runs");
+
+            let share = cpu.permit().await.expect("permit").expect("budget");
+            let held = cpu.permit().await.expect("permit").expect("budget");
+            assert!(!held.is_idle());
+            let idle = cpu.permit().await.expect("permit").expect("budget");
+            assert!(idle.is_idle());
+            idle.run(|| ()).await.expect("idle step");
+            drop((share, held));
+            assert_eq!(process.share_steps_running(), 0);
+        }
+        assert_eq!(process.share_steps_running(), 0);
+        assert_eq!(process.snapshot().running, 0);
+    }
+
+    /// A request that finds a share permit of its unit free takes it
+    /// without asking the source; one that finds none free asks it once.
+    #[tokio::test]
+    async fn a_request_granted_a_share_permit_does_not_ask_the_cpu_source() {
+        let source = FakeCpuSource::reporting(8000);
+        let (_process, _own_process) = ProcessCpu::scoped_with_source(as_source(&source));
+        let cpu = UnitCpu::for_unit_with_idle(2, 8);
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let permit = cpu.permit().await.expect("permit").expect("budget");
+            assert!(!permit.is_idle());
+            held.push(permit);
+        }
+        assert_eq!(source.asked(), 0, "two share permits asked nothing");
+        let idle = cpu.permit().await.expect("permit").expect("budget");
+        assert!(idle.is_idle());
+        assert_eq!(source.asked(), 1);
+    }
+
+    /// A process that cannot measure its CPU hands out no idle permit.
+    #[tokio::test]
+    async fn a_process_that_cannot_measure_its_cpu_hands_out_no_idle_permit() {
+        let none = NoCpuSource::default();
+        assert_eq!(none.measure(8, &AtomicU64::new(0)), None);
+        assert!(!none.can_measure());
+        let process = Arc::new(ProcessCpu::with_source(Arc::new(none)));
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let budget = unit_on(&process, 8, &pool);
+        let _share = (
+            budget.permit().await.expect("permit"),
+            budget.permit().await.expect("permit"),
+        );
+        let third = budget.permit();
+        tokio::pin!(third);
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        assert_eq!(held(&budget).2, 0);
+    }
+
+    /// The process off Linux, injected here: a unit of 2 on 8 usable cores
+    /// built with the idle tier on, on a process whose source can never
+    /// measure, gets its share alone, as with the idle tier off. It reports
+    /// no idle cores, its third request waits for a share permit with no
+    /// [`CPU_WINDOW`] wake, and the source is never asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_process_that_cannot_measure_its_cpu_builds_no_idle_tier() {
+        let none = Arc::new(NoCpuSource::default());
+        let (process, _own_process) =
+            ProcessCpu::scoped_with_source(Arc::clone(&none) as Arc<dyn CpuSource>);
+        assert!(!process.can_grant_idle());
+        let cpu = UnitCpu::for_unit_with_idle(2, 8);
+        assert_eq!(cpu.idle_snapshot(), UnitCpuIdleSnapshot::default());
+        assert!(cpu.budget().expect("budget").idle.is_none());
+        let _held = (
+            cpu.permit().await.expect("permit").expect("budget"),
+            cpu.permit().await.expect("permit").expect("budget"),
+        );
+        let third = cpu.permit();
+        tokio::pin!(third);
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        tokio::time::advance(CPU_WINDOW * 4).await;
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        assert!(
+            !none.logged.load(Ordering::Relaxed),
+            "nothing asked the source"
+        );
+    }
+
+    /// A `/proc` stat line of a task named with spaces and parentheses,
+    /// with `utime` and `stime` as given.
+    #[cfg(target_os = "linux")]
+    fn stat_line(utime: u64, stime: u64) -> String {
+        format!(
+            "4242 (ravel (srv) x) S 1 4242 4242 0 -1 4194560 812 0 3 0 {utime} {stime} 0 0 20 0 \
+             41 0 9000 1234567 890 18446744073709551615\n"
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stat_line_gives_its_user_and_system_ticks() {
+        assert_eq!(parse_stat_ticks(&stat_line(600, 400)), Ok(1000));
+        assert!(parse_stat_ticks("4242 ravel S 1 2").is_err());
+        assert!(parse_stat_ticks("4242 (ravel) S 1 2 3").is_err());
+        assert!(parse_stat_ticks(&stat_line(600, 400).replace(" 600 ", " x ")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cpu_list_gives_its_cpus() {
+        assert_eq!(parse_cpu_list("0-3,8-9\n"), Ok(vec![0, 1, 2, 3, 8, 9]));
+        assert_eq!(parse_cpu_list("5"), Ok(vec![5]));
+        for bad in ["", "\n", "3-1", "x", "1-", "0,,a"] {
+            assert!(parse_cpu_list(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Neither parser panics on any text, and a list formatted from
+        /// ranges parses back to their CPUs.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_proc_parsers_take_any_text_and_read_back_a_formatted_list(
+            text in ".{0,80}",
+            ranges in proptest::collection::vec((0u32..64, 0u32..4), 1..6),
+        ) {
+            let _ = parse_cpu_list(&text);
+            let _ = parse_stat_ticks(&text);
+            let mut want = Vec::new();
+            let mut parts = Vec::new();
+            for (first, extra) in ranges {
+                want.extend(first..=first + extra);
+                parts.push(if extra == 0 {
+                    first.to_string()
+                } else {
+                    format!("{first}-{}", first + extra)
+                });
+            }
+            proptest::prop_assert_eq!(parse_cpu_list(&parts.join(",")), Ok(want));
+        }
+    }
+
+    /// A host directory of `logical` CPUs on `physical` cores, CPU `i` the
+    /// SMT sibling of CPU `i + physical`, and a process directory whose stat
+    /// and low-priority thread 77's stat a test rewrites.
+    #[cfg(target_os = "linux")]
+    struct ProcFixture {
+        _dir: tempfile::TempDir,
+        cpu_root: PathBuf,
+        proc_self: PathBuf,
+        /// The share steps running, as a test sets them.
+        share_steps: AtomicU64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ProcFixture {
+        /// Issue #5202's node: 8 logical CPUs on 4 cores.
+        fn new() -> Self {
+            ProcFixture::with_topology(8, 4)
+        }
+
+        fn with_topology(logical: u32, physical: u32) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cpu_root = dir.path().join("cpu");
+            for cpu in 0..logical {
+                let topology = cpu_root.join(format!("cpu{cpu}")).join("topology");
+                std::fs::create_dir_all(&topology).expect("topology");
+                let core = cpu % physical;
+                let siblings = (core..logical)
+                    .step_by(physical as usize)
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                std::fs::write(
+                    topology.join("thread_siblings_list"),
+                    format!("{siblings}\n"),
+                )
+                .expect("siblings");
+            }
+            let proc_self = dir.path().join("self");
+            std::fs::create_dir_all(proc_self.join("task").join("77")).expect("task");
+            ProcFixture {
+                _dir: dir,
+                cpu_root,
+                proc_self,
+                share_steps: AtomicU64::new(0),
+            }
+        }
+
+        /// The process at `process` ticks and thread 77 at `thread`.
+        fn set(&self, process: u64, thread: u64) {
+            std::fs::write(self.proc_self.join("stat"), stat_line(process, 0)).expect("stat");
+            std::fs::write(
+                self.proc_self.join("task").join("77").join("stat"),
+                stat_line(thread, 0),
+            )
+            .expect("thread stat");
+        }
+
+        /// A source at 100 ticks a second over a 250 ms window, its affinity
+        /// mask `affinity`, taking its first read with the fixture's share
+        /// steps running.
+        fn source(
+            &self,
+            cpu_root: &Path,
+            affinity: Result<Vec<u32>, String>,
+            clock: &Arc<ManualClock>,
+        ) -> ProcSelfCpu {
+            let threads = Arc::new(LowPriorityThreads::default());
+            threads.add(77);
+            ProcSelfCpu::new(
+                self.proc_self.clone(),
+                cpu_root,
+                affinity,
+                100,
+                threads,
+                Arc::clone(clock) as Arc<dyn MonotonicClock>,
+                CPU_WINDOW,
+                &self.share_steps,
+            )
+        }
+
+        /// What `source` measures on `usable_cores`, with the fixture's
+        /// share steps running.
+        fn measure(&self, source: &ProcSelfCpu, usable_cores: usize) -> Option<CpuMeasure> {
+            source.measure(usable_cores, &self.share_steps)
+        }
+
+        /// The idle thousandths of a core `source` measures on
+        /// `usable_cores`.
+        fn idle_of(&self, source: &ProcSelfCpu, usable_cores: usize) -> Option<u64> {
+            self.measure(source, usable_cores)
+                .map(|m| m.idle_millicores)
+        }
+    }
+
+    /// Issue #5202's node: 8 logical CPUs on 4 physical cores, all in the
+    /// affinity mask, 100 ticks a second, a 250 ms window, 8 usable cores.
+    /// Over the first window the process uses 100 ticks, 50 of them on the
+    /// low-priority thread: 0.5 s of other CPU in 0.25 s is 2 cores, so
+    /// 4 - 2 = 2 physical cores are idle (6 when sized on the usable cores,
+    /// with the topology unreadable). On 3 usable cores, a CPU quota below
+    /// the 4 cores, 3 - 2 = 1 is idle. Over the second window the process
+    /// uses 100 ticks, none on that thread, the 4 vCPU of ingest in the
+    /// issue: no physical core is idle (4 of 8 usable). A read within a
+    /// window returns the last window's figure, and the first window has
+    /// none. Each measurement carries the share steps running at the read
+    /// that began its window: 2 at the first read, 5 at the read at 250 ms,
+    /// whatever ran later.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_proc_source_measures_the_process_less_its_idle_tier_threads_on_physical_cores() {
+        let fixture = ProcFixture::new();
+        fixture.set(1000, 100);
+        fixture.share_steps.store(2, Ordering::SeqCst);
+        let clock = Arc::new(ManualClock::default());
+        let physical = fixture.source(&fixture.cpu_root, Ok((0..8).collect()), &clock);
+        let logical = fixture.source(
+            &fixture.cpu_root.join("missing"),
+            Ok((0..8).collect()),
+            &clock,
+        );
+        assert_eq!(physical.owned_cores, Some(4));
+        assert_eq!(logical.owned_cores, None);
+        let both = || (fixture.idle_of(&physical, 8), fixture.idle_of(&logical, 8));
+        assert_eq!(both(), (None, None), "no window has ended");
+
+        fixture.set(1100, 150);
+        fixture.share_steps.store(5, Ordering::SeqCst);
+        clock.set(100_000_000);
+        assert_eq!(both(), (None, None), "inside the first window");
+        clock.set(250_000_000);
+        assert_eq!(both(), (Some(2000), Some(6000)));
+        assert_eq!(
+            fixture.measure(&physical, 3),
+            Some(CpuMeasure {
+                idle_millicores: 1000,
+                share_steps_at_start: 2
+            }),
+            "a quota of 3 cores less the 2 in use"
+        );
+
+        fixture.set(1200, 150);
+        fixture.share_steps.store(1, Ordering::SeqCst);
+        clock.set(300_000_000);
+        assert_eq!(both(), (Some(2000), Some(6000)), "the last window's figure");
+        clock.set(500_000_000);
+        assert_eq!(both(), (Some(0), Some(4000)));
+        assert_eq!(
+            fixture
+                .measure(&physical, 8)
+                .map(|m| m.share_steps_at_start),
+            Some(5)
+        );
+
+        // A process that cannot be read gives no figure until two reads a
+        // window apart succeed.
+        std::fs::remove_file(fixture.proc_self.join("stat")).expect("remove");
+        clock.set(750_000_000);
+        assert_eq!(both(), (None, None));
+        fixture.set(1300, 150);
+        clock.set(1_000_000_000);
+        assert_eq!(both(), (None, None));
+        fixture.set(1300, 150);
+        clock.set(1_250_000_000);
+        assert_eq!(both(), (Some(4000), Some(8000)));
+    }
+
+    /// Issue #5202. A read more than two windows after the last one starts
+    /// a new window and gives no figure, so no figure averages a stretch
+    /// with no ask. On issue #5202's node the first window measures 1 core
+    /// of load, 3 idle, and the process hands out an idle permit. Then no
+    /// ask comes for a minute, over which the process used 75 ticks, 0.0125
+    /// of a core on average: the ask at 60.25 s hands out no idle permit
+    /// and measures nothing, though the minute's average would leave about
+    /// 4 cores idle. The process uses 3 cores over the next window, and the
+    /// ask at 60.5 s measures 1 idle core and gets an idle permit. An ask
+    /// exactly two windows later, at 61 s, still measures: 100 ticks over
+    /// 0.5 s is 2 cores, so 2 idle.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_more_than_two_windows_after_the_last_gives_no_idle_permit() {
+        let fixture = ProcFixture::new();
+        fixture.set(1000, 0);
+        let clock = Arc::new(ManualClock::default());
+        let source = Arc::new(fixture.source(&fixture.cpu_root, Ok((0..8).collect()), &clock));
+        let process = Arc::new(ProcessCpu::with_source(
+            Arc::clone(&source) as Arc<dyn CpuSource>
+        ));
+
+        fixture.set(1025, 0);
+        clock.set(250_000_000);
+        assert!(process.try_idle_slot(8).is_some(), "3 idle cores measured");
+        assert_eq!(fixture.idle_of(&source, 8), Some(3000));
+
+        fixture.set(1100, 0);
+        clock.set(60_250_000_000);
+        assert!(
+            process.try_idle_slot(8).is_none(),
+            "a figure over the minute with no ask"
+        );
+        assert_eq!(fixture.idle_of(&source, 8), None);
+
+        fixture.set(1175, 0);
+        clock.set(60_500_000_000);
+        assert!(process.try_idle_slot(8).is_some(), "1 idle core measured");
+        assert_eq!(
+            fixture.measure(&source, 8),
+            Some(CpuMeasure {
+                idle_millicores: 1000,
+                share_steps_at_start: 0
+            })
+        );
+
+        fixture.set(1275, 0);
+        clock.set(61_000_000_000);
+        assert_eq!(
+            fixture.idle_of(&source, 8),
+            Some(2000),
+            "exactly two windows later"
+        );
+    }
+
+    /// The idle tier's capacity is the physical cores the affinity mask's
+    /// CPUs sit on, capped by the usable cores (`available_parallelism`,
+    /// which the cgroup CPU quota caps). On 8 CPUs of 4 cores: a process
+    /// owning all 8 has 4 cores whatever the usable cores above 4; one
+    /// thread per core (CPUs 0-3, 4 usable) has 4, not the 2 that scaling 4
+    /// usable CPUs by the host's 4 cores over 8 CPUs gives; both threads of
+    /// 2 cores (CPUs 0, 1, 4, 5) have 2. On 64 CPUs of 32 cores, all in the
+    /// mask under a quota of 4 cores, the process has 4, not 2. With the
+    /// mask or the topology unreadable, or an empty mask, the capacity is
+    /// the usable cores.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capacity_is_the_physical_cores_of_the_affinity_mask_capped_by_the_usable_cores() {
+        let clock = Arc::new(ManualClock::default());
+        let smt = ProcFixture::new();
+        let capacity = |fixture: &ProcFixture, affinity: Result<Vec<u32>, String>, usable| {
+            let source = fixture.source(&fixture.cpu_root, affinity, &clock);
+            (source.owned_cores, source.capacity_millicores(usable))
+        };
+        assert_eq!(capacity(&smt, Ok((0..8).collect()), 8), (Some(4), 4000));
+        assert_eq!(capacity(&smt, Ok((0..8).collect()), 6), (Some(4), 4000));
+        assert_eq!(capacity(&smt, Ok((0..4).collect()), 4), (Some(4), 4000));
+        assert_eq!(capacity(&smt, Ok(vec![0, 1, 4, 5]), 4), (Some(2), 2000));
+        assert_eq!(capacity(&smt, Ok(vec![0, 4]), 2), (Some(1), 1000));
+
+        let big = ProcFixture::with_topology(64, 32);
+        assert_eq!(capacity(&big, Ok((0..64).collect()), 4), (Some(32), 4000));
+        assert_eq!(
+            capacity(&big, Ok((0..64).collect()), 64),
+            (Some(32), 32_000)
+        );
+
+        assert_eq!(capacity(&smt, Err("unread".into()), 8), (None, 8000));
+        assert_eq!(capacity(&smt, Ok(Vec::new()), 8), (None, 8000));
+        assert_eq!(capacity(&smt, Ok(vec![9]), 8), (None, 8000));
+    }
+
+    /// This process measured by the source production builds, while the
+    /// test's thread spins through the window that building it began: one
+    /// window later a load (the capacity less the idle figure) of at least
+    /// the CPU the
+    /// spinning thread used over the window, less two clock ticks for
+    /// `/proc`'s tick granularity at each end.
+    ///
+    /// The window begins at a read the test cannot time exactly, so the
+    /// load is compared over a span that holds the window: from a clock
+    /// read before the read that began it to one after the read that ended
+    /// it. The spin is timed from after the window began, so it covers at
+    /// least a window. A thread descheduled for more than two windows makes
+    /// the read that ends the spin start a new window with no figure; the
+    /// test then spins through that window, at most 5 times.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_source_measures_this_process() {
+        const ATTEMPTS: usize = 5;
+        let clock: Arc<dyn MonotonicClock> = Arc::new(InstantClock::new());
+        let share_steps = AtomicU64::new(0);
+        let window_ns = CPU_WINDOW.as_nanos() as u64;
+        let tick_ns = 1_000_000_000 / rustix::param::clock_ticks_per_second().max(1);
+        let mut span_from = clock.now_nanos();
+        let source = ProcSelfCpu::host(Arc::clone(&clock), &share_steps);
+        for attempt in 1..=ATTEMPTS {
+            let spin_from = clock.now_nanos();
+            let spun_from = thread_cpu_ns().expect("thread CPU clock");
+            let mut spins = 0u64;
+            while clock.now_nanos().saturating_sub(spin_from) < window_ns + 20_000_000 {
+                spins = std::hint::black_box(spins.wrapping_add(1));
+            }
+            let spun_ns = thread_cpu_ns().expect("thread CPU clock") - spun_from;
+            let asked_at = clock.now_nanos();
+            let Some(measured) = source.measure(8, &share_steps) else {
+                println!("attempt {attempt}: no measurement, a new window began");
+                span_from = asked_at;
+                continue;
+            };
+            let idle = measured.idle_millicores;
+            let span_ns = clock.now_nanos() - span_from;
+            let spun_millicores =
+                u128::from(spun_ns.saturating_sub(2 * tick_ns)) * 1000 / u128::from(span_ns);
+            let capacity = source.capacity_millicores(8);
+            println!("idle {idle} of {capacity}, spun {spun_ns} ns in {span_ns} ns");
+            assert!(
+                u128::from(capacity.saturating_sub(idle)) >= spun_millicores,
+                "idle {idle} of {capacity}, spun {spun_ns} ns in {span_ns} ns"
+            );
+            return;
+        }
+        panic!("no measurement in {ATTEMPTS} windows: the thread was descheduled each time");
+    }
+
+    /// Each tier's on-CPU time beside its wall time, on the process's
+    /// monotonic clock: a share step that spins until its thread has used
+    /// 30 ms of CPU records at least that on-CPU and no more than its wall
+    /// time plus 1 ms of skew between the two clocks, and an idle step that
+    /// sleeps 60 ms records at least that wall time and less than half of
+    /// it on-CPU.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_step_reports_its_on_cpu_time_beside_its_wall_time() {
+        const SPIN_NS: u64 = 30_000_000;
+        const SLEEP: Duration = Duration::from_millis(60);
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let budget = UnitCpuBudget::with_idle(
+            1,
+            2,
+            Arc::new(ProcessCpu::default()),
+            pool,
+            Arc::new(InstantClock::new()),
+        );
+        assert_eq!(budget.oncpu_snapshot(), UnitCpuOnCpuSnapshot::default());
+        let share = budget.permit().await.expect("share permit");
+        let idle = budget.permit().await.expect("idle permit");
+        assert!(!share.is_idle() && idle.is_idle());
+        share
+            .run(|| {
+                let started = thread_cpu_ns().expect("thread CPU clock");
+                let mut spins = 0u64;
+                while thread_cpu_ns().expect("thread CPU clock") - started < SPIN_NS {
+                    spins = std::hint::black_box(spins.wrapping_add(1));
+                }
+            })
+            .await
+            .expect("share step");
+        idle.run(|| std::thread::sleep(SLEEP))
+            .await
+            .expect("idle step");
+        let wall = (budget.snapshot().busy_ns, budget.idle_snapshot().busy_ns);
+        let oncpu = budget.oncpu_snapshot();
+        println!("wall {wall:?}, on-CPU {oncpu:?}");
+        assert!(
+            (SPIN_NS..=wall.0 + 1_000_000).contains(&oncpu.busy_ns),
+            "{wall:?} {oncpu:?}"
+        );
+        assert!(wall.1 >= SLEEP.as_nanos() as u64, "{wall:?}");
+        assert!(oncpu.idle_busy_ns < wall.1 / 2, "{wall:?} {oncpu:?}");
     }
 }

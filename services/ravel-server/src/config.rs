@@ -1353,7 +1353,9 @@ pub struct Cli {
     /// predicted, not measured, to take 393 to 459 s where it took 263 s,
     /// and unit admission does not price that. The unit's "scatter route
     /// built the unit" line reports `cpu_budget_cores` (0 when off),
-    /// `cpu_peak_running`, `cpu_wait_ns` and `cpu_busy_ns`. A unit the
+    /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
+    /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
+    /// same intervals; 0 off Linux and with the budget off). A unit the
     /// two-level merge builds takes no budget.
     #[arg(long)]
     pub maintain_unit_cpu_budget: bool,
@@ -1361,18 +1363,32 @@ pub struct Cli {
     /// Let a compaction unit under `--maintain-unit-cpu-budget` also run its
     /// steps on the cores above its share, at low priority (issue #3853).
     /// A step that finds every permit of the unit's cores taken may take an
-    /// idle permit, which the process hands out only while the steps
-    /// running under every budgeted unit, on their own cores and on idle
-    /// ones, are fewer than the usable cores. It then runs on a pool of
-    /// `ravel-maint-cpu-N` threads that set themselves to nice 19 on Linux
-    /// and keep their starting priority on other systems. A part encode or
-    /// read-back that does so takes no read gate permit. Nothing reserves
-    /// the idle cores, so a unit is still planned and priced on its own
-    /// cores alone. The unit's "scatter route built the unit" line reports
-    /// `cpu_idle_cores`, the usable cores less the unit's cores (0 when
-    /// off): the most idle permits the unit could hold, a bound it shares
-    /// with the units beside it. The line also reports
-    /// `cpu_idle_peak_running` and `cpu_idle_busy_ns`. Requires
+    /// idle permit, which the process hands out only while both of these
+    /// hold. The steps running under every budgeted unit, on their own
+    /// cores and on idle ones, are fewer than the usable cores. And the
+    /// process's measured CPU leaves at least one idle core beyond the idle
+    /// permits held: the process's CPU from /proc/self/stat over a 250 ms
+    /// window, less the ravel-maint-cpu-N threads' own CPU, is taken from
+    /// the capacity, and a further core is taken off for each share step
+    /// more running now than when that window began. A share step counts
+    /// from its first instruction on its thread to its return, not from when
+    /// its permit was handed out. The capacity is the physical cores that
+    /// the CPUs of the process's affinity mask sit on, capped by the usable
+    /// cores (so by a cgroup CPU quota, floored to whole cores). A window
+    /// whose reads are more than two windows apart gives no measurement,
+    /// and until the first window ends no idle permit is handed out. Off
+    /// Linux the CPU is not measured: units run on their own cores alone,
+    /// as with this flag off, and no pool is started. An idle step runs on
+    /// a pool of `ravel-maint-cpu-N` threads that set themselves to nice 19.
+    /// A part encode or read-back that does so takes no read gate permit.
+    /// Nothing reserves the idle cores, so a unit is still planned and
+    /// priced on its own cores alone. The unit's "scatter route built the
+    /// unit" line reports `cpu_idle_cores`, the usable cores less the unit's
+    /// cores (0 when off or off Linux): an upper bound on the idle permits
+    /// the unit could hold, shared with the units beside it. The measured
+    /// capacity, at most the owned physical cores, caps the tier below it.
+    /// The line also reports `cpu_idle_peak_running`,
+    /// `cpu_idle_busy_ns` and `cpu_idle_busy_oncpu_ns`. Requires
     /// `--maintain-unit-cpu-budget`: without it the process is refused at
     /// startup. Off by default.
     #[arg(long)]
