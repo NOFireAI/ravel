@@ -1271,11 +1271,11 @@ mod tests {
             "{e}"
         );
         assert!(e.contains("byte-only"), "{e}");
-        // All absent: hit and byte-only are empty; hit is named first.
+        // All absent: byte-only and hit are empty; byte-only is checked first.
         let e = cfg(1_000, 1.0, 0.0, Layout::Plain)
             .validate()
             .expect_err("all absent");
-        assert!(e.contains("hit"), "{e}");
+        assert!(e.contains("leave the byte-only class with 0"), "{e}");
         // A share that rounds down to zero rows is empty too: 0.0009 of 1000.
         let e = cfg(1_000, 0.0009, 0.5, Layout::Plain)
             .validate()
