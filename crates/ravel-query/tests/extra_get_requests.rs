@@ -1,8 +1,8 @@
 //! The per-query count of HTTP requests behind GET calls (ADR-5171 decision
 //! 2, issue #5171), driven through this crate's real fetch paths.
 //!
-//! Every site that awaits a store GET and charges it to a `QueryAccounting`
-//! handle installs a request tally around that one call and adds the tally's
+//! Every site in this crate and in `ravel-catalog` that awaits a store GET
+//! and charges it to a `QueryAccounting` handle installs a request tally around that one call and adds the tally's
 //! count less one to the handle's `s3_get_extra_requests`. The store here,
 //! [`TallyingStore`], simulates k HTTP requests per GET call by calling
 //! `ravel_object_store::tally_request` k times, as an adapter's connector
