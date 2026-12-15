@@ -14,9 +14,16 @@
 //!   column selected;
 //! - `scan`: the same scan with `HasWord` on body;
 //! - `reference`, `reference_absent`, `reference_byte`, `reference_hit`:
-//!   `PhraseMatcher::matches` over all bodies, and over the absent, the
-//!   byte-only and the hit bodies alone (slices built outside the timed
-//!   region);
+//!   `PhraseMatcher::matches` over all body cells, and over the absent, the
+//!   byte-only and the hit cells alone. Every cell is a slice into the
+//!   contiguous bytes of its 8,192-row block (the bytes the pre-check holds),
+//!   as the reader matches cells of one decoded page, not separately
+//!   allocated strings. A class loop walks that class's cells in row order:
+//!   per class one list of cell ranges is built outside the timed region and
+//!   the loop iterates the list, so the loop holds no class test, which the
+//!   real matcher does not do. Every reference loop, the all-rows one too,
+//!   iterates such a list and slices the block bytes the same way. A class's
+//!   ns per row is its time over its own row count;
 //! - `precheck`: per block of 8,192 bodies, an ASCII-lowercased copy of the
 //!   block's concatenated bytes goes into a reused scratch buffer, is searched
 //!   for the lowercased word with `memchr::memmem::Finder`, and one bit is set
@@ -39,8 +46,17 @@
 //! One line per case, each figure once: `mean_body_bytes` (measured),
 //! `decode_ns_per_row`, `scan_ns_per_row`, `reference_ns_per_row`,
 //! `reference_absent_ns_per_row`, `reference_byte_ns_per_row`,
-//! `reference_hit_ns_per_row`, `precheck_ns_per_row`, `predicate_share`,
-//! `estimated_saving_share`, `spread_max`, then the verdict.
+//! `reference_hit_ns_per_row`, `reference_mix_ns_per_row`, `precheck_ns_per_row`,
+//! `predicate_share`, `estimated_saving_share`, `spread_max`, then the
+//! verdict.
+//!
+//! `reference_mix_ns_per_row` is the share-weighted mix of the three class
+//! figures: `(absent_rows * absent + byte_rows * byte + hit_rows * hit) / rows`.
+//! It is computed, not timed. `reference_ns_per_row` and it measure the same
+//! rows two ways, so for layout plain they must agree: a gap above
+//! `--max-mix-gap` of `reference_ns_per_row` is a MISS. For layout dict the
+//! figure is printed and must be present, finite and positive, and the gap is
+//! not judged (dict is capped at NO-VERDICT, below).
 //!
 //! `predicate_share` is `(scan - decode) / scan`: the share of the scan that
 //! the whole word predicate adds (the selection vector, the matcher's ASCII
@@ -54,7 +70,11 @@
 //! `(a * (reference_absent - precheck) - (1 - a) * precheck) / scan`, with
 //! `a` the absent rows over rows as built and every term in ns per row: an
 //! absent row skips the matcher and pays the pre-check, every other row pays
-//! the pre-check and still matches.
+//! the pre-check and still matches. For layout dict it is withheld: the line
+//! prints `estimated_saving_share=skipped` and no number, because the
+//! per-row reference terms do not describe a scan that matches once per
+//! dictionary entry (the formula gave 10.6 there, a share above 1). The
+//! each-figure-once check accepts `skipped` for that key on a dict line only.
 //!
 //! Flags (`--flag value`):
 //!
@@ -81,39 +101,56 @@
 //! - `--min-saving F`: an `estimated_saving_share` below it is CLOSE (default
 //!   0.15).
 //! - `--max-spread F`: a `spread_max` above it is a MISS (default 1.25).
+//! - `--max-mix-gap F`: layout plain, `reference_ns_per_row` and
+//!   `reference_mix_ns_per_row` differing by more than this fraction of
+//!   `reference_ns_per_row` is a MISS (default 0.05, finite, within 0 to 1).
 //! - `--sweep`: runs absent shares 0.50, 0.80 and 0.95 times body sizes 40,
 //!   120 and 300, ignoring `--absent-share` and `--body-bytes`, layout plain
 //!   only. Each case keeps the ratio of `--hit-share` to `1 - --absent-share`
 //!   from the flags.
 //!
-//! The three shares must be finite and within 0 to 1, `--min-share` not above
-//! `--max-share`, `--max-spread` finite and at least 1.
+//! A bad flag exits 2 before anything is built, with a message naming the
+//! flag: `--absent-share` or `--hit-share` not finite or outside 0 to 1, the
+//! two summing past 1, `--rows` 0, `--body-bytes` below 8, a `--word` that
+//! does not start and end with an ASCII letter or digit or leaves fewer than 8
+//! filler words, `--min-share`, `--max-share`, `--min-saving` or
+//! `--max-mix-gap` not finite or outside 0 to 1, `--min-share` above
+//! `--max-share`, `--max-spread` not finite or below 1, `--reps` below 3.
 //!
 //! PASS needs all of: counts exact, every figure present once and finite,
 //! `predicate_share` inside `--min-share` to `--max-share`,
-//! `reference_ns_per_row` within half to twice of scan minus decode,
-//! `reference_absent` above `reference_hit`, `precheck` at most half of
+//! `reference_ns_per_row` within half to twice of scan minus decode and within
+//! `--max-mix-gap` of `reference_mix_ns_per_row`, `reference_absent` above `reference_hit`, `precheck` at most half of
 //! `reference_absent`, `spread_max` at most `--max-spread`, and
 //! `estimated_saving_share` at or above `--min-saving`.
 //!
 //! Exit codes, one meaning each: 0 every case PASS; 1 MISS, the run is not a
-//! result (a figure missing, duplicated or not finite, the reference
-//! disagreeing with scan minus decode, `reference_absent` not above
-//! `reference_hit`, the pre-check above half of `reference_absent`,
-//! `predicate_share` above `--max-share`, `spread_max` above `--max-spread`);
-//! 2 not a release build, or a bad flag; 3 CLOSE (`predicate_share` below
-//! `--min-share` or `estimated_saving_share` below `--min-saving`: the issue
-//! closes without the reader change); 4 WRONG-FIXTURE (a count, a per-class
-//! match count, the pre-check bit count or the page shape is not what was
-//! configured); 5 NO-VERDICT (layout dict). With mixed cases the first
-//! present of 4, 1, 3, 5 wins, else 0.
+//! result (a figure missing, duplicated or not finite, `spread_max` above
+//! `--max-spread`; for layout plain also the reference disagreeing with scan
+//! minus decode or with `reference_mix_ns_per_row`, `reference_absent` not
+//! above `reference_hit`, the pre-check above half of `reference_absent`,
+//! `predicate_share` above `--max-share`); 2 not a release build, or a bad
+//! flag; 3 CLOSE (layout plain only: `predicate_share` below `--min-share` or
+//! `estimated_saving_share` below `--min-saving`: the issue closes without the
+//! reader change); 4 WRONG-FIXTURE (a count, a per-class match count, the
+//! pre-check bit count or the page shape is not what was configured);
+//! 5 NO-VERDICT (layout dict, with no WRONG-FIXTURE or MISS). With mixed cases
+//! the first present of 4, 1, 3, 5 wins, else 0.
 //!
-//! Layout dict prints every figure but skips the reference band and the
-//! saving bar, and says so on the line: the reader matches once per distinct
-//! dictionary entry, so a per-row reference cannot agree with the scan.
+//! Layout dict is capped at NO-VERDICT: it never returns CLOSE or PASS. A
+//! dictionary scan matches once per distinct entry, so a per-row reference
+//! cannot agree with the scan and a low `predicate_share` closes nothing.
+//! WRONG-FIXTURE still wins; a missing, duplicated or non-finite figure and a
+//! `spread_max` above `--max-spread` are still MISS. The reference band, the
+//! mix gap, the hit-over-absent and pre-check checks, the share bars and the
+//! saving bar are not judged, and the line says
+//! `reference_band=skipped saving_bar=skipped`.
 //!
 //! Limits. The fixture is ASCII only, so the tokenizer's Unicode path is not
-//! timed. The pre-check here is a stand-in for the reader change, whose own
+//! timed. The pre-check stand-in lowercases ASCII only. A real pre-check must
+//! also check that the page or the cell is ASCII before it may skip a row,
+//! because Unicode lowercasing can produce the word from bytes that do not
+//! hold it. That check is not timed here. The pre-check here is a stand-in for the reader change, whose own
 //! bench replaces this estimate. A figure above the bar proves nothing about
 //! a tenant: the fixture has no attributes, one stream and synthetic words.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -122,10 +159,11 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ravel_bench::has_word_stage0::{
-    Bars, Checks, ClassSlices, Config, Figures, Layout, Precheck, PrecheckBlock, Verdict,
-    body_page_is_dict, build_classified, build_object, class_match_counts, figures_present_once,
-    format_figures, format_line, mean_body_bytes, median, precheck_blocks, rlog_config,
-    rotated_order, run_exit_code, scan_pass, split_by_class, spread_max, validate_reps, verdict,
+    Bars, CellRange, Checks, ClassCells, Config, Figures, Layout, Precheck, PrecheckBlock, Verdict,
+    body_page_is_dict, build_classified, build_object, class_cells, class_match_counts,
+    count_matches, figures_present_once, format_figures, format_line, mean_body_bytes, median,
+    precheck_blocks, reference_mix_ns, rlog_config, rotated_order, run_exit_code, scan_pass,
+    spread_max, validate_reps, verdict,
 };
 use ravel_logseg::RlogReader;
 use ravel_logseg::reader::PhraseMatcher;
@@ -142,6 +180,11 @@ struct Flags {
 }
 
 fn parse() -> Result<Flags, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+/// Reads the flags; every refusal names its flag and is exit 2.
+fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Flags, String> {
     let mut cfg = Config {
         rows: 1_048_576,
         body_bytes: 83,
@@ -151,10 +194,11 @@ fn parse() -> Result<Flags, String> {
         layout: Layout::Plain,
         seed: SEED,
     };
-    let (mut min_share, mut max_share, mut min_saving, mut max_spread) = (0.30, 0.95, 0.15, 1.25);
+    let (mut min_share, mut max_share, mut min_saving, mut max_spread, mut max_mix_gap) =
+        (0.30, 0.95, 0.15, 1.25, 0.05);
     let mut reps = DEFAULT_REPS;
     let mut sweep = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         if flag == "--sweep" {
             sweep = true;
@@ -181,15 +225,17 @@ fn parse() -> Result<Flags, String> {
             "--max-share" => max_share = num(&value)?,
             "--min-saving" => min_saving = num(&value)?,
             "--max-spread" => max_spread = num(&value)?,
+            "--max-mix-gap" => max_mix_gap = num(&value)?,
             other => return Err(format!("unknown flag {other}")),
         }
     }
     if sweep && cfg.layout != Layout::Plain {
         return Err("--sweep runs layout plain only".into());
     }
+    cfg.validate()?;
     Ok(Flags {
         cfg,
-        bars: Bars::new(min_share, max_share, min_saving, max_spread)?,
+        bars: Bars::new(min_share, max_share, min_saving, max_spread, max_mix_gap)?,
         reps: validate_reps(reps)?,
         sweep,
     })
@@ -219,24 +265,23 @@ struct Timed<'a> {
     object: &'a [u8],
     word: &'a str,
     matcher: &'a PhraseMatcher,
-    slices: &'a ClassSlices<'a>,
+    cells: &'a ClassCells,
     blocks: &'a [PrecheckBlock],
 }
 
 impl Timed<'_> {
-    fn reference(&self, rows: &[&[u8]]) -> Option<f64> {
-        time_per_row(rows.len(), || {
-            let mut n = 0usize;
-            for b in black_box(rows) {
-                n += usize::from(self.matcher.matches(b));
-            }
-            black_box(n);
+    /// `PhraseMatcher::matches` over `cells`, slices of the blocks' contiguous
+    /// bytes. A class's list holds only that class's cells, so the loop tests
+    /// no tag. Ns per cell of the list.
+    fn reference(&self, cells: &[CellRange]) -> Option<f64> {
+        time_per_row(cells.len(), || {
+            black_box(count_matches(self.matcher, self.blocks, black_box(cells)));
         })
     }
 
     /// One timing of loop `id`, in ns per row.
     fn run(&self, id: usize, pre: &mut Precheck) -> Option<f64> {
-        let rows = self.slices.all.len();
+        let rows = self.cells.all.len();
         match id {
             0 => time_per_row(rows, || {
                 black_box(scan_pass(self.reader, self.object, None).expect("decode pass"));
@@ -244,10 +289,10 @@ impl Timed<'_> {
             1 => time_per_row(rows, || {
                 black_box(scan_pass(self.reader, self.object, Some(self.word)).expect("scan pass"));
             }),
-            2 => self.reference(&self.slices.all),
-            3 => self.reference(&self.slices.absent),
-            4 => self.reference(&self.slices.byte),
-            5 => self.reference(&self.slices.hit),
+            2 => self.reference(&self.cells.all),
+            3 => self.reference(&self.cells.absent),
+            4 => self.reference(&self.cells.byte),
+            5 => self.reference(&self.cells.hit),
             6 => time_per_row(rows, || {
                 let mut n = 0usize;
                 for b in black_box(self.blocks) {
@@ -266,12 +311,12 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
     let object = build_object(&bodies)?;
     let reader = RlogReader::new(&object, &rlog_config()).map_err(|e| format!("open: {e}"))?;
     let matcher = PhraseMatcher::new(&cfg.word);
-    let slices = split_by_class(&bodies, &classes);
     let blocks = precheck_blocks(&bodies);
+    let cells = class_cells(&blocks, &classes);
 
     let decode = scan_pass(&reader, &object, None)?;
     let scan = scan_pass(&reader, &object, Some(&cfg.word))?;
-    let counts = class_match_counts(&matcher, &slices);
+    let counts = class_match_counts(&matcher, &blocks, &cells);
     let mut pre = Precheck::new(&cfg.word);
     let bits: usize = blocks.iter().map(|b| pre.run(b)).sum();
     let dict_page = body_page_is_dict(&object)?;
@@ -298,7 +343,7 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
             object: &object,
             word: &cfg.word,
             matcher: &matcher,
-            slices: &slices,
+            cells: &cells,
             blocks: &blocks,
         };
         let mut samples: Vec<Vec<f64>> = vec![Vec::new(); LOOPS];
@@ -318,6 +363,12 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
         figures.reference_absent_ns = med(3);
         figures.reference_byte_ns = med(4);
         figures.reference_hit_ns = med(5);
+        figures.reference_mix_ns = reference_mix_ns(
+            &fx,
+            figures.reference_absent_ns,
+            figures.reference_byte_ns,
+            figures.reference_hit_ns,
+        );
         figures.precheck_ns = med(6);
         figures.spread_max = if complete { spread_max(&samples) } else { None };
     }
@@ -375,4 +426,55 @@ fn main() {
         }
     }
     std::process::exit(run_exit_code(&verdicts));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Flags, String> {
+        parse_from(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn defaults_parse() {
+        let f = parse_args(&[]).expect("defaults");
+        assert_eq!(f.cfg.rows, 1_048_576);
+        assert_eq!(f.bars.max_mix_gap.to_bits(), 0.05f64.to_bits());
+    }
+
+    #[test]
+    fn bad_flags_are_refused_naming_the_flag() {
+        for (args, flag) in [
+            (vec!["--absent-share", "1.5"], "--absent-share"),
+            (vec!["--absent-share", "-0.1"], "--absent-share"),
+            (vec!["--absent-share", "NaN"], "--absent-share"),
+            (vec!["--absent-share", "inf"], "--absent-share"),
+            (vec!["--hit-share", "1.5"], "--hit-share"),
+            (vec!["--hit-share", "-0.1"], "--hit-share"),
+            (vec!["--hit-share", "NaN"], "--hit-share"),
+            (
+                vec!["--absent-share", "0.8", "--hit-share", "0.3"],
+                "--hit-share",
+            ),
+            (vec!["--rows", "0"], "--rows"),
+            (vec!["--body-bytes", "7"], "--body-bytes"),
+            (vec!["--word", "-error"], "--word"),
+            (vec!["--word", ""], "--word"),
+            (vec!["--max-mix-gap", "1.5"], "--max-mix-gap"),
+            (vec!["--max-mix-gap", "NaN"], "--max-mix-gap"),
+            (vec!["--max-mix-gap", "-0.1"], "--max-mix-gap"),
+            (vec!["--reps", "2"], "--reps"),
+        ] {
+            let Err(e) = parse_args(&args) else {
+                panic!("{args:?} was accepted");
+            };
+            assert!(e.contains(flag), "{args:?}: {e}");
+        }
+        // The edges are accepted.
+        assert!(parse_args(&["--body-bytes", "8"]).is_ok());
+        assert!(parse_args(&["--absent-share", "0.7", "--hit-share", "0.3"]).is_ok());
+        assert!(parse_args(&["--max-mix-gap", "0"]).is_ok());
+        assert!(parse_args(&["--max-mix-gap", "1"]).is_ok());
+    }
 }
