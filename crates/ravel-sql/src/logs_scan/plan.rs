@@ -4588,6 +4588,138 @@ mod carried_directory_reservation_tests {
         );
     }
 
+    /// ADR-5173 decision 1: two sub-bound segments at a plan concurrency of 3,
+    /// fewer than partitions. On the threshold route (a confirmed `ts` TopK in
+    /// either direction and a read cache) both are left unplanned and the
+    /// plan pass issues no GET. With no TopK, or with a TopK and no read
+    /// cache, the partition-count rule stands and both are planned. A scan on
+    /// the route with no sub-bound segment plans every segment, and its
+    /// serve-if-fits verdict is the one it has off the route.
+    ///
+    /// FLIP: keying the rule on `stripe_blocks` alone leaves both unplanned
+    /// with no TopK; keying it on `topk` alone leaves both unplanned with no
+    /// read cache; answering yes at a count of 0 withholds the last scan.
+    #[tokio::test]
+    async fn sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route() {
+        use ravel_logseg::decoded_cache::DecodedColumnCache;
+
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for seq in [31u64, 32] {
+            let obj = object(seq, 1);
+            let key = format!("t/route{seq}.rlog");
+            store
+                .put(&key, bytes::Bytes::from(obj.clone()), PutOptions::default())
+                .await
+                .expect("put");
+            segments.push(seg_ref(&key, &obj, 1, seq));
+        }
+        let cache = Arc::new(DecodedColumnCache::new(1 << 30, None));
+        let ctx = |fetcher: LogSegmentFetcher| PartitionCtx {
+            fetcher: fetcher.with_decoded_cache(Arc::clone(&cache)),
+            tenant_hash: TENANT,
+            query: LogQuery::new(0, 100).with_content(Predicate::Contains {
+                key: "k".into(),
+                needle: "row".into(),
+                negated: false,
+            }),
+            columns: ColumnSelection::all(),
+            projected_fraction: 1.0,
+            phase_accounting: PhaseAccounting::new(),
+            budget: ScanBudget::unlimited(&PhaseAccounting::new()),
+            serve_deferred: Default::default(),
+            key_index_route: None,
+        };
+        let sub_bound = || ctx(LogSegmentFetcher::new(store.clone()));
+        assert!(
+            segments
+                .iter()
+                .all(|seg| !sub_bound().fetcher.plans_segment(seg)),
+            "both segments are sub-bound"
+        );
+        let plan_gets = |ctx: &PartitionCtx| {
+            ctx.phase_accounting
+                .snapshot()
+                .phase(ravel_query::QueryPhase::Plan)
+                .s3_requests(ravel_types::accounting::AccountedOp::Get)
+        };
+
+        for direction in [TopKDirection::Ascending, TopKDirection::Descending] {
+            let on_route = sub_bound();
+            let counts = compute_plan_counts(
+                &on_route,
+                &RoutesCell::new(),
+                &segments,
+                3,
+                true,
+                Some(direction),
+            )
+            .await
+            .expect("plan counts");
+            assert!(
+                counts.is_unplanned(0) && counts.is_unplanned(1),
+                "{direction:?}: unplanned on the route"
+            );
+            assert!(counts.segs[0].is_none() && counts.segs[1].is_none());
+            assert_eq!((counts.full_reads, plan_gets(&on_route)), (0, 0));
+            let units = counts.publish(&segments, &[0, 1], true, 3);
+            assert_eq!(units.len(), 2, "{direction:?}: one unit per segment");
+            for unit in &units {
+                assert!(unit.unplanned);
+                assert_eq!(unit.pair, Some(catalog_span(&unit.seg)));
+            }
+            assert!(!counts.serves_deferred(), "an unplanned scan is withheld");
+        }
+
+        // Off the route, by either condition, the count rule stands: 2 < 3.
+        for (stripe_blocks, topk) in [
+            (true, None),
+            (false, Some(TopKDirection::Descending)),
+            (false, Some(TopKDirection::Ascending)),
+            (false, None),
+        ] {
+            let off_route = sub_bound();
+            let counts = compute_plan_counts(
+                &off_route,
+                &RoutesCell::new(),
+                &segments,
+                3,
+                stripe_blocks,
+                topk,
+            )
+            .await
+            .expect("plan counts");
+            let case = format!("stripe_blocks {stripe_blocks}, topk {topk:?}");
+            assert!(
+                !counts.is_unplanned(0) && !counts.is_unplanned(1),
+                "{case}: planned off the route"
+            );
+            assert_eq!(counts.full_reads, 2, "{case}: each read whole in the plan");
+            assert!(counts.serves_deferred(), "{case}");
+        }
+
+        // On the route with no sub-bound segment the answer is no.
+        let above = ctx(LogSegmentFetcher::new(store.clone())
+            .with_block_range_threshold(1)
+            .with_projection_break_even_bytes(Some(1)));
+        assert!(segments.iter().all(|seg| above.fetcher.plans_segment(seg)));
+        let counts = compute_plan_counts(
+            &above,
+            &RoutesCell::new(),
+            &segments,
+            3,
+            true,
+            Some(TopKDirection::Descending),
+        )
+        .await
+        .expect("plan counts");
+        assert!(!counts.is_unplanned(0) && !counts.is_unplanned(1));
+        assert!(
+            counts.serves_deferred(),
+            "a scan that plans every segment is served"
+        );
+    }
+
     /// A [`RoutesCell`] already holding `routes` and no figures, so the plan
     /// pass reads them without routing.
     fn routed(routes: Vec<Option<SegmentRoute>>) -> RoutesCell {
