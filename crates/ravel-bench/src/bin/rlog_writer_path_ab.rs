@@ -696,6 +696,8 @@ struct PartResult {
     gathered_records: u64,
     /// Rows the feed arm's first repetition handed to the writer.
     fed_records: u64,
+    /// Rows per run the feed arm used.
+    feed_run_rows: usize,
     /// Thread CPU of settings recovery, including the POSTINGS probe encode.
     settings_cpu_s: f64,
     samples: [Vec<Sample>; ARM_COUNT],
@@ -972,6 +974,7 @@ fn measure_part(
             decode_gather_cpu_s,
             gathered_records,
             fed_records,
+            feed_run_rows: steps.feed_run_rows,
             settings_cpu_s,
             samples,
             variations,
@@ -1389,7 +1392,6 @@ fn report(
     flags: &WriterFlags,
     repetitions: usize,
     threads: Option<&ThreadsResult>,
-    feed_run_rows: usize,
 ) -> (Value, Vec<String>) {
     let footer_records: u64 = parts.iter().map(|p| p.footer_records).sum();
     let decoded_records: u64 = parts.iter().map(|p| p.records).sum();
@@ -1515,7 +1517,7 @@ fn report(
         "decode_rebuild_us_per_record": decode_rebuild_us,
         "decode_gather_us_per_record": parts.iter().map(|p| p.decode_gather_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
         "gathered_records": gathered_records,
-        "feed_run_rows": feed_run_rows,
+        "feed_run_rows": parts.first().map(|p| p.feed_run_rows),
         "feed_records": fed_records,
         "feed_decode_gather_append_us_per_record": feed_window,
         "feed_encode_us_per_record": feed_encode,
@@ -2079,7 +2081,6 @@ fn main() {
         &flags,
         args.repetitions,
         Some(&threads),
-        args.feed_run_rows,
     );
     println!(
         "{}",
@@ -2261,7 +2262,6 @@ mod tests {
             &flags(),
             1,
             None,
-            8,
         );
         let r = check_feed_ratio(&doc, (0.0, f64::MAX)).expect("present once");
         assert!(r > 0.0);
@@ -2346,7 +2346,6 @@ mod tests {
             &flags(),
             1,
             None,
-            8,
         );
         let failures = without_wall_share(failures);
         assert!(failures.is_empty(), "{failures:?}");
@@ -2370,16 +2369,7 @@ mod tests {
         assert!(mismatches.iter().any(|m| m.arm == Arm::Row));
         let first = results[0].footer_records;
         assert!(first < totals.footer_records);
-        let (_, failures) = report(
-            &results,
-            &mismatches,
-            totals,
-            Value::Null,
-            &wrong,
-            1,
-            None,
-            8,
-        );
+        let (_, failures) = report(&results, &mismatches, totals, Value::Null, &wrong, 1, None);
         for arm in ARMS {
             let want = format!(
                 "arm {}: processed {first} records, the input parts' footers sum to {}",
@@ -2746,7 +2736,6 @@ mod tests {
                 &flags(),
                 1,
                 Some(&t),
-                8,
             );
             let failures = without_wall_share(failures);
             assert!(failures.is_empty(), "{failures:?}");
