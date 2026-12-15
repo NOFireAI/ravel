@@ -63,6 +63,8 @@ struct Exchange {
     worker_calls: u64,
     /// Requests the worker's store simulated beyond one per call.
     worker_extra: u64,
+    /// The sizes of the three segment objects, summed.
+    object_bytes: u64,
 }
 
 /// A loopback worker over `store` that serves metrics, logs and spans slices
@@ -198,7 +200,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
     assert_eq!(
         crate::distrib::partition::partition_snapshot(&snapshot, 4).len(),
         2,
-        "two shards, two worker slices"
+        "two shards, which `Distributed` sends as two slices"
     );
     let (fetcher, server) = spawn_worker_over(worker_backend, remote.clone()).await;
     let config = EngineConfig::default();
@@ -292,6 +294,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
         own_calls: own_store.calls().len() as u64,
         worker_calls: worker_store.calls().len() as u64,
         worker_extra: worker_store.extra_requests(),
+        object_bytes: segments.iter().map(|seg| seg.object_size).sum(),
     }
 }
 
@@ -324,6 +327,11 @@ async fn assert_the_workers_extra_requests_are_folded(path: Path, want: Expected
             run.folded.s3_requests(AccountedOp::Get),
             want.own_calls + want.worker_calls,
             "{path:?}: the GET figure counts store calls, the coordinator's and the worker's"
+        );
+        assert_eq!(
+            run.folded.s3_bytes(AccountedOp::Get),
+            run.object_bytes,
+            "{path:?}: each call read one object whole, and the byte figure is their sizes"
         );
     }
     assert_eq!(plain.own.s3_get_extra_requests(), 0);
