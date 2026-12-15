@@ -2341,11 +2341,14 @@ explicit `--catalog-cache-max-bytes` bounds the catalog byte cache, each on
 either path; neither flag reaches the other cache. The column-statistics
 cache is the third hard carve: 2% of the budget
 (`--column-stats-cache-max-bytes` overrides it), and a flat 64 MiB when
-memory cannot be read. The catalog's process-wide record-cache budget is the
-fourth: 2% of the budget, never below 90,000,000 bytes, and 10% of a budget
-below 900,000,000 bytes (`--catalog-record-cache-max-bytes` overrides it), and none when memory
-cannot be read (ADR-3513). Whatever remains after the four carves
-(`memory_budget_bytes` minus the sum of the four resolved hard carves)
+memory cannot be read. The catalog's process-wide record-cache budget is not
+a carve: 2% of the budget, never below 90,000,000 bytes, and 10% of a budget
+below 900,000,000 bytes (`--catalog-record-cache-max-bytes` overrides it), and
+none when memory cannot be read; the record caches reserve the bytes they hold
+on the shared accountant below, up to that budget, and decline an entry that
+does not fit (ADR-3513, the record-cache charge amendment). Whatever remains
+after the three carves (`memory_budget_bytes` minus the sum of the three
+resolved hard carves)
 sizes a single shared `ravel_memory::MemoryBudget`
 accountant, one instance per process, that the SQL executor's per-tenant
 memory accountants and the PromQL engine's RSEG and RLOG fetchers all reserve
@@ -2417,8 +2420,8 @@ too, defined below).
 `ravel_memory_budget_bytes` is the ceiling of the shared accountant, which is
 the POST-carve remainder: the startup log's `memory_remainder_bytes`, not the
 `memory_budget_bytes` it is named after. Both figures appear in that log, and
-on the 30 GiB reference host they differ by the four hard carves,
-10,222,022,163 bytes (about 10.2 GB, the log's `memory_hard_caps_bytes`), so
+on the 30 GiB reference host they differ by the three hard carves,
+9,620,726,742 bytes (about 9.6 GB, the log's `memory_hard_caps_bytes`), so
 a dashboard comparing the gauge against the pre-carve line will find bytes it
 cannot account for.
 The gauge reads `u64::MAX` (unlimited) on the fallback path, which is any host
