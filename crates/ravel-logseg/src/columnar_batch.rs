@@ -777,6 +777,18 @@ impl ColumnarLogBatch {
         self.check(true)
     }
 
+    /// [`Self::validate`] without its content passes: every length, offset,
+    /// validity, stream-directory, column-uniqueness, nested-slot and
+    /// dictionary-id check, but not the UTF-8 of `Str` cells, nested cells'
+    /// canonical bytes, or dictionary entries against cell bytes. For a
+    /// producer whose cells are UTF-8 and canonical by construction, such as
+    /// [`crate::ColumnarCellAppender`]. Tests
+    /// `validate_structure_refuses_a_corrupted_offset` and
+    /// `validate_structure_leaves_str_utf8_to_validate`.
+    pub fn validate_structure(&self) -> Result<(), LogSegError> {
+        self.check(false)
+    }
+
     /// [`Self::validate`], or with `content` false only its structural
     /// checks: everything but the UTF-8 of `Str` cells, the canonical bytes
     /// of nested cells, and dictionary entries against cell bytes.
@@ -3245,6 +3257,56 @@ mod tests {
                 &format!("dyn column \"k\" (index 0) {want}"),
             );
         }
+    }
+
+    #[test]
+    fn validate_structure_refuses_a_corrupted_offset() {
+        let mut batch = minimal_batch(2);
+        batch
+            .validate_structure()
+            .expect("the minimal batch passes");
+        batch.body = non_monotonic();
+        assert_malformed(
+            batch.validate_structure(),
+            "body offsets are malformed: offset 2 is 3 but offset 1 before it is 5",
+        );
+
+        let mut batch = minimal_batch(2);
+        let mut validity = Bitmap::new();
+        validity.push(true);
+        validity.push(true);
+        batch.dyn_columns.push(DynColumn {
+            name: "k".into(),
+            field_type: FieldType::Str,
+            cells: DynCells::Str(non_monotonic()),
+            validity,
+        });
+        assert_malformed(
+            batch.validate_structure(),
+            "dyn column \"k\" (index 0) offsets are malformed",
+        );
+    }
+
+    #[test]
+    fn validate_structure_leaves_str_utf8_to_validate() {
+        let mut batch = minimal_batch(1);
+        let mut cells = VarBytes::new();
+        cells.push(&[0xff, 0xfe]);
+        let mut validity = Bitmap::new();
+        validity.push(true);
+        batch.dyn_columns.push(DynColumn {
+            name: "k".into(),
+            field_type: FieldType::Str,
+            cells: DynCells::Str(cells),
+            validity,
+        });
+        batch
+            .validate_structure()
+            .expect("UTF-8 is a content check");
+        assert_malformed(
+            batch.validate(),
+            "dyn column \"k\" (index 0) cell 0 is not UTF-8",
+        );
     }
 
     #[test]
