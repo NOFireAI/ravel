@@ -6258,7 +6258,12 @@ impl SqlExecutor {
         wall.drain_ns = elapsed_ns(drain_started);
 
         // The stream drained cleanly: the plan's LogsScanExec counters are now
-        // final, so read them off the plan we kept.
+        // final, so read them off the plan we kept. The scan-entry split in
+        // them (`BlockCounts::scan_wire`) and the scan entry the caller
+        // snapshots afterwards are charged by the same call of each read
+        // (`QueryAccounting::child`), neither when a stream is dropped, so
+        // the order of the two reads, and whether `stream` is still alive
+        // at either, changes no figure.
         let blocks = stream.block_counts();
         let (spill, by_operator) = stream.spill_counts();
         (
