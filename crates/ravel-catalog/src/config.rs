@@ -375,6 +375,12 @@ pub fn derive_record_cache_process_max_bytes(memory_budget_bytes: u64) -> u64 {
 /// caches, from a cache that keeps at least [`Self::floor_bytes_per_cache`]
 /// after giving it up. When no cache can give one up, the floors win and the
 /// total stays above the budget.
+///
+/// This budget is not a reservation. Each entry, with or without it, reserves
+/// its charge on the catalog's memory budget
+/// ([`Catalog::with_memory_budget`](crate::Catalog::with_memory_budget)) while
+/// it is held, and is declined when that budget refuses (ADR-3513,
+/// record-cache charge amendment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordCacheBudget {
     /// The process-wide charge the eviction holds both caches of every

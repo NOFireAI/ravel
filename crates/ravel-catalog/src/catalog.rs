@@ -851,6 +851,8 @@ impl Catalog {
         let decoded = DecodedCaches::default();
         decoded.set_max_bytes(config.decoded_cache_max_bytes);
         let (cache, compaction_cache) = RecordCaches::split(config.record_cache_budget);
+        let memory_budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        cache.set_memory_budget(Arc::clone(&memory_budget));
         Ok(Catalog {
             store,
             config,
@@ -887,7 +889,7 @@ impl Catalog {
             #[cfg(test)]
             column_stats_decode_job_fault: None,
             column_stats_part_ceiling_override: None,
-            memory_budget: Arc::new(ravel_memory::MemoryBudget::unlimited()),
+            memory_budget,
             decode_reserve_retries: Arc::new(AtomicU64::new(0)),
             read_gate: None,
             monotonic_clock: Arc::new(ravel_cpu_gate::InstantClock::new()),
@@ -913,8 +915,14 @@ impl Catalog {
     /// ([`Catalog::column_stats_budget_skips`]). Call it before the catalog
     /// serves a read: parts already cached stay charged to the budget they were
     /// decoded under.
+    ///
+    /// The commit-record and compaction-record caches charge the same budget
+    /// for the bytes each entry holds, and decline an entry the budget has no
+    /// room for (ADR-3513, record-cache charge amendment;
+    /// [`Catalog::commit_record_cache_declined`]).
     #[must_use]
     pub fn with_memory_budget(mut self, budget: Arc<ravel_memory::MemoryBudget>) -> Self {
+        self.cache.set_memory_budget(Arc::clone(&budget));
         self.memory_budget = budget;
         self
     }
@@ -2341,6 +2349,23 @@ impl Catalog {
     /// cache; exported with `cache="compaction"`.
     pub fn compaction_record_cache_counters(&self) -> RecordCacheCounters {
         self.compaction_cache.counters()
+    }
+
+    /// Admissions to the commit-record cache declined since the process
+    /// started because this catalog's memory budget
+    /// ([`Catalog::with_memory_budget`]) refused the bytes the entry would
+    /// hold: an entry the resolve then used uncached, or a cached entry's
+    /// derivation (ADR-3513, record-cache charge amendment). Neither fails the
+    /// resolve. Exported as `ravel_catalog_record_cache_declined_total` with
+    /// `cache="commit"`.
+    pub fn commit_record_cache_declined(&self) -> u64 {
+        self.cache.declined()
+    }
+
+    /// [`Catalog::commit_record_cache_declined`] for the L1 compaction-record
+    /// cache; exported with `cache="compaction"`.
+    pub fn compaction_record_cache_declined(&self) -> u64 {
+        self.compaction_cache.declined()
     }
 
     /// Cumulative decompressed body bytes of the column-statistics objects
@@ -14682,6 +14707,82 @@ mod tests {
             RecordCacheTotals::default(),
             "no compaction record was resolved"
         );
+        assert_eq!(
+            catalog.memory_budget().reserved(),
+            896 * RECORDS,
+            "the default unlimited budget's ledger holds the charged bytes"
+        );
+    }
+
+    /// ADR-3513, record-cache charge amendment: the record caches charge the
+    /// budget installed by `with_memory_budget` for exactly what they hold,
+    /// whether it is installed before or after the other builder calls.
+    ///
+    /// RED: drop the `self.cache.set_memory_budget(...)` line from
+    /// `with_memory_budget` and `reserved()` reads 0.
+    #[tokio::test]
+    async fn resolved_records_are_charged_to_the_installed_memory_budget() {
+        const RECORDS: u64 = 10;
+        let store = Arc::new(MemoryStore::new());
+        let (range, now_ns) = publish_record_grid(&store, 1, 1, RECORDS, 500_000).await;
+        for budget_first in [true, false] {
+            let budget = Arc::new(ravel_memory::MemoryBudget::new(1 << 30));
+            let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+            let catalog = if budget_first {
+                catalog
+                    .with_memory_budget(Arc::clone(&budget))
+                    .with_monotonic_clock(Arc::new(FrozenMono))
+                    .with_decoded_cache_max_bytes(1 << 20)
+            } else {
+                catalog
+                    .with_monotonic_clock(Arc::new(FrozenMono))
+                    .with_decoded_cache_max_bytes(1 << 20)
+                    .with_memory_budget(Arc::clone(&budget))
+            };
+            let snapshot = catalog
+                .resolve(&tenant(), Signal::Metrics, range, &[], now_ns)
+                .await
+                .expect("resolve");
+            assert_eq!(snapshot.segments.len(), RECORDS as usize);
+            assert_eq!(
+                catalog.commit_record_cache_totals().charged_bytes,
+                896 * RECORDS,
+                "budget first: {budget_first}"
+            );
+            assert_eq!(
+                budget.reserved(),
+                896 * RECORDS,
+                "budget first: {budget_first}"
+            );
+        }
+    }
+
+    /// ADR-3513, record-cache charge amendment: on a memory budget with no
+    /// room left, the resolve still returns the record's segment, the cache
+    /// does not hold it, `reserved()` does not move, and the declined counter
+    /// reads 1. The budget's own refusal counters do not move either.
+    ///
+    /// RED: ignore the refused reservation and admit anyway, and the cache
+    /// holds one entry; or fail the resolve on it, and `expect` panics.
+    #[tokio::test]
+    async fn a_full_memory_budget_declines_the_record_and_the_resolve_succeeds() {
+        let store = Arc::new(MemoryStore::new());
+        let (range, now_ns) = publish_record_grid(&store, 1, 1, 1, 500_000).await;
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(1_000));
+        let _holder = budget.reserve(1_000).expect("fills the budget");
+        let catalog = Catalog::new(store.clone(), config(1))
+            .expect("catalog")
+            .with_memory_budget(Arc::clone(&budget));
+        let snapshot = catalog
+            .resolve(&tenant(), Signal::Metrics, range, &[], now_ns)
+            .await
+            .expect("a declined admission fails nothing");
+        assert_eq!(snapshot.segments.len(), 1);
+        assert_eq!(catalog.cache.entry_count(&tenant()), 0);
+        assert_eq!(budget.reserved(), 1_000);
+        assert_eq!(catalog.commit_record_cache_declined(), 1);
+        assert_eq!(catalog.compaction_record_cache_declined(), 0);
+        assert_eq!(budget.accounted_refusals(), 0);
     }
 
     /// Issue #2752: a commit-record GET that fails during the prewarm surfaces
