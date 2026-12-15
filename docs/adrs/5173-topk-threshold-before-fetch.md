@@ -162,9 +162,11 @@ before any predicate, and count every stream.
   288 plan GETs and 0.37 GB, then 1.8 to 4.8 GB in the scan phase to
   decode 97 to 304 blocks.
 - Q68, Q72 and Q73 name one `service.name`. The adapter declares a
-  `service.name` key index (5087, lines 277-282 of that ADR's file), so
-  these three take the KEY_IDX route: a planned object's units hold only
-  the blocks the key is in.
+  `service.name` key index, and ADR-5087 records Q73 and Q76 reading
+  KEY_IDX (lines 277-279 of that ADR's file); Q76 is Q68's filter with no
+  `ORDER BY` (queries.sql:176-177). Inferred from that for Q68 and Q72,
+  recorded for Q73: these three take the KEY_IDX route, where a planned
+  object's units hold only the blocks the key is in.
 - Q68, Q69, Q72 and Q73 keep a `FilterExec` above the scan: an equality
   on `service.name` and a comparison on `severity_num` are pushed down as
   `Inexact` (crates/ravel-sql/src/logs_pushdown.rs:474-517). That filter
@@ -264,7 +266,143 @@ decision they forced is the staging.
 
 ## Decision
 
-PENDING: decision
+The decisions are numbered as the issue asks them. Each of decisions 1 to
+6 states stage A in full. Stage B follows them as a deferred stage.
+Decision 5 lists the earlier decisions stage A changes and points at
+their texts below; decisions 7, 8 and 9 are the band, other-ADR and task
+sections of this ADR.
+
+**Stage A in one paragraph.** A unit of the planned route carries the
+pair of `ts` values that bound its own blocks, and a partition that takes
+a unit tests the TopK's current bound against that pair before it opens
+the unit. A unit the bound excludes is not fetched. The units, their
+order, their owners and the read that fetches one are today's. Two route
+rules make the test reachable where it pays: a statement the fast path
+takes today moves to the planned route when the catalog's spans do not
+already separate its objects, and an object at or under the plan bound
+stays one whole-object unit at every partition count.
+
+Throughout, **the threshold route** means a logs scan for which both
+hold:
+
+- its TopK on `ts` is confirmed (`active_topk`,
+  crates/ravel-sql/src/logs_scan/mod.rs:2505-2507; confirmation at
+  threshold.rs:246-256 and 283-324);
+- a read cache is wired (`stripe_blocks`, mod.rs:2654), the gate the
+  global row-group order already uses (plan.rs:1137).
+
+`P` is the scan's partition count. The server derives its fetch
+concurrency as two per core, 32 on a 16-core host
+(services/ravel-server/src/config.rs:5862-5870, 6712-6713), and the
+adapter sets no partition flag (benchmarks/searchbench/ravel/start:36-39);
+`P` = 32 on the measured box is predicted from that, and T6 reads it off
+the run before it applies a band.
+
+```mermaid
+flowchart TD
+  R["resolve: catalog snapshot"] --> F{"fast path conditions hold,<br/>some object is above the plan bound,<br/>and more than P catalog spans overlap?"}
+  F -->|"no: spans separate the objects"| FP["fast path as today:<br/>whole objects in visit order,<br/>segment-span skip"]
+  F -->|"yes, or the statement is planned today"| PL["plan pass, as today: tail sections of<br/>every object above the plan bound"]
+  PL --> Q["one shared queue, today's order:<br/>row-group units with their ts pair,<br/>unplanned objects with their catalog span"]
+  Q --> T{"a partition takes a unit:<br/>does the current bound<br/>exclude the unit's pair?"}
+  T -->|"yes"| S["not fetched: counted as skipped<br/>before fetch, rows counted as consumed"]
+  T -->|"no, or no bound, or no pair"| B["fetch the unit with today's read:<br/>one fenced run per row group"]
+  B --> D["before each decode: read the bound again,<br/>skip or decode (unchanged)"]
+  D --> H["rows reach the one TopK heap,<br/>which publishes a tighter bound"]
+  H --> T
+  S --> T
+```
+
+### 1. The unit of fetch is today's unit, and it carries its own bound
+
+Stage A adds no unit and resizes none.
+
+- **Descending.** A unit is one surviving row group of one planned
+  segment (`global_runs`, plan.rs:1604-1641).
+- **Ascending.** A unit is a run of row groups of one segment, as the
+  deal merges them today (the same function, its ascending arm). The
+  pair below is taken over the whole run. A run of several groups is
+  excluded only when every group in it is, so an ascending scan saves
+  less than a descending one; open question 5 measures it.
+- **An object at or under the plan bound** is one unplanned unit, read
+  whole once.
+
+Every unit carries a **pair**, the two values the exclusion test reads
+for it. The table is the whole definition; there is no other kind of
+unit on the threshold route (`PlanCounts::units` returns the global runs
+whenever a global order exists, plan.rs:1236-1239).
+
+| kind of unit | where it is published | the pair the test reads | when it carries no pair |
+|---|---|---|---|
+| planned run of row groups (`UnitBlocks::Groups`) | plan.rs:1310-1320 | the least SKIP_IDX level-0 `min_ts` and the greatest `max_ts` over the blocks the unit owns (its `indices`: the survivors, or the KEY_IDX probe's subset of them) | any block it owns has no level-0 entry, or an entry with `min_ts > max_ts` |
+| unplanned object at or under the plan bound (`UnitBlocks::Unplanned`) | plan.rs:1291-1304 | the catalog span, `min_event_ts_ns` and `max_event_ts_ns`, as today | never; an inverted span is a pair the test never excludes |
+| unplanned object the KEY_IDX probe left (plan.rs:962-966) | plan.rs:1291-1304 | the catalog span, as today | never; as above |
+| whole segment on the fast path (off the threshold route) | mod.rs:3872-3880 | the catalog span, as today | never; as above |
+
+The test is `TsBound::excludes(min, max)` (threshold.rs:82-88) on that
+pair and nothing else. **A unit with no pair is never excluded before
+its fetch.** An inverted pair is never excluded either, by the `min <=
+max` clause of the test itself. The pair is not the sort key: a row group
+with an unbounded block sorts by `i64::MAX` or `i64::MIN`
+(plan.rs:1488-1511), and those sentinels are never handed to the test.
+The plan computes each row group's pair where it computes the group's
+keys (plan.rs:184-193), because the directories may be released before
+the scan runs, and a run's pair is folded from its groups' pairs when the
+run is published (plan.rs:1310-1320).
+
+**Why the pair is taken over the blocks the unit owns.** A block the plan
+pruned is not read by the unit, so its bounds say nothing about the rows
+the unit can deliver. On the KEY_IDX route a unit's blocks are the key's
+blocks, and a pair over the whole row group would keep a unit whose only
+recent block belongs to another service.
+
+**The read.** A unit that is not excluded is opened as today: the subset
+open with `OwnedBlocks`, coalesced at the policy's gap, fenced at the
+other units' pages, with the size and coverage crossovers as they stand
+(Context, "What a planned unit costs today"). Stage A adds no read mode,
+no gap constant and no latch.
+
+**Objects at or under the plan bound.** On the threshold route such an
+object is one unplanned unit at every partition count:
+`skips_sub_bound_plans` (plan.rs:596-616) answers yes whatever the count
+of such objects. Three reasons.
+
+- A row-group unit of such an object reads the whole object
+  (log_fetcher.rs:8583-8611). Under `--cache-admit tail` that read is not
+  admitted, so several units of one object read it several times unless a
+  carried copy is held (the carry is bounded to `P` objects,
+  plan.rs:1016-1035). One unit reads it once.
+- Its per-block bounds would cost a plan read, and for an object every
+  block of which survives they add nothing: the union of all blocks'
+  bounds is the catalog span.
+- Planning it today reads it whole in the plan phase, before any
+  threshold exists (decision 2, "What is read before a threshold
+  exists").
+
+The partition-count rule exists so that few unplanned objects do not
+leave partitions idle. Under a confirmed TopK every partition takes from
+one shared queue, so an unplanned unit idles nobody. Off the threshold
+route the rule stands.
+
+**Request counts and wire bytes of the candidate units, scan phase,
+predicted.** The block and group counts are the Context table's; bytes
+are the derived tenant averages (63,957 bytes per block for three
+columns; 1.946 MB of three columns and 3.387 MB whole per row group).
+
+| unit and read | Q69 GETs | Q69 wire | Q74 GETs | Q74 wire |
+|---|---|---|---|---|
+| today, measured (whole statement) | 2,126 | 5.16 GB | 772 | 7.26 GB |
+| stage A: row group, today's read, groups holding a needed block | 229 | 229 x 1.946 = 446 MB to 229 x 3.387 = 776 MB | 232 | 451 MB to 786 MB |
+| stage B: one block, today's read (one fenced run) | 231 | 14.8 MB to 782 MB | 234 | 15.0 MB to 793 MB |
+| stage B: one block, 64 KiB gap, at 4 ranges (5 for Q69) | 231 x 5 = 1,155 | above 14.8 MB | 234 x 4 = 936 | above 15.0 MB |
+
+The last row's byte figures are lower bounds because 63,957 bytes leaves
+out `stream_ref` (and `severity_num` for Q69). Its range counts are one
+per stored column read; the hard bound is three extents per column
+(two pages and a dictionary page, page_dir.rs:37-40, 115-117), 12 per
+block and 15 for Q69.
+
+PENDING: decision-2
 
 ## Rejected alternatives
 
