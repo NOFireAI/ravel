@@ -350,7 +350,18 @@ The other flags:
       (read-mode event to spill event), in the build (spill event to built
       event) and after it, their wall, `route_share_of_process_cpu`, the
       build's own read, order, append, cut and encode timers as wall per
-      record, and `part_put_wall_us_per_record`.
+      record, and `part_put_wall_us_per_record`. On the scatter route it
+      also carries eleven encode keys: one per writer encode section,
+      `build_encode_SECTION_wall_us_per_record` (SECTION is the
+      `EncodeSections` field name without `_ns`: `sort_group`,
+      `column_build`, `page_encode`, `group_layout`, `section_zstd`,
+      `bloom`, `postings`, `skip_key_idx`, `framing`),
+      `build_encode_sections_sum_wall_us_per_record`, and
+      `build_encode_unattributed_pct`, which is 100 times (`encode_ns` minus
+      the section sum) over `encode_ns`, signed. The nine are wall summed over
+      the encode tasks, like `encode_ns`. The two derived keys are null when
+      `encode_ns` or a section is absent or `encode_ns` is zero. The table
+      prints them on a `scatter encode sections (wall us/record):` line.
   - `output_identity`: `l1_segment_keys` sorted, `l1_segments_blake3` over
     every key and its bytes in that order, `compaction_record_key` and
     `compaction_record_blake3`. Two runs that published the same objects
@@ -420,6 +431,13 @@ The bin exits 1, after printing the document, when any of these is true:
   exactly once in the serialized `run`, with a non-null value. The 5
   `WORKLOAD_FIGURES` must each appear exactly once in `workload` as a
   number.
+- On a scatter run (`run.route` is `scatter`): `scatter.built_events` is not
+  exactly 1; any of the five build timer keys, the nine encode section keys
+  or the two derived keys is missing, duplicated or null in the serialized
+  `run`; or `build_encode_unattributed_pct` is below 0 (the sections sum to
+  more than `encode_ns`) or above **5.0** (`MAX_ENCODE_UNATTRIBUTED_PCT`, the
+  band `rlog_writer_path_ab` holds the same window to). The other routes are
+  not checked.
 - `workload.records_counted` differs from `records_in`.
 - Under `--shape cluster`, fields per record falls outside **25 to 35** or
   the constant-cell share outside **0.78 to 0.86** (the `_before_drop`
