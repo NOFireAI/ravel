@@ -3841,19 +3841,41 @@ acts only on a unit that has a CPU budget (B1): with
 start with `--maintain-unit-cpu-idle-cores` and no
 `--maintain-unit-cpu-budget`, with a message naming both flags.
 
-I2. *Two tiers.* With the setting on, a unit's budget has two sets of
-permits. The share's permits are B1's. The idle permits number the usable
-cores less the unit's core share, and at most the threads of the pool of I3;
-a unit whose share is every usable core has none. A step of B2 that asks
-while a share permit is free takes it. One that finds no share permit free
-takes an idle permit when one is free. One that finds neither waits for the
-first permit of either tier to be given back. A step holds one permit, of
-one tier, for as long as it runs.
+I2. *Two tiers.* With the setting on, a unit's budget has two tiers. The
+share's permits are B1's, per unit and unchanged. The idle tier has no
+permits of its own: the process bounds it. The process counts the permits
+held under every budgeted unit, of either tier (`ProcessCpu` in
+`crates/ravel-maintain/src/unit_cpu.rs`), and hands out an idle permit only
+while that count is below the usable cores. A unit whose share is every
+usable core has no idle tier. A step of B2 that asks while a share permit
+of its unit is free takes it. One that finds none free takes an idle permit
+when the process's count allows one. One that is refused waits for a share
+permit of its unit or for the count to allow an idle permit, whichever
+comes first. A step holds one permit, of one tier, for as long as it runs.
+
+A per-unit count of idle permits, the usable cores less the share for each
+unit, was specified first and rejected in review. Four units with a share
+of 2 each on 8 cores would each have had 6 idle permits beside the 8 share
+permits they hold together, and the pool of I3 would have run up to 6
+low-priority steps beside 8 at the default priority.
+
+The process bounds the idle tier only. A share permit is handed out as B1
+says, whatever the process's count is, so a share step does not wait for
+an idle step, which runs at low priority. The cost is that the count can pass
+the usable cores: when a unit starts steps on its share while other units
+hold idle permits, more permits than usable cores are held until those idle
+steps return, by at most the share permits taken since. No idle permit is
+handed out while the count is at or above the usable cores. A share permit
+given back while a step of its unit waits goes to that step and stays
+counted in between.
 
 I3. *Where an idle step runs.* On the process's maintenance CPU pool
 (`MaintainCpuPool` in `crates/ravel-maintain/src/unit_cpu.rs`): threads
-named `ravel-maint-cpu-N`, started once, by the first unit that has idle
-permits, as many as that unit's idle permits and at least 1. On Linux each
+named `ravel-maint-cpu-N`, started once, by the first unit that has an idle
+tier, as many as there are usable cores and at least 1, whatever that
+unit's share is. The permits of I2 bound the work and not the threads, so a
+thread with no job waits on the pool's queue; each is started with a stack
+of 2 MiB (`MAINTAIN_CPU_STACK_BYTES`). On Linux each
 thread sets its own nice value to 19 before it takes a job, through
 `rustix::process::setpriority_process`, with no `unsafe` code; on Linux that
 call applies to the calling thread. On any other target the nice value is
@@ -3864,9 +3886,10 @@ lower its nice value again (the planning read for issue #3853, fleet task
 a0fd3a82; no test here checks it), and the blocking pool also runs the
 write gate's ingest encodes (ADR-1702). A thread that cannot set its
 priority takes no job, and when none can the unit runs on its share alone
-and the process logs a warning. Units that run at once each have their own
-idle permits and share the one pool, so a step that holds an idle permit
-can wait for a pool thread; that wait is in none of I7's figures. A step
+and the process logs a warning. Units that run at once share the one pool.
+A step that holds an idle permit can wait for a pool thread when the pool
+started fewer threads than it asked for; that wait is in none of I7's
+figures. A step
 under a share permit runs where B3 says, at the priority of the pool it
 runs on.
 
@@ -3897,9 +3920,9 @@ more fields, all 0 with the setting off:
 
 | Field | Meaning |
 |---|---|
-| `cpu_idle_cores` | The idle permits. 0 with the setting off, with no budget, and for a unit whose share is every usable core. |
-| `cpu_idle_peak_running` | The most idle permits held at once. |
-| `cpu_idle_busy_ns` | The time steps ran under an idle permit, summed over the steps, timed as `cpu_busy_ns` is. |
+| `cpu_idle_cores` | The usable cores less the unit's share: the most idle permits the unit could hold at once, an upper bound it shares with every other budgeted unit of the process and not a count reserved for it. 0 with the setting off, with no budget, and for a unit whose share is every usable core. |
+| `cpu_idle_peak_running` | The most idle permits the unit held at once. |
+| `cpu_idle_busy_ns` | The time the unit's steps ran under an idle permit, summed over the steps, timed as `cpu_busy_ns` is. |
 
 With an idle tier, B7's `cpu_peak_running` and `cpu_busy_ns` count the
 share's permits and the steps under them only, and `cpu_wait_ns` is the
@@ -3994,18 +4017,35 @@ reads the nice value back with `rustix::process::getpriority_process`: 19 in
 a step under an idle permit, on a thread named `ravel-maint-cpu-N`, and the
 value the test started with (0 in the run of 2026-12-14) in four steps
 under share permits, on a tokio worker and on the test's thread.
-`a_step_takes_an_idle_permit_only_when_no_share_permit_is_free` pins I2 on
-2 share and 3 idle permits, with the free and held permits of both tiers
-checked after every grant;
+`a_step_takes_an_idle_permit_only_when_no_share_permit_is_free` pins I2 for
+one unit of 2 on 5 usable cores, with the permits held on both tiers and
+the room left on the process checked after every grant, and a share permit
+given back to a waiter still counted before the waiter holds it.
+`two_units_of_two_on_six_cores_run_six_steps_at_once_and_never_seven` pins
+I2 across units: two units of 2 on 6 usable cores, every step held inside
+its body, run 6 steps at once, 2 share permits per unit and 2 idle permits
+in all, a fourth step of each unit is refused, and the process's count and
+a count taken inside the steps both peak at exactly 6 over the run. Against
+a per-unit idle count that test fails with 8 permits held.
+`four_units_of_two_on_eight_cores_start_an_idle_step_only_below_eight` pins
+the case the per-unit count was rejected for: with the 8 share permits held
+every unit's third step is refused, one idle step starts once 7 are held,
+and the count peaks at 8.
+`a_share_step_is_not_refused_by_idle_steps_that_started_before_it` pins
+what I2 does not bound: a unit of 2 on 6 cores holds 2 share and 4 idle
+permits, a second unit's 2 share permits make 8, and the next idle permit
+is handed out only when 5 are held.
 `busy_time_is_counted_on_the_tier_a_step_ran_under` pins I7's two busy
 figures on an injected clock;
 `a_panicking_idle_step_gives_its_permit_back_and_keeps_its_thread` pins I6
 for `UnitCpuPermit::run` and the pool's thread;
 `an_idle_step_logs_to_its_callers_dispatcher` pins the tracing dispatcher;
-and `a_units_idle_permits_are_the_usable_cores_above_its_share` pins I2's
-count. In `crates/ravel-maintain/src/rlog/scatter_build.rs`,
+and `a_units_idle_cores_are_the_usable_cores_above_its_share` pins I7's
+`cpu_idle_cores` and I3's thread count, 8 for a first unit with a share of
+7 of 8 cores. In `crates/ravel-maintain/src/rlog/scatter_build.rs`,
 `a_budget_of_two_with_three_idle_cores_runs_five_steps_at_once_and_never_six`
-builds with five range workers under 2 share and 3 idle permits, each
+builds with five range workers under a share of 2, alone on a process of 5
+usable cores, each
 worker's first encode held inside its body: a count taken inside the steps
 peaks at exactly 5, the share's permits at exactly 2 and the idle tier's at
 exactly 3, and under a budget of 2 with no idle tier the count peaks at 2
@@ -4018,7 +4058,9 @@ per part. The scatter differential test
 `f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures`
 compares every object a unit leaves with no budget, with the idle setting
 and no budget, under the budget alone and under both, and pins I7's
-fields. In `crates/ravel-maintain/src/compact.rs`,
+fields: on a share of 2 of 8 cores `cpu_idle_cores` is 6, and the unit,
+alone on its process, starts each idle step with fewer than 8 permits
+held. In `crates/ravel-maintain/src/compact.rs`,
 `budgeted_route_model_build_term_is_the_measured_units_core_cost`,
 `budgeted_route_model_prices_the_five_measured_units`,
 `budgeted_route_model_follows_the_spill_workers_and_the_share`,

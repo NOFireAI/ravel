@@ -460,9 +460,9 @@ struct RoutePlan {
     range_bound: WorkerBound,
     /// The unit's CPU budget of `share` permits under
     /// [`CompactorConfig::rlog_unit_cpu_budget`], else none, with an idle
-    /// tier of the usable cores above `share` under
-    /// [`CompactorConfig::rlog_unit_cpu_idle_cores`]. The spill and the
-    /// build take their permits from this one budget.
+    /// tier under [`CompactorConfig::rlog_unit_cpu_idle_cores`], bounded
+    /// over every budgeted unit of the process at the usable cores. The
+    /// spill and the build take their permits from this one budget.
     cpu: UnitCpu,
 }
 

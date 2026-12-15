@@ -1177,8 +1177,10 @@ while ingest and queries keep the machine busy. Holding a gate permit
 through that time would keep the permit from a query for as long. Off the
 gate, the job holds only its idle permit, which no query takes.
 
-**What still bounds these jobs.** The unit's idle permits, at most the
-pool's threads (ADR-3853, idle cores amendment, I2 and I3). The pool's
+**What still bounds these jobs.** The process's bound on idle permits: one
+is handed out only while the permits held under every budgeted unit, of
+either tier, are fewer than the usable cores (ADR-3853, idle cores
+amendment, I2). The pool's
 threads are its own, neither tokio workers nor blocking threads, so a job
 there takes no thread the gates' jobs or the runtime use. No gated
 maintenance unit carries a byte charge (Task 10), so leaving the gate drops
@@ -1186,7 +1188,7 @@ no memory accounting.
 
 **Tests.** In `crates/ravel-maintain/src/rlog/scatter_build.rs`,
 `an_encode_under_an_idle_permit_is_no_read_gate_job` builds a unit with five
-range workers under 2 share and 3 idle permits and holds five encodes
+range workers under a share of 2 on 5 usable cores and holds five encodes
 inside their bodies. The gate's running count, read as each step enters,
 peaks at exactly 2 while 5 steps run, and the `compaction` site's jobs plus
 the encodes and read-backs that ran under idle permits are two per part,
