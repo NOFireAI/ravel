@@ -36,6 +36,7 @@ pub mod get_latency;
 #[cfg(feature = "sql-latency")]
 pub mod groupby_scaling;
 pub mod harness;
+pub mod has_word_stage0;
 pub mod ingest;
 pub mod ingest_query_trial;
 pub mod l1_listing_charge;
