@@ -345,11 +345,12 @@ fn open_segment_fast(ctx: Arc<PartitionCtx>, seg: SegmentRef, by_column_chunk: b
     }
 }
 
-/// How many of one partition's ranged fast-path segment opens may be held at
-/// once, counting the segment being drained (ADR-2414 decision A2): the
+/// How many of one partition's fast-path segment opens may be held at once,
+/// counting the segment being drained (ADR-2414 decision A2): the
 /// partition's share of the process's GET permits, `store_get_concurrency /
 /// partitions`, and at least 2 so the next segment's round trips always
-/// overlap the current one's decode.
+/// overlap the current one's decode. Whole-object opens are further held to
+/// one prefetch behind the current open ([`LogScanStream::top_up_prefetch`]).
 pub(super) fn fast_path_prefetch_share(store_get_concurrency: usize, partitions: usize) -> usize {
     (store_get_concurrency / partitions.max(1)).max(2)
 }
@@ -367,10 +368,13 @@ fn is_fetch_memory_refusal(e: &DataFusionError) -> bool {
     )
 }
 
-/// A ranged fast-path open issued ahead of its partition's turn to drain
-/// its segment (ADR-2414 decision A2), held in that partition's
-/// [`PrefetchSlot`]. It is the same [`open_segment_fast`] future the
-/// sequential open would build, polled from
+/// A fast-path open issued ahead of its partition's turn to drain its
+/// segment (ADR-2414 decision A2), held in that partition's
+/// [`PrefetchSlot`]: any number of ranged opens up to the partition's
+/// share, or at most one whole-object open, which is then the slot's last
+/// entry ([`LogScanStream::top_up_prefetch`]). It is the same
+/// [`open_segment_fast`] future the sequential open would build, on the
+/// route `by_chunk` records, polled from
 /// [`LogScanStream::drive_prefetches`] until it resolves; the resolved open
 /// is kept, error included, until the segment's turn comes, so an error is
 /// reported for the segment that produced it and only once the segments
@@ -383,6 +387,9 @@ struct Prefetch {
     owned: OwnedSeg,
     /// When the open was issued: the start of this segment's `open_elapsed`.
     issued: Instant,
+    /// The route the open was issued on: `true` ranged, `false` one
+    /// whole-object GET.
+    by_chunk: bool,
     open: PrefetchOpen,
 }
 
@@ -660,6 +667,11 @@ impl PrefetchPool {
 
     fn is_off(&self) -> bool {
         self.off.load(Ordering::SeqCst)
+    }
+
+    /// The statement's partition count: one slot per partition.
+    fn partitions(&self) -> usize {
+        self.slots.len()
     }
 
     /// Claims `partition`'s slot for the stream `execute` is building.
@@ -1262,46 +1274,81 @@ impl LogScanStream {
             .add_elapsed(self.origin);
     }
 
-    /// Issue the ranged opens of this partition's next owned segments, in
-    /// owned order, into its slot of the statement's [`PrefetchPool`], until
-    /// [`Self::prefetch_share`] opens are held counting the current one
-    /// (ADR-2414 decision A2). Only behind a ranged current segment, only
-    /// while the next owned segment is itself a ranged open (the first
-    /// whole-object segment stays in `work` and opens sequentially at its
-    /// turn), and never once a revocation has turned the statement's
-    /// pipeline off.
-    fn top_up_prefetch(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
-        if !self.current_by_chunk || self.prefetch_pool.is_off() {
+    /// Issue the opens of this partition's next owned segments, in owned
+    /// order, on the route [`PartitionCtx::open_by_column_chunk`] picks for
+    /// each, into its slot of the statement's [`PrefetchPool`] (ADR-2414
+    /// decision A2), never once a revocation has turned the statement's
+    /// pipeline off. At most [`Self::prefetch_share`] opens are held counting
+    /// the current one, whichever route the current one took.
+    ///
+    /// A ranged open is issued while no whole-object prefetch sits in the
+    /// slot. A whole-object open is issued only when `current_resolved` (the
+    /// current open has resolved, so its own reservation is taken), when no
+    /// whole-object prefetch is already in the slot, and when the fetch
+    /// memory budget's unreserved bytes are at least the object's size times
+    /// the partition count plus one; it is then the slot's last entry, so a
+    /// partition holds at most two whole objects, the current and the next.
+    /// A whole-object open refused only by that headroom is counted in
+    /// `whole_object_prefetch_headroom_skips` and opens at its turn.
+    fn top_up_prefetch(&mut self, cx: &mut Context<'_>, current_resolved: bool) -> DFResult<()> {
+        if self.prefetch_pool.is_off() {
             return Ok(());
         }
+        let headroom_factor = u64::try_from(self.prefetch_pool.partitions())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
         loop {
-            let ranged = self
+            let Some(by_chunk) = self
                 .work
                 .front()
-                .is_some_and(|next| self.ctx.open_by_column_chunk(&next.seg));
-            if !ranged {
+                .map(|next| self.ctx.open_by_column_chunk(&next.seg))
+            else {
                 break;
-            }
+            };
             let ordinal = {
                 let mut slot = self.prefetch_pool.slot(self.partition)?;
                 // Re-read under the lock: a revoker sets `off` before it
                 // drains this slot, so nothing pushed here outlives a drain.
-                if self.prefetch_pool.is_off() || slot.prefetched.len() + 1 >= self.prefetch_share {
+                if self.prefetch_pool.is_off()
+                    || slot.prefetched.len() + 1 >= self.prefetch_share
+                    || slot.prefetched.iter().any(|p| !p.by_chunk)
+                {
                     break;
+                }
+                if !by_chunk {
+                    if !current_resolved {
+                        break;
+                    }
+                    let needed = self
+                        .work
+                        .front()
+                        .map_or(u64::MAX, |next| next.seg.object_size)
+                        .saturating_mul(headroom_factor);
+                    if self.ctx.fetcher.fetch_memory_unreserved() < needed {
+                        self.blocks.whole_object_prefetch_headroom_skips.add(1);
+                        break;
+                    }
                 }
                 let Some(next) = self.work.pop_front() else {
                     break;
                 };
                 let ordinal = next.ordinal;
-                let open = open_segment_fast(Arc::clone(&self.ctx), next.seg.clone(), true);
+                let open = open_segment_fast(Arc::clone(&self.ctx), next.seg.clone(), by_chunk);
                 slot.prefetched.push_back(Prefetch {
                     owned: next,
                     issued: Instant::now(),
+                    by_chunk,
                     open: PrefetchOpen::InFlight(open),
                 });
+                if !by_chunk {
+                    self.blocks.whole_object_prefetches.add(1);
+                }
                 ordinal
             };
             self.mark_segment_at(ordinal, "seg_open_start_offset");
+            if !by_chunk {
+                break;
+            }
         }
         self.drive_prefetches(cx)
     }
@@ -2133,14 +2180,15 @@ impl LogScanStream {
                     // The next owned segment's open was issued ahead of its
                     // turn (ADR-2414 decision A2). Everything the sequential
                     // walk records for a fast-path segment is recorded here,
-                    // at its turn and in owned order; every prefetch is a
-                    // ranged open.
+                    // at its turn and in owned order, on the route the open
+                    // was issued on.
                     if let Some(Prefetch {
                         owned:
                             OwnedSeg {
                                 seg, ordinal, rows, ..
                             },
                         issued,
+                        by_chunk,
                         open,
                     }) = prefetch
                     {
@@ -2154,13 +2202,13 @@ impl LogScanStream {
                         this.current_dirs = None;
                         this.current_whole_object = None;
                         this.current_unplanned = false;
-                        this.current_by_chunk = true;
+                        this.current_by_chunk = by_chunk;
                         this.retrying = false;
                         this.block_cursor = 0;
                         this.consecutive_fallbacks = 0;
                         this.blocks.segments_opened.add(1);
-                        this.blocks.record_fast_path_route(true);
-                        this.ctx.record_open_shape(true);
+                        this.blocks.record_fast_path_route(by_chunk);
+                        this.ctx.record_open_shape(by_chunk);
                         this.ctx.record_data_object_touched();
                         this.count_current_open = !this.plan_opened(ordinal);
                         match open {
@@ -2187,7 +2235,7 @@ impl LogScanStream {
                                         } else {
                                             LogScanState::Rows(Box::new(scan))
                                         };
-                                        if let Err(e) = this.top_up_prefetch(cx) {
+                                        if let Err(e) = this.top_up_prefetch(cx, true) {
                                             return this.fail(e);
                                         }
                                     }
@@ -2321,7 +2369,9 @@ impl LogScanStream {
                 // topped up, so its first reservation goes first (its later
                 // ones can still follow a prefetch's); the top-up then
                 // runs whether it resolved or is still in flight, which keeps
-                // the next segments' round trips overlapping this one's.
+                // the next segments' round trips overlapping this one's. A
+                // whole-object prefetch waits for the resolved open, so the
+                // headroom it checks already excludes the current object.
                 LogScanState::Opening(fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(Some(scan))) => {
                         this.retrying = false;
@@ -2345,7 +2395,7 @@ impl LogScanStream {
                         } else {
                             LogScanState::Rows(Box::new(scan))
                         };
-                        if let Err(e) = this.top_up_prefetch(cx) {
+                        if let Err(e) = this.top_up_prefetch(cx, true) {
                             return this.fail(e);
                         }
                     }
@@ -2365,7 +2415,7 @@ impl LogScanStream {
                     }
                     Poll::Pending => {
                         this.blocks.open_pending_polls.add(1);
-                        if let Err(e) = this.top_up_prefetch(cx) {
+                        if let Err(e) = this.top_up_prefetch(cx, false) {
                             return this.fail(e);
                         }
                         return Poll::Pending;
