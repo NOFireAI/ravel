@@ -753,5 +753,6 @@ Plan task T7 (#2694) shipped the ordered block skip that the code cites as
 "decision 6". It skips a block after the block's bytes are fetched.
 ADR-5173 specifies the skip from here on: the pair of stored bounds each
 kind of unit is tested on, the strict comparison, and the test at the take
-that keeps an excluded unit from being fetched. Decision 6 of this ADR is
-the measurement table it always was.
+that keeps the scan phase from issuing a GET for an excluded unit. A read
+the plan phase made before the take is not affected. Decision 6 of this ADR
+is the measurement table it always was.
