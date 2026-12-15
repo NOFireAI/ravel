@@ -93,8 +93,8 @@ use crate::metrics::FlushTrigger;
 use crate::shard::{InPlaceCause, InPlaceWarnings};
 #[cfg(feature = "stage-timing")]
 use crate::stage_timing::{
-    EncodeCpuSplit, EncodeJobCpu, EncodeSplit, EncodeTimer, LogCpuStage, LogStage,
-    LogStageTimings, PollCpu,
+    EncodeCpuSplit, EncodeJobCpu, EncodeSplit, EncodeTimer, LogCpuStage, LogStage, LogStageTimings,
+    PollCpu,
 };
 use crate::storage_layout::{WriterLayout, writer_layout};
 use crate::write_gate::{GATE_DEADLINE_MESSAGE, WriteGateSlot};
@@ -1227,8 +1227,7 @@ impl LogFlushCtx {
                         #[cfg(not(feature = "stage-timing"))]
                         content_hash: *blake3::hash(&bytes).as_bytes(),
                         #[cfg(feature = "stage-timing")]
-                        content_hash: encode_cpu
-                            .content_hash(|| *blake3::hash(&bytes).as_bytes()),
+                        content_hash: encode_cpu.content_hash(|| *blake3::hash(&bytes).as_bytes()),
                         bytes,
                         stats,
                     }),
@@ -1436,9 +1435,7 @@ impl LogFlushCtx {
         #[cfg(feature = "stage-timing")]
         self.stage_timings.record_cpu(
             LogCpuStage::CommitBuild,
-            self.stage_timings
-                .cpu_now()
-                .wrapping_sub(commit_build_cpu),
+            self.stage_timings.cpu_now().wrapping_sub(commit_build_cpu),
         );
         self.metrics.record_flush_phase(
             FlushPhase::CommitBuild,
@@ -8384,7 +8381,10 @@ mod tests {
                 COMMIT_BUILD_NS,
                 "the inline encode is carved out of the flush task's poll"
             );
-            assert_eq!(totals(&snap, LogCpuStage::CommitBuild), (1, COMMIT_BUILD_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::CommitBuild),
+                (1, COMMIT_BUILD_NS)
+            );
             let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
             assert_eq!(put_ns, 0);
             assert!(

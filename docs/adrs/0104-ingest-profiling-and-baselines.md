@@ -474,3 +474,64 @@ flowchart LR
 the `encode` window, but the window's figure excludes it; `bloom` is drawn
 there because the figure includes it. Summing all six stages double-counts
 `bloom` and nothing else.
+
+## Amendment (2026-12-15, issue #5195): thread-CPU stages on the logs pipeline
+
+<!-- amendment-applies: none reason="adds a second, CPU-time table beside decision 2's wall-time stages; decision 1's Instant seam, decision 2's stage table and the earlier amendment stand as written" -->
+
+The `stage-timing` seam also reads the calling thread's CPU clock
+(`ravel_logseg::stage_cpu::thread_cpu_ns`, `ClockId::ThreadCPUTime`) on the
+logs pipeline, and accumulates the readings per `LogCpuStage` in the same
+`LogStageTimings` handle. `LogStageTimings::cpu_snapshot` returns one entry
+per CPU stage that recorded a sample. The wall-time `LogStage` table,
+`snapshot`, and every figure decision 2 and the declared-statistics fold
+amendment define are unchanged. The metrics pipeline (`shard.rs`,
+`router.rs`) gets no CPU stage in this change.
+
+**The task stages.** Four CPU stages partition the CPU the logs pipeline's
+spawned work spends by task, and no nanosecond is counted under two of
+them:
+
+| Stage | What it reads |
+|---|---|
+| `shard_actor` | every poll of the shard actor the router spawns, one sample per poll |
+| `flush_task` | every poll of a spawned flush task, one sample per poll, minus the CPU of an encode job that ran inside that poll |
+| `encode_job` | the flush's encode job from the top of its closure to after the content hash, on whichever thread ran it, one sample per flush whose encode completed |
+| `page_tasks` | page encode jobs a gated flush handed to threads other than its encode job's (`EncodeStats::page_jobs_off_thread` and `page_jobs_off_thread_cpu_ns`), one sample per job |
+
+A poll is timed by a wrapper (`PollCpu`) that reads the clock before and
+after each poll of its future and records the difference, so a task that
+never completes still reports. With no write gate, or below the gate's
+inline floor, the encode job runs inside the flush task's poll; the job
+then subtracts its own CPU from that poll through a thread-local counter
+(`carve`), so it is counted under `encode_job` and not again under
+`flush_task`. On the write gate the job runs on a blocking-pool thread,
+whose CPU no flush-task poll reads. A refused encode (a stream-id
+collision, a rejected batch) records no `encode_job` sample, like `encode`,
+but its CPU is still carved out of the flush task's poll, so with no gate
+that CPU is in no stage.
+
+**The nested stages.** Every other CPU stage is counted inside one task
+stage as well, and is a breakdown of it, never a term in a sum with it:
+
+| Stage | Nested in | What it reads |
+|---|---|---|
+| `buffer_merge` | `shard_actor` | `merge_rows` or `merge_columnar` in the actor's write handlers |
+| `encode_row_sort` | `encode_job` | the writer-order sort of a row payload |
+| `encode_pivot` | `encode_job` | a row payload's stream-attribute check, its conversion to one columnar batch and the drop of the records, excluding `encode_row_sort` |
+| `declared_stats_fold` | `encode_job` | each declared-statistics fold, one sample per batch folded |
+| `content_hash` | `encode_job` | the blake3 content hash |
+| `enc_sort_group`, `enc_column_build`, `enc_page_encode`, `enc_group_layout`, `enc_section_zstd`, `enc_bloom`, `enc_postings`, `enc_skip_key_idx`, `enc_framing` | `encode_job` | the writer thread's CPU by section (`EncodeStats::sections_cpu`), one sample per flush each; a page job the encode job ran itself is inside `enc_page_encode` |
+| `put` | `flush_task` | every poll of the data object PUT retry future |
+| `commit_build` | `flush_task` | the commit record build |
+| `commit_publish` | `flush_task` | every poll of the commit publish retry future |
+
+Within `encode_job` the nested stages do not overlap one another; the
+job's remainder (writer construction, the push of each batch) is in none
+of them. Sample counts of the per-poll stages count polls, not flushes.
+
+**No decision reads them.** Decision 1's boundary holds for the CPU
+figures exactly as for the wall-time ones: no control flow, flush trigger,
+flush identity or backpressure choice reads a CPU stage, and only the bench
+reporter reads `cpu_snapshot`. Unit tests may replace the CPU clock
+(`LogStageTimings::set_test_cpu_clock`, compiled only under `cfg(test)`).

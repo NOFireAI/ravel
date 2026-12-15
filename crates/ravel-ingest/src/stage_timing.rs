@@ -16,6 +16,15 @@
 //! (`LogStageTimings::set_test_clock`, compiled only under `cfg(test)`), so
 //! the split between those two stages can be pinned exactly.
 //!
+//! The logs pipeline also reads the calling thread's CPU clock
+//! (`ravel_logseg::stage_cpu::thread_cpu_ns`, `ClockId::ThreadCPUTime`) for
+//! the [`LogCpuStage`] figures (ADR-0104, thread-CPU stages amendment). The
+//! four task stages (`shard_actor`, `flush_task`, `encode_job`,
+//! `page_tasks`) do not overlap: an encode job that runs inside a flush
+//! task's poll is carved out of it. Every other CPU stage is nested inside
+//! one of the four. Unit tests may replace the CPU clock
+//! (`LogStageTimings::set_test_cpu_clock`, `cfg(test)` only).
+//!
 //! The accumulated values are read ONLY by the bench reporter (next wave). No
 //! control-flow, flush trigger, flush identity, or backpressure choice reads a
 //! stage timing. That property is what keeps ADR-0104's `clock.rs` exception
@@ -457,16 +466,25 @@ mod imp {
         pub(crate) fn pivot<R>(&self, f: impl FnOnce() -> R) -> R {
             let sorted_before = self.row_sort.get().unwrap_or(0);
             let (out, ns) = self.time(f);
-            let sorted = self.row_sort.get().unwrap_or(0).saturating_sub(sorted_before);
-            self.pivot
-                .set(Some(self.pivot.get().unwrap_or(0).saturating_add(ns.saturating_sub(sorted))));
+            let sorted = self
+                .row_sort
+                .get()
+                .unwrap_or(0)
+                .saturating_sub(sorted_before);
+            self.pivot.set(Some(
+                self.pivot
+                    .get()
+                    .unwrap_or(0)
+                    .saturating_add(ns.saturating_sub(sorted)),
+            ));
             out
         }
 
         /// Runs one declared-statistics fold as one `DeclaredStatFold` sample.
         pub(crate) fn fold<R>(&self, f: impl FnOnce() -> R) -> R {
             let (out, ns) = self.time(f);
-            self.fold_samples.set(self.fold_samples.get().saturating_add(1));
+            self.fold_samples
+                .set(self.fold_samples.get().saturating_add(1));
             self.fold_ns.set(self.fold_ns.get().saturating_add(ns));
             out
         }
@@ -527,7 +545,7 @@ mod imp {
         encode: StageCell,
         bloom: StageCell,
         /// One cell per [`LogCpuStage`], indexed by its declaration order.
-        cpu: [StageCell; 21],
+        cpu: [StageCell; LogCpuStage::ALL.len()],
         /// Replaces `Instant::now()` at the [`EncodeTimer`] boundaries, so a
         /// test can pin the encode and fold figures exactly.
         #[cfg(test)]
