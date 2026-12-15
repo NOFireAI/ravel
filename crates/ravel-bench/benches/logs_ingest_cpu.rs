@@ -116,6 +116,7 @@ fn parse_args() -> Result<Args, String> {
             );
         }
     }
+    args.run.rows_per_object_band_given = band_given;
     args.run.validate().map_err(|e| e.to_string())?;
     Ok(args)
 }

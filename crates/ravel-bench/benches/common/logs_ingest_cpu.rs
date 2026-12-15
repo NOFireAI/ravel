@@ -34,7 +34,7 @@ use ravel_catalog::{DeclaredColumnType, DeclaredTypedColumn, TenantConfig, Tenan
 use ravel_ingest::{
     AdmissionController, AdmissionLimits, CountLimit, FlushPhase, IngestByteBudget,
     IngestByteBudgetLimit, IngestConfig, IngestRouter, LogIngestRouter, PendingAckBudget,
-    RateLimit, SpanIngestRouter, SystemClock,
+    RateLimit, SpanIngestRouter, SystemClock, buffer_memory_backstop_bytes,
 };
 use ravel_logseg::{LogStreamId, RlogConfig, RlogReader};
 use ravel_object_store::memory::MemoryStore;
@@ -1405,6 +1405,9 @@ pub struct RunConfig {
     /// unlimited.
     pub max_ingest_buffer_bytes: Option<u64>,
     pub rows_per_object_band: (f64, f64),
+    /// Whether the caller passed the band explicitly; `validate` decides on
+    /// this, not on the band's value.
+    pub rows_per_object_band_given: bool,
     /// Requests the single-thread replay decodes, projects and normalizes.
     pub replay_requests: usize,
     pub hooks: TestHooks,
@@ -1420,6 +1423,7 @@ impl Default for RunConfig {
             target_bytes: None,
             max_ingest_buffer_bytes: None,
             rows_per_object_band: RequestShape::Cluster.rows_per_object_band(),
+            rows_per_object_band_given: false,
             replay_requests: 200,
             hooks: TestHooks::default(),
         }
@@ -1432,6 +1436,9 @@ pub enum RunConfigError {
     /// `target_bytes` is set while the rows-per-object band is still the
     /// shape default, which is stated against `DEFAULT_TARGET_BYTES`.
     TargetBytesWithDefaultBand { target_bytes: usize },
+    /// `target_bytes` is zero, which would seal whatever is buffered on every
+    /// flush tick.
+    ZeroTargetBytes,
 }
 
 impl std::fmt::Display for RunConfigError {
@@ -1442,6 +1449,7 @@ impl std::fmt::Display for RunConfigError {
                 "--target-bytes {target_bytes} needs an explicit --rows-per-object-band: the \
                  default band is stated against 8 MiB"
             ),
+            RunConfigError::ZeroTargetBytes => write!(f, "--target-bytes must be non-zero"),
         }
     }
 }
@@ -1449,15 +1457,16 @@ impl std::fmt::Display for RunConfigError {
 impl std::error::Error for RunConfigError {}
 
 impl RunConfig {
-    /// Refuses a `target_bytes` override whose rows-per-object band is still
-    /// one of the shape defaults.
+    /// Refuses a zero `target_bytes`, and a `target_bytes` override whose
+    /// rows-per-object band was not given explicitly.
     pub fn validate(&self) -> Result<(), RunConfigError> {
-        if let Some(target_bytes) = self.target_bytes
-            && [RequestShape::Cluster, RequestShape::Grouped]
-                .iter()
-                .any(|s| s.rows_per_object_band() == self.rows_per_object_band)
-        {
-            return Err(RunConfigError::TargetBytesWithDefaultBand { target_bytes });
+        if let Some(target_bytes) = self.target_bytes {
+            if target_bytes == 0 {
+                return Err(RunConfigError::ZeroTargetBytes);
+            }
+            if !self.rows_per_object_band_given {
+                return Err(RunConfigError::TargetBytesWithDefaultBand { target_bytes });
+            }
         }
         Ok(())
     }
@@ -1504,6 +1513,13 @@ fn unlimited_admission() -> Arc<AdmissionController> {
             series_creation_rate: RateLimit::Unlimited,
         },
     ))
+}
+
+fn budget_limit(cfg: &RunConfig) -> IngestByteBudgetLimit {
+    match cfg.max_ingest_buffer_bytes {
+        Some(n) if n > 0 => IngestByteBudgetLimit::Bounded(n),
+        _ => IngestByteBudgetLimit::Unlimited,
+    }
 }
 
 fn ingest_config(cfg: &RunConfig) -> anyhow::Result<IngestConfig> {
@@ -1725,6 +1741,10 @@ pub struct RunReport {
     pub target_bytes: usize,
     /// The byte budget ceiling; `None` when unlimited.
     pub budget_limit_bytes: Option<u64>,
+    /// The log router's per-buffer memory backstop, as
+    /// `ravel_ingest::buffer_memory_backstop_bytes` resolves it for this run's
+    /// config and budget; a number for an unlimited budget too.
+    pub backstop_bytes: usize,
     /// Highest estimated in-flight bytes the shared budget held.
     pub budget_peak_bytes: u64,
     /// Requests the shared budget shed at its ceiling.
@@ -1792,6 +1812,7 @@ pub fn run(
     cfg.validate()?;
     let ingest = ingest_config(cfg)?;
     let target_bytes = ingest.target_bytes;
+    let backstop_bytes = buffer_memory_backstop_bytes(&ingest, budget_limit(cfg));
     let max_flush_delay_ms = ingest.max_flush_delay.as_millis() as u64;
     let mut bodies = fixture.bodies.clone();
     if cfg.hooks.drop_one_line {
@@ -1816,6 +1837,7 @@ pub fn run(
         max_flush_delay_ms,
         target_bytes,
         budget_limit_bytes: timed.budget_limit_bytes,
+        backstop_bytes,
         budget_peak_bytes: timed.budget_peak_bytes,
         budget_sheds: timed.budget_sheds,
         clients: cfg.clients,
@@ -1894,10 +1916,7 @@ async fn timed_run(
     if cfg.declare_typed_columns {
         declare_typed_columns(store.as_ref(), fixture.config.shape).await?;
     }
-    let limit = match cfg.max_ingest_buffer_bytes {
-        Some(n) if n > 0 => IngestByteBudgetLimit::Bounded(n),
-        _ => IngestByteBudgetLimit::Unlimited,
-    };
+    let limit = budget_limit(cfg);
     let (state, router, budget) = gateway_state(store.clone(), ingest, limit);
     let app = ravel_server::otlp_http::router(state);
     let next = Arc::new(AtomicUsize::new(0));
@@ -2645,6 +2664,7 @@ pub fn report_json(r: &RunReport) -> Value {
         "max_flush_delay_ms": r.max_flush_delay_ms,
         "target_bytes": r.target_bytes,
         "budget_limit_bytes": r.budget_limit_bytes,
+        "backstop_bytes": r.backstop_bytes,
         "budget_peak_bytes": r.budget_peak_bytes,
         "budget_sheds": r.budget_sheds,
         "clients": r.clients,
@@ -2702,8 +2722,9 @@ pub fn report_table(r: &RunReport) -> String {
     );
     let _ = writeln!(
         s,
-        "target_bytes {} | budget limit {} peak {} bytes sheds {}",
+        "target_bytes {} | backstop {} bytes | budget limit {} peak {} bytes sheds {}",
         r.target_bytes,
+        r.backstop_bytes,
         r.budget_limit_bytes
             .map_or_else(|| "unlimited".to_string(), |n| format!("{n} bytes")),
         r.budget_peak_bytes,
