@@ -71,7 +71,11 @@
 //! takes that unit opens it with one
 //! whole-object read and prunes blocks from the directory that read already
 //! holds. With fewer such segments, every segment takes the plan-then-stripe
-//! route described here. For a query with KEY_IDX equalities (ADR-2707) the
+//! route described here, except on the threshold route of ADR-5173 (a
+//! confirmed `ts` TopK with a read cache wired), where such a segment is
+//! unplanned at every partition count: its unit is tested on its catalog span
+//! when a partition takes it, and a plan would read it whole before the TopK
+//! has a bound. For a query with KEY_IDX equalities (ADR-2707) the
 //! plan pass probes the KEY_IDX of each such segment above the block-range
 //! threshold ([`LogSegmentFetcher::probe_segment_keyed`]), whatever the
 //! projection break-even: an absent key drops it with no block read, and any
