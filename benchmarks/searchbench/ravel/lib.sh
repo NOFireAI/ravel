@@ -188,3 +188,28 @@ sb_server_pid() {
 sb_utc_now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
+
+# sb_load_json WINDOW_FILE: print the load.json document on stdout. It reads
+# these shell variables: load_start, load_end (epoch seconds), files, expected,
+# written, counted (whole numbers), cpu, ingest_s, fold_s, declare_s,
+# visible_s, verify_s (seconds), and SB_COMPACT_S, SB_SEAL_WAIT_S,
+# SB_COMPACT_PASSES, SB_COMPACTED, SB_BELOW_MIN (set by
+# sb_compact_until_sealed). An unset or non-numeric one fails the jq program.
+# No jq variable is named after a jq keyword: jq 1.6 does not compile one.
+sb_load_json() {
+  jq -n --arg load_start "$load_start" --arg load_end "$load_end" --argjson files "$files" \
+    --argjson expected "$expected" --argjson written "$written" --argjson counted "$counted" \
+    --arg cpu "$cpu" --arg ingest "$ingest_s" --arg compact "$SB_COMPACT_S" --arg fold "$fold_s" \
+    --arg sealwait "$SB_SEAL_WAIT_S" --argjson passes "$SB_COMPACT_PASSES" \
+    --argjson compacted "$SB_COMPACTED" --argjson belowmin "$SB_BELOW_MIN" \
+    --arg declare "$declare_s" --arg visible "$visible_s" --arg verify "$verify_s" \
+    --slurpfile w "$1" \
+    '{load_start: ($load_start | tonumber), load_end: ($load_end | tonumber), files: $files,
+      rows_expected: $expected, rows_written: $written, rows_counted: $counted,
+      window: $w[0], load_process_cpu_seconds: ($cpu | tonumber),
+      compaction: {passes: $passes, buckets_compacted: $compacted, buckets_below_min: $belowmin},
+      phases: {ingest: ($ingest | tonumber), compact: ($compact | tonumber),
+               seal_wait: ($sealwait | tonumber),
+               fold: ($fold | tonumber), declare: ($declare | tonumber),
+               declared_visible: ($visible | tonumber), verify: ($verify | tonumber)}}'
+}

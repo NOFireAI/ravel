@@ -598,6 +598,43 @@ report "$CMP/report-2" 3 0
 FAKE_SLEEP=2 RAVEL_SB_SEAL_WAIT=1 run_compact
 check "compaction: a pass longer than RAVEL_SB_SEAL_WAIT does not use up the wait" eq "$RC" 0
 
+# --- sb_load_json -------------------------------------------------------------
+# The load.json document, from fixed values: exact keys, nesting and types.
+printf '{"start": 1758585600, "end": 1796744503}\n' >"$TMP/lj-window.json"
+cat >"$TMP/lj-want.json" <<'WANT'
+{"load_start": 1758585000, "load_end": 1758589000.5, "files": 3,
+ "rows_expected": 300, "rows_written": 301, "rows_counted": 302,
+ "window": {"start": 1758585600, "end": 1796744503},
+ "load_process_cpu_seconds": 12.345,
+ "compaction": {"passes": 2, "buckets_compacted": 4, "buckets_below_min": 1},
+ "phases": {"ingest": 10.5, "compact": 20.25, "seal_wait": 30, "fold": 40.125,
+            "declare": 1.5, "declared_visible": 2.5, "verify": 3.5}}
+WANT
+lj_call() {
+  (
+    # shellcheck source=ravel/lib.sh disable=SC1091
+    . "$ADAPTER/lib.sh"
+    # Read by sb_load_json.
+    # shellcheck disable=SC2034
+    load_start=1758585000 load_end=1758589000.5 files=3 expected=300 written=301 counted=302
+    # shellcheck disable=SC2034
+    cpu=12.345 ingest_s=10.5 fold_s=40.125 declare_s=1.5 visible_s=2.5 verify_s=3.5
+    # shellcheck disable=SC2034
+    SB_COMPACT_S=20.25 SB_SEAL_WAIT_S=30 SB_COMPACT_PASSES=2 SB_COMPACTED=4 SB_BELOW_MIN=1
+    [ -z "${1:-}" ] || unset "$1"
+    sb_load_json "$TMP/lj-window.json"
+  )
+}
+lj_call >"$TMP/lj-got.json" 2>"$TMP/lj-err"
+check "sb_load_json: prints the exact load.json document" \
+  eval 'diff <(jq -S . "$TMP/lj-got.json") <(jq -S . "$TMP/lj-want.json")'
+check "sb_load_json: an integer stays an integer and a fractional stays fractional" \
+  eval '[ "$(jq -c "[.files, .load_end, .phases.seal_wait, .compaction.passes]" "$TMP/lj-got.json")" = "[3,1758589000.5,30,2]" ]'
+for v in load_start load_end files expected written counted cpu ingest_s fold_s declare_s visible_s verify_s \
+  SB_COMPACT_S SB_SEAL_WAIT_S SB_COMPACT_PASSES SB_COMPACTED SB_BELOW_MIN; do
+  check "sb_load_json: fails with $v unset" eval '! lj_call "$v" >"$TMP/lj-out" 2>/dev/null'
+done
+
 # --- load-cpu-usage -----------------------------------------------------------
 # Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).
 if [ -r /proc/self/stat ]; then

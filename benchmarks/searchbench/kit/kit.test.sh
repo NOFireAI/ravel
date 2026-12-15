@@ -1391,13 +1391,56 @@ done
 # does not depend on the host's jq version. The pattern is assembled so this
 # file does not match itself.
 jq_kw='and|or|not|if|then|elif|else|end|as|def|reduce|foreach|try|catch|label|import|include|__loc__'
-jq_flag='--arg'
-kw_hits="$(grep -nE -- "${jq_flag}(json)?[[:space:]]+(${jq_kw})([[:space:]]|\$)" \
-  "$KIT_SRC/lanes.sh" "$KIT_SRC/lanes-judge" "$KIT_SRC/kit.test.sh" || true)"
-if [ -z "$kw_hits" ]; then
-  pass "lanes files: no jq variable is named after a jq keyword"
+jq_flags='--arg|--argjson|--slurpfile|--rawfile'
+jq_as='as'
+# jq_kw_hits PATH...: the lines under PATH (recursively) that name a jq
+# variable after a keyword: a keyword straight after one of the four flags, or
+# after "as" and a dollar sign. A keyword that only begins a longer name does
+# not match. Exit status above 1 from grep is returned as is.
+jq_kw_hits() {
+  local rc=0 out
+  out="$(grep -rnE -- "(${jq_flags})[[:space:]]+(${jq_kw})([[:space:]]|\$)|(^|[^[:alnum:]_])${jq_as}[[:space:]]+[\$](${jq_kw})([^[:alnum:]_]|\$)" "$@")" || rc=$?
+  [ "$rc" -le 1 ] || return "$rc"
+  [ -z "$out" ] || printf '%s\n' "$out"
+}
+kw_missing=""
+for p in "$KIT_SRC" "$HERE/../ravel" "$HERE/../searchbench.test.sh" "$HERE/../check-hits"; do
+  [ -e "$p" ] || kw_missing="$kw_missing $p"
+done
+kw_rc=0
+kw_hits="$(jq_kw_hits "$KIT_SRC" "$HERE/../ravel" "$HERE/../searchbench.test.sh" "$HERE/../check-hits")" || kw_rc=$?
+if [ -n "$kw_missing" ]; then
+  fail "searchbench tree: no jq variable is named after a jq keyword" "missing path(s):$kw_missing"
+elif [ "$kw_rc" -ne 0 ]; then
+  fail "searchbench tree: no jq variable is named after a jq keyword" "grep exited $kw_rc"
+elif [ -z "$kw_hits" ]; then
+  pass "searchbench tree: no jq variable is named after a jq keyword"
 else
-  fail "jq keyword as variable name" "$kw_hits"
+  fail "searchbench tree: no jq variable is named after a jq keyword" "$kw_hits"
+fi
+
+# The guard fires: fixtures are built at run time so this file holds no hit.
+kwd="$TMP/jq-kw-fixtures"
+mkdir -p "$kwd"
+for f in "--arg" "--argjson" "--slurpfile" "--rawfile"; do
+  printf 'jq -n %s %s "$x" .\n' "$f" "end" >"$kwd/flag$f.txt"
+done
+printf '. as $%s | .\n' "try" >"$kwd/as.txt"
+printf 'jq -n %s endpoint "$x" .\n' "--arg" >"$kwd/endpoint.txt"
+printf '. as $%s | .\n' "tryit" >"$kwd/asname.txt"
+if [ "$(jq_kw_hits "$kwd/flag--arg.txt" | wc -l | tr -d ' ')" = 1 ] \
+  && [ "$(jq_kw_hits "$kwd/flag--argjson.txt" | wc -l | tr -d ' ')" = 1 ] \
+  && [ "$(jq_kw_hits "$kwd/flag--slurpfile.txt" | wc -l | tr -d ' ')" = 1 ] \
+  && [ "$(jq_kw_hits "$kwd/flag--rawfile.txt" | wc -l | tr -d ' ')" = 1 ] \
+  && [ "$(jq_kw_hits "$kwd/as.txt" | wc -l | tr -d ' ')" = 1 ]; then
+  pass "jq keyword guard: a keyword after each flag form and after as is one hit"
+else
+  fail "jq keyword guard: fires" "a fixture gave no hit or more than one"
+fi
+if [ -z "$(jq_kw_hits "$kwd/endpoint.txt" "$kwd/asname.txt")" ]; then
+  pass "jq keyword guard: a name that only starts with a keyword gives no hit"
+else
+  fail "jq keyword guard: prefix" "endpoint or tryit matched"
 fi
 
 # --- shell syntax ------------------------------------------------------------
