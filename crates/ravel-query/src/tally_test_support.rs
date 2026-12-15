@@ -21,13 +21,16 @@ pub struct TalliedGet {
     pub requests: u64,
 }
 
+/// The HTTP requests a `get` of a key and range simulates.
+type RequestsFn = Box<dyn Fn(&str, &GetRange) -> u64 + Send + Sync>;
+
 /// A decorator whose `get` calls [`tally_request`] a caller-chosen number of
 /// times before it reads from the inner store, the way an adapter's HTTP
 /// connector would for a split read or a retried one. It yields between
 /// requests, so a call spans several polls. Every other method delegates.
 pub struct TallyingStore {
     inner: Arc<dyn ObjectStoreBackend>,
-    requests: Box<dyn Fn(&str, &GetRange) -> u64 + Send + Sync>,
+    requests: RequestsFn,
     fail_gets: AtomicBool,
     calls: Mutex<Vec<TalliedGet>>,
 }

@@ -5697,7 +5697,7 @@ async fn a_get_under_static_or_file_credentials_tallies_only_its_own_requests() 
 /// The instance-role source refreshes its credential from IMDS on the request
 /// path, inside the GET's operation scope, once the credential is within five
 /// minutes of its `Expiration`. The document served here expires two and a
-/// half minutes from now, so every signed request refreshes first. Those IMDS
+/// half minutes from now, so each read below refreshes at least once. Those IMDS
 /// requests go through the provider's own HTTP client, not the store's
 /// counting connector: IMDS sees them, and the GET's tally and the `get`
 /// attempts counter do not.
