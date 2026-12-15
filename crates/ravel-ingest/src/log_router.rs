@@ -1208,9 +1208,10 @@ impl LogIngestRouter {
     /// permit come back unsent in [`SubmitPiecesError::ShardCountMismatch`],
     /// so the caller can take the row path with them.
     ///
-    /// Each piece must pass [`ColumnarLogBatch::validate_structure`]; the
-    /// UTF-8 of its `Str` cells is the producer's to guarantee, and the
-    /// writer checks it again at flush. A piece that fails, a shard index at
+    /// Each piece is validated in full at submit with
+    /// [`ColumnarLogBatch::validate`], as [`Self::submit_columnar`] validates
+    /// its batch, so a piece the writer would refuse at flush never reaches a
+    /// shard's buffer beside other writes. A piece that fails, a shard index at
     /// or past `shard_count`, a repeated index, or a stream routed to another
     /// index refuses the whole write with [`LogWriteError::SegmentBuild`]
     /// before anything is charged.
@@ -1475,9 +1476,10 @@ pub enum SubmitPiecesError {
     Refused(LogWriteError),
 }
 
-/// [`LogIngestRouter::submit_pieces`]'s input checks: each piece's structure,
-/// and its shard index below `shard_count`, unique, and the one every stream
-/// in the piece routes to. Linear in the pieces' rows and streams.
+/// [`LogIngestRouter::submit_pieces`]'s input checks: each piece's full
+/// [`ColumnarLogBatch::validate`], and its shard index below `shard_count`,
+/// unique, and the one every stream in the piece routes to. Linear in the
+/// pieces' rows, cell bytes and streams.
 fn check_pieces(pieces: &[(u32, ColumnarLogBatch)], shard_count: u32) -> Result<(), LogWriteError> {
     let mut seen = std::collections::HashSet::with_capacity(pieces.len());
     for (shard, piece) in pieces {
@@ -1488,7 +1490,7 @@ fn check_pieces(pieces: &[(u32, ColumnarLogBatch)], shard_count: u32) -> Result<
             )));
         }
         piece
-            .validate_structure()
+            .validate()
             .map_err(|e| LogWriteError::SegmentBuild(e.to_string()))?;
         if let Some(id) = piece
             .stream_ids
@@ -2734,6 +2736,94 @@ mod tests {
             assert_eq!(pending.held(), 0, "{case}: no permit taken");
             assert_eq!(bytes.peak_bytes(), 0, "{case}: no charge taken");
         }
+        router.shutdown().await;
+    }
+
+    /// A piece whose structure holds but whose `Str` cell is not UTF-8 is
+    /// refused at submit, as `submit_columnar` refuses such a batch, before a
+    /// permit or a byte charge is taken and before anything is buffered. A
+    /// buffered piece the writer refused at flush would abandon every write
+    /// buffered beside it; here the next valid write for the same tenant
+    /// flushes and is stored, one commit record per shard it spans.
+    #[tokio::test]
+    async fn a_piece_with_invalid_utf8_is_refused_at_submit_and_nothing_is_buffered() {
+        let tenant = TenantId::new("acme");
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let pending = Arc::new(PendingAckBudget::new(1));
+        let bytes = Arc::new(IngestByteBudget::new(IngestByteBudgetLimit::Bounded(
+            64 * 1024 * 1024,
+        )));
+        let router = seeded_router(&store, Arc::clone(&pending)).with_budget(Arc::clone(&bytes));
+        let records = diverse_records();
+        let (shard, mut piece) = appended_pieces(&records, 4).swap_remove(0);
+        let column = piece
+            .dyn_columns
+            .iter()
+            .position(|c| c.name == "k_str" && matches!(c.cells, DynCells::Str(_)))
+            .expect("the piece has a k_str column");
+        let DynCells::Str(cells) = &piece.dyn_columns[column].cells else {
+            panic!("k_str is a Str column");
+        };
+        let mut corrupted = VarBytes::new();
+        corrupted.push(&[0xff, 0xfe]);
+        for slot in 1..cells.len() {
+            corrupted.push(cells.get(slot));
+        }
+        piece.dyn_columns[column].cells = DynCells::Str(corrupted);
+        if let Some(dict) = piece.dyn_col_dicts.get_mut(column) {
+            *dict = None;
+        }
+        piece
+            .validate_structure()
+            .expect("only the UTF-8 content check refuses the piece");
+        let prior_in_flight = bytes.in_flight_bytes();
+        let prior_peak = bytes.peak_bytes();
+
+        let outcome = router
+            .submit_pieces(
+                tenant.clone(),
+                4,
+                vec![(shard, piece)],
+                WriteMode::Buffered,
+                Duration::from_secs(5),
+                None,
+            )
+            .await;
+        let Err(SubmitPiecesError::Refused(LogWriteError::SegmentBuild(message))) = outcome else {
+            panic!("a piece with a non-UTF-8 Str cell is refused at submit");
+        };
+        assert!(
+            message.contains("dyn column \"k_str\"") && message.contains("is not UTF-8"),
+            "{message}"
+        );
+        assert_eq!(pending.held(), 0, "no permit held");
+        assert_eq!(bytes.in_flight_bytes(), prior_in_flight, "no charge held");
+        assert_eq!(bytes.peak_bytes(), prior_peak, "no charge taken");
+
+        let valid = appended_pieces(&records, 4);
+        let shards = valid.len();
+        router
+            .submit_pieces(
+                tenant.clone(),
+                4,
+                valid,
+                WriteMode::Buffered,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("the valid pieces enqueue")
+            .acks()
+            .await
+            .expect("a buffered write is answered at enqueue");
+        router.flush_all().await;
+        let commits = collect_objects(store.as_ref())
+            .await
+            .into_iter()
+            .filter(|(key, _)| key.contains("/c/"))
+            .count();
+        assert_eq!(commits, shards, "the valid write is stored on every shard");
+        assert_eq!(bytes.in_flight_bytes(), prior_in_flight);
         router.shutdown().await;
     }
 
