@@ -28,7 +28,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const USAGE: &str = "logs_ingest_cpu [--shape cluster|grouped] [--lines N] [--clients N] \
 [--reps N] [--seed N] [--gzip] [--declare-typed-columns] [--flush-delay-ms N] \
 [--mode strict|buffered] [--rows-per-object-band LO,HI] [--replay-requests N] \
-[--enforce-cpu-band]";
+[--target-bytes N] [--max-ingest-buffer-bytes N] [--enforce-cpu-band]";
 
 struct Args {
     shape: RequestShape,
@@ -89,6 +89,11 @@ fn parse_args() -> Result<Args, String> {
                 args.run.rows_per_object_band = (parse(lo)?, parse(hi)?);
                 band_given = true;
             }
+            "--target-bytes" => args.run.target_bytes = Some(parse(&value("--target-bytes")?)?),
+            "--max-ingest-buffer-bytes" => {
+                args.run.max_ingest_buffer_bytes =
+                    Some(parse(&value("--max-ingest-buffer-bytes")?)?);
+            }
             "--replay-requests" => args.run.replay_requests = parse(&value("--replay-requests")?)?,
             "--enforce-cpu-band" => args.enforce_cpu_band = true,
             "--help" | "-h" => return Err(USAGE.to_string()),
@@ -111,6 +116,7 @@ fn parse_args() -> Result<Args, String> {
             );
         }
     }
+    args.run.validate().map_err(|e| e.to_string())?;
     Ok(args)
 }
 
