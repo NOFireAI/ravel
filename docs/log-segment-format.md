@@ -598,9 +598,13 @@ the same values under either form.
 `observed_ts` in a block where it equals `ts` row for row is stored as a
 column reference to `ts` (tag 11), a one-byte page, instead of a copy of the
 values. In any other block it is an ordinary i64 page. A reader decodes `ts`
-first, which every projection includes, and copies its values; a projection
-naming `observed_ts` therefore needs the `ts` page too, which it already
-fetches.
+first and copies its values, so a projection that decodes `observed_ts`
+always decodes `ts` too and needs its page. A scan may read a block without
+`ts` only under ts on demand (`ColumnSelection::with_ts_on_demand`, ADR-0087's
+ts on demand amendment): the selection does not decode every column and does
+not name `observed_ts`, and the block's SKIP_IDX ts bounds have `min_ts <=
+max_ts` and lie inside the scan's ts window, so no row of the block can fail
+the window. Every other block is read with `ts` and re-checked per row.
 
 The block's crc32c is stored in its SKIP_IDX level-0 entry, not inline, and
 covers the concatenation of the block's pages in ascending `column_id` order --
@@ -849,9 +853,12 @@ Comparisons are on the bit pattern, never `==`.
   referring to `ts` (column 0); tag 11 on any other column, a target other
   than `ts`, a presence that differs from the target's, or trailing bytes
   are `Corrupted`. `ts` has the lowest column id, PAGE_DIR lists a block's
-  pages in ascending column id, and every projection decodes `ts`, so the
-  reader has decoded the target by the time it reaches `observed_ts`; a
-  reference whose target was not decoded is `Corrupted`.
+  pages in ascending column id, and a projection that decodes `observed_ts`
+  always decodes `ts` (a scan reads a block without `ts` only under the ts
+  on demand rule in the `observed_ts` paragraph above, which a selection
+  naming `observed_ts` turns off), so the reader has decoded the target by
+  the time it reaches `observed_ts`; a reference whose target was not
+  decoded is `Corrupted`.
 
 ### Bitmap codec layout
 

@@ -66,7 +66,9 @@ the other two:
    ADR-0088) now bounds concurrently-held scan memory, which is what an
    operator sizing a host needs it to bound.
 3. **Column projection into the reader.** The projected column set is
-   defined as: the fixed columns always needed (`stream_ref`, `ts`), the
+   defined as: the fixed columns always needed (`stream_ref`, `ts`; a scan
+   may now leave `ts` unread in a block its window wholly contains, see the
+   ts on demand amendment below), the
    schema columns DataFusion's `ProjectionExec` requests, every field
    named by a pushed content predicate (`LogQuery.content`, evaluated
    exactly per row in `RlogReader::eval`), and every attribute key named
@@ -200,3 +202,49 @@ the whole-object GET policy.
   (`crates/ravel-sql/src/session.rs`); this ADR does not decouple them.
   ADR-0088 exposes `--fetch-concurrency` as the single flag governing
   both; a future decoupling is a separate decision, not implied here.
+
+## Amendment (2026-12-15): `ts` on demand (issue #5190)
+
+<!-- amendment-applies: sections="Decision" pointer="ts on demand amendment" -->
+
+Decision 3 lists `ts` among "the fixed columns always needed". It stays in
+every resolved set (`ColumnSelection::resolve`), which is the widest set a
+scan may read, but a scan that opts in with
+`ColumnSelection::with_ts_on_demand` reads a block without its `ts` pages
+when its per-row ts re-check cannot reject a row. Measured on the kept 1B
+tenant (issue #5190), `ts` holds 18.9 percent of the BLOCKS bytes, so a scan
+that does not project `ts` was paying for a column it used only to re-check a
+window the skip index had already proved.
+
+The rule. The scan's window is the intersection of every `TsRange` arm of
+the content predicate, unbounded when it has none. A block is read without
+`ts` exactly when `ColumnSelection::block_reads_ts(window, (min_ts, max_ts))`
+is false for the block's SKIP_IDX level-0 bounds: the selection reads ts on
+demand, `min_ts <= max_ts`, and `window.0 <= min_ts` and `max_ts <=
+window.1`. In such a block every `TsRange` arm holds for the block on the
+bounds test alone, since each arm contains the window. In every other block
+`ts` is decoded and each `TsRange` arm runs per row as before.
+
+`ts` is always read:
+
+- by a selection that does not opt in, which is every caller today;
+- by `ColumnSelection::all`;
+- by a selection that names `observed_ts`, because a tag 11 `observed_ts`
+  page copies the decoded `ts` (ADR-2135 decision 3);
+- in a block whose stored bounds have `min_ts > max_ts`;
+- in a block the window only partly covers, where the per-row re-check can
+  reject rows;
+- by the record exit (`BlockScan::next_block`), which refuses a ts on demand
+  scan with `LimitExceeded` before it decodes anything, so a rebuilt record
+  always carries a decoded `ts`.
+
+The fetch side reads the same pages: `PageDir::projected_page_ranges_omitting`
+leaves out the `ts` pages of exactly the blocks the decode reads without
+`ts`.
+
+One difference on corrupt input only. A block whose `ts` column has an
+absent cell keeps its `TsRange` arm when `ts` is decoded, and the arm reports
+the cell as `Corrupted` (ADR-2773, the absent-cell correction). A scan that
+reads a wholly contained block without `ts` never sees the cell, so it no
+longer reports it there. A partly covered block still reads `ts` and still
+reports it. No well-formed object changes result.

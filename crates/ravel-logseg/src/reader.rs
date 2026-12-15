@@ -72,8 +72,10 @@ pub struct ScanStats {
     /// and decodes it once per chunk and shares the result.
     pub pages_decoded: u64,
     /// Block pages this scan skipped because the [`ColumnSelection`] excluded
-    /// their column. Zero for an all-columns scan; the observable proof that
-    /// column projection reached the page level (ADR-0087 decision 3).
+    /// their column, including the `ts` pages of a block a ts on demand scan
+    /// read without `ts` ([`ColumnSelection::block_reads_ts`]). Zero for an
+    /// all-columns scan; the observable proof that column projection reached
+    /// the page level (ADR-0087 decision 3).
     pub pages_skipped: u64,
     /// Block-length integer value buffers this scan's decodes built: one per
     /// integer column decoded from its own value page, per block. A
@@ -4127,9 +4129,10 @@ pub fn records_rebuilt_on_this_thread() -> u64 {
 /// decode absence really does mean the block is malformed. Under a projection
 /// (`strict == false`) an undecoded fixed numeric column is expected, so it
 /// reads as `0` rather than erroring -- the caller asked not to decode it and
-/// must not read the field. `ts` and `stream_ref` are exempt: a
-/// [`ColumnSelection`](crate::ColumnSelection) always keeps them, so their
-/// absence is a real corruption under either mode and still errors.
+/// must not read the field. `ts` and `stream_ref` are exempt: every block that
+/// reaches a rebuild was decoded with both (the record exit refuses a ts on
+/// demand scan, [`ColumnSelection::with_ts_on_demand`]), so their absence is
+/// a real corruption under either mode and still errors.
 ///
 /// String and fixed-width columns need no mode: they are `Option` at the block
 /// level already, so an undecoded one reads as empty/`None` exactly as an
@@ -10568,10 +10571,9 @@ mod tests {
                 let Some(block) = scan.next_block_index() else {
                     break;
                 };
-                let Some(view) = scan.next_block_columnar(obj)? else {
+                if scan.next_block_columnar(obj)?.is_none() {
                     break;
-                };
-                drop(view);
+                }
                 let decoded = scan.current.as_ref().expect("decoded");
                 out.push(Drained {
                     block,

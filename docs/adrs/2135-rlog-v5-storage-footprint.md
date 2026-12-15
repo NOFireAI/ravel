@@ -230,7 +230,8 @@ What the codebase already guarantees, which bounds the change:
      whose values this column equals row for row, with identical presence. In
      v5 the only permitted pair is `observed_ts` referring to `ts`; any other
      target is `Corrupted`. `ts` has the lowest column id and is always in a
-     projection, so it is decoded first.
+     projection, so it is decoded first (narrowed to every projection that
+     decodes `observed_ts` by the ts on demand amendment below).
 
 4. **The writer picks each page's encoding by its stored size, and the level
    is chosen per path.** Every candidate encoding is passed through the page
@@ -739,3 +740,17 @@ encoding `Estimated` picks is one decision 4 already lists, and a reader
 decodes any level the same way, so no format version changes and L1
 objects already written keep the level and encodings they were written
 with.
+
+## Amendment (2026-12-15): `ts` is in every projection that decodes `observed_ts` (issue #5190)
+
+<!-- amendment-applies: sections="Decision" pointer="ts on demand amendment" -->
+<!-- amendment-supersedes: phrase="is always in a projection" pointer="ts on demand amendment" -->
+
+Decision 3's tag 11 bullet says `ts` "is always in a projection". Under
+ADR-0087's ts on demand amendment a scan may read a block without `ts`, so
+the statement narrows to: every projection that decodes `observed_ts`
+decodes `ts`. A selection that names `observed_ts` turns ts on demand off
+(`ColumnSelection::reads_ts_on_demand` is false for it), so `ts` is decoded
+in every block such a scan reads, and the reader still decodes the target
+before it reaches a tag 11 page. A reference whose target was not decoded
+stays `Corrupted`. Nothing in the format changes.
