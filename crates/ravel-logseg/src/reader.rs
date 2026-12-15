@@ -5825,6 +5825,7 @@ mod tests {
         ];
         let ascii_rows = stored.iter().flatten().filter(|c| c.is_ascii()).count();
         assert_eq!(ascii_rows, 13, "the fixture's all-ASCII present cells");
+        let mut counts = Vec::new();
 
         // One copy of the fixture in one block is a plain page; four copies,
         // one to a block, share a row group dictionary.
@@ -5894,9 +5895,14 @@ mod tests {
                         .is_some_and(|c| words.iter().any(|w| crate::phrase::reference_phrase_match(c, w)));
                     assert_eq!(verdict, reference, "{page} {pred:?}: row {row} ({label}) against the oracle");
                 }
-                assert_eq!(prechecks, 1, "{page} {pred:?}: one page pre-check");
-                assert_eq!(rejected, *rejects, "{page} {pred:?}: ASCII cells without the bytes");
+                counts.push((page, pred, prechecks, rejected, *rejects));
             }
+        }
+        // Checked after every verdict, so a wrong verdict is reported first.
+        assert_eq!(counts.len(), 2 * queries.len());
+        for (page, pred, prechecks, rejected, rejects) in counts {
+            assert_eq!(prechecks, 1, "{page} {pred:?}: one page pre-check");
+            assert_eq!(rejected, rejects, "{page} {pred:?}: ASCII cells without the bytes");
         }
     }
 
