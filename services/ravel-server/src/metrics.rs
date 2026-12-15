@@ -7430,8 +7430,8 @@ fn render_maintain_safety_family(
          this process's units: it names the single oldest bucket, not a sum. The age is computed \
          at each scrape, so it advances between maintenance passes. Which bucket is the oldest \
          updates when a unit's pass returns, as the count does: after a pass compacts the oldest \
-         bucket the gauge goes on ageing that bucket until the pass returns, so it can read \
-         older than the truth for at most the length of one unit's pass.",
+         bucket the gauge goes on ageing that bucket until the pass returns, at most the length \
+         of one unit's pass, and an hour no pass has evaluated yet does not set the age.",
         "gauge",
     );
     for signal in &snapshot.signals {

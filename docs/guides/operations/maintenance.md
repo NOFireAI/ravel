@@ -2294,21 +2294,23 @@ Safe responses:
 ### Whether compaction keeps up
 
 Two gauges on `/metrics` say how far compaction is behind. Each process that
-runs maintenance sets them, by signal, when a maintenance cycle completes:
+runs maintenance keeps them, by signal, and updates one (tenant, shard)
+unit's part of them when that unit's pass returns, without waiting for the
+maintenance cycle to complete:
 
 - `ravel_maintain_compaction_backlog_buckets{signal}` is the number of
-  shard-hour buckets the cycle's passes evaluated and left waiting for
-  compaction.
+  shard-hour buckets the units' most recent passes evaluated and left
+  waiting for compaction.
 - `ravel_maintain_compaction_backlog_oldest_age_seconds{signal}` is how many
-  seconds the oldest of those buckets had been plannable when its shard's
-  pass ended. It is 0 when the backlog is empty.
+  seconds the oldest of those buckets has been plannable at the scrape. It
+  is 0 when the backlog is empty.
 
 A bucket becomes plannable at the end of its ingest hour plus
 `max_flush_lifetime` plus `clock_skew_allowance`. Under the late-commit fence,
 which is on by default, that instant is truncated to a whole second and the
 60 s settle allowance is added. With 1 h and 5 m for the two margins that is
 1 h 6 m after the hour ends, or 1 h 5 m with `--late-commit-fence off`. The
-age is the pass's clock minus that instant.
+age is the clock at the scrape minus that instant.
 
 Read them like this: an oldest age above 3,600 s, or a count that rises from
 one cycle to the next, means compaction is not keeping up. A shard that takes
@@ -2342,10 +2344,18 @@ expired bucket is retention's, not compaction's.
 
 Limits:
 
-- The gauges move only when a cycle completes. A cycle that is still merging
-  shows the previous cycle's values, so read them beside
-  `ravel_maintain_last_cycle_completed_timestamp_seconds`.
-- The age is taken when the shard's pass ends, not at scrape time.
+- The age is computed at every scrape, so it advances between passes and
+  through a long cycle. Which buckets are counted, and so which bucket is the
+  oldest, changes only when a unit's pass returns.
+- A bucket a pass compacted stays counted until that pass returns. If it was
+  the oldest, the age goes on rising for it until then, which is at most the
+  length of one unit's pass.
+- A unit the cycle in progress has not reached yet keeps the figures of its
+  last pass. A bucket is counted only after a pass evaluated it and left it
+  waiting, so an hour that became plannable since its unit's last pass is
+  not in the count, and does not set the age, until that unit's next pass
+  returns. The age then starts from the bucket's plannable instant, not from
+  the pass.
 - The count covers only the buckets a pass evaluated. Once a pass defers an
   hour it reads no later hour of that shard, and an hour it did not read is
   not counted, whether it is compacted or waiting. While a deferral stops a
@@ -2358,8 +2368,9 @@ Limits:
   deferred again before its reads, and a bucket on a claim hold. Each is
   counted until a pass reads it, even if another process has published the
   bucket.
-- A unit whose scan failed adds nothing; see
-  `ravel_maintain_units_scan_failed`.
+- A unit whose scan failed keeps its last figures until the cycle ends and
+  adds nothing after that; see `ravel_maintain_units_scan_failed`. The same
+  holds for a unit this process stopped owning.
 - Both are per process. Across maintain replicas, sum the bucket counts and
   take the largest age.
 

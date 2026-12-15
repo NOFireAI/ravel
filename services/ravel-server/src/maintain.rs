@@ -1286,10 +1286,10 @@ impl MaintenanceSafetyMetrics {
     }
 
     /// The compaction backlog one unit's pass just reported, replacing what
-    /// that unit's previous pass left. Called as soon as the pass returns,
-    /// while the cycle's other units may still be running or waiting their
-    /// turn, so [`compaction_backlog`](Self::compaction_backlog) lags a
-    /// unit by no more than the pass in progress on it.
+    /// that unit's previous pass left. The tick calls it as soon as the pass
+    /// returns, while the cycle's other units may still be running or
+    /// waiting their turn, so [`compaction_backlog`](Self::compaction_backlog)
+    /// holds each unit as its last returned pass left it.
     ///
     /// A pass that left nothing waiting removes the unit's entry.
     pub fn record_unit_backlog(
