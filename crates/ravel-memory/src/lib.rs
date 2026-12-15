@@ -298,8 +298,9 @@ impl MemoryBudget {
     /// - `ravel-catalog`'s commit-record and compaction-record caches, one
     ///   reservation per held entry and one per stored L0 derivation, through
     ///   [`reserve_best_effort`], held while the entry is cached. Their total
-    ///   is bounded by `--catalog-record-cache-max-bytes` (ADR-3513, the
-    ///   record-cache charge amendment).
+    ///   is bounded by `--catalog-record-cache-max-bytes`, except where the
+    ///   per-cache floors hold entries above it (ADR-3513, the record-cache
+    ///   charge amendment).
     ///
     /// `try_reserve` and `reserve_unchecked` (the raw counter API SQL's
     /// `TenantMemoryAccountant` uses exclusively) never touch this counter, so

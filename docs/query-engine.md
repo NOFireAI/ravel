@@ -2353,15 +2353,18 @@ sizes a single shared `ravel_memory::MemoryBudget`
 accountant, one instance per process, that the SQL executor's per-tenant
 memory accountants and the PromQL engine's RSEG and RLOG fetchers all reserve
 against. Startup **refuses** to start, rather
-than silently clamping, when the four resolved hard carves together leave no
+than silently clamping, when the three resolved hard carves together leave no
 strictly positive remainder of `memory_budget_bytes` -- caps at or above the
 budget, not only strictly above it (see ADR-1170's 2026-09-07 amendment): a
 remainder of exactly `0` is exactly as unusable as a negative one, since it
 builds the same refuse-everything `MemoryBudget::new(0)`. A typed
 `MemoryBudgetExceeded` error names every figure so the fix is in the error
-message: lower `--cache-max-bytes`, `--catalog-cache-max-bytes`,
-`--column-stats-cache-max-bytes` or `--catalog-record-cache-max-bytes`, or
-raise the host's available memory. A `0`-byte `memory_budget_bytes` reaching this
+message: lower `--cache-max-bytes`, `--catalog-cache-max-bytes` or
+`--column-stats-cache-max-bytes`, or raise the host's available memory. A
+separate refusal, `RecordCacheBudgetAboveRemainder`, stops an explicit
+`--catalog-record-cache-max-bytes` above that remainder, since the record
+caches could never charge it in full; it names the flag and the remainder.
+A `0`-byte `memory_budget_bytes` reaching this
 check at all is only possible through an explicit `--memory-budget-bytes 0`
 today: a *derived* budget that small already refuses earlier, at startup,
 with the separate `MemoryBudgetBelowMinimum` error below the 256 MiB minimum
@@ -2428,9 +2431,10 @@ The gauge reads `u64::MAX` (unlimited) on the fallback path, which is any host
 where memory could not be read, whatever `--cache-max-bytes` was set to: that
 clamp keys off the budget's source alone, so an explicit cap on an unmeasured
 host still renders unlimited here while the real ceiling behind it is
-`u64::MAX` minus the hard carves: the three cache caps, plus
-`--catalog-record-cache-max-bytes` when it is set, since that budget has no
-default when memory could not be read. It also reads `u64::MAX` on every
+`u64::MAX` minus the three cache caps; the record caches charge the
+accountant for what they hold, up to `--catalog-record-cache-max-bytes`
+when it is set (that budget has no default when memory could not be read).
+It also reads `u64::MAX` on every
 `--mode gateway` process, which derives no budget, so a panel that takes the
 maximum across pods filters on `mode!="gateway"`.
 
