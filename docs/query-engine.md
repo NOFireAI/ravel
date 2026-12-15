@@ -1232,8 +1232,11 @@ no read cache plan those eight segments at twelve partitions
 (`without_a_topk_the_count_rule_stands`). On the route, a scan with one or more
 such segments is not served from the decoded cache by the serve-if-fits rule
 below, whether or not a segment ends up unplanned (a KEY_IDX probe can drop
-them all), and its large planned segments are not served either; this skips
-a cache lookup and changes no row
+them all), and its large planned segments are not served either. A column a
+Contains arm defers is then neither looked up in the decoded cache nor
+offered to it, so a later statement finds none of those columns there either;
+rows are unchanged (`crates/ravel-logseg/src/reader.rs`, the `serve_deferred`
+test in the columnar exit)
 (`sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route` in
 `plan.rs`).
 
