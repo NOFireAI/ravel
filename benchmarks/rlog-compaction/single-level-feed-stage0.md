@@ -24,7 +24,7 @@ bands registered by the plan before the runs.
 |---|---|
 | Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), AMD EPYC 9R14, 30.6 GiB RAM (`MemTotal` 32,132,564 kB), kernel 7.0.0-1014-aws; fleet executor |
 | Toolchain | rustc 1.100.0 (0ef1bc386 2026-11-09) |
-| Source | commit 9999423 (the binaries were built from it; later commits of this change touch documentation only) |
+| Source | commit 999942314 on the task's result branch `refs/heads/task/3362b11c-a123-4834-978d-404650c5d990/result` (the binaries were built from it; the commit after it on that branch touches documentation only). Squashing the branch to land it changes the commit id, not the bench code |
 | Builds | `CARGO_BUILD_JOBS=4 cargo build --release -p ravel-bench --bin rlog_compaction_profile` (binary kept as `.gate-logs/bin/9999423/prof`) and `CARGO_BUILD_JOBS=4 cargo build --release -p ravel-bench --bin rlog_writer_path_ab --features stage-timing` (`.gate-logs/bin/9999423/ab`) |
 | Store and scratch | profile: in-memory `MemoryStore`; scatter scratch on local disk under `.gate-logs/scratch/<run>`, a fresh directory per run, removed after it. `rlog_writer_path_ab --fixture` runs on a `MemoryStore` |
 | Pinning | each run under `taskset -c <cpu>` on its own physical core (vCPU n and n+8 are SMT siblings; cores 2, 4, 5 and 7 used) |
@@ -35,6 +35,7 @@ bands registered by the plan before the runs.
 
 ```sh
 B=.gate-logs/bin/9999423/prof
+AB=.gate-logs/bin/9999423/ab
 FX="--median-records 9400 --min-records 6000 --max-records 14000 \
     --streams 1250 --min-streams-per-object 1200 --max-streams-per-object 1250"
 # step a (bin: .gate-logs/bin/9999423/ab; n is 8, 1 and 64)
