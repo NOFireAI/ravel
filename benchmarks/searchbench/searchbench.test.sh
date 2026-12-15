@@ -248,6 +248,13 @@ run_query "$q01"
 check "query count: s3GetHttpRequests on some phases only writes no such key, not their sum" \
   eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
 
+# Catches: an adapter that tests each phase for the key's presence and not for
+# a number, which sums 5 and null to 5.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetHttpRequests":5,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetHttpRequests":null,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: a phase whose s3GetHttpRequests is null writes no such key" \
+  eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
+
 respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
 run_query "$q01"
 check "query 4xx: exits non-zero" test "$RC" -ne 0
