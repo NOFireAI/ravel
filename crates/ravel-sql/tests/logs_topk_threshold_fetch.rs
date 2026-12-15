@@ -4806,3 +4806,443 @@ async fn the_stats_surface_reports_the_three_threshold_counters() {
     }
     assert_eq!(pruning["blocksScanned"], 5, "{pruning}");
 }
+
+// ---- the scan byte split (task T3b) ----------------------------------------
+
+/// What one statement over [`published_run`]'s fixture reported and what the
+/// store saw it read.
+struct SplitRun {
+    rows: usize,
+    /// The `scan` and `plan` entries of `stats.phases`, as
+    /// `phase_costs_json` renders the executor's outcome.
+    scan: serde_json::Value,
+    plan: serde_json::Value,
+    /// `stats.pruning`, as `pruning_json` renders it.
+    pruning: serde_json::Value,
+    /// Every GET of a data object, in call order.
+    reads: Vec<Read>,
+    objects: Vec<ObjectModel>,
+}
+
+/// The kinds of GET a [`SplitRun`] tallies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadKind {
+    /// A GET of an object above the plan bound that reads row-group bytes.
+    PlannedData,
+    /// Any other GET of such an object: a suffix probe or a tail section.
+    PlannedTail,
+    /// A GET of an object at or under the plan bound.
+    SubBound,
+}
+
+impl SplitRun {
+    fn object(&self, key: &str) -> &ObjectModel {
+        self.objects
+            .iter()
+            .find(|o| o.key == key)
+            .unwrap_or_else(|| panic!("published object {key}"))
+    }
+
+    fn kind(&self, read: &Read) -> ReadKind {
+        let object = self.object(&read.key);
+        if object.class != Class::Large {
+            return ReadKind::SubBound;
+        }
+        let data = match read.range {
+            ReadRange::Full => true,
+            ReadRange::Range(start, _) => start < object.blocks_end(),
+            ReadRange::Suffix(_) => false,
+        };
+        if data {
+            ReadKind::PlannedData
+        } else {
+            ReadKind::PlannedTail
+        }
+    }
+
+    /// The bytes the store returned for `read`.
+    fn wire_bytes(&self, read: &Read) -> u64 {
+        let size = self.object(&read.key).size;
+        match read.range {
+            ReadRange::Full => size,
+            ReadRange::Range(start, end) => end.min(size) - start,
+            ReadRange::Suffix(n) => n.min(size),
+        }
+    }
+
+    /// The GETs of `kind` the store saw and the bytes it returned for them.
+    fn seen(&self, kind: ReadKind) -> (u64, u64) {
+        let of_kind: Vec<&Read> = self.reads.iter().filter(|r| self.kind(r) == kind).collect();
+        (
+            of_kind.len() as u64,
+            of_kind.iter().map(|r| self.wire_bytes(r)).sum(),
+        )
+    }
+
+    /// How many objects at or under the plan bound the store saw read.
+    fn sub_bound_objects_read(&self) -> u64 {
+        self.reads
+            .iter()
+            .filter(|r| self.kind(r) == ReadKind::SubBound)
+            .map(|r| r.key.as_str())
+            .collect::<BTreeSet<_>>()
+            .len() as u64
+    }
+
+    /// `(GET calls, wire bytes)` of a phase entry's pair of keys.
+    fn pair(entry: &serde_json::Value, gets: &str, bytes: &str) -> (u64, u64) {
+        (
+            entry[gets]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{gets}: {entry}")),
+            entry[bytes]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{bytes}: {entry}")),
+        )
+    }
+
+    fn scan_total(&self) -> (u64, u64) {
+        Self::pair(&self.scan, "s3GetRequests", "s3GetWireBytes")
+    }
+
+    fn plan_total(&self) -> (u64, u64) {
+        Self::pair(&self.plan, "s3GetRequests", "s3GetWireBytes")
+    }
+
+    fn threshold_units(&self) -> (u64, u64) {
+        Self::pair(
+            &self.scan,
+            "thresholdUnitGetRequests",
+            "thresholdUnitWireBytes",
+        )
+    }
+
+    fn unplanned(&self) -> (u64, u64) {
+        Self::pair(&self.scan, "unplannedGetRequests", "unplannedWireBytes")
+    }
+}
+
+/// Runs `sql` through a real `SqlExecutor` at one partition over the fixture
+/// of the file header, published through a catalog into a fresh recording
+/// store. The logs fetcher has the bounds of [`Fixture::fetcher`], so only a
+/// large object is above the plan bound, and a fresh read cache that admits
+/// what it is offered, so the store sees every read once.
+async fn published_run(sql: &str) -> SplitRun {
+    let tenant = TenantId::new("topk-scan-split-5173".to_string());
+    let store = Arc::new(RecordingStore {
+        inner: MemoryStore::new(),
+        gets: Mutex::new(Vec::new()),
+        on_get: Mutex::new(None),
+    });
+    let backend: Arc<dyn ObjectStoreBackend> = Arc::clone(&store) as _;
+    let mut objects = Vec::new();
+    for (object, (class, rows)) in layout_objects(Layout::default()).into_iter().enumerate() {
+        let seq = object as u64 + 1;
+        let mut writer = RlogWriter::new(
+            rlog_config(),
+            ObjectIdentity {
+                tenant_hash: tenant.hash().0,
+                shard: 0,
+                writer_id: [3u8; 16],
+                writer_epoch: 1,
+                writer_seq: seq,
+            },
+        )
+        .with_key_index_fields(vec![("uid".to_string(), KeyType::I64)]);
+        for row in &rows {
+            writer.push(log_record(row)).expect("push");
+        }
+        let bytes = writer.finish().expect("finish");
+        let (min, max) = (
+            rows.iter().map(|r| r.ts).min().unwrap(),
+            rows.iter().map(|r| r.ts).max().unwrap(),
+        );
+        let rec = record::build(NewCommitRecord {
+            tenant_hash: tenant.hash(),
+            signal: Signal::Logs,
+            shard: 0,
+            writer_id: Uuid::from_u128(5_173),
+            writer_epoch: 1,
+            writer_seq: seq,
+            object_size: bytes.len() as u64,
+            content_hash: *blake3::hash(&bytes).as_bytes(),
+            sample_count: rows.len() as u64,
+            series_count: STREAMS as u64,
+            min_event_ts_ns: TS_BASE + min,
+            max_event_ts_ns: TS_BASE + max,
+            min_ingest_ts_ns: TS_BASE + min,
+            max_ingest_ts_ns: TS_BASE + max,
+            segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+            created_unix_ns: TS_BASE + 1_000,
+            ingest_hour_bucket: (TS_BASE / 3_600_000_000_000) as u32,
+        })
+        .expect("valid logs commit record");
+        let key = keys::reconstruct_data_key(&rec).expect("logs data key");
+        objects.push(read_back(&key, class, &bytes, &rows));
+        store
+            .inner
+            .put(&key, bytes::Bytes::from(bytes), PutOptions::default())
+            .await
+            .expect("put rlog object");
+        publish::publish(&store.inner, &rec, &RetryPolicy::default())
+            .await
+            .expect("publish logs commit record");
+    }
+    let largest = |class: Class| {
+        objects
+            .iter()
+            .filter(|o| o.class == class)
+            .map(|o| o.size)
+            .max()
+            .unwrap()
+    };
+    let (block_range_threshold, plan_bound) = (largest(Class::Small), largest(Class::Medium));
+    let tail_probe = objects
+        .iter()
+        .filter(|o| o.class == Class::Large)
+        .map(|o| o.size - o.blocks_end())
+        .min()
+        .unwrap();
+    let cache: Arc<Cache<CacheFetchError>> = {
+        let bytes = 64 << 20;
+        Arc::new(Cache::new(CacheLimits::new(bytes, 16_384, bytes)))
+    };
+    let fetcher = LogSegmentFetcher::new(Arc::clone(&backend))
+        .with_suffix_len(tail_probe)
+        .with_block_range_threshold(block_range_threshold)
+        .with_projection_break_even_bytes(Some(plan_bound))
+        .with_cache(cache);
+    assert_eq!(fetcher.plan_whole_object_bound(), plan_bound);
+    let mut config = SqlConfig::default();
+    config.engine.fetch_concurrency = 1;
+    config.engine.sql_partition_count = Some(1);
+    let catalog =
+        Arc::new(Catalog::new(Arc::clone(&backend), CatalogConfig::default()).expect("catalog"));
+    let executor = SqlExecutor::new(
+        catalog,
+        SegmentFetcher::new(Arc::clone(&backend)),
+        fetcher,
+        SpanSegmentFetcher::new(Arc::clone(&backend)),
+        config,
+        1 << 30,
+    )
+    .with_declared_column_source(Arc::new(StaticDeclaredColumns::new(Vec::new())));
+    let request = SqlRequest {
+        sql: sql.to_string(),
+        window: TimeRange {
+            start_ns: TS_BASE - 1_000,
+            end_ns: TS_BASE + 1_000,
+        },
+        min_tokens: Vec::new(),
+        now_ns: TS_BASE + 1_000,
+        deadline: Duration::from_secs(30),
+        row_window: false,
+        max_rows: None,
+        budgets: None,
+    };
+    let outcome = executor
+        .execute(tenant.hash(), &request)
+        .await
+        .unwrap_or_else(|e| panic!("{sql} executes: {e}"));
+    let entry = |name: &str| {
+        ravel_sql::stats_json::phase_costs_json(&outcome.phase_accounting)
+            .into_iter()
+            .find(|e| e["phase"] == name)
+            .unwrap_or_else(|| panic!("a {name} entry"))
+    };
+    let reads = store
+        .reads()
+        .into_iter()
+        .filter(|r| objects.iter().any(|o| o.key == r.key))
+        .collect();
+    SplitRun {
+        rows: outcome.output.num_rows(),
+        scan: entry("scan"),
+        plan: entry("plan"),
+        pruning: ravel_sql::stats_json::pruning_json(&outcome.stats),
+        reads,
+        objects,
+    }
+}
+
+/// Which opens a [`SplitCase`]'s scan issues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitRoute {
+    /// The threshold route: planned units under a confirmed TopK, and
+    /// unplanned units.
+    Threshold,
+    /// The whole-segment fast path: neither kind of unit.
+    FastPath,
+    /// The planned route with no TopK: planned units no figure counts, and
+    /// unplanned units.
+    Planned,
+}
+
+struct SplitCase {
+    sql: &'static str,
+    route: SplitRoute,
+    rows: usize,
+    /// The scan entry's `s3GetRequests`, as measured for this statement on
+    /// the tree before the split existed.
+    scan_gets: u64,
+    /// `thresholdUnitGetRequests` and `unplannedGetRequests`.
+    unit_gets: u64,
+    unplanned_gets: u64,
+    /// `thresholdUnitsFetched` and `unplannedSegmentsOpened` of
+    /// `stats.pruning`.
+    units_fetched: u64,
+    unplanned_opened: u64,
+}
+
+/// ADR-5173 decision 6, task T3b: the `scan` entry of `stats.phases` carries
+/// `thresholdUnitWireBytes` with `thresholdUnitGetRequests` and
+/// `unplannedWireBytes` with `unplannedGetRequests`, and `stats.pruning`
+/// carries `unplannedSegmentsOpened`, read here through `phase_costs_json`
+/// and `pruning_json` off the outcome of a real `SqlExecutor` at one
+/// partition over the fixture of the file header.
+///
+/// For each statement the store's own record of the GETs is the oracle:
+///
+/// - the scan entry's `s3GetRequests` and `s3GetWireBytes` are the GETs that
+///   read row-group bytes of a large object plus the GETs of the objects at
+///   or under the plan bound, and the bytes the store returned for them; the
+///   request count is also the literal figure the same statement reported
+///   before the split existed;
+/// - the plan entry's are the other GETs of the large objects, so no open's
+///   bytes moved to it;
+/// - each new pair is the GETs and bytes of its own kind of open, and zero
+///   where the scan issues none of that kind;
+/// - the two byte figures sum to the scan entry's `s3GetWireBytes` less the
+///   bytes of the opens that are neither kind.
+///
+/// The descending and ascending TopK open planned units and unplanned
+/// objects in one scan; the ascending one reads one of its four units with
+/// two GETs, so a GET figure is not a unit count. The fast-path statement
+/// reports zero in both pairs with every scan byte outside them. The
+/// planned statement with no TopK reports its planned units in neither pair.
+#[tokio::test]
+async fn the_scan_entry_splits_unit_and_unplanned_bytes() {
+    let cases = [
+        SplitCase {
+            sql: "SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 40",
+            route: SplitRoute::Threshold,
+            rows: 40,
+            scan_gets: 6,
+            unit_gets: 4,
+            unplanned_gets: 2,
+            units_fetched: 4,
+            unplanned_opened: 2,
+        },
+        SplitCase {
+            sql: "SELECT ts, body FROM logs ORDER BY ts ASC LIMIT 40",
+            route: SplitRoute::Threshold,
+            rows: 40,
+            scan_gets: 7,
+            unit_gets: 5,
+            unplanned_gets: 2,
+            units_fetched: 4,
+            unplanned_opened: 2,
+        },
+        SplitCase {
+            sql: "SELECT ts, body FROM logs",
+            route: SplitRoute::FastPath,
+            rows: TOTAL_ROWS,
+            scan_gets: 12,
+            unit_gets: 0,
+            unplanned_gets: 0,
+            units_fetched: 0,
+            unplanned_opened: 0,
+        },
+        SplitCase {
+            sql: "SELECT ts, body FROM logs WHERE has_word(body, 'line')",
+            route: SplitRoute::Planned,
+            rows: TOTAL_ROWS,
+            scan_gets: 12,
+            unit_gets: 0,
+            unplanned_gets: 8,
+            units_fetched: 0,
+            unplanned_opened: 8,
+        },
+    ];
+    for case in cases {
+        let sql = case.sql;
+        let run = published_run(sql).await;
+        assert_eq!(run.rows, case.rows, "{sql}");
+
+        // What the store saw, by kind of read.
+        let planned_data = run.seen(ReadKind::PlannedData);
+        let planned_tail = run.seen(ReadKind::PlannedTail);
+        let sub_bound = run.seen(ReadKind::SubBound);
+        let add = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
+
+        // The scan entry holds every read of row-group bytes and of an
+        // object at or under the plan bound, once, and the plan entry the
+        // rest.
+        let scan = run.scan_total();
+        assert_eq!(
+            scan,
+            add(planned_data, sub_bound),
+            "{sql}: the scan entry's GETs and wire bytes are the store's: {}",
+            run.scan
+        );
+        assert_eq!(
+            scan.0, case.scan_gets,
+            "{sql}: the scan entry's s3GetRequests is what it was before the split"
+        );
+        assert!(scan.1 > 0, "{sql}: the scan read the store");
+        assert_eq!(
+            run.plan_total(),
+            planned_tail,
+            "{sql}: the plan entry holds no open's read: {}",
+            run.plan
+        );
+
+        // Each pair is the reads of its own kind of open.
+        let (units, unplanned, other) = match case.route {
+            SplitRoute::Threshold => (planned_data, sub_bound, (0, 0)),
+            SplitRoute::FastPath => ((0, 0), (0, 0), scan),
+            SplitRoute::Planned => ((0, 0), sub_bound, planned_data),
+        };
+        assert_eq!(
+            run.threshold_units(),
+            units,
+            "{sql}: thresholdUnitGetRequests and thresholdUnitWireBytes: {}",
+            run.scan
+        );
+        assert_eq!(
+            run.unplanned(),
+            unplanned,
+            "{sql}: unplannedGetRequests and unplannedWireBytes: {}",
+            run.scan
+        );
+        assert_eq!(run.threshold_units().0, case.unit_gets, "{sql}");
+        assert_eq!(run.unplanned().0, case.unplanned_gets, "{sql}");
+        assert_eq!(
+            run.threshold_units().1 + run.unplanned().1,
+            scan.1 - other.1,
+            "{sql}: the two byte figures sum to the scan entry's less its other opens' bytes"
+        );
+        if case.route == SplitRoute::Planned {
+            assert!(other.1 > 0, "{sql}: the planned units read the store");
+        }
+
+        // `stats.pruning`.
+        assert_eq!(
+            run.pruning["unplannedSegmentsOpened"], case.unplanned_opened,
+            "{sql}: {}",
+            run.pruning
+        );
+        assert_eq!(
+            run.pruning["thresholdUnitsFetched"], case.units_fetched,
+            "{sql}: {}",
+            run.pruning
+        );
+        if case.route != SplitRoute::FastPath {
+            assert_eq!(
+                run.sub_bound_objects_read(),
+                case.unplanned_opened,
+                "{sql}: one unplanned open per object at or under the plan bound that was read"
+            );
+        }
+    }
+}
