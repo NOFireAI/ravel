@@ -45,14 +45,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
+use axum::serve::{IncomingStream, Listener};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -69,6 +72,7 @@ use ravel_object_store::{
     GetRange, InstrumentedStore, KmsRoutingStore, ListPage, ObjectStoreBackend, Pin, PutOptions,
     RequestTally, StoreError, StoreMetrics, StoreOp, is_addressable_key, list_all_reporting,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
 /// Bucket name the fake serves. Path-style requests put it in the first path
@@ -240,7 +244,8 @@ enum GetBehavior {
     CorruptBody,
     /// Correct body, no checksum header at all.
     NoChecksum,
-    /// Correct headers, then half of the body and a dead connection.
+    /// Correct headers, the whole body's `Content-Length` and half of the
+    /// body. `handle` cuts the connection after that half.
     CutBody,
 }
 
@@ -433,7 +438,11 @@ impl FakeS3 {
             .local_addr()
             .expect("a bound listener must report its address");
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                CuttableListener(listener),
+                app.into_make_service_with_connect_info::<ConnCut>(),
+            )
+            .await;
         });
         FakeS3 { addr, state }
     }
@@ -828,20 +837,130 @@ fn drop_mid_response(headers: &HeaderMap) -> Response {
     build(status, response_headers, Body::from_stream(stream))
 }
 
-/// A body that delivers `sent` and then fails, which makes hyper abort the
-/// connection short of the declared `Content-Length`. The pause before the
-/// failure returns `Pending` once, so hyper flushes `sent` to the socket first
-/// and the client receives exactly those bytes.
-fn cut_after(sent: Bytes) -> Body {
-    Body::from_stream(futures::stream::unfold(Some(sent), |sent| async move {
-        match sent {
-            Some(sent) => Some((Ok::<Bytes, std::io::Error>(sent), None)),
-            None => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                Some((Err(std::io::Error::other("injected mid-body cut")), None))
+/// A body that delivers `sent` and then nothing more, on a connection that is
+/// shut down once `sent` is on the wire. hyper queues each chunk in its write
+/// buffer before it polls the body again, so the poll after `sent` arms the
+/// connection's cut with all of `sent` already queued. [`CuttableStream`] shuts
+/// the socket down at the next flush, which hyper makes only once its buffer is
+/// written out: the client receives the headers and exactly `sent`, then end of
+/// stream short of the declared `Content-Length`.
+fn cut_after(sent: Body, conn: &ConnCut) -> Body {
+    let conn = conn.clone();
+    let then_cut = futures::stream::once(async move {
+        conn.arm();
+        std::future::pending::<Result<Bytes, axum::Error>>().await
+    });
+    Body::from_stream(futures::StreamExt::chain(sent.into_data_stream(), then_cut))
+}
+
+/// One accepted connection's cut switch, shared by its [`CuttableStream`] and
+/// by the handler serving a request on it (as its `ConnectInfo`).
+#[derive(Clone, Debug, Default)]
+struct ConnCut(Arc<AtomicBool>);
+
+impl ConnCut {
+    fn arm(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn is_armed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl Connected<IncomingStream<'_, CuttableListener>> for ConnCut {
+    fn connect_info(stream: IncomingStream<'_, CuttableListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+/// The fake's listener: a loopback TCP listener whose connections can be cut
+/// by the handler serving them.
+struct CuttableListener(tokio::net::TcpListener);
+
+impl Listener for CuttableListener {
+    type Io = CuttableStream;
+    type Addr = ConnCut;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((inner, _)) => {
+                    let cut = ConnCut::default();
+                    return (
+                        CuttableStream {
+                            inner,
+                            cut: cut.clone(),
+                        },
+                        cut,
+                    );
+                }
+                Err(_) => tokio::task::yield_now().await,
             }
         }
-    }))
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(ConnCut::default())
+    }
+}
+
+/// A TCP connection that passes every read and write through, and shuts its
+/// write side down at the first flush after its [`ConnCut`] is armed, once the
+/// flush has completed.
+struct CuttableStream {
+    inner: tokio::net::TcpStream,
+    cut: ConnCut,
+}
+
+impl AsyncRead for CuttableStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CuttableStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_flush(cx))?;
+        if self.cut.is_armed() {
+            return std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// The inclusive `[start, end]` a `Range: bytes=start-end` header asks for.
@@ -908,6 +1027,7 @@ fn apply_range(data: &Bytes, headers: &HeaderMap) -> Option<(Bytes, Option<Strin
 
 async fn handle(
     State(state): State<Arc<FakeState>>,
+    ConnectInfo(conn): ConnectInfo<ConnCut>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -1093,7 +1213,8 @@ async fn handle(
             &headers,
             data,
             GetBehavior::CutBody,
-        ),
+        )
+        .map(|sent| cut_after(sent, &conn)),
         Some(Fault::Stall) => std::future::pending().await,
         Some(Fault::Pass) | None => serve(
             &state,
@@ -1197,9 +1318,11 @@ fn serve(
                 None => StatusCode::OK,
             };
             let body = match get_behavior {
+                // The declared length is the whole body's; `handle` cuts the
+                // connection once this first half is on the wire.
                 GetBehavior::CutBody => {
                     response_headers.push((header::CONTENT_LENGTH, body.len().to_string()));
-                    cut_after(body.slice(..body.len() / 2))
+                    Body::from(body.slice(..body.len() / 2))
                 }
                 _ => Body::from(body),
             };
@@ -5305,5 +5428,83 @@ async fn each_operations_tally_equals_the_growth_of_its_attempts() {
         fake.total_requests(),
         7,
         "every request tallied, and no other"
+    );
+}
+
+/// A call that runs a second operation inside it tallies the requests of both:
+/// a `CreateIfAbsent` put answered 409 settles it with a HEAD, which runs under
+/// its own `Head` scope. The put's tally is 2 while `Put` attempts grow by 1
+/// and `Head` attempts by 1, so the tally is the attempts the call added summed
+/// over every operation, not the growth of its own operation's attempts.
+#[tokio::test]
+async fn a_put_settling_a_409_with_a_head_tallies_both_requests() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+    let attempts = |op: StoreOp| metrics.snapshot().op(op).attempts;
+    fake.script(Op::Put, [Fault::ConditionalConflict]);
+
+    let tally = RequestTally::new();
+    let outcome = tally
+        .scope(store.put(
+            "tally/conflict",
+            Bytes::from_static(b"value"),
+            PutOptions::create_if_absent(),
+        ))
+        .await;
+
+    assert!(
+        matches!(outcome, Err(StoreError::Transient(_))),
+        "an absent-key 409 settles as Transient, got {outcome:?}"
+    );
+    assert_eq!(tally.requests(), 2, "the 409 PUT and the HEAD");
+    assert_eq!(attempts(StoreOp::Put), 1);
+    assert_eq!(attempts(StoreOp::Head), 1);
+    assert_eq!(fake.count(Op::Put), 1);
+    assert_eq!(fake.count(Op::Head), 1);
+    assert_eq!(fake.total_requests(), 2);
+}
+
+/// `put_multipart` and its upload's part and complete requests run under no
+/// operation scope, so the connector records none of them as an attempt and
+/// none reaches the tally, although the endpoint serves every one.
+#[tokio::test]
+async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+    let first = Bytes::from(patterned(ravel_object_store::MULTIPART_MIN_PART_SIZE));
+    let last = Bytes::from_static(b"the last part");
+
+    let tally = RequestTally::new();
+    tally
+        .scope(async {
+            let mut upload = store
+                .put_multipart("tally/multipart")
+                .await
+                .expect("create the upload");
+            upload
+                .put_part(first.clone(), None)
+                .await
+                .expect("first part");
+            upload
+                .put_part(last.clone(), None)
+                .await
+                .expect("last part");
+            upload.complete().await.expect("complete");
+        })
+        .await;
+
+    assert_eq!(tally.requests(), 0);
+    assert_eq!(fake.count(Op::CreateMultipart), 1);
+    assert_eq!(fake.count(Op::UploadPart), 2);
+    assert_eq!(fake.count(Op::CompleteMultipart), 1);
+    assert_eq!(fake.total_requests(), 4);
+    for op in StoreOp::ALL {
+        assert_eq!(metrics.snapshot().op(op).attempts, 0, "{op:?}");
+    }
+    let mut expected = first.to_vec();
+    expected.extend_from_slice(&last);
+    assert_eq!(
+        fake.object("tally/multipart").as_deref(),
+        Some(&expected[..])
     );
 }

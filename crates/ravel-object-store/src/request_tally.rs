@@ -280,6 +280,31 @@ mod tests {
         assert_eq!(outer.requests(), 1);
     }
 
+    /// The other direction: a future first polled under `first` and finished
+    /// under `second` keeps crediting `first`, including for the request it
+    /// issues while `second` is installed around the code polling it.
+    #[tokio::test]
+    async fn a_future_finished_under_another_tally_credits_the_one_at_its_first_poll() {
+        let first = RequestTally::new();
+        let second = RequestTally::new();
+        let inner = RequestTally::new();
+        let mut call = Box::pin(inner.scope(async {
+            tally_request();
+            tokio::task::yield_now().await;
+            tally_request();
+        }));
+        first
+            .scope(async {
+                assert!(futures::poll!(call.as_mut()).is_pending());
+            })
+            .await;
+        assert_eq!(first.requests(), 1);
+        second.scope(call).await;
+        assert_eq!(inner.requests(), 2);
+        assert_eq!(first.requests(), 2);
+        assert_eq!(second.requests(), 0);
+    }
+
     #[tokio::test]
     async fn a_dropped_future_leaves_its_requests_readable() {
         let tally = RequestTally::new();

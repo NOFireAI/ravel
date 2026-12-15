@@ -45,8 +45,11 @@
 //! Each request recorded as an attempt is also added to the
 //! [`RequestTally`](crate::RequestTally) in scope, if the caller of the store
 //! operation installed one (ADR-5171 decision 1): same place, same condition,
-//! so a call's tally counts exactly the requests that call added to its
-//! operation's `attempts`. It reaches the caller for the reason the operation
+//! so a call's tally equals the `attempts` that call added, summed over every
+//! operation. That sum can span more than the call's own operation: a
+//! `CreateIfAbsent` put that settles a 409 with a HEAD runs the HEAD under a
+//! nested `Head` scope, so it tallies 2 while `Put` and `Head` attempts each
+//! grow by 1. It reaches the caller for the reason the operation
 //! scope reaches the connector: every attempt runs inline on the task that
 //! awaited the op.
 //!
