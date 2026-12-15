@@ -358,6 +358,7 @@ type OpenFuture = Pin<Box<dyn Future<Output = DFResult<Option<LogSegmentScan>>> 
 /// typed error rather than silently scanning without the cross-check (issue
 /// #2417), since a caller that could reach this function without it is a bug
 /// in this module, not a runtime condition to tolerate.
+#[allow(clippy::too_many_arguments)]
 fn open_segment_subset(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
