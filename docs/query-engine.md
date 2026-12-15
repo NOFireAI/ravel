@@ -5093,8 +5093,24 @@ and block-level reported independently:
   `blocksSkippedByThreshold`. On the whole-segment fast path such a segment
   is never fetched and its blocks are not in `blocksTotal`; on the planned
   path its footer and directories were already read at plan time and its
-  blocks are in `blocksTotal`. On the striped scan path a segment is counted
-  once per partition that owned a share of its blocks.
+  blocks are in `blocksTotal`. On the striped scan path the count is of
+  units, not segments: each run of row groups that was not opened because
+  the threshold excludes the run's own `ts` pair counts once, so one segment
+  can count several times.
+- `blocksSkippedBeforeFetch`: the blocks owned by the planned units counted
+  in `segmentsSkippedByThreshold`. The scan phase issued no GET for them.
+  The plan phase had already run: where it read a segment whole (the scan's
+  `plan_full_reads`), the bytes of these blocks were read at plan time,
+  before any unit was taken. The count is of blocks the scan phase did not
+  fetch, not of bytes that were never read. An unplanned segment that was
+  not opened adds nothing here, because the scan never read its block
+  count.
+- `thresholdUnitsFetched`: planned units a logs scan opened under a
+  confirmed `ts` TopK.
+- `thresholdUnitsDecoded`: of those, the units that decoded at least one
+  block. The difference is the units opened that decoded nothing, which
+  happens when the threshold tightens between a unit's take and its first
+  decode and then excludes every block the unit owns.
 - `blocksPredicateDropped`: scanned blocks whose rows the exact content
   predicate kept without evaluating any: every arm was a `ts` window or stream
   set the block's skip-index bounds proved true for all of its rows, or there
@@ -5145,7 +5161,7 @@ and block-level reported independently:
 The two key-index counts are 0 for a statement with no spans
 `trace_id =` lookup and are sums over every spans scan in the plan. The two
 carrier counts are 0 for a statement with no metadata-only answer. The
-other twelve counts after `segments` are 0 for a statement with no logs scan.
+other fifteen counts after `segments` are 0 for a statement with no logs scan.
 They are sums over every logs scan in the plan (`stats.timings.scans`),
 while `segments` counts every segment of every resolved snapshot. With one
 scan, `segmentsPrunedByStats` is a subset of `segments`; with two, each scan
@@ -7910,6 +7926,19 @@ current expression and uses it twice:
   once per surviving row group rather than once per dealt run: the trade
   that lets the floor rise inside the newest segment instead of after it
   (`descending_topk_floor_rises_inside_the_newest_segment`).
+- When a partition takes a unit from the queue it reads `t` and does not
+  open a unit whose `ts` pair `t` excludes, by the same strict comparison
+  (ADR-5173 decision 1). The pair of a run of row groups is the least
+  stored minimum and the greatest stored maximum of the blocks the run
+  owns, read from the skip index's level-0 entries by each block's number
+  in the object. A run with a block that has no entry, or an inverted one,
+  has no pair and is not excluded under any bound. The pair of a unit that
+  is a whole segment (an unplanned segment, a fast-path segment, or a
+  planned segment without a read cache) is the segment's catalog span. A
+  unit that is not opened is dropped, not handed back to the queue, and its
+  rows count as consumed once. The take issues no GET for it. It undoes no
+  read of the plan phase, which ran before the first take: the segment's
+  tail sections, or the whole segment where the plan read that.
 - Before decoding each block, the scan skips every block at the cursor
   whose skip-index minimum `ts` is strictly above a ceiling `t`, or whose
   skip-index maximum is strictly below a floor `t`. No column of a skipped
@@ -7976,15 +8005,36 @@ blocksScanned` equals `blocksSkippedByThreshold` only while no segment
 falls back from the columnar path to the row path for an `attrs_raw`
 column: the fallback reopens the segment and decodes every block before
 its cursor again, the skipped ones included, and `blocksScanned` counts
-each decode, so it can exceed `blocksTotal`. On the striped path a
-segment's row groups can be owned by several partitions, and each
-partition that skips its share counts one segment.
+each decode, so it can exceed `blocksTotal`. On the striped path
+`segmentsSkippedByThreshold` counts units: each run of row groups that was
+not opened counts once, so a segment whose row groups are several units can
+count several times. `blocksSkippedBeforeFetch` is the blocks those runs
+own. `thresholdUnitsFetched` counts the planned units opened under the
+confirmed threshold and `thresholdUnitsDecoded` those of them that decoded
+at least one block. Their difference is the units opened that decoded
+nothing: the threshold tightened between the unit's take and its first
+decode and then excluded every block the unit owns
+(`a_unit_fetched_and_then_excluded_is_counted_fetched_and_not_decoded`).
+The three are
+the scan's `blocks_skipped_before_fetch`, `threshold_units_fetched` and
+`threshold_units_decoded` counters, and all three are 0 for a scan with no
+confirmed threshold.
 `crates/ravel-sql/tests/logs_topk_threshold_skip.rs` pins the answers
-against the same statements with the skip off. For the descending
+against the same statements with the skip off.
+`crates/ravel-sql/tests/logs_topk_threshold_fetch.rs` records every GET
+with its byte range: `a_unit_the_bound_excludes_is_never_fetched` pins the
+exact GETs that follow a published bound, in both directions,
+`threshold_fetch_returns_the_oracle_rows` the answers and the block
+accounting at 1, 2 and 8 partitions, with each statement's exact
+`blocks_skipped_before_fetch` and scan-phase GET count at one partition, and
+`the_stats_surface_reports_the_three_threshold_counters` the three
+figures on the stats a `SqlExecutor` returns. For the descending
 direction, `crates/ravel-sql/src/logs_scan/threshold.rs` pins a fixture
 whose `k`-th row ties on `ts` with the maximum of a block holding a row that
 wins on the second key: that block is read, one block and one segment are
-skipped on each one-partition route, and the rows equal the unpruned scan's
+skipped on the fast path and on the planned route without a read cache, two
+row-group units are not opened on the striped route, and the rows equal the
+unpruned scan's
 (`descending_topk_skips_blocks_with_ties_equal_to_unpruned`).
 `services/ravel-server/tests/sql_topk_threshold_skip.rs` checks the same
 through `POST /api/v1/sql`, against the fixture's own answer and the same

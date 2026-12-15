@@ -65,7 +65,7 @@ impl fmt::Display for TopKDirection {
 /// The bound a confirmed TopK's current filter places on the `ts` of every
 /// row that can still enter its heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TsBound {
+pub enum TsBound {
     /// No row with `ts > t` can enter (an ascending TopK).
     Ceiling(i64),
     /// No row with `ts < t` can enter (a descending TopK).
@@ -228,6 +228,23 @@ fn ts_floor(expr: &dyn PhysicalExpr) -> Option<i64> {
 /// [`TopKThreshold::ceiling`] and [`TopKThreshold::floor`].
 pub(super) fn topk_bound(topk: Option<&TopKThreshold>) -> Option<TsBound> {
     topk.and_then(TopKThreshold::bound)
+}
+
+/// The bound a logs scan reads from `filter` ([`topk_bound`]) when the sort
+/// that publishes it leads with `ts` under `leading` and the scan's `ts`
+/// column is `ts_nullable`: the filter is kept as [`TopKThreshold::from_filter`]
+/// keeps it and confirmed as [`confirmed_direction`] confirms it. `leading`
+/// is `None` for a filter no TopK was matched to, which stays unconfirmed.
+/// For tests that drive DataFusion's own sort.
+#[doc(hidden)]
+pub fn topk_filter_bound(
+    filter: &Arc<DynamicFilterPhysicalExpr>,
+    leading: Option<SortOptions>,
+    ts_nullable: bool,
+) -> Option<TsBound> {
+    let mut threshold = TopKThreshold::from_filter(filter)?;
+    threshold.confirmed = leading.and_then(|options| confirmed_direction(options, ts_nullable));
+    topk_bound(Some(&threshold))
 }
 
 /// The direction a kept filter is confirmed in when the TopK that publishes
@@ -1013,10 +1030,13 @@ mod tests {
     /// 14 and 13 `tie-z`, so the floor is 13. seg1's first block (maximum 8)
     /// is below it and skipped; its second block's maximum equals the floor
     /// and is read, and its `tie-a` beats `tie-z` on `body`. seg0 (maximum 3)
-    /// is never opened. So on every one-partition route: one block skipped,
-    /// one segment skipped, two blocks decoded, and the rows of the unpruned
-    /// scan. On the striped route each block is its own row group, so seg1's
-    /// two row groups are ordered apart: by maximum, 13 before 8.
+    /// is never opened. So on the two segment-granular routes: one block
+    /// skipped, one segment skipped, two blocks decoded, and the rows of the
+    /// unpruned scan. On the striped route each block is its own row group
+    /// and its own unit, so seg1's two units are ordered apart, by maximum,
+    /// 13 before 8, and the unit of maximum 8 is excluded on its own pair
+    /// when it is taken (ADR-5173 decision 2): no block is skipped after a
+    /// fetch, and two units are not opened, that one and seg0's.
     ///
     /// A floor that also skipped a block whose maximum equals it would drop
     /// `tie-a`; visiting in snapshot or ascending-minimum order would fill the
@@ -1029,9 +1049,13 @@ mod tests {
             let run = same_rows(&segments, sql, route).await;
             assert_bodies_in_order(&run.rows, &["b16", "b15", "b14", "tie-a"]);
             assert!(!run.rows.contains("tie-z"), "{route:?}: {}", run.rows);
+            let expected = match route {
+                Route::Striped => (0, 2, 2),
+                _ => (1, 1, 2),
+            };
             assert_eq!(
                 (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
-                (1, 1, 2),
+                expected,
                 "{route:?}: blocks skipped, segments skipped, blocks decoded\n{}",
                 run.explain
             );
@@ -1047,8 +1071,10 @@ mod tests {
     /// its own unit, published newest first, so the floor rises inside the
     /// newest segment. One segment of five one-block row groups with `ts`
     /// offsets 0..20 (block `b` holds `4b..4b+3`): `ORDER BY ts DESC LIMIT 4`
-    /// decodes block 4, whose rows fill the heap with floor 16, and skips
-    /// blocks 3, 2, 1 and 0 (maxima 15, 11, 7, 3).
+    /// decodes block 4, whose rows fill the heap with floor 16, and does not
+    /// open the units of blocks 3, 2, 1 and 0 (maxima 15, 11, 7, 3): each is
+    /// excluded on its own pair when it is taken (ADR-5173 decision 2), so
+    /// no block is left to skip after a fetch.
     ///
     /// Fails against a run that merges the segment's groups and reads them
     /// in ascending block order, and against publishing the groups oldest
@@ -1061,9 +1087,10 @@ mod tests {
         let run = same_rows(&segments, sql, Route::Striped).await;
         assert_bodies_in_order(&run.rows, &["r19", "r18", "r17", "r16"]);
         assert_eq!(
-            (run.blocks_skipped, run.blocks_scanned),
-            (4, 1),
-            "blocks skipped and decoded inside the newest segment\n{}",
+            (run.blocks_skipped, run.segments_skipped, run.blocks_scanned),
+            (0, 4, 1),
+            "blocks skipped after a fetch, units never opened and blocks decoded \
+             inside the newest segment\n{}",
             run.explain
         );
         assert!(

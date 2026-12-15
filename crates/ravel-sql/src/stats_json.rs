@@ -306,6 +306,9 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "blocksPrunedByPostings": stats.blocks_pruned_by_postings,
         "blocksSkippedByThreshold": stats.blocks_skipped_by_threshold,
         "segmentsSkippedByThreshold": stats.segments_skipped_by_threshold,
+        "blocksSkippedBeforeFetch": stats.blocks_skipped_before_fetch,
+        "thresholdUnitsFetched": stats.threshold_units_fetched,
+        "thresholdUnitsDecoded": stats.threshold_units_decoded,
         "blocksPredicateDropped": stats.blocks_predicate_dropped,
         "rowsPredicateEvaluated": stats.rows_predicate_evaluated,
         "containsCellsTested": stats.contains_cells_tested,
@@ -1117,6 +1120,9 @@ mod tests {
             blocks_pruned_by_postings: 5,
             blocks_skipped_by_threshold: 13,
             segments_skipped_by_threshold: 2,
+            blocks_skipped_before_fetch: 59,
+            threshold_units_fetched: 61,
+            threshold_units_decoded: 67,
             blocks_predicate_dropped: 17,
             rows_predicate_evaluated: 19,
             contains_cells_tested: 31,
@@ -1219,7 +1225,7 @@ mod tests {
         }
     }
 
-    /// `pruning_json`'s key set is exactly the seventeen counters below, each
+    /// `pruning_json`'s key set is exactly the twenty counters below, each
     /// carrying its own `SqlStats` field.
     #[test]
     fn pruning_json_names_every_field_exactly_once() {
@@ -1236,6 +1242,9 @@ mod tests {
             "blocksPrunedByPostings",
             "blocksSkippedByThreshold",
             "segmentsSkippedByThreshold",
+            "blocksSkippedBeforeFetch",
+            "thresholdUnitsFetched",
+            "thresholdUnitsDecoded",
             "blocksPredicateDropped",
             "rowsPredicateEvaluated",
             "containsCellsTested",
@@ -1258,6 +1267,9 @@ mod tests {
             ("blocksPrunedByPostings", 5),
             ("blocksSkippedByThreshold", 13),
             ("segmentsSkippedByThreshold", 2),
+            ("blocksSkippedBeforeFetch", 59),
+            ("thresholdUnitsFetched", 61),
+            ("thresholdUnitsDecoded", 67),
             ("blocksPredicateDropped", 17),
             ("rowsPredicateEvaluated", 19),
             ("containsCellsTested", 31),

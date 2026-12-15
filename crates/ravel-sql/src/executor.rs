@@ -1002,6 +1002,17 @@ pub struct SqlStats {
     /// that owned a share of it. Zero without such a TopK.
     pub blocks_skipped_by_threshold: u64,
     pub segments_skipped_by_threshold: u64,
+    /// What the TopK threshold did before a planned unit's fetch (ADR-5173
+    /// decision 6), read off the logs scans' `blocks_skipped_before_fetch`,
+    /// `threshold_units_fetched` and `threshold_units_decoded` counters and
+    /// summed over every logs scan in the plan: the owned blocks of the
+    /// planned units counted in `segments_skipped_by_threshold`, which are
+    /// in neither `blocks_scanned` nor `blocks_skipped_by_threshold`; the
+    /// planned units opened under a confirmed TopK; and, of those, the units
+    /// with at least one block decoded. Zero without such a TopK.
+    pub blocks_skipped_before_fetch: u64,
+    pub threshold_units_fetched: u64,
+    pub threshold_units_decoded: u64,
     /// Integer column value buffers the successful attempt's logs scans built
     /// decoding blocks (ADR-2773 decision 1), read off the scans'
     /// `int_values_buffers` counter and summed over every logs scan in the
@@ -1449,6 +1460,9 @@ struct BlockCounts {
     blocks_pruned_by_key_index: u64,
     blocks_skipped_by_threshold: u64,
     segments_skipped_by_threshold: u64,
+    blocks_skipped_before_fetch: u64,
+    threshold_units_fetched: u64,
+    threshold_units_decoded: u64,
     int_values_buffers: u64,
     blocks_predicate_dropped: u64,
     rows_predicate_evaluated: u64,
@@ -1477,13 +1491,15 @@ struct BlockCounts {
 
 /// Sum the `blocks_total` / `blocks_scanned` / `blocks_pruned_by_postings` /
 /// `segments_pruned_by_stats` / `blocks_skipped_by_threshold` /
-/// `segments_skipped_by_threshold` / `int_values_buffers` /
+/// `segments_skipped_by_threshold` / `blocks_skipped_before_fetch` /
+/// `threshold_units_fetched` / `threshold_units_decoded` /
+/// `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
 /// `contains_cells_tested` / `str_cells_validated` /
 /// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
 /// scan's `histogram_series_skipped`. Only `LogsScanExec` publishes the first
-/// fourteen names (crate::logs_scan) and only `RsegScanExec` the last
+/// seventeen names (crate::logs_scan) and only `RsegScanExec` the last
 /// (crate::scan), so each sum is that scan's total however the optimizer
 /// nested it, and a plan carrying neither scan contributes nothing. The
 /// `segments_pruned_by_key_index` and `blocks_pruned_by_key_index` sums come
@@ -1516,6 +1532,9 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.blocks_pruned_by_key_index += sum("blocks_pruned_by_key_index");
         counts.blocks_skipped_by_threshold += sum("blocks_skipped_by_threshold");
         counts.segments_skipped_by_threshold += sum("segments_skipped_by_threshold");
+        counts.blocks_skipped_before_fetch += sum("blocks_skipped_before_fetch");
+        counts.threshold_units_fetched += sum("threshold_units_fetched");
+        counts.threshold_units_decoded += sum("threshold_units_decoded");
         counts.int_values_buffers += sum("int_values_buffers");
         counts.blocks_predicate_dropped += sum("blocks_predicate_dropped");
         counts.rows_predicate_evaluated += sum("rows_predicate_evaluated");
@@ -3103,6 +3122,9 @@ impl SqlExecutor {
                     stats.key_index = blocks.key_index;
                     stats.blocks_skipped_by_threshold = blocks.blocks_skipped_by_threshold;
                     stats.segments_skipped_by_threshold = blocks.segments_skipped_by_threshold;
+                    stats.blocks_skipped_before_fetch = blocks.blocks_skipped_before_fetch;
+                    stats.threshold_units_fetched = blocks.threshold_units_fetched;
+                    stats.threshold_units_decoded = blocks.threshold_units_decoded;
                     stats.int_values_buffers = blocks.int_values_buffers;
                     stats.blocks_predicate_dropped = blocks.blocks_predicate_dropped;
                     stats.rows_predicate_evaluated = blocks.rows_predicate_evaluated;

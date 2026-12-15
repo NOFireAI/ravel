@@ -463,6 +463,8 @@ pub use batch::values_memo_build;
 pub(crate) use limit_hint::LogsLimitHint;
 pub(crate) use partition_topk::LogsPartitionTopK;
 pub(crate) use threshold::ConfirmTopKThreshold;
+#[doc(hidden)]
+pub use threshold::{TsBound, topk_filter_bound};
 
 /// The per-partition counter of the scan's input rows consumed, before the
 /// row filter and any operator above the scan. While a unit is open it moves
@@ -1939,6 +1941,21 @@ struct BlockMetrics {
     /// `blocks_total`. A segment at or under the plan bound that is skipped
     /// here is never read at all, and its blocks are not in `blocks_total`.
     segments_skipped_by_threshold: Count,
+    /// The owned blocks ([`OwnedSeg::indices`]) of the planned units counted
+    /// in [`Self::segments_skipped_by_threshold`] (ADR-5173 decision 6):
+    /// blocks the plan published that no open was issued for. An unplanned
+    /// or fast-path segment skipped whole has no block list and adds
+    /// nothing.
+    blocks_skipped_before_fetch: Count,
+    /// Planned units this partition opened under a confirmed TopK (ADR-5173
+    /// decision 6): the takes the bound did not exclude. Unplanned and
+    /// fast-path segments are not counted, and neither is a row-path reopen
+    /// of a unit already counted.
+    threshold_units_fetched: Count,
+    /// Of [`Self::threshold_units_fetched`], the units this partition decoded
+    /// at least one block of. The difference is the units opened that
+    /// decoded nothing.
+    threshold_units_decoded: Count,
     /// Segments this partition opened without a plan read
     /// ([`PlanCounts::unplanned`], ADR-2677 decision 2): one whole-object GET
     /// each, pruned in the scan.
@@ -2012,6 +2029,12 @@ impl BlockMetrics {
                 .counter("blocks_skipped_by_threshold", partition),
             segments_skipped_by_threshold: MetricBuilder::new(metrics)
                 .counter("segments_skipped_by_threshold", partition),
+            blocks_skipped_before_fetch: MetricBuilder::new(metrics)
+                .counter("blocks_skipped_before_fetch", partition),
+            threshold_units_fetched: MetricBuilder::new(metrics)
+                .counter("threshold_units_fetched", partition),
+            threshold_units_decoded: MetricBuilder::new(metrics)
+                .counter("threshold_units_decoded", partition),
             unplanned_segments: MetricBuilder::new(metrics)
                 .counter("segments_unplanned", partition),
             total: MetricBuilder::new(metrics).counter("blocks_total", partition),
@@ -4025,6 +4048,7 @@ impl ExecutionPlan for LogsScanExec {
             current_unplanned: false,
             unit_rows: 0,
             unit_rows_base: 0,
+            threshold_unit_undecoded: false,
             count_current_open: false,
             plan_counts: None,
             state,
@@ -4271,6 +4295,11 @@ struct LogScanStream {
     /// ([`Self::finish_segment`]) tops the counter up to the unit's rows.
     unit_rows: u64,
     unit_rows_base: usize,
+    /// The current unit is counted in
+    /// [`BlockMetrics::threshold_units_fetched`] and no block of it has been
+    /// decoded yet: the first decode counts it in
+    /// [`BlockMetrics::threshold_units_decoded`] and clears this.
+    threshold_unit_undecoded: bool,
     /// The current segment's open still owes this query its one
     /// `segments_opened` record ([`PartitionCtx::record_segment_opened`]):
     /// set when the segment is taken unless the plan pass already recorded

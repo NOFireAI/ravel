@@ -1606,7 +1606,17 @@ impl LogScanStream {
             first_row: 0,
         });
         self.block_cursor += 1;
+        self.count_unit_decoded();
         Ok(range)
+    }
+
+    /// A block of the current unit was decoded: count the unit once in
+    /// [`BlockMetrics::threshold_units_decoded`] if it is one of
+    /// [`BlockMetrics::threshold_units_fetched`].
+    fn count_unit_decoded(&mut self) {
+        if std::mem::take(&mut self.threshold_unit_undecoded) {
+            self.blocks.threshold_units_decoded.add(1);
+        }
     }
 
     /// Emit the next row-path batch out of `pending`, moving the reservation
@@ -2146,6 +2156,7 @@ impl LogScanStream {
                     {
                         this.unit_rows = rows;
                         this.unit_rows_base = this.blocks.rows_consumed.value();
+                        this.threshold_unit_undecoded = false;
                         this.current_seg = Some(seg);
                         this.current_seg_ordinal = ordinal;
                         this.current_indices = Vec::new();
@@ -2207,30 +2218,43 @@ impl LogScanStream {
                         None => this.queue.as_ref().and_then(|queue| queue.take_next()),
                     };
                     match next {
-                        Some(OwnedSeg {
-                            seg,
-                            ordinal,
-                            rows,
-                            indices,
-                            survivors,
-                            footer,
-                            whole_object,
-                            dirs,
-                            unplanned,
-                            footer_counted,
-                        }) => {
-                            // ADR-2677 decision 6: a segment whose every row
-                            // is beyond the TopK threshold is not opened for
-                            // its blocks.
-                            if topk_bound(this.topk.as_ref()).is_some_and(|bound| {
-                                bound.excludes(seg.min_event_ts_ns, seg.max_event_ts_ns)
-                            }) {
+                        Some(owned) => {
+                            // ADR-5173 decision 2: a unit whose own pair the
+                            // TopK's current bound excludes is not opened.
+                            // Its rows count as consumed here, once, and the
+                            // unit is dropped, not handed back.
+                            if topk_bound(this.topk.as_ref())
+                                .is_some_and(|bound| owned.excluded_by(bound))
+                            {
                                 this.blocks.segments_skipped_by_threshold.add(1);
-                                this.blocks.rows_consumed.add(rows_usize(rows));
+                                this.blocks
+                                    .blocks_skipped_before_fetch
+                                    .add(owned.indices.len());
+                                this.blocks.rows_consumed.add(rows_usize(owned.rows));
                                 continue;
                             }
+                            let OwnedSeg {
+                                seg,
+                                ordinal,
+                                rows,
+                                pair: _,
+                                indices,
+                                survivors,
+                                footer,
+                                whole_object,
+                                dirs,
+                                unplanned,
+                                footer_counted,
+                            } = owned;
                             this.unit_rows = rows;
                             this.unit_rows_base = this.blocks.rows_consumed.value();
+                            // A planned unit is the one opened as a subset,
+                            // below.
+                            this.threshold_unit_undecoded =
+                                this.topk.is_some() && !this.fast_whole_segment && !unplanned;
+                            if this.threshold_unit_undecoded {
+                                this.blocks.threshold_units_fetched.add(1);
+                            }
                             this.current_seg = Some(seg.clone());
                             this.current_seg_ordinal = ordinal;
                             this.current_indices = indices.clone();
@@ -2587,6 +2611,7 @@ impl LogScanStream {
                             // row-ref cursor moves with it, so a fallback
                             // re-opens at the same surviving-block position.
                             this.block_cursor += 1;
+                            this.count_unit_decoded();
                             // The decoded block, whether or not a row survived,
                             // is already charged in `resident`: the job that
                             // decoded it resized that charge from the previous
