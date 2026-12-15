@@ -3080,7 +3080,14 @@ record GET also takes the resolve path's per-prefix and catalog-wide permits
 `FoldReport.commit_record_gets` counts the commit, compaction and rewrite
 record reads the classifier issued, one per record per classified bucket. It
 is also counted in `get_requests`. A record the catalog's record cache serves
-is counted in both without reaching the store.
+is counted in both without reaching the store. A read that fails is counted
+too. After the first L0 read error no further read of that bucket starts,
+and the reads already started, at most `fold_bucket_concurrency` less one
+past the failing record, complete and are counted before the error is
+returned, so a fold that swallows a bucket's classification error still
+reports the record GETs the store saw
+(`record_reads_issued_before_a_swallowed_error_are_counted`,
+`a_failing_compaction_record_read_is_counted`).
 
 ## Fold reconcile pass (ADR-0063 section 4)
 

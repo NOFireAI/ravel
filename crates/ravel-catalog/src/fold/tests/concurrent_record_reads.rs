@@ -425,8 +425,11 @@ async fn first_listed_record_error_wins_and_no_object_is_written() {
         at(&keys[4]).expect("fifth GET completed") < at(&keys[2]).expect("third GET completed"),
         "the fifth record's GET failed before the third's: {completed:?}"
     );
-    let faults = gated.inner.fault_count(Op::Get, FaultKind::Permanent);
-    assert!((1..=2).contains(&faults), "faults fired {faults}");
+    assert_eq!(
+        gated.inner.fault_count(Op::Get, FaultKind::Permanent),
+        2,
+        "both faulted GETs completed, so both faults fired"
+    );
     let after = object_contents(memory).await;
     assert!(after == before, "the failed fold wrote an object");
     let in_flight = catalog.prefix_requests_in_flight(&bucket_prefix());
@@ -545,4 +548,315 @@ async fn commit_record_gets_counts_compaction_and_rewrite_records() {
     assert_eq!(counters.commit_record_gets, 6);
     assert_eq!(counters.get_requests, 6);
     assert_eq!(layout_drift_count, 0);
+}
+
+/// A store that logs the key of every GET when the call reaches it, before
+/// forwarding it, so a GET that fails below it is logged too. The GET of
+/// `held` waits by `yield_now` until a GET of every key in `until` has
+/// reached the store, as a slow read lets later reads start.
+struct GetLogStore<S> {
+    inner: S,
+    held: String,
+    until: Vec<String>,
+    gets: parking_lot::Mutex<Vec<String>>,
+    budget_exhausted: parking_lot::Mutex<u64>,
+}
+
+impl<S> GetLogStore<S> {
+    fn new(inner: S, held: String, until: Vec<String>) -> Self {
+        GetLogStore {
+            inner,
+            held,
+            until,
+            gets: parking_lot::Mutex::new(Vec::new()),
+            budget_exhausted: parking_lot::Mutex::new(0),
+        }
+    }
+
+    fn gets(&self) -> Vec<String> {
+        self.gets.lock().clone()
+    }
+
+    fn budget_exhausted(&self) -> u64 {
+        *self.budget_exhausted.lock()
+    }
+
+    fn released(&self) -> bool {
+        let gets = self.gets.lock();
+        self.until.iter().all(|key| gets.contains(key))
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: ObjectStoreBackend> ObjectStoreBackend for GetLogStore<S> {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<ravel_object_store::PutOutcome, StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+        range: GetRange,
+    ) -> Result<ravel_object_store::GetOutcome, StoreError> {
+        self.gets.lock().push(key.to_string());
+        if key == self.held {
+            let mut yielded = 0;
+            while !self.released() && yielded < YIELD_BUDGET {
+                tokio::task::yield_now().await;
+                yielded += 1;
+            }
+            if yielded == YIELD_BUDGET {
+                *self.budget_exhausted.lock() += 1;
+            }
+        }
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<ravel_object_store::PageToken>,
+    ) -> Result<ravel_object_store::ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_delimited(
+        &self,
+        prefix: &str,
+    ) -> Result<ravel_object_store::DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> ravel_object_store::Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// Whether `key` names a commit, compaction or rewrite record.
+fn is_record_key(key: &str) -> bool {
+    matches!(
+        keys::partition_bucket_entry(key),
+        Ok(BucketEntry::CommitRecord(_))
+            | Ok(BucketEntry::CompactionRecord(_))
+            | Ok(BucketEntry::RewriteRecord(_))
+    )
+}
+
+/// L0 commit records in the tombstoned hour, more than [`SWALLOWED_BOUND`].
+const SWALLOWED_RECORDS: u64 = 20;
+/// The `fold_bucket_concurrency` of the fold whose classification fails.
+const SWALLOWED_BOUND: usize = 4;
+/// The 1-based listing position of the record whose GET fails.
+const FAILING_POSITION: usize = 6;
+
+/// A classification the fold swallows: hour 20 of sealed, leaf-bearing day d
+/// lists a retention tombstone and a rewrite record, so the fold classifies
+/// its records in `bucket_records_folded`, and a failure there re-encodes
+/// the part instead of failing the fold. The GET of the sixth listed of 20
+/// L0 records fails under a bound of 4, and is held until the next three
+/// reads have reached the store. The fold still returns its report, and
+/// `commit_record_gets` equals the record GETs the store saw, the failing
+/// one and the three issued past it included. No read past those three
+/// starts: the hour's L0 GETs are the failing record's position plus the
+/// bound less one.
+#[tokio::test]
+async fn record_reads_issued_before_a_swallowed_error_are_counted() {
+    let hour = DAY_D + 20;
+    let seed = Arc::new(MemoryStore::new());
+    declare_user_id_key_index(seed.as_ref()).await;
+    let mut records = Vec::new();
+    for seq in 1..=SWALLOWED_RECORDS {
+        let (record, _) =
+            publish_user_id_logs(seed.as_ref(), seq, hour, &[seq as i64], 2, 0, true).await;
+        records.push(record);
+    }
+    publish_user_id_logs(
+        seed.as_ref(),
+        SWALLOWED_RECORDS + 1,
+        DAY_D + 25,
+        &[1_000],
+        2,
+        0,
+        true,
+    )
+    .await;
+    let first = Catalog::new(seed.clone(), kidx_config()).expect("catalog");
+    fold_through(&first, Signal::Logs, DAY_D + 25).await;
+    let head = read_signal_head(seed.as_ref(), Signal::Logs).await;
+    assert!(!head.parts[0].key_index.is_empty(), "day d has leaves");
+
+    let prefix =
+        keys::commit_shard_hour_prefix(&tenant(), Signal::Logs, 0, hour).expect("bucket prefix");
+    let l0: Vec<String> = list_all(seed.as_ref(), &prefix)
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|meta| meta.key)
+        .filter(|key| {
+            matches!(
+                keys::partition_bucket_entry(key),
+                Ok(BucketEntry::CommitRecord(_))
+            )
+        })
+        .collect();
+    assert_eq!(l0.len() as u64, SWALLOWED_RECORDS);
+    let failing = l0[FAILING_POSITION - 1].clone();
+
+    publish_logs_tombstone(seed.as_ref(), hour).await;
+    publish_logs_erasure(seed.as_ref(), hour, &[&records[0]]).await;
+    publish_user_id_logs(
+        seed.as_ref(),
+        SWALLOWED_RECORDS + 2,
+        DAY_D + 26,
+        &[2_000],
+        2,
+        0,
+        true,
+    )
+    .await;
+
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(
+            Op::Get,
+            ScriptedFault::Permanent("sixth listed record unreadable".into()),
+        )
+        .with_key_contains(failing.clone()),
+    );
+    let past_failing: Vec<String> =
+        l0[FAILING_POSITION..FAILING_POSITION + SWALLOWED_BOUND - 1].to_vec();
+    let store = Arc::new(GetLogStore::new(
+        FaultStore::new(MemoryStore::new(), plan),
+        failing.clone(),
+        past_failing.clone(),
+    ));
+    for (key, data) in object_contents(seed.as_ref()).await {
+        store
+            .inner
+            .inner()
+            .put(&key, data, PutOptions::create_if_absent())
+            .await
+            .expect("copy object");
+    }
+    let catalog = Catalog::new(
+        store.clone(),
+        CatalogConfig {
+            fold_bucket_concurrency: SWALLOWED_BOUND,
+            ..kidx_config()
+        },
+    )
+    .expect("catalog");
+    let report = fold_through(&catalog, Signal::Logs, DAY_D + 26).await;
+
+    assert_eq!(
+        store.inner.fault_count(Op::Get, FaultKind::Permanent),
+        1,
+        "the sixth listed record's GET failed"
+    );
+    assert_eq!(
+        store.budget_exhausted(),
+        0,
+        "the next {} reads started while the failing GET was held",
+        SWALLOWED_BOUND - 1
+    );
+    let gets = store.gets();
+    let observed = gets.iter().filter(|key| is_record_key(key)).count() as u64;
+    assert_eq!(
+        report.commit_record_gets, observed,
+        "counted against observed record GETs: {report:?}"
+    );
+    let bucket_gets: Vec<&String> = gets.iter().filter(|key| l0.contains(key)).collect();
+    assert_eq!(
+        bucket_gets.len(),
+        FAILING_POSITION + SWALLOWED_BOUND - 1,
+        "hour 20 L0 GETs: the failing record's position plus the bound less one"
+    );
+    assert_eq!(
+        bucket_gets,
+        l0.iter().take(bucket_gets.len()).collect::<Vec<_>>(),
+        "each GET is of the next listed record, once"
+    );
+    eprintln!(
+        "observed record GETs {observed}, commit_record_gets {}, hour 20 L0 GETs {}",
+        report.commit_record_gets,
+        bucket_gets.len()
+    );
+}
+
+/// The serial compaction and rewrite record reads count a GET that fails:
+/// a failing compaction record read is the classifier's one record GET, and
+/// so its one count, before it returns the error.
+#[tokio::test]
+async fn a_failing_compaction_record_read_is_counted() {
+    let created = now_at_seal(HOUR) - NS_PER_HOUR;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(
+            Op::Get,
+            ScriptedFault::Permanent("compaction record unreadable".into()),
+        )
+        .with_key_contains("/l1."),
+    );
+    let store = Arc::new(GetLogStore::new(
+        FaultStore::new(MemoryStore::new(), plan),
+        String::new(),
+        Vec::new(),
+    ));
+    let memory = store.inner.inner();
+    let mut segments = Vec::new();
+    for seq in 1..=2 {
+        segments.push(
+            publish_segment(
+                memory,
+                SHARD,
+                Uuid::from_u128(seq.into()),
+                seq,
+                HOUR,
+                created,
+            )
+            .await,
+        );
+    }
+    publish_compaction(memory, SHARD, HOUR, &[&segments[0], &segments[1]], created).await;
+    let listing = list_all(memory, &bucket_prefix()).await.expect("list");
+    assert_eq!(listing.len(), 3, "two L0 and one compaction record");
+
+    let catalog = Catalog::new(store.clone(), fold_config(8)).expect("catalog");
+    let mut counters = RequestCounters::default();
+    let mut layout_drift_count = 0;
+    let mut coverage = declared_stats::StampCoverage::default();
+    let err = catalog
+        .classify_bucket(
+            &tenant(),
+            Signal::Metrics,
+            SHARD,
+            HOUR,
+            &listing,
+            &QueryAccounting::new(),
+            &mut counters,
+            &mut layout_drift_count,
+            &mut coverage,
+        )
+        .await
+        .expect_err("an unreadable compaction record fails the bucket");
+    assert!(
+        matches!(err, CatalogError::Store(StoreError::Permanent(_))),
+        "{err:?}"
+    );
+    assert_eq!(store.inner.fault_count(Op::Get, FaultKind::Permanent), 1);
+    let observed = store.gets().iter().filter(|key| is_record_key(key)).count() as u64;
+    assert_eq!(observed, 1, "only the compaction record was read");
+    assert_eq!(counters.commit_record_gets, observed);
+    assert_eq!(counters.get_requests, observed);
 }
