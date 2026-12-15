@@ -395,11 +395,6 @@ async fn each_phase_counts_the_extra_requests_of_its_own_reads() {
     let (inner, seg) = rlog_fixture().await;
     put(&inner, LEAF_KEY, (0..200u8).collect()).await;
 
-    let plain = one_request_per_call(&inner);
-    let before = PhaseAccounting::new();
-    logs_statement(plain.clone(), &seg, &before).await;
-    let before = before.snapshot();
-
     let store = Arc::new(TallyingStore::new(inner.clone(), |key, range| {
         match (key, range) {
             (LEAF_KEY, _) => 1,
@@ -410,6 +405,11 @@ async fn each_phase_counts_the_extra_requests_of_its_own_reads() {
     let statement = PhaseAccounting::new();
     logs_statement(store.clone(), &seg, &statement).await;
     let after = statement.snapshot();
+
+    let plain = one_request_per_call(&inner);
+    let before = PhaseAccounting::new();
+    logs_statement(plain.clone(), &seg, &before).await;
+    let before = before.snapshot();
 
     // The store saw the same calls both times: the tally changes no read.
     assert_eq!(plain.calls_by_kind(), store.calls_by_kind());
