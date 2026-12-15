@@ -134,7 +134,7 @@ impl Decode<'_> {
         tokio::task::JoinHandle<()>,
     ) {
         spawn_decode_pipeline(
-            open_state(self.pq, self.read_cursors, self.batch_rows, &self.mapping),
+            open_state(self.pq, self.read_cursors, self.batch_rows, self.mapping),
             Arc::new(self.mapping.clone()),
             self.limits.clone(),
             Arc::new(TenantRules::none()),

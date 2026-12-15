@@ -96,8 +96,7 @@ fn write_fixture(path: &Path, wide: bool) {
     let props = WriterProperties::builder()
         .set_max_row_group_row_count(Some(2))
         .build();
-    let mut writer =
-        ArrowWriter::try_new(file, batch.schema(), Some(props)).expect("arrow writer");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).expect("arrow writer");
     writer.write(&batch).expect("write batch");
     writer.close().expect("close writer");
 }
@@ -232,8 +231,7 @@ async fn unmapped_columns_change_nothing_the_load_writes() {
     );
 
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-    let (w_rows, w_sizes, w_report) =
-        load_and_export(&store, dir.path(), &wide, "tenant-w").await;
+    let (w_rows, w_sizes, w_report) = load_and_export(&store, dir.path(), &wide, "tenant-w").await;
     let (n_rows, n_sizes, n_report) =
         load_and_export(&store, dir.path(), &narrow, "tenant-n").await;
 
@@ -325,7 +323,9 @@ fn a_missing_mapped_column_fails_the_cli_load_with_its_error() {
     write_fixture(&pq, true);
     std::fs::write(
         &mapping,
-        format!("{LOAD_MAPPING}\n[[attribute]]\nkey = \"region\"\ncolumn = \"region\"\ntype = \"str\"\n"),
+        format!(
+            "{LOAD_MAPPING}\n[[attribute]]\nkey = \"region\"\ncolumn = \"region\"\ntype = \"str\"\n"
+        ),
     )
     .expect("write mapping");
     let out = cli_load(&pq, &mapping);

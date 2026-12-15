@@ -761,6 +761,20 @@ loader writes with strict acknowledgement and awaits every write before it
 exits. A run that returns success therefore has no buffered data that is
 not flushed.
 
+The loader decodes only the Parquet columns its `--mapping` names, on logs,
+metrics and spans alike, so a wide file's unmapped columns cost no decode
+and do not change what is written. A logs mapping's `attrs_map_column` is
+not decoded, since only export writes it; a spans mapping's is. A map column
+that a `map_key` entry reads is decoded whole. When a mapped column is
+missing from the file, the loader decodes every column and the load fails
+with `mapped column "<name>" is not present in the Parquet file`. The
+summary prints the file's root column count and the count it decoded:
+
+```text
+  input_columns_total : <N>
+  input_columns_read  : <N>
+```
+
 ### Loading spans
 
 `--signal spans` provisions or validates the spans signal of the tenant,

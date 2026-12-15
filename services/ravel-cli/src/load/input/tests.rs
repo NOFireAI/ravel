@@ -543,8 +543,8 @@ fn drain_cursors(pq: &Path, k: usize, columns: &[String]) -> Vec<(u64, Vec<Recor
     let input = FileInput { path: pq };
     let metadata = read_input_metadata(&input).expect("read metadata");
     let row_group_lens = row_group_row_counts(&metadata);
-    let cursors = open_stride_cursors(&input, &metadata, &row_group_lens, k, 4, 4, columns)
-        .expect("cursors");
+    let cursors =
+        open_stride_cursors(&input, &metadata, &row_group_lens, k, 4, 4, columns).expect("cursors");
     assert_eq!(cursors.len(), k, "{k} cursors opened");
     cursors
         .into_iter()
@@ -597,7 +597,10 @@ fn stride_cursors_decode_only_the_mapped_columns() {
         let unprojected = drain_cursors(&pq, k, &unprojected_set);
         assert_eq!(
             projected.iter().map(|(base, _)| *base).collect::<Vec<_>>(),
-            unprojected.iter().map(|(base, _)| *base).collect::<Vec<_>>(),
+            unprojected
+                .iter()
+                .map(|(base, _)| *base)
+                .collect::<Vec<_>>(),
             "k={k}: each cursor's partition_base matches the unprojected open"
         );
         let mut total_rows = 0;
@@ -629,7 +632,10 @@ fn stride_cursors_decode_only_the_mapped_columns() {
                 for name in ["ts", "body", "attrs"] {
                     assert_eq!(
                         b.column_by_name(name).expect("projected column").as_ref(),
-                        expected.column_by_name(name).expect("reference column").as_ref(),
+                        expected
+                            .column_by_name(name)
+                            .expect("reference column")
+                            .as_ref(),
                         "k={k}: column {name} at rows {start}.."
                     );
                 }
@@ -664,7 +670,10 @@ fn a_missing_mapped_column_reads_unprojected_and_keeps_its_error() {
 
     let drained = drain_cursors(&pq, 1, &columns);
     let batches = &drained[0].1;
-    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), SIX_ROWS);
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        SIX_ROWS
+    );
     for b in batches {
         assert_eq!(field_names(b), SIX_COLUMNS);
     }
