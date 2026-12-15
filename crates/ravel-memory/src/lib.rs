@@ -294,7 +294,12 @@ impl MemoryBudget {
     /// - `ravel-logseg`'s decoded column-block cache, one reservation per
     ///   admitted entry, through [`reserve_best_effort_keeping`], held while
     ///   the entry is resident or a scan still holds it. Its size is set by
-    ///   `--decoded-cache-max-bytes`, not by in-flight work.
+    ///   `--decoded-cache-max-bytes`, not by in-flight work;
+    /// - `ravel-catalog`'s commit-record and compaction-record caches, one
+    ///   reservation per held entry and one per stored L0 derivation, through
+    ///   [`reserve_best_effort`], held while the entry is cached. Their total
+    ///   is bounded by `--catalog-record-cache-max-bytes` (ADR-3513, the
+    ///   record-cache charge amendment).
     ///
     /// `try_reserve` and `reserve_unchecked` (the raw counter API SQL's
     /// `TenantMemoryAccountant` uses exclusively) never touch this counter, so
