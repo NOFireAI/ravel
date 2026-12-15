@@ -20,10 +20,12 @@
 //! SKIP_IDX ts bounds (well-formed, `min <= max`) to lie inside the scan's ts
 //! window, so no row of that block can fail the window; every other block
 //! still reads `ts` and re-checks it per row. The opt-in has no effect on a
-//! selection that decodes every column or that names `observed_ts` (a tag 11
-//! `observed_ts` page copies the decoded `ts`, ADR-0087's ts on demand
-//! amendment). [`ColumnSelection::resolve`] is unchanged by it: the resolved
-//! set stays the widest a scan may read, `ts` included.
+//! selection that decodes every column, that names `ts` itself
+//! ([`ColumnSelection::with_ts`], for a caller whose output reads `ts`
+//! values), or that names `observed_ts` (a tag 11 `observed_ts` page copies
+//! the decoded `ts`, ADR-0087's ts on demand amendment).
+//! [`ColumnSelection::resolve`] is unchanged by it: the resolved set stays the
+//! widest a scan may read, `ts` included.
 //!
 //! A record's resource and scope attributes are *not* a block column at all:
 //! they live in STREAM_DIR and are reached through `stream_ref`. They therefore
@@ -48,7 +50,9 @@ pub struct ColumnSelection {
     all: bool,
     /// Decode every dynamic attribute column plus the `attrs_raw` overflow.
     all_attrs: bool,
-    /// Explicitly requested fixed column ids (`ts`/`stream_ref` are implicit).
+    /// Explicitly requested fixed column ids. `ts` and `stream_ref` are
+    /// resolved whether named or not; `ts` is here only through
+    /// [`Self::with_ts`], which turns ts on demand off.
     fixed: BTreeSet<u32>,
     /// Requested dynamic attribute names, resolved per object against FIELD_DIR.
     attrs: BTreeSet<String>,
@@ -97,6 +101,22 @@ impl ColumnSelection {
     #[must_use]
     pub fn wants_all_attrs(&self) -> bool {
         self.all || self.all_attrs
+    }
+
+    /// Name `ts` as a column the caller's output or row filter reads, so a
+    /// scan reads it in every block. Without [`Self::with_ts_on_demand`] this
+    /// changes nothing, since `ts` is resolved either way; with it, it turns
+    /// the opt-in off ([`Self::reads_ts_on_demand`]).
+    #[must_use]
+    pub fn with_ts(self) -> Self {
+        self.with_fixed(COL_TS)
+    }
+
+    /// True when the caller named `ts` ([`Self::with_ts`]) or the selection
+    /// decodes every column: a scan with it reads `ts` in every block.
+    #[must_use]
+    pub fn wants_ts(&self) -> bool {
+        self.all || self.fixed.contains(&COL_TS)
     }
 
     /// Decode `observed_ts`.
@@ -174,8 +194,14 @@ impl ColumnSelection {
     /// Read `ts` on demand: a scan with this selection reads a block without
     /// its `ts` pages when [`Self::block_reads_ts`] says the block's bounds
     /// make the per-row ts re-check redundant, and reads it in every other
-    /// block. Ignored by a selection that decodes every column or names
-    /// `observed_ts` (see [`Self::reads_ts_on_demand`]).
+    /// block. Ignored by a selection that decodes every column, names `ts`
+    /// ([`Self::with_ts`]) or names `observed_ts` (see
+    /// [`Self::reads_ts_on_demand`]).
+    ///
+    /// A block read without `ts` has no `ts` column: the columnar view returns
+    /// `None` for every row's `ts`. A caller whose output or row filter reads
+    /// `ts` values must therefore also name `ts` with [`Self::with_ts`]; the
+    /// scan's own `TsRange` arms need no such naming.
     ///
     /// The record exit ([`BlockScan::next_block`](crate::BlockScan::next_block))
     /// refuses a scan under this flag, since a rebuilt record carries `ts`.
@@ -186,11 +212,11 @@ impl ColumnSelection {
     }
 
     /// True when the scan may leave `ts` unread in some blocks: the flag is
-    /// set, the selection is not [`Self::all`], and it does not name
-    /// `observed_ts`.
+    /// set, the selection is not [`Self::all`], and it names neither `ts`
+    /// ([`Self::wants_ts`]) nor `observed_ts`.
     #[must_use]
     pub fn reads_ts_on_demand(&self) -> bool {
-        self.ts_on_demand && !self.all && !self.fixed.contains(&COL_OBSERVED_TS)
+        self.ts_on_demand && !self.wants_ts() && !self.fixed.contains(&COL_OBSERVED_TS)
     }
 
     /// Whether a scan with this selection reads `ts` for a block whose stored
@@ -424,6 +450,36 @@ mod tests {
     }
 
     #[test]
+    fn naming_ts_turns_ts_on_demand_off_and_leaves_resolve_unchanged() {
+        let field_dir = dir();
+        let named = ColumnSelection::fixed_only()
+            .with_body()
+            .with_ts()
+            .with_ts_on_demand();
+        assert!(named.wants_ts());
+        assert!(!named.reads_ts_on_demand());
+        assert!(named.block_reads_ts((0, 100), (10, 20)));
+        // Builder order does not matter.
+        assert!(
+            !ColumnSelection::fixed_only()
+                .with_ts_on_demand()
+                .with_ts()
+                .reads_ts_on_demand()
+        );
+        assert_eq!(
+            named.resolve(&field_dir),
+            ColumnSelection::fixed_only().with_body().resolve(&field_dir)
+        );
+        assert!(ColumnSelection::all().wants_ts());
+        assert!(!ColumnSelection::fixed_only().wants_ts());
+        assert!(
+            !ColumnSelection::fixed_only()
+                .with_ts_on_demand()
+                .wants_ts()
+        );
+    }
+
+    #[test]
     fn block_reads_ts_is_false_only_for_well_formed_bounds_inside_the_window() {
         let on = ColumnSelection::fixed_only().with_ts_on_demand();
         // Contained, including both inclusive edges.
@@ -446,6 +502,7 @@ mod tests {
             ColumnSelection::fixed_only()
                 .with_observed_ts()
                 .with_ts_on_demand(),
+            ColumnSelection::fixed_only().with_ts().with_ts_on_demand(),
         ] {
             assert!(sel.block_reads_ts((0, 100), (10, 20)), "{sel:?}");
         }

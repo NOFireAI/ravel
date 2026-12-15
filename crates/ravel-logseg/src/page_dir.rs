@@ -1872,6 +1872,68 @@ mod proptests {
             }
         }
 
+        /// Whatever the omit list holds (unsorted, duplicated, past the
+        /// group, naming blocks the scan does not keep), the omitting form
+        /// never panics, lists every page a kept block needs, lists a
+        /// chunk's dictionary page whenever it lists one of its id pages, and
+        /// lists nothing else.
+        #[test]
+        fn projected_page_ranges_omitting_keeps_every_needed_page(
+            dir in arb_page_dir(),
+            group in 0usize..5,
+            keep_mask in any::<u8>(),
+            columns in proptest::option::of(proptest::collection::hash_set(0u32..40, 0..6)),
+            omit_column in 0u32..40,
+            omit_blocks in proptest::collection::vec(0u32..8, 0..8),
+        ) {
+            let blocks: Vec<u32> = (0u32..8).filter(|b| keep_mask & (1 << b) != 0).collect();
+            let got = dir.projected_page_ranges_omitting(
+                group,
+                &blocks,
+                columns.as_ref(),
+                omit_column,
+                &omit_blocks,
+            );
+            let Some(g) = dir.groups.get(group) else {
+                prop_assert_eq!(got, None);
+                return Ok(());
+            };
+            let got = got.expect("an in-range group");
+            let mut needed = Vec::new();
+            let mut allowed = Vec::new();
+            for chunk in &g.chunks {
+                if !columns.as_ref().is_none_or(|s| s.contains(&chunk.column_id)) {
+                    continue;
+                }
+                let mut at = chunk.offset;
+                let mut ids_needed = false;
+                for p in &chunk.pages {
+                    let extent = (at, p.len);
+                    at += p.len;
+                    if p.enc == Enc::DictPage || !blocks.contains(&p.block) {
+                        continue;
+                    }
+                    allowed.push(extent);
+                    if !(chunk.column_id == omit_column && omit_blocks.contains(&p.block)) {
+                        needed.push(extent);
+                        ids_needed = true;
+                    }
+                }
+                if let Some(d) = chunk.dict_page() {
+                    allowed.push((chunk.offset, d.len));
+                    if ids_needed {
+                        needed.push((chunk.offset, d.len));
+                    }
+                }
+            }
+            for extent in &needed {
+                prop_assert!(got.contains(extent), "missing {:?} from {:?}", extent, got);
+            }
+            for extent in &got {
+                prop_assert!(allowed.contains(extent), "extra {:?} in {:?}", extent, got);
+            }
+        }
+
         /// Arbitrary bytes never panic and never yield anything but Corrupted.
         #[test]
         fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {

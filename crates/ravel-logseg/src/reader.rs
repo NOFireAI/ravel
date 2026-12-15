@@ -1613,6 +1613,45 @@ impl BlockScan {
         self.blocks.get(self.next).map(|b| (b.min_ts, b.max_ts))
     }
 
+    /// The surviving blocks of row group `group` (PAGE_DIR group position)
+    /// that the columnar and row exits decode without `ts`, as indices within
+    /// the group, strictly ascending. Empty when the selection does not read
+    /// `ts` on demand ([`ColumnSelection::reads_ts_on_demand`]) or `group` is
+    /// past the last group.
+    ///
+    /// This is the decision the decode takes per block, exposed so
+    /// a fetcher passes it straight to
+    /// [`PageDir::projected_page_ranges_omitting`] (with `ts` as the omitted
+    /// column) rather than recomputing the scan's ts window. It covers every
+    /// survivor, decoded yet or not.
+    pub fn ts_omitted_blocks_in_group(&self, group: usize) -> Vec<u32> {
+        let Some(g) = self.page_dir.groups.get(group) else {
+            return Vec::new();
+        };
+        let end = u64::from(g.first_block) + u64::from(g.block_count);
+        let mut out: Vec<u32> = self
+            .blocks
+            .iter()
+            .filter(|loc| {
+                loc.block_index >= g.first_block
+                    && u64::from(loc.block_index) < end
+                    && self.omits_ts(loc)
+            })
+            .map(|loc| loc.block_index - g.first_block)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether the exits decode `loc` without `ts`: the selection reads `ts`
+    /// on demand and the block's stored bounds lie inside the scan's window
+    /// ([`ColumnSelection::block_reads_ts`]).
+    fn omits_ts(&self, loc: &BlockLoc) -> bool {
+        self.ts_on_demand
+            && ColumnSelection::bounds_inside(self.ts_window, (loc.min_ts, loc.max_ts))
+    }
+
     /// Move the cursor past the next surviving block without reading or
     /// decoding any of it, so it is not counted in `blocks_scanned`. Returns
     /// `false`, and does nothing, once the cursor is exhausted.
@@ -1840,9 +1879,7 @@ impl BlockScan {
             return Ok(false);
         };
         self.next += 1;
-        let omit_ts = may_omit_ts
-            && self.ts_on_demand
-            && ColumnSelection::bounds_inside(self.ts_window, (loc.min_ts, loc.max_ts));
+        let omit_ts = may_omit_ts && self.omits_ts(&loc);
         let columns = if omit_ts {
             self.columns_without_ts.as_ref()
         } else {
@@ -9800,6 +9837,8 @@ mod tests {
     /// row-by-row [`eval`] it replaced.
     mod block_predicate {
         use super::*;
+        use crate::SparseObject;
+        use bytes::Bytes;
         use proptest::prelude::*;
 
         const BODIES: [&str; 5] = ["alpha beta", "beta gamma", "gamma", "", "alpha delta"];
@@ -10197,11 +10236,46 @@ mod tests {
                     &drain_columnar(&obj, &cfg, &windowed, &ColumnSelection::all())
                         .expect("all columns"),
                 );
+                // The window the scan intersects, recomputed from the arms.
+                let mut flat = Vec::new();
+                flatten(&windowed, &mut flat);
+                let window = flat.iter().fold((i64::MIN, i64::MAX), |w, a| match a {
+                    Predicate::TsRange { min_ns, max_ns } => (w.0.max(*min_ns), w.1.min(*max_ns)),
+                    _ => w,
+                });
+                let inside = |block: usize| {
+                    let e = &reader.skip.l0[block];
+                    e.min_ts <= e.max_ts && window.0 <= e.min_ts && e.max_ts <= window.1
+                };
+                let named = flagged.clone().with_ts();
                 for drain in [drain_columnar, drain_rows] {
                     let on = drain(&obj, &cfg, &windowed, &flagged).expect("on demand");
                     let off = drain(&obj, &cfg, &windowed, &every).expect("eager");
                     prop_assert_eq!(rows_of(&on), rows_of(&off));
                     prop_assert_eq!(rows_of(&on), full.clone());
+                    // Exactly the decoded blocks whose bounds the window
+                    // contains are read without ts, so a draw that omitted
+                    // nothing cannot pass for one that should have.
+                    let omitted: Vec<usize> =
+                        on.iter().filter(|d| !d.has_ts).map(|d| d.block).collect();
+                    let contained: Vec<usize> =
+                        on.iter().map(|d| d.block).filter(|&b| inside(b)).collect();
+                    prop_assert_eq!(&omitted, &contained);
+                    // The scan's own per-group decision names the same blocks.
+                    let scan = reader.scan_blocks(&windowed, &[], &flagged).expect("scan");
+                    let mut decided = Vec::new();
+                    for (gi, g) in reader.page_dir.groups.iter().enumerate() {
+                        decided.extend(
+                            scan.ts_omitted_blocks_in_group(gi)
+                                .into_iter()
+                                .map(|b| (g.first_block + b) as usize),
+                        );
+                    }
+                    prop_assert_eq!(&decided, &contained);
+                    // Naming ts reads it in every block, with the same rows.
+                    let with_ts = drain(&obj, &cfg, &windowed, &named).expect("ts named");
+                    prop_assert!(with_ts.iter().all(|d| d.has_ts));
+                    prop_assert_eq!(rows_of(&with_ts), full.clone());
                 }
 
                 // Hand-built blocks with absent cells, a negative ref, and
@@ -10779,6 +10853,188 @@ mod tests {
                 blocks += 1;
             }
             assert_eq!(blocks, 3);
+        }
+
+        /// Every block's `ts` values through both exits, as `(block, ts of
+        /// each surviving row)`, for a window that contains every block.
+        fn ts_values(
+            obj: &[u8],
+            cfg: &RlogConfig,
+            sel: &ColumnSelection,
+        ) -> Vec<(usize, Vec<Option<i64>>)> {
+            let reader = RlogReader::new(obj, cfg).expect("open object");
+            let pred = ts_window(0, 3 * B);
+            let mut out = Vec::new();
+            let mut scan = reader.scan_blocks(&pred, &[], sel).expect("scan");
+            while let Some(block) = scan.next_block_index() {
+                let view = scan.next_block_columnar(obj).expect("decode").expect("a block");
+                out.push((block, (0..view.surviving_count()).map(|i| view.ts(i)).collect()));
+            }
+            let mut scan = reader.scan_blocks(&pred, &[], sel).expect("scan");
+            while let Some(block) = scan.next_block_index() {
+                let rb = scan.next_row_block(obj).expect("decode").expect("a block");
+                let view = rb.view();
+                out.push((block, (0..view.surviving_count()).map(|i| view.ts(i)).collect()));
+            }
+            out
+        }
+
+        /// Under ts on demand, a selection that names `ts` reads it in a
+        /// block the window contains, and both exits return its real values.
+        #[test]
+        fn ts_on_demand_with_ts_named_returns_real_ts_values() {
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            assert_ts_cut(&reader);
+            let sel = on_demand().with_ts();
+            let want: Vec<(usize, Vec<Option<i64>>)> = (0..3)
+                .map(|k| (k, (0..B).map(|r| Some(k as i64 * B + r)).collect()))
+                .collect();
+            let want: Vec<_> = want.iter().chain(want.iter()).cloned().collect();
+            assert_eq!(ts_values(&obj, &cfg, &sel), want);
+        }
+
+        /// The same scan without `ts` named reads every block without it:
+        /// the view has no `ts` for any row.
+        #[test]
+        fn ts_on_demand_without_ts_named_has_no_ts_column() {
+            let (cfg, obj) = ts_on_demand_fixture();
+            let want: Vec<(usize, Vec<Option<i64>>)> =
+                (0..3).map(|k| (k, vec![None; B as usize])).collect();
+            let want: Vec<_> = want.iter().chain(want.iter()).cloned().collect();
+            assert_eq!(ts_values(&obj, &cfg, &on_demand()), want);
+        }
+
+        /// Five blocks of [`B`] rows, ts `0..5B`, in row groups of two:
+        /// groups `[0, 1]`, `[2, 3]` and `[4]`.
+        fn grouped_ts_fixture() -> (RlogConfig, Vec<u8>) {
+            let cfg = RlogConfig {
+                block_target_records: B as usize,
+                group_target_blocks: 2,
+                ..RlogConfig::default()
+            };
+            let recs = (0..5 * B).map(|ts| rec(0, ts, "body")).collect();
+            (cfg, build(cfg, recs))
+        }
+
+        /// `(block, surviving rows, ts read, bodies)` for every block the
+        /// columnar exit returns from `src`.
+        type Fetched = (usize, Vec<usize>, bool, Vec<Option<Vec<u8>>>);
+
+        fn drain_source<S: ByteSource + ?Sized>(
+            mut scan: BlockScan,
+            src: &S,
+        ) -> Result<Vec<Fetched>, LogSegError> {
+            let mut out = Vec::new();
+            while let Some(block) = scan.next_block_index() {
+                let Some(view) = scan.next_block_columnar(src)? else {
+                    break;
+                };
+                let bodies = (0..view.surviving_count())
+                    .map(|i| view.body(i).map(<[u8]>::to_vec))
+                    .collect();
+                let rows = scan.surviving.clone();
+                let has_ts = scan
+                    .current
+                    .as_ref()
+                    .is_some_and(|d| d.i64_column(COL_TS).is_some());
+                out.push((block, rows, has_ts, bodies));
+            }
+            Ok(out)
+        }
+
+        /// A source holding the pages `projected_page_ranges_omitting`
+        /// returns for each group under `omit(group)`, and nothing else.
+        fn fetched_source(
+            reader: &RlogReader<'_>,
+            scan: &BlockScan,
+            obj: &[u8],
+            sel: &ColumnSelection,
+            omit: impl Fn(usize) -> Vec<u32>,
+        ) -> SparseObject {
+            let resolved = sel.resolve(&reader.field_dir);
+            let survivors = scan.survivor_block_indices();
+            let mut sparse = SparseObject::new(obj.len() as u64);
+            for (gi, g) in reader.page_dir.groups.iter().enumerate() {
+                let within: Vec<u32> = survivors
+                    .iter()
+                    .map(|&b| b as u32)
+                    .filter(|&b| b >= g.first_block && b < g.first_block + g.block_count)
+                    .map(|b| b - g.first_block)
+                    .collect();
+                let ranges = reader
+                    .page_dir
+                    .projected_page_ranges_omitting(
+                        gi,
+                        &within,
+                        resolved.as_ref(),
+                        COL_TS,
+                        &omit(gi),
+                    )
+                    .expect("group");
+                for (off, len) in ranges {
+                    let start = (reader.blocks_offset + off) as usize;
+                    let bytes = Bytes::copy_from_slice(&obj[start..start + len as usize]);
+                    sparse
+                        .place(reader.blocks_offset + off, bytes)
+                        .expect("place");
+                }
+            }
+            sparse
+        }
+
+        /// The scan names, per group, exactly the blocks it decodes without
+        /// `ts`; a source holding only the pages
+        /// `projected_page_ranges_omitting` returns for that decision decodes
+        /// to the same rows as the whole object, and one that also leaves out
+        /// a block that reads `ts` fails with `Unplaced`.
+        #[test]
+        fn ts_omitted_blocks_in_group_drive_a_fetch_the_decode_accepts() {
+            let (cfg, obj) = grouped_ts_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            let shape: Vec<(u32, u32)> = reader
+                .page_dir
+                .groups
+                .iter()
+                .map(|g| (g.first_block, g.block_count))
+                .collect();
+            assert_eq!(shape, vec![(0, 2), (2, 2), (4, 1)], "fixture groups");
+            // Block 0 partly covered, blocks 1 to 3 contained, block 4 pruned.
+            let pred = ts_window(B / 2, 4 * B - 1);
+            let sel = on_demand();
+            let scan = reader.scan_blocks(&pred, &[], &sel).expect("scan");
+            assert_eq!(scan.survivor_block_indices(), vec![0, 1, 2, 3]);
+            let decision: Vec<Vec<u32>> = (0..4).map(|g| scan.ts_omitted_blocks_in_group(g)).collect();
+            assert_eq!(decision, vec![vec![1], vec![0, 1], vec![], vec![]]);
+            // Naming ts, or no flag at all, omits nothing.
+            for other in [sel.clone().with_ts(), eager()] {
+                let s = reader.scan_blocks(&pred, &[], &other).expect("scan");
+                for g in 0..3 {
+                    assert!(s.ts_omitted_blocks_in_group(g).is_empty(), "{other:?}");
+                }
+            }
+
+            let whole = drain_source(reader.scan_blocks(&pred, &[], &sel).expect("scan"), &obj[..])
+                .expect("whole object");
+            let sparse = fetched_source(&reader, &scan, &obj, &sel, |g| {
+                scan.ts_omitted_blocks_in_group(g)
+            });
+            let fetched = drain_source(reader.scan_blocks(&pred, &[], &sel).expect("scan"), &sparse)
+                .expect("decode from the fetched pages");
+            assert_eq!(fetched, whole);
+            let read_ts: Vec<(usize, bool)> = fetched.iter().map(|f| (f.0, f.2)).collect();
+            assert_eq!(read_ts, vec![(0, true), (1, false), (2, false), (3, false)]);
+
+            // Leaving out block 0's ts page as well starves the decode.
+            let short = fetched_source(&reader, &scan, &obj, &sel, |g| {
+                let mut omit = scan.ts_omitted_blocks_in_group(g);
+                if g == 0 {
+                    omit.insert(0, 0);
+                }
+                omit
+            });
+            let got = drain_source(reader.scan_blocks(&pred, &[], &sel).expect("scan"), &short);
+            assert!(matches!(got, Err(LogSegError::Unplaced { .. })), "{got:?}");
         }
 
         /// The record exit refuses a ts on demand scan before decoding, even
