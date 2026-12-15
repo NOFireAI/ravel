@@ -997,6 +997,7 @@ fn assert_whole_segment_fast_path(
         "fast_path_rejected_block_predicate",
         "fast_path_rejected_segment_not_contained",
         "fast_path_rejected_fewer_segments_than_partitions",
+        "fast_path_rejected_topk_threshold",
     ] {
         assert_eq!(metric(plan, "LogsScanExec", reason), 0, "{name}: {reason}");
     }

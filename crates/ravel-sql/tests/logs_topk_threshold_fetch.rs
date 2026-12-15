@@ -3738,6 +3738,11 @@ async fn overlapping_spans_refuse_the_fast_path_under_a_topk() {
     );
 
     for (name, predicate) in MOVED_SHAPES {
+        // The exact scan-phase GET list under a hand-published bound.
+        for descending in [true, false] {
+            assert_excluded_units_are_never_fetched(predicate, descending, false).await;
+        }
+
         for partitions in [1, 2] {
             assert!(planned_depth > partitions);
             let statement = Statement {
@@ -3795,11 +3800,6 @@ async fn overlapping_spans_refuse_the_fast_path_under_a_topk() {
                     "{name}: (blocks skipped before fetch, scan-phase GETs)"
                 );
             }
-        }
-
-        // The exact scan-phase GET list under a hand-published bound.
-        for descending in [true, false] {
-            assert_excluded_units_are_never_fetched(predicate, descending, false).await;
         }
     }
 
