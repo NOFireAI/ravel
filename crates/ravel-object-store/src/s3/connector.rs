@@ -40,6 +40,19 @@
 //!
 //! [`SpawnedReqwestConnector`]: object_store::client::SpawnedReqwestConnector
 //!
+//! # Tallying one call's requests
+//!
+//! Each request recorded as an attempt is also added to the
+//! [`RequestTally`](crate::RequestTally) in scope, if the caller of the store
+//! operation installed one (ADR-5171 decision 1): same place, same condition,
+//! so a call's tally equals the `attempts` that call added, summed over every
+//! operation. That sum can span more than the call's own operation: a
+//! `CreateIfAbsent` put that settles a 409 with a HEAD runs the HEAD under a
+//! nested `Head` scope, so it tallies 2 while `Put` and `Head` attempts each
+//! grow by 1. It reaches the caller for the reason the operation
+//! scope reaches the connector: every attempt runs inline on the task that
+//! awaited the op.
+//!
 //! # Observing a GET's stored checksum
 //!
 //! `object_store` 0.14 exposes no response headers: `GetResult` carries
@@ -275,7 +288,9 @@ impl HttpConnector for S3HttpConnector {
 }
 
 /// The [`HttpService`] [`S3HttpConnector`] builds: record one attempt for the
-/// scoped [`StoreOp`], delegate the request unchanged, then record what the
+/// scoped [`StoreOp`] and add it to the caller's
+/// [`RequestTally`](crate::RequestTally), delegate the request unchanged, then
+/// record what the
 /// response said about the object's stored checksum and about the store's
 /// clock. Delegation is byte-for-byte the default reqwest path, so no
 /// observation adds behaviour to the request itself.
@@ -303,6 +318,7 @@ impl HttpService for S3HttpService {
         // outside any `scope` (e.g. a credential refresh) records nothing.
         if let Ok(op) = CURRENT_OP.try_with(|op| *op) {
             self.metrics.record_attempt(op);
+            crate::request_tally::tally_request();
         }
         let response = self.inner.execute(req).await;
         if let Ok(response) = &response {

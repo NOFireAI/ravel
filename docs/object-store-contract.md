@@ -2401,6 +2401,74 @@ multipart upload really leaves no object at the key. No live endpoint and no
 Docker, so it runs in the default `cargo test`, unlike the endpoint-gated
 assertions above.
 
+### Request tally (ADR-5171 decision 1)
+
+`attempts` is one counter per `StoreMetrics` handle, shared by every caller of
+the store. `RequestTally`
+(`crates/ravel-object-store/src/request_tally.rs`) is the same count for one
+call: the caller of a store operation wraps the call's future in
+`RequestTally::scope` and reads `RequestTally::requests` when it returns, on
+success or on error. The handle stays readable after the wrapped future is
+dropped part-way and reads the requests issued up to then. No trait method and
+no field of `GetOutcome` carries the count. No caller in the workspace
+installs a tally yet.
+
+What it counts: the HTTP requests issued under an operation while the call
+ran (which requests run under none is listed below).
+
+- Each request of a split whole-object read. On `S3Store` a `GetRange::Full`
+  read of an object above `S3HttpConfig::max_request_body_bytes` tallies
+  `ceil(size / chunk)`, and 1 at or under it. A caller-supplied range or
+  suffix is not split there: one larger than the chunk tallies 1.
+- Each retry `object_store` makes inside the call: a request answered with a
+  retried status, and the ranged re-request for the rest of a response body
+  that was cut mid-stream.
+- Any other request the adapter issues for the call. An `AzureStore` suffix
+  read tallies 2, the HEAD that learns the size and the bounded GET, and 2
+  more for a round an overwrite between them forces.
+
+These are the requests the adapter's HTTP connector records as `attempts`: it
+adds to the tally where it records the attempt. So for one call on a
+`StoreMetrics` handle nothing else is using, the tally equals the growth of
+`attempts` summed over every operation. That sum can reach past the call's own
+operation: an `S3Store` `CreateIfAbsent` put answered 409 settles it with a
+HEAD under its own `Head` operation, so the put tallies 2 while `put` and
+`head` attempts each grow by 1. Unlike that growth the tally stays per call
+under concurrency: two reads that overlap on one store each tally their own
+requests.
+
+Which backends fill it: `S3Store`, `GcsStore` and `AzureStore`, which install
+that connector. A request the connector does not record as an attempt adds
+nothing: one to a host other than the store's (a GCS credential request), or
+one issued outside any operation (`AzureStore`'s Get Account Information
+request at construction, and the requests of an upload opened with
+`put_multipart`: the create, each part and the complete). For `S3Store` a
+test pins the create, part and complete requests at 0; its `abort`, and the
+`put_multipart` of `GcsStore` and `AzureStore`, run under no operation either,
+read from the code (`s3.rs`, `gcs.rs` and `azure.rs`, `put_multipart` and
+`abort`). A backend with no connector leaves the tally at 0:
+`MemoryStore`, which issues no HTTP request, and the GCS and Azure profiles of
+`ExternalStore`, whose clients are built without it. For those two profiles a
+0 means not counted: the read did issue requests.
+
+Rules for the caller:
+
+- Install the tally on the task that awaits the store call. It is a `tokio`
+  task-local, as the read phase above is. `InstrumentedStore`, a `ClassedStore`
+  handle (scheduled or passthrough), `KmsRoutingStore` and `FaultStore` await
+  the inner call in place, so a tally installed outside them sees the requests
+  of a read issued through them. A future handed to `tokio::spawn` inside the
+  scope runs on another task and adds nothing.
+- A request counts toward every tally in scope where it is issued, the
+  innermost and each one enclosing it, once each. Two nested callers that each
+  charge what their own tally reads charge the inner requests twice, so charge
+  at one level.
+- A request issued with no tally in scope is counted in no tally.
+
+`tally_request()` adds one to the tallies in scope. The connector calls it,
+and it is public so that a test store in another crate can call it once per
+request it simulates.
+
 ### Per-tenant KMS routing decorator
 
 `KmsRoutingStore` wraps a default backend and routes writes (`put`,
