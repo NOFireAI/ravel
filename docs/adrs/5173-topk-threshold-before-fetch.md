@@ -66,7 +66,7 @@ Three routes reach those two tests.
   own bound (plan.rs:1550-1562) and is read whole (`open_segment_whole`,
   scan.rs:279-299). A query with KEY_IDX arms probes such a segment above
   512 KiB first and leaves it unplanned unless a key is absent
-  (plan.rs:881-894, 905-910). With fewer such segments than partitions
+  (plan.rs:879-896, 962-966). With fewer such segments than partitions
   they are planned, and the plan reads each whole (the fallback of
   crates/ravel-query/src/log_fetcher.rs:2806-2835).
 
@@ -124,7 +124,143 @@ the last is `body`, so a row-group unit's one GET carries columns 0 to 5
 of its group, the unprojected `observed_ts` chunk included, and leaves
 out columns 6 and up.
 
-PENDING: context-2
+### The measurement
+
+Issue #5173, comment 7718192079. Run `s0t-20261214T233733Z`, binary at
+`67b4ea691`, one m8gd.4xlarge reading S3 in us-east-1, adapter flags
+`--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes
+0` plus `--mode query`, default fetch policy (`cost-based`, request cost
+6,300,000 bytes). The tenant holds 395 L1 objects, 13,614,109,271 bytes,
+122,269 blocks of up to 8,192 rows and 4,019 row groups; its timestamps
+span 1,764 s and its objects are sorted by stream. All eight statements
+are `ORDER BY ts DESC LIMIT 100` with a window that contains every
+segment (queries.sql:160-175). Second cold try of each:
+
+| statement | wall | wire GB | HTTP GETs | blocks in opened segments | blocks decoded | skipped by threshold after fetch | blocks at or above the final threshold | row groups holding them |
+|---|---|---|---|---|---|---|---|---|
+| Q68 | 1.02 s | 1.11 | 218 | 21,594 | 486 | 2,851 | 580 | 516 |
+| Q69 | 3.76 s | 5.16 | 2,126 | 117,241 | 304 | 35,804 | 231 | 229 |
+| Q70 | 2.35 s | 3.52 | 1,568 | 115,092 | 135 | 24,308 | 210 | 209 |
+| Q71 | 1.61 s | 2.13 | 1,110 | 116,924 | 97 | 22,657 | 316 | 314 |
+| Q72 | 0.71 s | 0.91 | 222 | 18,266 | 96 | 3,774 | 332 | 330 |
+| Q73 | 0.80 s | 0.56 | 267 | 57,484 | 88 | 7,713 | 82 | 82 |
+| Q74 | 5.08 s | 7.26 | 772 | 57,594 | 441 | 57,153 | 234 | 232 |
+| Q75 | 2.56 s | 3.36 | 1,703 | 115,427 | 131 | 20,377 | 239 | 237 |
+
+Every figure in this section is from that comment unless it is marked
+derived. The last two columns come from the block directories alone,
+before any predicate, and count every stream.
+
+- Q74 is the body-regex statement on the fast path: 1 resolve GET, 227
+  scan GETs, 7.26 GB, no plan GETs. Its 772 HTTP GETs are those 227 reads
+  as the S3 adapter issues them: a `GetRange::Full` above 8 MiB is
+  `ceil(size / 8 MiB)` requests, a caller-sized range is one
+  (crates/ravel-object-store/src/s3.rs:2505-2530, 795-819; issue #5171).
+  Derived: it opened 227 of the 395 objects, so the segment-span skip
+  already keeps 168 objects closed on this tenant.
+- Q69, Q70, Q71 and Q75 are `has_word` statements on the planned route:
+  288 plan GETs and 0.37 GB, then 1.8 to 4.8 GB in the scan phase to
+  decode 97 to 304 blocks.
+- Q68, Q72 and Q73 name one `service.name`. The adapter declares a
+  `service.name` key index (5087, lines 277-282 of that ADR's file), so
+  these three take the KEY_IDX route: a planned object's units hold only
+  the blocks the key is in.
+- Q68, Q69, Q72 and Q73 keep a `FilterExec` above the scan: an equality
+  on `service.name` and a comparison on `severity_num` are pushed down as
+  `Inexact` (crates/ravel-sql/src/logs_pushdown.rs:474-517). That filter
+  hands rows to the sort a batch at a time.
+- The scan decodes about 1.7 times the blocks the final threshold needs
+  (Q74: 370 to 441 decoded against 234), because the threshold tightens as
+  the scan goes.
+- Candidate blocks sit about one per row group (231 blocks in 229 groups
+  for Q69). A candidate block is one stream's tail.
+- The stored page bytes of `body`, `ts` and `severity_text` are 5.242,
+  2.492 and 0.086 GB over the tenant, 7.82 GB together. That figure
+  leaves out `stream_ref`, which every statement reads, and
+  `severity_num`, which Q69 reads; neither column's size is among this
+  ADR's inputs. Derived: 7.82 GB / 4,019 groups = 1.946 MB per row group
+  for the three columns, 7.82 GB / 122,269 blocks = 63,957 bytes per
+  block, and 13,614,109,271 / 4,019 = 3.387 MB for a whole row group. A
+  row-group unit's one GET (columns 0 to 5) is between the two: more
+  than 1.946 MB and less than 3.387 MB on average.
+- Derived: fetching the row groups that hold a decoded block is 1,778
+  blocks x 1.946 MB = 3.46 GB over the eight statements, against 24.01 GB
+  today (the wire column summed), about 7 times less. The decoded blocks
+  alone are 1,778 x 63,957 bytes = 0.114 GB, about 200 times less.
+- With `--cache-admit tail` the tail sections of the 288 objects above the
+  plan bound are in the read cache after warm-up. The other 107 are at or
+  under the bound; there are more of them than partitions, so they are
+  not planned and each is one whole-object unit. Derived: at most 107 x
+  18,900,000 bytes = 2.02 GB. Their real total size is not among this
+  ADR's inputs, and neither is the number of them each statement read.
+- A `LIMIT` with no `ORDER BY` stops early and is not affected: 7 GETs and
+  0.05 GB for that shape on the same tenant.
+
+Derived, and used for the wall bands: an ordinary least-squares fit of
+the wall column on the wire and GET columns over the eight rows gives wall
+= 0.25 s + 0.666 s per GB - 0.000012 s per GET, with residuals of at most
+0.23 s. The request term is zero within the fit's noise. On this box, at
+these request counts (218 to 2,126 per statement, each a megabyte or
+more), the wall time of these statements is their wire bytes. By the same
+fit one whole row group, 3.387 MB, is 2.3 ms of wall.
+
+### Where the tree differs from the issue's trace
+
+Nothing in the trace is contradicted at `ec16c82`. Five things it does not
+say shape the design.
+
+1. **"ADR-2677 decision 6" is a name the code uses, not a decision the ADR
+   states.** ADR-2677's decision 6 is a table of three offline
+   measurements (lines 266-277 of that ADR's file under docs/adrs/). The
+   ordered block skip is task T7 of its Plan, issue #2694 (lines 481,
+   500-504). The rule itself (which filter shapes bound `ts`,
+   the strict comparison, the visit order, the descending case of issue
+   #5067) is written down only in code comments (threshold.rs:6-34,
+   mod.rs:25-39), in ADR-0102's #3080 text
+   (docs/adrs/0102-intra-segment-scan-partitioning-and-spill-policy.md:
+   784-795) and in docs/query-engine.md:820-846.
+2. **The planned route already publishes one row group per unit under a
+   descending TopK** (plan.rs:1594-1600, issue #5067), and the ranged read
+   already keeps that unit to one fenced run. What is missing is a bound
+   on the unit: the take tests the segment's span, which on a tenant
+   sorted by stream covers the whole window for most objects.
+3. **There is one heap.** Ravel plans with `repartition_sorts` off
+   (crates/ravel-sql/src/session.rs:682), so the TopK is one sort over a
+   coalesce of the scan's partitions, and a scan with an active TopK
+   threshold gets no per-partition TopK
+   (crates/ravel-sql/src/logs_scan/partition_topk.rs:11-13, 96-101). Every
+   partition reads the same filter.
+4. **The fast path already turns its prefetch off under a confirmed TopK**
+   (mod.rs:3958-3968), because a prefetch opens a segment before the
+   threshold that could skip it is read.
+5. **Units without per-block bounds exist on the planned route.** An
+   unplanned object, KEY_IDX-probed or not, is keyed by the raw catalog
+   bound with no test for an inverted span (plan.rs:1550-1562), while a
+   row group with an absent or inverted block bound is keyed `i64::MAX`
+   or `i64::MIN` (plan.rs:1488-1511) and `TsBound::excludes` never
+   excludes an inverted pair (threshold.rs:82-88). The three conventions
+   agree only while the key orders units and decides nothing.
+
+### What the review changed
+
+The first draft of this ADR made the unit one block, read by a new
+block-exact mode, taken from a shared queue that closed when the bound
+excluded its head. The review accepted the direction and refused the
+tasks as written. Its findings are closed in the sections below; the
+decision they forced is the staging.
+
+- The measurement says a row-group unit removes about 7 times the bytes
+  and a block unit about 200 times. But the draft's own bands put the
+  scan phases of its design at no more than 0.26 GB of a 3.06 GB cold
+  try, the rest being plan reads that neither unit removes. Most of the
+  saving is in the first factor of 7.
+- A row-group unit needs no queue of blocks, no closing rule and no new
+  read mode. It removes a fetch on the same test the scan already applies
+  after the fetch, one unit at a time, with no ordering argument.
+- The block queue carried the two findings that could change answers (a
+  close over entries with no bounds, and widened units taking blocks
+  twice), a route regression, and a request count that rose several
+  times over in a regime where no cost of a small GET is measured.
 
 ## Decision
 
