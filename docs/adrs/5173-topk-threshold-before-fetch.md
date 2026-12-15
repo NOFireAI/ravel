@@ -1153,7 +1153,135 @@ cache.
 
 ## Changes to other ADRs
 
-PENDING: other-adrs
+This ADR edits no other file. Each entry below is the text a stage A task
+adds to the named ADR as a dated section, in the form docs/adrs/README.md
+("Amending an ADR") requires: the new section carries an applies marker
+naming the listed sections, and each listed section gains a sentence that
+uses the pointer phrase. "The threshold route", "pair" and "overlap
+depth" are the terms of decisions 1 and 2 above. Only what stage A needs
+is here; what stage B would change is listed in its own section and
+applied by nobody.
+
+### ADR-2677: the partition-count text of decision 2, and Plan task T7
+
+Sections: "2. A segment is read once: no plan phase for an object the
+scan reads whole anyway"; "Plan"; the 2026-10-11 section, "sub-bound
+segments skip the plan only when they fill the partitions". Pointer
+phrase: "threshold-route text". T1 applies the second paragraph, T2 the
+first.
+
+> On the threshold route of ADR-5173 (a confirmed `ts` TopK with a read
+> cache wired) a segment at or under `plan_whole_object_bound()` is
+> unplanned at every partition count, not only when such segments fill
+> the partitions. Every partition of such a scan takes from one shared
+> queue, so an unplanned segment leaves none idle, and planning it would
+> read it whole before the TopK has a threshold that could skip it. It is
+> one unit, read whole at most once, and skipped when the bound excludes
+> its catalog span. Decision 2 and the bound are unchanged; off that
+> route the partition-count rule stands as written, with its tests.
+>
+> Plan task T7 (#2694) shipped the ordered block skip that the code
+> cites as "decision 6". It skips a block after the block's bytes are
+> fetched. ADR-5173 specifies the skip from here on: the pair of stored
+> bounds each kind of unit is tested on, the strict comparison, and the
+> test at the take that keeps an excluded unit from being fetched.
+> Decision 6 of this ADR is the measurement table it always was.
+
+### ADR-0102: the #3080 text and the #693 part 3 fast path
+
+Sections: the 2026-10-21 section for #3080, "partitions take whole units
+from one queue instead of the `i % n` deal"; the 2026-08-26 section for
+#693 part 3, "predicate-free full-window whole-segment assignment".
+Pointer phrase: "threshold-pair text". T1 applies the first paragraph, T3
+the second.
+
+> Under a confirmed `ts` TopK with a read cache, every unit the plan
+> publishes carries the pair of `ts` values its exclusion test reads
+> (ADR-5173 decision 1): for a run of row groups, the least stored
+> minimum and greatest stored maximum of the blocks the unit owns, and
+> none when one of them has no bound or an inverted one; for an
+> unplanned segment, its catalog span. A partition that takes a unit
+> reads the TopK's current bound and does not open a unit whose pair
+> the bound excludes. The units, their order, take-next ownership, the
+> declared partition count, the release of carried state by its last
+> owner and the exactly-one-owner property are unchanged. The order
+> decides how soon the bound tightens and nothing else.
+>
+> The predicate-free fast path of the #693 part 3 text refuses a scan
+> on the threshold route, with the reason
+> `fast_path_rejected_topk_threshold`, when at least one relevant
+> segment is above `plan_whole_object_bound()` and more than
+> `target_partitions` relevant segments have catalog spans that share an
+> instant. A TopK statement keeps the fast path, its visit order and its
+> segment-span skip when its spans separate its segments, when no
+> segment is planned (which includes `request-minimal`), and without a
+> read cache.
+
+### ADR-5087: decision 4
+
+Sections: "4. The leak check keeps its purpose, on the bytes it is
+about". Pointer phrase: "threshold-scan text". Applied by T5.
+
+> A `ts`-ordered TopK that skips units before their fetch (ADR-5173)
+> reads a number of units that depends on how its partitions interleave
+> before the bound tightens: between `n` and `n + 2 x P`. Its scan bytes
+> therefore differ between tries with no cache involved; for Q73 (`n` =
+> 88, `P` = 32) two honest tries can stand at 88 / 152 = 0.58, under the
+> check's 0.9. When a statement's stats line reports
+> `blocksSkippedBeforeFetch` above 0 on either try being compared,
+> `judge` leaves the scan entry's `s3GetWireBytes` out of both tries'
+> data bytes, and nothing else. The plan phase's whole-object and
+> bridged-gap bytes and the fetch phase's bytes stay in the comparison
+> as this decision states them, so the plan phase is still not exempted
+> wholesale and neither is the statement. Such a statement is not
+> counted in `leak_unchecked`. It is counted in `leak_scan_exempt`, with
+> a 1B band of [0, 24]: Q68 to Q75 over 3 rounds. The key is the stats
+> line and not the SQL text, so a statement that stops skipping units
+> returns to the full check on its own. The caches are configured per
+> server, so a scan-phase leak would still show on the statements the
+> check covers in full.
+
+### ADR-4991: the LIMIT leak-check text
+
+Sections: the 2026-12-09 section, "the leak check leaves out a LIMIT
+with no ORDER BY". Pointer phrase: "threshold-scan leak-check text".
+Applied by T5. No band this ADR sets is widened.
+
+> The LIMIT leak-check text says a LIMIT with an ORDER BY returns the
+> same rows on every try and stays in the check. It does stay in the
+> check. Under ADR-5173 a `ts`-ordered TopK that skipped units before
+> their fetch has its scan-phase wire bytes, and only those, left out of
+> the comparison (ADR-5087 decision 4, threshold-scan text), and is
+> counted in `leak_scan_exempt`, 1B band [0, 24]. The `leak_unchecked`
+> band stays [0, 24], Q76 to Q83 over 3 rounds, and the
+> `hot_cache_leaks` band stays [0, 0].
+
+### Looked at and left alone by stage A
+
+- **ADR-5009.** Its decision 1 and the first item of its 2026-12-13
+  text limit the tail plan to objects above the whole-object bound
+  (lines 80-83 and 204-206 of that ADR's file). Stage A keeps that
+  bound. The first draft lowered it without listing this ADR; stage B
+  would have to.
+- **ADR-0904 and ADR-0996.** Stage A issues no read the request cost
+  does not price. An explicit `--logs-request-cost-bytes` moves the gap,
+  the size crossover and the plan bound together on this route as on
+  every other (config.rs:664-690), and a value that saturates routing
+  keeps a statement on the fast path (decision 2, "The fetch policy").
+  Stage B's block-exact read would ignore the knob and would have to say
+  so in both.
+- **ADR-2414.** A1's row-group units, A2's prefetch and A3's break-even
+  are used as they stand.
+- **ADR-0774.** Its phases, row refs and Fetch-phase accounting are
+  unchanged; its phase-1 scan takes units through the same test
+  (decision 3).
+- **ADR-2066** (the chunk-run cap carried in ADR-0996). An L0 read stays
+  capped at four runs (`chunk_run_cap`, log_fetcher.rs:10840-10845). The
+  GET budget of decision 6 holds under it: one run per row-group unit is
+  under the cap.
+- **ADR-3072** (take-next ownership) and **ADR-1170** (the fetch
+  reservation): used as they are.
+- **ADR-3326.** See "What the review could not determine", item 4.
 
 ## Task decomposition
 
