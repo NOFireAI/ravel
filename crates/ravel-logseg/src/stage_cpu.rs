@@ -9,6 +9,10 @@ pub fn thread_cpu_ns() -> u64 {
     if let Some(ns) = fake::read() {
         return ns;
     }
+    real_thread_cpu_ns()
+}
+
+fn real_thread_cpu_ns() -> u64 {
     let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
     let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
@@ -111,5 +115,45 @@ mod tests {
         }
         std::hint::black_box(x);
         assert!(thread_cpu_ns() >= a);
+    }
+
+    #[test]
+    fn real_thread_cpu_clock_does_not_count_sleep() {
+        let before = real_thread_cpu_ns();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let used = real_thread_cpu_ns().saturating_sub(before);
+        // hygiene-allow: wall-clock -- the subject is CPU time, not elapsed
+        // time: a loaded host does not inflate the CPU a sleeping thread uses.
+        assert!(
+            used < 20_000_000,
+            "a 60 ms sleep charged {used} ns of thread CPU"
+        );
+    }
+
+    #[test]
+    fn real_thread_cpu_clock_does_not_count_another_thread() {
+        const SPIN_NS: u64 = 30_000_000;
+        let before = real_thread_cpu_ns();
+        let spinner = std::thread::spawn(|| {
+            let start = real_thread_cpu_ns();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while real_thread_cpu_ns().saturating_sub(start) < SPIN_NS
+                && std::time::Instant::now() < deadline
+            {
+                std::hint::black_box(0u64);
+            }
+            real_thread_cpu_ns().saturating_sub(start)
+        })
+        .join()
+        .expect("join");
+        let mine = real_thread_cpu_ns().saturating_sub(before);
+        // hygiene-allow: wall-clock -- the subject is CPU time, not elapsed
+        // time: a thread blocked on join uses no CPU however loaded the host.
+        assert!(spinner >= SPIN_NS, "spinner advanced only {spinner} ns");
+        // hygiene-allow: wall-clock -- same: CPU time of a blocked thread.
+        assert!(
+            mine < 15_000_000,
+            "test thread charged {mine} ns while another thread spun"
+        );
     }
 }
