@@ -1598,7 +1598,61 @@ section names.
 
 ## What the review could not determine
 
-PENDING: undetermined
+Six things the review left open, with what this revision found in the
+tree and what would settle each.
+
+1. **Whether the dynamic filter is monotone and stays true until `k`
+   rows are held.** It rests on DataFusion. threshold.rs:9-11 is a
+   comment. `threshold_needs_a_leading_bare_ts_and_a_full_heap`
+   (threshold.rs:596-619) feeds a hand-built filter, not the sort's;
+   `heap_never_full_skips_nothing`
+   (crates/ravel-sql/tests/logs_topk_threshold_skip.rs:730-740) and
+   `differential_against_the_unpruned_path` (threshold.rs:1156-1202) pin
+   outcomes that would break if it failed badly, and neither reads the
+   filter's sequence. Stage A needs less than monotonicity (decision 3:
+   no bound before `k` rows, and every bound valid when read). Settled
+   by T1's `the_topk_filter_bounds_nothing_before_k_rows_and_every_bound_is_met`,
+   which pins both and also fails on a loosening.
+2. **The real number of ranges per block.** A stage B figure: stage A's
+   unit is one run whatever its pages are. Settled by T6's footprint
+   precondition, which reads the per-column page and chunk sizes of
+   columns 0 to 5 and so says which of a block's pages a 64 KiB gap
+   joins.
+3. **Live GETs per single-block open, for tail and section placement.**
+   Not determined. The stage A counterpart is the spare GET a unit may
+   need when its segment's tail sections were not carried (the carry is
+   bounded, plan.rs:806-819). Settled for stage A by
+   `thresholdUnitGetRequests` over `thresholdUnitsFetched` on T6's cold
+   and hot tries; for stage B by a recording-store test of a one-block
+   subset open with and without a carried footer and sections, in that
+   stage's own ADR.
+4. **The interaction with ADR-3326's decoded cache.** The measured
+   adapter runs with `--decoded-cache-max-bytes 0`, so no figure here
+   covers it. In the tree, a unit's open attaches the decoded cache
+   after its fetch (scan.rs:294-296), so a unit skipped at the take
+   neither reads nor fills it. A `Contains` statement awaits a
+   serve-if-fits verdict on the fast path (mod.rs:3888-3905) and gets
+   one from the plan pass on the planned route (`deferred_cap`,
+   plan.rs:92-97). Not determined: whether a `LIKE` statement that T3
+   moves gets the same verdict on both routes. Settled by T3's oracle
+   case with a decoded cache wired, which also asserts the verdict.
+5. **RLOG objects with no PAGE_DIR.** `row_groups` gives a block it
+   cannot place its own group (plan.rs:1696-1698), so under a descending
+   TopK every block of such an object is its own unit and its pair is
+   that block's bounds: the test of decision 1 is sound there. The
+   subset open ignores the block list on the version-3 path
+   (log_fetcher.rs:8485-8488), so what such a unit reads was not
+   determined, nor whether the writer still produces such an object.
+   Settled by an oracle case over one, from the writer or from the
+   corpus under `crates/ravel-compat-tests/corpus/`; T1 adds it or
+   reports that neither can supply one.
+6. **Whether the 7.82 GB projected-bytes figure includes `stream_ref`.**
+   It does not: it is `body`, `ts` and `severity_text`, 5.242 + 2.492 +
+   0.086 GB. Every scan also reads `stream_ref`, and Q69 `severity_num`.
+   The stage A bands do not use the figure (they are taken at the whole
+   row group, 3.387 MB); the 3.46 GB estimate does, and is low by those
+   chunks and by the `observed_ts` chunk a unit's run bridges. Settled
+   by T6's footprint precondition for columns 1, 2 and 3.
 
 ## Open questions
 
