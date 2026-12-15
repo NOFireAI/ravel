@@ -444,3 +444,235 @@ fn dictionary_encoded_non_string_column_keeps_its_type() {
     );
     assert_eq!(on.num_rows(), ROWS, "every row is read back");
 }
+
+/// Rows in [`six_column_fixture`], two per row group.
+const SIX_ROWS: usize = 6;
+
+/// The root columns of [`six_column_fixture`], in file order.
+const SIX_COLUMNS: [&str; 6] = ["ts", "pad", "body", "other_map", "attrs", "tail"];
+
+/// A `Map<Utf8, Utf8>` column with one `(key, value)` entry per row.
+fn one_entry_map_col(key: &str, values: &[&str]) -> ArrayRef {
+    use arrow::array::{MapBuilder, StringBuilder};
+    let mut b = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+    for v in values {
+        b.keys().append_value(key);
+        b.values().append_value(v);
+        b.append(true).expect("append map");
+    }
+    Arc::new(b.finish())
+}
+
+/// A six-column Parquet file in three row groups of two rows. Mapped by
+/// [`six_column_mapping`]: `ts`, the dictionary-encoded string `body` and the
+/// map `attrs`. Unmapped: `pad`, between `ts` and `body`; `other_map`, a
+/// second map, between `body` and `attrs`; and `tail`.
+fn six_column_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pq = dir.path().join("six.parquet");
+    let pods = ["pod-a", "pod-b", "pod-a", "pod-c", "pod-b", "pod-a"];
+    let b = batch(vec![
+        (
+            "ts",
+            i64_col((0..SIX_ROWS as i64).map(|k| NOW_NS + k).collect()),
+        ),
+        ("pad", i64_col((100..100 + SIX_ROWS as i64).collect())),
+        (
+            "body",
+            str_col(vec!["login", "logout", "login", "login", "logout", "login"]),
+        ),
+        (
+            "other_map",
+            one_entry_map_col("zone", &["z1", "z2", "z3", "z4", "z5", "z6"]),
+        ),
+        ("attrs", one_entry_map_col("k8s.pod.name", &pods)),
+        ("tail", str_col(vec!["t0", "t1", "t2", "t3", "t4", "t5"])),
+    ]);
+    let file = std::fs::File::create(&pq).expect("create parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(2))
+        .build();
+    let mut w = ArrowWriter::try_new(file, b.schema(), Some(props)).expect("arrow writer");
+    w.write(&b).expect("write batch");
+    w.close().expect("close writer");
+    (dir, pq)
+}
+
+/// The logs mapping over [`six_column_fixture`]'s three mapped columns.
+fn six_column_mapping() -> Mapping {
+    let mut m = base_mapping();
+    m.body_column = Some("body".to_string());
+    let mut pod = attr("k8s.pod.name", "attrs", ColType::Str);
+    pod.map_key = Some("k8s.pod.name".to_string());
+    m.resource_attributes = vec![pod];
+    m
+}
+
+fn field_names(b: &RecordBatch) -> Vec<String> {
+    b.schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect()
+}
+
+/// Every row of `pq` in one batch, read with the loader's reader schema and
+/// no projection.
+fn read_whole_file(pq: &Path) -> RecordBatch {
+    let metadata = read_input_metadata(&FileInput { path: pq }).expect("read metadata");
+    let options = match load_reader_schema(&metadata) {
+        Some(schema) => ArrowReaderOptions::new().with_schema(schema),
+        None => ArrowReaderOptions::new(),
+    };
+    let f = std::fs::File::open(pq).expect("open parquet");
+    let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(f, options)
+        .expect("reader builder")
+        .build()
+        .expect("reader");
+    let batches: Vec<RecordBatch> = reader.map(|b| b.expect("read batch")).collect();
+    let schema = batches.first().expect("a batch").schema();
+    arrow::compute::concat_batches(&schema, &batches).expect("concat")
+}
+
+/// Open `k` stride cursors over `pq` for `columns` and drain each one:
+/// `(partition_base, its batches)` per cursor.
+fn drain_cursors(pq: &Path, k: usize, columns: &[String]) -> Vec<(u64, Vec<RecordBatch>)> {
+    let input = FileInput { path: pq };
+    let metadata = read_input_metadata(&input).expect("read metadata");
+    let row_group_lens = row_group_row_counts(&metadata);
+    let cursors = open_stride_cursors(&input, &metadata, &row_group_lens, k, 4, 4, columns)
+        .expect("cursors");
+    assert_eq!(cursors.len(), k, "{k} cursors opened");
+    cursors
+        .into_iter()
+        .map(|c| {
+            let batches = c
+                .reader
+                .map(|r| r.map(|b| b.expect("read batch")).collect())
+                .unwrap_or_default();
+            (c.partition_base, batches)
+        })
+        .collect()
+}
+
+/// Issue #5199: a cursor opened for the mapping's source columns decodes
+/// those columns and no other, in file order, with the reader schema's
+/// dictionary type and the map's children intact, and every cell equal to an
+/// unprojected read.
+///
+/// Prove-the-test: `ProjectionMask::leaves` in place of `roots` in
+/// `open_stride_cursors` selects `other_map`'s value leaf as the third
+/// column; dropping the reader schema when a projection is set reads `body`
+/// as `Utf8`.
+#[test]
+fn stride_cursors_decode_only_the_mapped_columns() {
+    let (_dir, pq) = six_column_fixture();
+    let m = six_column_mapping();
+    let columns = m.source_columns();
+    let reference = read_whole_file(&pq);
+    assert_eq!(reference.num_rows(), SIX_ROWS);
+    assert_eq!(
+        field_names(&reference),
+        SIX_COLUMNS,
+        "the unprojected read holds all six columns"
+    );
+    let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+    assert_eq!(
+        reference
+            .schema()
+            .field_with_name("body")
+            .expect("body")
+            .data_type(),
+        &dict,
+        "the fixture's body column reaches the loader as a dictionary"
+    );
+    // A name the file lacks: the reader decodes every column.
+    let unprojected_set: Vec<String> = vec!["absent".to_string()];
+
+    for k in [1usize, 2] {
+        let projected = drain_cursors(&pq, k, &columns);
+        let unprojected = drain_cursors(&pq, k, &unprojected_set);
+        assert_eq!(
+            projected.iter().map(|(base, _)| *base).collect::<Vec<_>>(),
+            unprojected.iter().map(|(base, _)| *base).collect::<Vec<_>>(),
+            "k={k}: each cursor's partition_base matches the unprojected open"
+        );
+        let mut total_rows = 0;
+        for (base, batches) in &projected {
+            let mut cursor_rows = 0;
+            for b in batches {
+                assert_eq!(
+                    field_names(b),
+                    ["ts", "body", "attrs"],
+                    "k={k}: the mapped columns, in file order"
+                );
+                assert_eq!(b.column(1).data_type(), &dict, "k={k}: body type");
+                let DataType::Map(entries, _) = b.column(2).data_type() else {
+                    panic!("k={k}: attrs is {:?}", b.column(2).data_type());
+                };
+                let DataType::Struct(children) = entries.data_type() else {
+                    panic!("k={k}: map entries are {:?}", entries.data_type());
+                };
+                assert_eq!(
+                    children
+                        .iter()
+                        .map(|f| f.name().as_str())
+                        .collect::<Vec<_>>(),
+                    ["keys", "values"],
+                    "k={k}: the map keeps its key and value children"
+                );
+                let start = *base as usize + cursor_rows;
+                let expected = reference.slice(start, b.num_rows());
+                for name in ["ts", "body", "attrs"] {
+                    assert_eq!(
+                        b.column_by_name(name).expect("projected column").as_ref(),
+                        expected.column_by_name(name).expect("reference column").as_ref(),
+                        "k={k}: column {name} at rows {start}.."
+                    );
+                }
+                cursor_rows += b.num_rows();
+            }
+            total_rows += cursor_rows;
+        }
+        assert_eq!(total_rows, SIX_ROWS, "k={k}: every row is decoded once");
+    }
+}
+
+/// A source column absent from the file leaves the reader unprojected, so the
+/// batch carries all six columns and the mapping lookup raises its usual
+/// missing-column error.
+#[test]
+fn a_missing_mapped_column_reads_unprojected_and_keeps_its_error() {
+    let (_dir, pq) = six_column_fixture();
+    let mut m = six_column_mapping();
+    m.severity_text_column = Some("severity".to_string());
+    let columns = m.source_columns();
+    let metadata = read_input_metadata(&FileInput { path: &pq }).expect("read metadata");
+    assert_eq!(projection_roots(&metadata, &columns), None);
+    assert_eq!(
+        InputColumns::of(&metadata, &columns),
+        InputColumns { total: 6, read: 6 }
+    );
+    assert_eq!(
+        projection_roots(&metadata, &six_column_mapping().source_columns()),
+        Some(vec![4, 2, 0]),
+        "attrs, body, ts: the root index of each name, in the order given"
+    );
+
+    let drained = drain_cursors(&pq, 1, &columns);
+    let batches = &drained[0].1;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), SIX_ROWS);
+    for b in batches {
+        assert_eq!(field_names(b), SIX_COLUMNS);
+    }
+    let Err(err) = ColumnIndex::locate(&batches[0], &m) else {
+        panic!("severity is not in the file");
+    };
+    assert_eq!(
+        err,
+        "mapped column \"severity\" is not present in the Parquet file"
+    );
+}
