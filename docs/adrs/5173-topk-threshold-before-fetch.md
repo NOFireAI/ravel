@@ -157,6 +157,9 @@ before any predicate, and count every stream.
   as the S3 adapter issues them: a `GetRange::Full` above 8 MiB is
   `ceil(size / 8 MiB)` requests, a caller-sized range is one
   (crates/ravel-object-store/src/s3.rs:2505-2530, 795-819; issue #5171).
+  The 227 are a mix of the two: `ravel_store_get_unverified_total` reads
+  149 for the try, the whole-object reads the adapter split, and the
+  rest were reads of one request each.
   Derived: it opened 227 of the 395 objects, so the segment-span skip
   already keeps 168 objects closed on this tenant.
 - Q69, Q70, Q71 and Q75 are `has_word` statements on the planned route:
@@ -498,9 +501,10 @@ per-partition bound exists and none is added.
      branch of a statement moved off the fast path with no predicate or
      with only a body regex, whose `BodyMatch` arm is stripped from the
      plan's query (`plan_pass_query`, plan.rs:105-122);
-   - *skip-decidable* (log_fetcher.rs:2728-2732): numeric prune arms, or
-     a content list of `Contains` arms only. A moved statement with a
-     body `LIKE` takes it;
+   - *skip-decidable* (log_fetcher.rs:2728-2732): numeric prune arms, a
+     content list of `Contains` arms only, or both together
+     (`plan_contains_only_decidable`, log_fetcher.rs:394-411). A moved
+     statement with a body `LIKE` takes it;
    - *keyed tail* (`plan_segment_keyed`, log_fetcher.rs:3003-3019, 3083-
      3099): `has_word`, numeric, attribute-equality, stream-attribute or
      KEY_IDX arms. Q68 to Q73 and Q75 take it today.
@@ -733,9 +737,14 @@ how.
     thresholdUnitsFetched`: a row-group unit is one fenced run, plus one
     spare for a tail section its carry did not hold. An `ASC` run of
     several groups is outside this budget and is listed;
-  - `thresholdUnitWireBytes <= thresholdUnitsFetched x` the largest row
-    group of the tenant, which T5 reads from the footprint: a unit never
-    reads past its own groups;
+  - under `DESC`, `thresholdUnitWireBytes <= thresholdUnitsFetched x`
+    the largest row group of the tenant, which T5 reads from the
+    footprint: a unit is one row group and its run stays inside it. Two
+    cases are outside this budget and are listed, not failed. An `ASC`
+    unit is a run of several row groups and may read that many. And a
+    unit that owns every surviving row group of its object may take the
+    coverage crossover, which decision 1 keeps, and read the object
+    whole (log_fetcher.rs:9460-9464);
   - the plan entry's `wholeObjectWireBytes` is 0. A statement that fails
     this took the whole-object fallback of decision 2 and is listed by
     name, with its `plan_full_reads`.
@@ -1076,6 +1085,12 @@ that term alone exceeds what stage A can be shown to save. The columns
 that can miss are the three to its left. A run in which "wire less
 unplanned" is in band and "wire" is near its upper bound has measured
 the unplanned objects, not stage A.
+
+A fetched unit costs at least one GET. For Q68 the HTTP GET band (218)
+is below the units band (550), so the GET band is the one that can fail
+there and T6 treats Q68's units band as informative. For Q72 and Q73
+the units band (160 and 152) is below the GET band (222 and 267), and
+either can fail.
 
 **The hot try**, which is the figure the kit judges on
 (`hot_geomean_s`, benchmarks/searchbench/kit/judge:335-338). A hot try
