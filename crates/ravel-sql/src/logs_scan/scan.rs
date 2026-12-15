@@ -3037,6 +3037,111 @@ impl RecordBatchStream for LogScanStream {
 }
 
 #[cfg(test)]
+mod unit_reads_tests {
+    //! ADR-5173 decision 6: a unit's handle is settled into the scan entry
+    //! in steps, and the steps add up to the handle, once.
+
+    use super::*;
+
+    /// Calls every recorder of the handle with a figure of its own, scaled
+    /// by `scale` so two rounds differ.
+    fn record_everything(handle: &QueryAccounting, scale: u64) {
+        for (i, op) in AccountedOp::ALL.into_iter().enumerate() {
+            for _ in 0..(i as u64 + 1) * scale {
+                handle.record_s3_request(op);
+            }
+            handle.add_s3_bytes(op, (i as u64 + 2) * 100 * scale);
+        }
+        handle.add_s3_get_extra_requests(3 * scale);
+        for _ in 0..5 * scale {
+            handle.record_cache_hit();
+        }
+        for _ in 0..7 * scale {
+            handle.record_cache_miss();
+        }
+        handle.add_cache_bytes(11 * scale);
+        handle.add_late_served_bytes(13 * scale);
+        for _ in 0..17 * scale {
+            handle.record_commit_record_cache_hit();
+        }
+        handle.add_decompressed_bytes(19 * scale);
+        handle.add_segments_opened(23 * scale);
+        handle.add_segments_pruned(29 * scale);
+        handle.add_series_matched(31 * scale);
+        handle.add_bytes_reused(37 * scale);
+        handle.add_page_bytes_fetched(41 * scale);
+        handle.add_page_bytes_decoded(43 * scale);
+        handle.add_logs_whole_object_opens(47 * scale);
+        handle.add_logs_ranged_opens(53 * scale);
+        handle.add_data_objects_touched(59 * scale);
+        handle.observe_intermediate_bytes(61 * scale);
+    }
+
+    /// Settled after its open and again when it is dropped, a unit's handle
+    /// leaves the scan entry holding exactly what a handle charged directly
+    /// would hold, whatever the entry held before, and its kind's two
+    /// counters holding the unit's GET bytes and GET calls once.
+    ///
+    /// Fails against a settle that merges the whole handle each time (the
+    /// idle settle doubles the open's figures) and against a drop that does
+    /// not settle (the scan entry never gains the last round).
+    #[test]
+    fn a_unit_settled_in_steps_adds_its_handle_to_the_scan_entry_once() {
+        let scan = QueryAccounting::new();
+        let direct = QueryAccounting::new();
+        // What the entry holds from an earlier unit.
+        record_everything(&scan, 1);
+        record_everything(&direct, 1);
+
+        let (bytes, gets) = (Count::new(), Count::new());
+        let reads = UnitReads::new(&scan, Some((bytes.clone(), gets.clone())));
+        // The open's reads.
+        record_everything(reads.handle(), 2);
+        record_everything(&direct, 2);
+        reads.settle();
+        assert_eq!(scan.snapshot(), direct.snapshot(), "after the open");
+        // A settle with nothing gained adds nothing.
+        reads.settle();
+        assert_eq!(scan.snapshot(), direct.snapshot(), "an idle settle");
+        // What the unit's scan adds when it is dropped.
+        record_everything(reads.handle(), 3);
+        record_everything(&direct, 3);
+        assert_ne!(scan.snapshot(), direct.snapshot(), "not yet settled");
+        drop(reads);
+        assert_eq!(scan.snapshot(), direct.snapshot(), "after the unit");
+
+        // GET is the first op: 1 call and 200 bytes per unit of scale, over
+        // the unit's two rounds of 2 and 3.
+        assert_eq!(AccountedOp::ALL[0], AccountedOp::Get);
+        assert_eq!((gets.value(), bytes.value()), (5, 1_000));
+    }
+
+    /// A unit of a kind no figure counts settles into the scan entry alike.
+    #[test]
+    fn a_unit_with_no_split_figure_still_settles_into_the_scan_entry() {
+        let scan = QueryAccounting::new();
+        let direct = QueryAccounting::new();
+        let reads = UnitReads::new(&scan, None);
+        record_everything(reads.handle(), 1);
+        record_everything(&direct, 1);
+        drop(reads);
+        assert_eq!(scan.snapshot(), direct.snapshot());
+    }
+
+    /// A unit's handle reads under the statement's access intent.
+    #[test]
+    fn a_unit_handle_carries_the_scan_entrys_access_intent() {
+        let scan = QueryAccounting::new();
+        scan.set_access_intent(ravel_types::accounting::AccessIntent::BulkScan);
+        let reads = UnitReads::new(&scan, None);
+        assert_eq!(
+            reads.handle().access_intent(),
+            ravel_types::accounting::AccessIntent::BulkScan
+        );
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod fast_path_prefetch_tests {
     //! ADR-2414 decision A2: on the ranged whole-segment fast path a partition
