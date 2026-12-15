@@ -83,9 +83,11 @@ on the task that awaited the operation, the concurrent ranged GETs of a split
 read included (connector.rs:27-39), so a tally set by the caller of
 `get` sees them all.
 
-The tally therefore counts the HTTP requests issued while the call ran: each
-request of a split read, each retry, and any other request the adapter issues
-for that call. A backend with no connector leaves it at 0. A request issued
+The tally therefore counts the HTTP requests the connector counts as attempts
+while the call ran: each request of a split read and each retry. On GCS and
+Azure the connector counts only requests to the store's own authority
+(gcs.rs:285, azure.rs:448), so a request the adapter sends elsewhere is not
+in the tally. A backend with no connector leaves it at 0. A request issued
 with no tally in scope adds nothing.
 
 No trait method and no field of `GetOutcome` changes.
@@ -152,7 +154,7 @@ them.
 These stay counts of store calls and are named as such in
 `docs/query-engine.md`: the PromQL response's own accounting
 (crates/ravel-query/src/http/json.rs), `stats.ioShape`'s `getRequests` and
-`requests`, `PhaseReport.get_requests` and `SliceReport.record_get_requests`
+`requests`, `SliceReport.record_get_requests` and `PhaseReport.get_requests`
 (proto/ravel/queryfrag.proto:528, :539), and
 `ravel_query_s3_requests_total`.
 
