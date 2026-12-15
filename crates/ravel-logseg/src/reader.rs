@@ -2488,8 +2488,9 @@ fn word_arm(field_dir: &FieldDir, field: &FieldSel, matcher: WordQuery) -> Arm {
     }
 }
 
-/// The page-level byte pre-check of a word query: every distinct token of a
-/// `HasWord` phrase, or the longest token of each `AnyHasWord` word. `None`
+/// The page-level byte pre-check of a word query: the distinct tokens of a
+/// `HasWord` phrase, longest first, at most three, each required, or the
+/// longest token of each `AnyHasWord` word, one of them required. `None`
 /// for a `HasWordTree`, whose `NOT` leaves a missing token cannot reject, and
 /// for a query the pre-check cannot narrow ([`WordPrecheck::any_of`]).
 fn word_precheck(matcher: &WordQuery) -> Option<WordPrecheck> {
@@ -2980,8 +2981,10 @@ const BODY_PAGE_DENSITY: usize = 7;
 
 /// A word arm's page is pre-checked whole for the query tokens' bytes when at
 /// least one row in this many is selected (for a dictionary, when the selected
-/// rows are at least this fraction of its entries), and every selected cell
-/// goes to the matcher otherwise. The value 10 comes from one measurement, not
+/// rows are at least this fraction of its entries); otherwise every selected
+/// cell goes to the matcher, except that on a dictionary whose word pass an
+/// earlier, denser block already stored in the scan's memo, a sparser block
+/// rejects through that stored pass whatever its density. The value 10 comes from one measurement, not
 /// from a property of the code: on x86_64 on 2026-12-15, the
 /// `word_kernel_density` group of the `word_kernel` bench
 /// (benches/word_kernel.rs, the plain one-token case at absent share 0.80)
@@ -5762,6 +5765,12 @@ mod tests {
             ("Place  ORDER", Some("Place  ORDER".into())),
             ("order place", Some("order place".into())),
             ("neither", Some("nothing to see".into())),
+            ("U+017F", Some("i\u{17F}tanbul".into())),
+            (
+                "fullwidth",
+                Some("\u{FF25}\u{FF32}\u{FF32}\u{FF2F}\u{FF32}".into()),
+            ),
+            ("error in the last cell", Some("error last".into())),
         ]
     }
 
@@ -5793,6 +5802,7 @@ mod tests {
             "an eRRoR.",
             "error then é",
             "é then error",
+            "error in the last cell",
         ];
         let long = "a".repeat(70);
         // (query, words when an AnyHasWord, rows kept, rows rejected unread)
@@ -5808,15 +5818,15 @@ mod tests {
                 has("istanbul"),
                 vec!["istanbul".into()],
                 vec!["U+0130 mixed", "U+0130 upper"],
-                13,
+                14,
             ),
-            (has("key"), vec!["key".into()], vec!["U+212A"], 13),
-            (has(&long), vec![long.clone()], vec!["A x100", "A x66"], 11),
+            (has("key"), vec!["key".into()], vec!["U+212A"], 14),
+            (has(&long), vec![long.clone()], vec!["A x100", "A x66"], 12),
             (
                 has("place order"),
                 vec!["place order".into()],
                 vec!["Place  ORDER"],
-                11,
+                12,
             ),
             (
                 Predicate::AnyHasWord {
@@ -5829,7 +5839,7 @@ mod tests {
             ),
         ];
         let ascii_rows = stored.iter().flatten().filter(|c| c.is_ascii()).count();
-        assert_eq!(ascii_rows, 13, "the fixture's all-ASCII present cells");
+        assert_eq!(ascii_rows, 14, "the fixture's all-ASCII present cells");
         let mut counts = Vec::new();
 
         // One copy of the fixture in one block is a plain page; four copies,
@@ -5871,7 +5881,7 @@ mod tests {
             let page = match (copies, block.str_column(msg)) {
                 (1, Some(StrColumn::Plain(_))) => "plain",
                 (4, Some(StrColumn::Dict(d))) => {
-                    assert_eq!(d.values().len(), 20, "one entry per distinct present cell");
+                    assert_eq!(d.values().len(), 23, "one entry per distinct present cell");
                     "dict"
                 }
                 (_, other) => panic!("{copies} copies: unexpected page {}", other.is_some()),
@@ -5991,36 +6001,50 @@ mod tests {
         out.into_bytes()
     }
 
-    proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+    /// The word kernel keeps exactly the rows `reference_phrase_match`
+    /// keeps, for single words, phrases and word lists (some with no
+    /// tokens, some past eight words), on plain and dictionary pages,
+    /// at selections from every row to one in 64, at the production
+    /// density and with the page pre-check forced. Bodies mix ASCII,
+    /// non-ASCII, invalid UTF-8 and re-cased or case-folded copies of
+    /// the query's words, with empty and absent cells. Over the run the
+    /// production density takes the page path and rejects cells unread, so
+    /// the run cannot pass without the pre-check having decided rows.
+    #[test]
+    fn word_precheck_agrees_with_the_tokenizer() {
+        use proptest::prelude::{any, prop};
+        use proptest::test_runner::{Config, TestCaseError, TestRunner};
 
-        /// The word kernel keeps exactly the rows `reference_phrase_match`
-        /// keeps, for single words, phrases and word lists (some with no
-        /// tokens, some past eight words), on plain and dictionary pages,
-        /// at selections from every row to one in 64, at the production
-        /// density and with the page pre-check forced. Bodies mix ASCII,
-        /// non-ASCII, invalid UTF-8 and re-cased or case-folded copies of
-        /// the query's words, with empty and absent cells.
-        #[test]
-        fn word_precheck_agrees_with_the_tokenizer(
-            cells in proptest::collection::vec(
-                proptest::option::weighted(
+        let vocab = word_vocab();
+        let (prechecks, rejects) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+        let mut runner = TestRunner::new(Config {
+            cases: 512,
+            source_file: Some(file!()),
+            ..Config::default()
+        });
+        let strategy = (
+            prop::collection::vec(
+                prop::option::weighted(
                     0.9,
-                    proptest::collection::vec(
-                        (0usize..64, proptest::prelude::any::<u64>(), proptest::prelude::any::<bool>()),
-                        0..6,
-                    ),
+                    prop::collection::vec((0usize..64, any::<u64>(), any::<bool>()), 0..6),
                 ),
                 0..150,
             ),
-            query in proptest::collection::vec((0usize..64, 0usize..3), 1..11),
-            any in proptest::prelude::any::<bool>(),
-            every in 1usize..=64,
-        ) {
-            let vocab = word_vocab();
+            prop::collection::vec((0usize..64, 0usize..3), 1..11),
+            any::<bool>(),
+            1usize..=64,
+        );
+        let run = runner.run(&strategy, |(cells, query, any, every)| {
             let cells: Vec<Option<Vec<u8>>> = cells
                 .into_iter()
-                .map(|c| c.map(|parts| parts.into_iter().flat_map(|(p, m, f)| word_piece(&vocab, p, m, f)).collect()))
+                .map(|c| {
+                    c.map(|parts| {
+                        parts
+                            .into_iter()
+                            .flat_map(|(p, m, f)| word_piece(&vocab, p, m, f))
+                            .collect()
+                    })
+                })
                 .collect();
             // A query word is one to three vocabulary words, or a word with
             // no tokens.
@@ -6030,7 +6054,10 @@ mod tests {
                     if p >= vocab.len() * 5 {
                         return " - ".to_string();
                     }
-                    (0..=len).map(|j| vocab[(p + j) % vocab.len()].as_str()).collect::<Vec<_>>().join(" ")
+                    (0..=len)
+                        .map(|j| vocab[(p + j) % vocab.len()].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 })
                 .collect();
             let (matcher, words) = if any {
@@ -6045,17 +6072,42 @@ mod tests {
                 .step_by(every)
                 .filter(|&r| {
                     cells[r].as_deref().is_some_and(|c| {
-                        words.iter().any(|w| crate::phrase::reference_phrase_match(c, w))
+                        words
+                            .iter()
+                            .any(|w| crate::phrase::reference_phrase_match(c, w))
                     })
                 })
                 .collect();
             for (page, block) in plain_and_dict(&cells) {
                 for density in [WORD_PAGE_DENSITY, usize::MAX] {
+                    reset_word_counters();
                     let got = word_rows(&arm, &block, RowSelection::every(n, every), density);
-                    proptest::prop_assert_eq!(&got, &want, "{} density {} every {} words {:?} cells {:?}", page, density, every, words, cells);
+                    if density == WORD_PAGE_DENSITY {
+                        let (p, r, _) = word_counters();
+                        prechecks.set(prechecks.get() + p);
+                        rejects.set(rejects.get() + r);
+                    }
+                    if got != want {
+                        return Err(TestCaseError::fail(format!(
+                            "{page} density {density} every {every} words {words:?} \
+                             cells {cells:?}: got {got:?}, want {want:?}"
+                        )));
+                    }
                 }
             }
+            Ok(())
+        });
+        if let Err(e) = run {
+            panic!("{e}");
         }
+        assert!(
+            prechecks.get() > 0,
+            "the production density never took the page path"
+        );
+        assert!(
+            rejects.get() > 0,
+            "the page pre-check never rejected a cell unread"
+        );
     }
 
     /// On a fixed fixture the matcher runs on exactly the cells with a byte
@@ -6157,6 +6209,90 @@ mod tests {
             assert_eq!(forced, [0, 192], "{page} forced");
             assert_eq!(word_counters().0, 1, "{page}: forced onto the page path");
         }
+    }
+
+    /// A sparse selection on a dictionary whose word pass a dense block
+    /// already stored decides its entries through that pass, with the same
+    /// memo: the page is not searched again, the ASCII entries without the
+    /// bytes are rejected unread, and the rows kept are the matcher's.
+    #[test]
+    fn a_sparse_block_rejects_through_the_pass_a_dense_block_stored() {
+        let n = 200;
+        let cells: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|r| match (r % 3, r % 2) {
+                (0, _) => Some(format!("an Error {r}").into_bytes()),
+                (1, _) => None,
+                (_, 0) => Some(format!("terror {r}").into_bytes()),
+                _ => Some(format!("nothing {r}").into_bytes()),
+            })
+            .collect();
+        let entries = cells.iter().flatten().count();
+        assert_eq!(entries, 133, "every present cell its own entry");
+        let arm = body_word_arm(WordQuery::One(PhraseMatcher::new("error")));
+        let Arm::Word {
+            col,
+            matcher,
+            precheck,
+        } = &arm
+        else {
+            panic!("a word arm");
+        };
+        let [_, (_, block)] = plain_and_dict(&cells);
+        let kernel = |memo: &mut DictArmMemo, mut sel: RowSelection, density: usize| {
+            let arm = WordArm {
+                index: 0,
+                col: *col,
+                matcher,
+                precheck: precheck.as_ref(),
+            };
+            word_kernel(arm, &block, memo, &mut sel, density).expect("kernel");
+            let mut rows = Vec::new();
+            sel.extend_rows(&mut rows);
+            rows
+        };
+        let mut memo = DictArmMemo::default();
+
+        // Every even row: 100 rows, dense against 133 entries.
+        reset_word_counters();
+        let dense = kernel(&mut memo, RowSelection::every(n, 2), WORD_PAGE_DENSITY);
+        let want_dense: Vec<usize> = (0..n).step_by(2).filter(|&r| r % 3 == 0).collect();
+        assert_eq!(dense, want_dense, "dense rows");
+        let (prechecks, rejects, _) = word_counters();
+        assert_eq!(prechecks, 1, "the dense block stores the pass");
+        assert_eq!(rejects, 0, "every selected even row holds the bytes");
+
+        // Rows 5, 69 and 197 are odd, so no entry of theirs is memoized yet;
+        // 5 and 197 hold no bytes of the word, 69 holds the word.
+        let sparse_sel = || {
+            let mut sel = RowSelection::all(n);
+            sel.retain(|row| Ok(row % 64 == 5)).expect("retain");
+            sel
+        };
+        assert!(
+            sparse_sel().count() * WORD_PAGE_DENSITY < entries,
+            "sparse is sparse"
+        );
+        reset_word_counters();
+        let sparse = kernel(&mut memo, sparse_sel(), WORD_PAGE_DENSITY);
+        assert_eq!(sparse, [69], "sparse rows");
+        assert_eq!(
+            word_counters(),
+            (0, 2, 1),
+            "no new pre-check; rows 5 and 197 rejected through the stored pass; \
+             the matcher on row 69 alone"
+        );
+        let mut fresh = DictArmMemo::default();
+        reset_word_counters();
+        assert_eq!(
+            kernel(&mut fresh, sparse_sel(), WORD_PAGE_DENSITY),
+            sparse,
+            "a fresh memo keeps the same rows"
+        );
+        assert_eq!(
+            word_counters(),
+            (0, 0, 3),
+            "without a stored pass the matcher runs on each present cell"
+        );
     }
 
     /// The blocks of a row group share its dictionary, and a dense word arm

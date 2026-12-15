@@ -308,8 +308,12 @@ string column. Decision 2's matcher, and its results, are unchanged.
    over the whole page in one ASCII-lowercased copy of the page's value
    buffer, shared by the needles, and a hit counts for a row only when it
    lies wholly inside the row's cell.
-2. **What may be rejected.** A row is rejected unread only when its cell has
-   no hit and every byte of the cell is below 0x80. For such a cell the
+2. **What may be rejected.** A row is rejected unread only when its cell is
+   not a hit and every byte of the cell is below 0x80. For a phrase a cell
+   is a hit only when it holds every needle, so a cell holding some of them
+   but not all is rejected too. For an `AnyHasWord` list only each word's
+   longest token is a needle, so a cell holding none of those is rejected
+   even when it holds another token of a word. For such a cell the
    tokenizer emits the ASCII-lowercased bytes of each alphanumeric run cut
    at 64 bytes, so any token it emits occurs in the cell ASCII
    case-insensitively. A cell with a higher byte goes to the matcher whether
@@ -320,13 +324,19 @@ string column. Decision 2's matcher, and its results, are unchanged.
    (`WORD_PAGE_DENSITY`) are at least the page's rows; on a dictionary page,
    when they are at least its entries, once per dictionary for the blocks
    sharing it, the verdict kept in the arm's per-entry memo. A sparser
-   selection runs the matcher on each selected present cell (once per
-   dictionary entry), as before.
+   selection on a plain page runs the matcher on each selected present
+   cell. On a dictionary, once a dense block has stored the dictionary's
+   word pass in the scan's memo, a later block sharing the dictionary
+   rejects through the stored pass whatever its density, which is sound
+   because the pass is the same one. Before any dense block has stored it,
+   a sparse block runs the matcher once per selected entry.
 
 Consequences: no persistent format, no answer and no `ScanStats` field
 changes. The ravel-sql `has_word` UDF and the overflow (`attrs_raw`) arm keep
 calling the matcher on every value. On x86_64 (16 vCPU) on 2026-12-15, the
 `word_kernel` bench (crates/ravel-logseg/benches/word_kernel.rs) timed a
-dense plain block of 8,192 rows at absent share 0.80 at 1,035 µs before and
-328 µs after for a one-token word, and the 10 versus 12 crossover above is
-from its `word_kernel_density` group.
+dense plain block of 8,192 rows at absent share 0.80 at 1,032 µs before and
+330 µs after for a one-token word (both figures from the one run that the
+message of the commit adding the pre-check, db92992, records; not
+re-measured for this text), and the 10 versus 12 crossover above is from
+its `word_kernel_density` group.
