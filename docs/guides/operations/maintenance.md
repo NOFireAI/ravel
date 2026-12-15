@@ -1357,11 +1357,10 @@ on its share alone, and how much a unit gets above it depends on what
 ingest, queries and the other units leave. So watch the compaction backlog
 and not these fields to know whether compaction keeps up:
 `ravel_maintain_compaction_backlog_buckets` and
-`ravel_maintain_compaction_backlog_oldest_age_seconds` (added by pull
-request 5170; a build without that change exports neither). Alert on the
-oldest age. No
-run has measured a build on idle cores, or ingest beside one, and both
-flags stay off by default until one has.
+`ravel_maintain_compaction_backlog_oldest_age_seconds` (see "Measuring the
+compaction backlog" below). Alert on the oldest age. No run has measured a build on
+idle cores, or ingest beside one, and both flags stay off by default until
+one has.
 
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the
