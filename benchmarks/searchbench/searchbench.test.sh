@@ -445,6 +445,75 @@ for refused in "--mode all" "--mode=all" "--mode maintain" "--base x --mode" "--
       && [ "$(n_starts)" = "$starts_before" ]'
 done
 
+# Refusals in a fresh state directory: the shared one holds a token and a
+# count from earlier starts, so a refusal that wrote them first would pass
+# there. A refused start leaves the directory empty. ENVSET is one NAME=VALUE
+# for the server's environment, or "-" for none.
+unset RAVEL_AUDIT_MODE
+fresh_n=0
+start_fresh() {
+  local extra="$1" envset="$2"
+  fresh_n=$((fresh_n + 1))
+  FRESH="$TMP/fresh-$fresh_n"
+  rm -f "$TMP/argv-start"
+  RC=0
+  if [ "$envset" = - ]; then envset="RAVEL_SB_UNRELATED=1"; fi
+  env "$envset" RAVEL_SB_STATE_DIR="$FRESH" RAVEL_SB_SERVER_EXTRA_FLAGS="$extra" \
+    RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+    RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k \
+    RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  if [ "$RC" = 0 ]; then
+    for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
+  fi
+}
+# refused_fresh WHAT: exit 1, WHAT named on stderr, nothing launched, and the
+# state directory holds no file at all (no token, tenant-tokens, server.count,
+# server.pid, stamps.log or log).
+refused_fresh() {
+  [ "$RC" = 1 ] && grep -q -- "$1" "$TMP/err" && [ ! -e "$TMP/argv-start" ] \
+    && [ -z "$(ls -A "$FRESH")" ]
+}
+refuse_case() {
+  local label="$1" extra="$2" envset="$3" named="$4"
+  start_fresh "$extra" "$envset"
+  check "start: refuses $label in a fresh state directory, names $named, writes no file" refused_fresh "$named"
+}
+refuse_case "--audit-mode required" "--audit-mode required" - "--audit-mode"
+refuse_case "--audit-mode=best-effort" "--audit-mode=best-effort" - "--audit-mode"
+refuse_case "--audit-mode=off" "--audit-mode=off" - "--audit-mode"
+refuse_case "a trailing --audit-mode" "--store-get-concurrency 8 --audit-mode" - "--audit-mode"
+refuse_case "--alert-rules-file /x" "--alert-rules-file /x" - "--alert-rules-file"
+refuse_case "--alert-rules-file=/x" "--alert-rules-file=/x" - "--alert-rules-file"
+refuse_case "--mode all" "--mode all" - "RAVEL_SB_SERVER_EXTRA_FLAGS"
+refuse_case "--disable-maintenance" "--disable-maintenance" - "RAVEL_SB_SERVER_EXTRA_FLAGS"
+refuse_case "RAVEL_AUDIT_MODE=required" "" RAVEL_AUDIT_MODE=required "RAVEL_AUDIT_MODE"
+refuse_case "RAVEL_AUDIT_MODE=best-effort" "" RAVEL_AUDIT_MODE=best-effort "RAVEL_AUDIT_MODE"
+refuse_case "RAVEL_AUDIT_MODE=on" "--store-get-concurrency 8" RAVEL_AUDIT_MODE=on "RAVEL_AUDIT_MODE"
+refuse_case "a newline in the extra flags" "$(printf -- '--mode query\n--store-get-concurrency 8')" - "newline"
+refuse_case "a newline that hides a second mode" "$(printf -- '--mode query\n--mode all')" - "newline"
+for ok_env in "RAVEL_AUDIT_MODE=off" "RAVEL_AUDIT_MODE=" "-"; do
+  start_fresh "--store-get-concurrency 8" "$ok_env"
+  check "start: accepts the audit environment [$ok_env] and launches in query mode" \
+    eval '[ "$RC" = 0 ] && mode_argv "$TMP/argv-start" && [ -s "$FRESH/token" ] && [ -s "$FRESH/server.count" ]'
+  RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+done
+
+# The kit reads a start's extra= field back with kit/lanes.sh lines 145 to 150
+# (stamp from stamps.log, then the sed that undoes printf %q's escaped spaces);
+# the same parsing is applied to the stamp the real start writes.
+lanes_extra="--mode query --tag k=v --note a=b"
+start_fresh "$lanes_extra" -
+check "start: writes a stamp for flags that hold spaces and equals signs" eval '[ "$RC" = 0 ]'
+n="$(cat "$FRESH/server.count")"
+stamp="$(grep " start n=$n " "$FRESH/stamps.log" 2>/dev/null | tail -n 1)" || stamp=""
+recorded="$(printf '%s' "${stamp#* extra=}" | sed 's/\\ / /g')"
+check "start: the extra= field round-trips through the kit's stamp parsing" eq "$recorded" "$lanes_extra"
+case " $recorded " in
+  *" --mode query "*) ok "start: the kit's --mode query test accepts the real stamp" ;;
+  *) bad "start: the kit's --mode query test accepts the real stamp" "recorded [$recorded]" ;;
+esac
+RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+
 # A running server whose start record shows no query mode is refused.
 start_extra ""
 check "start: starts for the already-running cases" eval '[ "$RC" = 0 ]'
@@ -458,7 +527,7 @@ RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=
 check "start: a running server with a mode=query record is left alone and writes no stamp" \
   eval '[ "$RC" = 0 ] && [ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ]'
 cp "$STATE/stamps.log" "$TMP/stamps.keep"
-sed -i "/ start n=$n /s/ mode=query / /; /\\ start n=$n /s/ extra=.*/ extra=''/" "$STATE/stamps.log"
+sed -i.bak "/ start n=$n /s/ mode=query / /; /\\ start n=$n /s/ extra=.*/ extra=''/" "$STATE/stamps.log" && rm -f "$STATE/stamps.log.bak"
 pid_before="$(cat "$STATE/server.pid")"
 RC=0
 RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
@@ -599,16 +668,37 @@ FAKE_SLEEP=2 RAVEL_SB_SEAL_WAIT=1 run_compact
 check "compaction: a pass longer than RAVEL_SB_SEAL_WAIT does not use up the wait" eq "$RC" 0
 
 # --- sb_load_json -------------------------------------------------------------
-# The load.json document, from fixed values: exact keys, nesting and types.
+# The load.json document, from fixed values: compared byte for byte, so key
+# order, indentation and number formatting are pinned.
 printf '{"start": 1758585600, "end": 1796744503}\n' >"$TMP/lj-window.json"
 cat >"$TMP/lj-want.json" <<'WANT'
-{"load_start": 1758585000, "load_end": 1758589000.5, "files": 3,
- "rows_expected": 300, "rows_written": 301, "rows_counted": 302,
- "window": {"start": 1758585600, "end": 1796744503},
- "load_process_cpu_seconds": 12.345,
- "compaction": {"passes": 2, "buckets_compacted": 4, "buckets_below_min": 1},
- "phases": {"ingest": 10.5, "compact": 20.25, "seal_wait": 30, "fold": 40.125,
-            "declare": 1.5, "declared_visible": 2.5, "verify": 3.5}}
+{
+  "load_start": 1758585000,
+  "load_end": 1758589000.5,
+  "files": 3,
+  "rows_expected": 300,
+  "rows_written": 301,
+  "rows_counted": 302,
+  "window": {
+    "start": 1758585600,
+    "end": 1796744503
+  },
+  "load_process_cpu_seconds": 12.345,
+  "compaction": {
+    "passes": 2,
+    "buckets_compacted": 4,
+    "buckets_below_min": 1
+  },
+  "phases": {
+    "ingest": 10.5,
+    "compact": 20.25,
+    "seal_wait": 30,
+    "fold": 40.125,
+    "declare": 1.5,
+    "declared_visible": 2.5,
+    "verify": 3.5
+  }
+}
 WANT
 lj_call() {
   (
@@ -627,7 +717,7 @@ lj_call() {
 }
 lj_call >"$TMP/lj-got.json" 2>"$TMP/lj-err"
 check "sb_load_json: prints the exact load.json document" \
-  eval 'diff <(jq -S . "$TMP/lj-got.json") <(jq -S . "$TMP/lj-want.json")'
+  cmp "$TMP/lj-got.json" "$TMP/lj-want.json"
 check "sb_load_json: an integer stays an integer and a fractional stays fractional" \
   eval '[ "$(jq -c "[.files, .load_end, .phases.seal_wait, .compaction.passes]" "$TMP/lj-got.json")" = "[3,1758589000.5,30,2]" ]'
 for v in load_start load_end files expected written counted cpu ingest_s fold_s declare_s visible_s verify_s \
