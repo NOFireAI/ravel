@@ -943,7 +943,56 @@ unless they say measured.
 
 ## Consequences
 
-PENDING: consequences
+Stage A only. Predicted unless marked measured; the band tables carry the
+arithmetic.
+
+- **Bytes.** The eight statements move 24.01 GB today (measured, the wire
+  column summed). The measurement's own estimate for a row-group unit is
+  3.46 GB of scan bytes, about 7 times less. The bands below are upper
+  bounds, not that estimate: at most 7.00 GB in planned units, at most
+  9.04 GB once the plan reads are added, and at most 18.32 GB with the
+  one term this ADR cannot size, the whole-object reads of the 107
+  objects at or under the plan bound.
+- **Those 107 objects are the largest unknown.** Stage A reads each at
+  most once and only if its catalog span survives the bound, as today,
+  so it neither adds to nor removes from what they cost. The new byte
+  split reports them apart, and "Stage B" says what follows if they turn
+  out to dominate.
+- **Requests fall for seven statements and may rise for one.** A planned
+  statement issues a subset of today's reads. Q74 leaves the fast path:
+  it gains a plan pass of 288 to 576 GETs and trades 227 whole-object
+  reads for row-group units, at most 1,908 HTTP GETs against 772 today.
+- **A fast-path TopK statement pays a plan pass where the spans overlap
+  more than `P` deep and some object is above the plan bound.** That is
+  one suffix probe of 128 to 256 KiB per planned object
+  (log_fetcher.rs:4919-4969), at most 0.09 GB on the measured tenant,
+  cached after the first statement under `--cache-admit tail`. Where the
+  spans separate the objects it pays nothing and reads what it reads
+  today.
+- **A statement whose threshold never forms** reads every unit, as
+  today. If it was moved off the fast path it has also paid the plan
+  pass, and it reads row-group runs of columns 0 to 5 where the fast
+  path read whole objects or column chunks.
+- **A tenant with fewer small objects than partitions stops reading them
+  in the plan phase** on this route. Each is read once in the scan, or
+  not at all when its span is excluded.
+- **An ascending TopK saves less than a descending one**, because its
+  units are runs of several row groups (decision 1).
+- **Bytes read under a threshold are not the same on every try.** Which
+  units are fetched before the bound tightens depends on how the
+  partitions interleave. The answer does not (decision 3). The kit's
+  leak check compares cold and hot bytes, so it has to leave these
+  statements' scan bytes out when units were skipped; T5 does that and
+  nothing wider.
+- **Memory.** One pair of two integers per surviving row group: 4,019 x
+  16 bytes = 64 KB on the measured tenant, held with the plan.
+- **Documentation.** docs/query-engine.md:812-846 describes the unit
+  order and the skip and is normative for ravel-sql; T1 to T3 each
+  update it for their own change. The module docs of `logs_scan`
+  (mod.rs:14-78) and `threshold.rs` name "ADR-2677 decision 6"; T1
+  points them here.
+- **No format, proto, key layout or catalog change,** and no change to
+  what a query returns.
 
 ## Expected figures for the re-measure
 
