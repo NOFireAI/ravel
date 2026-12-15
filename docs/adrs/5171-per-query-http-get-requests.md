@@ -75,7 +75,9 @@ scheduler's request budget already use across the store's decorators
 crates/ravel-object-store/src/scheduling.rs:116-120).
 
 The HTTP connector adds one to the tally in scope for each HTTP request it
-issues, beside its existing `record_attempt`. The S3, GCS and Azure adapters
+records as an attempt, in the same place as its existing `record_attempt`:
+a request issued under a store operation and, on GCS and Azure, to the
+store's own authority. The S3, GCS and Azure adapters
 install that connector (connector.rs:5-6,
 crates/ravel-object-store/src/gcs.rs:283,
 crates/ravel-object-store/src/azure.rs:446). `object_store` runs each request
@@ -115,7 +117,10 @@ The figure is a lower bound in these cases, and the docs list them:
 
 - a read dropped mid-flight by a LIMIT, a TopK early stop or a deadline;
 - a charge site this ADR does not wire, which includes the Parquet reads;
-- a backend with no connector;
+- a backend with no connector, and a request the connector does not record
+  as an attempt (decision 1); a GET call's own requests all run under its
+  operation, so the second case arises only for a request another layer
+  issues beside the call;
 - a slice run by a worker, until decision 3's field lands, and after it a
   worker that predates the field;
 - an attempt of the statement that was discarded: `stats.phases` covers the
