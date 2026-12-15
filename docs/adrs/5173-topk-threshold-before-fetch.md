@@ -763,6 +763,172 @@ cache.
 
 ## Changes to other ADRs
 
+This ADR edits no other file. Each entry below is the text a task adds to
+the named ADR as a dated section, in the form docs/adrs/README.md
+("Amending an ADR") requires: the new section carries an applies marker
+naming the listed sections, and each listed section gains a sentence that
+uses the pointer phrase. "The threshold route", "block-exact read" and
+"widened unit" are the terms of decisions 1 and 2 above.
+
+### ADR-2677: decision 2, its partition-count text, and Plan task T7
+
+Applied by T2. Sections: "2. A segment is read once: no plan phase for an
+object the scan reads whole anyway"; "Plan"; "Amendment (2026-10-11):
+sub-bound segments skip the plan only when they fill the partitions".
+Pointer phrase: "threshold-route amendment".
+
+> Decision 2 leaves a segment at or under `plan_whole_object_bound()`
+> unplanned because the scan reads it whole whatever the plan says. On
+> the threshold route of ADR-5173 (a confirmed `ts` TopK, a read cache
+> wired, a fetch policy other than `request-minimal`) the scan does not:
+> its unit is one block, fetched by a block-exact read with no size
+> crossover. On that route every relevant segment above
+> `block_range_threshold()` is planned at every partition count, the
+> plan read of a segment between the two bounds reads its tail sections
+> and not the object, and neither decision 2's rule nor the
+> partition-count narrowing applies. Off that route both stand as
+> written, with their tests.
+>
+> Plan task T7 (#2694) shipped the ordered block skip that the code
+> cites as "decision 6". It skips a block after the block's bytes are
+> fetched. ADR-5173 specifies the skip from here on: the stored bounds
+> it reads, the strict comparison, the order of units, and the fetch
+> that follows the bound. Decision 6 of this ADR is the measurement
+> table it always was.
+
+### ADR-0102: the #3080 text and the #693 part 3 fast path
+
+Applied by T2. Sections: "Amendment (2026-10-21, #3080): partitions take
+whole units from one queue instead of the `i % n` deal"; "Amendment
+(2026-08-26, #693 part 3): predicate-free full-window whole-segment
+assignment". Pointer phrase: "threshold-queue amendment".
+
+> On the threshold route of ADR-5173 the units of a confirmed `ts` TopK
+> are no longer the global deal's runs of row groups. The plan publishes
+> one queue entry per surviving block, ordered by the block's stored
+> maximum `ts` descending under a descending TopK and by its stored
+> minimum ascending under an ascending one. A partition takes the head
+> entry when it finishes its unit, reads the TopK's current bound first,
+> and closes the queue when the bound excludes the head. A unit is one
+> block, or the rest of the head block's row group once ADR-5173
+> decision 1 widens it. Take-next ownership, the declared partition
+> count, the release of carried state by its last owner, and the
+> exactly-one-owner property are unchanged; a segment may now be opened
+> once per block taken from it. The #3192 alternation already leaves a
+> confirmed TopK alone and still does.
+>
+> The predicate-free fast path of the #693 part 3 text refuses a scan on
+> the threshold route, with the reason `fast_path_rejected_topk_threshold`.
+> Without a read cache, or under `request-minimal`, a TopK statement
+> keeps the fast path and its visit order.
+
+### ADR-2414: A1, A2 and A3
+
+Applied by T2. Sections: "Track A: narrow projections"; "Amendment
+(2026-10-04): the cost-based projection break-even is three request costs
+(issue #2555)". Pointer phrase: "block-exact amendment".
+
+> A1 says striping deals whole row groups, not single blocks, so a row
+> group's dictionaries are decoded once per partition that owns it. On
+> the threshold route of ADR-5173 a unit is a single block, and a row
+> group's dictionary pages are fetched and decoded once per unit that
+> reads a block of it. Directories are still decoded once per (query,
+> segment). A1's accounting test keeps its figures off that route.
+>
+> A2's prefetch belongs to the whole-segment fast path, which a scan on
+> the threshold route does not take. Such a scan has one unit in flight
+> per partition and no prefetch.
+>
+> A3's time term sets the coalescing gap and, through the break-even,
+> the size crossover. A block-exact read uses neither: its gap is the
+> compiled 64 KiB and it applies no size crossover. A3 is unchanged for
+> every other read, the widened unit included.
+
+### ADR-0904: decision 3
+
+Applied by T1. Sections: "3. Blast radius: the three derived decisions
+move together, on purpose". Pointer phrase: "block-exact amendment".
+
+> One read is outside the three derived decisions. A block-exact read
+> (ADR-5173 decision 1) coalesces at the compiled 64 KiB gap, applies no
+> size crossover, and takes its coverage ratio over the runs that gap
+> produces, at any value of the request cost. The knob still moves the
+> three decisions together for every other read. Decision 4's invariant
+> holds for a block-exact read as for any other: the rows are the same
+> at every knob value, and only the reads differ.
+
+### ADR-0996: decision 2 and its two texts on the request cost
+
+Applied by T1. Sections: "2. The fetch policy: `request-minimal |
+byte-minimal | cost-based`"; "Amendment (2026-10-03, ADR-2414): the
+time-term amendment to the cost-based rate"; "Amendment (2026-10-04,
+ADR-2414, issue #2555): the three-request-cost break-even amendment".
+Pointer phrase: "block-exact amendment".
+
+> Under `cost-based` and `byte-minimal` a scan on the threshold route of
+> ADR-5173 fetches one block at a time by a block-exact read. That read
+> is not priced by the policy: it issues one range per run of wanted
+> pages closer than 64 KiB, whatever the request cost and the break-even
+> are. The policy's gap, coverage crossover and size crossover apply to
+> every other read, and to the widened unit of ADR-5173 decision 1.
+> `request-minimal` turns the threshold route off: every read stays one
+> whole-object GET. The ledger of decision 3 charges a block-exact read
+> to the scan phase like any ranged read.
+
+### ADR-5087: decisions 1 and 4
+
+Applied by T4. Sections: "1. A tail-only admission scope for the read
+cache"; "4. The leak check keeps its purpose, on the bytes it is about";
+"Consequences". Pointer phrase: "threshold-route amendment".
+
+> A scan on the threshold route of ADR-5173 plans every relevant object
+> above 512 KiB, so under `--cache-admit tail` the tail sections of
+> objects at or under the plan bound enter the tier too (107 more
+> objects on the kept `otel_logs_1b` tenant), under the admission rule
+> as it stands: a probe that shares a byte with BLOCKS is still not
+> admitted, so the 56 objects with tails under 128 KiB are probed again
+> on every such statement. A block-exact read is a BLOCKS range and is
+> not admitted.
+>
+> The bytes a statement on that route reads past its plan depend on how
+> its partitions interleave before the bound tightens, so its hot and
+> cold tries are not comparable byte for byte. `judge` leaves a
+> statement out of the leak check when its stats line reports
+> `thresholdBlockUnits + thresholdGroupUnits > 0`, and counts it in
+> `leak_unchecked`. The key is the stats line and not the SQL text, so a
+> statement that stops taking the route returns to the check on its
+> own. The `hot_tail_section_ratio` figures still cover these
+> statements' plan reads.
+
+### ADR-4991: the LIMIT leak-check text
+
+Applied by T4. Sections: "Decision"; "Amendment (2026-12-09): the leak
+check leaves out a LIMIT with no ORDER BY". Pointer phrase:
+"threshold-route leak-check amendment".
+
+> The LIMIT leak-check text says a LIMIT with an ORDER BY returns the
+> same rows on every try and stays in the check. The rows are the same;
+> under ADR-5173 the bytes are not, because a `ts`-ordered TopK fetches
+> block by block against a bound that tightens at a rate the partitions'
+> timing sets. `judge` leaves out every statement whose stats line
+> reports threshold units (ADR-5087 as amended by ADR-5173) and counts
+> it in `leak_unchecked`. The 1B band of `leak_unchecked` becomes [0,
+> 48]: Q68 to Q83 over 3 rounds. The `hot_cache_leaks` band stays [0,
+> 0] on the statements the check covers.
+
+### Looked at and left alone
+
+- **ADR-0774.** Its phases, row refs and Fetch-phase accounting are
+  unchanged. Its row fetch reads a block list through the same gap and
+  coverage rules this ADR sets aside for the scan (open question 8).
+- **ADR-2066** (the chunk-run cap carried in ADR-0996). An L0 read stays
+  capped at four runs (`chunk_run_cap`, log_fetcher.rs:10840-10845), so a
+  block-exact read of an L0 object may bridge more than 64 KiB. The
+  measured tenant holds L1 objects only; the second and third budgets of
+  decision 6's rule are stated for scans that open no L0 object.
+- **ADR-3072** (take-next ownership) and **ADR-1170** (the fetch
+  reservation): used as they are.
+
 ## Task decomposition
 
 ## Open questions
