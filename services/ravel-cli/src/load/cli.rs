@@ -1286,6 +1286,11 @@ pub(super) fn string_resource_chunk_order_warnings(
 /// The two input-column lines of a load summary (issue #5199): the root
 /// columns in the Parquet file and the ones the load decoded.
 pub(super) fn input_columns_lines(total: u64, read: u64) -> String {
+    if read == 0 {
+        return format!(
+            "  input_columns_total : {total}\n  input_columns_read  : none (no row groups)\n"
+        );
+    }
     format!("  input_columns_total : {total}\n  input_columns_read  : {read}\n")
 }
 

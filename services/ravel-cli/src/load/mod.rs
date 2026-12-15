@@ -385,8 +385,9 @@ pub struct LoadReport {
     pub file_total_rows: u64,
     /// Root columns in the input file, read from the Parquet footer.
     pub input_columns_total: u64,
-    /// Root columns the load decoded: the mapping's source columns, or every
-    /// column when one of them is missing from the file (issue #5199).
+    /// Root columns the load decoded: the mapping's source columns, every
+    /// column when one of them is missing from the file, and 0 when the file
+    /// has no row groups and nothing was decoded (issue #5199).
     pub input_columns_read: u64,
     /// One token per shard acked, across every batch, in submission order. At
     /// `--target-bytes 1` that is one token per object written; at a larger

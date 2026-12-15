@@ -685,3 +685,180 @@ fn a_missing_mapped_column_reads_unprojected_and_keeps_its_error() {
         "mapped column \"severity\" is not present in the Parquet file"
     );
 }
+
+/// Issue #5199: an index past the last Parquet root field is refused before it
+/// reaches the projection mask, whose constructor panics on it.
+///
+/// Prove-the-test: replacing the `<` in `roots_within` with `<=` accepts 6 for
+/// six roots.
+#[test]
+fn a_root_index_past_the_parquet_roots_is_refused() {
+    assert_eq!(roots_within(vec![4, 2, 0], 6), Some(vec![4, 2, 0]));
+    assert_eq!(roots_within(vec![5], 6), Some(vec![5]));
+    assert_eq!(roots_within(vec![0, 6], 6), None);
+    assert_eq!(roots_within(vec![7], 6), None);
+    assert_eq!(roots_within(vec![0], 0), None);
+    assert_eq!(roots_within(Vec::new(), 0), Some(Vec::new()));
+}
+
+/// Issue #5199: a file with no row groups yields no batch, so the load decodes
+/// no column and the count says so, whatever the mapping names.
+#[test]
+fn a_file_with_no_row_groups_reads_no_columns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pq = dir.path().join("empty.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("pad", DataType::Int64, false),
+    ]));
+    let file = std::fs::File::create(&pq).expect("create");
+    parquet::arrow::ArrowWriter::try_new(file, schema, None)
+        .expect("writer")
+        .close()
+        .expect("close");
+    let metadata = read_input_metadata(&FileInput { path: &pq }).expect("read metadata");
+    assert_eq!(metadata.metadata().num_row_groups(), 0);
+    assert_eq!(
+        InputColumns::of(&metadata, &["ts".to_string()]),
+        InputColumns { total: 2, read: 0 }
+    );
+    assert_eq!(
+        InputColumns::of(&metadata, &["absent".to_string()]),
+        InputColumns { total: 2, read: 0 }
+    );
+}
+
+/// A Parquet file whose columns are `names` in file order, three `Int64`
+/// rows each: only the projected column names matter to the tests below.
+fn int_columns_file(dir: &Path, names: &[&str]) -> std::path::PathBuf {
+    let pq = dir.join("columns.parquet");
+    let batch = RecordBatch::try_from_iter(names.iter().map(|n| {
+        (
+            n.to_string(),
+            Arc::new(arrow::array::Int64Array::from(vec![1i64, 2, 3])) as ArrayRef,
+        )
+    }))
+    .expect("batch");
+    let file = std::fs::File::create(&pq).expect("create");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).expect("writer");
+    writer.write(&batch).expect("write");
+    writer.close().expect("close");
+    pq
+}
+
+/// The column names of the first batch a one-cursor read of `pq` yields for
+/// `columns`.
+fn projected_names(pq: &Path, columns: &[String]) -> Vec<String> {
+    let drained = drain_cursors(pq, 1, columns);
+    let batches = &drained[0].1;
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        3,
+        "every row is decoded"
+    );
+    field_names(&batches[0])
+}
+
+/// Issue #5199: the spans projection holds exactly the columns the mapping
+/// reads, `attrs_map_column` included, with unmapped columns before, between
+/// and after them.
+///
+/// Prove-the-test: leaving `attrs_map_column` out of `SpansMapping::
+/// source_columns` (the `.chain(self.attrs_map_column.iter())` line) drops
+/// `attrs` from the list asserted here.
+#[test]
+fn the_spans_projection_holds_the_mapped_columns_and_the_attrs_map() {
+    let m = crate::load::parse_spans_mapping(
+        r#"
+[spans]
+trace_id_column = "trace_id"
+span_id_column = "span_id"
+parent_span_id_column = "parent"
+name_column = "name"
+start_ts_column = "start_ns"
+start_ts_unit = "nanos"
+end_ts_column = "end_ns"
+end_ts_unit = "nanos"
+status_code_column = "code"
+status_message_column = "message"
+attrs_map_column = "attrs"
+
+[[spans.resource_attribute]]
+key = "service.name"
+column = "svc"
+type = "str"
+
+[[spans.attribute]]
+key = "http.method"
+column = "method"
+type = "str"
+"#,
+    )
+    .expect("spans mapping");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pq = int_columns_file(
+        dir.path(),
+        &[
+            "pad0", "trace_id", "span_id", "pad1", "parent", "name", "start_ns", "pad2", "end_ns",
+            "code", "message", "svc", "pad3", "method", "attrs", "pad4",
+        ],
+    );
+    assert_eq!(
+        projected_names(&pq, &m.source_columns()),
+        [
+            "trace_id", "span_id", "parent", "name", "start_ns", "end_ns", "code", "message",
+            "svc", "method", "attrs"
+        ]
+    );
+}
+
+/// Issue #5199: the metrics projection holds exactly the columns the mapping
+/// reads, the three histogram columns included.
+///
+/// Prove-the-test: leaving `sum_column` out of `MetricsMapping::
+/// source_columns` (the `[&h.le_column, &h.sum_column, &h.count_column]` line)
+/// drops `sum` from the list asserted here.
+#[test]
+fn the_metrics_projection_holds_the_mapped_and_histogram_columns() {
+    let m = crate::load::parse_metrics_mapping(
+        r#"
+[metrics]
+name_column = "metric"
+value_column = "bucket_count"
+ts_column = "ts"
+ts_unit = "nanos"
+
+[[metrics.label]]
+name = "job"
+column = "svc"
+
+[metrics.histogram]
+le_column = "le"
+sum_column = "sum"
+count_column = "count"
+"#,
+    )
+    .expect("metrics mapping");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pq = int_columns_file(
+        dir.path(),
+        &[
+            "pad0",
+            "metric",
+            "ts",
+            "pad1",
+            "le",
+            "bucket_count",
+            "pad2",
+            "sum",
+            "count",
+            "svc",
+            "pad3",
+        ],
+    );
+    assert_eq!(
+        projected_names(&pq, &m.source_columns()),
+        ["metric", "ts", "le", "bucket_count", "sum", "count", "svc"]
+    );
+}

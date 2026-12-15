@@ -762,13 +762,20 @@ exits. A run that returns success therefore has no buffered data that is
 not flushed.
 
 The loader decodes only the Parquet columns its `--mapping` names, on logs,
-metrics and spans alike, so a wide file's unmapped columns cost no decode
-and do not change what is written. A logs mapping's `attrs_map_column` is
-not decoded, since only export writes it; a spans mapping's is. A map column
-that a `map_key` entry reads is decoded whole. When a mapped column is
-missing from the file, the loader decodes every column and the load fails
-with `mapped column "<name>" is not present in the Parquet file`. The
-summary prints the file's root column count and the count it decoded:
+metrics and spans alike, so a wide file's unmapped columns cost no decode.
+For a readable file this does not change what is written. It does change one
+case: an unmapped column whose pages are corrupt or fail to decode used to
+fail the load with a read error, and now the load succeeds, because that
+column is never read. A failure at the schema level still fails early, since
+the whole schema is converted when the footer is read. A logs mapping's
+`attrs_map_column` is not decoded, since only export writes it; a spans
+mapping's is. A map column that a `map_key` entry reads is decoded whole.
+When a mapped column is missing from a file that has rows, the loader decodes
+every column and the load fails with `mapped column "<name>" is not present in
+the Parquet file`. A file with no row groups yields no batch, so the load
+succeeds and decodes no column. The summary prints the file's root
+column count and the count it decoded, `none (no row groups)` when the file
+has no row groups:
 
 ```text
   input_columns_total : <N>

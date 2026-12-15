@@ -276,23 +276,39 @@ pub fn reader_schema_for_path(path: &Path) -> Result<Option<SchemaRef>, LoadErro
 }
 
 /// The root field index of each of `columns` in the file's Arrow schema, or
-/// `None` when any of them is absent. `None` makes the reader decode every
-/// column, so the missing name is reported by the batch-schema lookup that
-/// resolves the mapping, with its usual error.
+/// `None` when any of them is absent or does not index a Parquet root field.
+/// `None` makes the reader decode every column, so a missing name is reported
+/// by the batch-schema lookup that resolves the mapping, with its usual error.
 pub(super) fn projection_roots(
     metadata: &ArrowReaderMetadata,
     columns: &[String],
 ) -> Option<Vec<usize>> {
     let schema = metadata.schema();
-    columns
+    let roots: Option<Vec<usize>> = columns
         .iter()
         .map(|name| schema.index_of(name).ok())
-        .collect()
+        .collect();
+    let parquet_roots = metadata
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields()
+        .len();
+    roots.and_then(|roots| roots_within(roots, parquet_roots))
+}
+
+/// `roots` when every index names one of the file's `parquet_roots` Parquet
+/// root fields, else `None`: the projection mask indexes Parquet roots, and an
+/// index past the last one panics inside its constructor.
+fn roots_within(roots: Vec<usize>, parquet_roots: usize) -> Option<Vec<usize>> {
+    roots.iter().all(|&i| i < parquet_roots).then_some(roots)
 }
 
 /// How many root columns the input file holds and how many of them a load
-/// decodes for `columns` (issue #5199): the projected count, or every column
-/// when [`projection_roots`] gives `None`.
+/// decodes for `columns` (issue #5199): the projected count, every column
+/// when [`projection_roots`] gives `None`, and none for a file with no row
+/// groups, which yields no batch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InputColumns {
     pub total: u64,
@@ -302,7 +318,11 @@ pub struct InputColumns {
 impl InputColumns {
     pub(super) fn of(metadata: &ArrowReaderMetadata, columns: &[String]) -> InputColumns {
         let total = metadata.schema().fields().len();
-        let read = projection_roots(metadata, columns).map_or(total, |roots| roots.len());
+        let read = if metadata.metadata().num_row_groups() == 0 {
+            0
+        } else {
+            projection_roots(metadata, columns).map_or(total, |roots| roots.len())
+        };
         InputColumns {
             total: total as u64,
             read: read as u64,
