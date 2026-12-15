@@ -7404,7 +7404,8 @@ fn render_maintain_safety_family(
          A gauge taken from each pass's own outcomes, with no store request of its own. It \
          updates when a unit's pass returns, not when the maintenance cycle ends: a bucket a \
          pass compacted stays counted until that pass returns, and a unit the cycle in progress \
-         has not reached keeps the count its last pass reported. A unit \
+         has not reached keeps the count its pass in the previous cycle reported, so no unit's \
+         count is older than that. A unit \
          whose scan failed, or that this process stopped owning, keeps its last count until the \
          cycle ends and contributes nothing after. Per process: sum across maintain replicas \
          for the fleet.",

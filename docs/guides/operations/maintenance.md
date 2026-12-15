@@ -2351,7 +2351,9 @@ Limits:
   the oldest, the age goes on rising for it until then, which is at most the
   length of one unit's pass.
 - A unit the cycle in progress has not reached yet keeps the figures of its
-  last pass. A bucket is counted only after a pass evaluated it and left it
+  pass in the previous cycle, so no unit's count is older than that: at most
+  the previous cycle, the wait between the two and the part of this cycle
+  that has run. A bucket is counted only after a pass evaluated it and left it
   waiting, so an hour that became plannable since its unit's last pass is
   not in the count, and does not set the age, until that unit's next pass
   returns. The age then starts from the bucket's plannable instant, not from
