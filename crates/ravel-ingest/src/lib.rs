@@ -110,8 +110,8 @@ pub use span_router::{SpanIngestRouter, SpanSubmitted, SpanWriteReceipt, shard_f
 pub use span_shard::est_spans_object_bytes;
 #[cfg(feature = "stage-timing")]
 pub use stage_timing::{
-    LogStage, LogStageSnapshot, LogStageTimings, MetricStage, MetricStageSnapshot,
-    MetricStageTimings, StageTotals,
+    LogCpuSnapshot, LogCpuStage, LogStage, LogStageSnapshot, LogStageTimings, MetricStage,
+    MetricStageSnapshot, MetricStageTimings, StageTotals,
 };
 pub use value::{IngestExemplar, IngestPoint, IngestValue, est_points_object_bytes};
 #[cfg(feature = "flush-input-bytes")]

@@ -7,9 +7,13 @@
 //! One bounded exception (ADR-0104 decision 1): the `stage-timing` cargo
 //! feature, off by default, compiles in a profiling seam (`crate::stage_timing`)
 //! that reads `Instant::now()` at stage boundaries to measure per-stage
-//! durations. It is sound only because it never ships (off by default, so every
+//! durations, and, on the logs pipeline, the calling thread's CPU clock
+//! (`ClockId::ThreadCPUTime`) around each poll of the shard actor and flush
+//! task and inside the flush (ADR-0104, thread-CPU stages amendment). It is
+//! sound only because it never ships (off by default, so every
 //! production and default-gate build is exactly as today), uses monotonic
-//! `Instant` rather than this wall-clock, and its accumulated timings feed no
+//! `Instant` and the thread CPU clock rather than this wall-clock, and its
+//! accumulated timings feed no
 //! decision -- no control flow, flush trigger, flush identity, or backpressure
 //! choice reads a stage timing, only the bench reporter does. Extending the
 //! seam must preserve that no-decision-reads-a-timing property, or the
