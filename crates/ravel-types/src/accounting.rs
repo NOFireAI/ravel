@@ -557,8 +557,10 @@ pub struct QueryAccountingSnapshot {
     ///
     /// A lower bound otherwise: a GET charged at a site that installs no
     /// tally, a read dropped before it returned, a backend whose requests the
-    /// tally does not see, and a worker's slice (the wire message does not
-    /// carry the field) each add nothing here.
+    /// tally does not see, and a slice run by a worker built before wire field
+    /// 17 (its summary omits the field, which decodes as 0) each add nothing
+    /// here. SQL slices over Flight return rows and no accounting, so those
+    /// workers' extra requests are not counted either.
     pub s3_get_extra_requests: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
