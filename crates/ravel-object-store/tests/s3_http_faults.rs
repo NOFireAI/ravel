@@ -5430,3 +5430,81 @@ async fn each_operations_tally_equals_the_growth_of_its_attempts() {
         "every request tallied, and no other"
     );
 }
+
+/// A call that runs a second operation inside it tallies the requests of both:
+/// a `CreateIfAbsent` put answered 409 settles it with a HEAD, which runs under
+/// its own `Head` scope. The put's tally is 2 while `Put` attempts grow by 1
+/// and `Head` attempts by 1, so the tally is the attempts the call added summed
+/// over every operation, not the growth of its own operation's attempts.
+#[tokio::test]
+async fn a_put_settling_a_409_with_a_head_tallies_both_requests() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+    let attempts = |op: StoreOp| metrics.snapshot().op(op).attempts;
+    fake.script(Op::Put, [Fault::ConditionalConflict]);
+
+    let tally = RequestTally::new();
+    let outcome = tally
+        .scope(store.put(
+            "tally/conflict",
+            Bytes::from_static(b"value"),
+            PutOptions::create_if_absent(),
+        ))
+        .await;
+
+    assert!(
+        matches!(outcome, Err(StoreError::Transient(_))),
+        "an absent-key 409 settles as Transient, got {outcome:?}"
+    );
+    assert_eq!(tally.requests(), 2, "the 409 PUT and the HEAD");
+    assert_eq!(attempts(StoreOp::Put), 1);
+    assert_eq!(attempts(StoreOp::Head), 1);
+    assert_eq!(fake.count(Op::Put), 1);
+    assert_eq!(fake.count(Op::Head), 1);
+    assert_eq!(fake.total_requests(), 2);
+}
+
+/// `put_multipart` and its upload's part and complete requests run under no
+/// operation scope, so the connector records none of them as an attempt and
+/// none reaches the tally, although the endpoint serves every one.
+#[tokio::test]
+async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+    let first = Bytes::from(patterned(ravel_object_store::MULTIPART_MIN_PART_SIZE));
+    let last = Bytes::from_static(b"the last part");
+
+    let tally = RequestTally::new();
+    tally
+        .scope(async {
+            let mut upload = store
+                .put_multipart("tally/multipart")
+                .await
+                .expect("create the upload");
+            upload
+                .put_part(first.clone(), None)
+                .await
+                .expect("first part");
+            upload
+                .put_part(last.clone(), None)
+                .await
+                .expect("last part");
+            upload.complete().await.expect("complete");
+        })
+        .await;
+
+    assert_eq!(tally.requests(), 0);
+    assert_eq!(fake.count(Op::CreateMultipart), 1);
+    assert_eq!(fake.count(Op::UploadPart), 2);
+    assert_eq!(fake.count(Op::CompleteMultipart), 1);
+    assert_eq!(fake.total_requests(), 4);
+    for op in StoreOp::ALL {
+        assert_eq!(metrics.snapshot().op(op).attempts, 0, "{op:?}");
+    }
+    let mut expected = first.to_vec();
+    expected.extend_from_slice(&last);
+    assert_eq!(
+        fake.object("tally/multipart").as_deref(),
+        Some(&expected[..])
+    );
+}

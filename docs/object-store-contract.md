@@ -2413,7 +2413,8 @@ dropped part-way and reads the requests issued up to then. No trait method and
 no field of `GetOutcome` carries the count. No caller in the workspace
 installs a tally yet.
 
-What it counts: the HTTP requests issued while the call ran.
+What it counts: the HTTP requests issued under an operation while the call
+ran (which requests run under none is listed below).
 
 - Each request of a split whole-object read. On `S3Store` a `GetRange::Full`
   read of an object above `S3HttpConfig::max_request_body_bytes` tallies
@@ -2429,15 +2430,23 @@ What it counts: the HTTP requests issued while the call ran.
 These are the requests the adapter's HTTP connector records as `attempts`: it
 adds to the tally where it records the attempt. So for one call on a
 `StoreMetrics` handle nothing else is using, the tally equals the growth of
-that operation's `attempts`. Unlike that growth it stays per call under
-concurrency: two reads that overlap on one store each tally their own
+`attempts` summed over every operation. That sum can reach past the call's own
+operation: an `S3Store` `CreateIfAbsent` put answered 409 settles it with a
+HEAD under its own `Head` operation, so the put tallies 2 while `put` and
+`head` attempts each grow by 1. Unlike that growth the tally stays per call
+under concurrency: two reads that overlap on one store each tally their own
 requests.
 
 Which backends fill it: `S3Store`, `GcsStore` and `AzureStore`, which install
 that connector. A request the connector does not record as an attempt adds
 nothing: one to a host other than the store's (a GCS credential request), or
 one issued outside any operation (`AzureStore`'s Get Account Information
-request at construction). A backend with no connector leaves the tally at 0:
+request at construction, and the requests of an upload opened with
+`put_multipart`: the create, each part and the complete). For `S3Store` a
+test pins the create, part and complete requests at 0; its `abort`, and the
+`put_multipart` of `GcsStore` and `AzureStore`, run under no operation either,
+read from the code (`s3.rs`, `gcs.rs` and `azure.rs`, `put_multipart` and
+`abort`). A backend with no connector leaves the tally at 0:
 `MemoryStore`, which issues no HTTP request, and the GCS and Azure profiles of
 `ExternalStore`, whose clients are built without it. For those two profiles a
 0 means not counted: the read did issue requests.
