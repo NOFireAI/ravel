@@ -469,7 +469,7 @@ is priced by the resolved policy as it is today, an explicit
 `--logs-request-cost-bytes` included. That flag sets the gap and, with no
 cost-based break-even, the size crossover at five request costs
 (config.rs:664-690, 695-703; log_fetcher.rs:6858-6885), and through
-`plan_whole_object_bound()` (log_fetcher.rs:2008-2011) which objects are
+`plan_whole_object_bound()` (log_fetcher.rs:2013-2016) which objects are
 planned. Under `request-minimal`, or an explicit cost that saturates
 routing, `block_range_threshold` is `u64::MAX` (config.rs:686-694), no
 object is planned, the second condition above fails, and the statement
@@ -490,18 +490,18 @@ per-partition bound exists and none is added.
 
 1. The catalog resolve.
 2. The plan pass, complete, for every relevant object above the plan
-   bound. Every partition waits for it (plan.rs:781-790). A statement on
+   bound. Every partition waits for it (plan.rs:788-790). A statement on
    the route takes one of these branches per object:
-   - *directory-only* (`plan_segment_fast`, log_fetcher.rs:2685-2702): no
+   - *directory-only* (`plan_segment_fast`, log_fetcher.rs:2686-2702): no
      block predicate and a window that contains the object. This is the
      branch of a statement moved off the fast path with no predicate or
      with only a body regex, whose `BodyMatch` arm is stripped from the
      plan's query (`plan_pass_query`, plan.rs:105-122);
-   - *skip-decidable* (log_fetcher.rs:2730-2734): numeric prune arms, or
+   - *skip-decidable* (log_fetcher.rs:2728-2732): numeric prune arms, or
      a content list of `Contains` arms only. A moved statement with a
      body `LIKE` takes it;
-   - *keyed tail* (`plan_segment_keyed`, log_fetcher.rs:3003-3020, 3078-
-     3101): `has_word`, numeric, attribute-equality, stream-attribute or
+   - *keyed tail* (`plan_segment_keyed`, log_fetcher.rs:3003-3019, 3083-
+     3099): `has_word`, numeric, attribute-equality, stream-attribute or
      KEY_IDX arms. Q68 to Q73 and Q75 take it today.
 
    None of the three reads a BLOCKS byte beyond what a suffix probe
@@ -515,12 +515,12 @@ per-partition bound exists and none is added.
      this case on the route: decision 1 leaves such an object unplanned
      at every count, so it is read only if its span survives the bound.
    - *An object whose catalog span is inverted* (the guards at
-     log_fetcher.rs:2685-2690, 2730-2733 and 3095-3100). The code calls
+     log_fetcher.rs:2687-2688, 2728-2729 and 3093-3099). The code calls
      it structurally unreachable. Stage A leaves it: the object is
      planned whole and its units carry pairs from its real block bounds.
    - *A plan query with a content arm no tail section decides*: an
      equality on `body`, or a `Contains` beside another kind of arm
-     (`plan_from_tail_sections`, log_fetcher.rs:476-501;
+     (`plan_from_tail_sections`, log_fetcher.rs:476-507;
      `plan_contains_only_decidable`, log_fetcher.rs:394-410). Such a
      statement is on the planned route today and reads every object
      above the bound whole in its plan. Stage A changes none of its plan
@@ -530,7 +530,7 @@ per-partition bound exists and none is added.
 
    A statement stage A moves off the fast path reaches none of the
    three: its window contains every relevant object with an ordered span
-   (mod.rs:3270-3276), its content arms are `Contains` and `BodyMatch`
+   (mod.rs:3271-3276), its content arms are `Contains` and `BodyMatch`
    only (mod.rs:1694-1708), and no object at or under the bound is
    planned. So a moved statement's plan reads no BLOCKS byte.
 4. The first units. Each of `P` partitions takes one before any row has
@@ -555,7 +555,193 @@ bound then excludes all of its blocks they are skipped before decode, as
 today, and the unit was fetched for nothing. Decision 6 counts those
 units and the band table allows `2 x P` of them.
 
-PENDING: decision-3
+### 3. Exactness
+
+The answer is the answer the same statement gives with the route off, for
+every `k`, offset, direction and partition count, in the sense SQL fixes
+it: see "Ties at the cut" below.
+
+**Invariant.** A unit is left unfetched only when `TsBound::excludes(min,
+max)` holds for a bound read from the confirmed TopK filter, where `min`
+and `max` are that unit's pair as decision 1's table defines it. Each
+clause is upheld by code that exists today:
+
+- **A pair covers every row its unit can deliver.** A block's stored
+  bounds cover every row of the block, a late-arriving row included
+  (pruning soundness, docs/log-segment-format.md:1875-1881), a planned
+  unit delivers rows only from the blocks it owns, and its pair is the
+  union of their bounds. A segment's catalog span covers every row of
+  the segment (threshold.rs:349-351); the window prune already depends
+  on that (`ts_range_relevant`, log_fetcher.rs:2037-2048).
+- **The comparison is strict, and an inverted or missing pair proves
+  nothing** (threshold.rs:82-88; decision 1). A unit whose pair equals
+  the threshold is fetched, so a row that ties on `ts` and wins on a
+  later key is seen. `DESC` reads the pair's maximum against a floor,
+  `ASC` its minimum against a ceiling.
+- **The bound is never tighter than the filter** (`ts_ceiling`,
+  `ts_floor`, threshold.rs:156-225): a shape they do not recognise bounds
+  nothing.
+- **The filter is a TopK's, in the direction read** (`ConfirmTopKThreshold`
+  and `confirmed_direction`, threshold.rs:246-324). `ASC NULLS FIRST` is
+  not confirmed and `DESC NULLS FIRST` only over a non-nullable `ts`.
+- **An exclusion is final, and that needs only a valid bound, not a
+  monotone filter.** A bound is valid when the heap already holds `k`
+  rows that beat every row the bound excludes. A heap's worst row only
+  improves, so a row some valid bound excluded is in no later heap and
+  not in the answer, whatever the filter publishes afterwards. The
+  comment at threshold.rs:9-11 says the filter is `lit(true)` until the
+  heap is full and only tightens after; stage A needs the first half and
+  validity, which the post-fetch skip needs today. Neither is pinned by a
+  test against DataFusion's own sort ("What the review could not
+  determine", item 1); T1 adds that test.
+
+What follows from it:
+
+- **Order and unit size carry no correctness.** Stage A has no rule that
+  reads the queue's order: no close, no stop, no "everything behind the
+  head". A unit that is not excluded at its own take is fetched and its
+  blocks pass the unchanged per-block test before decode.
+- **Every block is decoded at most once.** A unit has one owner, the
+  partition that took it from the queue (plan.rs:1365-1367), and stage A
+  changes neither the units nor the take. A skipped unit is dropped, not
+  returned to the queue.
+- **Fewer than `k` matching rows.** The filter never leaves `lit(true)`,
+  `topk_bound` is `None`, nothing is excluded, and every unit is fetched
+  as today.
+- **`LIMIT k OFFSET m`.** The sort keeps `k + m` rows and the filter
+  bounds nothing until it holds them. No rule here reads `k`.
+- **A window that covers part of a segment.** The plan's survivors are
+  the blocks the window and the block predicates admit
+  (log_fetcher.rs:9289); the reader still tests each row against the
+  window.
+- **A late-materialized statement.** Its phase-1 scan carries the TopK's
+  filter (crates/ravel-sql/src/late_materialization.rs:406-410) and takes
+  the same units through the same test. A phase-1 scan addresses a block
+  by its position in the survivor list (scan.rs:1186-1220), which the
+  plan defines and a skipped unit does not shift.
+- **The moved statements.** A statement that leaves the fast path runs
+  the planned route its shape already runs when the fast path refuses it
+  for another reason, such as fewer segments than partitions
+  (mod.rs:3277-3279): the plan query drops the `BodyMatch` arm
+  (plan.rs:105-122) and the reader still evaluates it per row.
+- **An object at or under the plan bound** is opened by
+  `open_segment_whole` (scan.rs:279-299), the open it gets today when
+  such objects fill the partitions.
+- **Erasure.** A pending erasure removes rows after decode and never adds
+  one, so it cannot make an excluded unit needed.
+
+**Ties at the cut.** When several matching rows tie on `ts` at the `k`-th
+position and the statement has no further sort key, SQL does not say
+which of them are returned, and two exact scans may return different
+ones. The existing differential test selects `ts` alone for that reason
+(threshold.rs:1150-1153). So "the same rows" is false there, and every
+comparison this ADR asks for is tie-aware: the two answers hold the same
+multiset of `ts` values, and they hold the same row for every `ts` value
+that is unique among the statement's matching rows. With a second sort
+key that makes the order total, the rows are equal outright.
+
+### 4. What does not change
+
+- A scan with no TopK, and a `LIMIT` with no `ORDER BY`: there is no
+  dynamic filter, only the limit hint
+  (crates/ravel-sql/src/logs_scan/limit_hint.rs:10-30). The 7-GET shape
+  stays as measured.
+- A TopK whose leading key is not the bare `ts` column: no threshold is
+  kept (threshold.rs:97-103).
+- A sort the confirmation drops (`ASC NULLS FIRST`, or a filter from a
+  join or an aggregate): unconfirmed, so no skip, snapshot order, prefetch
+  as without it (threshold.rs:29-34).
+- A scan with no read cache wired: the segment-granular route and the
+  fast path, as today.
+- The `request-minimal` policy, and an explicit request cost that
+  saturates routing: every read stays one whole-object GET and a
+  fast-path statement keeps the fast path.
+- A fast-path statement on a tenant whose catalog spans separate its
+  objects (`D <= P`), or with no object above the plan bound.
+- The units, their order and their owners; the plan bound; the plan
+  reads of every statement that is planned today; the subset open, the
+  three crossovers and the policy's gap.
+- The post-fetch skip (`skip_excluded_blocks`), ADR-0774's two phases,
+  the L0 chunk-run cap (`chunk_run_cap`, log_fetcher.rs:10840-10845), the
+  etag pin and per-page checksums.
+- `--cache-admit tail` admission (ADR-5087 decision 1).
+- Every persistent format. SKIP_IDX already carries the bounds.
+
+### 5. Earlier decisions this changes
+
+Stage A changes four, and each change is small.
+
+- **ADR-2677**: the partition-count text of decision 2 (on the threshold
+  route an object at or under the plan bound is unplanned at every
+  count), and Plan task T7, which the code cites as "decision 6" (this
+  ADR specifies the skip from here on).
+- **ADR-0102**: the #3080 text (a take tests the unit's own pair) and the
+  #693 part 3 text (the fast path's new refusal).
+- **ADR-5087**: decision 4 (which bytes of a statement that skipped units
+  the leak check compares).
+- **ADR-4991**: the LIMIT leak-check text gets a pointer to that. No band
+  it sets is widened.
+
+"Changes to other ADRs" below gives each text and the task that applies
+it. Stage A changes nothing in ADR-5009, ADR-2414, ADR-0904, ADR-0996 or
+ADR-0774. Stage B would change the first four; the stage B section says
+how.
+
+### 6. Cost reporting
+
+- **Phase.** No read is added and no read changes phase. A plan read is
+  charged to `plan` (`plan_fetcher`, scan.rs:35-39), a unit's read to
+  `scan` (`QueryPhase::Scan`,
+  crates/ravel-query/src/phase_accounting.rs:61-80) as
+  `ExtentClass::Data` (log_fetcher.rs:9835).
+- **The existing counter that shows the threshold applied before a
+  fetch** is `segmentsSkippedByThreshold`: units never opened, of every
+  kind (mod.rs:1933-1941, crates/ravel-sql/src/stats_json.rs:299). On the
+  measured run the work shows in the other counter,
+  `blocksSkippedByThreshold` (after the fetch, 2,851 to 57,153 per
+  statement). After stage A the first rises and the second falls to the
+  blocks of fetched units that the bound excluded before their decode.
+- **New counters**, under `stats.pruning`:
+  - `blocksSkippedBeforeFetch`: the owned blocks of planned units
+    skipped at the take;
+  - `thresholdUnitsFetched`: planned units opened under a confirmed
+    TopK;
+  - `thresholdUnitsDecoded`: of those, the units with at least one block
+    decoded. The difference is the units fetched for nothing;
+  - `unplannedSegmentsOpened`: the existing scan metric (mod.rs:1942-
+    1945), which the stats do not carry today.
+- **New byte figures**, on the `scan` entry, each inside that entry's
+  `s3GetWireBytes` and `s3GetRequests`: `thresholdUnitWireBytes` with
+  `thresholdUnitGetRequests`, and `unplannedWireBytes` with
+  `unplannedGetRequests`. Each counts wire bytes as transferred by the
+  GETs the named kind of open issued, bridged holes included, cache-served
+  bytes excluded, retries counted as today. Without the split a statement's
+  scan bytes cannot be told apart from the whole objects stage A leaves
+  alone.
+- **The route decision is visible.** A scan metric beside the four
+  existing rejection names (mod.rs:1744-1755),
+  `fast_path_rejected_topk_threshold`, and the overlap depth `D` on the
+  scan's explain line whenever the scan has a confirmed TopK and a read
+  cache, so a statement that kept the fast path says why.
+- **Plan-shape rule**, for a scan whose explain line shows
+  `topk_threshold=ts DESC` or `ASC` and a read cache. Each budget is
+  stated against what the statement itself reports:
+  - `thresholdUnitsFetched - thresholdUnitsDecoded <= 2 x P`: at most
+    two units per partition were fetched and then wholly excluded;
+  - under `DESC`, `thresholdUnitGetRequests <= 2 x
+    thresholdUnitsFetched`: a row-group unit is one fenced run, plus one
+    spare for a tail section its carry did not hold. An `ASC` run of
+    several groups is outside this budget and is listed;
+  - `thresholdUnitWireBytes <= thresholdUnitsFetched x` the largest row
+    group of the tenant, which T5 reads from the footprint: a unit never
+    reads past its own groups;
+  - the plan entry's `wholeObjectWireBytes` is 0. A statement that fails
+    this took the whole-object fallback of decision 2 and is listed by
+    name, with its `plan_full_reads`.
+
+  A statement missing any key the rule reads fails it.
+
+PENDING: stage-b
 
 ## Rejected alternatives
 
