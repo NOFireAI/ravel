@@ -33,8 +33,15 @@ tail_cache_ratio = 0.05
 # share, which the leak check leaves out and hot_tail_section_ratio_keyindex
 # sums (issue #5132). A line with no tail_bytes_key, probe_tail_bytes_key or
 # keyindex_bytes_key counts 0 bytes for it.
+#
+# gets_key counts store GET calls. http_gets_key is the same calls plus the
+# HTTP requests the server counted beyond one per call (ADR-5171 decision 5).
+# A line from a server that does not report it carries no such key, and judge
+# then prints cold_s3_http_gets_common as missing: no default stands in for
+# it. No band is set for that figure here.
 query_key = "tag"
 gets_key = "s3GetRequests"
+http_gets_key = "s3GetHttpRequests"
 bytes_key = "s3GetWireBytes"
 resolve_bytes_key = "resolveS3GetWireBytes"
 tail_bytes_key = "planTailSectionWireBytes"
