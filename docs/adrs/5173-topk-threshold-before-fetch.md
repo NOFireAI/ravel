@@ -159,9 +159,13 @@ before any predicate, and count every stream.
   (crates/ravel-object-store/src/s3.rs:2505-2530, 795-819; issue #5171).
   The 227 are a mix of the two: `ravel_store_get_unverified_total` reads
   149 for the try, the whole-object reads the adapter split, and the
-  rest were reads of one request each.
-  Derived: it opened 227 of the 395 objects, so the segment-span skip
-  already keeps 168 objects closed on this tenant.
+  other 78 were one request each: a whole object at or under the split
+  bound, or one caller-sized run of an object above the 64 MiB fetch-run
+  bound (crates/ravel-query/src/config.rs:401), which is read as more
+  than one run. `segmentsSkippedByThreshold` reads 190 for the try, so
+  the scan opened 205 of the 395 objects and the segment-span skip
+  already keeps 190 closed on this tenant (issue #5173, comment
+  7720947206).
 - Q69, Q70, Q71 and Q75 are `has_word` statements on the planned route:
   288 plan GETs and 0.37 GB, then 1.8 to 4.8 GB in the scan phase to
   decode 97 to 304 blocks.
@@ -456,7 +460,7 @@ read. The planned route pays one probe per planned object in the window
 before its first row. On a tenant of `N` time-disjoint objects that is
 `N` probes against at most `2 x P` opens, and it is worst where `N` is
 largest. With `D > P` the span skip cannot do the separating (on the
-measured tenant Q74 opened 227 objects) and the per-unit pairs can.
+measured tenant Q74 opened 205 objects) and the per-unit pairs can.
 
 **Predicted GETs on a tenant with time-disjoint objects** (`D` = 1), for
 a statement the fast path takes, at `P` = 32 and any `N` of at least 32:
@@ -970,8 +974,8 @@ arithmetic.
   out to dominate.
 - **Requests fall for seven statements and may rise for one.** A planned
   statement issues a subset of today's reads. Q74 leaves the fast path:
-  it gains a plan pass of 288 to 576 GETs and trades 227 whole-object
-  reads for row-group units, at most 1,908 HTTP GETs against 772 today.
+  it gains a plan pass of 288 to 576 GETs and trades the 227 scan reads
+  of 205 objects for row-group units, at most 1,908 HTTP GETs against 772 today.
 - **A fast-path TopK statement pays a plan pass where the spans overlap
   more than `P` deep and some object is above the plan bound.** That is
   one suffix probe of 128 to 256 KiB per planned object
@@ -1020,10 +1024,20 @@ predicted, for stage A only, by this arithmetic.
   decoded from are at most the blocks decoded today. Added to that are
   the units fetched and then wholly excluded, allowed at `2 x P` = 64.
   Upper = blocks decoded today + 64. No lower band is given: the only
-  one the inputs support is 1, which cannot fail.
+  one the inputs support is 1, which cannot fail. This derivation holds
+  for the seven statements that are planned today. It does not hold for
+  Q74, which has no planned units today: it opens whole segments in
+  visit order, so its 441 decoded blocks were measured under another
+  order and another timing of the bound than the row-group order stage
+  A puts it on. Q74's units and unit-wire figures in the tables are
+  therefore an assumption and not a band. T6 reports them and does not
+  fail a run on them; the figures that can fail for Q74 are its wire
+  less unplanned, its HTTP GETs and its rows.
 - **Unit wire** (`thresholdUnitWireBytes`). Upper = units upper x 3.387
-  MB, the tenant's mean whole row group: a unit's one run is columns 0
-  to 5 of its group and never more than the group. For Q68, Q72 and Q73
+  MB, the tenant's mean whole row group: under `DESC`, which all eight
+  statements are, a unit's one run is columns 0 to 5 of its group and
+  stays inside the group unless the coverage crossover of decision 6
+  applies. For Q68, Q72 and Q73
   a unit holds only the key's blocks and reads less than that, by an
   amount the inputs do not give, so their figure is also capped at
   today's whole wire.
@@ -1076,7 +1090,7 @@ second cold try is the baseline):
 | Q71 | 2.13, 1,110, 97, 1.61 s | at most 97 + 64 = 161 | at most 161 x 3.387 = 0.55 GB | at most 0.37 + 0.55 + 0.01 = 0.93 GB | 0.37 to 2.13 (0.93 + 2.02 = 2.95, capped at today's) | 289 to 1 + 288 + 322 + 321 = 932 | at most 1.84 s | -178 GETs = -0.00007 USD, 0 GB | today: comment 7718192079; bands predicted |
 | Q72 | 0.91, 222, 96, 0.71 s | at most 96 + 64 = 160 | at most 160 x 3.387 = 0.54 GB | at most 0.91 GB | at most 0.91 | at most 222 | at most 0.94 s | 0 USD, 0 GB | today: comment 7718192079; bands predicted |
 | Q73 | 0.56, 267, 88, 0.80 s | at most 88 + 64 = 152 | at most 152 x 3.387 = 0.51 GB | at most 0.56 GB | at most 0.56 | at most 267 | at most 1.03 s | 0 USD, 0 GB | today: comment 7718192079; bands predicted |
-| Q74 | 7.26, 772, 441, 5.08 s | at most 441 + 64 = 505 | at most 505 x 3.387 = 1.71 GB | at most 0.09 + 1.71 + 0.01 = 1.81 GB | 0.04 to 1.81 + 2.02 = 3.83 | 289 to 1 + 576 + 1,010 + 321 = 1,908 | at most 3.03 + 1.26 = 4.29 s | +1,136 GETs = +0.00045 USD, 3.43 GB | today: comment 7718192079; bands predicted |
+| Q74 | 7.26, 772, 441, 5.08 s | assumed, not a band: 441 + 64 = 505 | assumed, not a band: 505 x 3.387 = 1.71 GB | at most 0.09 + 1.71 + 0.01 = 1.81 GB | 0.04 to 1.81 + 2.02 = 3.83 | 289 to 1 + 576 + 1,010 + 321 = 1,908 | at most 3.03 + 1.26 = 4.29 s | +1,136 GETs = +0.00045 USD, 3.43 GB | today: comment 7718192079; bands predicted |
 | Q75 | 3.36, 1,703, 131, 2.56 s | at most 131 + 64 = 195 | at most 195 x 3.387 = 0.66 GB | at most 0.37 + 0.66 + 0.01 = 1.04 GB | 0.37 to 1.04 + 2.02 = 3.06 | 289 to 1 + 288 + 390 + 321 = 1,000 | at most 2.79 s | -703 GETs = -0.00028 USD, 0.30 GB | today: comment 7718192079; bands predicted |
 | all eight | 24.01, 7,986, 1,778, 17.89 s | at most 2,290 | at most 7.00 GB | at most 9.04 GB | at most 18.32 | at most 6,901 | at most 18.71 s | -1,085 GETs = -0.00043 USD of today's 0.0032 USD, 5.69 GB | today: comment 7718192079, summed; bands predicted, summed |
 
@@ -1118,7 +1132,7 @@ ones.
 | Q71 | at most 161 | at most 0.03 + 0.55 + 0.01 = 0.59 GB | at most 2.13 (0.59 + 2.02 = 2.61, capped at today's cold wire) | at most 1 + 56 + 322 + 321 = 700 | at most 0.48 + 0.666 x 2.13 = 1.90 s | predicted from comment 7718192079 |
 | Q72 | at most 160 | at most 0.91 GB | at most 0.91 | at most 222 | at most 0.48 + 0.666 x 0.91 = 1.09 s | predicted from comment 7718192079 |
 | Q73 | at most 152 | at most 0.56 GB | at most 0.56 | at most 267 | at most 0.48 + 0.666 x 0.56 = 0.85 s | predicted from comment 7718192079 |
-| Q74 | at most 505 | at most 0.02 + 1.71 + 0.01 = 1.74 GB | at most 1.74 + 2.02 = 3.76 | at most 1 + 56 + 1,010 + 321 = 1,388 | at most 0.48 + 0.666 x 3.76 = 2.98 s | predicted from comment 7718192079 |
+| Q74 | assumed, not a band: 505 | at most 0.02 + 1.71 + 0.01 = 1.74 GB | at most 1.74 + 2.02 = 3.76 | at most 1 + 56 + 1,010 + 321 = 1,388 | at most 0.48 + 0.666 x 3.76 = 2.98 s | predicted from comment 7718192079 |
 | Q75 | at most 195 | at most 0.03 + 0.66 + 0.01 = 0.70 GB | at most 0.70 + 2.02 = 2.72 | at most 1 + 56 + 390 + 321 = 768 | at most 0.48 + 0.666 x 2.72 = 2.29 s | predicted from comment 7718192079 |
 | all eight | at most 2,290 | at most 7.61 GB | at most 17.23 | at most 5,453 | at most 15.31 s | predicted from comment 7718192079, summed |
 
@@ -1135,7 +1149,7 @@ exactly once:
 | plan entry `wholeObjectWireBytes` | 0 to 0 | predicted: none of the eight takes the whole-object fallback, decision 2 |
 | `unplannedSegmentsOpened` | 0 to 107 | predicted: the objects at or under the plan bound, comment 7718192079 |
 | `fast_path_rejected_topk_threshold` | above 0 for Q74, 0 for the other seven | predicted: Q74 is the one statement on the fast path in comment 7718192079; the seven are refused earlier, at mod.rs:3262-3264 |
-| overlap depth `D` on Q74's explain line | above 32 | predicted: Q74's fast path opened 227 objects in comment 7718192079, which a depth of 32 or less would have held near 64; T6 computes `D` from the catalog first |
+| overlap depth `D` on Q74's explain line | above 32 | predicted: Q74's fast path opened 205 objects (issue #5173, comment 7720947206), which a depth of 32 or less would have held near 64; T6 computes `D` from the catalog first |
 | rows returned | 100 to 100, and tie-aware equal to the baseline's rows | predicted: every statement is `LIMIT 100`; T6 compares the rows as decision 3 defines, against rows captured from the baseline binary |
 
 What the tables predict and what they do not:
@@ -1244,7 +1258,9 @@ about". Pointer phrase: "threshold-scan text". Applied by T5.
 > therefore differ between tries with no cache involved; for Q73 (`n` =
 > 88, `P` = 32) two honest tries can stand at 88 / 152 = 0.58, under the
 > check's 0.9. When a statement's stats line reports
-> `blocksSkippedBeforeFetch` above 0 on either try being compared,
+> `segmentsSkippedByThreshold` or `blocksSkippedBeforeFetch` above 0 on
+> either try being compared, so that a skipped unit of any kind counts,
+> an unplanned whole object included,
 > `judge` leaves the scan entry's `s3GetWireBytes` out of both tries'
 > data bytes, and nothing else. The plan phase's whole-object and
 > bridged-gap bytes and the fetch phase's bytes stay in the comparison
