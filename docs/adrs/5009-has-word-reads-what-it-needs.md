@@ -333,10 +333,14 @@ string column. Decision 2's matcher, and its results, are unchanged.
 
 Consequences: no persistent format, no answer and no `ScanStats` field
 changes. The ravel-sql `has_word` UDF and the overflow (`attrs_raw`) arm keep
-calling the matcher on every value. On x86_64 (16 vCPU) on 2026-12-15, the
-`word_kernel` bench (crates/ravel-logseg/benches/word_kernel.rs) timed a
-dense plain block of 8,192 rows at absent share 0.80 at 1,032 µs before and
-330 µs after for a one-token word (both figures from the one run that the
-message of the commit adding the pre-check, db92992, records; not
-re-measured for this text), and the 10 versus 12 crossover above is from
-its `word_kernel_density` group.
+calling the matcher on every value. Measured 2026-12-15 on a fleet executor
+(x86_64, 16 vCPU), release build, with
+`cargo bench -p ravel-logseg --bench word_kernel -- word_kernel/`: in the
+`word_kernel` group, the one-token case at absent share 0.80 on a plain page
+with a dense selection (8,192 rows) took 1,032.4 µs as `reference` (the
+same kernel with the pre-check off) and 329.6 µs as `kernel`, from one run
+of each, back to back. The 10 versus 12 crossover above is from the
+`word_kernel_density` group of the same bench. On the kept 1B searchbench
+tenant, against the parent commit, server CPU fell by 30 to 37 percent on
+Q01, Q05 and Q57 with identical answers (issue 5198, result comment of
+2026-12-15).
