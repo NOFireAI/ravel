@@ -18,7 +18,10 @@ repository's adapter (`benchmarks/searchbench/ravel/`) into the clone as
 | `judge` | Asserts the run's figures against `prereg.toml`. |
 | `prereg.toml` | The pre-registered bands per dataset. |
 | `teardown.sh RUN_ID [--yes]` | Empties the data bucket and terminates a leftover instance. |
-| `kit.test.sh` | The kit's cases, with a stub `aws`. No network. |
+| `lanes.sh` | Runs named statements cold in several GET-permit and SQL-partition cells against a kept tenant, then runs `lanes-judge`. Not part of the launch flow. |
+| `lanes-judge` | Asserts a lane session's figures against `lanes-prereg.toml` and prints the verdict. |
+| `lanes-prereg.toml` | The pre-registered cells, bands and per-statement baselines of a lane session (issue 5194). |
+| `kit.test.sh` | The kit's cases, with a stub `aws` and a stand-in adapter for `lanes.sh`. No network. |
 
 ## Prerequisites
 
@@ -145,3 +148,85 @@ record, `body-precheck.json`, the server stamps, the environment) stays under
 `s3://<bucket>/<prefix>/runs/<run-id>/`. No kit script deletes it, and the
 bucket needs no lifecycle rule that expires it: a report cites that prefix,
 and `fetch.sh` keeps a local copy under `runs/<run-id>/`.
+
+## Lane session on a kept tenant
+
+`lanes.sh` answers one question on a tenant a run already loaded: does raising
+the GET permits (`--store-get-concurrency`), the SQL partitions
+(`--sql-partition-count`) or both raise the rate the server receives bytes at
+(issue 5194). It restarts the server before every try, so every try is cold,
+and nothing in `launch.sh` or `box/run.sh` calls it.
+
+Operator steps, on the box:
+
+1. Restore `window.json` and `load.json` from the run prefix's `out/state/`
+   into a new state directory. Do not run `install` or `load`: the tenant is
+   already in the bucket, and a load would write a second one.
+2. Post the table in `lanes-prereg.toml` on the issue before the session.
+3. Export the adapter environment (the `RAVEL_SB_*` variables of
+   `ravel/README.md`, with `RAVEL_SB_STATE_DIR` set to the new directory) and
+   run `lanes.sh --adapter benchmarks/searchbench/ravel --out OUT`. Defaults:
+   cells `32/32 64/64 64/32 32/64` (GET permits, then SQL partitions),
+   statements `Q74 Q01 Q05`, 3 tries, the default-route interface, no base
+   flags. `LANES_PREREG` names another prereg file.
+4. Attach `OUT` to the issue.
+
+Each try stops and starts the server with `--mode query` and the cell's flags
+appended to `--base-extra-flags` (which must not carry `--mode`). Query mode
+runs no maintenance loop; `--mode all`, the adapter's default, runs the loop
+that compacts, sweeps and applies retention (`Mode` and the `--mode maintain`
+and `--mode all` flag docs in `services/ravel-server/src/config.rs`). `lanes.sh`
+reads the `extra=` field of the start's line in `stamps.log` (`ravel/start`
+writes it) and exits 69, before any query of the try, when it does not show
+`--mode query`.
+It then requires that the start's `settings-N.txt` resolved the
+same two values, runs one statement and appends a line to `OUT/tries.jsonl`.
+The rounds rotate the cell order left by one per try round. `OUT` also holds
+`environment.json`, `stamps.log`, every `settings-N.txt`, `judge.txt` and, per
+try, `query-ORDER.out` and `query-ORDER.err`. The adapter's `query` verb does
+not expose the response body, so `lanes.sh` writes no `stats-ORDER.json`; the
+fields of `stats.jsonl` are all it records.
+
+The received-rate figure comes from `/proc/net/dev` sampled at 1 Hz while the
+statement runs: the peak is the largest bytes-per-second figure over
+sample intervals of at least half a second. A statement that ends within half
+a second has no peak and reports N/A. `bw_in_allowance_exceeded`
+comes from `ethtool -S` and is null, printed N/A, where the counter or
+`ethtool` is absent.
+
+Exit codes of `lanes.sh`: 0 or 1 is `lanes-judge`'s code; 64 is a usage error
+or a refusal before anything started (`--out` exists and is not empty, a tag
+is not in `queries.sql`, `window.json` is missing, a cell is not two positive
+integers); 69 is a session that cannot be trusted (a start record without
+`--mode query`, a start whose settings file does not show the cell's values, a
+call that added more than one `stats.jsonl` line or no line while it
+succeeded, a verb that failed). A query that failed and appended no
+`stats.jsonl` line is recorded `ok` false with null figures and the run
+continues, so the judge fails it. `lanes-judge` exits 0 with no FAIL line, 1
+with any, 64 on usage and 69 when a file it needs is unreadable. It FAILs a
+figure every try carries (`elapsed`, `hits`, `s3GetWireBytes`, `s3GetRequests`,
+`rx_bytes`, `cpu_busy_fraction`, `vm_hwm_kb`) that is missing or null; only the
+peak receive rate and the allowance delta print N/A. It also FAILs a baseline
+cell with zero wire bytes or zero elapsed time, and a prereg whose
+`baseline_cell`, `both_cell`, `permits_cell` or `partitions_cell` is not one of
+its `cells`.
+
+`LANES_PROC_ROOT` (default `/proc`) is a test hook: the directory `lanes.sh`
+reads `net/dev`, `stat`, `meminfo` and `PID/status` from. `kit.test.sh` points
+it at a temporary directory. A missing `ethtool` gives a null allowance
+counter.
+
+The judge classes each statement in each other cell by the ratio of the
+cell's median rate (wire bytes over elapsed) to the baseline cell's: RISE at
+`rise_ratio` or more when the cell's lowest try is above the baseline's
+highest, FLAT between `flat_low` and `flat_high`, else INCONCLUSIVE. A cell
+whose median wire bytes differ from the baseline's by more than
+`bytes_tolerance` is reported as `bytes-moved` and still classed by rate. The
+`VERDICT` line, which any FAIL turns into INCONCLUSIVE:
+
+| Verdict | Meaning |
+|---|---|
+| `LANES PERMITS`, `LANES PARTITIONS`, `LANES BOTH` | The top-k statement rises at the both-raised cell. The suffix names the single-knob cell that also rises (BOTH when both or neither does). |
+| `NETWORK_CAPS_TOPK` | The top-k statement is flat and the count statement rises: the network caps the top-k statement. |
+| `NEITHER` | Both statements are flat: neither knob moves the rate. |
+| `INCONCLUSIVE` | Anything else, or any FAIL. |
