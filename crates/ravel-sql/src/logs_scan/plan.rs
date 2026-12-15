@@ -598,20 +598,41 @@ type PlanSegmentResult = Option<(
     Option<CarriedWholeObject>,
 )>;
 
+/// The direction of the scan's confirmed `ts` TopK when the scan is on the
+/// threshold route of ADR-5173: `topk` is that direction
+/// ([`LogsScanExec::topk_direction`]) and a read cache is wired
+/// (`stripe_blocks`). `None` off the route. It is the one test of the route
+/// in the plan: [`PlanCounts::assemble`] publishes in [`global_order`], whose
+/// planned units carry their own pair, exactly when it is `Some`, and
+/// [`skips_sub_bound_plans`] reads the same answer.
+fn threshold_route(stripe_blocks: bool, topk: Option<TopKDirection>) -> Option<TopKDirection> {
+    topk.filter(|_| stripe_blocks)
+}
+
 /// Whether this scan opens its segments at or under
 /// [`LogSegmentFetcher::plan_whole_object_bound`] unplanned (ADR-2677
-/// decision 2): true when the scan holds at least `target_partitions` of them
-/// that are relevant to the query window ([`may_skip_plan`]). A keyed query
+/// decision 2). `sub_bound` is the count of them that are relevant to the
+/// query window ([`may_skip_plan`]). A keyed query
 /// counts the ones above the block-range threshold too: the plan pass probes
 /// their KEY_IDX instead of planning them, and leaves unplanned every one the
 /// probe does not drop. Counted over the whole segment list
 /// once, inside the shared plan pass, so every partition routes every segment
 /// the same way.
 ///
-/// An unplanned segment has one owner, so with fewer such segments than
-/// partitions the unplanned route would leave partitions idle that the planned
-/// route stripes blocks over when a read cache is wired (ADR-0102). Those
-/// scans keep planning every segment.
+/// Off the threshold route (`threshold_route` false) the answer is yes when
+/// `sub_bound` is at least `target_partitions`. An unplanned segment has one
+/// owner, so with fewer such segments than partitions the unplanned route
+/// would leave partitions idle that the planned route stripes blocks over
+/// when a read cache is wired (ADR-0102). Those scans keep planning every
+/// segment.
+///
+/// On the threshold route ([`threshold_route`]) the answer is yes whenever the
+/// scan holds one such segment, whatever `target_partitions` is (ADR-5173
+/// decision 1): every partition takes from one shared queue, so an unplanned
+/// unit leaves none idle, and a plan of such a segment would read it whole
+/// before the TopK has a bound that could exclude its catalog span. With no
+/// such segment there is nothing to leave unplanned and the answer is no, as
+/// off the route.
 ///
 /// A segment the tier-2 router pruned is never opened, and one it answered
 /// with a block set above the whole-object bound is planned, so neither
@@ -621,6 +642,7 @@ fn skips_sub_bound_plans(
     segments: &[SegmentRef],
     routes: &[Option<SegmentRoute>],
     target_partitions: usize,
+    threshold_route: bool,
 ) -> bool {
     let sub_bound = segments
         .iter()
@@ -635,7 +657,12 @@ fn skips_sub_bound_plans(
                 )
         })
         .count();
-    sub_bound >= target_partitions.max(1)
+    let needed = if threshold_route {
+        1
+    } else {
+        target_partitions.max(1)
+    };
+    sub_bound >= needed
 }
 
 /// Whether the tier-2 router's answer for `seg` takes it off the unplanned
@@ -871,7 +898,13 @@ async fn compute_plan_counts(
     let mut unplanned = vec![false; segments.len()];
     let mut probed = vec![false; segments.len()];
     let mut key_index = KeyIndexPruning::default();
-    let skip_sub_bound = skips_sub_bound_plans(ctx, segments, routes, plan_concurrency);
+    let skip_sub_bound = skips_sub_bound_plans(
+        ctx,
+        segments,
+        routes,
+        plan_concurrency,
+        threshold_route(stripe_blocks, topk).is_some(),
+    );
     for (idx, seg) in segments.iter().enumerate() {
         // Refuse an unreadable version BEFORE the plan probe, not after. This
         // is a second entry point into the fetch layer alongside the three
@@ -902,7 +935,8 @@ async fn compute_plan_counts(
         // ADR-2677 decision 2: at or under the bound the plan would read the
         // object whole only to count its survivors, so the scan reads it once
         // instead, when the scan has enough such segments to fill its
-        // partitions (see `skips_sub_bound_plans`).
+        // partitions, or is on the threshold route (see
+        // `skips_sub_bound_plans`).
         // ADR-2707 decision 5: a keyed one above the block-range threshold is
         // probed here instead, and left unplanned unless a key is absent.
         let probe_only = blocks.is_none() && skip_sub_bound && may_skip_plan(ctx, seg);
@@ -1157,7 +1191,7 @@ impl PlanCounts {
         stripe_blocks: bool,
         topk: Option<TopKDirection>,
     ) -> Self {
-        let global = topk.filter(|_| stripe_blocks).map(|direction| {
+        let global = threshold_route(stripe_blocks, topk).map(|direction| {
             (
                 direction,
                 global_order(&segs, &unplanned, segments, direction),
