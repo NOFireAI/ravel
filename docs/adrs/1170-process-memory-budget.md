@@ -467,8 +467,9 @@ than what the calibration run linked from decision 2 already computes. (The
 cgroup-capped effective memory minus an overhead reserve. The caches keep
 hard eviction caps carved from it (they cannot shed, so they cannot share);
 the catalog's column-statistics cache is the third such carve, see the
-column-statistics carve amendment below, and the catalog's record caches the
-fourth, see the record-cache carve amendment below;
+column-statistics carve amendment below, and the catalog's record caches were
+the fourth until the record-cache charge amendment below made them charge the
+shared budget instead (see the record-cache carve amendment below);
 SQL and fetch draw from the remainder through the accountant (the catalog's
 decodes draw from it as fetch, see the catalog decode charge amendment
 below), with the
@@ -1985,7 +1986,8 @@ a host-memory gate refusal.
 
 <!-- amendment-applies: sections="3. A static carve under one number" pointer="record-cache carve amendment" -->
 
-This is the record-cache carve amendment. The catalog's commit-record and
+This is the record-cache carve amendment. The record-cache charge amendment
+below retires its carve. The catalog's commit-record and
 compaction-record caches sat outside the budget with a per-tenant byte
 budget (ADR-3513 decision 2). ADR-3513's process-wide budget amendment gives
 them one process-wide byte budget, `catalog_record_cache_max_bytes`, and makes
@@ -2012,3 +2014,26 @@ binds, the derived SQL pools fall from 3,942,779,978 to 3,826,815,862 bytes.
 `build_catalog_for_server_applies_the_process_record_cache_budget` in
 `services/ravel-server/src/query.rs`, pin the derivation, the sum, the
 refusal, and the value reaching the catalog.
+
+## Amendment (2026-12-15, #5247): the record-cache charge amendment
+
+<!-- amendment-applies: sections="3. A static carve under one number|Amendment (2026-12-11, #3853): the catalog's record caches are the fourth hard carve" pointer="record-cache charge amendment" -->
+
+This is the record-cache charge amendment. It retires the record-cache carve
+amendment's carve; ADR-3513's record-cache charge amendment has the decision
+and the measurement behind it. The hard carves are three again: the fetcher,
+catalog byte and column-statistics caches. `memory_hard_caps_bytes` no longer
+includes the record caches' process-wide budget `B`, so the remainder and the
+derived SQL pools are the figures from before the carve. On the ClickBench
+kit's `--memory-budget-bytes 25769803776` the carve had lowered the shared
+pool's limit from 17,781,164,607 to 17,265,768,532 bytes and the SQL pools
+from 16,003,048,146 to 15,539,191,678, and a GROUP BY that peaked near the
+old limit spilled (issue #5247).
+
+The record caches now draw on the shared remainder like the catalog's
+decodes, but only for the bytes they hold: each admission reserves its
+charged bytes, without running the evictor, and a refused reservation makes
+the caches decline the entry rather than fail the resolve. The pressure
+evictor does not take record-cache bytes. The startup refusal no longer
+counts a derived `B`, and refuses an explicit `--catalog-record-cache-max-bytes`
+above the remainder.
