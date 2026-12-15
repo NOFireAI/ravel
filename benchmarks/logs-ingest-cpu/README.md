@@ -8,6 +8,13 @@ live in crates/ravel-bench/benches/common/logs_ingest_cpu.rs; the test
 target crates/ravel-bench/tests/logs_ingest_cpu.rs runs the same harness at
 a small size under the gate.
 
+A prototype that walks request bodies straight into per-shard columnar
+batches, `logs_direct_decode` (issue #4978), and its measurement against
+the row path are in [direct-decode-2026-12-07.md](direct-decode-2026-12-07.md).
+Its rerun on x86_64, with gzip request bodies inflated as the server does,
+is in [direct-decode-x86-2026-12-07.md](direct-decode-x86-2026-12-07.md).
+Its re-measurement on main, with ordered direct arms and UTF-8 cost by caller, is in [direct-decode-main-2026-12-15.md](direct-decode-main-2026-12-15.md).
+
 ## Running it
 
 ```sh
