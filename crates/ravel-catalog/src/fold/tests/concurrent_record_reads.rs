@@ -794,3 +794,69 @@ async fn record_reads_issued_before_a_swallowed_error_are_counted() {
         bucket_gets.len()
     );
 }
+
+/// The serial compaction and rewrite record reads count a GET that fails:
+/// a failing compaction record read is the classifier's one record GET, and
+/// so its one count, before it returns the error.
+#[tokio::test]
+async fn a_failing_compaction_record_read_is_counted() {
+    let created = now_at_seal(HOUR) - NS_PER_HOUR;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(
+            Op::Get,
+            ScriptedFault::Permanent("compaction record unreadable".into()),
+        )
+        .with_key_contains("/l1."),
+    );
+    let store = Arc::new(GetLogStore::new(
+        FaultStore::new(MemoryStore::new(), plan),
+        String::new(),
+        Vec::new(),
+    ));
+    let memory = store.inner.inner();
+    let mut segments = Vec::new();
+    for seq in 1..=2 {
+        segments.push(
+            publish_segment(
+                memory,
+                SHARD,
+                Uuid::from_u128(seq.into()),
+                seq,
+                HOUR,
+                created,
+            )
+            .await,
+        );
+    }
+    publish_compaction(memory, SHARD, HOUR, &[&segments[0], &segments[1]], created).await;
+    let listing = list_all(memory, &bucket_prefix()).await.expect("list");
+    assert_eq!(listing.len(), 3, "two L0 and one compaction record");
+
+    let catalog = Catalog::new(store.clone(), fold_config(8)).expect("catalog");
+    let mut counters = RequestCounters::default();
+    let mut layout_drift_count = 0;
+    let mut coverage = declared_stats::StampCoverage::default();
+    let err = catalog
+        .classify_bucket(
+            &tenant(),
+            Signal::Metrics,
+            SHARD,
+            HOUR,
+            &listing,
+            &QueryAccounting::new(),
+            &mut counters,
+            &mut layout_drift_count,
+            &mut coverage,
+        )
+        .await
+        .expect_err("an unreadable compaction record fails the bucket");
+    assert!(
+        matches!(err, CatalogError::Store(StoreError::Permanent(_))),
+        "{err:?}"
+    );
+    assert_eq!(store.inner.fault_count(Op::Get, FaultKind::Permanent), 1);
+    let observed = store.gets().iter().filter(|key| is_record_key(key)).count() as u64;
+    assert_eq!(observed, 1, "only the compaction record was read");
+    assert_eq!(counters.commit_record_gets, observed);
+    assert_eq!(counters.get_requests, observed);
+}
