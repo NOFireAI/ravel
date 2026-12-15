@@ -927,6 +927,11 @@ state the run measured:
   objects of the output whose index held the most bytes (the one
   `peak_tracked_bytes` reports); and `peak_tracked_bytes_sum`, every output's
   peak summed, which the run never holds at once.
+- `ci_sketch_width`, the bounded count index builder's sketch row width
+  (`--ci-sketch-width` rounded up to a power of two; above 2^30 the run is
+  refused, since the sketch's cell index is a u32 over four rows), and
+  `ci_hwm_reset`, whether the process high-water was reset before each
+  output's bounded build (see "Count index" below).
 
 The JSON report's `stamp` holds the same fields, and its `groups` array holds
 each output's shard, hour, objects, rows, blocks and peak. The fixture tenant
@@ -1021,16 +1026,234 @@ On the fixture, `query "ERROR" token="error" blocks=3 rows=4
 scan_floor_bytes=86 units.df_1=1 units.df_2_16=1 units.df_17_to_1_16=0
 units.df_above_1_16=0`. Each repeat GETs every object once and runs the
 passes on those bytes (decode, decode and tokenize, index, and row sets unless
-`--row-sets false`), so a run moves `--repeat` times the tenant's live bytes
-over the wire.
+`--row-sets false`), then GETs each output's objects twice more for the
+bounded count index build (below), so a run moves three times `--repeat`
+times the tenant's live bytes over the wire.
 
 The JSON report (`--out`, default `token_census.json`) holds the stamp, the
 figures (each with its `noisy` flag), whether row sets were built, the
-decision, the refusal if any, the query answers and each object's key and
-blake3. The exit code is 0 when every figure is present exactly once with a
-value and the gate does not refuse, and 1 otherwise or on any error; a
-tenant with no live bytes or no rows leaves the shares or the CPU figures
-missing and exits 1.
+decision, the refusal if any, the query answers, each object's key and
+blake3, and the count index's per-output builds (`ci_groups`), per-term
+figures (`ci_terms`), registered totals checked (`ci_expect_rows`), decision
+lines (`ci_decisions`) and whether every count compared equal (`ci_exact`). The exit code is 0 when every figure is present
+exactly once with a value, the gate does not refuse and `ci_exact` holds, and
+1 otherwise or on any error; a tenant with no live bytes or no rows leaves the
+shares or the CPU figures missing and exits 1.
+
+### Count index (issue #5165, ADR-5165 S1b)
+
+Measurement only: no format, and nothing written to the tenant's store. Per
+compaction output of `B` blocks, `CI(D, cap)` holds the terms with
+`df * D > B`, at most `cap` of them, the most frequent by block count first and
+ties by term bytes (`count_index::select_terms`). It carries no locators and
+no row sets:
+
+| layer | encoding |
+|---|---|
+| dictionary | the chosen terms, sorted, front coded in blocks of 128 as the base dictionary is; an entry holds the term's block count, its payload form and payload length; a block's header the payload offset of its first term; each block and the sparse index zstd level 3 |
+| payload | per term the smaller of a bitset over all `B` blocks followed by its per-block counts minus one, bit packed in runs of 128, and a dense count vector over all `B` blocks, packed the same way; the bitset on a tie (`count_index::encode_counts`) |
+| metadata | tokenizer id, rule id (`df_times_divisor_gt_blocks`), `D`, cap, `B`, term count and the three layer lengths, as varints |
+| trailer | the sparse index's and the metadata's lengths, two u32 LE, 8 bytes (`count_index::CI_TRAILER_LEN`) |
+
+The base index pass encodes each output's count index from its own postings
+in the timed-apart phase the splits use, so no base layer byte, query answer
+or `peak_tracked_bytes` changes
+(`count_index::tests::the_count_index_leaves_the_base_layers_and_the_peak_byte_identical`);
+the postings it keeps past their encode for that phase are not in
+`peak_tracked_bytes`.
+
+The bounded builder (`count_index::BoundedCiBuilder`) builds `CI(16, 4096)`
+for one output in two passes over its blocks. The first builds a count-min
+sketch of each term's block count: four rows of `--ci-sketch-width` 4-byte
+counts (default 2^20), each cell raised at most once per block. The second
+tracks a term exactly, from its first block, when the sketch estimate passes
+the rule; a sketch never estimates below a term's true block count, so every
+term that passes is tracked from its first block. The builder's memory is the
+sketch plus the candidates, the terms the sketch cannot rule out. The
+candidate set has no cap, so that memory is not bounded by construction: a
+narrow sketch or an output with many terms near the threshold tracks more of
+them. It is judged by the registered peak band on the two peak figures below,
+with the candidate counts reported beside them. After an output's other
+passes, with their builders dropped, the binary resets the process high-water
+(`/proc/self/clear_refs`), runs the bounded build on a fresh GET of each
+object per pass, and compares it with the base pass's index of the same
+output: every term passing the rule, its block count and a blake3 of its
+counts, and the encoded bytes. A difference is a mismatch
+(`count_index::bounded_mismatches`); any mismatch makes `ci_exact` false
+(`bounded_counts_equal_the_full_census_per_output_for_late_crossing_terms`,
+`bounded_counts_equal_the_census_over_rlog_outputs`,
+`a_count_that_differs_is_a_mismatch`).
+
+The count index figures follow the census figures, each printed and asserted
+present exactly once (`token_census_cli`):
+
+- `ci_bytes.d<D>` and `ci_share.d<D>` for `D` of 16, 64 and 256, each at cap
+  4,096: every output's count index bytes summed (every layer, the 8-byte
+  trailer included, so the bytes of the object the probe writes), and their
+  share of `live_bytes`.
+- `ci_terms_passing_total.d16`, `ci_terms_passing_largest.d16`: terms passing
+  the rule before the cap, summed over outputs, and the most in any one
+  output; `ci_terms_indexed_total.d16`, after the cap.
+- `ci_cap_left_out_block_share_max.d16`: the largest `df / B` of any term the
+  cap left out of an output, 0 when it left none out.
+- `ci_per_object_bytes.cap<N>` and `ci_per_object_share.cap<N>` for caps 1,024
+  and 4,096: the variant with one dictionary per object, each object its own
+  block numbering, at `D` 16, each object's index with its own trailer.
+- `ci_bounded_candidates_total`: terms the bounded builder tracked exactly,
+  summed over outputs; above `ci_terms_passing_total.d16` by the sketch's
+  false positives. `ci_bounded_candidates_largest`: the most terms any one
+  output's builder tracked exactly.
+- `ci_bounded_cpu_s_median`: process CPU of the bounded build per repeat (the
+  sketch's allocation, both passes and the encode, never a GET), median over
+  `--repeat`; and
+  `ci_bounded_cpu_us_per_row`, that median minus twice
+  `tokenize_cpu_s_median`, per row, marked `noisy` like the other CPU
+  differences. Each of the build's two passes decodes and tokenizes every
+  object, so both come off, and the figure is the bounded builder's own work
+  over the same decode-and-tokenize baseline `build_cpu_us_per_row` uses
+  (`count_index::CI_BOUNDED_PASSES`,
+  `the_bounded_cpu_figure_takes_off_both_passes_decode_and_tokenize`).
+- `ci_bounded_peak_tracked_bytes`: the largest output's bounded builder peak,
+  from its structures' capacities (sketch, candidates, their counts, the
+  encoder); each output's builder starts empty (`ci_groups` holds each
+  output's). An accounting, not the RSS.
+- `ci_bounded_process_hwm_bytes`: the process's `VmHWM` read after each
+  output's bounded build, reset before it, the largest over outputs and
+  repeats. It holds the whole process (the binary, the census results, freed
+  heap the allocator kept), so it bounds the builder from above. The stamp's
+  `ci_hwm_reset=false` says the reset failed and the figure is the process's
+  since start; a host without `/proc` leaves the figure missing.
+- `ci_count_mismatches`: summed over outputs; anything but 0 is a failed run.
+
+Per single-token `--term`, suffixed `.<token>` (figure 6 under the approved
+reading): `ci_term_rows_indexed`, rows read back from the encoded index over
+the outputs indexing the token; `ci_term_rows_unindexed`, the full census's
+rows over the outputs holding it unindexed; `ci_term_rows_sum`, the two
+summed; `ci_term_rows_total`, the census's rows over every output;
+`ci_term_outputs_indexed`; `ci_term_outputs_unequal`, indexing outputs whose
+index rows differ from the census's there; and the fallback floor,
+`ci_term_fallback_body_bytes` and `ci_term_fallback_blocks`, the stored body
+bytes and blocks holding the token in outputs where it is unindexed. Two
+`--term` values with the same token are refused.
+
+`ci_term_rows_unindexed` and `ci_term_rows_total` both come from the census
+that built the index, so once every indexing output's rows equal the
+census's, the sum equals that total by construction; comparing them proves
+nothing. Figure 6's second equality is against a total registered before the
+run: `--expect-rows TOKEN=N` (repeatable, `TOKEN` kept as the one token it
+tokenizes to, so `ERROR=4` names `error`). The run prints one line per
+registered total, `ci_expect_rows token="error" expected=4 rows_sum=4 equal`,
+and figure 6 holds when `ci_term_outputs_unequal` is 0 for every term and
+every registered total equals its term's `ci_term_rows_sum`
+(`count_index::figure_six`). A registered total that differs, or whose token
+no `--term` names, makes `ci_exact` false, the exactness line STOP and the
+exit code 1
+(`a_registered_total_that_differs_from_the_row_sum_stops_exactness`,
+`a_registered_total_that_differs_or_names_no_term_fails_the_run`). A token
+registered twice, or a value that is not `TOKEN=N`, is refused before any
+pass. A run with no `--expect-rows` compares no total, and its exactness
+line says so: `expected_totals=0/0`.
+
+On the fixture, every term of its three outputs passes (each output has 1 or
+3 blocks): `ci_bytes.d16 446` (each index's 8-byte trailer adds 24 bytes over
+the three outputs, so it equals the probe's `probe_ci_bytes`),
+`ci_share.d16 0.183162` (446 of 2,435 live bytes), `ci_bytes.d256 449`,
+`ci_terms_passing_total.d16 15`, `ci_terms_passing_largest.d16 6`,
+`ci_per_object_bytes.cap1024 583` (four objects, each index with its own
+trailer, 32 bytes over the 551 without),
+`ci_bounded_candidates_largest 6`, and `error` is indexed in both outputs
+holding it, `ci_term_rows_sum.error 4`, which `--expect-rows ERROR=4` matches
+(`token_census_cli`).
+
+The run then prints the ADR-5165 bands, one `ci_band` line each, and one
+`ci_decide` line per cell (`count_index::decision_lines`): `size.d16`,
+`size.d64` and `size.d256` on `ci_share` (GO at most 0.02, STOP above 0.04);
+`cpu` on `ci_bounded_cpu_us_per_row` (GO at most 2.5, STOP above 4.0,
+refused when noisy); `peak.tracked` and `peak.process_hwm` on the two peak
+figures (GO at most 256 MiB, STOP above 1 GiB); and `exactness`, GO when
+`ci_count_mismatches` is 0 and figure 6 holds, else STOP, with the registered
+totals that matched out of those given (`expected_totals=1/1`). The cold read
+band (GO at most 0.4 s, STOP above 0.6 s) and figure 9's limits on a Q01 read
+(at most 24 GETs and 20 MB, 20,000,000 bytes) are printed here and decided by
+`count_index_probe`.
+
+### count_index_probe
+
+What a Q01 count of one term reads from a tenant's count indexes, timed. A
+write run resolves the tenant as `token_census` does, builds each output's
+`CI(16, 4096)` with the bounded builder, and writes each encoded index
+(dictionary blocks, payload, sparse index, metadata, then the sparse index's
+and metadata's lengths as two u32 LE) and a `manifest.json` holding each
+`--term`'s counts as written under a scratch prefix
+(`count-index-probe/<tenant hash>/<pid>` unless `--prefix`). It writes only to
+`RAVEL_PROBE_BUCKET`, refused when unset or equal to `RAVEL_S3_BUCKET`
+(`count_index::tests::the_probe_refuses_a_scratch_bucket_that_is_the_data_bucket`,
+`count_index_probe_cli`), and reads the tenant's data through a store that
+refuses every write
+(`count_index::tests::the_fixture_probe_writes_nothing_to_the_data_store`).
+
+Per `--term` and repeat it reads every output's index at once: a GET of the
+last 4 KiB (the trailer, metadata and sparse index, and the whole index when
+it is smaller), then the dictionary block that would hold the token, then the
+token's payload, each skipped when an earlier GET already holds its bytes
+(`count_index::read_term_counts`). It checks every read against the manifest's
+counts and fails on a difference
+(`the_probe_reads_back_exactly_the_counts_it_wrote`). It prints one
+`probe_read` line per read (GETs, bytes the GETs returned, wall seconds,
+outputs holding the token, rows), then the figures `probe_outputs`,
+`probe_ci_bytes` and `probe_cold_read_s`, and per token `probe_gets`,
+`probe_bytes`, `probe_outputs_hit`, `probe_rows`, `probe_warm_reads` and
+`probe_warm_wall_s_median` (`none` when the token had no warm read)
+(`count_index::probe_summary`). The manifest read is not in any read's
+figures.
+
+The invocation's first read, the first `--term`'s first read, is the cold
+read: `probe_cold_read_s` is its wall time and one `probe_decide cold_read`
+line decides the cold-read band (GO at most 0.4 s, STOP above 0.6 s) on it
+alone. Every later read is warm, the same term's repeats and every read of a
+later term (whose tail GETs repeat bytes the first term already read), and
+is reported only in that term's warm figures; no median ever decides the
+cold band
+(`the_probe_decides_the_cold_read_on_the_first_read_and_reports_warm_reads_apart`,
+`count_index_probe_cli`). Per token, one `probe_decide q01_read.<token>` line
+holds the read to figure 9's registered limits, at most 24 GETs and 20 MB
+(20,000,000 bytes) over every output; GO within both, STOP past either, and a
+STOP prints `over_limits:` and exits 1. GETs and bytes are the same on every
+read of a token, or the run fails.
+
+Unless `--keep`, the run deletes the objects it wrote, each key recorded as
+its put succeeds (so a write that fails part way still deletes what it left),
+and never lists or deletes anything else under the prefix
+(`count_index::probe_delete_keys`,
+`a_write_that_fails_part_way_names_the_keys_it_left`,
+`the_probe_reads_back_exactly_the_counts_it_wrote`). A `--read-only` run deletes the objects
+the write run's manifest records: each output's index, refused unless its key
+is the name the probe gives that output under the prefix, and the manifest
+itself (`count_index::probe_manifest_keys`, pinned in
+`the_probe_reads_back_exactly_the_counts_it_wrote`). On the fixture each output's
+index is under 4 KiB, so a read of `error` is 3 GETs and 446 bytes, 2
+outputs holding it and 4 rows (`count_index_probe_cli`).
+
+Only the first read after a dropped page cache is cold, and only on a store
+that serves from it (a self-hosted S3-compatible store on the same host). A
+write run's first read follows its own puts, so it is not cold. The sequence
+for a cold read is write, drop, then read:
+
+```sh
+# 1. Build and write the indexes, and keep them; this run's reads are warm.
+RAVEL_S3_BUCKET=data RAVEL_PROBE_BUCKET=scratch count_index_probe \
+    --tenant-hash <hex> --term error --keep
+# 2. Drop the page cache on the store's host.
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
+# 3. Read: the first read is cold and decides the band; the other four are
+#    warm. Then delete the objects step 1 wrote.
+RAVEL_S3_BUCKET=data RAVEL_PROBE_BUCKET=scratch count_index_probe \
+    --tenant-hash <hex> --term error --read-only --prefix <printed prefix> \
+    --repeat 5
+```
+
+To read a second term cold, give step 3 `--keep`, then repeat steps 2 and 3
+with that term first; the last step 3 runs without `--keep` and deletes.
 
 ### The gate
 

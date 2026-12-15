@@ -469,6 +469,11 @@ path = "src/bin/token_census.rs"
 bench = false
 
 [[bin]]
+name = "count_index_probe"
+path = "src/bin/count_index_probe.rs"
+bench = false
+
+[[bin]]
 name = "parquet_baseline"
 path = "src/bin/parquet_baseline.rs"
 required-features = ["parquet-baseline"]
