@@ -419,7 +419,6 @@ input that decisions 1 to 4 describe.
   K = 100, 1,000 and 10,000; 200,000 rows at K = 1,000), the peak of the
   direct pieces is to be no higher than the row builder's. ADR-5213's task
   T3 owns this gate for pieces (ADR-5213, Consequences).
-- **The bound on a piece.** ADR-5213 states it: a request's pieces hold at
-  most its wire bytes, plus 4 bytes per cell, plus the per-column overhead
-  that the walker's distinct-column cap bounds. A request over that cap
-  bails to the row path (ADR-5213 decision 2).
+- **The bound on a piece** is the one ADR-5213's Consequences state. A
+  request over the walker's distinct-column cap bails to the row path
+  (ADR-5213 decision 2).
