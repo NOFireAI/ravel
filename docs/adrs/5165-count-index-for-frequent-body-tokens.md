@@ -653,7 +653,14 @@ measured.
 
 Under the tracked reading, every cell is in GO on every gated figure that
 applies to it. Size, build CPU and builder peak are GO in all six. Exactness
-is GO in A and A2: `error` counts 93,638,388 in both, and 0 terms mismatch.
+is GO in A and A2 under the two-equality reading of figure 6 (decision 5),
+which the owner approved before S1b proper ran (#5165 comment 7726554767). In
+both cells, 0 outputs are unequal for either registered term. Index rows plus
+scanned rows equal the registered totals: `error` 93,638,388 in both cells,
+and `payment` 2,066,686 in both. On A, `payment` is in 1 output and is
+indexed there. On A2 it is in 8 outputs and indexed in 1; the other 7 hold
+1,681,957 of its rows in 2,702 blocks and 644,822,562 body bytes, which the
+reader scans (#5165 comment 7753702930).
 The cold read is GO in A: 0.104 s, 21 GETs and 108,784 bytes (comment
 7748510702). Decision 6's condition for a format ADR holds under this
 reading. Under the process reading, A, A2, C1, D1 and D2 are not in GO, and
@@ -666,9 +673,12 @@ Conditions this reading puts on the format ADR:
   fails when the builder exceeds it.
 - Figure 9 measured the index read only. On cell A that read returned
   93,630,920 rows from 5 of 8 outputs. The other 7,468 rows come from a scan
-  of 825 blocks and 9,987,779 body bytes in the 3 outputs the cap left
-  uncovered, and the 0.104 s does not include that scan. The figure is not
-  evidence that an exact Q01 count runs under 1 s. On cell A2, `error` is
-  indexed in all 8 outputs, and no cold read was run there.
+  of 825 blocks and 9,987,779 body bytes in the 3 outputs where `error` is
+  not indexed, and the 0.104 s does not include that scan. Two of those
+  outputs fail the 1/16 test (Context, reading 3). The 4,096-term cap leaves
+  out the third: step 2 indexed `error` in 6 outputs and the capped run
+  in 5. The figure is not evidence that an exact Q01 count runs under 1 s.
+  On cell A2, `error` is indexed in all 8 outputs, and no cold read was run
+  there.
 
 Decisions 5 and 6 otherwise stand as written, the kill rule included.
