@@ -645,17 +645,20 @@ requests. That command, built with the ravel-cli feature `sql-explain`, is
 the only way to see a plan's per-operator metrics: the SQL endpoint and
 Flight SQL refuse every `EXPLAIN` statement.
 
-### The ranged fast path's per-partition pipeline
+### The whole-segment fast path's per-partition pipeline
 
 A partition drains its owned segments in owned order. Opened one at a time, a
-partition's ranged reads cost its round trips times the request latency, not
-its bytes over its throughput: a ranged open is a probe, a directory read and
-its column ranges in sequence. So while the segment a partition is opening or
-draining was opened ranged, the partition issues the ranged opens of its next
-owned segments ahead of their turn (ADR-2414 decision A2), each time after the
-current open has been polled, so the current open makes its first reservation
-first (a ranged open reserves in stages, and its later stages can still follow
-a prefetch's) and the next segments' round trips still overlap it, up to
+partition's reads cost its round trips times the request latency plus each
+object's decode, not its bytes over its throughput: a ranged open is a probe,
+a directory read and its column ranges in sequence, and a whole-object open is
+one GET the decode waits for. So while a partition opens or drains its
+current segment, it issues the opens of its next owned segments ahead of their
+turn (ADR-2414 decision A2), each on the route
+`PartitionCtx::open_by_column_chunk` picks for that segment, each time after
+the current open has been polled, so the current open makes its first
+reservation first (a ranged open reserves in stages, and its later stages can
+still follow a prefetch's) and the next segments' round trips still overlap
+it, up to
 
 ```text
 share = max(2, store_get_concurrency / sql_partition_count)
@@ -663,7 +666,39 @@ share = max(2, store_get_concurrency / sql_partition_count)
 
 opens held at once, counting the current segment. A pushed `fetch` turns the
 pipeline off (share 1), since the partition may stop before the segments it
-would have prefetched.
+would have prefetched, and so does a confirmed TopK threshold, which could
+skip a segment a prefetch would already have opened.
+
+A next segment that reads whole is prefetched only when all four of these
+hold (the whole-object prefetch amendment to ADR-2414):
+
+1. the current open has resolved, so its own reservation is already taken;
+2. the partition's slot holds no other whole-object prefetch;
+3. the slot holds fewer than `share - 1` prefetches;
+4. the fetch memory budget's unreserved bytes are at least the object's size
+   times the statement's partition count plus one.
+
+A whole-object prefetch is the last entry of its slot: nothing, ranged or
+whole, is issued behind it until it is consumed. So a partition holds at most
+two whole objects, its current one and the next, and a statement at most twice
+its partition count. The headroom of rule 4 is read once, when the prefetch
+would be issued, and is not a reservation: the prefetch's own reservation is
+still the only admission, and a refused one is handled like any refused
+prefetch (below). Once the prefetch has reserved its object, the check has
+left at least the partition count times that object's size unreserved, room
+for an object of that size per partition. On a fixture whose objects are near
+one size, at the smallest budget the sequential walk completes in, no
+whole-object prefetch is issued and the pipelined walk is the sequential walk,
+with no refused open (`a_tight_budget_runs_the_sequential_walk`). The scan
+counts each whole-object prefetch in `whole_object_prefetches` and each next
+whole-object open that met rules 1 to 3 but not rule 4 in
+`whole_object_prefetch_headroom_skips`; both are per-partition plan metrics,
+shown by `ravel-cli sql explain --analyze`, and are not yet summed into
+`SqlStats::scan_timing`. Pinned by `a_whole_object_open_is_prefetched_one_ahead`,
+`a_whole_object_prefetch_waits_for_the_current_open`,
+`the_whole_object_headroom_boundary_is_exact` and
+`a_ranged_open_is_prefetched_behind_a_whole_object_open` (ravel-sql
+`logs_scan::scan`).
 
 The prefetched opens are the same opens the sequential walk builds, polled by
 the partition stream until they resolve and consumed in owned order, so the
@@ -675,10 +710,11 @@ resolved open, error included, waits for its segment's
 turn, so an error is reported for its own segment after the segments before
 it have been emitted.
 
-Each prefetched open holds the fetched column-chunk bytes of its segment,
-reserved against the fetcher's memory budget like any open's, so a partition
-holds at most `share` times one segment's projected bytes for opened
-segments, and a statement at most its partition count times that. The budget
+Each prefetched open holds the fetched bytes of its segment, reserved against
+the fetcher's memory budget like any open's: a ranged prefetch its projected
+column chunks, a whole-object prefetch the whole object. A partition holds at
+most `share` opens, of which at most two read whole, and a statement at most
+its partition count times that. The budget
 is one process-wide budget shared by every partition of every statement, so it
 can refuse an open the sequential walk would not have held at the same time.
 A statement keeps every partition's unconsumed prefetches in one pool, a slot
@@ -723,14 +759,19 @@ data objects touched are those of the sequential walk
 (`a_refused_open_drops_every_partitions_prefetches_and_retries_once`,
 `released_prefetches_go_back_to_work_in_owned_order`); the request, byte and
 decode figures also carry whatever the dropped opens had already read, and a
-dropped segment's open start is marked twice on the timeline. Three opens are
-never prefetched: a whole-object fast-path open, which stops the pipeline at
-its turn because an in-flight whole-object open holds a full object per slot;
-every open on the striped route; and the `attrs_raw` fallback reopen, which
-leaves the prefetches behind it in flight and consumes them after the reopened
-scan ends. A refused `attrs_raw` reopen drops the prefetches behind it like any
-refused open and retries on the row path with the same skip
-(`a_refused_attrs_raw_reopen_drops_the_prefetches_behind_it`).
+dropped segment's open start is marked twice on the timeline. A dropped
+whole-object prefetch releases its whole object at once, and its segment opens
+again whole at its owner's turn, a second whole-object GET of that object when
+the prefetch's GET had been issued; the pipeline being off, nothing is
+prefetched behind it
+(`a_revoked_whole_object_prefetch_reopens_whole_at_its_turn`). A dropped
+stream releases its slot's prefetches with the plan still alive
+(`a_dropped_stream_releases_a_whole_object_prefetch`). Two opens are never
+prefetched: every open on the striped route, and the `attrs_raw` fallback
+reopen, which leaves the prefetches behind it in flight and consumes them
+after the reopened scan ends. A refused `attrs_raw` reopen drops the
+prefetches behind it like any refused open and retries on the row path with
+the same skip (`a_refused_attrs_raw_reopen_drops_the_prefetches_behind_it`).
 
 ## The striped route: directories once per segment, row groups whole
 

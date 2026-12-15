@@ -99,6 +99,8 @@ time is its bytes over its share of throughput, not its round trips times
 the latency. Pinned by a `FaultStore::hold` test: with a partition owning
 three segments and the first segment's range GET held, the second segment's
 range GETs are issued before the hold releases; today they are not.
+Whole-object opens are pipelined too, one ahead and under a headroom rule
+(see the whole-object prefetch amendment below).
 Within one statement a current open is reported refused by the fetch memory
 budget only if the budget refused it twice, the second time after every
 unconsumed prefetch of every partition of the statement had been dropped and
@@ -436,3 +438,56 @@ Pinned by `an_open_refused_by_its_own_fan_out_waits_for_a_turn`,
 `a_narrowed_wait_is_bounded` and `a_stale_narrowed_head_delays_a_sibling_once`
 (ravel-sql `logs_scan::scan`). The scan counts each narrowing in
 `fan_out_narrowings`, which `SqlStats::scan_timing` sums over partitions.
+
+## Amendment (2026-12-15): whole-object fast-path opens are prefetched one ahead (issue #5191)
+
+<!-- amendment-applies: sections="Track A: narrow projections" pointer="whole-object prefetch amendment" -->
+
+This is the whole-object prefetch amendment. Decision A2 pipelined a
+partition's ranged opens only: a segment whose fast-path open reads the
+object whole stopped the pipeline at its turn and opened sequentially, so a
+predicate-free full-window logs statement whose segments read whole (a wide
+projection, or objects at or under the routing threshold) fetched each object
+only after the previous one had been decoded.
+
+Now the next owned segment's whole-object open is also issued ahead of its
+turn, when all four of these hold: the current open has resolved, so its own
+reservation is taken; the partition's slot holds no other whole-object
+prefetch; the slot holds fewer than `share - 1` prefetches; and the fetch
+memory budget's unreserved bytes are at least the object's size times the
+statement's partition count plus one. The whole-object prefetch is the last
+entry of the slot: nothing is issued behind it until it is consumed. Ranged
+opens keep the A2 rule, and are now also prefetched behind a whole-object
+current open.
+
+The bound: a partition holds at most two whole objects, its current one and
+the next, and a statement of `P` partitions at most `2P`, where the
+sequential walk holds at most `P`. The headroom rule asks for `(P + 1) * s`
+unreserved bytes before a prefetch of an object of `s` bytes, which leaves at
+least `P * s` unreserved once the prefetch has reserved its object. The
+headroom is a reading, not a reservation: the prefetch's own reservation is
+still the only admission (ADR-1170 decision 2), and a refused or revoked
+whole-object prefetch is handled by the A2 refusal rule like a ranged one,
+its segment opening again whole at its turn.
+
+Derived figures, from issue #5191 and the defaults in the tree: on a
+non-loopback store with no concurrency flag, an 8-core host derives
+`max(8, 2 * 8) = 16` for both the store GET concurrency and the SQL partition
+count, so the share is `max(2, 16 / 16) = 2` and a partition prefetches one
+open on either route. An object at or under the default 512 KiB routing
+threshold always reads whole (`LogSegmentFetcher::ranged_projection_pays`);
+at that size the headroom rule asks for `17 * 512 KiB = 8.5 MiB` unreserved,
+and a statement's whole-object peak is `32 * 512 KiB = 16 MiB`, twice the
+sequential walk's 8 MiB.
+
+Pinned by `a_whole_object_open_is_prefetched_one_ahead`,
+`a_whole_object_prefetch_waits_for_the_current_open`,
+`the_whole_object_headroom_boundary_is_exact`,
+`a_tight_budget_runs_the_sequential_walk`,
+`a_revoked_whole_object_prefetch_reopens_whole_at_its_turn`,
+`a_dropped_stream_releases_a_whole_object_prefetch` and
+`a_ranged_open_is_prefetched_behind_a_whole_object_open` (ravel-sql
+`logs_scan::scan`). The scan counts each whole-object prefetch in
+`whole_object_prefetches` and each next whole-object open the headroom alone
+held back in `whole_object_prefetch_headroom_skips`, both per-partition plan
+metrics; summing them into `SqlStats::scan_timing` is left to a follow-up.
