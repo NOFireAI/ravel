@@ -4011,7 +4011,7 @@ async fn time_disjoint_objects_keep_the_fast_path() {
             (1, DISJOINT_OUTSIDE, 1, DISJOINT_OUTSIDE),
             "disjoint inside the window; the 8 outside all overlap"
         );
-        assert!(DISJOINT_OUTSIDE > PARTITIONS);
+        const { assert!(DISJOINT_OUTSIDE > PARTITIONS) };
         let newest = relevant.iter().max_by_key(|o| o.max).expect("an object");
         let rows: usize = newest.blocks.iter().map(|b| b.rows.len()).sum();
         let next_newest = relevant

@@ -3277,8 +3277,8 @@ impl LogsScanExec {
     /// overlap depth of spans contain any one bound. Past `target_partitions`
     /// the planned route, which tests each unit on the `ts` pair of its own
     /// blocks before its fetch, is the one that can separate them. With no
-    /// planned segment that route has no unit of its own to test, so the
-    /// scan keeps the fast path.
+    /// planned segment every unit of that route is a whole segment tested on
+    /// the same catalog span, so the scan keeps the fast path.
     ///
     /// # The block-range threshold is not a conjunct (issue #739)
     ///
@@ -3351,8 +3351,9 @@ impl LogsScanExec {
 
     /// The overlap depth `D` of ADR-5173 decision 2 over the segments
     /// relevant to this scan's window ([`overlap_depth`]). It is not counted
-    /// over the whole segment list: a segment outside the window is never
-    /// opened, so its span says nothing about what the span skip leaves open.
+    /// over the whole segment list: the fast path deals only relevant
+    /// segments to its partitions ([`owned_whole_segments`]), so the span of
+    /// one outside the window is not among those a bound has to separate.
     fn overlap_depth(&self) -> usize {
         overlap_depth(&self.segments, self.ts_min, self.ts_max)
     }

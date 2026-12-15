@@ -390,9 +390,10 @@ pub(super) fn topk_visit_order(
 /// whose span is inverted (`min > max`), which contains no `ts`. From the
 /// catalog alone, with no I/O.
 ///
-/// It bounds how many relevant segments the segment-span skip
-/// ([`TsBound::excludes`]) can leave open under any one bound: a bound at `t`
-/// excludes every span wholly beyond `t`, and at most this many contain `t`.
+/// It is the most relevant spans any one bound `t` can lie inside. The
+/// segment-span skip ([`TsBound::excludes`]) drops a span that lies wholly
+/// above a ceiling `t` or wholly below a floor `t`, and keeps one that
+/// contains `t`.
 pub(super) fn overlap_depth(segments: &[SegmentRef], ts_min: i64, ts_max: i64) -> usize {
     // One event per span end. At equal `ts` a start sorts ahead of an end,
     // so a span that starts where another ends is counted with it.

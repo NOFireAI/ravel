@@ -496,7 +496,9 @@ reuse `plan_segment`'s own fast-path gate per segment):
 4. there are at least `target_partitions` relevant segments, so whole-segment
    round-robin still fills every partition.
 
-When any conjunct fails, the unchanged plan-then-stripe path runs. The
+When any conjunct fails, the unchanged plan-then-stripe path runs. It also
+runs for a statement that meets all of them under a `ts` TopK whose catalog
+spans do not separate its segments (see the threshold-pair text below). The
 `object_size > block_range_threshold` conjunct keeps the fast path to the band
 where it actually saves a request: at or below the threshold the plan and scan
 reads already coalesce on the one `(0, object_size)` whole-object cache key, so
@@ -1151,4 +1153,46 @@ nothing else.
 that records every GET with its range, that the scan issues no GET for an
 excluded unit (`a_unit_the_bound_excludes_is_never_fetched`) and that the
 rows equal an unskipped scan's at 1, 2 and 8 partitions
+(`threshold_fetch_returns_the_oracle_rows`).
+
+## Amendment (2026-12-15, #5173): the predicate-free fast path refuses a `ts` TopK whose spans do not separate its segments
+
+<!-- amendment-applies: sections="Amendment (2026-08-26, #693 part 3): predicate-free full-window whole-segment assignment" pointer="threshold-pair text" -->
+
+This is the second paragraph of the threshold-pair text, the one about the
+predicate-free fast path of the #693 part 3 amendment, applied with
+ADR-5173's task T3. The section above holds the first.
+
+The predicate-free fast path of the #693 part 3 text refuses a scan on the
+threshold route, with the reason `fast_path_rejected_topk_threshold`, when
+at least one relevant segment is above `plan_whole_object_bound()` and more
+than `target_partitions` relevant segments have catalog spans that share an
+instant. A TopK statement keeps the fast path, its visit order and its
+segment-span skip when its spans separate its segments, when no segment is
+planned (which includes `request-minimal`), and without a read cache.
+
+The threshold route is a confirmed `ts` TopK with a read cache (ADR-5173
+decision 1). The refusal is tested after the conjuncts of the #693 part 3
+amendment as the #739 amendment left them, so a scan one of those sends to
+the plan-then-stripe path records that conjunct's reason. A refused scan
+runs the plan-then-stripe path of the #3080 amendment unchanged, and the
+section above describes what its units carry. The number of relevant
+segments whose catalog spans share an instant is the scan's overlap depth:
+spans are inclusive at both ends, and a segment outside the query window
+or with an inverted span is not counted. The scan's explain line shows it
+as `overlap_depth=N` on the threshold route, whether or not the scan is
+refused.
+
+`crates/ravel-sql/src/logs_scan/threshold.rs` pins the depth against a
+count at every instant
+(`overlap_depth_counts_the_relevant_spans_that_share_an_instant`).
+`crates/ravel-sql/tests/logs_topk_threshold_fetch.rs` pins the refusal, its
+counter and the explain field
+(`overlapping_spans_refuse_the_fast_path_under_a_topk`), the fast path kept
+by spans that separate the segments
+(`time_disjoint_objects_keep_the_fast_path`), by a scan that plans no
+segment and by one with no read cache
+(`the_fast_path_stays_when_nothing_is_planned`), the plan reads of a
+refused statement (`a_moved_statement_plans_from_its_tail_on_every_branch`)
+and its rows against an unskipped scan's at 1, 2 and 8 partitions
 (`threshold_fetch_returns_the_oracle_rows`).
