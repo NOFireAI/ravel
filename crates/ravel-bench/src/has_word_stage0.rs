@@ -586,9 +586,11 @@ mod tests {
             assert_eq!(absent, (c.absent_share * c.rows as f64).floor() as usize);
             assert_eq!(hit + byte + absent, c.rows);
             // Hits are written in mixed case.
-            let upper =
-                |b: &&String| naive_hit(b, &c.word) && b.bytes().any(|x| b"ERO".contains(&x));
-            let lower = |b: &&String| naive_hit(b, &c.word) && b.contains(&c.word);
+            let upper = |b: &&String| {
+                b.split(' ')
+                    .any(|w| w != c.word && w.eq_ignore_ascii_case(&c.word))
+            };
+            let lower = |b: &&String| b.split(' ').any(|w| w == c.word);
             assert!(bodies.iter().filter(upper).count() > 0, "no upper-case hit");
             assert!(bodies.iter().filter(lower).count() > 0, "no lower-case hit");
         }
@@ -693,9 +695,11 @@ mod tests {
                 scan_ns: None,
                 ..figs(5.0, 10.0, 5.0)
             },
+            // Reference 1.0 would sit inside the band of kernel 1.0, so only
+            // the missing figure makes this a MISS.
             Figures {
                 reference_ns: None,
-                ..figs(5.0, 10.0, 5.0)
+                ..figs(9.0, 10.0, 1.0)
             },
             figs(5.0, f64::NAN, 5.0),
             figs(f64::INFINITY, 10.0, 5.0),
