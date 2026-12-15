@@ -2435,8 +2435,6 @@ mod reconstruct_tests {
         assert_eq!(spend.s3_bytes(AccountedOp::Get), encoded.len() as u64);
     }
 
-    /// The tenant comes from the resolver, never the identity: the same
-    /// identity under another tenant addresses a record that does not exist.
     /// A record GET charges the HTTP requests it issued beyond its first to
     /// the handle that takes the logical request (ADR-5171 decision 2), on
     /// success and on a failed GET.
@@ -2471,6 +2469,8 @@ mod reconstruct_tests {
         );
     }
 
+    /// The tenant comes from the resolver, never the identity: the same
+    /// identity under another tenant addresses a record that does not exist.
     #[tokio::test]
     async fn the_tenant_comes_from_the_resolver_not_the_identity() {
         let store = store_with_l0().await;
