@@ -574,8 +574,9 @@ unless they say measured.
   unplanned object is one unit read whole (scan.rs:279-299). The measured
   tenant has 107 such objects of at most 18,900,000 bytes each, up to
   2.02 GB that a threshold tighter than the segment's span cannot avoid.
-  ADR-2677 decision 2 skips their plans because the planned read moved
-  the same bytes as the whole read; under a bound that no longer holds.
+  ADR-2677 decision 2 skips their plans because the scan reads such an
+  object whole whatever the plan says (2677, lines 147-152). A block-exact
+  read does not, so the premise is gone on this route.
 - **A prefetch of the next units while the bound is loose.** Rejected:
   a prefetched unit is fetched before the bound that would skip it is
   read, which is the defect this ADR removes. The store's permits are
@@ -601,6 +602,55 @@ unless they say measured.
   measurement of that configuration is in hand.
 
 ## Consequences
+
+Predicted unless marked measured; the band table carries the arithmetic.
+
+- **Bytes.** The eight statements move 24.01 GB today (measured, the wire
+  column summed). Their scan phases are predicted at no more than 0.26 GB
+  together (the band table's scan column summed), plus plan and probe
+  reads of at most 0.41 GB per statement that reads BLOOM and at most
+  0.10 GB per statement that does not.
+- **Requests rise for some statements.** Today Q68 issues 218 GETs and
+  Q74 772. On the threshold route every object above 512 KiB gets a plan
+  read (395 on this tenant) and every block about three ranges. Q68 can
+  reach 2,000 or more. The design accepts that on the fit of the Context
+  section and names the measurement that would overturn it (open
+  question 1).
+- **The plan pass covers 107 more objects on this tenant.** Their tail
+  sections become plan reads, and under `--cache-admit tail` cache
+  entries, where ADR-5087's admission rule allows (see its text below).
+  The plan-carry rule of ADR-2677 decision 2 no longer covers them on
+  this route, so T1 must make a plan read of an object between 512 KiB
+  and the break-even a tail read and not a whole-object read.
+- **The fast path loses its TopK statements when a cache is wired.** A
+  `ts`-ordered TopK with no predicate, or with only a body `LIKE` or
+  regex, pays a plan pass it did not pay before. On a tenant whose
+  objects are few and small that is a net cost: at most one probe of 128
+  to 256 KiB per object (log_fetcher.rs:4919-4969). Open question 6
+  measures it cold and warm.
+- **A statement whose threshold never forms costs more than today, by a
+  bounded amount:** the narrow start (8.2 MB and 384 ranges at `P` = 32)
+  and the plan reads of objects the fast path would not have planned.
+- **Bytes read under a threshold are no longer the same on every try.**
+  Which blocks are fetched before the bound tightens depends on how the
+  partitions interleave. The rows do not. Any check that compares a
+  statement's cold bytes across tries has to leave these statements'
+  scan bytes out, as ADR-4991 already does for a `LIMIT` with no `ORDER
+  BY`; T4 does that.
+- **Memory.** A unit reserves its runs' bytes (log_fetcher.rs:9825-9826):
+  about 64 KB per partition in place of a row group or an object. The
+  threshold queue holds one entry of five integers per surviving block,
+  predicted 122,269 x 40 bytes = 4.9 MB on the measured tenant when
+  nothing is pruned, charged to the query's budget like the plan it
+  replaces.
+- **Two more constants in the fetch layer** (the narrow gap and the
+  narrow start), neither operator-visible.
+- **Documentation.** docs/query-engine.md:812-846 describes the unit
+  order and the skip and is normative for ravel-sql; T2 rewrites it in
+  the same change. The module docs of `logs_scan` (mod.rs:14-78) and
+  `threshold.rs` name "ADR-2677 decision 6"; T2 points them here.
+- **No format, proto, key layout or catalog change,** and no change to
+  what a query returns.
 
 ## Expected figures for the re-measure
 
