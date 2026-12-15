@@ -1606,7 +1606,7 @@ tree and what would settle each.
    comment. `threshold_needs_a_leading_bare_ts_and_a_full_heap`
    (threshold.rs:596-619) feeds a hand-built filter, not the sort's;
    `heap_never_full_skips_nothing`
-   (crates/ravel-sql/tests/logs_topk_threshold_skip.rs:730-740) and
+   (crates/ravel-sql/tests/logs_topk_threshold_skip.rs:731-740) and
    `differential_against_the_unpruned_path` (threshold.rs:1156-1202) pin
    outcomes that would break if it failed badly, and neither reads the
    filter's sequence. Stage A needs less than monotonicity (decision 3:
@@ -1621,7 +1621,7 @@ tree and what would settle each.
 3. **Live GETs per single-block open, for tail and section placement.**
    Not determined. The stage A counterpart is the spare GET a unit may
    need when its segment's tail sections were not carried (the carry is
-   bounded, plan.rs:806-819). Settled for stage A by
+   bounded, plan.rs:817-827). Settled for stage A by
    `thresholdUnitGetRequests` over `thresholdUnitsFetched` on T6's cold
    and hot tries; for stage B by a recording-store test of a one-block
    subset open with and without a carried footer and sections, in that
@@ -1656,4 +1656,61 @@ tree and what would settle each.
 
 ## Open questions
 
-PENDING: open-questions
+Each is a question the code and the inputs cannot answer, with the
+measurement that does. All run on the box of the measured run, same
+tenant and adapter flags, and change one variable. T6 writes the expected
+figure on issue #5173 before each. Questions 1, 2 and 6 are the inputs
+to the stage B decision.
+
+1. **What does a small ranged GET cost on this box?** The Context fit
+   has no request term at 218 to 2,126 GETs of a megabyte or more each.
+   Stage B would issue thousands of GETs of tens of kilobytes, and Q74's
+   plan probes under stage A are 288 to 576 GETs of 128 to 256 KiB.
+   Measurement, with no product change: through the object-store adapter
+   the server uses, at 32 permits, 2,000 ranged GETs at each of 16 KiB,
+   64 KiB, 512 KiB and 3.4 MB, at random offsets of the tenant's objects;
+   report wall per GET and per GB at each size. Predicted if bytes were
+   all that counted: 2.3 ms for a 3.4 MB range and under 0.1 ms for a
+   64 KiB one. The reference profile's 70 ms a request, one at a time,
+   is the other end. If no tool issues such reads through that adapter,
+   T6 says so and the measurement becomes the first task of the stage B
+   ADR.
+2. **How far past the needed units does a 32-partition scan go?**
+   Predicted at most `2 x P` = 64. Measurement: `thresholdUnitsFetched -
+   thresholdUnitsDecoded` per statement at `--sql-partition-count` 1, 8
+   and 32. At one partition the excess isolates the delay between the
+   scan and the heap; the growth with `P` is the interleaving.
+3. **Does a filter above the scan hold the bound back for Q68, Q69, Q72
+   and Q73?** A `FilterExec` hands on rows only when it has a batch.
+   Predicted: no more than a unit per partition, because one row-group
+   unit fills a batch at a 3.3% match rate (decision 2). Measurement:
+   the one-partition run of question 2 for those four, against Q70,
+   which has no such filter.
+4. **Is `P` the right side of the overlap-depth comparison?** The
+   measured tenant has one depth, predicted far above 32. Measurement:
+   `D` for every tenant T6 can reach, from the catalog alone, and for
+   any with `D` at or under 32, the GETs and wire of a no-predicate
+   `ORDER BY ts DESC LIMIT 100` against decision 2's predicted 32 to 64
+   objects opened. Until such a tenant is measured the rule is
+   conservative in one direction only: where it keeps the fast path, the
+   statement reads what it reads today.
+5. **What does an ascending TopK save with merged runs?** Measurement:
+   Q70 and Q74 with `ORDER BY ts ASC`, reading `thresholdUnitsFetched`,
+   `thresholdUnitWireBytes` and the row groups per fetched unit, beside
+   their descending forms. A unit wire several times the descending one
+   is the case for one row group per ascending unit.
+6. **How much of each statement is the 107 small objects?** Measurement:
+   `unplannedSegmentsOpened` and `unplannedWireBytes` per statement, cold
+   and hot, beside `thresholdUnitWireBytes` and the plan entry. This
+   says which of stage B's three outcomes applies.
+7. **What does the plan pass cost Q74, cold and hot?** Predicted cold:
+   288 to 576 plan GETs and 0.04 to 0.09 GB, where it has none today.
+   Hot: at most 0.02 GB. Measurement: Q74's plan entry on its cold and
+   hot tries, and the tail-cache ratio the kit already reports.
+8. **Does ADR-0774's row fetch pay the policy's gap for a block list?**
+   Its phase 2 reads a block list through the same gap and coverage
+   rules a unit's read uses. Measurement: a variant of Q73 that selects
+   enough columns to cross the eight-column threshold
+   (crates/ravel-sql/src/config.rs:38-48); read the `fetch` entry's wire
+   bytes against 100 rows' blocks. A figure in megabytes per block is
+   the same cost in another phase and gets its own issue.
