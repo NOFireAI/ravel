@@ -3780,8 +3780,287 @@ mod unit_queue_tests {
         (groups, units)
     }
 
+    /// What a block's level-0 entry stores about its rows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stored {
+        Ordered,
+        Absent,
+        Inverted,
+    }
+
+    /// One block: two rows, at `lo` and `lo + width`, and its level-0 entry.
+    #[derive(Clone, Copy, Debug)]
+    struct BlockSpec {
+        lo: i64,
+        width: i64,
+        stored: Stored,
+    }
+
+    impl BlockSpec {
+        fn hi(self) -> i64 {
+            self.lo + self.width
+        }
+
+        fn entry(self) -> Option<(i64, i64)> {
+            match self.stored {
+                Stored::Ordered => Some((self.lo, self.hi())),
+                Stored::Absent => None,
+                Stored::Inverted => Some((self.hi() + 1, self.lo)),
+            }
+        }
+    }
+
+    /// One segment of twelve blocks: planned with `survivors`, or unplanned.
+    /// Its catalog span covers every block's rows unless `inverted_span`.
+    #[derive(Clone, Debug)]
+    struct SegSpec {
+        blocks: Vec<BlockSpec>,
+        survivors: Option<Vec<usize>>,
+        inverted_span: bool,
+    }
+
+    impl SegSpec {
+        fn span(&self) -> (i64, i64) {
+            let min = self.blocks.iter().map(|b| b.lo).min().unwrap_or(0);
+            let max = self.blocks.iter().map(|b| b.hi()).max().unwrap_or(0);
+            if self.inverted_span {
+                (max + 1, min)
+            } else {
+                (min, max)
+            }
+        }
+
+        fn rows(&self, blocks: &[usize]) -> Vec<i64> {
+            blocks
+                .iter()
+                .flat_map(|&b| [self.blocks[b].lo, self.blocks[b].hi()])
+                .collect()
+        }
+    }
+
+    fn seg_spec() -> impl Strategy<Value = SegSpec> {
+        let block = (
+            -20i64..60,
+            0i64..6,
+            prop_oneof![
+                6 => Just(Stored::Ordered),
+                1 => Just(Stored::Absent),
+                1 => Just(Stored::Inverted),
+            ],
+        )
+            .prop_map(|(lo, width, stored)| BlockSpec { lo, width, stored });
+        (
+            proptest::collection::vec(block, BLOCKS),
+            proptest::option::weighted(0.7, proptest::collection::btree_set(0..BLOCKS, 1..=BLOCKS)),
+            proptest::bool::weighted(0.15),
+        )
+            .prop_map(|(blocks, survivors, inverted_span)| SegSpec {
+                blocks,
+                survivors: survivors.map(|s| s.into_iter().collect()),
+                inverted_span,
+            })
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// A take under a TopK bound, as the scan makes it
+        /// ([`OwnedSeg::excluded_by`] on the bound current at the take),
+        /// over segments whose blocks carry any level-0 entries, absent and
+        /// inverted ones included, in any group size, survivor set, partition
+        /// count and mode, with the queue ordered in one direction and the
+        /// bound in either. The bound at each take is absent or any value no
+        /// tighter than the `k`-th best row fetched so far, so it can loosen
+        /// from one take to the next.
+        ///
+        /// Every surviving block is in exactly one taken unit, and so is
+        /// every unplanned segment: a unit is fetched once or excluded once.
+        /// A unit's pair is the least minimum and greatest maximum of its
+        /// own blocks' entries, absent when one of them is absent or
+        /// inverted, or the stored catalog span for an unplanned segment and
+        /// on the route that publishes a segment whole. A unit is excluded
+        /// exactly when its pair is ordered and strictly beyond the bound,
+        /// and no excluded unit holds one of the best `k` rows of the scan.
+        ///
+        /// Fails against a floor tested against the pair's minimum (a unit
+        /// that straddles the floor is excluded while it holds a row of the
+        /// answer) and against an exclusion decided from the unit's sort key
+        /// (in a queue ordered ascending the key is the unit's minimum, and
+        /// a floor above it excludes a unit whose maximum is in the answer).
+        #[test]
+        fn every_unit_is_fetched_once_or_excluded_once(
+            specs in proptest::collection::vec(seg_spec(), 1..5),
+            group_blocks in prop_oneof![Just(1usize), Just(2), Just(3), Just(4), Just(6)],
+            stripe in any::<bool>(),
+            order_ascending in any::<bool>(),
+            bound_ascending in any::<bool>(),
+            reversed in any::<bool>(),
+            n in 1usize..6,
+            k in 1usize..12,
+            slack in proptest::collection::vec(proptest::option::weighted(0.85, 0i64..4), 1..8),
+        ) {
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let dirs = dirs_grouped(group_blocks);
+            let refs: Vec<SegmentRef> = specs
+                .iter()
+                .enumerate()
+                .map(|(s, spec)| {
+                    let (min, max) = spec.span();
+                    SegmentRef {
+                        min_event_ts_ns: min,
+                        max_event_ts_ns: max,
+                        ..seg_ref(&format!("seg{s}"))
+                    }
+                })
+                .collect();
+            let segs: Vec<Option<PlannedUnit>> = specs
+                .iter()
+                .map(|spec| {
+                    spec.survivors.clone().map(|indices| {
+                        let mut planned = PlannedBlocks::new(
+                            indices,
+                            Arc::clone(&dirs),
+                            budget.reserve(0).expect("reserve"),
+                        );
+                        rebound(&mut planned, |b| spec.blocks.get(b).and_then(|block| block.entry()));
+                        PlannedUnit {
+                            planned: Some(planned),
+                            stats: ScanStats::default(),
+                            footer: None,
+                        }
+                    })
+                })
+                .collect();
+            let unplanned = specs.iter().map(|spec| spec.survivors.is_none()).collect();
+            let direction = if order_ascending {
+                TopKDirection::Ascending
+            } else {
+                TopKDirection::Descending
+            };
+            let counts = PlanCounts::assemble(
+                segs,
+                unplanned,
+                0,
+                KeyIndexPruning::default(),
+                &refs,
+                stripe,
+                Some(direction),
+            );
+            let mut order: Vec<usize> = (0..specs.len()).collect();
+            if reversed {
+                order.reverse();
+            }
+            let queue = UnitQueue::new(counts.publish(&refs, &order, stripe, n));
+
+            // (segment, blocks, excluded) per take.
+            let mut decisions: Vec<(usize, Vec<usize>, bool)> = Vec::new();
+            let mut fetched: Vec<i64> = Vec::new();
+            while let Some(owned) = queue.take_next() {
+                let spec = &specs[owned.ordinal];
+                let blocks: Vec<usize> = if owned.unplanned {
+                    (0..BLOCKS).collect()
+                } else {
+                    owned.indices.clone()
+                };
+                let pair = if owned.unplanned || !stripe {
+                    Some(spec.span())
+                } else {
+                    blocks
+                        .iter()
+                        .map(|&b| spec.blocks[b])
+                        .try_fold(None, |acc: Option<(i64, i64)>, block| {
+                            (block.stored == Stored::Ordered).then(|| {
+                                let (min, max) = acc.unwrap_or((block.lo, block.hi()));
+                                Some((min.min(block.lo), max.max(block.hi())))
+                            })
+                        })
+                        .flatten()
+                };
+                prop_assert_eq!(owned.pair, pair, "segment {} blocks {:?}", owned.ordinal, blocks);
+
+                let bound = slack[decisions.len() % slack.len()].and_then(|slack| {
+                    let mut best = fetched.clone();
+                    best.sort_unstable();
+                    if bound_ascending {
+                        best.get(k - 1).map(|&t| TsBound::Ceiling(t + slack))
+                    } else {
+                        best.reverse();
+                        best.get(k - 1).map(|&t| TsBound::Floor(t - slack))
+                    }
+                });
+                let excluded = bound.is_some_and(|bound| owned.excluded_by(bound));
+                let beyond = match (bound, pair) {
+                    (Some(TsBound::Floor(t)), Some((min, max))) => min <= max && max < t,
+                    (Some(TsBound::Ceiling(t)), Some((min, max))) => min <= max && min > t,
+                    _ => false,
+                };
+                prop_assert_eq!(
+                    excluded,
+                    beyond,
+                    "segment {} blocks {:?} pair {:?} under {:?}",
+                    owned.ordinal,
+                    blocks,
+                    pair,
+                    bound
+                );
+                if !excluded {
+                    fetched.extend(spec.rows(&blocks));
+                }
+                decisions.push((owned.ordinal, blocks, excluded));
+            }
+            prop_assert!(queue.take_next().is_none());
+
+            for (s, spec) in specs.iter().enumerate() {
+                let mine: Vec<&Vec<usize>> =
+                    decisions.iter().filter(|d| d.0 == s).map(|d| &d.1).collect();
+                match &spec.survivors {
+                    None => prop_assert_eq!(mine.len(), 1, "unplanned segment {}", s),
+                    Some(survivors) => {
+                        for b in 0..BLOCKS {
+                            let holders = mine.iter().filter(|blocks| blocks.contains(&b)).count();
+                            prop_assert_eq!(
+                                holders,
+                                usize::from(survivors.contains(&b)),
+                                "segment {} block {}",
+                                s,
+                                b
+                            );
+                        }
+                        prop_assert!(mine.iter().all(|blocks| !blocks.is_empty()));
+                    }
+                }
+            }
+
+            let mut all: Vec<i64> = decisions
+                .iter()
+                .flat_map(|d| specs[d.0].rows(&d.1))
+                .collect();
+            all.sort_unstable();
+            if !bound_ascending {
+                all.reverse();
+            }
+            match all.get(k - 1) {
+                None => prop_assert!(
+                    decisions.iter().all(|d| !d.2),
+                    "fewer than {} rows, nothing is excluded",
+                    k
+                ),
+                Some(&cut) => {
+                    for (s, blocks, _) in decisions.iter().filter(|d| d.2) {
+                        for row in specs[*s].rows(blocks) {
+                            prop_assert!(
+                                if bound_ascending { row > cut } else { row < cut },
+                                "segment {} blocks {:?} is excluded and holds {}, the cut is {}",
+                                s,
+                                blocks,
+                                row,
+                                cut
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         /// Whatever the plan's shape, mode, partition count, publication
         /// direction (issue #3192) and the order partitions happen to take
