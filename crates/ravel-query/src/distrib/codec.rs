@@ -1565,18 +1565,18 @@ pub fn encode_accounting(snap: &QueryAccountingSnapshot) -> pb::QueryAccountingS
         bytes_reused: snap.bytes_reused,
         data_objects_touched: snap.data_objects_touched,
         peak_intermediate_bytes: snap.peak_intermediate_bytes,
+        s3_get_extra_requests: snap.s3_get_extra_requests(),
     }
 }
 
 /// Inverse of [`encode_accounting`]. Total and infallible: every field is a
 /// plain `u64`.
 ///
-/// The wire message has no field for `s3_get_extra_requests` (ADR-5171
-/// decision 2), so a snapshot decoded from a worker carries 0 there whatever
-/// the worker counted. A coordinator that folds worker summaries therefore
-/// reports a lower bound for the query's extra GET requests: its own, without
-/// its workers'. That holds until task T1d of ADR-5171 adds the field
-/// (decision 3).
+/// `s3_get_extra_requests` is wire field 17 (ADR-5171 decision 3). A message
+/// with no field 17, which is what a worker built before the field sends,
+/// decodes to 0 extra requests. A coordinator that folds such a summary adds
+/// nothing for that slice, so its figure for the query leaves that worker's
+/// extra GET requests out.
 pub fn decode_accounting(snap: pb::QueryAccountingSnapshot) -> QueryAccountingSnapshot {
     let mut s3_requests = [0u64; ravel_types::accounting::ACCOUNTED_OP_COUNT];
     let mut s3_bytes = [0u64; ravel_types::accounting::ACCOUNTED_OP_COUNT];
@@ -1589,9 +1589,7 @@ pub fn decode_accounting(snap: pb::QueryAccountingSnapshot) -> QueryAccountingSn
     QueryAccountingSnapshot {
         s3_requests,
         s3_bytes,
-        // Not on the wire yet (ADR-5171 decision 3, task T1d): see this
-        // function's doc comment.
-        s3_get_extra_requests: 0,
+        s3_get_extra_requests: snap.s3_get_extra_requests,
         cache_hits: snap.cache_hits,
         cache_misses: snap.cache_misses,
         cache_bytes: snap.cache_bytes,
