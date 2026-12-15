@@ -86,6 +86,7 @@ use rand::{RngExt, SeedableRng};
 use ravel_bench::run_census;
 use ravel_commit::keys;
 use ravel_commit::record::{self, NewCommitRecord};
+use ravel_logseg::writer::EncodeSections;
 use ravel_logseg::{
     AttrValue, LogRecord, ObjectIdentity, PageChoice, Predicate, RlogConfig, RlogReader,
     RlogWriter, stream_attrs_bytes,
@@ -2846,6 +2847,9 @@ struct BuildTimers {
     append_ns: Option<u64>,
     cut_ns: Option<u64>,
     encode_ns: Option<u64>,
+    /// The writer's encode sections in `EncodeSections::fields` order, each
+    /// read from the event field `encode_sections_` plus its name.
+    sections: [Option<u64>; 9],
 }
 
 impl BuildTimers {
@@ -2854,15 +2858,49 @@ impl BuildTimers {
             e.and_then(|e| e.fields.get(key))
                 .and_then(|v| v.parse::<u64>().ok())
         };
+        let names = EncodeSections::default().fields();
+        let mut sections = [None; 9];
+        for (slot, (name, _)) in sections.iter_mut().zip(names) {
+            *slot = get(&format!("encode_sections_{name}"));
+        }
         BuildTimers {
             read_ns: get("read_ns"),
             order_ns: get("order_ns"),
             append_ns: get("append_ns"),
             cut_ns: get("cut_ns"),
             encode_ns: get("encode_ns"),
+            sections,
         }
     }
+
+    /// The nine sections' sum in nanoseconds, `None` when any is absent.
+    fn sections_sum_ns(&self) -> Option<u64> {
+        self.sections
+            .iter()
+            .try_fold(0u64, |sum, s| Some(sum.saturating_add((*s)?)))
+    }
+
+    /// Share of `encode_ns` the sections leave unattributed, in percent and
+    /// signed: negative when they sum to more than `encode_ns`. `None` when
+    /// `encode_ns` is absent or zero or any section is absent.
+    fn unattributed_pct(&self) -> Option<f64> {
+        let encode = self.encode_ns.filter(|e| *e > 0)?;
+        let sum = self.sections_sum_ns()?;
+        Some(100.0 * (i128::from(encode) - i128::from(sum)) as f64 / encode as f64)
+    }
 }
+
+/// The key a section's per-record wall figure is reported under: the field
+/// name without its trailing `_ns`.
+fn section_key(field: &str) -> String {
+    format!(
+        "build_encode_{}_wall_us_per_record",
+        field.strip_suffix("_ns").unwrap_or(field)
+    )
+}
+
+const SECTIONS_SUM_KEY: &str = "build_encode_sections_sum_wall_us_per_record";
+const UNATTRIBUTED_KEY: &str = "build_encode_unattributed_pct";
 
 /// The scatter route's stages, split at its events: the spill (read-mode
 /// event to the spill event: the route's checks and reservation, then
@@ -2895,7 +2933,8 @@ fn scatter_stages(
         (Some(a), Some(b)) if end.cpu_s > 0.0 => Some((a.1 + b.1) / end.cpu_s),
         _ => None,
     };
-    json!({
+    let unattributed = timers.unattributed_pct();
+    let mut stages = json!({
         "cpu_us_per_record": per_record_us(end.cpu_s),
         "pre_route_cpu_us_per_record": cpu_us(window(Some(Mark { wall_s: 0.0, cpu_s: 0.0 }), plan)),
         "spill_wall_s": wall(spill_w),
@@ -2910,7 +2949,17 @@ fn scatter_stages(
         "build_append_wall_us_per_record": ns_us(timers.append_ns),
         "build_cut_wall_us_per_record": ns_us(timers.cut_ns),
         "build_encode_wall_us_per_record": ns_us(timers.encode_ns),
-    })
+    });
+    for ((name, _), ns) in EncodeSections::default()
+        .fields()
+        .iter()
+        .zip(timers.sections)
+    {
+        stages[section_key(name)] = json!(ns_us(ns));
+    }
+    stages[SECTIONS_SUM_KEY] = json!(unattributed.and(ns_us(timers.sections_sum_ns())));
+    stages[UNATTRIBUTED_KEY] = json!(unattributed);
+    stages
 }
 
 /// The published output's identity: the L1 segment keys sorted, a blake3
@@ -3569,6 +3618,10 @@ fn f(v: &Value) -> String {
 }
 
 fn print_table(doc: &Value) {
+    eprint!("{}", render_table(doc));
+}
+
+fn render_table(doc: &Value) -> String {
     let r = &doc["run"];
     let mut out = String::new();
     let _ = writeln!(out, "== rlog compaction profile (issue #3819) ==");
@@ -3716,6 +3769,18 @@ fn print_table(doc: &Value) {
         f(&st["build_cut_wall_us_per_record"]),
         f(&st["build_encode_wall_us_per_record"]),
         f(&st["part_put_wall_us_per_record"]),
+    );
+    let sections: Vec<String> = EncodeSections::default()
+        .fields()
+        .iter()
+        .map(|(name, _)| format!("{name} {}", f(&st[section_key(name)])))
+        .collect();
+    let _ = writeln!(
+        out,
+        "scatter encode sections (wall us/record): {} | sum {} | unattributed {} %",
+        sections.join(" "),
+        f(&st[SECTIONS_SUM_KEY]),
+        f(&st[UNATTRIBUTED_KEY]),
     );
     let id = &r["output_identity"];
     for key in id["l1_segment_keys"].as_array().into_iter().flatten() {
@@ -3891,7 +3956,7 @@ fn print_table(doc: &Value) {
         );
     }
     print_census(&mut out, &doc["copy_census"]);
-    eprint!("{out}");
+    out
 }
 
 fn pct(v: &Value) -> String {
@@ -4411,6 +4476,7 @@ fn main() {
         && std::env::var_os(ravel_bench::profiling::PROFILE_ENV).is_some_and(|p| !p.is_empty());
     let mut failures = check_figures(&doc, inputs, args.page_choice_ab, profiled);
     failures.extend(check_route(&doc, &args));
+    failures.extend(check_scatter_stages(&doc, MAX_ENCODE_UNATTRIBUTED_PCT));
     failures.extend(check_two_level(&doc, &args));
     failures.extend(check_workload(&doc, &args));
     failures.extend(check_copy_census(&doc, args.copy_census));
@@ -4659,6 +4725,72 @@ const LEVELS_SHARE_BAND: (f64, f64) = (0.80, 1.0);
 /// bucket through level 1 (`level1_groups` above zero). The figures are the
 /// request ledger's, so a run whose route fell back fails whatever the flags
 /// asked for.
+/// The largest share of `encode_ns` the nine encode sections may leave
+/// unattributed. What lies outside them is the finish call's entry and
+/// return around the columnar build (writer construction, `push_columnar`'s
+/// validation and the routing in `build`); the same band
+/// `rlog_writer_path_ab` holds its `MAX_UNATTRIBUTED_PCT` to for that window.
+const MAX_ENCODE_UNATTRIBUTED_PCT: f64 = 5.0;
+
+/// The scatter route's build timers: each is reported once, non-null, the
+/// route built the unit in one built event, and the encode sections account
+/// for `encode_ns` within `max_unattributed_pct`. Checks nothing on another
+/// route.
+fn check_scatter_stages(doc: &Value, max_unattributed_pct: f64) -> Vec<String> {
+    let run = &doc["run"];
+    if run["route"] != "scatter" {
+        return Vec::new();
+    }
+    let mut failures = Vec::new();
+    if run["scatter"]["built_events"].as_u64() != Some(1) {
+        failures.push(format!(
+            "scatter route: built_events {}, want exactly 1",
+            run["scatter"]["built_events"]
+        ));
+    }
+    let text = serde_json::to_string(run).unwrap_or_default();
+    let mut keys: Vec<String> = [
+        "build_read",
+        "build_order",
+        "build_append",
+        "build_cut",
+        "build_encode",
+    ]
+    .iter()
+    .map(|k| format!("{k}_wall_us_per_record"))
+    .collect();
+    keys.extend(
+        EncodeSections::default()
+            .fields()
+            .iter()
+            .map(|(name, _)| section_key(name)),
+    );
+    keys.push(SECTIONS_SUM_KEY.to_string());
+    keys.push(UNATTRIBUTED_KEY.to_string());
+    for key in &keys {
+        let quoted = serde_json::to_string(key).unwrap_or_default();
+        let count = text.matches(&format!("{quoted}:")).count();
+        let value = &run["scatter"]["stages"][key.as_str()];
+        if count != 1 || value.is_null() {
+            failures.push(format!(
+                "scatter stage {key}: reported {count} times, value {value}"
+            ));
+        }
+    }
+    if let Some(pct) = run["scatter"]["stages"][UNATTRIBUTED_KEY].as_f64() {
+        if pct < 0.0 {
+            failures.push(format!(
+                "encode sections sum to more than encode_ns: unattributed {pct:.2} percent"
+            ));
+        } else if pct > max_unattributed_pct {
+            failures.push(format!(
+                "encode sections leave {pct:.2} percent of encode_ns unattributed, above {max_unattributed_pct}"
+            ));
+        }
+    }
+    failures
+}
+
 fn check_route(doc: &Value, args: &Args) -> Vec<String> {
     let mut failures = Vec::new();
     let run = &doc["run"];
@@ -5731,6 +5863,10 @@ mod tests {
     }
 
     fn compact_small(args: &Args) -> Compacted {
+        compact_small_with(args, Arc::new(Mutex::new(Vec::new())))
+    }
+
+    fn compact_small_with(args: &Args, events: Arc<Mutex<Vec<CapturedEvent>>>) -> Compacted {
         let writer_id = Uuid::from_u128(u128::from(args.seed) << 64 | 0x3819);
         let objects = build_objects(args, writer_id, 1);
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -5738,17 +5874,12 @@ mod tests {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        rt.block_on(run_tuned(
-            args,
-            &objects,
-            Arc::new(Mutex::new(Vec::new())),
-            |config| {
-                config.geometry_floor_decoded_rows = 0;
-                config.rlog_l1_part_memory_target_bytes = Some(4 << 20);
-                config.rlog_max_l1_part_bytes = Some(4 << 20);
-                config.rlog_run_memory_target_bytes = 1 << 20;
-            },
-        ))
+        rt.block_on(run_tuned(args, &objects, events, |config| {
+            config.geometry_floor_decoded_rows = 0;
+            config.rlog_l1_part_memory_target_bytes = Some(4 << 20);
+            config.rlog_max_l1_part_bytes = Some(4 << 20);
+            config.rlog_run_memory_target_bytes = 1 << 20;
+        }))
     }
 
     #[test]
@@ -5773,6 +5904,205 @@ mod tests {
         assert_eq!(s["output_identity"], r["output_identity"]);
         let doc = json!({"run": s});
         assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+    }
+
+    fn section_names() -> Vec<&'static str> {
+        EncodeSections::default()
+            .fields()
+            .iter()
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    #[test]
+    fn a_scatter_run_reports_each_encode_section_once() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let args = small_bucket(
+            scratch.path(),
+            &["--scatter", "--scatter-scratch-need-percent", "1000"],
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(EventCapture {
+                events: Arc::clone(&events),
+            })
+            .with(tracing_subscriber::filter::LevelFilter::INFO);
+        let guard = tracing::subscriber::set_default(subscriber);
+        let compacted = compact_small_with(&args, events);
+        drop(guard);
+
+        let run = &compacted.report;
+        assert_eq!(run["route"], "scatter", "{}", run["scatter"]);
+        assert_eq!(run["scatter"]["built_events"].as_u64(), Some(1));
+        let doc = json!({"run": run});
+        let text = serde_json::to_string(run).expect("json");
+        let stages = &run["scatter"]["stages"];
+        let mut total = 0.0;
+        for name in section_names() {
+            let key = section_key(name);
+            let quoted = serde_json::to_string(&key).expect("json");
+            assert_eq!(text.matches(&format!("{quoted}:")).count(), 1, "{key}");
+            total += stages[key.as_str()]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{key} is not a number: {}", stages[key.as_str()]));
+        }
+        let sum = stages[SECTIONS_SUM_KEY].as_f64().expect("sum is a number");
+        assert!(
+            (total - sum).abs() <= 1e-9 * sum.abs().max(1.0),
+            "{total} {sum}"
+        );
+        // hygiene-allow: wall-clock -- the sections and encode_ns are two windows of one monotonic clock, one inside the other
+        assert!(sum > 0.0, "{sum}");
+        let pct = stages[UNATTRIBUTED_KEY].as_f64().expect("pct is a number");
+        // hygiene-allow: wall-clock -- the sections and encode_ns are two windows of one monotonic clock, one inside the other
+        assert!(pct >= 0.0, "{pct}");
+        assert_eq!(check_scatter_stages(&doc, 50.0), Vec::<String>::new());
+
+        let table = render_table(&doc);
+        let line_start = "scatter encode sections (wall us/record):";
+        assert_eq!(table.matches(line_start).count(), 1, "{table}");
+        let line = table
+            .lines()
+            .find(|l| l.starts_with(line_start))
+            .expect("section line");
+        for name in section_names() {
+            assert_eq!(line.matches(name).count(), 1, "{name} in {line}");
+        }
+    }
+
+    fn complete_scatter_doc() -> Value {
+        let mut stages = serde_json::Map::new();
+        for key in [
+            "build_read_wall_us_per_record",
+            "build_order_wall_us_per_record",
+            "build_append_wall_us_per_record",
+            "build_cut_wall_us_per_record",
+            "build_encode_wall_us_per_record",
+        ] {
+            stages.insert(key.to_string(), json!(1.5));
+        }
+        for name in section_names() {
+            stages.insert(section_key(name), json!(1.0));
+        }
+        stages.insert(SECTIONS_SUM_KEY.to_string(), json!(9.0));
+        stages.insert(UNATTRIBUTED_KEY.to_string(), json!(2.0));
+        json!({"run": {
+            "route": "scatter",
+            "scatter": {"built_events": 1, "stages": Value::Object(stages)},
+        }})
+    }
+
+    #[test]
+    fn check_scatter_stages_passes_a_complete_scatter_doc() {
+        assert_eq!(
+            check_scatter_stages(&complete_scatter_doc(), 5.0),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn check_scatter_stages_refuses_a_missing_or_duplicated_section() {
+        let key = section_key("bloom_ns");
+        let mut doc = complete_scatter_doc();
+        doc["run"]["scatter"]["stages"]
+            .as_object_mut()
+            .expect("stages")
+            .remove(&key);
+        let failures = check_scatter_stages(&doc, 5.0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with(&format!("scatter stage {key}: reported 0 times")),
+            "{failures:?}"
+        );
+
+        let mut doc = complete_scatter_doc();
+        doc["run"]["elsewhere"] = json!({ key.as_str(): 1.0 });
+        let failures = check_scatter_stages(&doc, 5.0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with(&format!("scatter stage {key}: reported 2 times")),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn check_scatter_stages_refuses_a_sum_outside_the_band() {
+        let with = |pct: Value| {
+            let mut doc = complete_scatter_doc();
+            doc["run"]["scatter"]["stages"][UNATTRIBUTED_KEY] = pct;
+            check_scatter_stages(&doc, 5.0)
+        };
+        assert_eq!(with(json!(5.0)), Vec::<String>::new());
+        assert_eq!(with(json!(0.0)), Vec::<String>::new());
+        let over = with(json!(5.1));
+        assert_eq!(over.len(), 1, "{over:?}");
+        assert!(over[0].contains("above 5"), "{over:?}");
+        let negative = with(json!(-0.5));
+        assert_eq!(negative.len(), 1, "{negative:?}");
+        assert!(
+            negative[0].contains("encode sections sum to more than encode_ns"),
+            "{negative:?}"
+        );
+        let null = with(Value::Null);
+        assert_eq!(null.len(), 1, "{null:?}");
+        assert!(null[0].starts_with(&format!("scatter stage {UNATTRIBUTED_KEY}:")));
+    }
+
+    #[test]
+    fn check_scatter_stages_refuses_a_scatter_run_without_one_built_event() {
+        for n in [0, 2] {
+            let mut doc = complete_scatter_doc();
+            doc["run"]["scatter"]["built_events"] = json!(n);
+            let failures = check_scatter_stages(&doc, 5.0);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert!(
+                failures[0].contains(&format!("built_events {n}, want exactly 1")),
+                "{failures:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_scatter_stages_checks_nothing_on_another_route() {
+        let mut doc = complete_scatter_doc();
+        doc["run"]["route"] = json!("two_level");
+        for (_, v) in doc["run"]["scatter"]["stages"]
+            .as_object_mut()
+            .expect("stages")
+        {
+            *v = Value::Null;
+        }
+        doc["run"]["scatter"]["built_events"] = json!(0);
+        assert_eq!(check_scatter_stages(&doc, 5.0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn build_timers_read_every_section_the_writer_names() {
+        let mut fields = BTreeMap::new();
+        for (i, name) in section_names().iter().enumerate() {
+            fields.insert(format!("encode_sections_{name}"), (100 + i).to_string());
+        }
+        fields.insert("encode_ns".to_string(), "5000".to_string());
+        let event = CapturedEvent {
+            at: Instant::now(),
+            cpu_s: 0.0,
+            level: tracing::Level::INFO,
+            message: BUILT_EVENT.to_string(),
+            fields: fields.clone(),
+        };
+        let timers = BuildTimers::from_event(Some(&event));
+        let want: Vec<Option<u64>> = (0..9).map(|i| Some(100 + i)).collect();
+        assert_eq!(timers.sections.to_vec(), want);
+        assert_eq!(timers.encode_ns, Some(5000));
+
+        let missing = format!("encode_sections_{}", section_names()[3]);
+        fields.remove(&missing);
+        let event = CapturedEvent { fields, ..event };
+        let timers = BuildTimers::from_event(Some(&event));
+        let mut want = want;
+        want[3] = None;
+        assert_eq!(timers.sections.to_vec(), want);
+        assert_eq!(timers.sections_sum_ns(), None);
     }
 
     #[test]
