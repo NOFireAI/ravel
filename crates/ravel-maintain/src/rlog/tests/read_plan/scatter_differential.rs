@@ -2168,3 +2168,112 @@ async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_it
         }
     }
 }
+
+/// The three idle tier fields of a route line, each of which the line
+/// carries exactly once: `cpu_idle_cores`, `cpu_idle_peak_running` and
+/// `cpu_idle_busy_ns`.
+fn cpu_idle_fields(line: &str) -> [u64; 3] {
+    [
+        "cpu_idle_cores",
+        "cpu_idle_peak_running",
+        "cpu_idle_busy_ns",
+    ]
+    .map(|name| log_field_once(line, name))
+}
+
+/// F2 built by the route on a unit share of 2 of 8 cores (four units at
+/// once), with 4 spill workers: with no CPU budget, under the budget alone,
+/// and under the budget with
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`]. The three legs leave the
+/// same objects, byte for byte. The route's line carries the three idle
+/// fields once each: all 0 in the first two legs, and in the third the idle
+/// permits (the 6 cores above the share, or the process pool's threads when
+/// another test started it with fewer), a peak from 1 to that count and the
+/// time steps ran under idle permits, beside a share of 2 whose peak is 2.
+/// The idle setting alone, with no budget, changes nothing.
+#[tokio::test]
+async fn f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures() {
+    let fixture = f2();
+    let route = CompactorConfig {
+        rlog_scatter_route: true,
+        unit_concurrency: 4,
+        ..f2_config(&fixture).await
+    };
+    assert!(
+        !route.rlog_unit_cpu_idle_cores,
+        "idle cores are off by default"
+    );
+    let knobs = || Knobs {
+        cores: Some(8),
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(4),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let built = |leg: &Leg| {
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture));
+        leg.run.line("scatter route built the unit")
+    };
+
+    let off = leg(&fixture, &route, fresh_scratch("scatter-idle-off"), knobs()).await;
+    let line = built(&off);
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{line}");
+    let reference = snapshot(&off.store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+    let same_objects = |name: &str, objects: &BTreeMap<String, Bytes>| {
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>(),
+            "{name}: the same keys"
+        );
+        for (key, bytes) in &reference {
+            assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+        }
+    };
+
+    let idle_alone = CompactorConfig {
+        rlog_unit_cpu_idle_cores: true,
+        ..route.clone()
+    };
+    let name = "scatter-idle-without-budget";
+    let alone = leg(&fixture, &idle_alone, fresh_scratch(name), knobs()).await;
+    let line = built(&alone);
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{name}: {line}");
+    same_objects(name, &snapshot(&alone.store).await);
+
+    let budgeted = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        ..route.clone()
+    };
+    let name = "scatter-idle-budget-alone";
+    let share_only = leg(&fixture, &budgeted, fresh_scratch(name), knobs()).await;
+    let line = built(&share_only);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    assert!(busy_ns > 0, "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{name}: {line}");
+    same_objects(name, &snapshot(&share_only.store).await);
+
+    let on_idle = CompactorConfig {
+        rlog_unit_cpu_idle_cores: true,
+        ..budgeted.clone()
+    };
+    let name = "scatter-idle-on";
+    let idle = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
+    let line = built(&idle);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    assert!(busy_ns > 0, "{name}: {line}");
+    let [idle_cores, idle_peak, idle_busy_ns] = cpu_idle_fields(&line);
+    assert!((1..=6).contains(&idle_cores), "{name}: {line}");
+    assert!((1..=idle_cores).contains(&idle_peak), "{name}: {line}");
+    assert!(idle_busy_ns > 0, "{name}: {line}");
+    same_objects(name, &snapshot(&idle.store).await);
+    println!(
+        "{name}: share {budget} peak {peak}, idle {idle_cores} peak {idle_peak}, {} objects",
+        reference.len()
+    );
+}

@@ -8784,24 +8784,20 @@ async fn finalize_part(
     // Authoritative summary from the object we just wrote. The footer
     // read-back and the content hash run on the read gate (ADR-1702) as one
     // job owning the object, which it hands back. A unit with a CPU budget
-    // holds one of its permits for as long as the job takes.
+    // holds one of its permits for as long as the job takes, and under a
+    // permit of the budget's idle tier the job runs on the maintenance CPU
+    // pool instead of the gate.
     let size = object.len() as u64;
     let no_budget = UnitCpu::off();
     let cpu = cpu.unwrap_or(&no_budget);
-    let unit = cpu
-        .permit()
-        .await
-        .map_err(|e| MaintainError::Invariant(format!("part read-back: {e}")))?;
-    let busy = cpu.clone();
     let read_back = cpu.probed(false, move || {
-        let _busy = busy.busy();
         let ftr = footer::open(&object)?;
         let content_hash: [u8; 32] = *blake3::hash(&object).as_bytes();
         Ok::<_, MaintainError>((object, ftr, content_hash))
     });
-    let read_back = read_gate.run(ReadSite::Compaction, size, read_back).await;
-    drop(unit);
-    let (object, ftr, content_hash) = read_back??;
+    let (object, ftr, content_hash) = cpu
+        .run_gated(read_gate, size, "part read-back", read_back)
+        .await??;
 
     let input_set_hash16 = hex::encode(&input_set_hash[..8]);
     let hash16 = hex::encode(&content_hash[..8]);

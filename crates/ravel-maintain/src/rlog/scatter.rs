@@ -21,7 +21,9 @@
 //! 3. With the worker counts known,
 //!    [`crate::compact::route_estimate_past_lifetime`] (issues #4927,
 //!    #3853): a unit the route's own model
-//!    ([`crate::compact::estimate_route_secs`]) says cannot publish inside
+//!    ([`crate::compact::estimate_route_secs`], or
+//!    [`crate::compact::estimate_budgeted_route_secs`] for a unit under
+//!    [`CompactorConfig::rlog_unit_cpu_budget`]) says cannot publish inside
 //!    its lifetime at these counts refuses. The check records no abandon on the run's deadline, so the
 //!    two-level merge's own after-plan estimate check, at its own worker
 //!    counts, decides whether the unit runs or is abandoned.
@@ -457,8 +459,10 @@ struct RoutePlan {
     worker_share_bytes: u64,
     range_bound: WorkerBound,
     /// The unit's CPU budget of `share` permits under
-    /// [`CompactorConfig::rlog_unit_cpu_budget`], else none. The spill and
-    /// the build take their permits from this one budget.
+    /// [`CompactorConfig::rlog_unit_cpu_budget`], else none, with an idle
+    /// tier of the usable cores above `share` under
+    /// [`CompactorConfig::rlog_unit_cpu_idle_cores`]. The spill and the
+    /// build take their permits from this one budget.
     cpu: UnitCpu,
 }
 
@@ -491,7 +495,8 @@ impl RoutePlan {
         tuning: &RouteTuning,
         largest_input: u64,
     ) -> std::result::Result<Self, ScatterRefusal> {
-        let share = config.unit_core_share(usable_cores());
+        let usable = usable_cores();
+        let share = config.unit_core_share(usable);
         let ceiling = config.merge_resident_ceiling();
         let spill_configured = SpillConfigured {
             workers: config.rlog_scatter_spill_workers,
@@ -524,10 +529,10 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
-        let cpu = if config.rlog_unit_cpu_budget {
-            UnitCpu::for_unit(share)
-        } else {
-            UnitCpu::off()
+        let cpu = match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
+            (true, true) => UnitCpu::for_unit_with_idle(share, usable),
+            (true, false) => UnitCpu::for_unit(share),
+            (false, _) => UnitCpu::off(),
         };
         Ok(RoutePlan {
             share,
@@ -899,6 +904,7 @@ pub(super) async fn scatter_merge(
                 ledger.record_scatter_rows(unit_rows);
             }
             let cpu = plan.cpu.snapshot();
+            let cpu_idle = plan.cpu.idle_snapshot();
             tracing::info!(
                 signal = ?unit.bucket.signal,
                 shard = unit.bucket.shard,
@@ -956,6 +962,9 @@ pub(super) async fn scatter_merge(
                 cpu_peak_running = cpu.peak_running,
                 cpu_wait_ns = cpu.wait_ns,
                 cpu_busy_ns = cpu.busy_ns,
+                cpu_idle_cores = cpu_idle.cores,
+                cpu_idle_peak_running = cpu_idle.peak_running,
+                cpu_idle_busy_ns = cpu_idle.busy_ns,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
