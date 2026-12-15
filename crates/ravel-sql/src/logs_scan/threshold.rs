@@ -381,6 +381,43 @@ pub(super) fn topk_visit_order(
     }
 }
 
+/// The overlap depth of ADR-5173 decision 2: the greatest number of the
+/// segments relevant to the window `ts_min..=ts_max`
+/// ([`LogSegmentFetcher::ts_range_relevant`]) whose inclusive catalog spans
+/// `[min_event_ts_ns, max_event_ts_ns]` contain one common `ts`. Two spans
+/// that only touch, one ending at the `ts` the other starts at, share that
+/// `ts`. A segment outside the window is not counted, and neither is one
+/// whose span is inverted (`min > max`), which contains no `ts`. From the
+/// catalog alone, with no I/O.
+///
+/// It bounds how many relevant segments the segment-span skip
+/// ([`TsBound::excludes`]) can leave open under any one bound: a bound at `t`
+/// excludes every span wholly beyond `t`, and at most this many contain `t`.
+pub(super) fn overlap_depth(segments: &[SegmentRef], ts_min: i64, ts_max: i64) -> usize {
+    // One event per span end. At equal `ts` a start sorts ahead of an end,
+    // so a span that starts where another ends is counted with it.
+    let mut ends: Vec<(i64, bool)> = Vec::new();
+    for seg in segments {
+        if seg.min_event_ts_ns <= seg.max_event_ts_ns
+            && LogSegmentFetcher::ts_range_relevant(seg, ts_min, ts_max)
+        {
+            ends.push((seg.min_event_ts_ns, false));
+            ends.push((seg.max_event_ts_ns, true));
+        }
+    }
+    ends.sort_unstable();
+    let (mut open, mut depth) = (0usize, 0usize);
+    for (_, closes) in ends {
+        if closes {
+            open = open.saturating_sub(1);
+        } else {
+            open += 1;
+            depth = depth.max(open);
+        }
+    }
+    depth
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod topk_threshold_tests {
@@ -696,6 +733,81 @@ mod topk_threshold_tests {
             [2, 3, 0, 1],
             "largest maximum first, ties by snapshot index"
         );
+    }
+
+    /// The most spans any one `ts` in `lo..=hi` lies in, counted one `ts` at
+    /// a time over the segments relevant to `ts_min..=ts_max`.
+    fn depth_by_instant(segments: &[SegmentRef], ts_min: i64, ts_max: i64) -> usize {
+        let (lo, hi) = (-2i64, 40i64);
+        (lo..=hi)
+            .map(|t| {
+                segments
+                    .iter()
+                    .filter(|s| s.min_event_ts_ns <= ts_max && ts_min <= s.max_event_ts_ns)
+                    .filter(|s| s.min_event_ts_ns <= t && t <= s.max_event_ts_ns)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn overlap_depth_counts_the_relevant_spans_that_share_an_instant() {
+        let all = (i64::MIN, i64::MAX);
+        let depth = |segments: &[SegmentRef], (lo, hi): (i64, i64)| overlap_depth(segments, lo, hi);
+        assert_eq!(depth(&[], all), 0, "no segment");
+        assert_eq!(depth(&[seg(3, 3)], all), 1, "one instant is a span");
+        assert_eq!(
+            depth(&[seg(0, 4), seg(5, 9), seg(10, 14)], all),
+            1,
+            "disjoint spans"
+        );
+        assert_eq!(
+            depth(&[seg(0, 5), seg(5, 9)], all),
+            2,
+            "spans that touch share the instant they touch at"
+        );
+        // Three of the four hold 6; no instant is in all four.
+        let nested = [seg(0, 10), seg(2, 6), seg(6, 8), seg(9, 12)];
+        assert_eq!(depth(&nested, all), 3);
+        // The chain overlaps pairwise and never three at once.
+        let chain = [seg(0, 4), seg(3, 7), seg(6, 10), seg(9, 13)];
+        assert_eq!(depth(&chain, all), 2);
+        // An inverted span contains no instant, wherever it lies.
+        assert_eq!(depth(&[seg(0, 9), seg(7, 2), seg(1, 3)], all), 2);
+        assert_eq!(depth(&[seg(7, 2)], all), 0);
+
+        // Only segments relevant to the window count: five spans share 22,
+        // all of them outside a window that ends at 19.
+        let mut windowed = vec![seg(0, 4), seg(5, 9), seg(10, 19)];
+        windowed.extend((0..5).map(|i| seg(20 + i, 30)));
+        assert_eq!(depth(&windowed, all), 5);
+        assert_eq!(depth(&windowed, (0, 19)), 1);
+        assert_eq!(
+            depth(&windowed, (0, 20)),
+            1,
+            "the one span the window's end touches is relevant and overlaps none of the others \
+             that are"
+        );
+        assert_eq!(depth(&windowed, (0, 22)), 3);
+        // A span the window cuts is relevant; the third span is outside the
+        // window.
+        assert_eq!(depth(&[seg(0, 9), seg(3, 9), seg(8, 9)], (0, 3)), 2);
+
+        for (segments, window) in [
+            (&nested[..], all),
+            (&chain[..], all),
+            (&windowed[..], (0, 19)),
+            (&windowed[..], (0, 22)),
+            (&windowed[..], (21, 40)),
+            (&windowed[..], (-2, 40)),
+        ] {
+            assert_eq!(
+                depth(segments, window),
+                depth_by_instant(segments, window.0, window.1),
+                "{window:?}"
+            );
+        }
     }
 }
 
