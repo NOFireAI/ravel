@@ -5694,13 +5694,72 @@ async fn a_get_under_static_or_file_credentials_tallies_only_its_own_requests() 
     }
 }
 
+/// `REFRESH_MARGIN_NANOS` in `src/s3/instance_role.rs`, in whole seconds, read
+/// from the source so the test follows the constant. The constant is private;
+/// a definition this cannot evaluate (anything but a product of integer
+/// literals) fails the test rather than falling back to a figure.
+fn instance_role_refresh_margin_secs() -> u64 {
+    const SOURCE: &str = include_str!("../src/s3/instance_role.rs");
+    const PREFIX: &str = "const REFRESH_MARGIN_NANOS: i64 = ";
+    let mut definitions = SOURCE
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(PREFIX));
+    let expression = definitions
+        .next()
+        .expect("instance_role.rs defines REFRESH_MARGIN_NANOS");
+    assert!(
+        definitions.next().is_none(),
+        "REFRESH_MARGIN_NANOS is defined once"
+    );
+    let nanos = expression
+        .strip_suffix(';')
+        .expect("the definition fits on one line")
+        .split('*')
+        .map(|factor| {
+            factor
+                .trim()
+                .replace('_', "")
+                .parse::<u64>()
+                .expect("REFRESH_MARGIN_NANOS is a product of integer literals")
+        })
+        .try_fold(1u64, u64::checked_mul)
+        .expect("REFRESH_MARGIN_NANOS fits in a u64");
+    assert_eq!(
+        nanos % 1_000_000_000,
+        0,
+        "REFRESH_MARGIN_NANOS is whole seconds"
+    );
+    nanos / 1_000_000_000
+}
+
+#[test]
+fn the_refresh_margin_reads_from_the_source() {
+    // Pins the parse against the constant's value when this test was written;
+    // update it with the constant.
+    assert_eq!(instance_role_refresh_margin_secs(), 300);
+}
+
 /// The instance-role source refreshes its credential from IMDS on the request
-/// path, inside the GET's operation scope, once the credential is within five
-/// minutes of its `Expiration`. The document served here expires two and a
-/// half minutes from now, so each read below refreshes at least once. Those IMDS
-/// requests go through the provider's own HTTP client, not the store's
-/// counting connector: IMDS sees them, and the GET's tally and the `get`
-/// attempts counter do not.
+/// path, inside the GET's operation scope, once the wall clock reaches the
+/// credential's `Expiration` less the refresh margin. The document served here
+/// expires exactly one margin after the test's whole-second reading of the
+/// clock, the furthest ahead at which every `get_credential` still refreshes,
+/// so each read below refreshes at least once. Those IMDS requests go through
+/// the provider's own HTTP client, not the store's counting connector: IMDS
+/// sees them, and the GET's tally and the `get` attempts counter do not.
+///
+/// The tallies are exact. The IMDS request count is a lower bound: each
+/// document request follows its own token and role requests, so IMDS sees at
+/// least three requests per document request, but a refresh whose request
+/// times out on a starved runner adds one or two requests and no document
+/// request, and the read still succeeds from the cached credential.
+///
+/// Remaining wall-clock dependence: the served credential expires one margin
+/// (300 s at the time of writing) after the test reads the clock, less the
+/// sub-second part of that reading. A refresh after that instant fails as
+/// already expired and the read fails, so the test needs its last read to
+/// start within that window. It also assumes the wall clock does not step
+/// backwards between the test's reading and a read's `get_credential`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_requests() {
     let fake = FakeS3::start().await;
@@ -5708,7 +5767,7 @@ async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_req
         .duration_since(std::time::UNIX_EPOCH)
         .expect("a clock after the epoch")
         .as_secs();
-    let imds = FakeImds::start(imds_timestamp(now + 150)).await;
+    let imds = FakeImds::start(imds_timestamp(now + instance_role_refresh_margin_secs())).await;
 
     let config = S3Config {
         access_key_id: String::new(),
@@ -5746,10 +5805,11 @@ async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_req
         refreshes_in_ranged_read >= 1,
         "the ranged read refreshed the credential from IMDS while it ran"
     );
-    assert_eq!(
-        imds.requests(),
-        3 + 3 * refreshes_in_ranged_read,
-        "each refresh is a token, a role and a document request"
+    assert!(
+        imds.requests() >= 3 + 3 * refreshes_in_ranged_read,
+        "each refresh that reached the document sent a token, a role and a \
+         document request: {} IMDS requests for {refreshes_in_ranged_read}",
+        imds.requests()
     );
     assert_eq!(
         ranged.requests(),
@@ -5759,16 +5819,23 @@ async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_req
     assert_eq!(gets_of(&fake, key).len(), 1);
     assert_eq!(get_attempts(&metrics), 1);
 
-    let imds_before_whole = imds.requests();
+    let documents_before_whole = imds.document_requests();
     let whole = RequestTally::new();
     let outcome = whole
         .scope(store.get(key, GetRange::Full))
         .await
         .expect("a whole-object read must succeed");
     assert_eq!(&outcome.data[..], &object[..]);
+    let refreshes = imds.document_requests() - 1;
     assert!(
-        imds.requests() >= imds_before_whole + 3,
+        imds.document_requests() > documents_before_whole,
         "the whole read refreshed the credential from IMDS while it ran"
+    );
+    assert!(
+        imds.requests() >= 3 + 3 * refreshes,
+        "each refresh that reached the document sent a token, a role and a \
+         document request: {} IMDS requests for {refreshes}",
+        imds.requests()
     );
     assert_eq!(whole.requests(), 3, "three chunks and no IMDS request");
     assert_eq!(gets_of(&fake, key).len(), 4);
