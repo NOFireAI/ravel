@@ -296,15 +296,23 @@ enum ReadRange {
     Suffix(u64),
 }
 
+/// Called with each GET as it arrives, before the store answers it.
+type OnGet = Arc<dyn Fn(&Read) + Send + Sync>;
+
 /// Records every `get` with its range, in call order.
 struct RecordingStore {
     inner: MemoryStore,
     gets: Mutex<Vec<Read>>,
+    on_get: Mutex<Option<OnGet>>,
 }
 
 impl RecordingStore {
     fn reads(&self) -> Vec<Read> {
         self.gets.lock().unwrap().clone()
+    }
+
+    fn on_get(&self, hook: OnGet) {
+        *self.on_get.lock().unwrap() = Some(hook);
     }
 }
 
@@ -324,10 +332,15 @@ impl ObjectStoreBackend for RecordingStore {
             GetRange::Range(start, end) => ReadRange::Range(start, end),
             GetRange::Suffix(n) => ReadRange::Suffix(n),
         };
-        self.gets.lock().unwrap().push(Read {
+        let read = Read {
             key: key.to_string(),
             range: recorded,
-        });
+        };
+        self.gets.lock().unwrap().push(read.clone());
+        let hook = self.on_get.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&read);
+        }
         self.inner.get(key, range).await
     }
     async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
@@ -366,6 +379,7 @@ impl Fixture {
         let store = Arc::new(RecordingStore {
             inner: MemoryStore::new(),
             gets: Mutex::new(Vec::new()),
+            on_get: Mutex::new(None),
         });
         let cfg = rlog_config();
         let mut segments = Vec::new();
@@ -1273,11 +1287,21 @@ async fn threshold_fetch_returns_the_oracle_rows() {
                         );
                     }
                 }
-                "ASC NULLS FIRST" => assert!(
-                    !run.explain.contains("topk_threshold"),
-                    "ASC NULLS FIRST is not confirmed:\n{}",
-                    run.explain
-                ),
+                "ASC NULLS FIRST" => {
+                    assert!(
+                        !run.explain.contains("topk_threshold"),
+                        "ASC NULLS FIRST is not confirmed:\n{}",
+                        run.explain
+                    );
+                    assert_eq!(
+                        (
+                            run.metric("threshold_units_fetched"),
+                            run.metric("threshold_units_decoded"),
+                        ),
+                        (0, 0),
+                        "no confirmed threshold, no threshold unit"
+                    );
+                }
                 _ => {}
             }
             if statement.name != "ASC NULLS FIRST" {
@@ -1415,12 +1439,16 @@ fn kth(emitted: &Emitted, descending: bool, k: usize) -> (i64, String) {
     rows[k - 1].clone()
 }
 
-/// Drives the one partition of `ORDER BY ts [DESC][, body] LIMIT k` by hand,
-/// as `topk_threshold_skip_order.rs` drives its scan: the TopK never runs.
-/// With `publish = Some((n, k))` the test publishes, through the sort's own
-/// dynamic filter and once the first `n` units of the queue are emitted, the
-/// bound a TopK of `k` holding those rows would publish.
-async fn drive(descending: bool, second_key: bool, publish: Option<(usize, usize)>) -> Driven {
+/// A one-partition scan of `ORDER BY ts [DESC][, body] LIMIT k` to drive by
+/// hand, with the dynamic filter of the sort above it.
+struct HandDriven {
+    fixture: Fixture,
+    ctx: SessionContext,
+    filter: Arc<DynamicFilterPhysicalExpr>,
+    scan: Arc<dyn ExecutionPlan>,
+}
+
+async fn hand_driven(descending: bool, second_key: bool, limit: usize) -> HandDriven {
     let fixture = Fixture::build().await;
     let ctx = session(fixture.provider(false), 1, true);
     let direction = if descending { "ts DESC" } else { "ts" };
@@ -1429,7 +1457,6 @@ async fn drive(descending: bool, second_key: bool, publish: Option<(usize, usize
     } else {
         direction.to_string()
     };
-    let limit = publish.map_or(TOTAL_ROWS, |(_, k)| k);
     let sql = format!(
         "SELECT ts, body FROM logs WHERE has_word(body, 'line') ORDER BY {keys} LIMIT {limit}"
     );
@@ -1459,29 +1486,72 @@ async fn drive(descending: bool, second_key: bool, publish: Option<(usize, usize
         "the scan confirmed the threshold:\n{explain}"
     );
     assert_eq!(scan.output_partitioning().partition_count(), 1, "{explain}");
+    HandDriven {
+        fixture,
+        ctx,
+        filter,
+        scan,
+    }
+}
 
+/// `(ts offset, body)` per row of a `ts, body` batch.
+fn ts_and_body(batch: &RecordBatch) -> Vec<(i64, String)> {
+    let ts = batch
+        .column_by_name("ts")
+        .expect("ts")
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .expect("nanosecond ts");
+    let body = batch.column_by_name("body").expect("body");
+    (0..batch.num_rows())
+        .map(|row| {
+            (
+                ts.value(row) - TS_BASE,
+                array_value_to_string(body, row).expect("render"),
+            )
+        })
+        .collect()
+}
+
+/// `ts > t` under a descending sort, `ts < t` under an ascending one: the
+/// filter a TopK on `ts` alone publishes once its worst row is at `t`.
+fn strict_bound(
+    filter: &DynamicFilterPhysicalExpr,
+    descending: bool,
+    t: i64,
+) -> Arc<dyn PhysicalExpr> {
+    Arc::new(BinaryExpr::new(
+        Arc::clone(filter.children()[0]),
+        if descending {
+            Operator::Gt
+        } else {
+            Operator::Lt
+        },
+        Arc::new(Literal::new(ScalarValue::TimestampNanosecond(
+            Some(TS_BASE + t),
+            None,
+        ))),
+    ))
+}
+
+/// Drives the scan of [`hand_driven`] as `topk_threshold_skip_order.rs`
+/// drives its own: the TopK never runs. With `publish = Some((n, k))` the
+/// test publishes, through the sort's own dynamic filter and once the first
+/// `n` units of the queue are emitted, the bound a TopK of `k` holding those
+/// rows would publish.
+async fn drive(descending: bool, second_key: bool, publish: Option<(usize, usize)>) -> Driven {
+    let limit = publish.map_or(TOTAL_ROWS, |(_, k)| k);
+    let HandDriven {
+        fixture,
+        ctx,
+        filter,
+        scan,
+    } = hand_driven(descending, second_key, limit).await;
     let units = queue(&fixture, descending);
     let mut stream: SendableRecordBatchStream =
         scan.execute(0, ctx.task_ctx()).expect("scan executes");
     let mut emitted = Emitted::new();
-    let take = |batch: RecordBatch| -> Vec<(i64, String)> {
-        let ts = batch
-            .column_by_name("ts")
-            .expect("ts")
-            .as_any()
-            .downcast_ref::<TimestampNanosecondArray>()
-            .expect("nanosecond ts")
-            .clone();
-        let body = batch.column_by_name("body").expect("body");
-        (0..batch.num_rows())
-            .map(|row| {
-                (
-                    ts.value(row) - TS_BASE,
-                    array_value_to_string(body, row).expect("render"),
-                )
-            })
-            .collect()
-    };
+    let take = |batch: RecordBatch| ts_and_body(&batch);
     let mut emitted_at_publish = None;
     let mut reads_at_publish = None;
     if let Some((n, k)) = publish {
@@ -1502,27 +1572,19 @@ async fn drive(descending: bool, second_key: bool, publish: Option<(usize, usize
             "the scan emits the first {n} units of the queue first"
         );
         let (t, body) = kth(&emitted, descending, k);
-        let ts_column = Arc::clone(filter.children()[0]);
-        let literal = |t: i64| -> Arc<dyn PhysicalExpr> {
-            Arc::new(Literal::new(ScalarValue::TimestampNanosecond(
-                Some(TS_BASE + t),
-                None,
-            )))
-        };
-        let strict: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::clone(&ts_column),
-            if descending {
-                Operator::Gt
-            } else {
-                Operator::Lt
-            },
-            literal(t),
-        ));
+        let strict = strict_bound(&filter, descending, t);
         // The shapes DataFusion's TopK publishes: `ts > t`, and with a
         // second key `ts > t OR (ts = t AND body < b)`.
         let bound: Arc<dyn PhysicalExpr> = if second_key {
+            let at_t: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(
+                ScalarValue::TimestampNanosecond(Some(TS_BASE + t), None),
+            ));
             let tie: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-                Arc::new(BinaryExpr::new(ts_column, Operator::Eq, literal(t))),
+                Arc::new(BinaryExpr::new(
+                    Arc::clone(filter.children()[0]),
+                    Operator::Eq,
+                    at_t,
+                )),
                 Operator::And,
                 Arc::new(BinaryExpr::new(
                     Arc::clone(filter.children()[1]),
@@ -1847,6 +1909,112 @@ async fn a_unit_the_bound_excludes_is_never_fetched() {
             assert_excluded_units_are_never_fetched(descending, second_key).await;
         }
     }
+}
+
+/// The bound can tighten between a unit's take and its first decode, when
+/// another partition's rows fill the heap. This reproduces that at one
+/// partition: the floor that excludes the queue's third unit is published
+/// from inside the store, as the unit's own GET arrives. The unit passed its
+/// take, so it is fetched; every block it owns is then skipped before its
+/// decode. It counts in `threshold_units_fetched` and not in
+/// `threshold_units_decoded`, its blocks count in
+/// `blocks_skipped_by_threshold`, and every later unit is excluded at its
+/// take with no GET.
+#[tokio::test]
+async fn a_unit_fetched_and_then_excluded_is_counted_fetched_and_not_decoded() {
+    let HandDriven {
+        fixture,
+        ctx,
+        filter,
+        scan,
+    } = hand_driven(true, false, 12).await;
+    let units = queue(&fixture, true);
+    let target = units
+        .iter()
+        .position(|u| u.planned())
+        .map(|first| first + 1 + units[first + 1..].iter().position(|u| u.planned()).unwrap())
+        .expect("a second planned unit");
+    let unit = &units[target];
+    let object = &fixture.objects[unit.object];
+    let group = &object.groups[unit.groups[0]];
+    assert_eq!(unit.groups.len(), 1, "a descending unit is one row group");
+    let floor = unit.pair.1 + 1;
+    for later in &units[target..] {
+        assert!(excluded(true, floor, later.pair), "{later:?} under {floor}");
+    }
+    for earlier in &units[..target] {
+        let blocks = &fixture.objects[earlier.object].blocks;
+        assert!(
+            earlier.blocks.iter().any(|&b| blocks[b].max >= floor),
+            "a unit before the target keeps a block: {earlier:?}"
+        );
+    }
+
+    let published = Arc::new(Mutex::new(false));
+    fixture.store.on_get({
+        let (key, start, end) = (object.key.clone(), group.start, group.end);
+        let (filter, published) = (Arc::clone(&filter), Arc::clone(&published));
+        Arc::new(move |read: &Read| {
+            let ReadRange::Range(from, _) = read.range else {
+                return;
+            };
+            let mut published = published.lock().unwrap();
+            if read.key == key && (start..end).contains(&from) && !*published {
+                *published = true;
+                filter
+                    .update(strict_bound(&filter, true, floor))
+                    .expect("publish the bound");
+            }
+        })
+    });
+    let mut stream = scan.execute(0, ctx.task_ctx()).expect("scan executes");
+    let mut emitted = Emitted::new();
+    while let Some(batch) = stream.next().await {
+        emitted.extend(ts_and_body(&batch.expect("batch")));
+    }
+    assert!(*published.lock().unwrap(), "the target unit's GET arrived");
+
+    let expected: Emitted = units[..target]
+        .iter()
+        .flat_map(|u| unit_rows(&fixture, u, |_| true))
+        .collect();
+    assert_eq!(emitted, expected, "the rows of the units before the target");
+    let planned_before = units[..target].iter().filter(|u| u.planned()).count();
+    assert_eq!(
+        (
+            metric(&scan, "threshold_units_fetched"),
+            metric(&scan, "threshold_units_decoded"),
+        ),
+        (planned_before + 1, planned_before),
+        "the target is fetched and decodes nothing"
+    );
+    assert_eq!(
+        metric(&scan, "blocks_skipped_by_threshold"),
+        unit.blocks.len(),
+        "the target's blocks are skipped after its fetch"
+    );
+    let later = &units[target + 1..];
+    assert_eq!(metric(&scan, "segments_skipped_by_threshold"), later.len());
+    assert_eq!(
+        metric(&scan, "blocks_skipped_before_fetch"),
+        later
+            .iter()
+            .filter(|u| u.planned())
+            .map(|u| u.blocks.len())
+            .sum::<usize>()
+    );
+    let data = fixture.data_reads(&fixture.store.reads());
+    assert_eq!(
+        data.last().map(|read| read.key.as_str()),
+        Some(object.key.as_str()),
+        "the target's GET is the last data GET: {data:?}"
+    );
+    assert!(
+        matches!(data.last().unwrap().range, ReadRange::Range(from, _) if (group.start..group.end).contains(&from)),
+        "{data:?}"
+    );
+    let scan = scan.downcast_ref::<LogsScanExec>().expect("a logs scan");
+    assert_eq!(scan.rows_consumed(), TOTAL_ROWS);
 }
 
 // ---- the TopK's filter -----------------------------------------------------
