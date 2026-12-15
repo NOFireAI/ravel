@@ -88,6 +88,12 @@ See the entries under Changed.
   outside the build's reader window as `unsupported` where it reported
   `unavailable`. A client that matches on the old class must change. The
   HTTP and Flight SQL answers are unchanged (#4655).
+- The MCP tools `ravel_capabilities`, `ravel_find_labels` and
+  `ravel_explain_query` leave `max_rows` out of `budget.effective`, and
+  `ravel_capabilities` reports `presentation.max_rows` as 0. A refused or
+  failed call of any query tool leaves `max_rows` out of `budget.effective`
+  too. A client that reads `max_rows` from those envelopes must handle its
+  absence (#3452).
 - Upgrade maintain processes before ingest, as for 0.37.0: during a rolling
   upgrade an older compactor writes the `BOOL` zero count back on the parts
   it outputs, until they are compacted again.
