@@ -365,6 +365,18 @@ mod imp {
         }
     }
 
+    /// A test's callback for the points inside nested CPU stage windows that
+    /// call [`LogStageTimings::on_cpu_stage`].
+    #[cfg(test)]
+    struct TestCpuHook(Arc<dyn Fn(LogCpuStage) + Send + Sync>);
+
+    #[cfg(test)]
+    impl std::fmt::Debug for TestCpuHook {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TestCpuHook")
+        }
+    }
+
     thread_local! {
         /// CPU nanoseconds [`carve`] has taken out of this thread, summed.
         /// [`PollCpu`] subtracts what was carved during a poll from that poll.
@@ -409,7 +421,7 @@ mod imp {
             let carved_before = carved();
             let cpu_before = this.timings.cpu_now();
             let out = this.inner.as_mut().poll(cx);
-            let cpu = this.timings.cpu_now().wrapping_sub(cpu_before);
+            let cpu = this.timings.cpu_now().saturating_sub(cpu_before);
             let carved_during = carved().wrapping_sub(carved_before);
             this.timings
                 .record_cpu(this.stage, cpu.saturating_sub(carved_during));
@@ -450,7 +462,7 @@ mod imp {
         fn time<R>(&self, f: impl FnOnce() -> R) -> (R, u64) {
             let before = self.timings.cpu_now();
             let out = f();
-            (out, self.timings.cpu_now().wrapping_sub(before))
+            (out, self.timings.cpu_now().saturating_sub(before))
         }
 
         /// Runs the row payload's writer-order sort as `RowSort`.
@@ -496,6 +508,12 @@ mod imp {
             out
         }
 
+        /// Calls the test's CPU stage hook, if one is installed, with `stage`.
+        #[cfg(test)]
+        pub(crate) fn on_stage(&self, stage: LogCpuStage) {
+            self.timings.on_cpu_stage(stage);
+        }
+
         /// Keeps the writer's own CPU split of the encode.
         pub(crate) fn writer(&self, stats: EncodeStats) {
             self.writer.set(Some(stats));
@@ -504,7 +522,7 @@ mod imp {
         /// Closes the job now: its CPU so far is the `EncodeJob` figure, and it
         /// is carved out of whatever [`PollCpu`] poll this thread is inside.
         pub(crate) fn finish(self) -> EncodeCpuSplit {
-            let job = self.timings.cpu_now().wrapping_sub(self.start);
+            let job = self.timings.cpu_now().saturating_sub(self.start);
             carve(job);
             EncodeCpuSplit {
                 job,
@@ -533,9 +551,12 @@ mod imp {
 
     /// Per-stage nanosecond accumulator for the logs pipeline, shared by `Arc`
     /// from [`crate::LogIngestRouter`] to every log shard actor and flush task.
-    /// Every method is lock-free; the atomics use `Relaxed` because the only
-    /// cross-task read (a caller taking a [`Self::snapshot`] after a write's ack
-    /// resolves) is ordered by the oneshot ack channel, not by these atomics.
+    /// Every method is lock-free; the atomics use `Relaxed`. A snapshot taken
+    /// after a write's ack resolves sees every sample recorded before the ack
+    /// was sent, ordered by the oneshot ack channel, not by these atomics. It
+    /// can miss the `flush_task` and `shard_actor` samples of the poll that
+    /// sent the ack, which [`PollCpu`] records only when that poll returns; a
+    /// caller that needs them waits for the task to finish.
     #[derive(Debug, Default)]
     pub struct LogStageTimings {
         admit: StageCell,
@@ -553,6 +574,10 @@ mod imp {
         /// Replaces the thread CPU clock behind [`Self::cpu_now`].
         #[cfg(test)]
         test_cpu_clock: std::sync::OnceLock<TestCpuClock>,
+        /// Called inside nested CPU stage windows, so a test can advance its
+        /// CPU clock there.
+        #[cfg(test)]
+        test_cpu_hook: std::sync::OnceLock<TestCpuHook>,
     }
 
     impl LogStageTimings {
@@ -725,6 +750,21 @@ mod imp {
         #[cfg(test)]
         pub(crate) fn set_test_cpu_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
             let _ = self.test_cpu_clock.set(TestCpuClock(clock));
+        }
+
+        /// Installs `hook` to be called inside the nested CPU stage windows
+        /// that call [`Self::on_cpu_stage`]. The first installation wins.
+        #[cfg(test)]
+        pub(crate) fn set_test_cpu_hook(&self, hook: Arc<dyn Fn(LogCpuStage) + Send + Sync>) {
+            let _ = self.test_cpu_hook.set(TestCpuHook(hook));
+        }
+
+        /// Calls the test's CPU stage hook, if one is installed, with `stage`.
+        #[cfg(test)]
+        pub(crate) fn on_cpu_stage(&self, stage: LogCpuStage) {
+            if let Some(hook) = self.test_cpu_hook.get() {
+                (hook.0)(stage);
+            }
         }
 
         /// A point-in-time view holding one entry per [`LogCpuStage`] that
@@ -1151,6 +1191,118 @@ mod tests {
             "got {:?}",
             recorded.iter().map(|s| s.name()).collect::<Vec<_>>()
         );
+    }
+
+    /// One encode job's CPU split on a test CPU clock, recorded through
+    /// `record_encode_cpu`: every nested part lands under its own stage with
+    /// exactly the nanoseconds advanced inside it, `encode_pivot` without the
+    /// `encode_row_sort` inside it, and each of the writer's nine CPU sections,
+    /// nine distinct values, under its own `enc_` stage, with the off-thread
+    /// page jobs under `page_tasks`.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn record_encode_cpu_maps_every_part_and_writer_section_to_its_stage() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use ravel_logseg::writer::{EncodeSections, EncodeStats};
+
+        use super::{EncodeJobCpu, LogCpuStage, LogStageTimings};
+
+        let cpu = Arc::new(AtomicU64::new(0));
+        let timings = Arc::new(LogStageTimings::new());
+        let read = Arc::clone(&cpu);
+        timings.set_test_cpu_clock(Arc::new(move || read.load(Ordering::Relaxed)));
+        let advance = |ns: u64| {
+            cpu.fetch_add(ns, Ordering::Relaxed);
+        };
+
+        let job = EncodeJobCpu::start(Arc::clone(&timings));
+        advance(1_000);
+        job.pivot(|| {
+            advance(17);
+            job.row_sort(|| advance(13));
+            advance(4);
+        });
+        job.fold(|| advance(19));
+        job.fold(|| advance(5));
+        job.content_hash(|| advance(23));
+        job.writer(EncodeStats {
+            sections_cpu: EncodeSections {
+                sort_group_ns: 101,
+                column_build_ns: 102,
+                page_encode_ns: 103,
+                group_layout_ns: 104,
+                section_zstd_ns: 105,
+                bloom_ns: 106,
+                postings_ns: 107,
+                skip_key_idx_ns: 108,
+                framing_ns: 109,
+            },
+            page_jobs_off_thread: 3,
+            page_jobs_off_thread_cpu_ns: 211,
+            ..EncodeStats::default()
+        });
+        timings.record_encode_cpu(job.finish());
+
+        let snap = timings.cpu_snapshot();
+        let expected = [
+            (
+                LogCpuStage::EncodeJob,
+                (1, 1_000 + 17 + 13 + 4 + 19 + 5 + 23),
+            ),
+            (LogCpuStage::PageTasks, (3, 211)),
+            (LogCpuStage::RowSort, (1, 13)),
+            (LogCpuStage::Pivot, (1, 17 + 4)),
+            (LogCpuStage::DeclaredStatFold, (2, 19 + 5)),
+            (LogCpuStage::ContentHash, (1, 23)),
+            (LogCpuStage::EncSortGroup, (1, 101)),
+            (LogCpuStage::EncColumnBuild, (1, 102)),
+            (LogCpuStage::EncPageEncode, (1, 103)),
+            (LogCpuStage::EncGroupLayout, (1, 104)),
+            (LogCpuStage::EncSectionZstd, (1, 105)),
+            (LogCpuStage::EncBloom, (1, 106)),
+            (LogCpuStage::EncPostings, (1, 107)),
+            (LogCpuStage::EncSkipKeyIdx, (1, 108)),
+            (LogCpuStage::EncFraming, (1, 109)),
+        ];
+        assert_eq!(
+            snap.stages().collect::<Vec<_>>(),
+            expected.iter().map(|(s, _)| *s).collect::<Vec<_>>()
+        );
+        for (stage, (samples, ns)) in expected {
+            let t = snap.get(stage).expect("stage recorded");
+            assert_eq!((t.samples, t.total_ns), (samples, ns), "{}", stage.name());
+        }
+    }
+
+    /// A CPU clock that reads lower than it did at a window's start adds
+    /// nothing to the stage, not a wrapped difference near 2^64.
+    #[cfg(feature = "stage-timing")]
+    #[tokio::test]
+    async fn a_cpu_clock_that_goes_backwards_records_zero() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::{EncodeJobCpu, LogCpuStage, LogStageTimings, PollCpu};
+
+        let cpu = Arc::new(AtomicU64::new(1_000));
+        let timings = Arc::new(LogStageTimings::new());
+        let read = Arc::clone(&cpu);
+        timings.set_test_cpu_clock(Arc::new(move || read.fetch_sub(10, Ordering::Relaxed)));
+
+        PollCpu::new(Arc::clone(&timings), LogCpuStage::FlushTask, async {}).await;
+        let job = EncodeJobCpu::start(Arc::clone(&timings));
+        job.row_sort(|| ());
+        timings.record_encode_cpu(job.finish());
+
+        let snap = timings.cpu_snapshot();
+        for stage in [
+            LogCpuStage::FlushTask,
+            LogCpuStage::EncodeJob,
+            LogCpuStage::RowSort,
+        ] {
+            let t = snap.get(stage).expect("stage recorded");
+            assert_eq!((t.samples, t.total_ns), (1, 0), "{}", stage.name());
+        }
     }
 
     /// A clock the test moves by hand: `now()` is a fixed base plus the
