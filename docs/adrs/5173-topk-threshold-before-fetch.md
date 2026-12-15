@@ -1112,3 +1112,58 @@ band judged, every figure present exactly once, and each open question
 answered on the issue with its output quoted.
 
 ## Open questions
+
+Each is a question the code and the inputs cannot answer, with the
+measurement that does. All run on the box of the measured run, same
+tenant and adapter flags, second cold try, and change one variable. T5
+writes the expected figure on issue #5173 before each.
+
+1. **What does a small ranged GET cost on this box, and is 64 KiB the
+   right gap for a block-exact read?** The fit has no request term at 218
+   to 2,126 GETs of megabytes each; the new shape is hundreds to
+   thousands of GETs of tens of kilobytes. Measurement: two binaries that
+   differ in one constant, the block-exact gap at 64 KiB against a gap
+   that bridges one block's pages into a single range inside its row
+   group. Q68 and Q74, three rounds. Predicted for Q74's scan phase: 702
+   to 1,192 GETs and at most 38 MB at 64 KiB; 232 to 298 GETs and at most
+   793 MB bridged. Read wall, scan-phase wall, GETs and wire bytes. If
+   the bridged build wins on wall on both statements by more than the
+   spread between rounds, the constant moves and decision 1's table is
+   restated.
+2. **Are 32 store GET permits the limit once a unit is three small
+   ranges?** Measurement: the T1 to T4 binary at
+   `--store-get-concurrency` 32, 64 and 96, Q68 to Q75. Read wall and
+   scan-phase wall; bytes and GETs must not move, and if they do the run
+   is measuring something else.
+3. **How far past the needed blocks does a 32-partition scan go?**
+   Predicted at most `2 x P` = 64. Measurement: `thresholdBlockUnits`
+   minus `n` of the band table, per statement, at `--sql-partition-count`
+   1, 8 and 32. At one partition the excess isolates the delay between
+   the scan and the heap; the growth with `P` is the interleaving.
+4. **Is `4 x P` the right narrow start?** None of the eight statements is
+   predicted to spend it. Measurement: a `ts`-ordered TopK whose predicate
+   matches sparsely on this tenant (T5 picks a body regex and records its
+   match count first), on two binaries with the start at `4 x P` and `16
+   x P`. Read `thresholdGroupUnits`, scan-phase GETs and wire bytes.
+5. **How many ranges is one block, and how far apart are its pages?**
+   Predicted 3. Measurement: per-column chunk and page sizes of columns 0
+   to 5 from `ravel-cli rlog footprint` over the tenant, and scan-phase
+   GETs over `thresholdBlockUnits` from the re-measure. A ratio near 2
+   or near 4 says which pages the 64 KiB gap joins.
+6. **What does planning the other 107 objects cost, cold and hot?**
+   Predicted for Q74 cold: 395 to 790 plan GETs and 0.05 to 0.115 GB,
+   where it has none today. Hot: plan tail bytes from the cache except
+   the probes ADR-5087's rule does not admit, at least 56 x 131,072 = 7.3
+   MB per statement. Measurement: Q74's plan entry on its cold and hot
+   tries, and the tail-cache ratio figures the kit already reports.
+7. **Does a filter above the scan hold the bound back for Q68, Q72 and
+   Q73?** A `FilterExec` hands on rows only when it has a batch.
+   Measurement: the one-partition run of question 3 for those three; an
+   excess over `n` at one partition is that delay and nothing else.
+8. **Does ADR-0774's row fetch pay the same gap?** Its phase 2 reads a
+   block list through the policy's gap and coverage rules, which this
+   ADR sets aside for the scan only. Measurement: a variant of Q73 that
+   selects enough columns to cross the eight-column threshold; read the
+   `fetch` entry's wire bytes against 100 rows' blocks at the tenant's
+   bytes per block. A figure in megabytes per block is the same defect in
+   another phase and gets its own issue.
