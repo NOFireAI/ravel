@@ -122,10 +122,11 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ravel_bench::has_word_stage0::{
-    Bars, Checks, ClassSlices, Config, Figures, Layout, Precheck, PrecheckBlock, Verdict,
-    body_page_is_dict, build_classified, build_object, class_match_counts, figures_present_once,
-    format_figures, format_line, mean_body_bytes, median, precheck_blocks, rlog_config,
-    rotated_order, run_exit_code, scan_pass, split_by_class, spread_max, validate_reps, verdict,
+    Bars, CellRange, Checks, ClassCells, Config, Figures, Layout, Precheck, PrecheckBlock, Verdict,
+    body_page_is_dict, build_classified, build_object, class_cells, class_match_counts,
+    count_matches, figures_present_once, format_figures, format_line, mean_body_bytes, median,
+    precheck_blocks, reference_mix_ns, rlog_config, rotated_order, run_exit_code, scan_pass,
+    spread_max, validate_reps, verdict,
 };
 use ravel_logseg::RlogReader;
 use ravel_logseg::reader::PhraseMatcher;
@@ -142,6 +143,11 @@ struct Flags {
 }
 
 fn parse() -> Result<Flags, String> {
+    parse_from(std::env::args().skip(1))
+}
+
+/// Reads the flags; every refusal names its flag and is exit 2.
+fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Flags, String> {
     let mut cfg = Config {
         rows: 1_048_576,
         body_bytes: 83,
@@ -151,10 +157,11 @@ fn parse() -> Result<Flags, String> {
         layout: Layout::Plain,
         seed: SEED,
     };
-    let (mut min_share, mut max_share, mut min_saving, mut max_spread) = (0.30, 0.95, 0.15, 1.25);
+    let (mut min_share, mut max_share, mut min_saving, mut max_spread, mut max_mix_gap) =
+        (0.30, 0.95, 0.15, 1.25, 0.05);
     let mut reps = DEFAULT_REPS;
     let mut sweep = false;
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         if flag == "--sweep" {
             sweep = true;
@@ -181,15 +188,17 @@ fn parse() -> Result<Flags, String> {
             "--max-share" => max_share = num(&value)?,
             "--min-saving" => min_saving = num(&value)?,
             "--max-spread" => max_spread = num(&value)?,
+            "--max-mix-gap" => max_mix_gap = num(&value)?,
             other => return Err(format!("unknown flag {other}")),
         }
     }
     if sweep && cfg.layout != Layout::Plain {
         return Err("--sweep runs layout plain only".into());
     }
+    cfg.validate()?;
     Ok(Flags {
         cfg,
-        bars: Bars::new(min_share, max_share, min_saving, max_spread)?,
+        bars: Bars::new(min_share, max_share, min_saving, max_spread, max_mix_gap)?,
         reps: validate_reps(reps)?,
         sweep,
     })
@@ -219,24 +228,23 @@ struct Timed<'a> {
     object: &'a [u8],
     word: &'a str,
     matcher: &'a PhraseMatcher,
-    slices: &'a ClassSlices<'a>,
+    cells: &'a ClassCells,
     blocks: &'a [PrecheckBlock],
 }
 
 impl Timed<'_> {
-    fn reference(&self, rows: &[&[u8]]) -> Option<f64> {
-        time_per_row(rows.len(), || {
-            let mut n = 0usize;
-            for b in black_box(rows) {
-                n += usize::from(self.matcher.matches(b));
-            }
-            black_box(n);
+    /// `PhraseMatcher::matches` over `cells`, slices of the blocks' contiguous
+    /// bytes. A class's list holds only that class's cells, so the loop tests
+    /// no tag. Ns per cell of the list.
+    fn reference(&self, cells: &[CellRange]) -> Option<f64> {
+        time_per_row(cells.len(), || {
+            black_box(count_matches(self.matcher, self.blocks, black_box(cells)));
         })
     }
 
     /// One timing of loop `id`, in ns per row.
     fn run(&self, id: usize, pre: &mut Precheck) -> Option<f64> {
-        let rows = self.slices.all.len();
+        let rows = self.cells.all.len();
         match id {
             0 => time_per_row(rows, || {
                 black_box(scan_pass(self.reader, self.object, None).expect("decode pass"));
@@ -244,10 +252,10 @@ impl Timed<'_> {
             1 => time_per_row(rows, || {
                 black_box(scan_pass(self.reader, self.object, Some(self.word)).expect("scan pass"));
             }),
-            2 => self.reference(&self.slices.all),
-            3 => self.reference(&self.slices.absent),
-            4 => self.reference(&self.slices.byte),
-            5 => self.reference(&self.slices.hit),
+            2 => self.reference(&self.cells.all),
+            3 => self.reference(&self.cells.absent),
+            4 => self.reference(&self.cells.byte),
+            5 => self.reference(&self.cells.hit),
             6 => time_per_row(rows, || {
                 let mut n = 0usize;
                 for b in black_box(self.blocks) {
@@ -266,12 +274,12 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
     let object = build_object(&bodies)?;
     let reader = RlogReader::new(&object, &rlog_config()).map_err(|e| format!("open: {e}"))?;
     let matcher = PhraseMatcher::new(&cfg.word);
-    let slices = split_by_class(&bodies, &classes);
     let blocks = precheck_blocks(&bodies);
+    let cells = class_cells(&blocks, &classes);
 
     let decode = scan_pass(&reader, &object, None)?;
     let scan = scan_pass(&reader, &object, Some(&cfg.word))?;
-    let counts = class_match_counts(&matcher, &slices);
+    let counts = class_match_counts(&matcher, &blocks, &cells);
     let mut pre = Precheck::new(&cfg.word);
     let bits: usize = blocks.iter().map(|b| pre.run(b)).sum();
     let dict_page = body_page_is_dict(&object)?;
@@ -298,7 +306,7 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
             object: &object,
             word: &cfg.word,
             matcher: &matcher,
-            slices: &slices,
+            cells: &cells,
             blocks: &blocks,
         };
         let mut samples: Vec<Vec<f64>> = vec![Vec::new(); LOOPS];
@@ -318,6 +326,12 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
         figures.reference_absent_ns = med(3);
         figures.reference_byte_ns = med(4);
         figures.reference_hit_ns = med(5);
+        figures.reference_mix_ns = reference_mix_ns(
+            &fx,
+            figures.reference_absent_ns,
+            figures.reference_byte_ns,
+            figures.reference_hit_ns,
+        );
         figures.precheck_ns = med(6);
         figures.spread_max = if complete { spread_max(&samples) } else { None };
     }
@@ -375,4 +389,55 @@ fn main() {
         }
     }
     std::process::exit(run_exit_code(&verdicts));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Flags, String> {
+        parse_from(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn defaults_parse() {
+        let f = parse_args(&[]).expect("defaults");
+        assert_eq!(f.cfg.rows, 1_048_576);
+        assert_eq!(f.bars.max_mix_gap.to_bits(), 0.05f64.to_bits());
+    }
+
+    #[test]
+    fn bad_flags_are_refused_naming_the_flag() {
+        for (args, flag) in [
+            (vec!["--absent-share", "1.5"], "--absent-share"),
+            (vec!["--absent-share", "-0.1"], "--absent-share"),
+            (vec!["--absent-share", "NaN"], "--absent-share"),
+            (vec!["--absent-share", "inf"], "--absent-share"),
+            (vec!["--hit-share", "1.5"], "--hit-share"),
+            (vec!["--hit-share", "-0.1"], "--hit-share"),
+            (vec!["--hit-share", "NaN"], "--hit-share"),
+            (
+                vec!["--absent-share", "0.8", "--hit-share", "0.3"],
+                "--hit-share",
+            ),
+            (vec!["--rows", "0"], "--rows"),
+            (vec!["--body-bytes", "7"], "--body-bytes"),
+            (vec!["--word", "-error"], "--word"),
+            (vec!["--word", ""], "--word"),
+            (vec!["--max-mix-gap", "1.5"], "--max-mix-gap"),
+            (vec!["--max-mix-gap", "NaN"], "--max-mix-gap"),
+            (vec!["--max-mix-gap", "-0.1"], "--max-mix-gap"),
+            (vec!["--reps", "2"], "--reps"),
+        ] {
+            let Err(e) = parse_args(&args) else {
+                panic!("{args:?} was accepted");
+            };
+            assert!(e.contains(flag), "{args:?}: {e}");
+        }
+        // The edges are accepted.
+        assert!(parse_args(&["--body-bytes", "8"]).is_ok());
+        assert!(parse_args(&["--absent-share", "0.7", "--hit-share", "0.3"]).is_ok());
+        assert!(parse_args(&["--max-mix-gap", "0"]).is_ok());
+        assert!(parse_args(&["--max-mix-gap", "1"]).is_ok());
+    }
 }

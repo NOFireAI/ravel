@@ -789,7 +789,8 @@ name = "int_page_decode"
 path = "src/bin/int_page_decode.rs"
 bench = false
 
-# Share of a has_word scan spent in the word kernel (issue #5198, stage 0).
+# The predicate's share of a has_word scan and an estimate of what a byte
+# pre-check would save (issue #5198, stage 0).
 [[bin]]
 name = "has_word_stage0"
 path = "src/bin/has_word_stage0.rs"
