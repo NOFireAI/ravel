@@ -3060,6 +3060,28 @@ everything; the CAS still serializes them, but the duplicate read cost is not
 bounded by a transition window. Give every maintaining process one
 `--maintain-key-file`, or run `maintain` replicas, when fold cost matters.
 
+## Fold bucket reads (ADR-0063 section 3)
+
+The fold lists the `(shard, hour)` buckets it folds with up to
+`fold_bucket_concurrency` LISTs in flight (default 8), then classifies them
+one at a time in bucket order (`Catalog::classify_bucket`). Within a bucket,
+compaction and rewrite records are read one after another. The bucket's L0
+commit records are read with up to `fold_bucket_concurrency` GETs in flight
+and merged in listing order, whatever order the GETs complete in: of two
+records that share an entry identity the first listed is kept, and when
+several reads fail the fold returns the first listed record's error
+(`concurrent_record_reads_merge_in_listing_order_and_write_identical_objects`,
+`first_listed_record_error_wins_and_no_object_is_written`). The bound
+therefore does not change the HEAD or parts the fold writes; the first of
+those tests compares a fold at 8 against one at 1. Each
+record GET also takes the resolve path's per-prefix and catalog-wide permits
+(ADR-1733 decision 1).
+
+`FoldReport.commit_record_gets` counts the commit, compaction and rewrite
+record reads the classifier issued, one per record per classified bucket. It
+is also counted in `get_requests`. A record the catalog's record cache serves
+is counted in both without reaching the store.
+
 ## Fold reconcile pass (ADR-0063 section 4)
 
 The incremental fold lists only the buckets for hours strictly after the

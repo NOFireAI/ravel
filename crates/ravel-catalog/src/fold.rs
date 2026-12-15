@@ -521,6 +521,11 @@ pub struct FoldReport {
     /// their newer-version markers can sit in the body. Also counted in
     /// `get_requests`.
     pub newer_part_peek_gets: u64,
+    /// Commit-record GETs the bucket classifier issued: one per L0 commit,
+    /// compaction and rewrite record read from a folded `(shard, hour)`
+    /// bucket. A bucket's L0 record reads run concurrently under
+    /// `fold_bucket_concurrency`. Also counted in `get_requests`.
+    pub commit_record_gets: u64,
     /// Lowercase hex blake3 of the HEAD in effect when the fold returned (the
     /// one it published, or on a no-op the one it read and left in place),
     /// re-encoded with `folder_id` set to sixteen zero bytes and
@@ -575,6 +580,9 @@ pub(crate) struct RequestCounters {
     /// `get_requests`; kept apart so the carry and section phase counters stay
     /// comparable across folds.
     newer_part_peek_gets: u64,
+    /// Commit, compaction and rewrite record reads the bucket classifier
+    /// issued. Also summed into `get_requests`.
+    commit_record_gets: u64,
 }
 
 /// HEAD as read at the top of one fold attempt.
@@ -5374,8 +5382,9 @@ impl Catalog {
             // preserves input order, so the discovered buckets are merged in
             // the same deterministic bucket order the serial loop used, keeping
             // the fold byte-for-byte reproducible (content addressing depends
-            // on it). Only the LIST discovery is parallel; per-record GETs and
-            // the dedup merge below stay serial in bucket order.
+            // on it). The classifier below reads each bucket's commit records
+            // concurrently under the same bound and yields them in listing
+            // order; the dedup merge runs serially in bucket order.
             let bucket_listings = self
                 .discover_bucket_listings(tenant, signal, &buckets)
                 .await?;
@@ -6864,6 +6873,7 @@ impl Catalog {
                         sealed_day_previous_leaf_gets: counters.sealed_day_previous_leaf_gets,
                         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
                         newer_part_peek_gets: counters.newer_part_peek_gets,
+                        commit_record_gets: counters.commit_record_gets,
                         head_digest,
                         retired_hours: parts_retired_hours(&part_refs),
                     });
@@ -8041,6 +8051,7 @@ impl Catalog {
                 .load_and_validate_compaction(tenant, signal, shard, ckey, accounting)
                 .await?;
             counters.get_requests += 1;
+            counters.commit_record_gets += 1;
             compaction_records.push(((*ckey).to_string(), record));
         }
 
@@ -8052,6 +8063,7 @@ impl Catalog {
                 .load_and_validate_rewrite(tenant, signal, shard, rkey, accounting)
                 .await?;
             counters.get_requests += 1;
+            counters.commit_record_gets += 1;
             rewrite_records.push(((*rkey).to_string(), record));
         }
 
@@ -8160,12 +8172,27 @@ impl Catalog {
 
         // L0 commit records: contribute every one not named by a compaction
         // or rewrite input list above. An unlisted L0 is included exactly as the resolver
-        // includes it.
-        for key in &l0_keys {
-            let record = self
-                .load_and_validate(tenant, signal, shard, key, accounting)
-                .await?;
+        // includes it. Records are read concurrently under
+        // `fold_bucket_concurrency` (ADR-0063 section 3) and consumed in
+        // listing order (`buffered`, not `buffer_unordered`), so the first
+        // listed of two records sharing an identity is still the one
+        // `fold_in_entry` keeps, and the first listed failure is the one
+        // returned.
+        let concurrency = self.config().fold_bucket_concurrency.max(1);
+        let l0_keys = &l0_keys;
+        let mut records = stream::iter(0..l0_keys.len())
+            .map(|index| async move {
+                let key = l0_keys[index];
+                let record = self
+                    .load_and_validate(tenant, signal, shard, key, accounting)
+                    .await;
+                (key, record)
+            })
+            .buffered(concurrency);
+        while let Some((key, record)) = records.next().await {
+            let record = record?;
             counters.get_requests += 1;
+            counters.commit_record_gets += 1;
             if excluded.contains(&(
                 record.writer_id.clone(),
                 record.writer_epoch,
@@ -8186,8 +8213,9 @@ impl Catalog {
     /// `(shard, hour, keys)` per input bucket in the SAME order as `buckets`
     /// (`buffered` preserves input order), so the caller's serial merge stays
     /// deterministic and the fold's output stays byte-for-byte reproducible.
-    /// Only the LIST discovery is parallel here; the caller loads per-record
-    /// GETs and merges entries serially in this order.
+    /// The caller classifies each bucket in this order, reading its commit
+    /// records concurrently under the same bound and merging them in listing
+    /// order.
     async fn discover_bucket_listings(
         &self,
         tenant: &TenantHash,
@@ -8453,6 +8481,7 @@ fn no_op_report(
         sealed_day_previous_leaf_gets: counters.sealed_day_previous_leaf_gets,
         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
         newer_part_peek_gets: counters.newer_part_peek_gets,
+        commit_record_gets: counters.commit_record_gets,
         head_digest,
         retired_hours,
     })
@@ -25065,6 +25094,7 @@ pub(crate) mod tests {
         );
     }
 
+    mod concurrent_record_reads;
     mod cstat_opt_out;
     mod erasure_refold_carriers;
     mod kidx_head_bounds;

@@ -485,7 +485,8 @@ pub const DEFAULT_MAX_CATALOG_LIST_REQUESTS: u64 = 100_000;
 /// still produces one oversized (but decode-cap-bounded) part.
 pub const DEFAULT_SNAPSHOT_PART_MAX_ENTRIES: usize = 250_000;
 /// Default `fold_bucket_concurrency`: the number of per-(shard, hour) bucket
-/// discovery LISTs a single fold keeps in flight at once (ADR-0063 section 3,
+/// discovery LISTs a single fold keeps in flight at once, and the number of
+/// one bucket's L0 commit-record GETs it keeps in flight (ADR-0063 section 3,
 /// mirroring the resolve path's in-flight bound). 8 matches the resolve
 /// path's fan-out order without saturating a small backend.
 pub const DEFAULT_FOLD_BUCKET_CONCURRENCY: usize = 8;
@@ -785,8 +786,10 @@ pub struct CatalogConfig {
     /// accumulates past it. Default [`DEFAULT_SNAPSHOT_PART_MAX_ENTRIES`].
     pub snapshot_part_max_entries: usize,
     /// Number of per-(shard, hour) bucket discovery LISTs the fold keeps in
-    /// flight at once (ADR-0063 section 3). Bounds the fold's concurrent
-    /// discovery I/O, mirroring the resolve path's in-flight semaphore.
+    /// flight at once, and of one bucket's L0 commit-record GETs (ADR-0063
+    /// section 3); the records merge in listing order. Bounds the fold's
+    /// concurrent discovery and record I/O, mirroring the resolve path's
+    /// in-flight semaphore.
     /// Default [`DEFAULT_FOLD_BUCKET_CONCURRENCY`].
     pub fold_bucket_concurrency: usize,
     /// Whether the fold builds per-part key-index leaves (`.kidx`, ADR-2707
