@@ -14799,6 +14799,190 @@ mod tests {
         }
     }
 
+    /// Test-only decorator whose `get` simulates the HTTP requests behind the
+    /// call: it adds `requests(range)` to the request tallies in scope, as an
+    /// adapter's connector does for a split or retried read, then reads from
+    /// `inner`. Every other method delegates unchanged.
+    struct TallyingGetStore<S> {
+        inner: S,
+        requests: fn(&GetRange) -> u64,
+        gets: AtomicU64,
+    }
+
+    impl<S> TallyingGetStore<S> {
+        fn new(inner: S, requests: fn(&GetRange) -> u64) -> Self {
+            TallyingGetStore {
+                inner,
+                requests,
+                gets: AtomicU64::new(0),
+            }
+        }
+
+        /// `get` calls served so far.
+        fn gets(&self) -> u64 {
+            self.gets.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<S: ObjectStoreBackend> ObjectStoreBackend for TallyingGetStore<S> {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> Result<PutOutcome, StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..(self.requests)(&range) {
+                ravel_object_store::tally_request();
+                tokio::task::yield_now().await;
+            }
+            self.inner.get(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> Result<ListPage, StoreError> {
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// The resolve funnel charges the HTTP requests a GET issued beyond its
+    /// first (ADR-5171 decision 2): a GET whose call tallies k adds k - 1 to
+    /// the handle that takes the logical request, on success and on error,
+    /// and leaves the logical request and byte figures as they were.
+    ///
+    /// FLIP: await `self.store.get(key, range)` in `Catalog::guarded_get`
+    /// without `tallied_get` and the first extra-requests assertion reads 0.
+    #[tokio::test]
+    async fn the_resolve_funnel_charges_a_gets_requests_beyond_its_first() {
+        let memory = MemoryStore::new();
+        let key = "t/aaaaaaaaaaaaaaaa/m/c/0000/2026091612/000000000001";
+        memory
+            .put(
+                key,
+                Bytes::from_static(b"0123456789"),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put");
+        // A whole-object read is 4 requests, a ranged one 3.
+        let store = Arc::new(TallyingGetStore::new(memory, |range| match range {
+            GetRange::Full => 4,
+            _ => 3,
+        }));
+        let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+
+        let accounting = QueryAccounting::new();
+        let got = catalog
+            .guarded_get(key, GetRange::Full, &accounting)
+            .await
+            .expect("the GET succeeds");
+        assert_eq!(&got.data[..], b"0123456789");
+        let snap = accounting.snapshot();
+        assert_eq!(snap.s3_get_extra_requests(), 3, "a call of 4");
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 1);
+        assert_eq!(snap.s3_bytes(AccountedOp::Get), 10);
+
+        catalog
+            .guarded_get(key, GetRange::Range(2, 6), &accounting)
+            .await
+            .expect("the ranged GET succeeds");
+        let snap = accounting.snapshot();
+        assert_eq!(snap.s3_get_extra_requests(), 3 + 2, "and a call of 3");
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 2);
+        assert_eq!(snap.s3_bytes(AccountedOp::Get), 14);
+
+        // A failed GET: the call tallied 3 before the store answered NotFound.
+        let err = catalog
+            .guarded_get(
+                "t/aaaaaaaaaaaaaaaa/m/c/absent",
+                GetRange::Range(0, 1),
+                &accounting,
+            )
+            .await
+            .expect_err("the key is absent");
+        assert!(matches!(err, StoreError::NotFound), "{err:?}");
+        let snap = accounting.snapshot();
+        assert_eq!(
+            snap.s3_get_extra_requests(),
+            3 + 2 + 2,
+            "and the failed call of 3"
+        );
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 3);
+        assert_eq!(
+            snap.s3_bytes(AccountedOp::Get),
+            14,
+            "a failed GET moves no bytes"
+        );
+        assert_eq!(store.gets(), 3);
+        assert_eq!(snap.total_s3_requests(), 3);
+    }
+
+    /// A content-addressed read served from the byte cache issues no store
+    /// call, so it adds no extra request: the cold read charges the GET's
+    /// requests beyond its first, and a hot read of the same ref adds nothing.
+    #[tokio::test]
+    async fn a_byte_cache_hit_adds_no_extra_request() {
+        let memory = MemoryStore::new();
+        let key = "t/aaaaaaaaaaaaaaaa/m/s/part-0000";
+        let body = Bytes::from_static(b"content-addressed part bytes");
+        memory
+            .put(key, body.clone(), PutOptions::default())
+            .await
+            .expect("put");
+        let store = Arc::new(TallyingGetStore::new(memory, |_| 6));
+        let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+        let tenant = TenantHash([0xAA; 16]);
+        let content_hash = *blake3::hash(&body).as_bytes();
+
+        let accounting = QueryAccounting::new();
+        for (read, cache_hits) in [("cold", 0), ("hot", 1)] {
+            let bytes = catalog
+                .fetch_content_addressed(
+                    &tenant,
+                    key,
+                    &content_hash,
+                    body.len() as u64,
+                    &accounting,
+                )
+                .await
+                .expect("the read succeeds");
+            assert_eq!(bytes, body, "{read}");
+            let snap = accounting.snapshot();
+            assert_eq!(store.gets(), 1, "{read}: one store call in total");
+            assert_eq!(snap.s3_requests(AccountedOp::Get), 1, "{read}");
+            assert_eq!(
+                snap.s3_get_extra_requests(),
+                5,
+                "{read}: the cold call of 6"
+            );
+            assert_eq!(snap.cache_hits, cache_hits, "{read}");
+        }
+    }
+
     /// Write a **v3** per-part column-stats object covering exactly
     /// `part_hash` with one segment carrying an I64 `status` column at
     /// min == max == `value` (one non-null row), content-hash-keyed at

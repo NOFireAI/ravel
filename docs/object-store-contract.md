@@ -2410,8 +2410,15 @@ call: the caller of a store operation wraps the call's future in
 `RequestTally::scope` and reads `RequestTally::requests` when it returns, on
 success or on error. The handle stays readable after the wrapped future is
 dropped part-way and reads the requests issued up to then. No trait method and
-no field of `GetOutcome` carries the count. No caller in the workspace
-installs a tally yet.
+no field of `GetOutcome` carries the count. The callers that install a tally
+are the sites in `ravel-catalog` and `ravel-query` that charge a query for a
+GET: the catalog's resolve funnel (`Catalog::guarded_get`), the metrics, logs
+and spans fetchers, the uncached key-index leaf reader (`StoreLeafReader`) and
+the pinned-record resolver (`ReconstructingSegmentResolver`). Each wraps the
+one store call in `ravel_catalog::tallied_get`, which adds the tally less one
+to the query's extra GET requests (ADR-5171 decision 2). The sites in
+`ravel-sql`, `ravel-parquet` and `ravel-server` that charge a query for a GET
+install none.
 
 What it counts: the HTTP requests issued under an operation while the call
 ran (which requests run under none is listed below).

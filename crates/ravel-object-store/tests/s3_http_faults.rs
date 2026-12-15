@@ -5751,7 +5751,11 @@ async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_req
         3 + 3 * refreshes_in_ranged_read,
         "each refresh is a token, a role and a document request"
     );
-    assert_eq!(ranged.requests(), 1, "the tally holds the GET and no IMDS request");
+    assert_eq!(
+        ranged.requests(),
+        1,
+        "the tally holds the GET and no IMDS request"
+    );
     assert_eq!(gets_of(&fake, key).len(), 1);
     assert_eq!(get_attempts(&metrics), 1);
 
@@ -5771,7 +5775,11 @@ async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_req
     assert_eq!(get_attempts(&metrics), 4);
 
     assert_eq!(store.credential_refresh_failures(), 0);
-    assert_eq!(fake.total_requests(), 4, "no IMDS request reached the store endpoint");
+    assert_eq!(
+        fake.total_requests(),
+        4,
+        "no IMDS request reached the store endpoint"
+    );
     for op in StoreOp::ALL {
         let expected = if op == StoreOp::Get { 4 } else { 0 };
         assert_eq!(metrics.snapshot().op(op).attempts, expected, "{op:?}");

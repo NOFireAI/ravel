@@ -19693,6 +19693,45 @@ mod version_refusal_tests {
         assert_eq!(split.total_gets(), wire.phase_requests(QueryPhase::Probe));
     }
 
+    /// The hash re-read charges the HTTP requests its GET issued beyond the
+    /// first (ADR-5171 decision 2). The plan's suffix probe is one request
+    /// here and the re-read's bounded range is 4, so the 3 extra requests are
+    /// the re-read's alone.
+    ///
+    /// FLIP: await the re-read's `store.get` in `settle_version_refusal`
+    /// without `tallied_get` and the extra requests read 0.
+    #[tokio::test]
+    async fn the_hash_reread_charges_its_requests_beyond_the_first() {
+        use crate::tally_test_support::TallyingStore;
+
+        let (store, seg, _) = stamped(true).await;
+        let store = Arc::new(TallyingStore::new(store, |_, range| match range {
+            GetRange::Range(..) => 4,
+            GetRange::Full | GetRange::Suffix(_) => 1,
+        }));
+        let acc = QueryAccounting::new();
+        let err = LogSegmentFetcher::new(store.clone())
+            .with_block_range_threshold(0)
+            .with_projection_break_even_bytes(Some(0))
+            .with_suffix_len(PROBE)
+            .plan_segment(&seg, TENANT, &LogQuery::new(0, 10), &acc)
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            store.calls_by_kind(),
+            (0, 1, 1),
+            "the suffix probe and the one-chunk re-read: {:?}",
+            store.calls()
+        );
+        assert_eq!(pooled_gets(&acc), (2, PROBE + seg.object_size));
+        assert_eq!(acc.snapshot().s3_get_extra_requests(), 3);
+    }
+
     /// The planner's probe is a plan-phase read, so its hash re-read is too.
     #[tokio::test]
     async fn a_ranged_plan_charges_the_hash_reread_to_the_plan_phase() {

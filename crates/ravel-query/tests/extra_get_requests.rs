@@ -272,7 +272,12 @@ fn without_extra(snap: &QueryAccountingSnapshot) -> QueryAccountingSnapshot {
 /// The handle `snap` was taken from charged exactly the calls `store` served:
 /// one logical GET per call, and each call's requests less one as extra.
 fn assert_charged_for_every_call(snap: &QueryAccountingSnapshot, store: &TallyingStore) {
-    assert_eq!(gets(snap), store.calls().len() as u64, "{:?}", store.calls());
+    assert_eq!(
+        gets(snap),
+        store.calls().len() as u64,
+        "{:?}",
+        store.calls()
+    );
     assert_eq!(
         snap.s3_get_extra_requests(),
         store.extra_requests(),
@@ -431,7 +436,10 @@ async fn each_phase_counts_the_extra_requests_of_its_own_reads() {
         assert_eq!(after.phase(phase).s3_get_extra_requests(), 0, "{phase:?}");
     }
     assert_eq!(after.pooled().s3_get_extra_requests(), 12);
-    assert_eq!(after.pooled().s3_get_extra_requests(), store.extra_requests());
+    assert_eq!(
+        after.pooled().s3_get_extra_requests(),
+        store.extra_requests()
+    );
     assert_eq!(
         after.pooled().total_s3_requests(),
         6,
@@ -485,7 +493,10 @@ async fn a_ranged_metrics_fetch_charges_each_phase_its_own_extra_requests() {
         ],
         "each phase's calls, and 2 extra requests per call of 3"
     );
-    assert_eq!(after.pooled().s3_get_extra_requests(), store.extra_requests());
+    assert_eq!(
+        after.pooled().s3_get_extra_requests(),
+        store.extra_requests()
+    );
     for phase in QueryPhase::ALL {
         assert_only_the_extra_requests_differ(before.phase(phase), after.phase(phase));
     }
@@ -520,9 +531,16 @@ async fn a_whole_object_metrics_fetch_charges_cold_and_adds_nothing_hot() {
         .expect("hot fetch");
     let hot = accounting.snapshot();
     assert_eq!(store.calls().len(), 1, "the hot run issued no store call");
-    assert!(hot.cache_hits > cold.cache_hits, "the hot run was served from cache");
+    assert!(
+        hot.cache_hits > cold.cache_hits,
+        "the hot run was served from cache"
+    );
     assert_eq!(gets(&hot), 1);
-    assert_eq!(hot.s3_get_extra_requests(), 4, "the hot run added no extra request");
+    assert_eq!(
+        hot.s3_get_extra_requests(),
+        4,
+        "the hot run added no extra request"
+    );
 }
 
 /// Site: `LogSegmentFetcher::fetch_accounted` (the untenanted whole-object
@@ -533,7 +551,9 @@ async fn an_untenanted_log_fetch_charges_its_whole_object_read() {
 
     let plain = one_request_per_call(&inner);
     let before = QueryAccounting::new();
-    logs_whole_untenanted(plain, &seg, &before).await.expect("fetch");
+    logs_whole_untenanted(plain, &seg, &before)
+        .await
+        .expect("fetch");
 
     let store = by_range_kind(&inner);
     let accounting = QueryAccounting::new();
@@ -629,7 +649,11 @@ async fn a_tenant_log_fetch_through_the_cache_charges_cold_and_adds_nothing_hot(
     assert_eq!(store.calls().len(), 1, "the hot run issued no store call");
     assert_eq!(hot.cache_hits, 1);
     assert_eq!(gets(&hot), 1);
-    assert_eq!(hot.s3_get_extra_requests(), 4, "the hot run added no extra request");
+    assert_eq!(
+        hot.s3_get_extra_requests(),
+        4,
+        "the hot run added no extra request"
+    );
 }
 
 /// Site: `BlockRangeFetcher::store_get`, the ranged reads of a plan.
@@ -692,7 +716,11 @@ async fn a_log_leaf_read_through_the_cache_charges_cold_and_adds_nothing_hot() {
     let hot = accounting.snapshot();
     assert_eq!(store.calls().len(), 1, "the hot run issued no store call");
     assert_eq!(gets(&hot), 1);
-    assert_eq!(hot.s3_get_extra_requests(), 2, "the hot run added no extra request");
+    assert_eq!(
+        hot.s3_get_extra_requests(),
+        2,
+        "the hot run added no extra request"
+    );
 }
 
 /// Two reads of one leaf range overlap on a shared cache: the first leads the
@@ -757,7 +785,11 @@ async fn a_span_fetch_through_the_cache_charges_cold_and_adds_nothing_hot() {
     let hot = accounting.snapshot();
     assert_eq!(store.calls().len(), 1, "the hot run issued no store call");
     assert_eq!(gets(&hot), 1);
-    assert_eq!(hot.s3_get_extra_requests(), 4, "the hot run added no extra request");
+    assert_eq!(
+        hot.s3_get_extra_requests(),
+        4,
+        "the hot run added no extra request"
+    );
 }
 
 /// Site: `StoreLeafReader::read_range`, the uncached key-index leaf reader.
@@ -787,7 +819,11 @@ async fn the_store_leaf_reader_charges_its_range_read() {
         .expect_err("the GET fails");
     let snap = accounting.snapshot();
     assert_eq!(gets(&snap), 2);
-    assert_eq!(snap.s3_get_extra_requests(), 4, "the failed read's 2 as well");
+    assert_eq!(
+        snap.s3_get_extra_requests(),
+        4,
+        "the failed read's 2 as well"
+    );
 }
 
 // ---- a spawned fetch --------------------------------------------------------
@@ -822,7 +858,11 @@ async fn a_fetch_on_a_spawned_task_counts_its_extra_requests() {
         .expect("the spawned fetch succeeds");
     assert_eq!(series, 1);
 
-    assert_eq!(spawner.requests(), 0, "the spawning task's tally saw no request");
+    assert_eq!(
+        spawner.requests(),
+        0,
+        "the spawning task's tally saw no request"
+    );
     let snap = accounting.snapshot();
     assert_eq!(store.calls_by_kind(), (0, 0, 4));
     assert_eq!(gets(&snap), 4);

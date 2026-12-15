@@ -96,7 +96,12 @@ impl TallyingStore {
 
 #[async_trait]
 impl ObjectStoreBackend for TallyingStore {
-    async fn put(&self, key: &str, data: Bytes, opts: PutOptions) -> Result<PutOutcome, StoreError> {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
         self.inner.put(key, data, opts).await
     }
 

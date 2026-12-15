@@ -2437,6 +2437,40 @@ mod reconstruct_tests {
 
     /// The tenant comes from the resolver, never the identity: the same
     /// identity under another tenant addresses a record that does not exist.
+    /// A record GET charges the HTTP requests it issued beyond its first to
+    /// the handle that takes the logical request (ADR-5171 decision 2), on
+    /// success and on a failed GET.
+    ///
+    /// FLIP: await `self.store.get(key, GetRange::Full)` in `get_record`
+    /// without `tallied_get` and the first extra-requests assertion reads 0.
+    #[tokio::test]
+    async fn a_record_get_charges_its_requests_beyond_the_first() {
+        use crate::tally_test_support::TallyingStore;
+
+        let store = Arc::new(TallyingStore::new(store_with_l0().await, |_, _| 4));
+        let accounting = QueryAccounting::new();
+        resolver(store.clone())
+            .resolve(&l0_identity(), &accounting)
+            .await
+            .expect("the identity resolves");
+        assert_eq!(store.calls().len(), 1, "one commit record GET");
+        assert_eq!(gets(&accounting), 1);
+        assert_eq!(accounting.snapshot().s3_get_extra_requests(), 3);
+
+        store.fail_gets(true);
+        resolver(store.clone())
+            .resolve(&l0_identity(), &accounting)
+            .await
+            .expect_err("the record GET fails");
+        assert_eq!(store.calls().len(), 2);
+        assert_eq!(gets(&accounting), 2);
+        assert_eq!(
+            accounting.snapshot().s3_get_extra_requests(),
+            6,
+            "the failed call's 3 as well"
+        );
+    }
+
     #[tokio::test]
     async fn the_tenant_comes_from_the_resolver_not_the_identity() {
         let store = store_with_l0().await;
