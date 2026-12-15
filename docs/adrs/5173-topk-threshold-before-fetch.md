@@ -330,13 +330,13 @@ Stage A adds no unit and resizes none.
 Every unit carries a **pair**, the two values the exclusion test reads
 for it. The table is the whole definition; there is no other kind of
 unit on the threshold route (`PlanCounts::units` returns the global runs
-whenever a global order exists, plan.rs:1236-1239).
+whenever a global order exists, plan.rs:1237-1239).
 
 | kind of unit | where it is published | the pair the test reads | when it carries no pair |
 |---|---|---|---|
-| planned run of row groups (`UnitBlocks::Groups`) | plan.rs:1310-1320 | the least SKIP_IDX level-0 `min_ts` and the greatest `max_ts` over the blocks the unit owns (its `indices`: the survivors, or the KEY_IDX probe's subset of them) | any block it owns has no level-0 entry, or an entry with `min_ts > max_ts` |
-| unplanned object at or under the plan bound (`UnitBlocks::Unplanned`) | plan.rs:1291-1304 | the catalog span, `min_event_ts_ns` and `max_event_ts_ns`, as today | never; an inverted span is a pair the test never excludes |
-| unplanned object the KEY_IDX probe left (plan.rs:962-966) | plan.rs:1291-1304 | the catalog span, as today | never; as above |
+| planned run of row groups (`UnitBlocks::Groups`) | plan.rs:1308-1320 | the least SKIP_IDX level-0 `min_ts` and the greatest `max_ts` over the blocks the unit owns (its `indices`: the survivors, or the KEY_IDX probe's subset of them) | any block it owns has no level-0 entry, or an entry with `min_ts > max_ts` |
+| unplanned object at or under the plan bound (`UnitBlocks::Unplanned`) | plan.rs:1292-1305 | the catalog span, `min_event_ts_ns` and `max_event_ts_ns`, as today | never; an inverted span is a pair the test never excludes |
+| unplanned object the KEY_IDX probe left (plan.rs:962-966) | plan.rs:1292-1305 | the catalog span, as today | never; as above |
 | whole segment on the fast path (off the threshold route) | mod.rs:3872-3880 | the catalog span, as today | never; as above |
 
 The test is `TsBound::excludes(min, max)` (threshold.rs:82-88) on that
@@ -348,7 +348,7 @@ with an unbounded block sorts by `i64::MAX` or `i64::MIN`
 The plan computes each row group's pair where it computes the group's
 keys (plan.rs:184-193), because the directories may be released before
 the scan runs, and a run's pair is folded from its groups' pairs when the
-run is published (plan.rs:1310-1320).
+run is published (plan.rs:1308-1320).
 
 **Why the pair is taken over the blocks the unit owns.** A block the plan
 pruned is not read by the unit, so its bounds say nothing about the rows
@@ -371,7 +371,7 @@ of such objects. Three reasons.
   (log_fetcher.rs:8583-8611). Under `--cache-admit tail` that read is not
   admitted, so several units of one object read it several times unless a
   carried copy is held (the carry is bounded to `P` objects,
-  plan.rs:1016-1035). One unit reads it once.
+  plan.rs:985-1003). One unit reads it once.
 - Its per-block bounds would cost a plan read, and for an object every
   block of which survives they add nothing: the union of all blocks'
   bounds is the catalog span.
@@ -402,7 +402,160 @@ per stored column read; the hard bound is three extents per column
 (two pages and a dictionary page, page_dir.rs:37-40, 115-117), 12 per
 block and 15 for Q69.
 
-PENDING: decision-2
+### 2. How the bound reaches the fetch
+
+**At the take.** `OwnedSeg` (plan.rs:1645-1688) gains the unit's pair.
+The take at scan.rs:2225-2231 tests that pair in place of the segment's
+span. For an unplanned unit the pair is the span, so that unit's test is
+today's test. A unit the bound excludes is counted and its rows are
+counted as consumed, as the segment skip does today.
+
+**Where the pairs come from.** SKIP_IDX level 0 stores `record_count`,
+`min_ts` and `max_ts` per block
+(crates/ravel-logseg/src/skip_index.rs:36-46) in a tail section, outside
+BLOCKS (docs/log-segment-format.md:127-160). The plan already reads it
+for its row-group keys (plan.rs:184-193). No read is added.
+
+**Order.** Today's (`global_order`, plan.rs:1541-1586). In stage A
+**order carries no correctness**: every unit is tested on its own pair
+when it is taken, the queue never closes, and a unit that is not
+excluded is fetched by whichever partition took it. Order decides only
+how soon the bound tightens. The scan ends when the queue is empty, each
+unit having been fetched or individually excluded.
+
+**Which statements leave the fast path.** `whole_segment_fast_path`
+(mod.rs:3255-3282) refuses with a new `FastPathRejection::TopKThreshold`
+when all of these hold, tested after its four existing reasons
+(mod.rs:3259-3280) so the counter names exactly the statements this ADR
+moves:
+
+- the scan is on the threshold route;
+- at least one relevant segment is one the plan pass plans
+  (`plans_segment`, log_fetcher.rs:2033-2035);
+- **the catalog's spans do not separate the objects**: more than `P`
+  relevant segments have spans that share an instant. Call that count
+  the overlap depth `D`: the greatest number of relevant segments whose
+  inclusive spans `[min_event_ts_ns, max_event_ts_ns]` contain one
+  common `ts`. The function already walks every relevant segment's span
+  with no I/O; `D` is one sort of the span ends.
+
+Otherwise the statement keeps the fast path, its visit order
+(`topk_visit_order`, threshold.rs:352-365) and its segment-span skip.
+
+**Why `D` against `P`.** On the fast path each partition opens its first
+object before any bound exists, so `P` objects are opened whatever the
+spans are. Once the heap holds `k` rows the span skip closes every
+object whose span lies wholly beyond the bound, and at most `D` spans
+contain any one bound. With `D <= P` the fast path therefore opens about
+`P` to `2 x P` objects however many the window holds, and pays no plan
+read. The planned route pays one probe per planned object in the window
+before its first row. On a tenant of `N` time-disjoint objects that is
+`N` probes against at most `2 x P` opens, and it is worst where `N` is
+largest. With `D > P` the span skip cannot do the separating (on the
+measured tenant Q74 opened 227 objects) and the per-unit pairs can.
+
+**Predicted GETs on a tenant with time-disjoint objects** (`D` = 1), for
+a statement the fast path takes, at `P` = 32 and any `N` of at least 32:
+0 plan GETs and 32 to 64 objects opened, where the route of the first
+draft issued at least `N` plan GETs first. An object above 8 MiB read
+whole is `ceil(size / 8 MiB)` HTTP requests (s3.rs:2505-2530): at this
+tenant's mean of 34.5 MB, 5 each, 160 to 320 HTTP GETs, plus the one
+resolve GET. No such tenant is measured; T3 pins the fixture's figure
+(64 objects, 4 partitions: no plan GET, at most 8 objects touched) and
+open question 4 names the measurement.
+
+**The fetch policy.** Stage A adds no read, so every read on the route
+is priced by the resolved policy as it is today, an explicit
+`--logs-request-cost-bytes` included. That flag sets the gap and, with no
+cost-based break-even, the size crossover at five request costs
+(config.rs:664-690, 695-703; log_fetcher.rs:6858-6885), and through
+`plan_whole_object_bound()` (log_fetcher.rs:2008-2011) which objects are
+planned. Under `request-minimal`, or an explicit cost that saturates
+routing, `block_range_threshold` is `u64::MAX` (config.rs:686-694), no
+object is planned, the second condition above fails, and the statement
+keeps the fast path. The route honours the knob because it has nothing
+of its own to price.
+
+**Depth.** One unit in flight per partition, so at most `P` fetches are
+outstanding. The planned route has no prefetch, and the fast path's
+share stays 1 under a TopK (mod.rs:3958-3968).
+
+**Tightening across partitions.** There is one heap and one filter
+(Context, point 3). Every partition reads the bound when it takes and
+again before each decode (scan.rs:2432-2436 and 1588-1598, unchanged), so
+a row any partition delivers tightens every partition's next take. No
+per-partition bound exists and none is added.
+
+**What is read before a threshold exists.** In order:
+
+1. The catalog resolve.
+2. The plan pass, complete, for every relevant object above the plan
+   bound. Every partition waits for it (plan.rs:781-790). A statement on
+   the route takes one of these branches per object:
+   - *directory-only* (`plan_segment_fast`, log_fetcher.rs:2685-2702): no
+     block predicate and a window that contains the object. This is the
+     branch of a statement moved off the fast path with no predicate or
+     with only a body regex, whose `BodyMatch` arm is stripped from the
+     plan's query (`plan_pass_query`, plan.rs:105-122);
+   - *skip-decidable* (log_fetcher.rs:2730-2734): numeric prune arms, or
+     a content list of `Contains` arms only. A moved statement with a
+     body `LIKE` takes it;
+   - *keyed tail* (`plan_segment_keyed`, log_fetcher.rs:3003-3020, 3078-
+     3101): `has_word`, numeric, attribute-equality, stream-attribute or
+     KEY_IDX arms. Q68 to Q73 and Q75 take it today.
+
+   None of the three reads a BLOCKS byte beyond what a suffix probe
+   overlaps.
+3. **The whole-object fallback** (log_fetcher.rs:2806-2835) reads BLOCKS
+   in the plan phase. A statement on the route can reach it three ways.
+   - *An object at or under the plan bound that the scan plans.* Today
+     that happens when the scan holds fewer such objects than partitions
+     (plan.rs:596-616): up to `P - 1` objects of up to 18,900,000 bytes,
+     586 MB at `P` = 32, read before any bound exists. Stage A removes
+     this case on the route: decision 1 leaves such an object unplanned
+     at every count, so it is read only if its span survives the bound.
+   - *An object whose catalog span is inverted* (the guards at
+     log_fetcher.rs:2685-2690, 2730-2733 and 3095-3100). The code calls
+     it structurally unreachable. Stage A leaves it: the object is
+     planned whole and its units carry pairs from its real block bounds.
+   - *A plan query with a content arm no tail section decides*: an
+     equality on `body`, or a `Contains` beside another kind of arm
+     (`plan_from_tail_sections`, log_fetcher.rs:476-501;
+     `plan_contains_only_decidable`, log_fetcher.rs:394-410). Such a
+     statement is on the planned route today and reads every object
+     above the bound whole in its plan. Stage A changes none of its plan
+     reads; its units still skip. It is counted (`plan_full_reads`, the
+     plan entry's `wholeObjectWireBytes`) and the shape rule of
+     decision 6 lists it.
+
+   A statement stage A moves off the fast path reaches none of the
+   three: its window contains every relevant object with an ordered span
+   (mod.rs:3270-3276), its content arms are `Contains` and `BodyMatch`
+   only (mod.rs:1694-1708), and no object at or under the bound is
+   planned. So a moved statement's plan reads no BLOCKS byte.
+4. The first units. Each of `P` partitions takes one before any row has
+   reached the heap, newest first. Unplanned objects sort by their
+   catalog bound, which on a tenant whose objects span the window puts
+   them at the head of the queue: they are read whole unless their span
+   is excluded, as today.
+
+The bound forms only once `k` rows (`k` plus the offset under `LIMIT k
+OFFSET m`) have passed every operator between the scan and the sort. A
+`FilterExec` above the scan, which Q68, Q69, Q72 and Q73 keep, holds its
+rows until it has a batch
+(crates/ravel-sql/tests/logs_topk_threshold_skip.rs:33-40). A row-group
+unit on the measured tenant holds about 30.4 x 8,192 = 249,000 rows, so
+one unit fills an 8,192-row batch when 3.3% of its rows pass the filter.
+Today's scan already runs under that delay with these units, and the
+bands below are built from what it decoded.
+
+**What this does not bound.** Fetches issued before a bound tightens are
+not recalled. A unit taken under a loose bound is fetched whole; if the
+bound then excludes all of its blocks they are skipped before decode, as
+today, and the unit was fetched for nothing. Decision 6 counts those
+units and the band table allows `2 x P` of them.
+
+PENDING: decision-3
 
 ## Rejected alternatives
 
