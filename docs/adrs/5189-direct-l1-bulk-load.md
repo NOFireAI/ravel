@@ -31,11 +31,11 @@ Each row is decoded from Parquet, routed to its shard, sorted into an L0
 block, encoded at zstd level 3, hashed and PUT as an L0 object with a
 commit record (crates/ravel-ingest/src/log_shard.rs:1127, the L0
 `RlogWriter`; the level is the ingest default,
-crates/ravel-ingest/src/config.rs:1782). After the hour seals, compaction
-GETs every L0 object, decodes it, restores the merge order, encodes again
+crates/ravel-ingest/src/config.rs:538, `RlogZstdLevel::DEFAULT`). After
+the hour seals, compaction GETs every L0 object, decodes it, restores the merge order, encodes again
 at zstd level 3, hashes and PUTs the L1 parts and the compaction record
-(crates/ravel-maintain/src/rlog.rs:1372, the merge entry; the level is the
-maintain default, crates/ravel-maintain/src/config.rs:1759). Every row is
+(crates/ravel-maintain/src/rlog.rs:1369, the merge entry; the level is the
+maintain default, crates/ravel-maintain/src/config.rs:1763). Every row is
 encoded twice and decoded from the store once between the two encodes.
 
 ### What the contracts say
@@ -119,6 +119,33 @@ merge width of 1 ns, which only a bucket with no sort descriptor has
 (ADR-3853 S2, docs/adrs/3853-two-level-rlog-merge.md:1553-1567). Without
 the flag the load path is unchanged.
 
+No clustering key is necessary, not sufficient
+(docs/adrs/3853-two-level-rlog-merge.md:1559-1561). The scatter route has
+eleven other refusals, each with a stable `fallback_reason` label
+(`ScatterRefusal::label`, crates/ravel-maintain/src/rlog/scatter.rs:166-181;
+the #4963 correction lists seven of them at
+docs/adrs/3853-two-level-rlog-merge.md:1742-1757). For the compactor a
+refusal sends the whole unit to the two-level merge over the bucket's L0
+objects (docs/adrs/3853-two-level-rlog-merge.md:1727-1728). A direct load
+has no L0 objects and so no fallback. The outcome is:
+
+- The three refusals the configuration alone decides,
+  `stored_target_below_memory`, `range_cut_off` and `no_scratch_dir`
+  (`config_check`, crates/ravel-maintain/src/rlog/scatter.rs:644-664), are
+  checked before the loader reads its first file. Any of them refuses the
+  whole load, and nothing is spilled or PUT.
+- Any other refusal aborts the load for that shard and hour, with the
+  refusal's label. Every refusal is decided before the route's first part
+  PUT (crates/ravel-maintain/src/rlog/scatter.rs:90-91), so the shard has
+  no part PUT and no record, its rows are not acknowledged (D8), and the
+  load report names the shard, the hour and the label (D11).
+
+What then happens to that shard's rows is not designed. Other shards of
+the same load may already have published, so rerunning the whole load
+would load their rows twice. Open decision 8 holds it. How often a real
+shard-hour is refused is not measured either: run T2 of D12 is the first
+measurement, and its "route not scatter" miss is that case.
+
 ### D2. The record
 
 One version 1 `CompactionRecord` per shard and ingest hour, level 1,
@@ -182,16 +209,38 @@ touches a bucket that holds a compaction record again
 ### D6. Order and bytes
 
 Rows are ordered by `(stream, ts, chunk ordinal, row ordinal)` and encoded
-once by the shared `RlogWriter` through the scatter build. The chunk ordinal
-stands where the scatter route has the canonical input ordinal (ADR-3853 S1,
-docs/adrs/3853-two-level-rlog-merge.md:1525-1533). For fixed input
-identities the parts equal what compaction publishes from the same rows in
-arrival order. That is a claim until task S0-2 of the task decomposition
-below produces its result, through acceptance test
+once by the shared `RlogWriter` through the scatter build. A chunk is one
+batch of rows the loader routes to the shard, numbered in arrival order;
+the row ordinal is a row's position in its chunk.
+
+The scatter route orders a bucket at W = 1 ns by `(ts, canonical input
+ordinal, source row ordinal)` (ADR-3853 S1,
+docs/adrs/3853-two-level-rlog-merge.md:1525-1531). Canonical input order is
+the order of the unit's `object_keys`, the k-way merge's tie-break on an
+equal coarse bucket (crates/ravel-maintain/src/rlog.rs:1008-1010 and
+:128-129). With the one elided identity of D2 the canonical input ordinal
+is constant, so it orders nothing, and the loader's `(chunk ordinal, row
+ordinal)` pair takes the source row ordinal's place.
+
+Task S0-2 compares this against a compaction it can run. Its compaction
+side is a merge of N inputs, N at least 2 so the default compactor merges
+the bucket at all (`DEFAULT_MIN_COMPACTION_INPUTS`,
+crates/ravel-maintain/src/config.rs:1622). Input k holds the rows of chunk k
+as one L0 object, and the identities are chosen so that canonical order is
+chunk order. There `(ts, canonical input ordinal, source row ordinal)` is
+`(ts, chunk ordinal, row ordinal)` row for row. The direct side builds from
+extents written directly from the same chunks and is given the same N
+identities, so everything the build derives from the input set is the same
+on both sides. Parts built under D2's one identity differ from that only
+in what derives from the input set hash, as the last paragraph of D6
+states.
+
+That the parts are equal is a claim until S0-2 produces its result, through
+acceptance test
 `ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes`.
 S0-2 has not run. The result that changes this decision is any byte
 difference between the parts built from directly written extents and the
-parts compaction publishes from the same rows and identities. Then the
+parts that N-input compaction publishes. Then the
 order or the encode path above is wrong, and the hits check and query
 figures of today's load do not carry over to a direct load (issue #5189,
 stage 0 item 3).
@@ -211,7 +260,8 @@ loader's routed count in place of the inputs' `sample_count`.
 ### D8. Acknowledgement and crash
 
 Rows are acknowledged, and the commit token printed, only after the record
-PUT. A crash before it leaves unreferenced parts that no reader serves,
+PUT. A scatter refusal (D1) ends a shard before any part PUT, so it leaves
+nothing in the store for that shard. A crash before the record PUT leaves unreferenced parts that no reader serves,
 because a reader serves parts only through a record. A rerun draws a new
 identity (D2). Scratch is never read on recovery: the scratch directory
 follows ADR-3853 D2's lock and wipe rules
@@ -234,13 +284,19 @@ wipe rules of ADR-3853 D2. A real shard-hour spilled 1.985 to 2.015 times
 its stored bytes on the scatter route (measured, the real shard-hour scratch
 amendment, docs/adrs/3853-two-level-rlog-merge.md:3793-3797), and the
 compactor's route admits a unit only when 3 times its stored input bytes
-are free (:3808-3812). The loader takes the same factor.
+are free (:3808-3812). The loader takes the same factor. A shard that
+does not fit is refused, not built: too little free scratch at admission is
+`scratch_headroom`, and a spill that passes the 3 times need, as the
+synthetic bucket's 5.213 times at 256 MiB groups would (:3804-3805), is
+`scratch_need` (the extent-write check,
+crates/ravel-maintain/src/rlog/scatter.rs:115-117). Either aborts that shard as D1 states.
 
 ### D11. Cost report
 
 The load report gains: direct parts, records, scratch bytes, spill seconds,
 build seconds, and the PUT requests and wire bytes of the direct path under
-a phase of their own.
+a phase of their own. For each shard and hour a scatter refusal aborted
+(D1), it names the shard, the hour and the `fallback_reason` label.
 
 ### D12. Go or no-go
 
@@ -262,13 +318,34 @@ rows); T3 is one load with `--bucket-concurrency 8` after issues #5187 and
 #3243.
 
 The decision ratio is (direct spill + build) / (L0 encode + scatter spill
-+ build), CPU per row, from runs E1 and E2.
++ build), CPU per row. E2 gives the numerator, from its
+`spill_cpu_us_per_record` and `build_cpu_us_per_record`. E1 gives the scatter
+spill and build of the denominator from the same two figures.
+
+No run reports the L0 encode term today. The per-row CPU figures the
+binary emits for the route are process-CPU windows: the whole process,
+pre-route, spill, build and after-build
+(crates/ravel-bench/src/bin/rlog_compaction_profile.rs:2899-2905). None
+of them isolates an L0 encode. Its other encode figures are the L1 build's (:2912, a wall timer, and :3529,
+the `--page-choice-ab` re-encode of L1 parts), and the generator's L0
+encode is inside `generate_wall_s` (:4336-4348), a wall time that also
+counts building the records. T1's `decode_wait` and `write_wait` are
+waits, not CPU per row. So task S0-1 adds the term: E1 reports
+`l0_encode_cpu_us_per_record`, the thread CPU of the `RlogWriter` push and
+finish that build each generated L0 object (`build_object`, :1099-1103), summed over the generator threads,
+over the bucket's rows. The generator encodes with `RlogConfig::default()`
+(:1099), and ingest encodes with `flush_rlog_config`
+(crates/ravel-ingest/src/log_shard.rs:423). The figure stands for ingest's
+L0 encode only as far as those settings agree, so S0-1 reports the
+settings it encoded with beside it. Until S0-1 lands, the decision ratio
+and the E2 spill band below have no denominator, and the go or no-go rule
+rests on a figure that does not exist (open decision 9).
 
 | Run | Band | Source | Result |
 |---|---|---|---|
 | E1 | `run.route` is scatter, else the run is void | the scatter route check, crates/ravel-bench/src/bin/rlog_compaction_profile.rs:4666 | |
 | E2 | rows spilled equal the bucket's rows, exactly | the ADR-0048 conservation gate, docs/consistency-model.md:724; issue #5189 plan section 4 | |
-| E2 | spill CPU per row at most 0.5 times L0 encode CPU per row | predicted; ADR-3853 budgets 2.0 us for ordering and scratch against 13.5 us for the final encode, docs/adrs/3853-two-level-rlog-merge.md:1508 | |
+| E2 | spill CPU per row at most 0.5 times E1's `l0_encode_cpu_us_per_record` (a figure S0-1 adds) | predicted; ADR-3853 budgets 2.0 us for ordering and scratch against 13.5 us for the final encode, docs/adrs/3853-two-level-rlog-merge.md:1508 | |
 | E2 | scratch at most 3.0 times the L0 stored bytes | the 300 percent scratch need, docs/adrs/3853-two-level-rlog-merge.md:3802 | |
 | E2 | peak RSS at most 12 GiB | predicted; ADR-3853 S5 RSS target, docs/adrs/3853-two-level-rlog-merge.md:1655 | |
 | E1, E2 | decision ratio at most 0.6 is go; above 0.8 is do not build; between is the owner's call | predicted, issue #5189 plan section 4; no measurement stands behind the cut points | |
@@ -291,18 +368,19 @@ The task rows are those of the task decomposition below.
 
 | Decision | Task | What it catches |
 |---|---|---|
+| D1 | T2, a case its row must add | a scatter refusal that still PUTs a part or a record for its shard, or a load report that does not name the shard, hour and label |
 | D2 | S0-3 | a record whose inputs a reader or token resolve cannot handle |
 | D3 | S0-3 | a reader or sweep that treats an elided input differently from a swept one |
 | D4 | T3, `crash_before_record_serves_and_acks_nothing` | a record PUT after pin plus `max_flush_lifetime` that is not aborted, under an injected clock |
 | D5 | T2, `direct_load_serves_each_row_once_and_resolves_its_token` | a commit key seeded before the pin or between the pin and the record PUT that is not refused |
-| D6 | S0-2 | parts that differ from compaction's over the same rows and identities |
+| D6 | S0-2 | parts that differ from those an N-input compaction publishes, input k holding chunk k |
 | D7 | T1, `direct_build_conserves_and_matches_compaction_bytes` | a dropped or duplicated row that publishes, asserted with `FaultStore` counters showing zero record PUTs |
 | D8 | T3, `crash_before_record_serves_and_acks_nothing` | a token printed before the record PUT, a rerun that reuses an identity, or a recovery that reads scratch |
 
 The acceptance test names of T2 and T3 pin the served-once and the
-crash-before-record cases. The late-record abort of D4 and the non-empty
-bucket refusal of D5 are cases their task rows must add; their names do
-not cover them, and no T row has a spec yet.
+crash-before-record cases. The refused-shard abort of D1, the late-record
+abort of D4 and the non-empty bucket refusal of D5 are cases their task
+rows must add; their names do not cover them, and no T row has a spec yet.
 
 ## Rejected alternatives
 
@@ -348,7 +426,8 @@ not cover them, and no T row has a spec yet.
 - A crashed direct load into an empty bucket leaves its parts until
   retention removes them: the unreferenced-part rule acts only in a bucket
   that holds a record or a tombstone
-  (crates/ravel-maintain/src/sweep.rs:3911-3913).
+  (crates/ravel-maintain/src/sweep.rs:3905-3910, the `classify_part` doc
+  comment).
 - The loader needs local scratch of about 3 times the stored bytes of the
   shards it holds at once (D10).
 - Metrics and spans are unchanged.
@@ -383,7 +462,7 @@ yet.
 
 | ID | Title | Crates | Predicted files | Depends on | Acceptance test | Risk | Implementer | gate_tier | disk_floor_gb |
 |---|---|---|---|---|---|---|---|---|---|
-| S0-1 | `--direct-spill` bench arm | ravel-bench | crates/ravel-bench/src/bin/rlog_compaction_profile.rs; benchmarks/rlog-compaction/README.md | none | `rlog_compaction_profile::tests::direct_spill_arm_spills_every_row_once` | low | sonnet | executor | 60 |
+| S0-1 | `--direct-spill` bench arm and E1's `l0_encode_cpu_us_per_record` (D12) | ravel-bench | crates/ravel-bench/src/bin/rlog_compaction_profile.rs; benchmarks/rlog-compaction/README.md | none | `rlog_compaction_profile::tests::direct_spill_arm_spills_every_row_once` | low | sonnet | executor | 60 |
 | S0-2 | Direct-extent byte differential (test only) | ravel-maintain | crates/ravel-maintain/src/rlog/tests/read_plan/direct_extent_differential.rs; rlog.rs (one mod line) | none | `ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes` | medium | opus | executor | 60 |
 | S0-3 | Elided-input bucket probe (test only) | ravel-maintain | crates/ravel-maintain/tests/elided_input_bucket.rs | none | `elided_input_bucket::bucket_whose_inputs_never_existed_reads_and_sweeps_as_swept` | medium | opus | executor | 60 |
 | S0-4 | ADR-5189 draft, Proposed | docs | docs/adrs/5189-direct-l1-bulk-load.md; docs/adrs/README.md | none | `bin/agent-cli docs-check` exits 0 | low | opus | script-only | 10 |
@@ -412,6 +491,23 @@ section 7). None is decided until the owner accepts this ADR.
    columns (D9).
 6. Elided identities per record. Recommended: one (D2).
 7. Scope. Recommended: logs only (D1).
+
+Two more came from the first review of this ADR:
+
+8. A shard the scatter route refuses (D1). The route's refusals send a
+   compaction unit to the two-level merge over its L0 objects; a direct
+   load has none, and other shards of the same load may already have
+   published. Candidates: route the refused shard's rows through the
+   ordinary L0 ingest path, so compaction later builds that bucket as it
+   does today; or hold every part PUT of the load until each shard has
+   passed its last refusal point, so a refusal ends the load with nothing
+   published. Neither is designed. Recommended: none until task T2's spec
+   names one; T2 does not start without it.
+9. The L0 encode term of the decision ratio (D12). No run reports it today;
+   S0-1 adds it from the generator's L0 encode, whose writer settings may
+   differ from ingest's. Recommended: the S0-1 figure, with S0-1 stating
+   the settings, and stage 0's result reading the ratio as provisional if
+   they differ from `flush_rlog_config`.
 
 Two more came up while writing this ADR:
 
