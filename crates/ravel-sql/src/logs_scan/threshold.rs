@@ -1036,7 +1036,7 @@ mod tests {
     /// and its own unit, so seg1's two units are ordered apart, by maximum,
     /// 13 before 8, and the unit of maximum 8 is excluded on its own pair
     /// when it is taken (ADR-5173 decision 2): no block is skipped after a
-    /// fetch, and two units are never opened, that one and seg0's.
+    /// fetch, and two units are not opened, that one and seg0's.
     ///
     /// A floor that also skipped a block whose maximum equals it would drop
     /// `tie-a`; visiting in snapshot or ascending-minimum order would fill the
@@ -1071,8 +1071,8 @@ mod tests {
     /// its own unit, published newest first, so the floor rises inside the
     /// newest segment. One segment of five one-block row groups with `ts`
     /// offsets 0..20 (block `b` holds `4b..4b+3`): `ORDER BY ts DESC LIMIT 4`
-    /// decodes block 4, whose rows fill the heap with floor 16, and never
-    /// opens the units of blocks 3, 2, 1 and 0 (maxima 15, 11, 7, 3): each is
+    /// decodes block 4, whose rows fill the heap with floor 16, and does not
+    /// open the units of blocks 3, 2, 1 and 0 (maxima 15, 11, 7, 3): each is
     /// excluded on its own pair when it is taken (ADR-5173 decision 2), so
     /// no block is left to skip after a fetch.
     ///

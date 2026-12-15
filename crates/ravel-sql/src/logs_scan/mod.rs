@@ -1953,8 +1953,8 @@ struct BlockMetrics {
     /// of a unit already counted.
     threshold_units_fetched: Count,
     /// Of [`Self::threshold_units_fetched`], the units this partition decoded
-    /// at least one block of. The difference is the units fetched and then
-    /// wholly skipped before decode.
+    /// at least one block of. The difference is the units opened that
+    /// decoded nothing.
     threshold_units_decoded: Count,
     /// Segments this partition opened without a plan read
     /// ([`PlanCounts::unplanned`], ADR-2677 decision 2): one whole-object GET

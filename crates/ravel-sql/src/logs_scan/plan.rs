@@ -1570,7 +1570,7 @@ fn union_pairs(pairs: impl IntoIterator<Item = Option<(i64, i64)>>) -> Option<(i
 }
 
 /// A segment's catalog `ts` span, the pair of a unit that is the whole
-/// segment. It covers every row the segment holds.
+/// segment.
 fn catalog_span(seg: &SegmentRef) -> (i64, i64) {
     (seg.min_event_ts_ns, seg.max_event_ts_ns)
 }
@@ -3487,8 +3487,9 @@ mod unit_queue_tests {
 
     /// `planned` with its keys and pairs read through `bounds` instead of
     /// the fixture object's skip index, by the function the plan reads them
-    /// with ([`GroupBounds::of`]). The writer stores ordered bounds for every
-    /// block, so an absent or inverted level-0 entry exists only here.
+    /// with ([`GroupBounds::of`]). Every block of the fixture object carries
+    /// ordered bounds, so an absent or inverted level-0 entry is injected
+    /// here.
     fn rebound(planned: &mut PlannedBlocks, bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy) {
         let GroupBounds {
             min_keys,

@@ -2222,7 +2222,7 @@ impl LogScanStream {
                             // ADR-5173 decision 2: a unit whose own pair the
                             // TopK's current bound excludes is not opened.
                             // Its rows count as consumed here, once, and the
-                            // unit is dropped, never handed back.
+                            // unit is dropped, not handed back.
                             if topk_bound(this.topk.as_ref())
                                 .is_some_and(|bound| owned.excluded_by(bound))
                             {

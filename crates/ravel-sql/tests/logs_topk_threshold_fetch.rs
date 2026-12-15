@@ -1113,10 +1113,12 @@ fn position_would_mislead(fixture: &Fixture, statement: &Statement, cut: i64) ->
 ///
 /// Fails against a pair read from level 0 by a block's position in the
 /// survivor list (once KEY_IDX prunes a block, a unit is tested on another
-/// block's bounds and the KEY_IDX case returns other rows), against a
-/// skipped unit whose rows are not counted as consumed (`rows_consumed` falls
-/// short), and against a skipped unit handed back to the queue (a later take
-/// fetches it, so a row group counted as skipped has a data GET).
+/// block's bounds and the KEY_IDX statement on the last stream returns
+/// another row), against a skipped unit whose rows are not counted as
+/// consumed (`rows_consumed` falls short), and against a skipped unit that is
+/// opened after it was counted, as a unit handed back to the queue would be
+/// (its blocks are counted twice, so the decoded and skipped blocks exceed
+/// the surviving ones).
 #[tokio::test]
 async fn threshold_fetch_returns_the_oracle_rows() {
     let desc_tie = k_inside_a_tie(true);

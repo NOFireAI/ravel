@@ -500,8 +500,9 @@ bar on the reference box.
 T7 (#2694, medium) is the ordered block skip decision 6's measurement
 cleared: blocks visited 0.42% for q25 and 2.8% for q24 on the stored
 tenant, worth about a fifth of the hot geometric mean over four
-statements. T8 (#2691, ravel-catalog, medium) is decision 1's late-commit
-guard.
+statements. ADR-5173 specifies that skip from here on (see the
+threshold-route text below). T8 (#2691, ravel-catalog, medium) is decision
+1's late-commit guard.
 
 Wave 1: T1, T2, T3, concurrently (T3 since deferred: see the decision 3
 deferral amendment). Then T6 and T7 once T2 has landed (both
@@ -736,3 +737,21 @@ thinner than at 32 GB.
 count, not at the 256 of #1196's measurement, so its flag-doc precondition
 is not met there; the startup line names that as a precondition of the
 measured trade, not of the default.
+
+## Amendment (2026-12-15): ADR-5173 specifies the ordered block skip of Plan task T7
+
+<!-- amendment-applies: sections="Plan" pointer="threshold-route text" -->
+
+Refs: #5173.
+
+This is the threshold-route text. ADR-5173 gives it in two paragraphs; this
+is the one about Plan task T7, applied with ADR-5173's task T1. The one
+about decision 2 and the partition-count amendment is applied with its
+task T2 and is not part of this section yet.
+
+Plan task T7 (#2694) shipped the ordered block skip that the code cites as
+"decision 6". It skips a block after the block's bytes are fetched.
+ADR-5173 specifies the skip from here on: the pair of stored bounds each
+kind of unit is tested on, the strict comparison, and the test at the take
+that keeps an excluded unit from being fetched. Decision 6 of this ADR is
+the measurement table it always was.
