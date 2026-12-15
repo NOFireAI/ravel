@@ -32,8 +32,10 @@ it starts on this release:
   maintain one bucket should share one `--maintain-key-file`.
 - One that maintains exits at startup if, under the default
   `--late-commit-fence on`, `--gc-max-flush-lifetime` is not at its default,
-  or if `--gc-protection-horizon` or `--gc-grace` differ from the bucket's
-  `sys/gc`. Fix the flag, or set `--disable-maintenance`.
+  if `--gc-protection-horizon` or `--gc-grace` differ from the bucket's
+  `sys/gc`, or if the stored protection horizon does not cover the process's
+  `--clock-skew-allowance` and its maximum compaction lifetime. Fix the
+  flag, or set `--disable-maintenance`.
 - A `--mode gateway`, `--mode query` or `--disable-maintenance` process now
   refuses to start with `--maintain-scratch-dir`,
   `--maintain-scratch-max-bytes`, `--no-maintain-scratch-dir`,
@@ -957,9 +959,9 @@ reported as an error.
   exits at startup if it fails one: under the default `--late-commit-fence
   on`, `--gc-max-flush-lifetime` must be left at its default;
   `--gc-protection-horizon` and `--gc-grace` must equal the values stored in
-  the bucket's `sys/gc`; the stored protection horizon must cover the
-  process's `--clock-skew-allowance` and its maximum compaction lifetime; and
-  `--maintain-interval-secs` must not be 0. Fix the flag, or set `--disable-maintenance`.
+  the bucket's `sys/gc`; and the stored protection horizon must cover the
+  process's `--clock-skew-allowance` and its maximum compaction lifetime.
+  Fix the flag, or set `--disable-maintenance`.
 - **The catalog's record caches share one process-wide byte budget.** When
   the process memory budget is known, the commit-record and compaction-record
   caches of every tenant are bounded together by
