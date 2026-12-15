@@ -14011,26 +14011,33 @@ mod tests {
         }
     }
 
-    /// Issue #3853, through the real tick: a cycle of two shard passes, one
-    /// at a time. Shard 0 holds one compactable hour-0 bucket whose claim
-    /// another attempt holds, so its pass leaves that bucket waiting; shard 1
-    /// holds nothing. The bucket became plannable 7,500 s after the epoch,
-    /// and shard 0's pass runs at 1,700,000,001 s, so its age then is
-    /// A = 1,699,992,501 s.
-    ///
-    /// Between the two passes, before the cycle ends, a scrape reads 1
-    /// bucket at A, and one 1,020 s later reads A + 1,020 s. Ending the
-    /// cycle changes neither figure. In the next cycle the lease has run out,
-    /// shard 0's pass steals the claim and compacts, and the scrape between
-    /// its passes already reads 0 and 0.
-    #[tokio::test]
-    async fn the_backlog_gauges_are_current_between_the_shard_passes_of_one_cycle() {
+    /// When [`held_bucket_fixture`]'s clock stands, which is when the first
+    /// pass over its bucket runs: 1,700,000,001 s.
+    const HELD_PASS_NS: i64 = 1_700_000_001 * BACKLOG_SECOND_NS;
+    /// The fixture's bucket became plannable 7,500 s after the epoch, so at
+    /// [`HELD_PASS_NS`] it has been plannable for A = 1,699,992,501 s.
+    const HELD_AGE_NS: i64 = 1_699_992_501 * BACKLOG_SECOND_NS;
+    /// How far the fixture's probe moves the clock between its two readings.
+    const HELD_ELAPSED_NS: i64 = 1_020 * BACKLOG_SECOND_NS;
+
+    /// Tenant `acme` with one compactable hour-0 metrics bucket on shard 0
+    /// whose claim another attempt holds on a 3 s lease, so a pass at
+    /// [`HELD_PASS_NS`] leaves the bucket waiting; shard 1 holds nothing. The
+    /// store is a [`BetweenPassesProbe`], not yet armed, that reads the
+    /// gauges when shard 1's pass starts.
+    struct HeldBucketFixture {
+        store: BetweenPassesProbe<MemoryStore>,
+        clock: FixedClock,
+        tenant: TenantHash,
+        config: CompactorConfig,
+        safety: Arc<MaintenanceSafetyMetrics>,
+    }
+
+    async fn held_bucket_fixture() -> HeldBucketFixture {
         const S: i64 = BACKLOG_SECOND_NS;
         const LEASE: std::time::Duration = std::time::Duration::from_secs(3);
-        const ELAPSED_NS: i64 = 1_020 * S;
         const PLANNABLE_FROM_NS: i64 = 7_500 * S;
-        const AGE_NS: i64 = 1_699_992_501 * S;
-        let written_ns: i64 = 1_700_000_000 * S;
+        let written_ns = HELD_PASS_NS - S;
 
         let inner = MemoryStore::new();
         inner.set_clock_ms((written_ns / 1_000_000) as u64);
@@ -14069,27 +14076,58 @@ mod tests {
             PLANNABLE_FROM_NS,
             "hour 0 ends at 3,600 s and the default seal margin is 3,900 s"
         );
-        let retention = RetentionConfig::default();
+        assert_eq!(HELD_PASS_NS - PLANNABLE_FROM_NS, HELD_AGE_NS);
+        clock.set(HELD_PASS_NS);
         let safety = Arc::new(MaintenanceSafetyMetrics::default());
-        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
-        let mut memo = MaintainMemo::with_default_interval();
-        // One unit at a time, so shard 1's pass starts after shard 0's ended.
-        let worker = WorkerSet::new(0, Duration::from_secs(60), 3, 1);
-        let live = worker.solo_live_set();
         let store = BetweenPassesProbe {
             inner,
             trigger_prefix: keys::commit_shard_prefix(&tenant, Signal::Metrics, 1).expect("prefix"),
             safety: Arc::clone(&safety),
             clock: clock.clone(),
-            elapsed_ns: ELAPSED_NS,
+            elapsed_ns: HELD_ELAPSED_NS,
             armed: std::sync::atomic::AtomicBool::new(false),
             readings: parking_lot::Mutex::new(Vec::new()),
         };
+        HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        }
+    }
+
+    /// Issue #3853, through the real tick: a cycle of two shard passes, one
+    /// at a time, over [`held_bucket_fixture`]. Shard 0's pass leaves its
+    /// bucket waiting at age A = 1,699,992,501 s.
+    ///
+    /// Between the two passes, before the cycle ends, a scrape reads 1
+    /// bucket at A, and one 1,020 s later reads A + 1,020 s. Ending the
+    /// cycle changes neither figure. In the next cycle the lease has run out,
+    /// shard 0's pass steals the claim and compacts, and the scrape between
+    /// its passes already reads 0 and 0.
+    #[tokio::test]
+    async fn the_backlog_gauges_are_current_between_the_shard_passes_of_one_cycle() {
+        const S: i64 = BACKLOG_SECOND_NS;
+        const ELAPSED_NS: i64 = HELD_ELAPSED_NS;
+        const AGE_NS: i64 = HELD_AGE_NS;
+        let HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        } = held_bucket_fixture().await;
+        let retention = RetentionConfig::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let mut memo = MaintainMemo::with_default_interval();
+        // One unit at a time, so shard 1's pass starts after shard 0's ended.
+        let worker = WorkerSet::new(0, Duration::from_secs(60), 3, 1);
+        let live = worker.solo_live_set();
 
         // Cycle 1: the claim is held, so shard 0's pass leaves its bucket.
-        let pass_0_ns = written_ns + S;
-        clock.set(pass_0_ns);
-        assert_eq!(pass_0_ns - PLANNABLE_FROM_NS, AGE_NS);
+        let pass_0_ns = HELD_PASS_NS;
+        assert_eq!(clock.now_ns(), pass_0_ns);
         assert_eq!(store.rearm(), None);
         safety.begin_scan_cycle();
         let first = run_tick_with_clock(
@@ -14149,6 +14187,78 @@ mod tests {
         );
         safety.publish_scan_cycle();
         assert_eq!(backlog_at(&safety, Signal::Metrics, clock.now_ns()), (0, 0));
+    }
+
+    /// A unit this process stopped owning keeps its backlog while the cycle
+    /// that no longer scans it runs, and leaves when that cycle ends. Alone,
+    /// the worker leaves [`held_bucket_fixture`]'s shard 0 bucket waiting in
+    /// cycle 1. Before cycle 2 a peer joins that outweighs it for shard 0,
+    /// so cycle 2 scans shard 1 only: the scrape taken as that pass starts
+    /// still reads 1 bucket, aged to the scrape, and the end of the cycle
+    /// drops it to 0 and 0.
+    #[tokio::test]
+    async fn a_unit_this_process_stopped_owning_leaves_the_backlog_when_the_cycle_ends() {
+        const S: i64 = BACKLOG_SECOND_NS;
+        let HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        } = held_bucket_fixture().await;
+        let retention = RetentionConfig::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let mut memo = MaintainMemo::with_default_interval();
+        let worker = pinned_worker();
+        let alone = worker.solo_live_set();
+        let with_peer = vec![PINNED_WORKER_ID, PINNED_PEER_ID];
+        assert_eq!(
+            [0, 1].map(|shard| worker.owns_unit(&with_peer, &tenant, Signal::Metrics, shard)),
+            [false, true],
+            "the peer takes shard 0 and leaves shard 1"
+        );
+
+        safety.begin_scan_cycle();
+        let first = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &alone,
+        )
+        .await;
+        safety.publish_scan_cycle();
+        assert_eq!(first.claim_skipped, 1);
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (1, HELD_AGE_NS)
+        );
+
+        clock.set(HELD_PASS_NS + 600 * S);
+        assert_eq!(store.rearm(), None, "the probe was not armed in cycle 1");
+        safety.begin_scan_cycle();
+        let second = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &with_peer,
+        )
+        .await;
+        assert_eq!(
+            (second.claim_skipped, second.compacted),
+            (0, 0),
+            "shard 0 is the peer's now, so no pass of this process read its bucket"
+        );
+        let during = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            (during.at_pass_end, during.after_elapsed),
+            (
+                (1, HELD_AGE_NS + 600 * S),
+                (1, HELD_AGE_NS + 600 * S + HELD_ELAPSED_NS)
+            ),
+            "while the cycle runs the unit keeps its last pass's bucket, aged to the scrape"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (0, 0),
+            "the cycle ended without a pass over the unit"
+        );
     }
 
     /// One tick over a tenant with two metrics shards: shard 0's commit listing
