@@ -158,7 +158,8 @@ flowchart TB
    malformed-payload 400 and every partial success from normalization. Later
    400s and 429s come from code both paths share. The walker bails on:
    - malformed or truncated wire, a wire-type mismatch, a repeated singular
-     field;
+     field, invalid UTF-8 in a `string` field (so prost's 400 text stays the
+     answer, otlp_http.rs:357-364);
    - anything normalization rejects or converts: a limit (the projected
      label total included), future skew, a missing value, a structured body;
    - array or kvlist values, a non-string body;
@@ -191,11 +192,30 @@ flowchart TB
    as partial success, as rows are today (logs_ingest.rs:494-502). Admission
    produces that partial success on both paths.
 6. **Mixed shapes convert.** A buffer that holds one shape and receives the
-   other runs `check_stream_attrs`, then converts its row side into a
-   columnar batch. `merge_hand_back` (log_shard.rs:792-812) converts the
-   same way today, without the check. A buffered write of the other shape is
-   stored, not dropped. A stream-attribute conflict refuses that write with
-   `StreamIdCollision`. T3 lands this before T5 wires the path.
+   other converts the row side into a columnar batch, in both directions,
+   as `merge_hand_back` (log_shard.rs:792-812) does today:
+   - **Rows into a columnar buffer.** The incoming records are converted and
+     appended as a batch.
+   - **Pieces into a row buffer.** The buffered rows are converted to a
+     batch, and the pieces follow it.
+
+   A buffered write of the other shape is stored, not dropped.
+
+   **Stream-attribute conflicts.** `check_stream_attrs`
+   (log_shard.rs:563-577) compares only the incoming records, so it cannot
+   see a conflict against the side already buffered. The conversion adds a
+   check of the incoming side's stream blobs against the buffered side's,
+   for the same stream ids, before the merge. A conflict refuses that write
+   with `StreamIdCollision`.
+
+   A buffered write has no waiter to answer, so T3 also counts the refused
+   lines by reason and logs the refusal. The loss is visible, not silent.
+   The writer's directory merge at flush (crates/ravel-logseg/src/writer.rs,
+   `finish`) stays as the backstop.
+
+   A stream id is a hash of its blob, so a conflict needs a hash collision.
+   The check exists so that one is refused and counted, not merged. T3 lands
+   this before T5 wires the path.
 7. **No persistent format changes.** The same records cut into the same
    flushes produce the same object bytes. The RSEG and RLOG layouts, the
    proto schemas, series identity, commit tokens and the object key layout
