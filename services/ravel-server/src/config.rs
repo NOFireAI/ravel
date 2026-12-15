@@ -1358,6 +1358,22 @@ pub struct Cli {
     #[arg(long)]
     pub maintain_unit_cpu_budget: bool,
 
+    /// Let a compaction unit under `--maintain-unit-cpu-budget` also run its
+    /// steps on the cores above its share, at low priority (issue #3853).
+    /// The budget gains a second set of idle permits, the usable cores less
+    /// the unit's cores. A step that finds every permit of the unit's cores
+    /// taken may take an idle permit, and then runs on a pool of
+    /// `ravel-maint-cpu-N` threads that set themselves to nice 19 on Linux
+    /// and keep their starting priority on other systems. A part encode or
+    /// read-back that does so takes no read gate permit. Nothing reserves
+    /// the idle cores, so a unit is still planned and priced on its own
+    /// cores alone. The unit's "scatter route built the unit" line reports
+    /// `cpu_idle_cores` (0 when off), `cpu_idle_peak_running` and
+    /// `cpu_idle_busy_ns`. Requires `--maintain-unit-cpu-budget`: without it
+    /// the process is refused at startup. Off by default.
+    #[arg(long)]
+    pub maintain_unit_cpu_idle_cores: bool,
+
     /// Seconds without an ingest request after which compaction units
     /// started later may use the whole machine (`--mode all`; issue #3853).
     /// Every request that asks the in-flight ingest limit for a permit
@@ -10135,7 +10151,15 @@ impl Cli {
                  workers from the whole machine while this process ingests"
             );
         }
+        if self.maintain_unit_cpu_idle_cores && !self.maintain_unit_cpu_budget {
+            anyhow::bail!(
+                "--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle \
+                 cores are a second tier of the unit CPU budget, and without the budget a \
+                 compaction unit's steps are not bounded at all"
+            );
+        }
         config.rlog_unit_cpu_budget = self.maintain_unit_cpu_budget;
+        config.rlog_unit_cpu_idle_cores = self.maintain_unit_cpu_idle_cores;
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -20189,6 +20213,54 @@ mod tests {
         }
         assert!(!cli(&[]).maintain_unit_cpu_budget);
         let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-budget", "true"])
+            .expect_err("the flag takes no value");
+        assert!(err.to_string().contains("unexpected argument"), "{err}");
+    }
+
+    /// Issue #3853: the idle cores are off unless
+    /// `--maintain-unit-cpu-idle-cores` is given beside
+    /// `--maintain-unit-cpu-budget`, in `--mode all` and in `--mode
+    /// maintain`, and both flags reach the compactor's config. The idle
+    /// flag without the budget flag is refused when the config is resolved,
+    /// which `main` does at startup, with a message naming both flags.
+    #[test]
+    fn maintain_unit_cpu_idle_cores_need_the_unit_cpu_budget() {
+        for mode in ["all", "maintain"] {
+            let off = compactor(&["--mode", mode]).expect("resolve");
+            assert!(
+                !off.rlog_unit_cpu_budget && !off.rlog_unit_cpu_idle_cores,
+                "--mode {mode}: both are off by default"
+            );
+            let budget =
+                compactor(&["--mode", mode, "--maintain-unit-cpu-budget"]).expect("resolve");
+            assert!(
+                budget.rlog_unit_cpu_budget && !budget.rlog_unit_cpu_idle_cores,
+                "--mode {mode}: the budget flag alone leaves the idle cores off"
+            );
+            let both = compactor(&[
+                "--mode",
+                mode,
+                "--maintain-unit-cpu-budget",
+                "--maintain-unit-cpu-idle-cores",
+            ])
+            .expect("resolve");
+            assert!(
+                both.rlog_unit_cpu_budget && both.rlog_unit_cpu_idle_cores,
+                "--mode {mode}"
+            );
+            let refused = compactor(&["--mode", mode, "--maintain-unit-cpu-idle-cores"])
+                .expect_err("the idle flag needs the budget flag");
+            assert_eq!(
+                refused.to_string(),
+                "--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle \
+                 cores are a second tier of the unit CPU budget, and without the budget a \
+                 compaction unit's steps are not bounded at all",
+                "--mode {mode}"
+            );
+        }
+        let defaults = cli(&[]);
+        assert!(!defaults.maintain_unit_cpu_budget && !defaults.maintain_unit_cpu_idle_cores);
+        let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-idle-cores", "true"])
             .expect_err("the flag takes no value");
         assert!(err.to_string().contains("unexpected argument"), "{err}");
     }

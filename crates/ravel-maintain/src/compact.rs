@@ -639,15 +639,39 @@ pub fn estimate_unit_wall_secs(
 /// lines/s of ingest on the same node, n2d-standard-8, 2026-12-12 (issue
 /// #3853 comment 7658540811).
 pub const ROUTE_MODEL_SPILL_WORKER_US_PER_ROW: f64 = 13.1;
-/// The scatter route's build cost per input row, in worker-microseconds
-/// (wall seconds x range workers / rows): the same five units measured 7.27
-/// to 7.55, and this is the upper end rounded up to one decimal, under the
-/// conditions of [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+/// The scatter route's build cost per input row for a unit with no CPU
+/// budget ([`CompactorConfig::rlog_unit_cpu_budget`] off, the default), in
+/// worker-microseconds (wall seconds x range workers / rows): the same five
+/// units measured 7.27 to 7.55, and this is the upper end rounded up to one
+/// decimal, under the conditions of [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+/// [`estimate_route_secs`] divides it by the range workers. A unit under
+/// the budget is priced with
+/// [`ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`] instead.
 pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
+/// The scatter route's build cost per input row for a unit under the CPU
+/// budget ([`CompactorConfig::rlog_unit_cpu_budget`] on), in
+/// core-microseconds: the time the build's steps ran, summed over the
+/// threads that ran them, over its rows.
+/// [`estimate_budgeted_route_secs`] divides it by the share's cores. With
+/// the budget off [`ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`] applies and this
+/// constant prices nothing.
+///
+/// One unit of 68,539,087 rows measured 255.8 s reading, 16.3 s ordering,
+/// 153.1 s appending, 28.2 s cutting and 923.3 s encoding, which is 1,376.7
+/// core-seconds and 20.09 per row, and this is that rounded up to one
+/// decimal. Measured 2026-12-14 with no unit CPU budget, at 3 range workers
+/// of 3 encode tasks on a share of 3 of an 8 vCPU node's cores while the
+/// node ingested (issue #3853 comment 7708324800). Three changes to the
+/// part encode have merged since (pull requests #5152, #5160 and #5161) and
+/// are predicted, not measured, to lower the figure to about 18.0 to 19.1.
+pub const ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW: f64 = 20.1;
 
 /// The predicted wall seconds of the scatter route's spill and build, after
-/// its plan, for `rows` input rows on `spill_workers` and `range_workers`
-/// on a `core_share` of the cores:
+/// its plan, for a unit with no CPU budget
+/// ([`CompactorConfig::rlog_unit_cpu_budget`] off, the default): `rows`
+/// input rows on `spill_workers` and `range_workers` on a `core_share` of
+/// the cores. [`estimate_budgeted_route_secs`] prices a unit under the
+/// budget.
 ///
 /// `rows x s / min(Ws, share) + rows x b / min(Wr, share)`, each divisor at
 /// least 1, with `s` = [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`] and `b` =
@@ -669,7 +693,9 @@ pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
 /// | 105,493,203 | 1,091.9 | 1,053.0 | 0.96 |
 ///
 /// Not measured: worker counts other than 2, and a node with no ingest
-/// load. Those shapes are predicted.
+/// load. Those shapes are predicted. At 3 range workers on a share of 3
+/// the build term gives a build of 68,539,087 rows 173.6 s, and that
+/// build, with no budget, took 263 s (issue #3853 comment 7708324800).
 pub fn estimate_route_secs(
     rows: u64,
     spill_workers: usize,
@@ -681,6 +707,50 @@ pub fn estimate_route_secs(
     let build = range_workers.max(1).min(share) as f64;
     rows as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / spill / 1e6
         + rows as f64 * ROUTE_MODEL_BUILD_WORKER_US_PER_ROW / build / 1e6
+}
+
+/// The predicted wall seconds of the scatter route's spill and build, after
+/// its plan, for a unit under the CPU budget
+/// ([`CompactorConfig::rlog_unit_cpu_budget`] on): `rows` input rows on
+/// `spill_workers` on a `core_share` of the cores. [`estimate_route_secs`]
+/// prices a unit with no budget.
+///
+/// `rows x s / min(Ws, share) + rows x b / share`, each divisor at least 1,
+/// with `s` = [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`] and `b` =
+/// [`ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`]. The spill constant is
+/// per worker as measured (wall seconds x workers / rows) and the build
+/// constant is per core, so no busy-cores factor
+/// ([`UNIT_MODEL_BUSY_CORES_PER_WORKER`]) applies to either.
+///
+/// The build term is the build's whole CPU cost over the share's cores,
+/// which is what a build held to its share takes when it keeps them busy.
+/// It counts no core above the share: the idle cores of
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`] are not reserved for the
+/// unit. The range worker count does not enter it.
+///
+/// No build under the budget has been measured against the term. Every
+/// measurement below is of a build with no budget, which runs more steps at
+/// once than its share has cores, so each measured shorter than this
+/// estimate. The measured unit, 68,539,087 rows at a share of 3: the build
+/// term gives 459.2 s and the build took 263 s, 0.57 of it. The five units
+/// of [`estimate_route_secs`]'s table, at 2 spill workers on a share of 2,
+/// spill plus build:
+///
+/// | rows | predicted s | measured s, no budget | measured / predicted |
+/// |---|---|---|---|
+/// | 61,378,050 | 1,018.9 | 611.6 | 0.60 |
+/// | 62,922,314 | 1,044.5 | 646.6 | 0.62 |
+/// | 63,889,905 | 1,060.6 | 654.7 | 0.62 |
+/// | 63,117,280 | 1,047.7 | 640.7 | 0.61 |
+/// | 105,493,203 | 1,751.2 | 1,053.0 | 0.60 |
+///
+/// Not measured: a build under the budget, spill worker counts other than
+/// 2, and a node with no ingest load. Those shapes are predicted.
+pub fn estimate_budgeted_route_secs(rows: u64, spill_workers: usize, core_share: usize) -> f64 {
+    let share = core_share.max(1);
+    let spill = spill_workers.max(1).min(share) as f64;
+    rows as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / spill / 1e6
+        + rows as f64 * ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW / share as f64 / 1e6
 }
 
 /// Per-process pacing of compaction units (issue #4927): the clock the
@@ -1089,9 +1159,12 @@ pub(crate) struct EstimatePastLifetime {
     pub(crate) lifetime_ms: u64,
 }
 
-/// The scatter route's after-plan estimate: the run's elapsed time plus
+/// The scatter route's after-plan estimate: the run's elapsed time plus the
+/// route model's seconds, against the run's lifetime. With
+/// [`CompactorConfig::rlog_unit_cpu_budget`] off the model is
 /// [`estimate_route_secs`] at `spill_workers` and `range_workers` on
-/// `core_share` cores, against the run's lifetime. `Some` when, with
+/// `core_share` cores; with it on, [`estimate_budgeted_route_secs`] at
+/// `spill_workers` on `core_share` cores. `Some` when, with
 /// admission on, the estimated finish passes the lifetime. Unlike
 /// [`check_unit_estimate_after_plan`] it records no abandon on the run's
 /// [`RunDeadline`], counts nothing, logs nothing and keeps no shape, so a
@@ -1105,10 +1178,12 @@ pub(crate) fn route_estimate_past_lifetime(
     core_share: usize,
 ) -> Option<EstimatePastLifetime> {
     let (_, deadline) = run_admission(config)?;
-    let estimate = finish_estimate(
-        deadline,
-        estimate_route_secs(rows, spill_workers, range_workers, core_share),
-    );
+    let route_secs = if config.rlog_unit_cpu_budget {
+        estimate_budgeted_route_secs(rows, spill_workers, core_share)
+    } else {
+        estimate_route_secs(rows, spill_workers, range_workers, core_share)
+    };
+    let estimate = finish_estimate(deadline, route_secs);
     estimate.past_lifetime().then(|| EstimatePastLifetime {
         finish_ms: (estimate.finish_secs() * 1e3).ceil() as u64,
         lifetime_ms: u64::try_from(estimate.lifetime_ns / 1_000_000).unwrap_or(0),
@@ -4074,6 +4149,76 @@ mod pacing_tests {
         );
     }
 
+    /// The budgeted model on the five route units of issue #3853 comment
+    /// 7658540811, at 2 spill workers on a share of 2. Each prediction is
+    /// [`estimate_budgeted_route_secs`]'s doc comment figure, `rows x (13.1
+    /// / 2 + 20.1 / 2)` microseconds, which is 16.6 per row: 61,378,050
+    /// rows x 16.6 = 1,018.9 s. Spill plus build as measured, on builds
+    /// with no CPU budget, is 0.60 to 0.62 of it.
+    #[test]
+    fn budgeted_route_model_prices_the_five_measured_units() {
+        for (rows, spill_secs, build_secs, predicted, ratio) in [
+            (61_378_050, 388.6, 223.0, 1_018.9, 0.60),
+            (62_922_314, 409.2, 237.4, 1_044.5, 0.62),
+            (63_889_905, 415.9, 238.8, 1_060.6, 0.62),
+            (63_117_280, 407.0, 233.7, 1_047.7, 0.61),
+            (105_493_203, 669.5, 383.5, 1_751.2, 0.60),
+        ] {
+            let estimate = estimate_budgeted_route_secs(rows, 2, 2);
+            close(estimate, predicted);
+            assert_eq!(
+                estimate.to_bits(),
+                (rows as f64 * 13.1 / 2.0 / 1e6 + rows as f64 * 20.1 / 2.0 / 1e6).to_bits(),
+                "{rows}"
+            );
+            let measured: f64 = spill_secs + build_secs;
+            assert!(
+                ((measured / estimate) - ratio).abs() < 0.005,
+                "{rows}: {measured} / {estimate}"
+            );
+        }
+    }
+
+    /// The budgeted build constant is the measured unit's CPU cost per row
+    /// (issue #3853 comment 7708324800): 255.8 s reading + 16.3 ordering +
+    /// 153.1 appending + 28.2 cutting + 923.3 encoding = 1,376.7
+    /// core-seconds, over 68,539,087 rows 20.086 core-microseconds per row,
+    /// rounded up to one decimal, 20.1. Over a share of 3 the budgeted
+    /// build term is 68,539,087 x 20.1 / 3 = 459.21 s, the budgeted
+    /// estimate at 3 spill workers less its spill term of 68,539,087 x 13.1
+    /// / 3 = 299.29 s. The unit's build, with no budget, took 263 s, 0.573
+    /// of the term. The model for a unit with no budget gives that build,
+    /// at 3 range workers, 68,539,087 x 7.6 / 3 = 173.63 s.
+    #[test]
+    fn budgeted_route_model_build_term_is_the_measured_units_core_cost() {
+        const ROWS: u64 = 68_539_087;
+        let within = |actual: f64, expected: f64, tolerance: f64| {
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "{actual} against {expected}"
+            );
+        };
+        let core_secs: f64 = 255.8 + 16.3 + 153.1 + 28.2 + 923.3;
+        within(core_secs, 1_376.7, 1e-9);
+        let per_row = core_secs / ROWS as f64 * 1e6;
+        within(per_row, 20.086, 0.001);
+        assert_eq!(
+            ((per_row * 10.0).ceil() / 10.0).to_bits(),
+            ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW.to_bits()
+        );
+        assert_eq!(
+            ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW.to_bits(),
+            20.1_f64.to_bits()
+        );
+        let spill = ROWS as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / 3.0 / 1e6;
+        within(spill, 299.29, 0.01);
+        let build = estimate_budgeted_route_secs(ROWS, 3, 3) - spill;
+        within(build, 459.21, 0.01);
+        within(263.0 / build, 0.573, 0.001);
+        let unbudgeted_build = estimate_route_secs(ROWS, 3, 3, 3) - spill;
+        within(unbudgeted_build, 173.63, 0.01);
+    }
+
     /// The rows of shard 1's unit in issue #3853 comment 7658540811.
     const MEASURED_ROWS: u64 = 109_822_045;
 
@@ -4193,6 +4338,162 @@ mod pacing_tests {
         );
     }
 
+    /// [`admitted_run`] for a unit under the CPU budget
+    /// ([`CompactorConfig::rlog_unit_cpu_budget`]), which the route's check
+    /// prices with [`estimate_budgeted_route_secs`].
+    fn budgeted_run(elapsed_secs: i64, lifetime_ns: i64) -> CompactorConfig {
+        assert!(!CompactorConfig::default().rlog_unit_cpu_budget);
+        CompactorConfig {
+            rlog_unit_cpu_budget: true,
+            ..admitted_run(elapsed_secs, lifetime_ns, false)
+        }
+    }
+
+    /// Under the CPU budget the route model prices the 109,822,045 row
+    /// unit's spill and build at 109,822,045 x (13.1 / 2 + 20.1 / 2)
+    /// microseconds, 1,823.045947 s, at 2 spill workers on a share of 2, so
+    /// 112 s into the run under the default hour the route's check does not
+    /// refuse it.
+    #[test]
+    fn budgeted_route_check_admits_the_measured_unit() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        assert_eq!(lifetime_ns, 3_600_000_000_000);
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 2, 2).to_bits(),
+            1_823.045_947_f64.to_bits()
+        );
+        let config = budgeted_run(112, lifetime_ns);
+        assert_eq!(
+            route_check(&config, MEASURED_ROWS, 2, 2),
+            None,
+            "the route finishes the measured unit inside its lifetime"
+        );
+    }
+
+    /// Under the CPU budget a unit too large for the route to finish is
+    /// refused with the budgeted model's finish. At 2 spill workers on a
+    /// share of 2 that model takes 16.6 microseconds a row, so 112 s into
+    /// the default hour 220,000,000 rows finish at 112 + 3,652 = 3,764 s
+    /// and are refused; 210,000,000 finish at 112 + 3,486 = 3,598 s and are
+    /// not. The check records no abandon on the run.
+    #[test]
+    fn budgeted_route_check_refuses_a_unit_past_its_lifetime_by_size() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        let config = budgeted_run(112, lifetime_ns);
+        assert_eq!(
+            route_check(&config, 220_000_000, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 3_764_000,
+                lifetime_ms: 3_600_000,
+            }),
+            "refused by size"
+        );
+        assert_eq!(
+            route_check(&config, 210_000_000, 2, 2),
+            None,
+            "ten million rows fewer finish inside the lifetime"
+        );
+        let deadline = config.run_deadline.as_ref().expect("deadline");
+        assert!(
+            !deadline.abandoned.load(Ordering::Acquire),
+            "the route's check records no abandon"
+        );
+    }
+
+    /// Under the CPU budget a unit started too late for the route to finish
+    /// is refused with the budgeted model's finish: the 109,822,045 row
+    /// unit, priced at 1,823.045947 s, 1,777 s into its run finishes at
+    /// 3,600,046 ms and is refused; 1,776 s in it is not. With admission
+    /// off the check refuses nothing.
+    #[test]
+    fn budgeted_route_check_refuses_a_unit_past_its_lifetime_by_elapsed_time() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        let late = budgeted_run(1_777, lifetime_ns);
+        assert_eq!(
+            route_check(&late, MEASURED_ROWS, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 3_600_046,
+                lifetime_ms: 3_600_000,
+            }),
+            "refused by elapsed time"
+        );
+        let earlier = budgeted_run(1_776, lifetime_ns);
+        assert_eq!(
+            route_check(&earlier, MEASURED_ROWS, 2, 2),
+            None,
+            "a second less elapsed finishes inside the lifetime"
+        );
+
+        let off = CompactorConfig {
+            unit_pacing: Some(Arc::new(UnitPacing::new(Arc::new(FixedClock::new(0))))),
+            ..late
+        };
+        assert!(off.rlog_unit_cpu_budget);
+        assert_eq!(
+            route_check(&off, MEASURED_ROWS, 2, 2),
+            None,
+            "admission off"
+        );
+    }
+
+    /// The unit CPU budget alone decides which route model the check uses.
+    /// 280,000,000 rows at 2 spill and 2 range workers on a share of 2,
+    /// with no time elapsed in the default hour. With the budget off the
+    /// check prices them at 10.35 microseconds a row
+    /// ([`estimate_route_secs`]), 2,898 s, and does not refuse: that model
+    /// refuses from 347,826,087 rows. With the budget on it prices them at
+    /// 16.6 microseconds a row ([`estimate_budgeted_route_secs`]), 4,648 s,
+    /// and refuses: that model refuses from 216,867,470 rows. The idle
+    /// cores setting changes neither answer.
+    #[test]
+    fn the_unit_cpu_budget_alone_moves_the_route_check_to_the_budgeted_model() {
+        const ROWS: u64 = 280_000_000;
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        assert_eq!(lifetime_ns, 3_600_000_000_000);
+        let off = admitted_run(0, lifetime_ns, false);
+        assert!(!off.rlog_unit_cpu_budget, "the budget is off by default");
+        close(estimate_route_secs(ROWS, 2, 2, 2), 2_898.0);
+        assert_eq!(
+            route_check(&off, ROWS, 2, 2),
+            None,
+            "with the budget off the route takes the unit"
+        );
+        assert_eq!(route_check(&off, 347_826_086, 2, 2), None);
+        assert!(route_check(&off, 347_826_087, 2, 2).is_some());
+
+        let on = budgeted_run(0, lifetime_ns);
+        close(estimate_budgeted_route_secs(ROWS, 2, 2), 4_648.0);
+        assert_eq!(
+            route_check(&on, ROWS, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 4_648_000,
+                lifetime_ms: 3_600_000,
+            }),
+            "with the budget on the route refuses the unit"
+        );
+        assert_eq!(route_check(&on, 216_867_469, 2, 2), None);
+        assert!(route_check(&on, 216_867_470, 2, 2).is_some());
+
+        let idle_alone = CompactorConfig {
+            rlog_unit_cpu_idle_cores: true,
+            ..admitted_run(0, lifetime_ns, false)
+        };
+        assert_eq!(
+            route_check(&idle_alone, ROWS, 2, 2),
+            None,
+            "idle cores without the budget price as the default"
+        );
+        let on_idle = CompactorConfig {
+            rlog_unit_cpu_idle_cores: true,
+            ..budgeted_run(0, lifetime_ns)
+        };
+        assert_eq!(
+            route_check(&on_idle, ROWS, 2, 2),
+            route_check(&on, ROWS, 2, 2),
+            "idle cores under the budget price on the share alone"
+        );
+    }
+
     /// The two-level merge's after-plan check keeps the two-level model:
     /// the 109,822,045 row unit at 2 and 2 workers on a share of 2 prices
     /// at 3,538.710 s, so 112 s into its run it finishes at 3,650.710 s,
@@ -4276,6 +4577,82 @@ mod pacing_tests {
             route_estimate_past_lifetime(&config, 170_000_000, 2, 2, 1),
             past
         );
+    }
+
+    /// The budgeted route model's spill worker count and share, for the
+    /// 109,822,045 row unit. At 2 spill workers on a share of 2 it is
+    /// 1,823.045947 s. One spill worker on the same share doubles the spill
+    /// term and leaves the build term, which is over the share, as it was:
+    /// 109,822,045 x (13.1 + 20.1 / 2) microseconds, 2,542.38 s, which is
+    /// 109,822,045 x 13.1 / 2 = 719.33 s more. A share of 1 holds 2 spill
+    /// workers to 1 and the build to 1 core, twice the figure at 2:
+    /// 3,646.091894 s. A count or share of 0 prices as 1. Through the
+    /// check, under the CPU budget, the range worker count changes nothing.
+    #[test]
+    fn budgeted_route_model_follows_the_spill_workers_and_the_share() {
+        let two = estimate_budgeted_route_secs(MEASURED_ROWS, 2, 2);
+        assert_eq!(two.to_bits(), 1_823.045_947_f64.to_bits());
+        let one_spill_worker = estimate_budgeted_route_secs(MEASURED_ROWS, 1, 2);
+        assert_eq!(
+            one_spill_worker.to_bits(),
+            2_542.380_341_750_000_3_f64.to_bits()
+        );
+        assert!(
+            (one_spill_worker - two - 719.334_394_75).abs() < 1e-6,
+            "one spill worker adds half the spill term: {one_spill_worker} {two}"
+        );
+        let share_of_one = estimate_budgeted_route_secs(MEASURED_ROWS, 2, 1);
+        assert_eq!(share_of_one.to_bits(), 3_646.091_894_f64.to_bits());
+        assert_eq!(
+            share_of_one.to_bits(),
+            (2.0 * two).to_bits(),
+            "a share of 1 is twice a share of 2"
+        );
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 1, 1).to_bits(),
+            share_of_one.to_bits(),
+            "a share of 1 holds 2 spill workers to 1"
+        );
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 8, 2).to_bits(),
+            two.to_bits(),
+            "a share of 2 holds 8 spill workers to 2"
+        );
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 0, 0).to_bits(),
+            share_of_one.to_bits()
+        );
+        // The budgeted build term is not the larger at every worker count:
+        // at 1 range worker on a share of 3 it is 20.1 / 3 = 6.7
+        // microseconds a row against the unbudgeted model's 7.6.
+        let spill = MEASURED_ROWS as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / 1e6;
+        let budgeted_build = estimate_budgeted_route_secs(MEASURED_ROWS, 1, 3) - spill;
+        let unbudgeted_build = estimate_route_secs(MEASURED_ROWS, 1, 1, 3) - spill;
+        close(budgeted_build / MEASURED_ROWS as f64 * 1e6, 6.7);
+        close(unbudgeted_build / MEASURED_ROWS as f64 * 1e6, 7.6);
+        // Through the check, 112 s into the hour, 170,000,000 rows: 2 spill
+        // workers on a share of 2 finish at 112 + 2,822 = 2,934 s, 1 spill
+        // worker on a share of 2 at 112 + 3,935.5 = 4,047.5 s, and 2 held to
+        // a share of 1 at 112 + 5,644 = 5,756 s, each at 1, 2 and 8 range
+        // workers alike.
+        let config = budgeted_run(112, NS_PER_HOUR);
+        let past = |finish_ms: u64| {
+            Some(EstimatePastLifetime {
+                finish_ms,
+                lifetime_ms: 3_600_000,
+            })
+        };
+        for range_workers in [1, 2, 8] {
+            assert_eq!(route_check(&config, 170_000_000, 2, range_workers), None);
+            assert_eq!(
+                route_check(&config, 170_000_000, 1, range_workers),
+                past(4_047_500)
+            );
+            assert_eq!(
+                route_estimate_past_lifetime(&config, 170_000_000, 2, range_workers, 1),
+                past(5_756_000)
+            );
+        }
     }
 
     /// The level-1 shape of run C's units: a per-input cost at which the
@@ -6671,6 +7048,62 @@ mod pacing_tests {
         );
         assert!(route_estimate_past_lifetime(&run, 347_826_087, 2, 2, 2).is_some());
         close(estimate_route_secs(348_000_000, 8, 8, 8), 900.45);
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 348_000_000, 8, 8, 8),
+            None
+        );
+    }
+
+    /// The same check for a unit under the CPU budget
+    /// ([`CompactorConfig::rlog_unit_cpu_budget`]), which prices the
+    /// benchmark's unit sizes with [`estimate_budgeted_route_secs`]: 13.1 /
+    /// 2 + 20.1 / 2 = 16.6 microseconds per row at 2 spill workers on a
+    /// share of 2. With no time elapsed, 108,000,000 rows finish at 1,792.8
+    /// s and 117,000,000 at 1,942.2 s, inside the 3,600 s lifetime, so the
+    /// route proceeds; 348,000,000 rows finish at 5,776.8 s and the route
+    /// refuses. It starts refusing at 216,867,470 rows, the first count
+    /// past 3,600 / 0.0000166. At 8 spill workers on 8 cores the model
+    /// takes 13.1 / 8 + 20.1 / 8 = 4.15 microseconds per row and gives the
+    /// 348,000,000 rows 1,444.2 s. The same run with the budget off does
+    /// not refuse 216,867,470 rows.
+    #[test]
+    fn budgeted_route_lifetime_check_at_the_share_for_the_benchmark_units() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
+        let unbudgeted =
+            with_run_deadline(&route_config(&pacing, true, true), &clock, &logs_bucket(1));
+        assert!(!unbudgeted.rlog_unit_cpu_budget);
+        let run = CompactorConfig {
+            rlog_unit_cpu_budget: true,
+            ..unbudgeted.clone()
+        };
+        assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
+        close(estimate_budgeted_route_secs(108_000_000, 2, 2), 1_792.8);
+        close(estimate_budgeted_route_secs(117_000_000, 2, 2), 1_942.2);
+        close(estimate_budgeted_route_secs(348_000_000, 2, 2), 5_776.8);
+        close(estimate_budgeted_route_secs(105_500_000, 2, 2), 1_751.3);
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
+            None
+        );
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 117_000_000, 2, 2, 2),
+            None
+        );
+        let past = route_estimate_past_lifetime(&run, 348_000_000, 2, 2, 2).expect("refused");
+        assert_eq!(past.lifetime_ms, 3_600_000);
+        assert!(past.finish_ms.abs_diff(5_776_800) <= 1, "{past:?}");
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 216_867_469, 2, 2, 2),
+            None
+        );
+        assert!(route_estimate_past_lifetime(&run, 216_867_470, 2, 2, 2).is_some());
+        assert_eq!(
+            route_estimate_past_lifetime(&unbudgeted, 216_867_470, 2, 2, 2),
+            None,
+            "with the budget off the route takes the same unit"
+        );
+        close(estimate_budgeted_route_secs(348_000_000, 8, 8), 1_444.2);
         assert_eq!(
             route_estimate_past_lifetime(&run, 348_000_000, 8, 8, 8),
             None

@@ -94,7 +94,6 @@ use crate::rlog_scratch_extent::{
     ChunkEntry, ExtentError, ExtentReader, FullKey, Piece, ScratchFragment,
 };
 use crate::unit_cpu::{UnitCpu, UnitCpuError};
-use ravel_cpu_gate::ReadSite;
 
 /// Rows at which the build takes the batch it is appending into and hands it
 /// to the part cutter. A batch also ends at each window's end, and one append
@@ -1439,7 +1438,9 @@ impl Landing<'_> {
     /// part's memory estimate. Under a unit CPU budget the task takes a
     /// permit before it asks the gate and gives it back once the gate has
     /// returned, so no more of the unit's encodes are at the gate than the
-    /// budget has permits.
+    /// budget has share permits. An encode that gets a permit of the
+    /// budget's idle tier runs on the maintenance CPU pool and does not ask
+    /// the gate ([`UnitCpu::run_gated`]).
     fn spawn_encode(
         &mut self,
         writer: RlogWriter,
@@ -1474,43 +1475,34 @@ impl Landing<'_> {
                     permit.forget();
                     tokio::time::sleep(EncodeHold::LINGER).await;
                 }
-                let unit = cpu
-                    .permit()
-                    .await
-                    .map_err(|e| MaintainError::Invariant(format!("scatter build encode: {e}")))?;
-                let encoded = gate
-                    .run(ReadSite::Compaction, size, move || {
-                        let _busy = cpu.busy();
-                        // A worker's first encode says it is inside, then is
-                        // held there when the probe holds it.
-                        #[cfg(test)]
-                        let _inside = probe.map(|(probe, entered)| {
-                            let inside = probe.enter(entered.is_some());
-                            if let Some(entered) = entered {
-                                let _ = entered.send(());
-                            }
-                            inside.hold();
-                            inside
-                        });
-                        let started = std::time::Instant::now();
-                        let encoded = writer
-                            .finish_compacted_with_encode_stats(
-                                1,
-                                input_set_hash.to_vec(),
-                                part_index,
-                            )
-                            .map_err(MaintainError::from);
-                        encode_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
-                        encoded.map(|(bytes, stats, encode)| {
-                            encode_totals
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .add(&encode);
-                            (bytes, stats)
-                        })
+                let encode = move || {
+                    // A worker's first encode says it is inside, then is held
+                    // there when the probe holds it.
+                    #[cfg(test)]
+                    let _inside = probe.map(|(probe, entered)| {
+                        let inside = probe.enter(entered.is_some());
+                        if let Some(entered) = entered {
+                            let _ = entered.send(());
+                        }
+                        inside.hold();
+                        inside
+                    });
+                    let started = std::time::Instant::now();
+                    let encoded = writer
+                        .finish_compacted_with_encode_stats(1, input_set_hash.to_vec(), part_index)
+                        .map_err(MaintainError::from);
+                    encode_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
+                    encoded.map(|(bytes, stats, encode)| {
+                        encode_totals
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .add(&encode);
+                        (bytes, stats)
                     })
+                };
+                let encoded = cpu
+                    .run_gated(&gate, size, "scatter build encode", encode)
                     .await?;
-                drop(unit);
                 #[cfg(test)]
                 if let Some((ordinal, h)) = &hold {
                     h.finished
@@ -2413,15 +2405,15 @@ mod tests {
     use ravel_types::declared_stats::DeclaredStatType;
     use ravel_types::{Signal, TenantHash};
 
-    use ravel_cpu_gate::{CpuGateConfig, InstantClock, ReadGate};
+    use ravel_cpu_gate::{CpuGateConfig, InstantClock, ReadGate, ReadSite};
 
     use super::super::{PartSink, estimate_record};
     use super::*;
     use crate::config::MergeLiveBytes;
     use crate::read_gate::MaintainReadGate;
     use crate::rlog_scratch_extent::{ByteAllowance, ExtentConfig, ExtentWriter, Piece, StreamKey};
-    use crate::unit_cpu::UnitCpuSnapshot;
     use crate::unit_cpu::probe::{PROBE_PANIC, StepProbe};
+    use crate::unit_cpu::{MaintainCpuPool, UnitCpuBudget, UnitCpuIdleSnapshot, UnitCpuSnapshot};
 
     const HOUR: i64 = 3_600_000_000_000;
     const T0: i64 = 472_222 * HOUR;
@@ -3746,6 +3738,23 @@ mod tests {
     }
 
     fn cpu_setup(budget: Option<usize>, probe: StepProbe) -> CpuSetup {
+        let cpu = match budget {
+            Some(cores) => UnitCpu::for_unit(cores),
+            None => UnitCpu::off(),
+        };
+        cpu_setup_under(cpu, probe)
+    }
+
+    /// [`cpu_setup`] for a budget of `cores` share permits and `idle` idle
+    /// permits on its own pool of `idle` threads.
+    fn cpu_setup_with_idle(cores: usize, idle: usize, probe: StepProbe) -> CpuSetup {
+        let pool = MaintainCpuPool::start(idle).expect("pool");
+        assert_eq!(pool.threads(), idle);
+        let budget = UnitCpuBudget::with_idle(cores, idle, pool, Arc::new(InstantClock::new()));
+        cpu_setup_under(UnitCpu::budgeted(budget), probe)
+    }
+
+    fn cpu_setup_under(cpu: UnitCpu, probe: StepProbe) -> CpuSetup {
         let gate = Arc::new(ReadGate::new(
             CpuGateConfig {
                 inline_floor_bytes: 0,
@@ -3755,10 +3764,6 @@ mod tests {
         ));
         let sampled = Arc::clone(&gate);
         let probe = Arc::new(probe.sampling(move || sampled.running()));
-        let cpu = match budget {
-            Some(cores) => UnitCpu::for_unit(cores),
-            None => UnitCpu::off(),
-        };
         CpuSetup {
             cpu: cpu.with_probe(Arc::clone(&probe)),
             probe,
@@ -3833,16 +3838,23 @@ mod tests {
             return;
         };
         let cores = budget.snapshot().cores;
+        let idle = budget.idle_snapshot().cores;
         for _ in 0..6000 {
-            if budget.free_permits() == cores && budget.running() == 0 {
+            if budget.free_permits() == cores
+                && budget.running() == 0
+                && budget.free_idle_permits() == idle
+                && budget.idle_running() == 0
+            {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!(
-            "{} of {cores} permits free, {} running",
+            "{} of {cores} permits free, {} running; {} of {idle} idle permits free, {} running",
             budget.free_permits(),
-            budget.running()
+            budget.running(),
+            budget.free_idle_permits(),
+            budget.idle_running()
         );
     }
 
@@ -3939,6 +3951,131 @@ mod tests {
         );
         println!(
             "gate jobs at once: {} under a budget of 2, {} with none",
+            seen.sampled_peak, seen_off.sampled_peak
+        );
+    }
+
+    /// [`cpu_fixture`]'s unit cut at a fifteenth of its rows with a memory
+    /// target of a thirtieth of its estimate, so that each of five range
+    /// workers builds at least two parts.
+    fn five_worker_fixture() -> CpuFixture {
+        let f = cpu_fixture();
+        CpuFixture {
+            quantum: f.fx.total() / 15,
+            memory_target: f.fx.estimate() / 30,
+            ..f
+        }
+    }
+
+    /// The gate's compaction site: jobs, inline runs, and jobs running now.
+    fn gate_compaction(setup: &CpuSetup) -> (u64, u64, u64) {
+        let gate = setup.gate.snapshot();
+        let compaction = gate
+            .sites
+            .iter()
+            .find(|s| s.site == ReadSite::Compaction)
+            .expect("compaction site");
+        (compaction.jobs, compaction.inline, gate.running)
+    }
+
+    /// Five range workers of three encode tasks under a budget of 2 with 3
+    /// idle cores, each worker's first encode held inside its body: the
+    /// five hold every permit of both tiers, the next step a worker asks
+    /// for waits, and the probe, which counts inside the steps themselves,
+    /// sees 5 at once and never 6. The share's permits peak at exactly 2
+    /// and the idle tier's at exactly 3. The same build under a budget of 2
+    /// with no idle tier, two encodes held, runs 2 steps at once and none
+    /// on the idle tier. Both publish the row path's parts from the same
+    /// steps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_budget_of_two_with_three_idle_cores_runs_five_steps_at_once_and_never_six() {
+        let f = five_worker_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+
+        let on = cpu_setup_with_idle(2, 3, StepProbe::holding(5));
+        let built = cpu_build(&f, &on, 5, MAX_OPEN_HEADS)
+            .await
+            .expect("build on idle cores");
+        let per_worker = parts_per_worker(&f, 5, &built.parts);
+        assert!(
+            per_worker.iter().all(|n| *n >= 2),
+            "each worker needs a step after its first encode: {per_worker:?}"
+        );
+        let seen = on.probe.report();
+        assert!(!seen.timed_out, "the held encodes were not released");
+        assert_eq!(seen.peak, 5, "steps at once on 2 + 3 permits: {seen:?}");
+        let (cpu, idle) = (on.cpu.snapshot(), on.cpu.idle_snapshot());
+        assert_eq!((cpu.cores, cpu.peak_running), (2, 2), "{cpu:?}");
+        assert_eq!((idle.cores, idle.peak_running), (3, 3), "{idle:?}");
+        assert!(cpu.busy_ns > 0 && idle.busy_ns > 0, "{cpu:?} {idle:?}");
+        permits_back(&on).await;
+        assert_same(&reference, &built.parts, "budget 2, idle 3");
+
+        let off = cpu_setup(Some(2), StepProbe::holding(2));
+        let share_only = cpu_build(&f, &off, 5, MAX_OPEN_HEADS)
+            .await
+            .expect("build on the share alone");
+        let seen_off = off.probe.report();
+        assert!(!seen_off.timed_out, "the held encodes were not released");
+        assert_eq!(seen_off.peak, 2, "steps at once on the share: {seen_off:?}");
+        let cpu_off = off.cpu.snapshot();
+        assert_eq!((cpu_off.cores, cpu_off.peak_running), (2, 2), "{cpu_off:?}");
+        assert_eq!(off.cpu.idle_snapshot(), UnitCpuIdleSnapshot::default());
+        assert_eq!(seen_off.entered, seen.entered, "both run the same steps");
+        permits_back(&off).await;
+        assert_same(&reference, &share_only.parts, "budget 2, no idle tier");
+        println!(
+            "steps at once: {} on 2 + 3 permits (share peak {}, idle peak {}), {} on the share \
+             alone; parts per worker {per_worker:?}",
+            seen.peak, cpu.peak_running, idle.peak_running, seen_off.peak
+        );
+    }
+
+    /// An encode or read-back under an idle permit is no read gate job.
+    /// Under a budget of 2 with 3 idle cores and five encodes held, the
+    /// gate's running count, read as each step enters, peaks at exactly 2,
+    /// the share's permits, while 5 steps run. Every part is an encode and
+    /// a read-back; each is a gate job at the compaction site or ran under
+    /// an idle permit, and at least the 3 encodes held on the idle tier did
+    /// the latter. With no idle tier every one of them is a gate job, as
+    /// before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_encode_under_an_idle_permit_is_no_read_gate_job() {
+        let f = five_worker_fixture();
+        let on = cpu_setup_with_idle(2, 3, StepProbe::holding(5));
+        let built = cpu_build(&f, &on, 5, MAX_OPEN_HEADS)
+            .await
+            .expect("build on idle cores");
+        let seen = on.probe.report();
+        assert!(!seen.timed_out, "the held encodes were not released");
+        assert_eq!(
+            (seen.sampled_peak, seen.peak),
+            (2, 5),
+            "gate jobs and steps at once on 2 + 3 permits: {seen:?}"
+        );
+        let off_gate = on.cpu.budget().expect("budget").off_gate();
+        let steps = 2 * built.parts.len() as u64;
+        assert!((3..steps).contains(&off_gate), "{off_gate} of {steps}");
+        assert_eq!(gate_compaction(&on), (steps - off_gate, 0, 0));
+        permits_back(&on).await;
+
+        let off = cpu_setup(Some(2), StepProbe::holding(2));
+        let share_only = cpu_build(&f, &off, 5, MAX_OPEN_HEADS)
+            .await
+            .expect("build on the share alone");
+        let seen_off = off.probe.report();
+        assert!(!seen_off.timed_out, "the held encodes were not released");
+        assert_eq!(
+            (seen_off.sampled_peak, seen_off.peak),
+            (2, 2),
+            "{seen_off:?}"
+        );
+        assert_eq!(share_only.parts.len(), built.parts.len());
+        assert_eq!(off.cpu.budget().expect("budget").off_gate(), 0);
+        assert_eq!(gate_compaction(&off), (steps, 0, 0));
+        println!(
+            "{steps} encodes and read-backs: {off_gate} off the gate on 2 + 3 permits, 0 on the \
+             share alone; gate jobs at once {} and {}",
             seen.sampled_peak, seen_off.sampled_peak
         );
     }

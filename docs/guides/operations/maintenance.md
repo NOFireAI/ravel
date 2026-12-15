@@ -155,6 +155,7 @@ visible:
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build is predicted, not measured, to take longer, and unit admission does not price that. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19 (Linux). Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -453,6 +454,13 @@ reads before the check took time. A refused unit goes to the two-level
 merge on the share's cores, and its bucket's next attempt is planned
 without the route; that is the intended outcome for a unit the route's
 estimate says cannot finish on the share.
+
+With `--maintain-unit-cpu-budget` the check prices the unit with the
+budgeted route model of that section instead, which at 2 spill workers on a
+share of 2 takes 16.6 microseconds per row: 108,000,000 rows are predicted
+at 1,793 s, 117,000,000 at 1,942 s and 348,000,000 at 5,777 s, and the
+check refuses from 216,867,470 rows. Without the flag, the default, none of
+the figures in the paragraph above change.
 
 The route's worker counts and row figures in the paragraph above are those
 of a share of 2. They were not recomputed for the default share of 3. An hour
@@ -1160,7 +1168,7 @@ such an error, not a refusal.
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
-| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. `detail` names the worker counts and both times in milliseconds. |
+| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. Under `--maintain-unit-cpu-budget` the estimate is that section's budgeted model, `rows * 13.1 / min(spill workers, share) + rows * 20.1 / share` microseconds. `detail` names the worker counts and both times in milliseconds. |
 
 The spill writes one fragment per stream per group of inputs, so a unit whose
 groups each hold one or two inputs can write well past its stored bytes. On
@@ -1276,22 +1284,66 @@ permit before the encode section times above start, so those times leave out
 the wait for a permit. The segments published are the same bytes with the
 flag and without it.
 
-The flag is off by default because a budgeted build takes longer and nothing
-prices that yet. The build of the unit above is predicted, not measured, at
-393 to 459 s under a budget of 3, against the 263 s it took. The route model
-of the compaction lifetime section below was measured without the budget, so
-unit admission and the route's `estimate_over_lifetime` check are expected to
-price a budgeted unit short. No run has measured a budgeted build or ingest
-beside one. The steps run at the priority they ran at before.
+The flag is off by default because a budgeted build takes longer. The build
+of the unit above is predicted, not measured, at 393 to 459 s under a budget
+of 3, against the 263 s it took. With the flag on, the route's
+`estimate_over_lifetime` check uses the budgeted route model of the
+compaction lifetime section below, which prices a build on its share's cores
+(459 s for that unit); with the flag off the check is unchanged. Unit
+admission prices a unit with the two-level estimate either way and does not
+allow for the longer build. No run has measured a budgeted build or ingest
+beside one. Under the budget alone the steps run at the priority they ran at
+before.
 
 The `scatter route built the unit` line reports the budget:
 
 | Field | Meaning |
 |---|---|
 | `cpu_budget_cores` | The unit's permits, its core share. 0 with the flag off, and then the three fields below are 0 too. |
-| `cpu_peak_running` | The most permits held at once, at most `cpu_budget_cores`. |
+| `cpu_peak_running` | The most of those permits held at once, at most `cpu_budget_cores`. |
 | `cpu_wait_ns` | The time steps waited for a permit, summed over the steps. Near zero, no step waited for a core. |
-| `cpu_busy_ns` | The time the steps ran, summed over the steps. It leaves out the wait for a permit, for a blocking thread and for the read gate. |
+| `cpu_busy_ns` | The time the steps ran under those permits, summed over the steps. It leaves out the wait for a permit, for a blocking thread and for the read gate. |
+
+**Idle cores above the share.** A budgeted unit leaves idle whatever cores
+neither it nor ingest uses. On the node above, ingest at 140,000 log
+lines/s needs about 3.7 cores and a unit holds 3, which leaves about 1.3 of
+the 8 idle, and an hour ingested at that rate took 4,103 s to compact.
+`--maintain-unit-cpu-idle-cores`, given with
+`--maintain-unit-cpu-budget`, lets a unit use those cores at low priority.
+Without `--maintain-unit-cpu-budget` the server refuses to start:
+
+```text
+--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle cores are a second tier of the unit CPU budget, and without the budget a compaction unit's steps are not bounded at all
+```
+
+With both flags a unit has a second set of permits, the usable cores less
+its core share. A step that finds every permit of the share taken may take
+one of these instead, and then runs on a pool of threads named
+`ravel-maint-cpu-N`, which the first such unit starts. On Linux each of
+those threads sets itself to nice 19, so ingest and queries are meant to
+win any core they also want. On other systems the threads keep the
+priority they started with, and the flag only adds permits. A segment's
+encode or read-back that runs this way takes no read gate permit, so it
+cannot hold one a query is waiting for. A step that gets a permit of the
+share runs as it does under the budget alone. The segments published are
+the same bytes with the flag and without it.
+
+The route's line reports the second set of permits:
+
+| Field | Meaning |
+|---|---|
+| `cpu_idle_cores` | The unit's idle permits: the usable cores less its core share, or the pool's threads when those are fewer. 0 with the flag off, and for a unit planned on every usable core. |
+| `cpu_idle_peak_running` | The most idle permits held at once. 0 beside a `cpu_idle_cores` above 0 means no step asked while the share's permits were all taken. |
+| `cpu_idle_busy_ns` | The time steps ran under idle permits, summed over the steps. `cpu_busy_ns` beside it counts only the steps under the share's permits. |
+
+Nothing reserves the idle cores. The route's estimate prices a budgeted unit
+on its share alone, and how much a unit gets above it depends on what ingest and
+queries leave. So watch the compaction backlog and not these fields to
+know whether compaction keeps up: `ravel_maintain_compaction_backlog_buckets`
+and `ravel_maintain_compaction_backlog_oldest_age_seconds`. Those two
+metrics are added by a separate change, and a build without that change
+exports neither. No run has measured a build on idle cores, or
+ingest beside one, and both flags stay off by default until one has.
 
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the
@@ -1922,6 +1974,32 @@ node. The model predicts those units at
 of it. Worker counts other than 2 and a node with no ingest load are
 predicted, not measured. Admission prices a unit with the two-level
 estimate above whether or not the route will build it.
+
+Under `--maintain-unit-cpu-budget`, and only then, the check prices the
+route with a budgeted model, whose build term is over the share's cores
+and not the range workers:
+
+```text
+budgeted_route_secs = rows * s / min(Ws, share) + rows * c / share
+s = 13.1   spill worker-microseconds per row   (as above)
+c = 20.1   build core-microseconds per row     (measured 20.09)
+```
+
+A core-microsecond is the time the build's steps ran, summed over the
+threads that ran them. The build constant is one unit's read, order, append,
+cut and encode times, 1,376.7 s together over 68,539,087 rows, rounded up,
+measured on 2026-12-14 on a share of 3 of 8 cores. Changes to the segment
+encode merged since are predicted, not measured, to lower it to about 18.0
+to 19.1. The build term is the build's whole CPU cost spread over the
+share's cores, which is what a build takes under the budget when it keeps
+its permits busy. It counts no core above the share, with
+`--maintain-unit-cpu-idle-cores` or without it. No budgeted build has been
+measured against it. Every build measured so far ran with no budget, on
+more threads than its share has cores, and finished sooner than the
+budgeted model says: the 68,539,087 row unit's build is priced at 459.2 s
+and took 263 s, and the five units above are priced at 1,018.9 s to
+1,751.2 s for spill and build and measured 611.6 s to 1,053.0 s, 0.60 to
+0.62 of it. That is why the budgeted model is not used with the flag off.
 
 The two-level model's calibration runs (ravel-server 0.37.0, real logs
 data, one shard-hour per unit; a count marked * was not reported and is the

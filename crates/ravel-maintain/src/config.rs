@@ -2452,10 +2452,25 @@ pub struct CompactorConfig {
     /// listings, scratch reads, window steps, part encodes and part
     /// read-backs. When set, each of those steps holds one permit while it
     /// runs, and the build's window step runs on the blocking pool rather
-    /// than on the range worker's own task. Default `false`, which runs
+    /// than on the range worker's own task. When set, the route's lifetime
+    /// check also prices the unit with
+    /// [`crate::compact::estimate_budgeted_route_secs`] in place of
+    /// [`crate::compact::estimate_route_secs`]. Default `false`, which runs
     /// every step where it ran before the budget existed; ravel-server sets
     /// it from `--maintain-unit-cpu-budget`.
     pub rlog_unit_cpu_budget: bool,
+    /// Whether a unit under [`Self::rlog_unit_cpu_budget`] may also run its
+    /// steps on the cores above its share (issue #3853). When set, the
+    /// budget has a second tier of idle permits, the usable cores less the
+    /// share and at most the threads of the process's maintenance CPU pool.
+    /// A step that finds no share permit free may take an idle permit, and
+    /// then runs on that pool, whose threads run at nice 19 on Linux and at
+    /// their starting priority elsewhere; a part encode or read-back that
+    /// does so runs without the read gate. Nothing reserves the idle cores:
+    /// the route's lifetime estimate prices a unit on its share alone.
+    /// Without [`Self::rlog_unit_cpu_budget`] it changes nothing. Default
+    /// `false`; ravel-server sets it from `--maintain-unit-cpu-idle-cores`.
+    pub rlog_unit_cpu_idle_cores: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2811,6 +2826,7 @@ impl Default for CompactorConfig {
             rlog_scatter_spill_workers: None,
             rlog_scatter_encode_tasks: None,
             rlog_unit_cpu_budget: false,
+            rlog_unit_cpu_idle_cores: false,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,
@@ -3164,6 +3180,13 @@ mod tests {
     #[test]
     fn the_unit_cpu_budget_is_off_by_default() {
         assert!(!CompactorConfig::default().rlog_unit_cpu_budget);
+    }
+
+    /// Issue #3853: a budgeted unit stays on its share unless the idle cores
+    /// are asked for.
+    #[test]
+    fn the_unit_cpu_idle_cores_are_off_by_default() {
+        assert!(!CompactorConfig::default().rlog_unit_cpu_idle_cores);
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
