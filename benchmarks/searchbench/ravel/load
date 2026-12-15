@@ -26,7 +26,8 @@ sb_store_env
 [ -x "$RAVEL_SB_SERVER_BIN" ] || sb_die "RAVEL_SB_SERVER_BIN is not executable: $RAVEL_SB_SERVER_BIN"
 
 # Before the token check, the footers, the server restart and every ravel-cli
-# call: a refused run writes and restarts nothing.
+# call that writes (data-size itself runs the read-only `tenancy resolve`): a
+# refused run writes and restarts nothing.
 sb_refuse_nonempty_tenant
 
 state="$RAVEL_SB_STATE_DIR"
