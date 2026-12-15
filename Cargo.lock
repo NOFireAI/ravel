@@ -4666,6 +4666,7 @@ dependencies = [
  "flate2",
  "futures",
  "lz4_flex",
+ "memchr",
  "object_store 0.13.2",
  "opentelemetry-proto",
  "parquet",
