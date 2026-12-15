@@ -14718,7 +14718,10 @@ mod tests {
             .await
             .expect("resolve");
         assert_eq!(snapshot.segments.len(), RECORDS as usize);
-        assert_eq!(catalog.commit_record_cache_totals().charged_bytes, 896 * RECORDS);
+        assert_eq!(
+            catalog.commit_record_cache_totals().charged_bytes,
+            896 * RECORDS
+        );
         assert_eq!(budget.reserved(), 896 * RECORDS);
     }
 

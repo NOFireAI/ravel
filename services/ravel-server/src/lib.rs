@@ -91,6 +91,8 @@ pub mod query;
 pub mod query_admission_reconcile;
 pub mod query_diagnostics;
 pub mod query_postings_metrics;
+#[cfg(test)]
+mod record_cache_pressure_tests;
 pub mod remote_write;
 pub mod scrub;
 pub mod service;
@@ -105,8 +107,6 @@ pub mod tenancy;
 pub mod tenant;
 pub mod tenant_discovery;
 pub mod tenant_kms;
-#[cfg(test)]
-mod record_cache_pressure_tests;
 #[cfg(all(test, feature = "sql"))]
 mod tests;
 #[cfg(feature = "sql")]

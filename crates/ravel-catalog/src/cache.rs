@@ -282,7 +282,10 @@ impl Partition for TenantCache {
     fn lru(&self) -> Option<(u64, u64)> {
         note_partition_inspection();
         let (tick, key) = self.by_use.first_key_value()?;
-        Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes())))
+        Some((
+            *tick,
+            self.entries.get(key).map_or(0, |e| e.resident_bytes()),
+        ))
     }
 
     fn pop_lru(&mut self) -> Option<u64> {
@@ -1148,7 +1151,10 @@ impl Partition for CompactionTenantCache {
     fn lru(&self) -> Option<(u64, u64)> {
         note_partition_inspection();
         let (tick, key) = self.by_use.first_key_value()?;
-        Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes())))
+        Some((
+            *tick,
+            self.entries.get(key).map_or(0, |e| e.resident_bytes()),
+        ))
     }
 
     fn pop_lru(&mut self) -> Option<u64> {
@@ -3064,7 +3070,9 @@ mod tests {
         let record = Arc::new(record_with_valid_stamps([32; 16], 4));
         let derived_bytes = l0_derived_resident_bytes(&derived_of(&record));
         let admitted = commit_entry_admitted_bytes("m/c/0/1/a.cmt", &record);
-        let memory = Arc::new(ravel_memory::MemoryBudget::new(2 * admitted + derived_bytes));
+        let memory = Arc::new(ravel_memory::MemoryBudget::new(
+            2 * admitted + derived_bytes,
+        ));
         cache.set_memory_budget(Arc::clone(&memory));
         cache.insert(
             tenant,
@@ -5923,7 +5931,11 @@ mod process_budget_tests {
         let e = entry_bytes();
         let w = commit_entry_admitted_bytes(&key('a', 1), &wide_record(a, 10));
         let x = compaction_entry_resident_bytes(&key('c', 0), &compaction(a, 3));
-        assert_eq!((e, w, x), (542, 1_862, 606), "the charges this test rests on");
+        assert_eq!(
+            (e, w, x),
+            (542, 1_862, 606),
+            "the charges this test rests on"
+        );
         let process_max = 3 * e + w + x;
         let (commits, compactions) = RecordCaches::split(Some(budget(process_max, 0)));
         let memory = Arc::new(MemoryBudget::new(1 << 30));

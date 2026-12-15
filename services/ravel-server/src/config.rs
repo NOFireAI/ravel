@@ -13506,8 +13506,15 @@ mod tests {
             assert_eq!(resolved.memory_budget_bytes, 25_769_803_776, "{args:?}");
             assert_eq!(resolved.cache_max_bytes, 6_184_752_906, "{args:?}");
             assert_eq!(resolved.catalog_cache_max_bytes, 1_288_490_188, "{args:?}");
-            assert_eq!(resolved.column_stats_cache_max_bytes, 515_396_075, "{args:?}");
-            assert_eq!(resolved.record_cache_max_bytes, Some(515_396_075), "{args:?}");
+            assert_eq!(
+                resolved.column_stats_cache_max_bytes, 515_396_075,
+                "{args:?}"
+            );
+            assert_eq!(
+                resolved.record_cache_max_bytes,
+                Some(515_396_075),
+                "{args:?}"
+            );
             assert_eq!(resolved.memory_hard_caps_bytes, 7_988_639_169, "{args:?}");
             assert_eq!(resolved.memory_remainder_bytes, 17_781_164_607, "{args:?}");
             assert_eq!(resolved.sql_tenant_max_bytes, 16_003_048_146, "{args:?}");
