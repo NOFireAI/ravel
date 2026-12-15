@@ -1,6 +1,6 @@
 # ADR-5165: Measure exact row counts for frequent body tokens before any format
 
-Status: Proposed (2026-12-15). Issue #5165, under epic #5060. The number is
+Status: Accepted (2026-12-15). Issue #5165, under epic #5060. The number is
 the issue number. Amends ADR-5060 decision 3 (the index's direction) and
 decision 4 (coverage). No persistent format changes.
 
@@ -409,6 +409,7 @@ cannot stop the branch.
 | 1, cells A and C | 0.3 to 2.0 %; 0.3 to 2.5 % | upper 0.400 %; 0.811 % and 0.817 % | early GO on size. The cap can only lower them, and under 0.3 % is a registered miss on the low side | comment 7722863220 |
 | 1, cell D | 0.3 to 2.0 % | upper 2.172 % and 2.176 % | outside the range before the cap. Figure 1 is the capped figure and is not measured yet | comment 7722863220 |
 | 2 | 500 to 8,000 in the largest output | C: 4,362 and 4,356; D: 16,852 and 16,858; A: 54,191 over 8 outputs | over 4,096 in every corpus, the registered miss; on D also over 8,000 | comment 7722863220 |
+| 5 | at most 1/16 | not measured; the cap applies in every cell (figure 2) | expected to miss: a term the cap leaves out can be in more than 1/16 of the blocks. The capped share is not measured yet | comment 7722863220 |
 | 7 | `error`: 8 of 8 on A | passes the 1/16 test in 6 of 8; `payment` is not in the comment | missed for `error`. Survival under the cap is not measured | comment 7722863220 |
 | 8 | 2.0 to 2.7 GB | 3.321 GB | missed, high. It replaces the assumed 38 % body share | comment 7722863220 |
 
@@ -480,7 +481,11 @@ Then:
   counts carried inside each object (figure 12).
 
 A format ADR is written only when every cell, A2 included, is in GO on every
-gated figure.
+gated figure that applies to it: size, build CPU and builder peak in every
+cell, exactness in cells A and A2, and the cold read in cell A. Figure 3's
+prediction is read against step 2's build CPU for the cell (comment
+7722863220), which already sat up to 9 % above S1's with the encoding
+unchanged; the gated 2.5 and 4 µs/row band is unaffected.
 
 A result between the two is neither, and no format ADR is written on it. The
 registered procedure on a miss applies, and its one change is registered on
