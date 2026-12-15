@@ -65,7 +65,8 @@ use ravel_object_store::conformance::{
 };
 use ravel_object_store::fault::{FaultPlan, FaultStore};
 use ravel_object_store::s3::{
-    MULTIPART_PART_SIZE, MULTIPART_THRESHOLD, S3Config, S3HttpConfig, S3Store, UploadIntegrity,
+    MULTIPART_PART_SIZE, MULTIPART_THRESHOLD, S3AuthMode, S3Config, S3HttpConfig, S3Store,
+    UploadIntegrity,
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
@@ -5507,4 +5508,272 @@ async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
         fake.object("tally/multipart").as_deref(),
         Some(&expected[..])
     );
+}
+
+// ---------------------------------------------------------------------------
+// Credential requests and a GET's tally (ADR-5171 decision 2, issue #5171)
+// ---------------------------------------------------------------------------
+//
+// On `S3Store` the connector counts every request issued through it while an
+// operation's scope is installed, whatever its host. A credential request
+// sent through it inside a GET would therefore land in that GET's tally. The
+// tests below pin, for each credential source `S3Config` can select, that a
+// GET tallies its own requests only.
+
+/// A fake IMDSv2 endpoint serving one role document, counting every request.
+struct FakeImds {
+    endpoint: String,
+    requests: Arc<AtomicUsize>,
+    document_requests: Arc<AtomicUsize>,
+}
+
+const IMDS_ROLE_PATH: &str = "/latest/meta-data/iam/security-credentials/";
+
+impl FakeImds {
+    /// Serve a role document whose `Expiration` is `expiration`.
+    async fn start(expiration: String) -> Self {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let document_requests = Arc::new(AtomicUsize::new(0));
+        let document = format!(
+            r#"{{"Code":"Success","AccessKeyId":"imds-key","SecretAccessKey":"imds-secret","Token":"imds-token","Expiration":"{expiration}"}}"#
+        );
+        let app = Router::new().fallback({
+            let requests = Arc::clone(&requests);
+            let document_requests = Arc::clone(&document_requests);
+            move |method: Method, uri: Uri| {
+                let requests = Arc::clone(&requests);
+                let document_requests = Arc::clone(&document_requests);
+                let document = document.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let path = uri.path();
+                    if method == Method::PUT && path == "/latest/api/token" {
+                        (StatusCode::OK, "fake-imds-session-token".to_string())
+                    } else if method == Method::GET && path == IMDS_ROLE_PATH {
+                        (StatusCode::OK, "fake-role".to_string())
+                    } else if method == Method::GET
+                        && path.strip_prefix(IMDS_ROLE_PATH) == Some("fake-role")
+                    {
+                        document_requests.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, document)
+                    } else {
+                        (StatusCode::NOT_FOUND, String::new())
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake IMDS endpoint");
+        let addr = listener.local_addr().expect("fake IMDS address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        FakeImds {
+            endpoint: format!("http://{addr}"),
+            requests,
+            document_requests,
+        }
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    fn document_requests(&self) -> usize {
+        self.document_requests.load(Ordering::SeqCst)
+    }
+}
+
+/// `unix_seconds` in the `YYYY-MM-DDTHH:MM:SSZ` form an IMDS `Expiration`
+/// carries (days-to-civil conversion, for instants at or after the epoch).
+fn imds_timestamp(unix_seconds: u64) -> String {
+    let (days, second_of_day) = (unix_seconds / 86_400, unix_seconds % 86_400);
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3_600,
+        second_of_day % 3_600 / 60,
+        second_of_day % 60
+    )
+}
+
+#[test]
+fn imds_timestamp_formats_known_instants() {
+    assert_eq!(imds_timestamp(0), "1970-01-01T00:00:00Z");
+    assert_eq!(imds_timestamp(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(imds_timestamp(2_015_619_200), "2033-11-14T22:13:20Z");
+    assert_eq!(imds_timestamp(1_798_761_599), "2026-12-31T23:59:59Z");
+}
+
+/// One ranged read and one split whole-object read through `store`, each
+/// under its own tally: the ranged read tallies 1 and the whole read its
+/// three chunks, the figures the endpoint logged for the key.
+async fn assert_reads_tally_their_own_requests(fake: &FakeS3, store: &S3Store, key: &str) {
+    let bound = small_chunk_http().max_request_body_bytes();
+    let object = patterned(2 * bound + 77);
+    fake.seed(key, &object);
+
+    let ranged = RequestTally::new();
+    let outcome = ranged
+        .scope(store.get(key, GetRange::Range(5, 25)))
+        .await
+        .expect("a ranged read must succeed");
+    assert_eq!(&outcome.data[..], &object[5..25], "{key}");
+    assert_eq!(ranged.requests(), 1, "{key}: ranged read");
+    assert_eq!(gets_of(fake, key).len(), 1, "{key}: ranged read");
+
+    let whole = RequestTally::new();
+    let outcome = whole
+        .scope(store.get(key, GetRange::Full))
+        .await
+        .expect("a whole-object read must succeed");
+    assert_eq!(&outcome.data[..], &object[..], "{key}");
+    assert_eq!(whole.requests(), 3, "{key}: whole read");
+    assert_eq!(gets_of(fake, key).len(), 4, "{key}: both reads");
+}
+
+/// Static keys, static keys with a session token, and a credentials file
+/// issue no HTTP request for credentials at all: the endpoint sees the GETs
+/// and nothing else, and each read tallies its own requests.
+#[tokio::test]
+async fn a_get_under_static_or_file_credentials_tallies_only_its_own_requests() {
+    let fake = FakeS3::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let credentials_file = dir.path().join("credentials.json");
+    std::fs::write(
+        &credentials_file,
+        r#"{"access_key_id":"file-key","secret_access_key":"file-secret","session_token":"file-token"}"#,
+    )
+    .expect("write the credentials file");
+
+    let sources = [
+        ("tally/static-keys", fake.config()),
+        (
+            "tally/session-token",
+            S3Config {
+                session_token: Some("fake-session-token".to_string()),
+                ..fake.config()
+            },
+        ),
+        (
+            "tally/credentials-file",
+            S3Config {
+                credentials_file: Some(credentials_file),
+                ..fake.config()
+            },
+        ),
+    ];
+    let mut requests_expected = 0;
+    for (key, config) in sources {
+        let metrics = Arc::new(StoreMetrics::default());
+        let store =
+            S3Store::with_http_config_and_metrics(config, small_chunk_http(), Arc::clone(&metrics))
+                .expect("the store must build");
+        assert_reads_tally_their_own_requests(&fake, &store, key).await;
+        assert_eq!(get_attempts(&metrics), 4, "{key}");
+        assert_eq!(store.credential_rotation_failures(), 0, "{key}");
+        requests_expected += 4;
+        assert_eq!(
+            fake.total_requests(),
+            requests_expected,
+            "{key}: the endpoint saw the GETs and no other request"
+        );
+    }
+}
+
+/// The instance-role source refreshes its credential from IMDS on the request
+/// path, inside the GET's operation scope, once the credential is within five
+/// minutes of its `Expiration`. The document served here expires two and a
+/// half minutes from now, so every signed request refreshes first. Those IMDS
+/// requests go through the provider's own HTTP client, not the store's
+/// counting connector: IMDS sees them, and the GET's tally and the `get`
+/// attempts counter do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_requests() {
+    let fake = FakeS3::start().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after the epoch")
+        .as_secs();
+    let imds = FakeImds::start(imds_timestamp(now + 150)).await;
+
+    let config = S3Config {
+        access_key_id: String::new(),
+        secret_access_key: String::new(),
+        auth: S3AuthMode::InstanceRole,
+        instance_metadata_endpoint: Some(imds.endpoint.clone()),
+        ..fake.config()
+    };
+    let metrics = Arc::new(StoreMetrics::default());
+    // The construction fetch blocks on its own thread; keep it off the
+    // runtime's workers so the fake IMDS can answer it.
+    let store = tokio::task::spawn_blocking({
+        let metrics = Arc::clone(&metrics);
+        move || S3Store::with_http_config_and_metrics(config, small_chunk_http(), metrics)
+    })
+    .await
+    .expect("the construction task finishes")
+    .expect("the instance-role store must build");
+    assert_eq!(imds.requests(), 3, "the eager fetch: token, role, document");
+    assert_eq!(imds.document_requests(), 1);
+
+    let key = "tally/instance-role";
+    let bound = small_chunk_http().max_request_body_bytes();
+    let object = patterned(2 * bound + 77);
+    fake.seed(key, &object);
+
+    let ranged = RequestTally::new();
+    let outcome = ranged
+        .scope(store.get(key, GetRange::Range(5, 25)))
+        .await
+        .expect("a ranged read must succeed");
+    assert_eq!(&outcome.data[..], &object[5..25]);
+    let refreshes_in_ranged_read = imds.document_requests() - 1;
+    assert!(
+        refreshes_in_ranged_read >= 1,
+        "the ranged read refreshed the credential from IMDS while it ran"
+    );
+    assert_eq!(
+        imds.requests(),
+        3 + 3 * refreshes_in_ranged_read,
+        "each refresh is a token, a role and a document request"
+    );
+    assert_eq!(ranged.requests(), 1, "the tally holds the GET and no IMDS request");
+    assert_eq!(gets_of(&fake, key).len(), 1);
+    assert_eq!(get_attempts(&metrics), 1);
+
+    let imds_before_whole = imds.requests();
+    let whole = RequestTally::new();
+    let outcome = whole
+        .scope(store.get(key, GetRange::Full))
+        .await
+        .expect("a whole-object read must succeed");
+    assert_eq!(&outcome.data[..], &object[..]);
+    assert!(
+        imds.requests() >= imds_before_whole + 3,
+        "the whole read refreshed the credential from IMDS while it ran"
+    );
+    assert_eq!(whole.requests(), 3, "three chunks and no IMDS request");
+    assert_eq!(gets_of(&fake, key).len(), 4);
+    assert_eq!(get_attempts(&metrics), 4);
+
+    assert_eq!(store.credential_refresh_failures(), 0);
+    assert_eq!(fake.total_requests(), 4, "no IMDS request reached the store endpoint");
+    for op in StoreOp::ALL {
+        let expected = if op == StoreOp::Get { 4 } else { 0 };
+        assert_eq!(metrics.snapshot().op(op).attempts, expected, "{op:?}");
+    }
 }
