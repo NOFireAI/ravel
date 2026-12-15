@@ -89,14 +89,16 @@ use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
     PageToken, PutOptions, PutOutcome, StoreError,
 };
-use ravel_query::{CacheFetchError, LogSegmentFetcher, PhaseAccounting, SegmentFetcher};
+use ravel_query::{
+    CacheFetchError, LogSegmentFetcher, PhaseAccounting, QueryPhase, SegmentFetcher,
+};
 use ravel_sql::{
     CeilingBreach, DeclaredColumn, DeclaredType, KeyIndexDeclaration, LogsScanExec,
     LogsTableProvider, SessionTable, SpanSegmentFetcher, SpillDecision, SqlConfig, SqlExecutor,
     SqlRequest, StaticDeclaredColumns, TenantDelegatingPool, TenantMemoryAccountant, TsBound,
     build_session, topk_filter_bound,
 };
-use ravel_types::accounting::QueryAccounting;
+use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::{Signal, TenantHash, TenantId, TimeRange};
 use uuid::Uuid;
 
@@ -362,6 +364,9 @@ impl ObjectStoreBackend for RecordingStore {
 
 struct Fixture {
     store: Arc<RecordingStore>,
+    /// The per-phase accounting of every statement run on this fixture's
+    /// provider.
+    phases: PhaseAccounting,
     segments: Vec<SegmentRef>,
     objects: Vec<ObjectModel>,
     /// The largest small object's size.
@@ -457,6 +462,7 @@ impl Fixture {
             .unwrap();
         Fixture {
             store,
+            phases: PhaseAccounting::new(),
             segments,
             objects,
             block_range_threshold,
@@ -508,7 +514,7 @@ impl Fixture {
             },
             TenantHash(TENANT),
             self.fetcher(),
-            PhaseAccounting::new(),
+            self.phases.clone(),
         )
         .with_declared_columns(declared_columns())
         .with_key_index(KeyIndexDeclaration {
@@ -716,16 +722,52 @@ enum Blocks {
     Key(i64),
 }
 
-/// What the threshold may skip in a statement.
+/// What the threshold skips in a statement, pinned at one partition.
+///
+/// One partition takes every unit, in publication order, and the operators
+/// above the scan have been handed every batch of a unit before the scan is
+/// polled for the next take, so the bound each take reads is a function of
+/// the fixture alone. With more partitions, which partition takes a unit and
+/// how many rows the heaps hold by then depend on how the runtime interleaves
+/// the partitions' tasks, and no unit is sure to be excluded: the KEY_IDX
+/// statements have run at 8 partitions with none excluded. So at 2 and 8
+/// partitions a statement that may skip has no figure pinned and only the
+/// oracle's checks apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Skips {
-    /// Units are skipped before their fetch at one partition, where the take
-    /// order is fixed.
-    BeforeFetch,
-    /// Nothing may be skipped, before or after a fetch.
-    Nothing,
-    /// Whatever the run skips, the oracle's checks hold.
-    Unpinned,
+    /// The bound excludes units before their fetch. At one partition the
+    /// skipping run counts exactly `before_fetch` in
+    /// `blocks_skipped_before_fetch` and its accounting charges exactly
+    /// `scan_gets` GETs to the scan phase.
+    AtOnePartition {
+        before_fetch: usize,
+        scan_gets: usize,
+    },
+    /// Nothing may be skipped, before or after a fetch, at any partition
+    /// count. At one partition the scan phase issues exactly `scan_gets`
+    /// GETs.
+    Nothing { scan_gets: usize },
+}
+
+impl Skips {
+    /// `(blocks_skipped_before_fetch, scan-phase GETs)` at one partition.
+    fn at_one_partition(self) -> (usize, usize) {
+        match self {
+            Skips::AtOnePartition {
+                before_fetch,
+                scan_gets,
+            } => (before_fetch, scan_gets),
+            Skips::Nothing { scan_gets } => (0, scan_gets),
+        }
+    }
+}
+
+/// `Skips::AtOnePartition`, by position.
+fn skips(before_fetch: usize, scan_gets: usize) -> Skips {
+    Skips::AtOnePartition {
+        before_fetch,
+        scan_gets,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -751,7 +793,7 @@ struct Statement {
 }
 
 impl Statement {
-    fn new(name: &'static str, order_by: &'static str, limit: usize) -> Statement {
+    fn new(name: &'static str, order_by: &'static str, limit: usize, skips: Skips) -> Statement {
         Statement {
             name,
             select: "ts, body",
@@ -764,7 +806,7 @@ impl Statement {
             blocks: Blocks::All,
             erasure: false,
             refetches: false,
-            skips: Skips::Unpinned,
+            skips,
         }
     }
 
@@ -836,6 +878,12 @@ impl Run {
     fn metric(&self, name: &str) -> usize {
         metric(&self.plan, name)
     }
+
+    /// The GETs the statement's accounting charged to `phase`.
+    fn gets(&self, phase: QueryPhase) -> usize {
+        let snapshot = self.fixture.phases.snapshot();
+        snapshot.phase(phase).s3_requests[AccountedOp::Get.index()] as usize
+    }
 }
 
 async fn run(sql: &str, partitions: usize, pushdown: bool, erasure: bool) -> Run {
@@ -869,12 +917,12 @@ async fn run(sql: &str, partitions: usize, pushdown: bool, erasure: bool) -> Run
 ///   same multiset of `ts`, and the same row for every `ts` that is unique
 ///   among the statement's matching rows; the same rows in the same order
 ///   when the sort keys are total;
-/// - that every surviving block is decoded at most once and none is lost:
-///   `blocks_scanned + blocks_skipped_by_threshold +
-///   blocks_skipped_before_fetch`, plus the surviving blocks of the unplanned
-///   objects the run issued no data GET for, equals the surviving blocks the
-///   fixture defines, which is also what the oracle decoded; and each scan's
-///   `rows_consumed` equals the snapshot's row count;
+/// - that the block counters add up: `blocks_scanned +
+///   blocks_skipped_by_threshold + blocks_skipped_before_fetch`, plus the
+///   surviving blocks of the unplanned objects the run issued no data GET
+///   for, equals the surviving blocks the fixture defines, which is also what
+///   the oracle decoded; and each scan's `rows_consumed` equals the
+///   snapshot's row count;
 /// - that the store saw no data GET for a unit counted as skipped: among the
 ///   large objects, the surviving blocks of the row groups no data GET
 ///   overlapped are exactly `blocks_skipped_before_fetch`.
@@ -1034,28 +1082,18 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
         );
     }
 
-    match statement.skips {
-        Skips::BeforeFetch if partitions == 1 => {
-            assert!(
-                before_fetch > 0 && skipping.metric("segments_skipped_by_threshold") > 0,
-                "{case}: units are skipped before their fetch\n{}",
-                skipping.explain
-            );
-        }
-        Skips::Nothing => {
-            assert_eq!(
-                (
-                    after_fetch,
-                    before_fetch,
-                    skipping.metric("segments_skipped_by_threshold")
-                ),
-                (0, 0, 0),
-                "{case}: nothing is skipped\n{}",
-                skipping.explain
-            );
-            assert_eq!(scanned, surviving, "{case}");
-        }
-        Skips::BeforeFetch | Skips::Unpinned => {}
+    if let Skips::Nothing { .. } = statement.skips {
+        assert_eq!(
+            (
+                after_fetch,
+                before_fetch,
+                skipping.metric("segments_skipped_by_threshold")
+            ),
+            (0, 0, 0),
+            "{case}: nothing is skipped\n{}",
+            skipping.explain
+        );
+        assert_eq!(scanned, surviving, "{case}");
     }
     skipping
 }
@@ -1119,58 +1157,71 @@ fn position_would_mislead(fixture: &Fixture, statement: &Statement, cut: i64) ->
 /// opened after it was counted, as a unit handed back to the queue would be
 /// (its blocks are counted twice, so the decoded and skipped blocks exceed
 /// the surviving ones).
+///
+/// Also fails against a take that never excludes (every statement that skips
+/// misses both of its figures at one partition, [`Skips`]).
 #[tokio::test]
 async fn threshold_fetch_returns_the_oracle_rows() {
     let desc_tie = k_inside_a_tie(true);
     let asc_tie = k_inside_a_tie(false);
     let window = (95, 150);
+    // Each statement's `skips(before_fetch, scan_gets)` are its figures at
+    // one partition ([`Skips`]). The planned objects hold 36 blocks in 20
+    // row groups, and the other eight objects are one whole-object GET each.
     let statements = vec![
-        Statement {
-            skips: Skips::BeforeFetch,
-            ..Statement::new("descending", "ts DESC", 12)
-        },
-        Statement {
-            skips: Skips::BeforeFetch,
-            ..Statement::new("ascending", "ts", 12)
-        },
+        // The row group holding the late row, then the newest object, which
+        // is a medium one: 32 rows fill the heap and every other unit is
+        // excluded.
+        Statement::new("descending", "ts DESC", 12, skips(34, 2)),
+        Statement::new("ascending", "ts", 12, skips(28, 4)),
         Statement {
             select: "ts",
-            ..Statement::new("descending, ts alone, ties at the cut", "ts DESC", desc_tie)
-        },
-        Statement {
-            select: "ts",
-            ..Statement::new("ascending, ts alone, ties at the cut", "ts", asc_tie)
-        },
-        Statement {
-            total_order: true,
-            skips: Skips::BeforeFetch,
             ..Statement::new(
-                "descending, ties with a second key",
-                "ts DESC, body",
+                "descending, ts alone, ties at the cut",
+                "ts DESC",
                 desc_tie,
+                skips(33, 3),
+            )
+        },
+        Statement {
+            select: "ts",
+            ..Statement::new(
+                "ascending, ts alone, ties at the cut",
+                "ts",
+                asc_tie,
+                skips(26, 6),
             )
         },
         Statement {
             total_order: true,
-            skips: Skips::BeforeFetch,
+            ..Statement::new(
+                "descending, ties with a second key",
+                "ts DESC, body",
+                desc_tie,
+                skips(33, 3),
+            )
+        },
+        Statement {
+            total_order: true,
             ..Statement::new(
                 "ascending, ties with a second key",
                 "ts, body DESC",
                 asc_tie,
+                skips(26, 6),
             )
         },
         Statement {
             offset: 5,
             total_order: true,
-            ..Statement::new("limit with offset", "ts DESC, body", 7)
+            ..Statement::new("limit with offset", "ts DESC, body", 7, skips(34, 2))
         },
         Statement {
             total_order: true,
-            ..Statement::new("a late row, descending", "ts DESC, body", 3)
+            ..Statement::new("a late row, descending", "ts DESC, body", 3, skips(34, 2))
         },
         Statement {
             total_order: true,
-            ..Statement::new("a late row, ascending", "ts, body", 3)
+            ..Statement::new("a late row, ascending", "ts, body", 3, skips(32, 2))
         },
         Statement {
             predicate: format!(
@@ -1180,44 +1231,63 @@ async fn threshold_fetch_returns_the_oracle_rows() {
             ),
             window: Some(window),
             total_order: true,
-            ..Statement::new("a window that cuts a segment", "ts DESC, body", 10)
+            ..Statement::new(
+                "a window that cuts a segment",
+                "ts DESC, body",
+                10,
+                skips(4, 6),
+            )
         },
         Statement {
             total_order: true,
-            skips: Skips::Nothing,
-            ..Statement::new("fewer than k matches", "ts DESC, body", TOTAL_ROWS + 1)
+            // Every unit is read: 20 row groups and 8 whole objects.
+            ..Statement::new(
+                "fewer than k matches",
+                "ts DESC, body",
+                TOTAL_ROWS + 1,
+                Skips::Nothing { scan_gets: 28 },
+            )
         },
         Statement {
             total_order: true,
-            ..Statement::new("k larger than a unit", "ts DESC, body", 30)
+            ..Statement::new("k larger than a unit", "ts DESC, body", 30, skips(31, 5))
         },
         Statement {
             erasure: true,
             total_order: true,
-            ..Statement::new("a pending erasure", "ts DESC, body", 12)
+            ..Statement::new("a pending erasure", "ts DESC, body", 12, skips(33, 3))
         },
         Statement {
             select: "*",
             total_order: true,
             refetches: true,
-            ..Statement::new("late-materialized SELECT *", "ts DESC, body", 10)
+            // The figures of "descending": the phase-1 scan carries the
+            // filter. The row fetch's GET is charged to the fetch phase.
+            ..Statement::new(
+                "late-materialized SELECT *",
+                "ts DESC, body",
+                10,
+                skips(34, 2),
+            )
         },
         Statement {
             predicate: "has_word(body, 'line') AND severity_num > 5".to_string(),
             total_order: true,
-            ..Statement::new("a filter above the scan", "ts DESC, body", 12)
+            // The figures of "descending": the rows of the first two units
+            // that pass the filter fill the heap before the third take.
+            ..Statement::new("a filter above the scan", "ts DESC, body", 12, skips(34, 2))
         },
         Statement {
             predicate: "uid = 1".to_string(),
             blocks: Blocks::Key(1),
             total_order: true,
-            ..Statement::new("KEY_IDX, descending", "ts DESC, body", 10)
+            ..Statement::new("KEY_IDX, descending", "ts DESC, body", 10, skips(7, 3))
         },
         Statement {
             predicate: "uid = 1".to_string(),
             blocks: Blocks::Key(1),
             total_order: true,
-            ..Statement::new("KEY_IDX, ascending", "ts, body", 10)
+            ..Statement::new("KEY_IDX, ascending", "ts, body", 10, skips(6, 2))
         },
         Statement {
             predicate: "uid = 2".to_string(),
@@ -1227,17 +1297,62 @@ async fn threshold_fetch_returns_the_oracle_rows() {
             // object that is taken after the bound appears, above the
             // bounds of the blocks at its blocks' positions among the
             // survivors (asserted below).
-            ..Statement::new("KEY_IDX on the last stream, descending", "ts DESC, body", 8)
+            ..Statement::new(
+                "KEY_IDX on the last stream, descending",
+                "ts DESC, body",
+                8,
+                skips(6, 3),
+            )
         },
         Statement {
             total_order: true,
-            skips: Skips::Nothing,
-            ..Statement::new("ASC NULLS FIRST", "ts ASC NULLS FIRST, body", 12)
+            // No confirmed threshold, so the scan publishes whole objects:
+            // twelve units, one GET each.
+            ..Statement::new(
+                "ASC NULLS FIRST",
+                "ts ASC NULLS FIRST, body",
+                12,
+                Skips::Nothing { scan_gets: 12 },
+            )
         },
     ];
+    // Every statement's figures at one partition that are not the pinned
+    // ones, collected so one run names them all.
+    let mut unpinned: Vec<String> = Vec::new();
     for partitions in [1, 2, 8] {
         for statement in &statements {
             let run = assert_matches_oracle(statement, partitions).await;
+            if partitions == 1 {
+                let measured = (
+                    run.metric("blocks_skipped_before_fetch"),
+                    run.gets(QueryPhase::Scan),
+                );
+                if measured != statement.skips.at_one_partition() {
+                    unpinned.push(format!(
+                        "{}: (blocks skipped before fetch, scan-phase GETs) is {measured:?}, \
+                         pinned {:?}",
+                        statement.name,
+                        statement.skips.at_one_partition()
+                    ));
+                }
+                // The store saw what the accounting charged: at one
+                // partition every data GET is a unit's, or the row fetch's.
+                let fetch_gets = run.gets(QueryPhase::Fetch);
+                assert_eq!(
+                    run.fixture.data_reads(&run.reads).len(),
+                    measured.1 + fetch_gets,
+                    "{}: the data GETs the store saw are the scan phase's and the fetch \
+                     phase's {fetch_gets}\n{:?}",
+                    statement.name,
+                    run.reads
+                );
+                assert_eq!(
+                    fetch_gets,
+                    usize::from(statement.refetches),
+                    "{}: only the row fetch reads in the fetch phase",
+                    statement.name
+                );
+            }
             let bodies = |needle: &str| run.rows.iter().any(|(_, row)| row.contains(needle));
             match statement.name {
                 "a late row, descending" => {
@@ -1316,6 +1431,11 @@ async fn threshold_fetch_returns_the_oracle_rows() {
             }
         }
     }
+    assert!(
+        unpinned.is_empty(),
+        "figures at one partition that are not the pinned ones:\n{}",
+        unpinned.join("\n")
+    );
 }
 
 // ---- the hand-driven take --------------------------------------------------
