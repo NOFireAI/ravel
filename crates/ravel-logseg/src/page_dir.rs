@@ -720,6 +720,28 @@ impl PageDir {
         blocks: &[u32],
         columns: Option<&HashSet<u32>>,
     ) -> Option<Vec<(u64, u64)>> {
+        self.projected_page_ranges_omitting(group, blocks, columns, 0, &[])
+    }
+
+    /// [`Self::projected_page_ranges`], less the pages of column
+    /// `omit_column` for the blocks named in `omit_blocks` (indices *within*
+    /// the group, strictly ascending). Output and order are otherwise the
+    /// same, and a chunk's dictionary page is listed only when at least one of
+    /// that chunk's pages is.
+    ///
+    /// This is the fetch side of a ts on demand scan
+    /// ([`crate::ColumnSelection::block_reads_ts`]): `omit_column` is `ts`
+    /// and `omit_blocks` the surviving blocks whose stored ts bounds lie
+    /// inside the scan's window, so the fetcher reads exactly the pages the
+    /// decode goes on to use.
+    pub fn projected_page_ranges_omitting(
+        &self,
+        group: usize,
+        blocks: &[u32],
+        columns: Option<&HashSet<u32>>,
+        omit_column: u32,
+        omit_blocks: &[u32],
+    ) -> Option<Vec<(u64, u64)>> {
         let g = self.groups.get(group)?;
         let mut out = Vec::new();
         for chunk in &g.chunks {
@@ -727,6 +749,7 @@ impl PageDir {
                 None => true,
                 Some(set) => set.contains(&chunk.column_id),
             };
+            let omitting = chunk.column_id == omit_column && !omit_blocks.is_empty();
             let chunk_start = out.len();
             let mut at = chunk.offset;
             for p in &chunk.pages {
@@ -736,7 +759,11 @@ impl PageDir {
                 // than a linear scan: a default-sized group has 32 blocks and a
                 // wide object has one chunk per column, so a linear membership
                 // test here would be quadratic in the group.
-                if keep && p.enc != Enc::DictPage && blocks.binary_search(&p.block).is_ok() {
+                if keep
+                    && p.enc != Enc::DictPage
+                    && blocks.binary_search(&p.block).is_ok()
+                    && !(omitting && omit_blocks.binary_search(&p.block).is_ok())
+                {
                     out.push((start, p.len));
                 }
             }
@@ -1238,6 +1265,125 @@ mod tests {
         );
         // A group past the last is `None`, not an empty list.
         assert_eq!(dir.projected_page_ranges(2, &[0], None), None);
+    }
+
+    /// One group of three blocks: column 0 with one page per block, and
+    /// column 5 on a row-group dictionary (its dictionary page first, then one
+    /// id page per block).
+    fn dict_sample() -> PageDir {
+        let mut dict = page(0, 6);
+        dict.enc = Enc::DictPage;
+        let ids = |block: u32, len: u64| PageEntry {
+            enc: Enc::DictIds,
+            ..page(block, len)
+        };
+        PageDir::new(vec![GroupEntry {
+            first_block: 0,
+            block_count: 3,
+            chunks: vec![
+                ChunkEntry {
+                    column_id: 0,
+                    offset: 0,
+                    pages: vec![page(0, 10), page(1, 11), page(2, 12)],
+                },
+                ChunkEntry {
+                    column_id: 5,
+                    offset: 33,
+                    pages: vec![dict, ids(0, 2), ids(1, 3), ids(2, 4)],
+                },
+            ],
+        }])
+    }
+
+    #[test]
+    fn projected_page_ranges_omitting_nothing_equals_projected_page_ranges() {
+        for dir in [sample(), dict_sample()] {
+            for group in 0..3 {
+                for blocks in [&[][..], &[0], &[1], &[0, 1], &[0, 1, 2], &[2]] {
+                    for columns in [
+                        None,
+                        Some(HashSet::from([0])),
+                        Some(HashSet::from([5])),
+                        Some(HashSet::from([0, 5])),
+                    ] {
+                        let want = dir.projected_page_ranges(group, blocks, columns.as_ref());
+                        for omit_column in [0, 5, 9] {
+                            assert_eq!(
+                                dir.projected_page_ranges_omitting(
+                                    group,
+                                    blocks,
+                                    columns.as_ref(),
+                                    omit_column,
+                                    &[],
+                                ),
+                                want,
+                                "group {group} blocks {blocks:?} columns {columns:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projected_page_ranges_omitting_drops_exactly_the_named_pages() {
+        let dir = dict_sample();
+        let all = dir
+            .projected_page_ranges(0, &[0, 1, 2], None)
+            .expect("group 0");
+        assert_eq!(
+            all,
+            vec![
+                (0, 10),
+                (10, 11),
+                (21, 12),
+                (33, 6),
+                (39, 2),
+                (41, 3),
+                (44, 4)
+            ]
+        );
+        // Column 0's page for block 1 only.
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[0, 1, 2], None, 0, &[1]),
+            Some(vec![(0, 10), (21, 12), (33, 6), (39, 2), (41, 3), (44, 4)])
+        );
+        // Column 0 in every block: its chunk contributes nothing.
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[0, 1, 2], None, 0, &[0, 1, 2]),
+            Some(vec![(33, 6), (39, 2), (41, 3), (44, 4)])
+        );
+        // An omitted block the scan does not keep changes nothing.
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[0, 2], None, 0, &[1]),
+            dir.projected_page_ranges(0, &[0, 2], None)
+        );
+        // A column outside the projection has nothing to omit.
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[0, 1, 2], Some(&HashSet::from([5])), 0, &[0]),
+            Some(vec![(33, 6), (39, 2), (41, 3), (44, 4)])
+        );
+    }
+
+    #[test]
+    fn projected_page_ranges_omitting_keeps_the_dictionary_while_any_id_page_is_kept() {
+        let dir = dict_sample();
+        // Two of three id pages omitted: the dictionary stays, ahead of the
+        // one kept id page.
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[0, 1, 2], None, 5, &[0, 2]),
+            Some(vec![(0, 10), (10, 11), (21, 12), (33, 6), (41, 3)])
+        );
+        // Every kept block's id page omitted: the dictionary goes too.
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[0, 1, 2], None, 5, &[0, 1, 2]),
+            Some(vec![(0, 10), (10, 11), (21, 12)])
+        );
+        assert_eq!(
+            dir.projected_page_ranges_omitting(0, &[1], None, 5, &[1]),
+            Some(vec![(10, 11)])
+        );
     }
 
     /// The extents of every block and every column of a group are exactly the

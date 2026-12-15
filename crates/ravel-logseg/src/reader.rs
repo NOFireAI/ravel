@@ -10124,6 +10124,8 @@ mod tests {
                         0..4,
                     ),
                 )),
+                // The window a ts on demand scan of the same predicate adds.
+                flag_window in ts_arm(),
             ) {
                 let (recs, columns) = corpus(&rows);
                 let cfg = RlogConfig {
@@ -10170,6 +10172,33 @@ mod tests {
                     let block = scan.current.as_ref().expect("decoded");
                     let want = oracle(sd, fd, &pred, block).expect("oracle");
                     prop_assert_eq!(&scan.surviving, &want);
+                }
+
+                // Under ts on demand, with a random window added, both exits
+                // keep exactly the survivors of the same scan without the
+                // flag, and of a scan decoding every column. The selection
+                // names every column but `observed_ts`, which would turn the
+                // flag off.
+                let windowed = Predicate::And(vec![pred.clone(), flag_window]);
+                let every = ColumnSelection::fixed_only()
+                    .with_severity_num()
+                    .with_severity_text()
+                    .with_body()
+                    .with_trace_id()
+                    .with_span_id()
+                    .with_flags()
+                    .with_all_attrs();
+                let flagged = every.clone().with_ts_on_demand();
+                prop_assert!(flagged.reads_ts_on_demand());
+                let full = rows_of(
+                    &drain_columnar(&obj, &cfg, &windowed, &ColumnSelection::all())
+                        .expect("all columns"),
+                );
+                for drain in [drain_columnar, drain_rows] {
+                    let on = drain(&obj, &cfg, &windowed, &flagged).expect("on demand");
+                    let off = drain(&obj, &cfg, &windowed, &every).expect("eager");
+                    prop_assert_eq!(rows_of(&on), rows_of(&off));
+                    prop_assert_eq!(rows_of(&on), full.clone());
                 }
 
                 // Hand-built blocks with absent cells, a negative ref, and
@@ -10468,6 +10497,409 @@ mod tests {
             assert!(
                 matches!(got, Err(LogSegError::Corrupted(_))),
                 "kernel: {got:?}"
+            );
+        }
+
+        /// Rows per block in [`ts_on_demand_fixture`].
+        const B: i64 = 8;
+
+        /// One stream, three blocks of [`B`] rows with ts `0..3B`, so block
+        /// `k` holds ts `kB..=kB + B - 1`. Every record's `observed_ts`
+        /// equals its `ts`, so the writer stores it as a tag 11 reference.
+        fn ts_on_demand_fixture() -> (RlogConfig, Vec<u8>) {
+            let cfg = RlogConfig {
+                block_target_records: B as usize,
+                ..RlogConfig::default()
+            };
+            let recs = (0..3 * B).map(|ts| rec(0, ts, "body")).collect();
+            (cfg, build(cfg, recs))
+        }
+
+        /// Fails unless the writer cut [`ts_on_demand_fixture`] as described,
+        /// read from the reader's own skip index.
+        fn assert_ts_cut(reader: &RlogReader<'_>) {
+            let cut: Vec<(u32, i64, i64)> = reader
+                .skip
+                .l0
+                .iter()
+                .map(|e| (e.record_count, e.min_ts, e.max_ts))
+                .collect();
+            let want: Vec<(u32, i64, i64)> =
+                (0..3).map(|k| (B as u32, k * B, k * B + B - 1)).collect();
+            assert_eq!(cut, want, "fixture cut");
+        }
+
+        fn on_demand() -> ColumnSelection {
+            ColumnSelection::fixed_only()
+                .with_body()
+                .with_ts_on_demand()
+        }
+
+        fn eager() -> ColumnSelection {
+            ColumnSelection::fixed_only().with_body()
+        }
+
+        fn ts_window(min_ns: i64, max_ns: i64) -> Predicate {
+            Predicate::TsRange { min_ns, max_ns }
+        }
+
+        /// One block an exit returned: its whole-object index, its surviving
+        /// row positions, whether its `ts` column was decoded, and the pages
+        /// it added to `pages_skipped`.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Drained {
+            block: usize,
+            rows: Vec<usize>,
+            has_ts: bool,
+            skipped: u64,
+        }
+
+        fn drain_columnar(
+            obj: &[u8],
+            cfg: &RlogConfig,
+            pred: &Predicate,
+            sel: &ColumnSelection,
+        ) -> Result<Vec<Drained>, LogSegError> {
+            let reader = RlogReader::new(obj, cfg).expect("open object");
+            let mut scan = reader.scan_blocks(pred, &[], sel)?;
+            let mut out = Vec::new();
+            loop {
+                let before = scan.stats().pages_skipped;
+                let Some(block) = scan.next_block_index() else {
+                    break;
+                };
+                let Some(view) = scan.next_block_columnar(obj)? else {
+                    break;
+                };
+                drop(view);
+                let decoded = scan.current.as_ref().expect("decoded");
+                out.push(Drained {
+                    block,
+                    rows: scan.surviving.clone(),
+                    has_ts: decoded.i64_column(COL_TS).is_some(),
+                    skipped: scan.stats().pages_skipped - before,
+                });
+            }
+            Ok(out)
+        }
+
+        fn drain_rows(
+            obj: &[u8],
+            cfg: &RlogConfig,
+            pred: &Predicate,
+            sel: &ColumnSelection,
+        ) -> Result<Vec<Drained>, LogSegError> {
+            let reader = RlogReader::new(obj, cfg).expect("open object");
+            let mut scan = reader.scan_blocks(pred, &[], sel)?;
+            let mut out = Vec::new();
+            loop {
+                let before = scan.stats().pages_skipped;
+                let Some(block) = scan.next_block_index() else {
+                    break;
+                };
+                let Some(rb) = scan.next_row_block(obj)? else {
+                    break;
+                };
+                out.push(Drained {
+                    block,
+                    rows: rb.rows().to_vec(),
+                    has_ts: rb.block.i64_column(COL_TS).is_some(),
+                    skipped: scan.stats().pages_skipped - before,
+                });
+            }
+            Ok(out)
+        }
+
+        fn rows_of(drained: &[Drained]) -> Vec<(usize, Vec<usize>)> {
+            drained.iter().map(|d| (d.block, d.rows.clone())).collect()
+        }
+
+        /// Under ts on demand a block the window only partly covers reads
+        /// `ts` and re-checks it per row, a block it wholly covers is read
+        /// without `ts` and keeps every row, and a block outside it is never
+        /// decoded. The survivors are those of the same scan without the
+        /// flag, on the columnar and the row exit.
+        #[test]
+        fn ts_on_demand_rechecks_a_partly_covered_block() {
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            assert_ts_cut(&reader);
+            let pred = ts_window(B / 2, 2 * B - 1);
+            let half: Vec<usize> = (B as usize / 2..B as usize).collect();
+            let whole: Vec<usize> = (0..B as usize).collect();
+
+            let got = drain_columnar(&obj, &cfg, &pred, &on_demand()).expect("on demand");
+            let base = drain_columnar(&obj, &cfg, &pred, &eager()).expect("eager");
+            assert_eq!(
+                got.iter().map(|d| d.block).collect::<Vec<_>>(),
+                vec![0, 1],
+                "block 2 is never decoded"
+            );
+            assert_eq!(got[0].rows, half, "block 0 keeps exactly ts B/2..B");
+            assert!(got[0].has_ts, "block 0 reads ts");
+            assert_eq!(got[1].rows, whole, "block 1 keeps every row");
+            assert!(!got[1].has_ts, "block 1 is read without ts");
+            // The flag's only page-level effect is block 1's one ts page.
+            assert!(base.iter().all(|d| d.has_ts), "without the flag ts is read");
+            assert_eq!(got[0].skipped, base[0].skipped, "block 0 skips as before");
+            assert_eq!(
+                got[1].skipped,
+                base[1].skipped + 1,
+                "block 1 skips its ts page"
+            );
+            assert_eq!(rows_of(&got), rows_of(&base));
+
+            let got = drain_rows(&obj, &cfg, &pred, &on_demand()).expect("on demand");
+            let base = drain_rows(&obj, &cfg, &pred, &eager()).expect("eager");
+            assert_eq!(rows_of(&got), vec![(0, half), (1, whole)]);
+            assert_eq!(rows_of(&got), rows_of(&base));
+            assert!(got[0].has_ts);
+            assert!(!got[1].has_ts);
+        }
+
+        /// The window's edges are inclusive: a window ending exactly at a
+        /// block's `max_ts`, or starting exactly at its `min_ts`, omits `ts`;
+        /// one nanosecond shorter reads it and rejects exactly the edge row.
+        #[test]
+        fn ts_on_demand_window_edges_are_inclusive() {
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            assert_ts_cut(&reader);
+            let whole: Vec<usize> = (0..B as usize).collect();
+            let exact = drain_columnar(&obj, &cfg, &ts_window(B, 2 * B - 1), &on_demand())
+                .expect("exact window");
+            assert_eq!(rows_of(&exact), vec![(1, whole.clone())]);
+            assert!(!exact[0].has_ts, "both edges exact: ts omitted");
+
+            let short_top = drain_columnar(&obj, &cfg, &ts_window(B, 2 * B - 2), &on_demand())
+                .expect("short top");
+            assert_eq!(
+                rows_of(&short_top),
+                vec![(1, whole[..B as usize - 1].to_vec())],
+                "exactly the last row rejected"
+            );
+            assert!(short_top[0].has_ts);
+
+            let short_bottom =
+                drain_columnar(&obj, &cfg, &ts_window(B + 1, 2 * B - 1), &on_demand())
+                    .expect("short bottom");
+            assert_eq!(
+                rows_of(&short_bottom),
+                vec![(1, whole[1..].to_vec())],
+                "exactly the first row rejected"
+            );
+            assert!(short_bottom[0].has_ts);
+        }
+
+        /// With no `TsRange` arm the window is unbounded, so every block with
+        /// well-formed bounds is read without `ts` and keeps every row.
+        #[test]
+        fn ts_on_demand_without_a_ts_arm_omits_ts_everywhere() {
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            assert_ts_cut(&reader);
+            let pred = Predicate::And(Vec::new());
+            let whole: Vec<usize> = (0..B as usize).collect();
+            for got in [
+                drain_columnar(&obj, &cfg, &pred, &on_demand()).expect("columnar"),
+                drain_rows(&obj, &cfg, &pred, &on_demand()).expect("rows"),
+            ] {
+                assert_eq!(
+                    rows_of(&got),
+                    vec![(0, whole.clone()), (1, whole.clone()), (2, whole.clone())]
+                );
+                assert!(got.iter().all(|d| !d.has_ts), "{got:?}");
+            }
+        }
+
+        /// Stored bounds with min above max prove nothing: the selection
+        /// reads `ts` for them, and the block keeps its `Ts` arm, which then
+        /// filters per row.
+        #[test]
+        fn ts_on_demand_reads_ts_for_inverted_bounds() {
+            let sel = on_demand();
+            assert!(sel.block_reads_ts((i64::MIN, i64::MAX), (9, 3)));
+            let obj = three_stream_reader_object();
+            let reader = RlogReader::new(&obj, &RlogConfig::default()).expect("open object");
+            let (sd, fd) = (&*reader.stream_dir, &*reader.field_dir);
+            let r0 = i64::from(sd.stream_ref(&sid(0)).expect("stream 0"));
+            let ts = [Some(5), Some(20), Some(7)];
+            let block = DecodedBlock::with_i64_columns(
+                3,
+                vec![
+                    (COL_TS, I64Column::from_options(&ts)),
+                    (COL_STREAM_REF, I64Column::from_options(&[Some(r0); 3])),
+                ],
+            );
+            let mut loc = loc_for(&ts, &[Some(r0); 3]);
+            (loc.min_ts, loc.max_ts) = (9, 3);
+            let arm = Arm::Ts { min: 0, max: 10 };
+            let omitted = !sel.block_reads_ts((0, 10), (loc.min_ts, loc.max_ts));
+            assert!(!omitted);
+            assert!(
+                !arm.holds_for_block(&loc, omitted, &block),
+                "arm stays live"
+            );
+            assert!(!arm.holds_for_block(&loc, true, &block), "even if omitted");
+            let got = kernel_omitting(sd, fd, &ts_window(0, 10), &loc, omitted, &block);
+            assert_eq!(got.expect("kernel"), vec![0, 2], "ts 20 rejected");
+        }
+
+        /// A selection naming `observed_ts` reads `ts` in every block under
+        /// the flag, so a tag 11 `observed_ts` page decodes against it.
+        #[test]
+        fn ts_on_demand_with_observed_ts_reads_ts() {
+            use crate::encoding::Enc;
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            assert_ts_cut(&reader);
+            let refs = reader
+                .page_dir
+                .block_pages(1)
+                .expect("block 1")
+                .iter()
+                .filter(|p| p.desc.column_id == COL_OBSERVED_TS)
+                .map(|p| p.desc.enc)
+                .collect::<Vec<_>>();
+            assert_eq!(refs, vec![Enc::ColumnRef], "observed_ts is a tag 11 page");
+            let sel = ColumnSelection::fixed_only()
+                .with_observed_ts()
+                .with_ts_on_demand();
+            let mut scan = reader
+                .scan_blocks(&ts_window(0, 3 * B), &[], &sel)
+                .expect("scan");
+            let mut blocks = 0;
+            while let Some(view) = scan.next_block_columnar(&obj).expect("decode") {
+                for i in 0..view.surviving_count() {
+                    assert!(view.ts(i).is_some());
+                    assert_eq!(view.observed_ts(i), view.ts(i));
+                }
+                blocks += 1;
+            }
+            assert_eq!(blocks, 3);
+        }
+
+        /// The record exit refuses a ts on demand scan before decoding, even
+        /// one with no surviving block, and serves the same scan without it.
+        #[test]
+        fn ts_on_demand_record_exit_refuses() {
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            for pred in [ts_window(0, 3 * B), ts_window(5, 4)] {
+                let mut scan = reader.scan_blocks(&pred, &[], &on_demand()).expect("scan");
+                match scan.next_block(&obj) {
+                    Err(LogSegError::LimitExceeded(m)) => {
+                        assert!(m.contains("ts on demand"), "{m}")
+                    }
+                    other => panic!("expected LimitExceeded, got {other:?}"),
+                }
+                assert_eq!(scan.stats().blocks_scanned, 0, "nothing decoded");
+            }
+            let mut scan = reader
+                .scan_blocks(&ts_window(0, 3 * B), &[], &eager())
+                .expect("scan");
+            let mut ts = Vec::new();
+            while let Some(recs) = scan.next_block(&obj).expect("record exit") {
+                ts.extend(recs.iter().map(|r| r.ts_ns));
+            }
+            assert_eq!(ts, (0..3 * B).collect::<Vec<_>>());
+        }
+
+        /// A block the window only partly covers reads `ts` under the flag,
+        /// so an absent `ts` cell in it is still `Corrupted`. In a wholly
+        /// covered block, which the flag reads without `ts`, the cell is not
+        /// read and so not reported (ADR-0087, ts on demand amendment).
+        #[test]
+        fn ts_on_demand_absent_ts_cell_in_a_partly_covered_block_is_corrupted() {
+            let obj = three_stream_reader_object();
+            let reader = RlogReader::new(&obj, &RlogConfig::default()).expect("open object");
+            let (sd, fd) = (&*reader.stream_dir, &*reader.field_dir);
+            let (loc, block) = block_with_absent_cell(sd, COL_TS);
+            let bounds = (loc.min_ts, loc.max_ts);
+            assert_eq!(bounds, (5, 7));
+            let sel = on_demand();
+
+            let partial = (6, 10);
+            let omitted = !sel.block_reads_ts(partial, bounds);
+            assert!(!omitted, "a partly covered block reads ts");
+            let got = kernel_omitting(sd, fd, &ts_window(6, 10), &loc, omitted, &block);
+            assert!(
+                matches!(got, Err(LogSegError::Corrupted(_))),
+                "kernel: {got:?}"
+            );
+
+            let covering = (0, 10);
+            let omitted = !sel.block_reads_ts(covering, bounds);
+            assert!(omitted, "a wholly covered block is read without ts");
+            let block_without_ts = DecodedBlock::with_i64_columns(
+                3,
+                vec![(
+                    COL_STREAM_REF,
+                    block
+                        .i64_column(COL_STREAM_REF)
+                        .expect("stream_ref")
+                        .clone(),
+                )],
+            );
+            let got = kernel_omitting(sd, fd, &ts_window(0, 10), &loc, omitted, &block_without_ts);
+            assert_eq!(got.expect("kernel"), vec![0, 1, 2]);
+        }
+
+        /// With a decoded-column cache attached, a block read without `ts`
+        /// neither looks `ts` up nor offers it; the partly covered block
+        /// still does both.
+        #[test]
+        fn ts_on_demand_omitted_block_never_touches_the_ts_cache_entry() {
+            use crate::decoded_cache::{DecodedCacheCounters, DecodedColumnCache};
+            use ravel_types::accounting::AccessIntent;
+            let (cfg, obj) = ts_on_demand_fixture();
+            let reader = RlogReader::new(&obj, &cfg).expect("open object");
+            assert_ts_cut(&reader);
+            let pred = ts_window(B / 2, 2 * B - 1);
+            let cache = Arc::new(DecodedColumnCache::new(1 << 30, None));
+            let attach = |counters: &Arc<DecodedCacheCounters>| DecodedCacheAttach {
+                cache: Arc::clone(&cache),
+                tenant: [7; 16],
+                object: [9; 32],
+                intent: AccessIntent::Interactive,
+                counters: Arc::clone(counters),
+                serve_deferred: false,
+            };
+            let lookups = |sel: &ColumnSelection, counters: &Arc<DecodedCacheCounters>| {
+                let mut scan = reader.scan_blocks(&pred, &[], sel).expect("scan");
+                scan.attach_decoded_cache(attach(counters));
+                while scan.next_block_columnar(&obj).expect("decode").is_some() {}
+                let s = counters.snapshot();
+                s.hits + s.misses
+            };
+            // A separate cache measures the eager scan's lookups.
+            let eager_lookups = {
+                let other = Arc::new(DecodedColumnCache::new(1 << 30, None));
+                let counters = Arc::new(DecodedCacheCounters::default());
+                let mut scan = reader.scan_blocks(&pred, &[], &eager()).expect("scan");
+                scan.attach_decoded_cache(DecodedCacheAttach {
+                    cache: Arc::clone(&other),
+                    ..attach(&counters)
+                });
+                while scan.next_block_columnar(&obj).expect("decode").is_some() {}
+                let s = counters.snapshot();
+                s.hits + s.misses
+            };
+            for run in 0..2 {
+                let counters = Arc::new(DecodedCacheCounters::default());
+                assert_eq!(
+                    lookups(&on_demand(), &counters),
+                    eager_lookups - 1,
+                    "run {run}: block 1's ts is not looked up"
+                );
+            }
+            let key = |b: u32| attach(&Arc::default()).key(b, COL_TS);
+            assert!(cache.entry_bytes(&key(0)).is_some(), "block 0 offered ts");
+            assert_eq!(cache.entry_bytes(&key(1)), None, "block 1 never offered ts");
+            assert_eq!(
+                cache.column_hits(COL_TS),
+                1,
+                "the hot run hits block 0 only"
             );
         }
 
