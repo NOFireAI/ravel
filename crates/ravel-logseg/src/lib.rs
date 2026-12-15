@@ -15,6 +15,7 @@
 pub mod block;
 pub mod body_match;
 pub mod columnar;
+pub mod columnar_append;
 pub mod columnar_batch;
 pub mod columnar_rows;
 pub mod columns;
@@ -61,6 +62,7 @@ pub use columnar::{
     AttrColumn, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor, I64Cursor, I64Values,
     StrDictColumn,
 };
+pub use columnar_append::{CellAppendError, CellValue, ColumnarCellAppender, RecordFields};
 pub use columnar_batch::{
     Bitmap, BytesCells, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, VAR_BYTES_MAX,
     VarBytes,
