@@ -264,10 +264,13 @@ decision 2's stop is unchanged.
 rewrite needs more than eight surplus columns
 (crates/ravel-sql/src/config.rs:38-48, applied at
 crates/ravel-sql/src/late_materialization.rs:383-385), so it does not fire
-and the scan reads all of them in one phase. A block has at most two pages
-per column (page_dir.rs:37-40) and a chunk at most one dictionary page
-(page_dir.rs:115-117), so one block of three stored columns is at most 9
-extents. Predicted typical shape, not checked against the tenant's
+and the scan reads all of them in one phase. `service.name` is not a
+stored column of BLOCKS; Q69 also reads `severity_num` (column 3) for its
+numeric arm (benchmarks/searchbench/ravel/queries.sql:163). A block has at
+most two pages per column (page_dir.rs:37-40) and a chunk at most one
+dictionary page (page_dir.rs:115-117), so a block is at most 3 extents
+per stored column read: 9 for three columns, 12 for Q69's four.
+Predicted typical shape, not checked against the tenant's
 directories (open question 5): 3 ranges, namely the `ts` page, the
 `severity_text` dictionary page with the block's id page, and the `body`
 page.
@@ -372,10 +375,15 @@ above the scan holds rows back until it has a batch
 question 7 measures.
 
 **What this does not bound.** Fetches issued before a bound tightens are
-not recalled. With `P` partitions the scan can fetch up to `P` blocks the
-final threshold excludes per tightening step; the band table allows two
-such waves. A fetched block the bound has since excluded is skipped
-before decode, as today.
+not recalled. If every decoded row reached the heap at once, `P`
+partitions would take at most `P` blocks more than one partition would:
+the take of the queue's `i`-th block sees a bound formed from at least
+the first `i - P` blocks, and one partition stops at the first block that
+the bound formed from all earlier ones excludes. Rows do not reach the
+heap at once (a `FilterExec` batches them, and partitions hand batches to
+the sort through a channel), so the band table allows `2 x P`, and open
+question 3 measures the real figure. A fetched block the bound has since
+excluded is skipped before decode, as today.
 
 ### 3. Exactness
 
@@ -501,13 +509,14 @@ what was found there.
   - `blocksSkippedByThreshold <= blocksScanned + 4 x P`: a statement may
     fetch and then skip no more blocks than it decodes, plus the narrow
     start;
-  - scan-phase GETs `<= 9 x thresholdBlockUnits`, the extent bound of
-    decision 1, plus the probe-labelled GETs the scan entry also counts
-    (stats_json.rs:48-56);
-  - scan-phase `bridgedWireBytes <= 8 x 65,536 x thresholdBlockUnits`:
-    a unit of at most 9 extents has at most 8 holes, each at most 64 KiB.
-    A read that bridged at the policy's gap spans megabytes per unit and
-    fails this.
+  - scan-phase GETs `<= 3 x c x thresholdBlockUnits`, where `c` is the
+    number of stored columns the scan reads (the extent bound of
+    decision 1; `c` is at most 4 for the eight statements), plus the
+    probe-labelled GETs the scan entry also counts (stats_json.rs:48-56);
+  - scan-phase `bridgedWireBytes <= (3 x c - 1) x 65,536 x
+    thresholdBlockUnits`: a unit of `3 x c` extents has one hole fewer,
+    each at most 64 KiB. A read that bridged at the policy's gap spans
+    megabytes per unit and fails this.
 
   A statement missing any key the rule reads fails it. A statement with
   `thresholdGroupUnits > 0` is outside the rule and is listed by name in
@@ -653,6 +662,104 @@ Predicted unless marked measured; the band table carries the arithmetic.
   what a query returns.
 
 ## Expected figures for the re-measure
+
+This is the pre-registration for T5: the eight statements on the same
+tenant, box type and adapter flags as the measured run, second cold try,
+with the binary that carries T1 to T4. T5 copies it to issue #5173 before
+the first statement runs. Every "today" figure is the Context table's
+(issue #5173, comment 7718192079). Every band is predicted, by this
+arithmetic:
+
+- **Blocks.** A block whose stored maximum is at or above the final
+  threshold cannot be excluded at any point of any exact scan, so today's
+  scan decoded every such surviving block. One partition on the threshold
+  queue takes only such blocks (a block below the final threshold is
+  behind every block that can raise the bound to it). So one partition
+  needs at most `n` = the smaller of two measured columns: blocks decoded
+  today, and blocks at or above the final threshold. The upper band is `n
+  + 2 x P` = `n + 64` (decision 2, the unbounded part).
+- **Scan bytes.** Upper = blocks upper x 2 x 63,957 bytes: twice the
+  tenant's mean projected bytes per block, because a candidate block is
+  one stream's tail and need not be a mean block.
+- **Scan GETs.** Upper = blocks upper x 4: the predicted 3 ranges and one
+  spare. The hard bound of decision 6 is 9 or 12 per block.
+- **Plan and probe bytes.** ADR-5087 measures the tenant's tail sections
+  at 0.398 GB (docs/adrs/5087-cache-tail-sections-between-tries.md:44-46).
+  This ADR takes that as every byte outside BLOCKS, which is how that
+  ADR's admission rule defines a tail; T5 checks it against `ravel-cli
+  rlog footprint` before it applies a band. A
+  cold statement reads each tail section at most once, plus a suffix
+  probe that reaches into BLOCKS on the 56 objects whose tail is under
+  128 KiB (5087, lines 242-251): 56 x 131,072 = 7.3 MB. Upper for a
+  statement that reads BLOOM: 0.41 GB. A statement that reads no BLOOM
+  reads at most one probe of 256 KiB per object (395 x 262,144 = 104 MB)
+  and the directory sections a probe missed (SKIP_IDX and PAGE_DIR, 10.9
+  MB over the tenant): 0.115 GB.
+- **Plan GETs.** Measured: 288 plan GETs for 288 planned objects. The
+  107 newly planned objects add one or two each: 395 to 502. With no
+  BLOOM read, 395 to 790.
+- **Wire.** Plan and probe upper + scan upper + 0.01 GB for the resolve
+  read and rounding. Lower = the measured 0.37 GB plan read where the
+  statement has one; for Q74 the smallest probe, 395 x 131,072 = 0.05 GB.
+- **HTTP GETs.** Lower = 1 resolve + 395 plan + 1 scan. Upper = 1 + plan
+  upper + scan upper.
+
+Q68, Q72 and Q73 name a `service.name`. Their per-phase lines are not
+among this ADR's inputs, so their plan cost is bounded from above only:
+bytes as for their class, GETs as today's whole count plus 2 x 107 for the
+newly planned objects. Their lower bounds are open. T5 replaces these
+three rows with bands built from the baseline run's per-phase lines, on
+the issue, before it measures; until then the rows below are the widest
+honest statement.
+
+| statement | today: wire GB, GETs, decoded | blocks fetched, band | scan wire, band | wire GB, band | HTTP GETs, band | source |
+|---|---|---|---|---|---|---|
+| Q68 | 1.11, 218, 486 | 1 to 486 + 64 = 550 | at most 70.4 MB | above 0, at most 0.41 + 0.07 + 0.01 = 0.49 | 3 to 218 + 214 + 2,200 = 2,632 | today: comment 7718192079; bands predicted |
+| Q69 | 5.16, 2,126, 304 | 1 to 231 + 64 = 295 | at most 37.7 MB | 0.37 to 0.46 | 397 to 1 + 502 + 1,180 = 1,683 | today: comment 7718192079; bands predicted |
+| Q70 | 3.52, 1,568, 135 | 1 to 135 + 64 = 199 | at most 25.5 MB | 0.37 to 0.45 | 397 to 1 + 502 + 796 = 1,299 | today: comment 7718192079; bands predicted |
+| Q71 | 2.13, 1,110, 97 | 1 to 97 + 64 = 161 | at most 20.6 MB | 0.37 to 0.45 | 397 to 1 + 502 + 644 = 1,147 | today: comment 7718192079; bands predicted |
+| Q72 | 0.91, 222, 96 | 1 to 96 + 64 = 160 | at most 20.5 MB | above 0, at most 0.41 + 0.02 + 0.01 = 0.44 | 3 to 222 + 214 + 640 = 1,076 | today: comment 7718192079; bands predicted |
+| Q73 | 0.56, 267, 88 | 1 to 82 + 64 = 146 | at most 18.7 MB | above 0, at most 0.115 + 0.019 + 0.01 = 0.15 | 3 to 267 + 214 + 584 = 1,065 | today: comment 7718192079; bands predicted |
+| Q74 | 7.26, 772, 441 | 1 to 234 + 64 = 298 | at most 38.1 MB | 0.05 to 0.115 + 0.038 + 0.01 = 0.17 | 397 to 1 + 790 + 1,192 = 1,983 | today: comment 7718192079; bands predicted |
+| Q75 | 3.36, 1,703, 131 | 1 to 131 + 64 = 195 | at most 24.9 MB | 0.37 to 0.45 | 397 to 1 + 502 + 780 = 1,283 | today: comment 7718192079; bands predicted |
+| all eight | 24.01, 7,986, 1,778 | at most 2,004 | at most 256 MB | at most 3.06 | at most 12,168 | today: comment 7718192079, summed; bands predicted, summed |
+
+"Blocks fetched" is `thresholdBlockUnits`; blocks decoded
+(`blocksScanned`) and blocks skipped after the fetch
+(`blocksSkippedByThreshold`) sum to it and each sits in the same band.
+
+Three more figures are asserted on each of the eight, present exactly
+once:
+
+| figure | band | source |
+|---|---|---|
+| `thresholdGroupUnits` | 0 to 0 | predicted: today's scans decode at most 486 blocks, and a bound is expected inside the 128-block narrow start |
+| `fast_path_rejected_topk_threshold` | 1 for Q74, 0 for the other seven | predicted: Q74 is the one statement on the fast path in comment 7718192079; the seven are refused earlier, at mod.rs:3262-3264 |
+| rows returned | 100 to 100 | predicted: every statement is `LIMIT 100`; the inputs do not carry row counts, so T5 pins each from the baseline run and a statement with fewer matches keeps its own count |
+
+What the table predicts and what it does not:
+
+- The eight statements' wire bytes fall from 24.01 GB to at most 3.06 GB,
+  and their scan phases from the bulk of that to at most 0.26 GB.
+- HTTP GETs can rise: the summed upper band is 12,168 against 7,986
+  today. Q68 and Q74 are expected to issue more requests than today.
+- **No wall-time band is given.** The fit of the Context section has no
+  request term because today's statements are bound by bytes; the new
+  shape is bound by requests, where the fit has no data. A wall figure
+  derived from it would be a guess. T5 reports wall beside the bands, and
+  open question 1 is the measurement that would let a later ADR state
+  one.
+- A `thresholdGroupUnits` above 0 is a miss even when the bytes are in
+  band: it says a bound did not form in the narrow start, and the first
+  check is open question 4, not the code.
+
+Preconditions T5 verifies and stamps into its report, before the first
+statement and again after any step that can change state: the binary's
+SHA at a path that names it; the tenant's object count, bytes and block
+count against 395, 13,614,109,271 and 122,269; the on-object format
+version; the catalog folded to the last write; the adapter flags of the
+measured run; `P`; and that each cold try starts with an empty read
+cache.
 
 ## Changes to other ADRs
 
