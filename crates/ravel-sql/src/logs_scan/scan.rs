@@ -217,126 +217,78 @@ pub(super) enum UnitKind {
     Other,
 }
 
-/// One unit's accounting handle (ADR-5173 decision 6). Every open of the
-/// unit, a row-path reopen and a retried open included, charges its reads
-/// here instead of the scan entry's handle, and [`Self::settle`] moves what
-/// the handle gained since the last call into the scan entry.
+/// One partition's tallies of what its unit opens read, by kind (ADR-5173
+/// decision 6): two children of the scan entry's handle
+/// ([`QueryAccounting::child`]).
 ///
-/// The handle is settled when an open returns, before the budget check that
-/// follows it reads the statement total, and again when the last holder
-/// drops this, because the unit's [`LogSegmentScan`] keeps the handle and
-/// adds its decode figures to it when it is dropped. Every holder of the
-/// scan therefore holds this too and drops it after the scan.
-pub(super) struct UnitReads {
-    handle: QueryAccounting,
-    /// The scan entry's handle ([`PhaseAccounting::scan`]).
-    scan: QueryAccounting,
-    /// The scan's wire-byte and GET counters for this unit's kind, in that
-    /// order; `None` for [`UnitKind::Other`].
-    split: Option<(Count, Count)>,
-    /// The handle's counters as of the last [`Self::settle`].
-    settled: std::sync::Mutex<QueryAccountingSnapshot>,
+/// An open of a [`UnitKind::ThresholdUnit`] or [`UnitKind::Unplanned`] unit,
+/// a row-path reopen and a retried open included, is called with its kind's
+/// child, so each of its charges lands on the child and on the scan entry in
+/// the same call. The scan entry is therefore charged as it was before the
+/// tallies existed, and no charge waits for an open to return or for a unit
+/// to end. An open of [`UnitKind::Other`] is called with the scan entry's
+/// handle itself.
+///
+/// The four split figures are each child's GET wire bytes and GET calls,
+/// which [`LogsScanExec`]'s `metrics()` reads from the children when it is
+/// asked ([`UnitTallies::publish`]): wire bytes as transferred, the bytes a
+/// coalesced range bridged included and cache-served bytes excluded, and
+/// store GET calls, each counted as the scan entry's `s3GetWireBytes` and
+/// `s3GetRequests` count it. Both are inside those two figures. The scan
+/// entry's GET bytes in neither child are those of its other opens: a
+/// fast-path segment, and a planned unit of a scan with no confirmed TopK.
+#[derive(Clone, Debug)]
+pub(super) struct UnitTallies {
+    partition: usize,
+    /// The opens of the units [`BlockMetrics::threshold_units_fetched`]
+    /// counts.
+    threshold_units: QueryAccounting,
+    /// The opens of the units [`BlockMetrics::unplanned_segments`] counts.
+    unplanned: QueryAccounting,
 }
 
-impl UnitReads {
-    pub(super) fn new(scan: &QueryAccounting, split: Option<(Count, Count)>) -> Arc<Self> {
-        let handle = QueryAccounting::new();
-        handle.set_access_intent(scan.access_intent());
-        Arc::new(UnitReads {
-            handle,
-            scan: scan.clone(),
-            split,
-            settled: std::sync::Mutex::default(),
-        })
-    }
-
-    /// The handle this unit's opens are called with.
-    fn handle(&self) -> &QueryAccounting {
-        &self.handle
-    }
-
-    /// Adds what the handle gained since the last call to the scan entry,
-    /// and its GET wire bytes and GET calls to this kind's split figures.
-    /// The lock makes two callers settle disjoint gains.
-    pub(super) fn settle(&self) {
-        let mut settled = self
-            .settled
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = self.handle.snapshot();
-        let gained = accounting_gained(&now, &settled);
-        self.scan.merge_snapshot(&gained);
-        if let Some((bytes, gets)) = &self.split {
-            let get = AccountedOp::Get.index();
-            bytes.add(usize::try_from(gained.s3_bytes[get]).unwrap_or(usize::MAX));
-            gets.add(usize::try_from(gained.s3_requests[get]).unwrap_or(usize::MAX));
+impl UnitTallies {
+    /// Tallies for `partition`, forwarding to `scan`, the scan entry's handle
+    /// ([`PhaseAccounting::scan`]).
+    pub(super) fn new(scan: &QueryAccounting, partition: usize) -> Self {
+        UnitTallies {
+            partition,
+            threshold_units: scan.child(),
+            unplanned: scan.child(),
         }
-        *settled = now;
     }
-}
 
-impl Drop for UnitReads {
-    fn drop(&mut self) {
-        self.settle();
+    /// The handle an open of a unit of `kind` is called with; `scan` is the
+    /// handle these tallies forward to.
+    fn handle(&self, kind: UnitKind, scan: &QueryAccounting) -> QueryAccounting {
+        match kind {
+            UnitKind::ThresholdUnit => self.threshold_units.clone(),
+            UnitKind::Unplanned => self.unplanned.clone(),
+            UnitKind::Other => scan.clone(),
+        }
     }
-}
 
-/// `now` less `earlier`, two snapshots of one handle, in the form
-/// [`QueryAccounting::merge_snapshot`] takes: every counter is the
-/// difference, and the peak is `now`'s, which the merge folds in as a
-/// maximum. Every field is named, so a counter added to the snapshot fails
-/// to compile here until it is given a rule.
-fn accounting_gained(
-    now: &QueryAccountingSnapshot,
-    earlier: &QueryAccountingSnapshot,
-) -> QueryAccountingSnapshot {
-    let mut s3_requests = now.s3_requests;
-    let mut s3_bytes = now.s3_bytes;
-    for (gained, before) in s3_requests.iter_mut().zip(earlier.s3_requests) {
-        *gained = gained.saturating_sub(before);
-    }
-    for (gained, before) in s3_bytes.iter_mut().zip(earlier.s3_bytes) {
-        *gained = gained.saturating_sub(before);
-    }
-    QueryAccountingSnapshot {
-        s3_requests,
-        s3_bytes,
-        s3_get_extra_requests: now
-            .s3_get_extra_requests
-            .saturating_sub(earlier.s3_get_extra_requests),
-        cache_hits: now.cache_hits.saturating_sub(earlier.cache_hits),
-        cache_misses: now.cache_misses.saturating_sub(earlier.cache_misses),
-        cache_bytes: now.cache_bytes.saturating_sub(earlier.cache_bytes),
-        late_served_bytes: now
-            .late_served_bytes
-            .saturating_sub(earlier.late_served_bytes),
-        commit_record_cache_hits: now
-            .commit_record_cache_hits
-            .saturating_sub(earlier.commit_record_cache_hits),
-        decompressed_bytes: now
-            .decompressed_bytes
-            .saturating_sub(earlier.decompressed_bytes),
-        segments_opened: now.segments_opened.saturating_sub(earlier.segments_opened),
-        segments_pruned: now.segments_pruned.saturating_sub(earlier.segments_pruned),
-        series_matched: now.series_matched.saturating_sub(earlier.series_matched),
-        bytes_reused: now.bytes_reused.saturating_sub(earlier.bytes_reused),
-        page_bytes_fetched: now
-            .page_bytes_fetched
-            .saturating_sub(earlier.page_bytes_fetched),
-        page_bytes_decoded: now
-            .page_bytes_decoded
-            .saturating_sub(earlier.page_bytes_decoded),
-        logs_whole_object_opens: now
-            .logs_whole_object_opens
-            .saturating_sub(earlier.logs_whole_object_opens),
-        logs_ranged_opens: now
-            .logs_ranged_opens
-            .saturating_sub(earlier.logs_ranged_opens),
-        data_objects_touched: now
-            .data_objects_touched
-            .saturating_sub(earlier.data_objects_touched),
-        peak_intermediate_bytes: now.peak_intermediate_bytes,
-        access_intent: now.access_intent,
+    /// Adds the four split figures to `set` as this partition's counters,
+    /// each read from its child as it stands now.
+    pub(super) fn publish(&self, set: &mut MetricsSet) {
+        let get = AccountedOp::Get;
+        let (units, unplanned) = (self.threshold_units.snapshot(), self.unplanned.snapshot());
+        for (name, value) in [
+            (METRIC_THRESHOLD_UNIT_WIRE_BYTES, units.s3_bytes(get)),
+            (METRIC_THRESHOLD_UNIT_GET_REQUESTS, units.s3_requests(get)),
+            (METRIC_UNPLANNED_WIRE_BYTES, unplanned.s3_bytes(get)),
+            (METRIC_UNPLANNED_GET_REQUESTS, unplanned.s3_requests(get)),
+        ] {
+            let count = Count::new();
+            count.add(usize::try_from(value).unwrap_or(usize::MAX));
+            set.push(Arc::new(Metric::new(
+                MetricValue::Count {
+                    name: name.into(),
+                    count,
+                },
+                Some(self.partition),
+            )));
+        }
     }
 }
 
@@ -367,14 +319,14 @@ fn open_segment_subset(
     footer: Option<LogFooter>,
     whole_object: Option<CarriedWholeObject>,
     dirs: Option<Arc<CarriedDirs>>,
-    reads: Arc<UnitReads>,
+    reads: QueryAccounting,
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
         let survivors = survivors.ok_or_else(|| {
             SqlError::Internal("striped segment open with no plan-phase survivor list".into())
         })?;
-        let opened = ctx
+        let mut scan = ctx
             .fetcher
             .scan_accounted_with_tenant_subset_carried(
                 &seg,
@@ -387,11 +339,10 @@ fn open_segment_subset(
                 dirs.as_ref().and_then(|c| c.sections.as_ref()),
                 whole_object,
                 dirs.as_ref().map(|c| &c.dirs),
-                reads.handle(),
+                &reads,
             )
-            .await;
-        reads.settle();
-        let mut scan = opened.map_err(SqlError::from)?;
+            .await
+            .map_err(SqlError::from)?;
         ctx.budget.check()?;
         if let Some(s) = scan.as_mut() {
             ctx.attach_decoded_cache(s, &seg);
@@ -419,22 +370,21 @@ fn open_segment_subset(
 fn open_segment_whole(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
-    reads: Arc<UnitReads>,
+    reads: QueryAccounting,
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
-        let opened = ctx
+        let mut scan = ctx
             .fetcher
             .scan_whole_accounted_with_tenant_uncounted(
                 &seg,
                 ctx.tenant_hash,
                 &ctx.query,
                 &ctx.columns,
-                reads.handle(),
+                &reads,
             )
-            .await;
-        reads.settle();
-        let mut scan = opened.map_err(SqlError::from)?;
+            .await
+            .map_err(SqlError::from)?;
         ctx.budget.check()?;
         if let Some(s) = scan.as_mut() {
             ctx.attach_decoded_cache(s, &seg);
@@ -461,22 +411,21 @@ fn open_segment_whole(
 fn open_segment_ranged(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
-    reads: Arc<UnitReads>,
+    reads: QueryAccounting,
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
-        let opened = ctx
+        let mut scan = ctx
             .fetcher
             .scan_accounted_with_tenant_uncounted(
                 &seg,
                 ctx.tenant_hash,
                 &ctx.query,
                 &ctx.columns,
-                reads.handle(),
+                &reads,
             )
-            .await;
-        reads.settle();
-        let mut scan = opened.map_err(SqlError::from)?;
+            .await
+            .map_err(SqlError::from)?;
         ctx.budget.check()?;
         if let Some(s) = scan.as_mut() {
             ctx.attach_decoded_cache(s, &seg);
@@ -491,7 +440,7 @@ fn open_segment_fast(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
     by_column_chunk: bool,
-    reads: Arc<UnitReads>,
+    reads: QueryAccounting,
 ) -> OpenFuture {
     if by_column_chunk {
         open_segment_ranged(ctx, seg, reads)
@@ -539,9 +488,6 @@ struct Prefetch {
     /// When the open was issued: the start of this segment's `open_elapsed`.
     issued: Instant,
     open: PrefetchOpen,
-    /// The handle the open charges, declared after it so a dropped prefetch
-    /// settles once its open, and any scan it resolved to, is gone.
-    reads: Arc<UnitReads>,
 }
 
 enum PrefetchOpen {
@@ -1181,32 +1127,21 @@ impl ColumnarBlockJob {
 /// holds, goes with it, so a job waiting for a permit keeps that block
 /// charged until its decode frees it, and a job that never hands the scan
 /// back drops the charge with the scan.
-///
-/// `reads` is the unit's handle, which the scan adds its decode figures to
-/// when it is dropped. The job holds it in one value with the scan, scan
-/// first, so a job abandoned by a dropped stream settles those figures once
-/// its scan is gone, whether or not it ran.
 fn columnar_block_on_gate(
     gate: Arc<ReadGate>,
     size: JobSize,
-    scan: Box<LogSegmentScan>,
+    mut scan: Box<LogSegmentScan>,
     job: ColumnarBlockJob,
     resident: MemoryReservation,
-    reads: Option<Arc<UnitReads>>,
 ) -> ColumnarJobFuture {
-    let held = (scan, reads);
     Box::pin(async move {
         gate.run(ReadSite::LogBlock, size, move || {
-            // Taken whole, so the closure owns one value and not its fields.
-            let mut held = held;
             #[cfg(test)]
             assert!(!job.panic_for_test, "injected columnar block job panic");
-            let step = job.run(&mut held.0, &resident);
-            let (scan, reads) = held;
-            ((scan, resident, step), reads)
+            let step = job.run(&mut scan, &resident);
+            (scan, resident, step)
         })
         .await
-        .map(|(ran, _reads)| ran)
     })
 }
 
@@ -1232,20 +1167,14 @@ fn take_columnar_job_panic(key: &str) -> bool {
 
 /// The row path's next block on the read gate, the scan returned with it.
 /// `erasure` is the pending set [`build_row_batch`] applies to its rows.
-///
-/// `reads` is the unit's handle, held in one value with the scan, scan
-/// first, as [`columnar_block_on_gate`] holds it.
 fn row_block_on_gate(
-    scan: Box<LogSegmentScan>,
+    mut scan: Box<LogSegmentScan>,
     erasure: Arc<Vec<ErasurePredicate>>,
-    reads: Option<Arc<UnitReads>>,
 ) -> RowJobFuture {
-    let held = (scan, reads);
     Box::pin(async move {
-        let mut held = held;
-        let block = held.0.next_block_index();
-        let next = row_block(held.0.next_row_block_on_gate(&erasure).await);
-        (held.0, block, next)
+        let block = scan.next_block_index();
+        let next = row_block(scan.next_row_block_on_gate(&erasure).await);
+        (scan, block, next)
     })
 }
 
@@ -1468,18 +1397,16 @@ impl LogScanStream {
                     break;
                 };
                 let ordinal = next.ordinal;
-                let reads = self.new_unit_reads(UnitKind::Other);
                 let open = open_segment_fast(
                     Arc::clone(&self.ctx),
                     next.seg.clone(),
                     true,
-                    Arc::clone(&reads),
+                    self.unit_handle(UnitKind::Other),
                 );
                 slot.prefetched.push_back(Prefetch {
                     owned: next,
                     issued: Instant::now(),
                     open: PrefetchOpen::InFlight(open),
-                    reads,
                 });
                 ordinal
             };
@@ -1655,12 +1582,11 @@ impl LogScanStream {
         self.state = match reopen {
             Reopen::Fast => {
                 self.open_started.get_or_insert_with(Instant::now);
-                let reads = self.unit_reads();
                 LogScanState::Opening(open_segment_fast(
                     Arc::clone(&self.ctx),
                     seg,
                     self.current_by_chunk,
-                    reads,
+                    self.unit_handle(self.unit_kind()),
                 ))
             }
             Reopen::Rows { skip } => {
@@ -1703,7 +1629,7 @@ impl LogScanStream {
     /// list, footer and directories, with the carried whole object `take()`n,
     /// so it is consumed at most once by construction.
     fn row_reopen(&mut self, seg: SegmentRef) -> OpenFuture {
-        let reads = self.unit_reads();
+        let reads = self.unit_handle(self.unit_kind());
         if self.fast_whole_segment {
             let by_chunk = self.ctx.open_by_column_chunk(&seg);
             open_segment_fast(Arc::clone(&self.ctx), seg, by_chunk, reads)
@@ -1724,8 +1650,10 @@ impl LogScanStream {
     }
 
     /// The kind the current unit's reads are reported under: read once the
-    /// unit's [`Self::current_unplanned`] is set. The planned arm is the
-    /// condition [`BlockMetrics::threshold_units_fetched`] counts a unit on.
+    /// unit's [`Self::current_unplanned`] is set, and the same for every
+    /// open of the unit, since nothing it reads changes while the unit is
+    /// current. The planned arm is the condition
+    /// [`BlockMetrics::threshold_units_fetched`] counts a unit on.
     fn unit_kind(&self) -> UnitKind {
         if self.fast_whole_segment {
             UnitKind::Other
@@ -1738,25 +1666,12 @@ impl LogScanStream {
         }
     }
 
-    /// A handle of its own for a unit of `kind`, settled into this
-    /// statement's scan entry and this partition's split counters.
-    fn new_unit_reads(&self, kind: UnitKind) -> Arc<UnitReads> {
-        UnitReads::new(
-            self.ctx.phase_accounting.scan(),
-            self.blocks.unit_split(kind),
-        )
-    }
-
-    /// The current unit's handle, for an open of it. A unit taken from the
-    /// queue or from a prefetch has one already; one is made otherwise, so
-    /// no open charges the scan entry directly.
-    fn unit_reads(&mut self) -> Arc<UnitReads> {
-        if let Some(reads) = &self.current_reads {
-            return Arc::clone(reads);
-        }
-        let reads = self.new_unit_reads(self.unit_kind());
-        self.current_reads = Some(Arc::clone(&reads));
-        reads
+    /// The handle an open of a unit of `kind` is called with
+    /// ([`UnitTallies::handle`]): the scan entry's own, or a child of it
+    /// that charges it in the same call.
+    fn unit_handle(&self, kind: UnitKind) -> QueryAccounting {
+        self.unit_tallies
+            .handle(kind, self.ctx.phase_accounting.scan())
     }
 
     /// Whether the shared plan pass already recorded the open of the segment
@@ -2076,7 +1991,7 @@ impl LogScanStream {
                 ));
             };
             self.state = LogScanState::DecodingRows {
-                job: row_block_on_gate(scan, Arc::clone(&self.erasure), self.current_reads.clone()),
+                job: row_block_on_gate(scan, Arc::clone(&self.erasure)),
                 resume,
                 started: Instant::now(),
             };
@@ -2104,9 +2019,6 @@ impl LogScanStream {
         // The segment's scan, and with it the open's fetch reservations, is
         // dropped before the turn is given back.
         self.state = LogScanState::NextSegment;
-        // After the scan, whose drop adds its decode figures to the unit's
-        // handle: this settles them into the scan entry.
-        self.current_reads = None;
         if self.fast_whole_segment {
             self.prefetch_pool.release_open(self.partition);
         }
@@ -2146,7 +2058,6 @@ impl LogScanStream {
             | LogScanState::DecodingRows { .. }
             | LogScanState::Done => {}
         }
-        self.current_reads = None;
         self.current_dirs = None;
         self.work.clear();
         self.queue = None;
@@ -2160,7 +2071,6 @@ impl LogScanStream {
     /// Abandon the stream on error, releasing everything the scan still holds.
     fn fail(&mut self, e: DataFusionError) -> Poll<Option<DFResult<RecordBatch>>> {
         self.state = LogScanState::Done;
-        self.current_reads = None;
         self.current_dirs = None;
         self.work.clear();
         self.queue = None;
@@ -2229,7 +2139,6 @@ impl Drop for LogScanStream {
     fn drop(&mut self) {
         // The open's fetch reservations go before the fan-out turn does.
         self.state = LogScanState::Done;
-        self.current_reads = None;
         self.current_dirs = None;
         self.prefetch_pool.clear(self.partition);
         self.prefetch_pool.unregister(self.partition);
@@ -2380,10 +2289,8 @@ impl LogScanStream {
                             },
                         issued,
                         open,
-                        reads,
                     }) = prefetch
                     {
-                        this.current_reads = Some(reads);
                         this.unit_rows = rows;
                         this.unit_rows_base = this.blocks.rows_consumed.value();
                         this.threshold_unit_undecoded = false;
@@ -2513,8 +2420,7 @@ impl LogScanStream {
                             this.blocks.segments_opened.add(1);
                             this.open_started = Some(Instant::now());
                             this.mark_segment("seg_open_start_offset");
-                            let reads = this.new_unit_reads(this.unit_kind());
-                            this.current_reads = Some(Arc::clone(&reads));
+                            let reads = this.unit_handle(this.unit_kind());
                             // Whole-segment fast path reads the object in one GET
                             // (#693 part 3), or by column chunk when the projection
                             // is narrow enough to pay for the extra round trips
@@ -2753,12 +2659,7 @@ impl LogScanStream {
                                     let resident = this.resident.take();
                                     this.state = LogScanState::DecodingColumnar {
                                         job: columnar_block_on_gate(
-                                            gate,
-                                            size,
-                                            scan,
-                                            job,
-                                            resident,
-                                            this.current_reads.clone(),
+                                            gate, size, scan, job, resident,
                                         ),
                                         started: Instant::now(),
                                     };
@@ -3038,107 +2939,114 @@ impl RecordBatchStream for LogScanStream {
 }
 
 #[cfg(test)]
-mod unit_reads_tests {
-    //! ADR-5173 decision 6: a unit's handle is settled into the scan entry
-    //! in steps, and the steps add up to the handle, once.
+mod unit_tallies_tests {
+    //! ADR-5173 decision 6: an open charges the scan entry as it reads,
+    //! whatever its unit's kind, and the split figures are read from the
+    //! two kinds' own tallies.
 
     use super::*;
+    use ravel_types::accounting::AccessIntent;
 
-    /// Calls every recorder of the handle with a figure of its own, scaled
-    /// by `scale` so two rounds differ.
-    fn record_everything(handle: &QueryAccounting, scale: u64) {
-        for (i, op) in AccountedOp::ALL.into_iter().enumerate() {
-            for _ in 0..(i as u64 + 1) * scale {
-                handle.record_s3_request(op);
-            }
-            handle.add_s3_bytes(op, (i as u64 + 2) * 100 * scale);
-        }
-        handle.add_s3_get_extra_requests(3 * scale);
-        for _ in 0..5 * scale {
-            handle.record_cache_hit();
-        }
-        for _ in 0..7 * scale {
-            handle.record_cache_miss();
-        }
-        handle.add_cache_bytes(11 * scale);
-        handle.add_late_served_bytes(13 * scale);
-        for _ in 0..17 * scale {
-            handle.record_commit_record_cache_hit();
-        }
-        handle.add_decompressed_bytes(19 * scale);
-        handle.add_segments_opened(23 * scale);
-        handle.add_segments_pruned(29 * scale);
-        handle.add_series_matched(31 * scale);
-        handle.add_bytes_reused(37 * scale);
-        handle.add_page_bytes_fetched(41 * scale);
-        handle.add_page_bytes_decoded(43 * scale);
-        handle.add_logs_whole_object_opens(47 * scale);
-        handle.add_logs_ranged_opens(53 * scale);
-        handle.add_data_objects_touched(59 * scale);
-        handle.observe_intermediate_bytes(61 * scale);
+    /// One GET of `bytes` wire bytes, with the figures beside it that an
+    /// open's fetch and its scan's decode also charge.
+    fn read(handle: &QueryAccounting, bytes: u64) {
+        handle.record_s3_request(AccountedOp::Get);
+        handle.add_s3_bytes(AccountedOp::Get, bytes);
+        handle.add_s3_get_extra_requests(2);
+        handle.record_cache_miss();
+        handle.add_decompressed_bytes(3 * bytes);
+        handle.add_page_bytes_fetched(5 * bytes);
+        handle.add_page_bytes_decoded(4 * bytes);
+        handle.observe_intermediate_bytes(7 * bytes);
     }
 
-    /// Settled after its open and again when it is dropped, a unit's handle
-    /// leaves the scan entry holding exactly what a handle charged directly
-    /// would hold, whatever the entry held before, and its kind's two
-    /// counters holding the unit's GET bytes and GET calls once.
+    /// The four split figures as `metrics()` publishes them, in the order
+    /// threshold-unit bytes and GETs, unplanned bytes and GETs, with the
+    /// partitions they are labelled with.
+    fn published(tallies: &UnitTallies) -> ([usize; 4], Vec<Option<usize>>) {
+        let mut set = MetricsSet::new();
+        tallies.publish(&mut set);
+        let partitions = set.iter().map(|m| m.partition()).collect();
+        let sum = |name: &str| set.sum_by_name(name).map_or(0, |v| v.as_usize());
+        (
+            [
+                sum(METRIC_THRESHOLD_UNIT_WIRE_BYTES),
+                sum(METRIC_THRESHOLD_UNIT_GET_REQUESTS),
+                sum(METRIC_UNPLANNED_WIRE_BYTES),
+                sum(METRIC_UNPLANNED_GET_REQUESTS),
+            ],
+            partitions,
+        )
+    }
+
+    /// With every open's handle still held, as during an open in flight, the
+    /// scan entry holds each read the moment it is charged, exactly as a
+    /// handle charged directly does, and the published figures hold the two
+    /// kinds' GETs and nothing of an open of neither kind.
     ///
-    /// Fails against a settle that merges the whole handle each time (the
-    /// idle settle doubles the open's figures) and against a drop that does
-    /// not settle (the scan entry never gains the last round).
+    /// Fails against a tally that is a handle of its own added to the scan
+    /// entry later: the first comparison with `direct` finds the scan entry
+    /// without the read.
     #[test]
-    fn a_unit_settled_in_steps_adds_its_handle_to_the_scan_entry_once() {
+    fn a_read_of_any_kind_is_on_the_scan_entry_at_once_and_in_its_own_tally() {
         let scan = QueryAccounting::new();
         let direct = QueryAccounting::new();
-        // What the entry holds from an earlier unit.
-        record_everything(&scan, 1);
-        record_everything(&direct, 1);
+        // What the entry holds from an earlier read.
+        read(&scan, 1_000);
+        read(&direct, 1_000);
+        let tallies = UnitTallies::new(&scan, 3);
+        assert_eq!(published(&tallies).0, [0, 0, 0, 0]);
 
-        let (bytes, gets) = (Count::new(), Count::new());
-        let reads = UnitReads::new(&scan, Some((bytes.clone(), gets.clone())));
-        // The open's reads.
-        record_everything(reads.handle(), 2);
-        record_everything(&direct, 2);
-        reads.settle();
-        assert_eq!(scan.snapshot(), direct.snapshot(), "after the open");
-        // A settle with nothing gained adds nothing.
-        reads.settle();
-        assert_eq!(scan.snapshot(), direct.snapshot(), "an idle settle");
-        // What the unit's scan adds when it is dropped.
-        record_everything(reads.handle(), 3);
-        record_everything(&direct, 3);
-        assert_ne!(scan.snapshot(), direct.snapshot(), "not yet settled");
-        drop(reads);
-        assert_eq!(scan.snapshot(), direct.snapshot(), "after the unit");
-
-        // GET is the first op: 1 call and 200 bytes per unit of scale, over
-        // the unit's two rounds of 2 and 3.
-        assert_eq!(AccountedOp::ALL[0], AccountedOp::Get);
-        assert_eq!((gets.value(), bytes.value()), (5, 1_000));
-    }
-
-    /// A unit of a kind no figure counts settles into the scan entry alike.
-    #[test]
-    fn a_unit_with_no_split_figure_still_settles_into_the_scan_entry() {
-        let scan = QueryAccounting::new();
-        let direct = QueryAccounting::new();
-        let reads = UnitReads::new(&scan, None);
-        record_everything(reads.handle(), 1);
-        record_everything(&direct, 1);
-        drop(reads);
-        assert_eq!(scan.snapshot(), direct.snapshot());
-    }
-
-    /// A unit's handle reads under the statement's access intent.
-    #[test]
-    fn a_unit_handle_carries_the_scan_entrys_access_intent() {
-        let scan = QueryAccounting::new();
-        scan.set_access_intent(ravel_types::accounting::AccessIntent::BulkScan);
-        let reads = UnitReads::new(&scan, None);
+        let unit = tallies.handle(UnitKind::ThresholdUnit, &scan);
+        let unplanned = tallies.handle(UnitKind::Unplanned, &scan);
+        let other = tallies.handle(UnitKind::Other, &scan);
+        for (handle, bytes) in [
+            (&unit, 100),
+            (&unplanned, 30),
+            (&other, 7),
+            (&unit, 50),
+            (&unplanned, 4),
+        ] {
+            read(handle, bytes);
+            read(&direct, bytes);
+            assert_eq!(
+                scan.snapshot(),
+                direct.snapshot(),
+                "after a read of {bytes}"
+            );
+        }
         assert_eq!(
-            reads.handle().access_intent(),
-            ravel_types::accounting::AccessIntent::BulkScan
+            published(&tallies),
+            ([150, 2, 34, 2], vec![Some(3); 4]),
+            "with every handle still held"
         );
+
+        // A second open of a unit of the same kind adds to the same tally,
+        // and dropping the handles changes nothing.
+        read(&tallies.handle(UnitKind::ThresholdUnit, &scan), 1);
+        read(&direct, 1);
+        drop((unit, unplanned, other));
+        assert_eq!(scan.snapshot(), direct.snapshot());
+        assert_eq!(published(&tallies).0, [151, 3, 34, 2]);
+    }
+
+    /// An open of any kind reads under the statement's access intent.
+    #[test]
+    fn a_handle_of_any_kind_carries_the_scan_entrys_access_intent() {
+        let scan = QueryAccounting::new();
+        scan.set_access_intent(AccessIntent::BulkScan);
+        let tallies = UnitTallies::new(&scan, 0);
+        for kind in [
+            UnitKind::ThresholdUnit,
+            UnitKind::Unplanned,
+            UnitKind::Other,
+        ] {
+            assert_eq!(
+                tallies.handle(kind, &scan).access_intent(),
+                AccessIntent::BulkScan,
+                "{kind:?}"
+            );
+        }
     }
 }
 

@@ -394,7 +394,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
+    Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet, Time,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{
@@ -431,7 +431,7 @@ use ravel_query::{
     log_key_set,
 };
 use ravel_types::TenantHash;
-use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
+use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::declared_stats::{DeclaredStatType, DeclaredStatValue};
 use ravel_types::logstream::AttrValue;
 use tokio::sync::OnceCell;
@@ -493,8 +493,9 @@ pub const METRIC_ROWS_CONSUMED: &str = "rows_consumed";
 
 /// The `LogsScanExec` counters behind the scan entry's byte split (ADR-5173
 /// decision 6), which the executor sums into
-/// [`crate::executor::ScanWireSplit`]. [`BlockMetrics`] says what each
-/// counts.
+/// [`crate::executor::ScanWireSplit`]. [`scan::UnitTallies`] says what each
+/// counts. They are not registered counters: `LogsScanExec::metrics` reads
+/// them from the tallies each time it is called.
 pub(crate) const METRIC_THRESHOLD_UNIT_WIRE_BYTES: &str = "threshold_unit_wire_bytes";
 pub(crate) const METRIC_THRESHOLD_UNIT_GET_REQUESTS: &str = "threshold_unit_get_requests";
 pub(crate) const METRIC_UNPLANNED_WIRE_BYTES: &str = "unplanned_wire_bytes";
@@ -1640,6 +1641,10 @@ pub struct LogsScanExec {
     phase_accounting: PhaseAccounting,
     /// Block-level pruning counters, reported through `EXPLAIN ANALYZE`.
     metrics: ExecutionPlanMetricsSet,
+    /// The [`scan::UnitTallies`] of every partition executed so far, which
+    /// [`ExecutionPlan::metrics`] publishes beside [`Self::metrics`]. Shared
+    /// wherever that set is.
+    unit_tallies: Arc<std::sync::Mutex<Vec<scan::UnitTallies>>>,
     /// The one monotonic origin every partition's timeline offsets
     /// (`seg_*_offset`, `first_batch_elapsed`, `stream_elapsed`) are measured
     /// from, so events from different partitions can be ordered against each
@@ -1986,21 +1991,6 @@ struct BlockMetrics {
     /// ([`PlanCounts::unplanned`], ADR-2677 decision 2): one whole-object GET
     /// each, pruned in the scan.
     unplanned_segments: Count,
-    /// The scan-phase GETs this partition's opens of the units counted in
-    /// [`Self::threshold_units_fetched`] issued (ADR-5173 decision 6), a
-    /// unit's row-path reopen included: wire bytes as transferred, the bytes
-    /// a coalesced range bridged included and cache-served bytes excluded,
-    /// and store GET calls, each counted as the scan entry's
-    /// `s3GetWireBytes` and `s3GetRequests` count it. Both are inside those
-    /// two figures.
-    threshold_unit_wire_bytes: Count,
-    threshold_unit_get_requests: Count,
-    /// The same two figures for this partition's opens of the units counted
-    /// in [`Self::unplanned_segments`]. This scan's GET bytes in neither
-    /// pair are those of its other opens: a fast-path segment, and a planned
-    /// unit of a scan with no confirmed TopK.
-    unplanned_wire_bytes: Count,
-    unplanned_get_requests: Count,
     /// The fast path's ranged-open prefetch depth this partition ran with
     /// (`1` is no prefetch), added once at execute, so the plan-wide sum is
     /// the partitions' depths summed.
@@ -2008,22 +1998,6 @@ struct BlockMetrics {
 }
 
 impl BlockMetrics {
-    /// The wire-byte and GET counters a unit of `kind` settles its reads
-    /// into, in that order; `None` for a kind no split figure counts.
-    fn unit_split(&self, kind: UnitKind) -> Option<(Count, Count)> {
-        match kind {
-            UnitKind::ThresholdUnit => Some((
-                self.threshold_unit_wire_bytes.clone(),
-                self.threshold_unit_get_requests.clone(),
-            )),
-            UnitKind::Unplanned => Some((
-                self.unplanned_wire_bytes.clone(),
-                self.unplanned_get_requests.clone(),
-            )),
-            UnitKind::Other => None,
-        }
-    }
-
     /// Add the router's figures to [`Self::key_index_figures`], in
     /// [`crate::spans_scan::METRIC_KEY_INDEX_FIGURES`] order. A keyed scan
     /// that did not route publishes zeros.
@@ -2094,14 +2068,6 @@ impl BlockMetrics {
                 .counter("threshold_units_decoded", partition),
             unplanned_segments: MetricBuilder::new(metrics)
                 .counter("segments_unplanned", partition),
-            threshold_unit_wire_bytes: MetricBuilder::new(metrics)
-                .counter(METRIC_THRESHOLD_UNIT_WIRE_BYTES, partition),
-            threshold_unit_get_requests: MetricBuilder::new(metrics)
-                .counter(METRIC_THRESHOLD_UNIT_GET_REQUESTS, partition),
-            unplanned_wire_bytes: MetricBuilder::new(metrics)
-                .counter(METRIC_UNPLANNED_WIRE_BYTES, partition),
-            unplanned_get_requests: MetricBuilder::new(metrics)
-                .counter(METRIC_UNPLANNED_GET_REQUESTS, partition),
             total: MetricBuilder::new(metrics).counter("blocks_total", partition),
             scanned: MetricBuilder::new(metrics).counter("blocks_scanned", partition),
             pruned_by_postings: MetricBuilder::new(metrics)
@@ -2684,6 +2650,7 @@ impl LogsScanExec {
             properties: Arc::clone(&self.properties),
             phase_accounting: self.phase_accounting.clone(),
             metrics: self.metrics.clone(),
+            unit_tallies: Arc::clone(&self.unit_tallies),
             created_at: self.created_at,
             scan_executions: self.scan_executions.clone(),
             reversed: Arc::clone(&self.reversed),
@@ -2871,6 +2838,7 @@ impl LogsScanExec {
             budget: ScanBudget::unlimited(&phase_accounting),
             phase_accounting,
             metrics: ExecutionPlanMetricsSet::new(),
+            unit_tallies: Arc::default(),
             created_at: Instant::now(),
             scan_executions: None,
             reversed: Arc::new(std::sync::OnceLock::new()),
@@ -3756,8 +3724,20 @@ impl ExecutionPlan for LogsScanExec {
         Ok(self)
     }
 
+    /// The registered counters, and the four split figures of ADR-5173
+    /// decision 6 read from each executed partition's
+    /// [`scan::UnitTallies`] as they stand at this call.
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        let mut set = self.metrics.clone_inner();
+        for tallies in self
+            .unit_tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            tallies.publish(&mut set);
+        }
+        Some(set)
     }
 
     /// The row count DataFusion's `LimitPushdown` optimizer rule has pushed
@@ -3996,6 +3976,11 @@ impl ExecutionPlan for LogsScanExec {
         // 2), falls to the plan-then-stripe path below, byte for byte, and
         // records which conjunct sent it there.
         let blocks = BlockMetrics::new(&self.metrics, partition, self.has_key_equals());
+        let unit_tallies = scan::UnitTallies::new(self.phase_accounting.scan(), partition);
+        self.unit_tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(unit_tallies.clone());
         let (work, round, alternation, fast_whole_segment, state) =
             match self.whole_segment_fast_path(&ctx.query) {
                 Ok(relevant) => {
@@ -4157,7 +4142,7 @@ impl ExecutionPlan for LogsScanExec {
             unit_rows: 0,
             unit_rows_base: 0,
             threshold_unit_undecoded: false,
-            current_reads: None,
+            unit_tallies,
             count_current_open: false,
             plan_counts: None,
             state,
@@ -4409,11 +4394,9 @@ struct LogScanStream {
     /// decoded yet: the first decode counts it in
     /// [`BlockMetrics::threshold_units_decoded`] and clears this.
     threshold_unit_undecoded: bool,
-    /// The accounting handle of [`Self::current_seg`]'s unit, which every
-    /// open of it charges (ADR-5173 decision 6). Dropped when the unit ends,
-    /// after the state that held its scan, which settles it into the scan
-    /// entry. `None` between units.
-    current_reads: Option<Arc<scan::UnitReads>>,
+    /// This partition's tallies of what its unit opens read, by kind
+    /// (ADR-5173 decision 6): the handles its opens are called with.
+    unit_tallies: scan::UnitTallies,
     /// The current segment's open still owes this query its one
     /// `segments_opened` record ([`PartitionCtx::record_segment_opened`]):
     /// set when the segment is taken unless the plan pass already recorded
