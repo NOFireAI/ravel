@@ -741,7 +741,109 @@ how.
 
   A statement missing any key the rule reads fails it.
 
-PENDING: stage-b
+### Stage B: a queue of blocks and a block-exact read (deferred, not decided here)
+
+This is the first draft's design, kept as the next stage with the
+review's findings folded in. **Nothing in this section is decided, and no
+task below builds any of it.** It is decided, or dropped, by a later ADR
+after two measurements: stage A's re-measure (T6) and the cost of a small
+ranged GET on the box (open question 1).
+
+**What it would add over stage A.**
+
+- A unit of one block: the projected pages of that block and the
+  dictionary pages of the chunks they sit in (`projected_page_ranges`,
+  page_dir.rs:717-753).
+- One shared queue with an entry per surviving block, sorted by the
+  value the test reads, which may close when the bound excludes its
+  head.
+- A read that does not bridge a block's pages across the rest of its row
+  group. Today's read of a one-block unit is already one fenced run
+  inside the block's row group (Context), so "one block, policy gap,
+  fenced" needs no new mode; a block-exact mode (a 64 KiB gap, no size
+  crossover, coverage taken over that gap's runs) is needed only to drop
+  the bytes between a block's pages.
+- A plan bound lowered to 512 KiB, so objects at or under 18,900,000
+  bytes get block entries too.
+
+**What the review requires of it before it can be decided.** These are
+conditions on a later ADR, recorded here so the work is not lost.
+
+1. *Every kind of queue entry is defined, with its pair, and a close
+   never passes an entry that has none.* A block entry reads its level-0
+   `min_ts` and `max_ts`. A block with an absent or inverted entry, an
+   unplanned object, and a KEY_IDX-probed object each need a stated pair
+   or a stated "none", exactly as decision 1's table does for units. An
+   entry with no pair, or an inverted one, sorts ahead of every entry
+   that has one in both directions and is never excluded; the sort key
+   of every other entry is the one value the test reads for it
+   (today's unplanned key is the raw catalog bound, plan.rs:1550-1562,
+   which is not that value when the span is inverted). Only then is "the
+   bound excludes the head, so it excludes everything behind it" true.
+   Order carries correctness in stage B, where it carries none in
+   stage A, and the text must say so in one place.
+2. *The unit a take reads follows what the take holds, with no latch.* A
+   rule that widens after a fixed number of single-block takes and then
+   stays widened would misfire on Q68, Q69, Q72 and Q73: their
+   `FilterExec` releases rows a batch at a time
+   (logs_pushdown.rs:474-517), a single 8,192-row block seldom fills a
+   batch, so the count runs out before the bound forms and the scan
+   reads row groups from then on. A single block is read as a single
+   block whenever it is taken.
+3. *A unit of several blocks under an existing bound is specified and
+   tested*: it removes entries that are not at the head, and a block
+   taken twice would put a duplicate row in the top `k`. The acceptance
+   fixture must tell the unit rules apart, which the eight-segment,
+   six-block fixture of
+   crates/ravel-sql/tests/logs_topk_threshold_skip.rs:14-28 cannot. The
+   property test must model the multi-block take.
+4. *The read of a block of a small object is stated.* With the size
+   crossover in place every unit of an object at or under 18,900,000
+   bytes reads the object whole, uncached under `--cache-admit tail`
+   (log_fetcher.rs:8583-8611). The first draft's "3.3% more bytes" was
+   false for the 107 objects it newly planned.
+5. *Every figure uses the real column count.* A scan reads `ts` and
+   `stream_ref` always (columns.rs:186-190), so the eight statements read
+   4 stored columns and Q69 reads 5, not 3 and 4. A block is at most 3
+   extents per column: 12 ranges, 15 for Q69. Predicted typical: one per
+   column, 4 and 5. The bridged-byte budget of a block-exact unit is
+   `(3 x c - 1) x 65,536` bytes.
+6. *Each statement's band is derived from its own baseline*, as the
+   stage A bands below are.
+7. *Its changes to other ADRs are listed in full*: ADR-5009 decision 1
+   and the first item of its 2026-12-13 text
+   (docs/adrs/5009-has-word-reads-what-it-needs.md:80-83, 204-206), which
+   limit the tail plan to objects above the whole-object bound; ADR-2414
+   A1 to A3; ADR-0904 decision 3 and ADR-0996 decision 2, because a
+   block-exact read is not priced by the request cost; ADR-5087
+   decision 1 for the newly planned tails.
+
+**Its request cost, restated with the real column count.** The first
+draft's bands summed to at most 2,004 blocks over the eight statements.
+At 4 ranges and one spare per block (6 for Q69's 5 columns, 295 blocks)
+the scan phases are at most 1,709 x 5 + 295 x 6 = 10,315 GETs, and with
+the draft's resolve and plan figures (4,152 together) at most 14,467 HTTP
+GETs against 7,986 today. At S3's list price of 0.0004 USD per 1,000
+GETs that is 0.0058 USD per pass of the eight against 0.0032 USD today,
+for scan bytes predicted to fall from stage A's level to about 0.26 GB.
+
+**Which stage A figures would justify it.**
+
+- *For.* On the hot try, which the kit judges, `thresholdUnitWireBytes`
+  is the larger part of the statement's wire bytes on at least four of
+  the eight statements, and open question 1 finds that the extra small
+  GETs of a block cost less wall than the bytes they remove. By the
+  Context fit a whole row group is 2.3 ms of wall, so a block's three or
+  four extra ranges must together cost less than that at the box's
+  concurrency.
+- *Against, and pointing elsewhere.* `unplannedWireBytes` is the larger
+  part: then the next step is the plan bound and the read of a small
+  object, which is item 4 above and needs no block queue. Or the plan
+  entry is the larger part: then no unit of any size helps.
+- *Against.* `thresholdUnitsFetched` sits near the units that hold a
+  needed block and the statements' walls are within the fit's 0.25 s
+  intercept plus their plan time: the bytes left to remove are not worth
+  a request count that rises several times over.
 
 ## Rejected alternatives
 
