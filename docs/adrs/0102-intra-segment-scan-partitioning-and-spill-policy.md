@@ -1136,16 +1136,19 @@ publishes carries the pair of `ts` values its exclusion test reads
 and greatest stored maximum of the blocks the unit owns, and none when one
 of them has no bound or an inverted one; for an unplanned segment, its
 catalog span. A partition that takes a unit reads the TopK's current bound
-and does not open a unit whose pair the bound excludes. The units, their
-order, take-next ownership, the declared partition count, the release of
-carried state by its last owner and the exactly-one-owner property are
-unchanged. The order decides how soon the bound tightens and nothing else.
+and does not open a unit whose pair the bound excludes, so the scan phase
+issues no GET for it. A read the plan phase made of the unit's object, the
+whole object included, happened before the take and is not saved. The
+units, their order, take-next ownership, the declared partition count, the
+release of carried state by its last owner and the exactly-one-owner
+property are unchanged. The order decides how soon the bound tightens and
+nothing else.
 
 `crates/ravel-sql/src/logs_scan/plan.rs` pins the pair and the test on it:
 `a_unit_with_an_unbounded_block_is_never_excluded` and
 `every_unit_is_fetched_once_or_excluded_once` (a proptest).
 `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs` pins, against a store
-that records every GET with its range, that an excluded unit is not
-fetched (`a_unit_the_bound_excludes_is_never_fetched`) and that the rows
-equal an unskipped scan's at 1, 2 and 8 partitions
+that records every GET with its range, that the scan issues no GET for an
+excluded unit (`a_unit_the_bound_excludes_is_never_fetched`) and that the
+rows equal an unskipped scan's at 1, 2 and 8 partitions
 (`threshold_fetch_returns_the_oracle_rows`).

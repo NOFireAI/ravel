@@ -5089,9 +5089,13 @@ and block-level reported independently:
   the threshold excludes the run's own `ts` pair counts once, so one segment
   can count several times.
 - `blocksSkippedBeforeFetch`: the blocks owned by the planned units counted
-  in `segmentsSkippedByThreshold`. No GET was issued for them. An unplanned
-  segment that was not opened adds nothing here, because the scan never
-  read its block count.
+  in `segmentsSkippedByThreshold`. The scan phase issued no GET for them.
+  The plan phase had already run: where it read a segment whole (the scan's
+  `plan_full_reads`), the bytes of these blocks were read at plan time,
+  before any unit was taken. The count is of blocks the scan phase did not
+  fetch, not of bytes that were never read. An unplanned segment that was
+  not opened adds nothing here, because the scan never read its block
+  count.
 - `thresholdUnitsFetched`: planned units a logs scan opened under a
   confirmed `ts` TopK.
 - `thresholdUnitsDecoded`: of those, the units that decoded at least one
@@ -7923,7 +7927,9 @@ current expression and uses it twice:
   is a whole segment (an unplanned segment, a fast-path segment, or a
   planned segment without a read cache) is the segment's catalog span. A
   unit that is not opened is dropped, not handed back to the queue, and its
-  rows count as consumed once. The take issues no GET for it.
+  rows count as consumed once. The take issues no GET for it. It undoes no
+  read of the plan phase, which ran before the first take: the segment's
+  tail sections, or the whole segment where the plan read that.
 - Before decoding each block, the scan skips every block at the cursor
   whose skip-index minimum `ts` is strictly above a ceiling `t`, or whose
   skip-index maximum is strictly below a floor `t`. No column of a skipped
