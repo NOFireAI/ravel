@@ -56,25 +56,13 @@
 //! rows two ways, so for layout plain they must agree: a gap above
 //! `--max-mix-gap` of `reference_ns_per_row` is a MISS. For layout dict the
 //! figure is printed and must be present, finite and positive, and the gap is
-//! not judged (dict is capped at NO-VERDICT, below).
+//! not judged (dict is capped at NO-VERDICT).
 //!
-//! `predicate_share` is `(scan - decode) / scan`: the share of the scan that
-//! the whole word predicate adds (the selection vector, the matcher's ASCII
-//! pass and lowercasing, tokenizing, the match step, and the bloom section
-//! read and probe). It is an upper bound on the tokenizer's share and says
-//! nothing about what a pre-check would remove. Its bias: the decode loop
-//! checks `stream_ref` and `ts` for every row and the scan loop only for
-//! surviving rows, so scan minus decode slightly understates the predicate.
-//!
-//! `estimated_saving_share` is
-//! `(a * (reference_absent - precheck) - (1 - a) * precheck) / scan`, with
-//! `a` the absent rows over rows as built and every term in ns per row: an
-//! absent row skips the matcher and pays the pre-check, every other row pays
-//! the pre-check and still matches. For layout dict it is withheld: the line
-//! prints `estimated_saving_share=skipped` and no number, because the
-//! per-row reference terms do not describe a scan that matches once per
-//! dictionary entry (the formula gave 10.6 there, a share above 1). The
-//! each-figure-once check accepts `skipped` for that key on a dict line only.
+//! `predicate_share`, its bias and `estimated_saving_share` are defined on
+//! `predicate_share` and `estimated_saving_share` in the library module. For
+//! layout dict the saving is withheld: the line prints
+//! `estimated_saving_share=skipped` and no number, and the each-figure-once
+//! check accepts `skipped` for that key on a dict line only.
 //!
 //! Flags (`--flag value`):
 //!
@@ -111,40 +99,19 @@
 //!
 //! A bad flag exits 2 before anything is built, with a message naming the
 //! flag: `--absent-share` or `--hit-share` not finite or outside 0 to 1, the
-//! two summing past 1, `--rows` 0, `--body-bytes` below 8, a `--word` that
-//! does not start and end with an ASCII letter or digit or leaves fewer than 8
-//! filler words, `--min-share`, `--max-share`, `--min-saving` or
-//! `--max-mix-gap` not finite or outside 0 to 1, `--min-share` above
-//! `--max-share`, `--max-spread` not finite or below 1, `--reps` below 3.
+//! two summing past 1, either of them leaving the absent, byte-only or hit
+//! class with no rows (for `--sweep`, checked for all nine cases), `--rows` 0,
+//! `--body-bytes` below 8, a `--word` that does not start and end with an
+//! ASCII letter or digit or leaves fewer than 8 filler words, `--min-share`,
+//! `--max-share`, `--min-saving` or `--max-mix-gap` not finite or outside 0
+//! to 1, `--min-share` above `--max-share`, `--max-spread` not finite or
+//! below 1, `--reps` below 3.
 //!
-//! PASS needs all of: counts exact, every figure present once and finite,
-//! `predicate_share` inside `--min-share` to `--max-share`,
-//! `reference_ns_per_row` within half to twice of scan minus decode and within
-//! `--max-mix-gap` of `reference_mix_ns_per_row`, `reference_absent` above `reference_hit`, `precheck` at most half of
-//! `reference_absent`, `spread_max` at most `--max-spread`, and
-//! `estimated_saving_share` at or above `--min-saving`.
-//!
-//! Exit codes, one meaning each: 0 every case PASS; 1 MISS, the run is not a
-//! result (a figure missing, duplicated or not finite, `spread_max` above
-//! `--max-spread`; for layout plain also the reference disagreeing with scan
-//! minus decode or with `reference_mix_ns_per_row`, `reference_absent` not
-//! above `reference_hit`, the pre-check above half of `reference_absent`,
-//! `predicate_share` above `--max-share`); 2 not a release build, or a bad
-//! flag; 3 CLOSE (layout plain only: `predicate_share` below `--min-share` or
-//! `estimated_saving_share` below `--min-saving`: the issue closes without the
-//! reader change); 4 WRONG-FIXTURE (a count, a per-class match count, the
-//! pre-check bit count or the page shape is not what was configured);
-//! 5 NO-VERDICT (layout dict, with no WRONG-FIXTURE or MISS). With mixed cases
-//! the first present of 4, 1, 3, 5 wins, else 0.
-//!
-//! Layout dict is capped at NO-VERDICT: it never returns CLOSE or PASS. A
-//! dictionary scan matches once per distinct entry, so a per-row reference
-//! cannot agree with the scan and a low `predicate_share` closes nothing.
-//! WRONG-FIXTURE still wins; a missing, duplicated or non-finite figure and a
-//! `spread_max` above `--max-spread` are still MISS. The reference band, the
-//! mix gap, the hit-over-absent and pre-check checks, the share bars and the
-//! saving bar are not judged, and the line says
-//! `reference_band=skipped saving_bar=skipped`.
+//! The verdict rules, the PASS conditions, the exit-code table and why layout
+//! dict is capped at NO-VERDICT are on `verdict` and `run_exit_code` in the
+//! library module. A line may carry `note=` items (a pre-check above half of
+//! the absent cost, an absent cost not above the hit cost); they do not
+//! change the verdict.
 //!
 //! Limits. The fixture is ASCII only, so the tokenizer's Unicode path is not
 //! timed. The pre-check stand-in lowercases ASCII only. A real pre-check must
@@ -163,7 +130,7 @@ use ravel_bench::has_word_stage0::{
     body_page_is_dict, build_classified, build_object, class_cells, class_match_counts,
     count_matches, figures_present_once, format_figures, format_line, mean_body_bytes, median,
     precheck_blocks, reference_mix_ns, rlog_config, rotated_order, run_exit_code, scan_pass,
-    spread_max, validate_reps, verdict,
+    spread_max, sweep_cases, validate_reps, verdict, verdict_notes,
 };
 use ravel_logseg::RlogReader;
 use ravel_logseg::reader::PhraseMatcher;
@@ -173,10 +140,9 @@ const SEED: u64 = 5198;
 const DEFAULT_REPS: usize = 5;
 
 struct Flags {
-    cfg: Config,
     bars: Bars,
     reps: usize,
-    sweep: bool,
+    cases: Vec<Config>,
 }
 
 fn parse() -> Result<Flags, String> {
@@ -233,11 +199,15 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Flags, String> {
         return Err("--sweep runs layout plain only".into());
     }
     cfg.validate()?;
+    let cases = if sweep {
+        sweep_cases(&cfg)?
+    } else {
+        vec![cfg.clone()]
+    };
     Ok(Flags {
-        cfg,
+        cases,
         bars: Bars::new(min_share, max_share, min_saving, max_spread, max_mix_gap)?,
         reps: validate_reps(reps)?,
-        sweep,
     })
 }
 
@@ -324,8 +294,8 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
     let mut checks = Checks {
         scan_counts_ok: decode.returned == fx.rows as u64
             && scan.returned == fx.hit_rows as u64
-            && scan.evaluated == fx.rows as u64
-            && fx.non_ascii_rows == 0,
+            && scan.evaluated == fx.rows as u64,
+        ascii_ok: fx.non_ascii_rows == 0,
         class_counts_ok: counts == [0, 0, fx.hit_rows],
         precheck_bits_ok: bits == fx.hit_rows + fx.byte_rows,
         page_shape_ok: dict_page == (cfg.layout == Layout::Dict),
@@ -375,7 +345,8 @@ fn run_case(cfg: &Config, bars: &Bars, reps: usize) -> Result<Verdict, String> {
     let text = format_figures(cfg, &fx, &figures);
     checks.figures_once = figures_present_once(&text);
     let v = verdict(&figures, &checks, bars, cfg.layout);
-    println!("{}", format_line(&text, &checks, v));
+    let notes = verdict_notes(&figures, cfg.layout);
+    println!("{}", format_line(&text, &checks, &notes, v));
     Ok(v)
 }
 
@@ -398,25 +369,8 @@ fn main() {
         }
     };
 
-    let mut cases = Vec::new();
-    if flags.sweep {
-        let ratio = (flags.cfg.hit_share / (1.0 - flags.cfg.absent_share)).min(1.0);
-        for absent in [0.50, 0.80, 0.95] {
-            for body_bytes in [40, 120, 300] {
-                cases.push(Config {
-                    absent_share: absent,
-                    hit_share: (1.0 - absent) * ratio,
-                    body_bytes,
-                    ..flags.cfg.clone()
-                });
-            }
-        }
-    } else {
-        cases.push(flags.cfg.clone());
-    }
-
     let mut verdicts = Vec::new();
-    for case in &cases {
+    for case in &flags.cases {
         match run_case(case, &flags.bars, flags.reps) {
             Ok(v) => verdicts.push(v),
             Err(e) => {
@@ -439,7 +393,7 @@ mod tests {
     #[test]
     fn defaults_parse() {
         let f = parse_args(&[]).expect("defaults");
-        assert_eq!(f.cfg.rows, 1_048_576);
+        assert_eq!(f.cases[0].rows, 1_048_576);
         assert_eq!(f.bars.max_mix_gap.to_bits(), 0.05f64.to_bits());
     }
 
@@ -471,9 +425,40 @@ mod tests {
             };
             assert!(e.contains(flag), "{args:?}: {e}");
         }
+        // An empty class is refused, naming both flags.
+        for args in [
+            vec![
+                "--rows",
+                "1000",
+                "--absent-share",
+                "0.7",
+                "--hit-share",
+                "0.3",
+            ],
+            vec![
+                "--rows",
+                "1000",
+                "--absent-share",
+                "0.7",
+                "--hit-share",
+                "0.3",
+                "--sweep",
+            ],
+            vec!["--absent-share", "1", "--hit-share", "0", "--sweep"],
+        ] {
+            let Err(e) = parse_args(&args) else {
+                panic!("{args:?} was accepted");
+            };
+            assert!(
+                e.contains("--absent-share") && e.contains("--hit-share"),
+                "{args:?}: {e}"
+            );
+        }
         // The edges are accepted.
         assert!(parse_args(&["--body-bytes", "8"]).is_ok());
-        assert!(parse_args(&["--absent-share", "0.7", "--hit-share", "0.3"]).is_ok());
+        assert!(parse_args(&["--absent-share", "0.7", "--hit-share", "0.299"]).is_ok());
+        assert_eq!(parse_args(&["--sweep"]).expect("sweep").cases.len(), 9);
+        assert_eq!(parse_args(&[]).expect("one").cases.len(), 1);
         assert!(parse_args(&["--max-mix-gap", "0"]).is_ok());
         assert!(parse_args(&["--max-mix-gap", "1"]).is_ok());
     }
