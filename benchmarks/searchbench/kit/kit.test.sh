@@ -467,12 +467,22 @@ for r in (1, 2, 3):
                 # whole-object read, which hot tries read none of.
                 if opts.get("probewhole") == tag and k == 0:
                     line["s3GetWireBytes"] += 400000
+                # httpgets=N: every line carries s3GetHttpRequests, the cold
+                # try's N times the round number above its s3GetRequests and
+                # a hot try's equal to its s3GetRequests. nohttp=TAG leaves
+                # the key off TAG's lines, in round nohttpround only when
+                # that is given. Without httpgets no line carries the key.
+                if "httpgets" in opts and not (opts.get("nohttp") == tag
+                                               and int(opts.get("nohttpround", r)) == r):
+                    extra = int(opts["httpgets"]) * r if k == 0 else 0
+                    line["s3GetHttpRequests"] = line["s3GetRequests"] + extra
                 # badtail=TAG badval=JSON, badresolve=TAG badval=JSON: that
                 # key on TAG's cold try in round 1 holds the JSON value.
                 if r == 1 and k == 0:
                     for opt, key in (("badtail", "planTailSectionWireBytes"),
                                      ("badprobetail", "probeTailSectionWireBytes"),
                                      ("badkeyidx", "keyIndexS3GetWireBytes"),
+                                     ("badhttp", "s3GetHttpRequests"),
                                      ("badresolve", "resolveS3GetWireBytes")):
                         if opts.get(opt) == tag:
                             line[key] = json.loads(opts["badval"])
@@ -644,6 +654,74 @@ judge_case "judge reports the per-phase ratios missing when no phase is computab
 # counted as missing.
 judge_case "judge counts timed-out statements apart from missing S3 figures" 0 '^REPORT +cold_s3_gets_timed_out +10 '
 judge_case "judge fails an answered statement with no S3 figures" 1 '^MISS +cold_s3_gets_missing +1 ' nostats=Q07
+# ADR-5171 decision 5: the HTTP GET total beside the GET total. The sum reads
+# the cold line of each of the 47 common statements that did not time out, in
+# each of 3 rounds: 141 lines. With httpgets=7 a statement's cold lines carry
+# 2007, 2014 and 2021 and its hot lines 2000, so its median is 2014 and the
+# total 47 * 2014 = 94658.
+# Catches: the GET total (94000), round 1 alone (94329) or the hot tries
+# (94000) reported as the HTTP GET total.
+judge_case "judge reports the cold HTTP GET total as 94658, with no band" 0 '^REPORT +cold_s3_http_gets_common +94658 +\(no band for otel_logs_1b\)$' httpgets=7
+judge_case "judge leaves the cold GET total at 94000 beside the HTTP GET total" 0 '^PASS +cold_s3_gets_common +94000 ' httpgets=7
+# Catches: a run from a server that does not report the figure printed as 0.
+# The default fixture writes no s3GetHttpRequests key on any line.
+judge_case "judge reports the HTTP GET total as missing when no line carries the key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(141 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; no band for otel_logs_1b\)$'
+# Catches: a sum over the lines that carry the key, which reads 46 statements
+# (92644) when Q07 carries none, and still reads 94658 from Q07's other two
+# rounds when only its round 2 line carries none.
+judge_case "judge reports the HTTP GET total as missing when one statement carries no key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(3 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; ' httpgets=7 nohttp=Q07
+judge_case "judge reports the HTTP GET total as missing when one cold line carries no key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(1 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; ' httpgets=7 nohttp=Q07 nohttpround=2
+# Catches: a statement outside the sum deciding it. Q85 is outside the common
+# set, so its lines are not read for either GET total.
+judge_case "judge reads the HTTP GET total from the common set's cold lines only" 0 '^REPORT +cold_s3_http_gets_common +94658 ' httpgets=7 nohttp=Q85
+# Catches: a present key that is not a count read as missing or summed.
+BADHTTP_LINE='^ERROR +round 1 stats line [0-9]+: s3GetHttpRequests must be a non-negative integer when present$'
+judge_case "judge refuses a stats line whose s3GetHttpRequests is negative" 1 "$BADHTTP_LINE" httpgets=7 badhttp=Q07 badval=-1
+judge_case "judge refuses a stats line whose s3GetHttpRequests is not an integer" 1 "$BADHTTP_LINE" httpgets=7 badhttp=Q07 'badval=2000.5'
+judge_case "judge refuses a stats line whose s3GetHttpRequests is a string" 1 "$BADHTTP_LINE" httpgets=7 badhttp=Q07 'badval="2007"'
+judge_case "judge refuses a stats line whose s3GetHttpRequests is null" 1 "$BADHTTP_LINE" httpgets=7 badhttp=Q07 badval=null
+# Catches: an adapter that writes 0 for a figure the server did not report.
+# A statement's HTTP GET requests are its store calls plus the extra ones, so
+# a figure below s3GetRequests (2000 here) is not a count of them.
+judge_case "judge refuses a stats line whose s3GetHttpRequests is below its s3GetRequests" 1 '^ERROR +round 1 stats line [0-9]+: s3GetHttpRequests \(0\) is below s3GetRequests \(2000\)$' httpgets=7 badhttp=Q07 badval=0
+# Catches: the two GET totals printed apart, where a reader compares the
+# wrong pair.
+python3 "$TMP/mkfix.py" "$TMP/httpfix" httpgets=7
+code=0
+python3 "$KIT_SRC/judge" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/http.out" 2>&1 || code=$?
+if [ "$code" = 0 ] && [ "$(grep -A1 -E '^PASS +cold_s3_gets_common ' "$TMP/http.out" | tail -n 1 | awk '{print $2}')" = cold_s3_http_gets_common ]; then
+  pass "judge prints the HTTP GET total on the line after the GET total"
+else
+  fail "http gets beside gets" "exit $code; $(grep -E 'cold_s3_' "$TMP/http.out")"
+fi
+# Catches: a banded HTTP GET total passing while missing. prereg.toml sets no
+# band for it; a later pre-registration that adds one must not pass a run
+# whose server did not report the figure.
+{ cat "$KIT_SRC/prereg.toml"; printf '\n[band.otel_logs_1b.cold_s3_http_gets_common]\nmin = 90000\nmax = 100000\nsource = "test"\n'; } >"$TMP/httpband.toml"
+python3 "$TMP/mkfix.py" "$TMP/nohttpfix"
+code=0
+python3 "$KIT_SRC/judge" --prereg "$TMP/httpband.toml" --run-toml "$JUDGE_TOML" --out "$TMP/nohttpfix" >"$TMP/httpband.out" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qE '^MISSING cold_s3_http_gets_common banded, and 141 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests$' "$TMP/httpband.out"; then
+  pass "judge fails a banded HTTP GET total that is missing"
+else
+  fail "banded http gets missing" "exit $code; $(grep -E 'cold_s3_http|judge:' "$TMP/httpband.out")"
+fi
+code=0
+python3 "$KIT_SRC/judge" --prereg "$TMP/httpband.toml" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/httpband.out" 2>&1 || code=$?
+if [ "$code" = 0 ] && grep -qE '^PASS +cold_s3_http_gets_common +94658 +\[90000, 100000\]  test$' "$TMP/httpband.out"; then
+  pass "judge passes a banded HTTP GET total inside its band"
+else
+  fail "banded http gets present" "exit $code; $(grep -E 'cold_s3_http|judge:' "$TMP/httpband.out")"
+fi
+# Catches: a prereg.toml that names no HTTP GET key judged as if it did.
+sed '/^http_gets_key = /d' "$KIT_SRC/prereg.toml" >"$TMP/nohttpkey.toml"
+code=0
+python3 "$KIT_SRC/judge" --prereg "$TMP/nohttpkey.toml" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/nohttpkey.out" 2>&1 || code=$?
+if [ "$code" = 2 ] && grep -q '\[stats\] lacks http_gets_key' "$TMP/nohttpkey.out"; then
+  pass "judge refuses a prereg.toml with no http_gets_key"
+else
+  fail "prereg without http_gets_key" "exit $code; $(cat "$TMP/nohttpkey.out")"
+fi
 judge_case "judge fails rows_loaded off the dataset's rows" 1 '^MISS +rows_loaded +999999999 ' rows=999999999
 judge_case "judge fails a 1b run whose load record has no load CPU" 1 '^MISSING load_cpu_s' load_cpu=none
 # Catches: a 1b load CPU at the 100M figure (527.6 s) passing, which is what a

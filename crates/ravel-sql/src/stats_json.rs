@@ -62,6 +62,12 @@ use crate::{
 /// the GETs that fetched any. A re-fetch is charged to the entry whose handle
 /// counted the GET ([`ravel_query::RefetchScope::entry`]), so both are inside
 /// the same entry's `s3GetWireBytes` and `s3GetRequests`, not added to them.
+///
+/// Every entry carries `s3GetHttpRequests` beside `s3GetRequests` (ADR-5171
+/// decision 4): `s3GetRequests` counts the entry's store GET calls, and
+/// `s3GetHttpRequests` is that count plus the HTTP requests the entry's
+/// charge sites counted beyond one per call
+/// ([`ravel_types::accounting::QueryAccountingSnapshot::s3_get_extra_requests`]).
 pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
     QueryPhase::ALL
         .iter()
@@ -70,6 +76,9 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
             let mut entry = json!({
                 "phase": phase.name(),
                 "s3GetRequests": s.s3_requests(AccountedOp::Get),
+                "s3GetHttpRequests": s
+                    .s3_requests(AccountedOp::Get)
+                    .saturating_add(s.s3_get_extra_requests()),
                 "s3GetWireBytes": s.s3_bytes(AccountedOp::Get),
                 "s3ListRequests": s.s3_requests(AccountedOp::List),
                 "s3HeadRequests": s.s3_requests(AccountedOp::Head),
@@ -610,14 +619,15 @@ mod tests {
         assert_eq!(rendered["admittedBytes"], 8);
     }
 
-    /// `phase_costs_json`'s per-phase key set is exactly the fifteen fields
+    /// `phase_costs_json`'s per-phase key set is exactly the sixteen fields
     /// below, no more and no fewer: the twelve of `ravel_query::http::json`'s
     /// PromQL `stats.phases` rendering (`http/json.rs`'s `PhaseCostJson`),
     /// whose names must match since the two renderings are independently
     /// maintained, the two re-fetch figures (issue #5093), which the
-    /// PromQL rendering does not carry: it reads no RLOG object, and
+    /// PromQL rendering does not carry: it reads no RLOG object,
     /// `s3HeadRequests` (issue #5068), which the PromQL rendering does not
-    /// carry either. Exact set
+    /// carry either, and `s3GetHttpRequests` (ADR-5171 decision 4), which
+    /// that rendering leaves out by the same decision. Exact set
     /// equality, not a per-key `contains`, so a stray extra key fails this
     /// the same way a missing one does. The `plan` entry alone adds the six
     /// plan wire split keys, for the same reason, and the `probe` entry alone
@@ -630,6 +640,7 @@ mod tests {
         let expected: std::collections::BTreeSet<&str> = [
             "phase",
             "s3GetRequests",
+            "s3GetHttpRequests",
             "s3GetWireBytes",
             "s3ListRequests",
             "s3HeadRequests",
@@ -676,6 +687,52 @@ mod tests {
                 assert_eq!(keys, expected);
             }
         }
+    }
+
+    /// `s3GetHttpRequests` is the entry's own `s3GetRequests` plus the entry's
+    /// own extra requests (ADR-5171 decision 4), and `s3GetRequests` is the
+    /// count of calls whatever the extra. Plan: 2 GET calls and 7 extra, so
+    /// 9. Scan: 3 calls and 4 extra, so 7. Resolve: 1 call and none, so 1.
+    /// Probe: no call and none, so 0. A LIST and a HEAD on the plan entry add
+    /// to neither figure.
+    #[test]
+    fn phase_costs_json_adds_each_entrys_extra_requests_to_its_get_calls() {
+        let phases = PhaseAccounting::new();
+        for (handle, calls, extra) in [
+            (phases.resolve(), 1u64, 0u64),
+            (phases.plan(), 2, 7),
+            (phases.scan(), 3, 4),
+        ] {
+            for _ in 0..calls {
+                handle.record_s3_request(AccountedOp::Get);
+            }
+            handle.add_s3_get_extra_requests(extra);
+        }
+        phases.plan().record_s3_request(AccountedOp::List);
+        phases.plan().record_s3_request(AccountedOp::Head);
+
+        let entries = phase_costs_json(&phases.snapshot());
+        let figures: Vec<(&str, u64, u64)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e["phase"].as_str().expect("phase is a string"),
+                    e["s3GetRequests"].as_u64().expect("u64"),
+                    e["s3GetHttpRequests"].as_u64().expect("u64"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            figures,
+            vec![
+                ("resolve", 1, 1),
+                ("plan", 2, 9),
+                ("probe", 0, 0),
+                ("scan", 3, 7),
+                ("keyIndex", 0, 0),
+                ("fetch", 0, 0),
+            ]
+        );
     }
 
     /// The re-fetch figures land on the entry whose handle counted the

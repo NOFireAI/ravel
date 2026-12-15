@@ -166,7 +166,7 @@ rows_tag() { grep -oE '^SEARCHBENCH_ROWS=[0-9]+$' "$TMP/err" | cut -d= -f2; }
 last_stats() { tail -n 1 "$STATE/stats.jsonl"; }
 requests() { find "$STUB" -name 'request-*.json' | wc -l | tr -d ' '; }
 
-PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"tailSectionGetRequests":3,"wholeObjectWireBytes":40,"wholeObjectGetRequests":1,"bridgedWireBytes":10,"bridgedGetRequests":1},{"phase":"probe","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"tailSectionWireBytes":15,"tailSectionGetRequests":2,"wholeObjectWireBytes":25,"wholeObjectGetRequests":1,"otherWireBytes":5,"otherGetRequests":1},{"phase":"keyIndex","s3GetRequests":1,"s3GetWireBytes":30,"s3ListRequests":0},{"phase":"scan","s3GetRequests":3,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
+PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetHttpRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetHttpRequests":9,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"tailSectionGetRequests":3,"wholeObjectWireBytes":40,"wholeObjectGetRequests":1,"bridgedWireBytes":10,"bridgedGetRequests":1},{"phase":"probe","s3GetRequests":0,"s3GetHttpRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"tailSectionWireBytes":15,"tailSectionGetRequests":2,"wholeObjectWireBytes":25,"wholeObjectGetRequests":1,"otherWireBytes":5,"otherGetRequests":1},{"phase":"keyIndex","s3GetRequests":1,"s3GetHttpRequests":1,"s3GetWireBytes":30,"s3ListRequests":0},{"phase":"scan","s3GetRequests":3,"s3GetHttpRequests":7,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
 
 q01="$(stmt Q01)"
 respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
@@ -186,6 +186,11 @@ check "query count: stats line carries tag, task, hits and rows" \
   eq "$(last_stats | jq -c '[.tag, .task, .hits, .rows, .ok, .http_status, .call]')" '["Q01","count",42,1,true,200,1]'
 check "query count: stats line sums the phases and segmentsPruned" \
   eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[10,250,1,4]'
+# ADR-5171 decision 5. Catches: s3GetRequests' sum (10) written under the
+# HTTP key, or one phase's figure (the plan's 9) taken for the statement's.
+# The phases carry 2, 9, 0, 1 and 7.
+check "query count: stats line sums s3GetHttpRequests over the phases" \
+  eq "$(last_stats | jq -c '.s3GetHttpRequests')" '19'
 check "query count: stats line keeps the resolve phase's bytes apart" \
   eq "$(last_stats | jq -c '.resolveS3GetWireBytes')" '100'
 # Catches: the plan phase's whole s3GetWireBytes (70) or its whole-object
@@ -231,6 +236,17 @@ check "query count: a response with no probe phase writes 0 probe tail-section b
   eq "$(last_stats | jq -c '.probeTailSectionWireBytes')" '0'
 check "query count: a response with no keyIndex phase writes 0 keyIndex bytes" \
   eq "$(last_stats | jq -c '.keyIndexS3GetWireBytes')" '0'
+# ADR-5171 decision 5. Catches: a server that does not report HTTP GET
+# requests recorded as a statement that sent none. The response above carries
+# s3GetRequests 1 and no s3GetHttpRequests.
+check "query count: a response with no s3GetHttpRequests writes no such key, not 0" \
+  eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,1]'
+
+# Catches: a partial sum (5) over the phases that carry the figure.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetHttpRequests":5,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: s3GetHttpRequests on some phases only writes no such key, not their sum" \
+  eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
 
 respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
 run_query "$q01"
@@ -238,6 +254,7 @@ check "query 4xx: exits non-zero" test "$RC" -ne 0
 check "query 4xx: stderr carries the server's message" grep -q 'unknown column nosuch' "$TMP/err"
 check "query 4xx: prints no SEARCHBENCH_ROWS" eq "$(rows_tag)" ""
 check "query 4xx: stats line marks the call failed" eq "$(last_stats | jq -c '[.ok, .http_status]')" '[false,400]'
+check "query 4xx: stats line carries no s3GetHttpRequests" eq "$(last_stats | jq -c 'has("s3GetHttpRequests")')" 'false'
 
 respond 503 '{"status":"error","errorType":"unavailable","error":"over capacity"}'
 run_query "$q01"

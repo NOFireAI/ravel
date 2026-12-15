@@ -176,7 +176,12 @@ A `stats.jsonl` line carries these fields:
 - `http_status` and `ok`.
 - `rows` (rows returned) and `hits`.
 - The sums over `stats.phases[]` of `s3GetRequests`, `s3GetWireBytes` and
-  `s3ListRequests`.
+  `s3ListRequests`. `s3GetRequests` counts store GET calls.
+- `s3GetHttpRequests`: the sum over `stats.phases[]` of `s3GetHttpRequests`,
+  the store GET calls plus the HTTP requests the server counted beyond one
+  per call (ADR-5171 decision 5). The key is written only when every phase
+  entry of the response carries the figure. A response without it, such as
+  one from a server that predates the field, gets no key, not a 0.
 - `resolveS3GetWireBytes`: the `resolve` phase's `s3GetWireBytes`, which the
   sum above also includes. Those are the catalog's commit-record reads, which a
   cold try after a restart pays and a hot try is served from the catalog
