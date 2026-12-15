@@ -1857,7 +1857,7 @@ async fn split_run(fx: &Fixture, filters: &[Expr]) -> (PhaseAccountingSnapshot, 
 
 /// The `plan` entry of `stats.phases` as the SQL endpoint renders it.
 fn plan_entry(phases: &PhaseAccountingSnapshot) -> serde_json::Value {
-    ravel_sql::stats_json::phase_costs_json(phases)
+    ravel_sql::stats_json::phase_costs_json(&(*phases).into())
         .into_iter()
         .find(|e| e["phase"] == "plan")
         .expect("a plan entry")
@@ -2003,7 +2003,7 @@ async fn plan_bytes_split_into_tail_whole_and_bridged() {
         tail + whole + bridged,
         "the three figures sum to the plan's wire bytes"
     );
-    for other in ravel_sql::stats_json::phase_costs_json(&phases) {
+    for other in ravel_sql::stats_json::phase_costs_json(&phases.into()) {
         if other["phase"] != "plan" {
             assert!(
                 other.get("bridgedWireBytes").is_none(),

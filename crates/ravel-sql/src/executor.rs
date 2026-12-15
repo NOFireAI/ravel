@@ -1013,6 +1013,11 @@ pub struct SqlStats {
     pub blocks_skipped_before_fetch: u64,
     pub threshold_units_fetched: u64,
     pub threshold_units_decoded: u64,
+    /// Units the logs scans opened without a plan read (ADR-5173 decision
+    /// 6): each scan's `segments_unplanned` counter, summed over every logs
+    /// scan in the plan. Counted with or without a TopK; zero for a
+    /// statement on the whole-segment fast path, which publishes no unit.
+    pub unplanned_segments_opened: u64,
     /// Integer column value buffers the successful attempt's logs scans built
     /// decoding blocks (ADR-2773 decision 1), read off the scans'
     /// `int_values_buffers` counter and summed over every logs scan in the
@@ -1463,6 +1468,8 @@ struct BlockCounts {
     blocks_skipped_before_fetch: u64,
     threshold_units_fetched: u64,
     threshold_units_decoded: u64,
+    unplanned_segments_opened: u64,
+    scan_wire: ScanWireSplit,
     int_values_buffers: u64,
     blocks_predicate_dropped: u64,
     rows_predicate_evaluated: u64,
@@ -1493,13 +1500,15 @@ struct BlockCounts {
 /// `segments_pruned_by_stats` / `blocks_skipped_by_threshold` /
 /// `segments_skipped_by_threshold` / `blocks_skipped_before_fetch` /
 /// `threshold_units_fetched` / `threshold_units_decoded` /
-/// `int_values_buffers` /
+/// `segments_unplanned` / `threshold_unit_wire_bytes` /
+/// `threshold_unit_get_requests` / `unplanned_wire_bytes` /
+/// `unplanned_get_requests` / `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
 /// `contains_cells_tested` / `str_cells_validated` /
 /// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
 /// scan's `histogram_series_skipped`. Only `LogsScanExec` publishes the first
-/// seventeen names (crate::logs_scan) and only `RsegScanExec` the last
+/// twenty-two names (crate::logs_scan) and only `RsegScanExec` the last
 /// (crate::scan), so each sum is that scan's total however the optimizer
 /// nested it, and a plan carrying neither scan contributes nothing. The
 /// `segments_pruned_by_key_index` and `blocks_pruned_by_key_index` sums come
@@ -1535,6 +1544,13 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.blocks_skipped_before_fetch += sum("blocks_skipped_before_fetch");
         counts.threshold_units_fetched += sum("threshold_units_fetched");
         counts.threshold_units_decoded += sum("threshold_units_decoded");
+        counts.unplanned_segments_opened += sum("segments_unplanned");
+        counts.scan_wire = counts.scan_wire.saturating_add(&ScanWireSplit {
+            threshold_unit_bytes: sum(crate::logs_scan::METRIC_THRESHOLD_UNIT_WIRE_BYTES),
+            threshold_unit_gets: sum(crate::logs_scan::METRIC_THRESHOLD_UNIT_GET_REQUESTS),
+            unplanned_bytes: sum(crate::logs_scan::METRIC_UNPLANNED_WIRE_BYTES),
+            unplanned_gets: sum(crate::logs_scan::METRIC_UNPLANNED_GET_REQUESTS),
+        });
         counts.int_values_buffers += sum("int_values_buffers");
         counts.blocks_predicate_dropped += sum("blocks_predicate_dropped");
         counts.rows_predicate_evaluated += sum("rows_predicate_evaluated");
@@ -1768,6 +1784,85 @@ pub struct ExplainReport {
     pub signals: Vec<SignalStats>,
 }
 
+/// The logs scans' share of a `scan` entry's GET wire bytes and GET calls,
+/// split by the kind of open that issued them (ADR-5173 decision 6), read
+/// off the scans' `threshold_unit_wire_bytes`, `threshold_unit_get_requests`,
+/// `unplanned_wire_bytes` and `unplanned_get_requests` counters and summed
+/// over every logs scan in the plan.
+///
+/// Each byte figure is wire bytes as the GETs of that kind of open
+/// transferred them: the bytes a coalesced range bridged are in it,
+/// cache-served bytes are not. Each GET figure counts store GET calls. Both
+/// count a GET exactly as the scan entry's `s3GetWireBytes` and
+/// `s3GetRequests` count it, and both are inside those two figures.
+///
+/// - `threshold_unit_*`: the opens of planned units under a confirmed TopK,
+///   the units [`SqlStats::threshold_units_fetched`] counts, a unit's
+///   row-path reopen included.
+/// - `unplanned_*`: the opens of unplanned units, the units
+///   [`SqlStats::unplanned_segments_opened`] counts, with or without a TopK,
+///   a reopen included.
+///
+/// The scan entry's GET bytes in neither pair are those of its other reads,
+/// among them the opens of a whole-segment fast-path scan, the opens of
+/// planned units in a scan with no confirmed TopK, and the scan-phase reads
+/// of the other signal tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanWireSplit {
+    pub threshold_unit_bytes: u64,
+    pub threshold_unit_gets: u64,
+    pub unplanned_bytes: u64,
+    pub unplanned_gets: u64,
+}
+
+impl ScanWireSplit {
+    /// Field-wise saturating sum.
+    #[must_use]
+    pub fn saturating_add(&self, other: &ScanWireSplit) -> ScanWireSplit {
+        ScanWireSplit {
+            threshold_unit_bytes: self
+                .threshold_unit_bytes
+                .saturating_add(other.threshold_unit_bytes),
+            threshold_unit_gets: self
+                .threshold_unit_gets
+                .saturating_add(other.threshold_unit_gets),
+            unplanned_bytes: self.unplanned_bytes.saturating_add(other.unplanned_bytes),
+            unplanned_gets: self.unplanned_gets.saturating_add(other.unplanned_gets),
+        }
+    }
+}
+
+/// A statement's, or one signal table's, cost per phase
+/// ([`PhaseAccountingSnapshot`], which this dereferences to) with the scan
+/// entry's [`ScanWireSplit`] beside it. The split is kept here, not in the
+/// snapshot, because the logs scan measures it and the executor reads it
+/// off the plan's metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseCosts {
+    pub phases: PhaseAccountingSnapshot,
+    /// All zero when the costs were built from a bare snapshot
+    /// ([`From`]): an explain, which runs no scan, and every signal table
+    /// other than `logs`.
+    pub scan_wire: ScanWireSplit,
+}
+
+impl std::ops::Deref for PhaseCosts {
+    type Target = PhaseAccountingSnapshot;
+
+    fn deref(&self) -> &PhaseAccountingSnapshot {
+        &self.phases
+    }
+}
+
+impl From<PhaseAccountingSnapshot> for PhaseCosts {
+    fn from(phases: PhaseAccountingSnapshot) -> Self {
+        PhaseCosts {
+            phases,
+            scan_wire: ScanWireSplit::default(),
+        }
+    }
+}
+
 /// One signal table's share of a statement's cost (ADR-2904 decision 7,
 /// issue #2912).
 ///
@@ -1787,7 +1882,9 @@ pub struct SignalStats {
     /// total of it.
     pub segments_pruned: u64,
     /// This table's cost, split by phase like [`SqlOutcome::phase_accounting`].
-    pub phases: PhaseAccountingSnapshot,
+    /// The `logs` entry carries the statement's whole [`ScanWireSplit`],
+    /// since only logs scans measure one.
+    pub phases: PhaseCosts,
     /// The byte and store-request budgets this table's scan checked the
     /// statement total against, and how many checks it ran (issue #1409).
     /// `None` when no scan of this table was built with a budget.
@@ -1830,6 +1927,7 @@ fn signal_stats(
     view: &StatementAccounting,
     spans_key_index: Option<KeyIndexStats>,
     logs_key_index: Option<KeyIndexStats>,
+    scan_wire: ScanWireSplit,
 ) -> Vec<SignalStats> {
     lanes
         .iter()
@@ -1837,7 +1935,14 @@ fn signal_stats(
             table: lane.table,
             segments: lane.segments,
             segments_pruned: lane.segments_pruned,
-            phases: view.lane(lane.signal).snapshot(),
+            phases: PhaseCosts {
+                phases: view.lane(lane.signal).snapshot(),
+                scan_wire: if lane.signal == TargetSignal::Logs {
+                    scan_wire
+                } else {
+                    ScanWireSplit::default()
+                },
+            },
             budgets: view.enforced_budgets(lane.signal),
             key_index: match lane.signal {
                 TargetSignal::Spans => spans_key_index,
@@ -1918,8 +2023,9 @@ pub struct SqlOutcome {
     /// The same counters as [`Self::accounting`], split by [`QueryPhase`]
     /// (issue #796) rather than pooled: `accounting` is
     /// `phase_accounting.pooled()`, so the two never disagree on a total,
-    /// only on whether resolve/plan/probe/scan can be told apart.
-    pub phase_accounting: PhaseAccountingSnapshot,
+    /// only on whether resolve/plan/probe/scan can be told apart. It carries
+    /// the scan entry's [`ScanWireSplit`] beside the phases.
+    pub phase_accounting: PhaseCosts,
     /// One entry per signal table the statement read, in
     /// [`SIGNAL_LANE_ORDER`] (ADR-2904 decision 7). A statement naming no
     /// table resolves the `samples` snapshot and reports it here; a Parquet
@@ -2909,7 +3015,13 @@ impl SqlExecutor {
             unbounded_components,
             window_predicate,
             plan_text,
-            signals: signal_stats(&lane_counts, phase_accounting, None, None),
+            signals: signal_stats(
+                &lane_counts,
+                phase_accounting,
+                None,
+                None,
+                ScanWireSplit::default(),
+            ),
         })
     }
 
@@ -3125,6 +3237,7 @@ impl SqlExecutor {
                     stats.blocks_skipped_before_fetch = blocks.blocks_skipped_before_fetch;
                     stats.threshold_units_fetched = blocks.threshold_units_fetched;
                     stats.threshold_units_decoded = blocks.threshold_units_decoded;
+                    stats.unplanned_segments_opened = blocks.unplanned_segments_opened;
                     stats.int_values_buffers = blocks.int_values_buffers;
                     stats.blocks_predicate_dropped = blocks.blocks_predicate_dropped;
                     stats.rows_predicate_evaluated = blocks.rows_predicate_evaluated;
@@ -3188,12 +3301,16 @@ impl SqlExecutor {
                         stats,
                         accounting,
                         peak_asked_intermediate_bytes: caps.peak_asked_bytes,
-                        phase_accounting: phase_snapshot,
+                        phase_accounting: PhaseCosts {
+                            phases: phase_snapshot,
+                            scan_wire: blocks.scan_wire,
+                        },
                         signals: signal_stats(
                             &lane_counts,
                             &phase_accounting,
                             blocks.spans_key_index,
                             blocks.logs_key_index,
+                            blocks.scan_wire,
                         ),
                         io_shape: if blocks.keyed_logs_scan {
                             keyed_io_shape
@@ -13141,8 +13258,8 @@ pub(crate) mod tests {
         // runs the tampered one-term sort in a session without a disk manager.
         let mut with_accounting = with.phase_accounting;
         let mut without_accounting = without.phase_accounting;
-        with_accounting.scan.peak_intermediate_bytes = 0;
-        without_accounting.scan.peak_intermediate_bytes = 0;
+        with_accounting.phases.scan.peak_intermediate_bytes = 0;
+        without_accounting.phases.scan.peak_intermediate_bytes = 0;
         assert_eq!(with_accounting, without_accounting);
         assert!(
             without.accounting.s3_requests.iter().sum::<u64>() > 0,

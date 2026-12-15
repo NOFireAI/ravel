@@ -2833,7 +2833,7 @@ fn sub_bound(fixture: &Fixture) -> Vec<&ObjectModel> {
 /// `wholeObjectGetRequests` and `wholeObjectWireBytes` of the `plan` entry of
 /// `stats.phases` as the SQL endpoint renders it.
 fn plan_whole_reads(fixture: &Fixture, plan: &Arc<dyn ExecutionPlan>) -> (usize, u64, u64) {
-    let entry = ravel_sql::stats_json::phase_costs_json(&fixture.phases.snapshot())
+    let entry = ravel_sql::stats_json::phase_costs_json(&fixture.phases.snapshot().into())
         .into_iter()
         .find(|e| e["phase"] == "plan")
         .expect("a plan entry");
