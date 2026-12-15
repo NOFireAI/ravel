@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ravel_types::logstream::{AttrValue, LogStreamId, canonical_attr_bytes};
 
-#[cfg(doc)]
+#[cfg(any(doc, feature = "stage-timing"))]
 use crate::block::PageEncodeJob;
 use crate::block::{
     BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, BorrowedBlockInput, CellRef,
@@ -241,14 +241,31 @@ pub struct WriteStats {
 }
 
 /// What one encode cost, beside its [`WriteStats`]
-/// ([`RlogWriter::finish_compacted_with_encode_stats`]).
+/// ([`RlogWriter::finish_compacted_with_encode_stats`], and with the
+/// `stage-timing` feature `RlogWriter::finish_with_encode_stats` and
+/// `RlogWriter::finish_with_encode_stats_on`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodeStats {
-    /// Wall time of the encode split by section. A row-major writer leaves
-    /// it at zero.
+    /// Wall time (`Instant`) of the encode split by section. A row-major
+    /// writer leaves it at zero.
     pub sections: EncodeSections,
     /// What the object's block blooms staged, summed over its blocks.
     pub bloom: BloomStaging,
+    /// The writer thread's CPU time (`ClockId::ThreadCPUTime`) split by the
+    /// same sections, lapped at the same boundaries as [`Self::sections`]. A
+    /// page job the writer thread ran itself is inside `page_encode_ns`; a
+    /// job another thread ran is in no section, only in
+    /// [`Self::page_jobs_off_thread_cpu_ns`]. A row-major writer leaves it at
+    /// zero.
+    #[cfg(feature = "stage-timing")]
+    pub sections_cpu: EncodeSections,
+    /// Page encode jobs that ran on a thread other than the writer's.
+    #[cfg(feature = "stage-timing")]
+    pub page_jobs_off_thread: u64,
+    /// The CPU time those jobs measured on their own threads, summed. It is
+    /// outside every section of [`Self::sections_cpu`].
+    #[cfg(feature = "stage-timing")]
+    pub page_jobs_off_thread_cpu_ns: u64,
 }
 
 impl EncodeStats {
@@ -256,6 +273,16 @@ impl EncodeStats {
     pub fn add(&mut self, o: &EncodeStats) {
         self.sections.add(&o.sections);
         self.bloom.add(&o.bloom);
+        #[cfg(feature = "stage-timing")]
+        {
+            self.sections_cpu.add(&o.sections_cpu);
+            self.page_jobs_off_thread = self
+                .page_jobs_off_thread
+                .saturating_add(o.page_jobs_off_thread);
+            self.page_jobs_off_thread_cpu_ns = self
+                .page_jobs_off_thread_cpu_ns
+                .saturating_add(o.page_jobs_off_thread_cpu_ns);
+        }
     }
 }
 
@@ -301,8 +328,9 @@ impl BloomStaging {
     }
 }
 
-/// Wall time of one columnar encode, split by section
-/// ([`EncodeStats::sections`]). Every instant between the columnar
+/// Time of one columnar encode, split by section: wall time in
+/// [`EncodeStats::sections`] and, with the `stage-timing` feature, the writer
+/// thread's CPU time in `EncodeStats::sections_cpu`. Every instant between the columnar
 /// build's entry and its footer write is charged to exactly one field, so the
 /// fields sum to that window. What sits outside it (writer construction,
 /// `push_columnar`'s validation, the routing in `build`) is in no field. The
@@ -427,16 +455,33 @@ impl SectionTiming {
 /// A running clock that charges the time since its previous lap to the named
 /// section, so no instant is charged twice. A clock that is off reads no
 /// time and charges nothing.
+///
+/// With the `stage-timing` feature a clock that is on also reads the
+/// writer thread's CPU clock at each lap and charges it to the same section
+/// of `sections_cpu`. Those reads are not counted by `clock_reads`.
 struct SectionClock {
     last: Option<std::time::Instant>,
     sections: EncodeSections,
+    #[cfg(feature = "stage-timing")]
+    last_cpu: u64,
+    #[cfg(feature = "stage-timing")]
+    sections_cpu: EncodeSections,
 }
 
 impl SectionClock {
     fn start(timing: SectionTiming) -> Self {
+        let last = matches!(timing, SectionTiming::On).then(Self::now);
         SectionClock {
-            last: matches!(timing, SectionTiming::On).then(Self::now),
+            #[cfg(feature = "stage-timing")]
+            last_cpu: if last.is_some() {
+                crate::stage_cpu::thread_cpu_ns()
+            } else {
+                0
+            },
+            last,
             sections: EncodeSections::default(),
+            #[cfg(feature = "stage-timing")]
+            sections_cpu: EncodeSections::default(),
         }
     }
 
@@ -453,8 +498,20 @@ impl SectionClock {
         let now = Self::now();
         let ns = u64::try_from(now.duration_since(last).as_nanos()).unwrap_or(u64::MAX);
         self.last = Some(now);
-        let s = &mut self.sections;
-        let slot = match section {
+        let slot = Self::slot(&mut self.sections, section);
+        *slot = slot.saturating_add(ns);
+        #[cfg(feature = "stage-timing")]
+        {
+            let cpu = crate::stage_cpu::thread_cpu_ns();
+            let cpu_ns = cpu.saturating_sub(self.last_cpu);
+            self.last_cpu = cpu;
+            let slot = Self::slot(&mut self.sections_cpu, section);
+            *slot = slot.saturating_add(cpu_ns);
+        }
+    }
+
+    fn slot(s: &mut EncodeSections, section: Section) -> &mut u64 {
+        match section {
             Section::SortGroup => &mut s.sort_group_ns,
             Section::ColumnBuild => &mut s.column_build_ns,
             Section::PageEncode => &mut s.page_encode_ns,
@@ -464,8 +521,32 @@ impl SectionClock {
             Section::Postings => &mut s.postings_ns,
             Section::SkipKeyIdx => &mut s.skip_key_idx_ns,
             Section::Framing => &mut s.framing_ns,
-        };
-        *slot = slot.saturating_add(ns);
+        }
+    }
+}
+
+/// A caller's executor, with the page jobs it ran off the writer's thread
+/// counted as their results come back.
+#[cfg(feature = "stage-timing")]
+struct OffThreadPages<'e> {
+    inner: &'e mut dyn PageEncodeExecutor,
+    writer: std::thread::ThreadId,
+    jobs: u64,
+    cpu_ns: u64,
+}
+
+#[cfg(feature = "stage-timing")]
+impl PageEncodeExecutor for OffThreadPages<'_> {
+    fn execute(
+        &mut self,
+        jobs: Vec<PageEncodeJob>,
+    ) -> Result<Vec<crate::block::PageEncodeDone>, LogSegError> {
+        let done = self.inner.execute(jobs)?;
+        for d in done.iter().filter(|d| d.thread != self.writer) {
+            self.jobs = self.jobs.saturating_add(1);
+            self.cpu_ns = self.cpu_ns.saturating_add(d.cpu_ns);
+        }
+        Ok(done)
     }
 }
 
@@ -719,6 +800,49 @@ impl RlogWriter {
             timing,
         )
         .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
+    /// Like [`RlogWriter::finish_with_stats`], plus what the encode cost
+    /// ([`EncodeStats`]): wall and writer-thread CPU time by section, and the
+    /// blooms' staging counts. The bytes are those of [`RlogWriter::finish`].
+    #[cfg(feature = "stage-timing")]
+    pub fn finish_with_encode_stats(
+        self,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let layout = self.layout();
+        let timing = SectionTiming::unread();
+        self.build(0, Vec::new(), 0, layout, BlockEncoder::Inline, timing)
+    }
+
+    /// Like [`RlogWriter::finish_with_encode_stats`], with the page encode of
+    /// [`RlogWriter::finish_on`]. A page job `executor` ran on a thread other
+    /// than this one is counted in [`EncodeStats::page_jobs_off_thread`] and
+    /// its CPU in [`EncodeStats::page_jobs_off_thread_cpu_ns`]; a job run on
+    /// this thread is already inside the `page_encode_ns` CPU section.
+    #[cfg(feature = "stage-timing")]
+    pub fn finish_with_encode_stats_on(
+        self,
+        executor: &mut dyn PageEncodeExecutor,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let layout = self.layout();
+        let timing = SectionTiming::unread();
+        let mut counted = OffThreadPages {
+            inner: executor,
+            writer: std::thread::current().id(),
+            jobs: 0,
+            cpu_ns: 0,
+        };
+        let (bytes, stats, mut encode) = self.build(
+            0,
+            Vec::new(),
+            0,
+            layout,
+            BlockEncoder::Jobs(&mut counted),
+            timing,
+        )?;
+        encode.page_jobs_off_thread = counted.jobs;
+        encode.page_jobs_off_thread_cpu_ns = counted.cpu_ns;
+        Ok((bytes, stats, encode))
     }
 
     /// The row-group layout this writer's configuration asks for.
@@ -1532,6 +1656,12 @@ impl RlogWriter {
             EncodeStats {
                 sections: EncodeSections::default(),
                 bloom: bloom_staging,
+                #[cfg(feature = "stage-timing")]
+                sections_cpu: EncodeSections::default(),
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread: 0,
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread_cpu_ns: 0,
             },
         ))
     }
@@ -3003,6 +3133,12 @@ impl RlogWriter {
             EncodeStats {
                 sections: clock.sections,
                 bloom: bloom_staging,
+                #[cfg(feature = "stage-timing")]
+                sections_cpu: clock.sections_cpu,
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread: 0,
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread_cpu_ns: 0,
             },
         ))
     }
