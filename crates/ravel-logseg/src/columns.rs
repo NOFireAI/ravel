@@ -468,15 +468,13 @@ mod tests {
         );
         assert_eq!(
             named.resolve(&field_dir),
-            ColumnSelection::fixed_only().with_body().resolve(&field_dir)
+            ColumnSelection::fixed_only()
+                .with_body()
+                .resolve(&field_dir)
         );
         assert!(ColumnSelection::all().wants_ts());
         assert!(!ColumnSelection::fixed_only().wants_ts());
-        assert!(
-            !ColumnSelection::fixed_only()
-                .with_ts_on_demand()
-                .wants_ts()
-        );
+        assert!(!ColumnSelection::fixed_only().with_ts_on_demand().wants_ts());
     }
 
     #[test]

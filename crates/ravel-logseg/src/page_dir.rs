@@ -731,9 +731,14 @@ impl PageDir {
     ///
     /// This is the fetch side of a ts on demand scan
     /// ([`crate::ColumnSelection::block_reads_ts`]): `omit_column` is `ts`
-    /// and `omit_blocks` the surviving blocks whose stored ts bounds lie
-    /// inside the scan's window, so the fetcher reads exactly the pages the
-    /// decode goes on to use.
+    /// and `omit_blocks` the list
+    /// [`BlockScan::ts_omitted_blocks_in_group`](crate::BlockScan::ts_omitted_blocks_in_group)
+    /// returns for `group`, so the fetcher reads exactly the pages the decode
+    /// goes on to use.
+    ///
+    /// A page is left out only when its block is found in `omit_blocks`, so
+    /// an `omit_blocks` that is not ascending can at worst keep a page it
+    /// could have left out; it never drops one a block outside it needs.
     pub fn projected_page_ranges_omitting(
         &self,
         group: usize,

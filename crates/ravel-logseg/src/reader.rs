@@ -10867,14 +10867,23 @@ mod tests {
             let mut out = Vec::new();
             let mut scan = reader.scan_blocks(&pred, &[], sel).expect("scan");
             while let Some(block) = scan.next_block_index() {
-                let view = scan.next_block_columnar(obj).expect("decode").expect("a block");
-                out.push((block, (0..view.surviving_count()).map(|i| view.ts(i)).collect()));
+                let view = scan
+                    .next_block_columnar(obj)
+                    .expect("decode")
+                    .expect("a block");
+                out.push((
+                    block,
+                    (0..view.surviving_count()).map(|i| view.ts(i)).collect(),
+                ));
             }
             let mut scan = reader.scan_blocks(&pred, &[], sel).expect("scan");
             while let Some(block) = scan.next_block_index() {
                 let rb = scan.next_row_block(obj).expect("decode").expect("a block");
                 let view = rb.view();
-                out.push((block, (0..view.surviving_count()).map(|i| view.ts(i)).collect()));
+                out.push((
+                    block,
+                    (0..view.surviving_count()).map(|i| view.ts(i)).collect(),
+                ));
             }
             out
         }
@@ -11004,7 +11013,8 @@ mod tests {
             let sel = on_demand();
             let scan = reader.scan_blocks(&pred, &[], &sel).expect("scan");
             assert_eq!(scan.survivor_block_indices(), vec![0, 1, 2, 3]);
-            let decision: Vec<Vec<u32>> = (0..4).map(|g| scan.ts_omitted_blocks_in_group(g)).collect();
+            let decision: Vec<Vec<u32>> =
+                (0..4).map(|g| scan.ts_omitted_blocks_in_group(g)).collect();
             assert_eq!(decision, vec![vec![1], vec![0, 1], vec![], vec![]]);
             // Naming ts, or no flag at all, omits nothing.
             for other in [sel.clone().with_ts(), eager()] {
@@ -11014,13 +11024,17 @@ mod tests {
                 }
             }
 
-            let whole = drain_source(reader.scan_blocks(&pred, &[], &sel).expect("scan"), &obj[..])
-                .expect("whole object");
+            let whole = drain_source(
+                reader.scan_blocks(&pred, &[], &sel).expect("scan"),
+                &obj[..],
+            )
+            .expect("whole object");
             let sparse = fetched_source(&reader, &scan, &obj, &sel, |g| {
                 scan.ts_omitted_blocks_in_group(g)
             });
-            let fetched = drain_source(reader.scan_blocks(&pred, &[], &sel).expect("scan"), &sparse)
-                .expect("decode from the fetched pages");
+            let fetched =
+                drain_source(reader.scan_blocks(&pred, &[], &sel).expect("scan"), &sparse)
+                    .expect("decode from the fetched pages");
             assert_eq!(fetched, whole);
             let read_ts: Vec<(usize, bool)> = fetched.iter().map(|f| (f.0, f.2)).collect();
             assert_eq!(read_ts, vec![(0, true), (1, false), (2, false), (3, false)]);

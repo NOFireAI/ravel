@@ -229,6 +229,10 @@ bounds test alone, since each arm contains the window. In every other block
 
 - by a selection that does not opt in, which is every caller today;
 - by `ColumnSelection::all`;
+- by a selection that names `ts` itself (`ColumnSelection::with_ts`, read
+  back with `wants_ts`). A caller whose output or row filter reads `ts`
+  values must name it: a block read without `ts` has no `ts` column, and the
+  columnar view returns `None` for its rows;
 - by a selection that names `observed_ts`, because a tag 11 `observed_ts`
   page copies the decoded `ts` (ADR-2135 decision 3);
 - in a block whose stored bounds have `min_ts > max_ts`;
@@ -238,13 +242,17 @@ bounds test alone, since each arm contains the window. In every other block
   scan with `LimitExceeded` before it decodes anything, so a rebuilt record
   always carries a decoded `ts`.
 
-The fetch side reads the same pages: `PageDir::projected_page_ranges_omitting`
-leaves out the `ts` pages of exactly the blocks the decode reads without
-`ts`.
+The fetch side reads the same pages without recomputing the window:
+`BlockScan::ts_omitted_blocks_in_group` returns, per row group, the
+surviving blocks the decode reads without `ts`, and a fetcher passes that
+list unchanged to `PageDir::projected_page_ranges_omitting` with `ts` as the
+omitted column, which leaves out the `ts` pages of exactly those blocks.
 
 One difference on corrupt input only. A block whose `ts` column has an
 absent cell keeps its `TsRange` arm when `ts` is decoded, and the arm reports
-the cell as `Corrupted` (ADR-2773, the absent-cell correction). A scan that
-reads a wholly contained block without `ts` never sees the cell, so it no
-longer reports it there. A partly covered block still reads `ts` and still
-reports it. No well-formed object changes result.
+the cell as `Corrupted` (ADR-2773, the absent-cell correction); a `ts` page
+that fails its checksum or its encoding is `Corrupted` when it is decoded. A
+scan that reads a wholly contained block without `ts` reads none of its `ts`
+pages, so it no longer reports either there: not an absent cell, and not a
+corrupt `ts` page. A partly covered block still reads `ts` and still reports
+both. No well-formed object changes result.

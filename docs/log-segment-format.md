@@ -599,12 +599,16 @@ the same values under either form.
 column reference to `ts` (tag 11), a one-byte page, instead of a copy of the
 values. In any other block it is an ordinary i64 page. A reader decodes `ts`
 first and copies its values, so a projection that decodes `observed_ts`
-always decodes `ts` too and needs its page. A scan may read a block without
-`ts` only under ts on demand (`ColumnSelection::with_ts_on_demand`, ADR-0087's
-ts on demand amendment): the selection does not decode every column and does
-not name `observed_ts`, and the block's SKIP_IDX ts bounds have `min_ts <=
-max_ts` and lie inside the scan's ts window, so no row of the block can fail
-the window. Every other block is read with `ts` and re-checked per row.
+always decodes `ts` too and needs its page.
+
+Reader behaviour, not layout (this note changes no byte above): `ravel-logseg`'s
+scan may read a block without `ts` only under ts on demand
+(`ColumnSelection::with_ts_on_demand`, ADR-0087's ts on demand amendment):
+the selection does not decode every column and names neither `ts`
+(`ColumnSelection::with_ts`) nor `observed_ts`, and the block's SKIP_IDX ts
+bounds have `min_ts <= max_ts` and lie inside the scan's ts window, so no row
+of the block can fail the window. Every other block is read with `ts` and
+re-checked per row.
 
 The block's crc32c is stored in its SKIP_IDX level-0 entry, not inline, and
 covers the concatenation of the block's pages in ascending `column_id` order --
@@ -855,8 +859,8 @@ Comparisons are on the bit pattern, never `==`.
   are `Corrupted`. `ts` has the lowest column id, PAGE_DIR lists a block's
   pages in ascending column id, and a projection that decodes `observed_ts`
   always decodes `ts` (a scan reads a block without `ts` only under the ts
-  on demand rule in the `observed_ts` paragraph above, which a selection
-  naming `observed_ts` turns off), so the reader has decoded the target by
+  on demand reader note after the `observed_ts` paragraph above, which a
+  selection naming `observed_ts` turns off), so the reader has decoded the target by
   the time it reaches `observed_ts`; a reference whose target was not
   decoded is `Corrupted`.
 
@@ -1153,9 +1157,15 @@ The same bounds also shorten that re-evaluation (ADR-2773 decision D2). A
 `StreamIn` arm whose set holds every ref in `[min_stream_ref,
 max_stream_ref]`, is true for every record of the block, so the scan leaves it
 out of that block's evaluation; a block with no arm left keeps every record and
-evaluates none. An arm is left out only when the block's decoded `ts` or
-`stream_ref` column has a value on every row, so an absent cell on a row an
-arm reaches is still reported as `Corrupted`. The arms that remain are
+evaluates none. A `StreamIn` arm is left out only when the block's decoded
+`stream_ref` column has a value on every row. A `TsRange` arm is left out in
+two cases: the block was read with `ts` and its decoded `ts` column has a
+value on every row, or the block was read without `ts` under ts on demand
+(the reader note after the `observed_ts` paragraph in BLOCKS), whose bounds
+test is the same containment. In every block read with the column, an absent
+cell on a row an arm reaches is still reported as `Corrupted`; a block read
+without `ts` reports neither an absent `ts` cell nor a corrupt `ts` page,
+since its `ts` pages are not read. The arms that remain are
 evaluated a block at a time
 over the decoded column buffers, and only an attribute arm with no FIELD_DIR
 column of its value's type is evaluated per record, against `attrs_raw`, on the
