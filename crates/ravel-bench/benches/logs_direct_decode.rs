@@ -983,6 +983,14 @@ mod utf8_census {
                 us_per_line(ns, lines),
             );
         }
+        let non_ascii_long = long_values.iter().filter(|v| !v.is_ascii()).count();
+        if non_ascii_long != 0 {
+            eprintln!(
+                "utf8 census: {non_ascii_long} values over 64 bytes are not ASCII, so the \
+                 bloom tokenizer's from_utf8 branch is a UTF-8 caller this census does not count"
+            );
+            return Ok(false);
+        }
         if residual_rows != 0 {
             eprintln!(
                 "utf8 census: {residual_rows} rows carry residual attributes, a UTF-8 \

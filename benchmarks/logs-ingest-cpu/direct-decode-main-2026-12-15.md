@@ -305,10 +305,10 @@ twin (DG-x-sorted). Medians over the 9 rounds.
 µs/line over its threshold. D-1-wo trips none of the three (its encode is
 below R's, its objects are byte-equal, and its saving, 1.515, is above the
 10% line of 1.502), but it is not the best arm, so the criteria are not
-evaluated on it, and its saving clears the line by only 0.013. **Not killed under the registered wording**
-(comment 7732742407 on #5213), which fires only when no ordered arm
-recovers the encode difference. D-1-wo recovers it. See ADR-5213, Context,
-"Stage 0 on main".
+evaluated on it, and its saving clears the line by only 0.013. **Not killed
+under the registered wording** (comment 7732742407 on #5213), which fires
+only when no ordered arm recovers the encode difference. D-1-wo recovers
+it. See ADR-5213, Context, "Stage 0 on main".
 
 ### Gzip
 
@@ -378,6 +378,9 @@ those values on this host (median of 9 passes, thread CPU), and subtracts
 an otherwise identical loop that does not validate. Production code is not
 changed. Three census runs gave the same counts; the costs are the median
 of the three.
+
+Line numbers in this table and the notes after it are at the dispatch ref,
+main `c672f75c2`; `crates/ravel-logseg/src/writer.rs` has moved since.
 
 | Caller | Site | Per line: calls | bytes | ns/call | µs/line | share of R | share of D-N-sorted |
 |---|---|---|---|---|---|---|---|
