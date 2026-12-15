@@ -1030,9 +1030,13 @@ predicted, for stage A only, by this arithmetic.
   visit order, so its 441 decoded blocks were measured under another
   order and another timing of the bound than the row-group order stage
   A puts it on. Q74's units and unit-wire figures in the tables are
-  therefore an assumption and not a band. T6 reports them and does not
-  fail a run on them; the figures that can fail for Q74 are its wire
-  less unplanned, its HTTP GETs and its rows.
+  therefore an assumption and not a band, and so is every Q74 cell
+  computed from them, in the cold table and the hot one: wire less
+  unplanned, wire, HTTP GETs and wall. T6 reports Q74's row and does
+  not fail a run on it. What can fail for Q74 is its rows, its
+  `fast_path_rejected_topk_threshold` figure and the shape rule of
+  decision 6. T6 replaces Q74's row with bands taken from the first
+  stage-A run before a later run is judged on it.
 - **Unit wire** (`thresholdUnitWireBytes`). Upper = units upper x 3.387
   MB, the tenant's mean whole row group: under `DESC`, which all eight
   statements are, a unit's one run is columns 0 to 5 of its group and
@@ -1104,7 +1108,8 @@ A fetched unit costs at least one GET. For Q68 the HTTP GET band (218)
 is below the units band (550), so the GET band is the one that can fail
 there and T6 treats Q68's units band as informative. For Q72 and Q73
 the units band (160 and 152) is below the GET band (222 and 267), and
-either can fail.
+either can fail. Q74's row is outside this reasoning: all of it is an
+assumption, as the units-fetched derivation says.
 
 **The hot try**, which is the figure the kit judges on
 (`hot_geomean_s`, benchmarks/searchbench/kit/judge:335-338). A hot try
@@ -1627,10 +1632,15 @@ Predicted files: `benchmarks/searchbench/kit/judge`,
 
 Acceptance: `kit.test.sh` cases. (a) A hot try at half its cold try's
 scan bytes is a LEAK when neither try reports
-`blocksSkippedBeforeFetch`, and is counted in `leak_scan_exempt` when one
-does; a hot try at half its cold try's plan whole-object bytes is a LEAK
-in both. It must fail against an exemption keyed on the statement's
-text, and against one that drops the whole statement. (b) A
+`segmentsSkippedByThreshold` or `blocksSkippedBeforeFetch` above 0. It
+is counted in `leak_scan_exempt` when one does, in two cases: a try
+that reports `blocksSkippedBeforeFetch` above 0, and a try that skipped
+only unplanned whole objects and reports `segmentsSkippedByThreshold`
+above 0 with `blocksSkippedBeforeFetch` at 0. A hot try at half its
+cold try's plan whole-object bytes is a LEAK in every case. It must
+fail against an exemption keyed on the statement's text, against one
+keyed on `blocksSkippedBeforeFetch` alone, and against one that drops
+the whole statement. (b) A
 threshold-route line missing `thresholdUnitsFetched` fails the shape
 rule; it must fail against a reader that takes a missing key as 0. (c) A
 line with plan `wholeObjectWireBytes` above 0 is listed by name. (d)
