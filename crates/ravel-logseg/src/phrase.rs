@@ -43,6 +43,11 @@ impl PhraseMatcher {
     pub fn matches(&self, value: &[u8]) -> bool {
         stream_match(&self.query, &self.fail, value)
     }
+
+    /// The query's tokens, in order, as the tokenizer emits them.
+    pub(crate) fn query_tokens(&self) -> &[Vec<u8>] {
+        &self.query
+    }
 }
 
 /// Phrase/word match of `value` against `word` (see the module docs).
@@ -181,6 +186,15 @@ impl AnyPhraseMatcher {
             }
             n => self.run(value, &mut vec![0usize; n]),
         }
+    }
+
+    /// Each word's tokens, in word order, and whether some word has none
+    /// (so every value matches).
+    pub(crate) fn word_tokens(&self) -> (impl ExactSizeIterator<Item = &[Vec<u8>]>, bool) {
+        (
+            self.words.iter().map(PhraseMatcher::query_tokens),
+            self.any_empty,
+        )
     }
 
     fn run(&self, value: &[u8], states: &mut [usize]) -> bool {
