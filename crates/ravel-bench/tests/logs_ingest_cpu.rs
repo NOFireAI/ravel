@@ -7,6 +7,7 @@
 mod logs_ingest_cpu;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use logs_ingest_cpu::{
     APP_FIELDS, ATTRS_PER_LINE, BODY_MAX_BYTES, BODY_MIN_BYTES, CLUSTER_BANDS,
@@ -248,6 +249,116 @@ fn small_buffered_run_passes_every_check() {
     let names: Vec<&str> = report.stages.iter().map(|s| s.name).collect();
     assert_eq!(names, EXPECTED_STAGES.to_vec());
     assert!(report.process_cpu_ns > 0);
+}
+
+/// The grouped fixture at 256 requests: 51,200 lines.
+fn target_fixture() -> (Fixture, FixtureBuilds) {
+    let builds = FixtureBuilds::default();
+    let mut config = small(21);
+    config.requests = 256;
+    (Fixture::build(&config, &builds).expect("fixture"), builds)
+}
+
+/// Buffered, with the age flush out of reach so only the size trigger and
+/// the closing `flush_all` seal objects.
+fn target_run(target_bytes: usize) -> RunConfig {
+    RunConfig {
+        // One client keeps the object count deterministic.
+        clients: 1,
+        max_flush_delay: Some(Duration::from_secs(600)),
+        target_bytes: Some(target_bytes),
+        ..small_run(Mode::Buffered, TestHooks::default())
+    }
+}
+
+#[test]
+fn target_bytes_override_moves_rows_per_object() {
+    let (fixture, builds) = target_fixture();
+    const T: usize = 256 * 1024;
+    let at_t = run(&fixture, &builds, &target_run(T)).expect("run at T");
+    let at_2t = run(&fixture, &builds, &target_run(2 * T)).expect("run at 2T");
+    assert_eq!(at_t.target_bytes, T);
+    assert_eq!(at_2t.target_bytes, 2 * T);
+    assert_eq!(at_t.lines_stored, at_t.lines_sent, "{at_t:#?}");
+    assert_eq!(at_2t.lines_stored, at_2t.lines_sent);
+    let ratio = at_2t.rows_per_object() / at_t.rows_per_object();
+    assert!(
+        (1.8..=2.2).contains(&ratio),
+        "ratio {ratio}: {} objects at T, {} at 2T",
+        at_t.objects_written,
+        at_2t.objects_written
+    );
+}
+
+#[test]
+fn a_bounded_budget_smaller_than_one_request_sheds() {
+    let (fixture, builds) = target_fixture();
+    let mut cfg = target_run(16 << 20);
+    cfg.max_ingest_buffer_bytes = Some(1);
+    let report = run(&fixture, &builds, &cfg).expect("run");
+    assert_eq!(report.budget_limit_bytes, Some(1));
+    assert_eq!(report.budget_sheds, 256, "{report:#?}");
+    assert_eq!(report.http_failures, 256);
+    let failed = failed(&report);
+    assert!(failed.contains(&"budget_sheds_zero"), "{failed:?}");
+    assert!(failed.contains(&"http_failures_zero"), "{failed:?}");
+}
+
+#[test]
+fn the_json_carries_each_budget_field_once() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(22), &builds).expect("fixture");
+    let report = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    let json = logs_ingest_cpu::report_json(&report).to_string();
+    for field in [
+        "target_bytes",
+        "budget_limit_bytes",
+        "budget_peak_bytes",
+        "budget_sheds",
+    ] {
+        assert_eq!(json.matches(&format!("\"{field}\":")).count(), 1, "{field}");
+    }
+    let v = logs_ingest_cpu::report_json(&report);
+    assert!(v["budget_limit_bytes"].is_null());
+    assert_eq!(v["budget_sheds"], 0);
+    assert_eq!(v["target_bytes"], DEFAULT_TARGET_BYTES as u64);
+    assert!(v["budget_peak_bytes"].as_u64().expect("peak") > 0);
+
+    let mut cfg = small_run(Mode::Buffered, TestHooks::default());
+    cfg.max_ingest_buffer_bytes = Some(1 << 30);
+    let bounded = logs_ingest_cpu::report_json(&run(&fixture, &builds, &cfg).expect("run"));
+    assert_eq!(bounded["budget_limit_bytes"], 1u64 << 30);
+}
+
+#[test]
+fn validate_refuses_target_bytes_with_the_default_band() {
+    for shape in [RequestShape::Cluster, RequestShape::Grouped] {
+        let cfg = RunConfig {
+            target_bytes: Some(16 << 20),
+            rows_per_object_band: shape.rows_per_object_band(),
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            cfg.validate(),
+            Err(
+                logs_ingest_cpu::RunConfigError::TargetBytesWithDefaultBand {
+                    target_bytes: 16 << 20
+                }
+            )
+        );
+    }
+    let explicit = RunConfig {
+        target_bytes: Some(16 << 20),
+        rows_per_object_band: (17_000.0, 22_000.0),
+        ..RunConfig::default()
+    };
+    assert_eq!(explicit.validate(), Ok(()));
+    assert_eq!(RunConfig::default().validate(), Ok(()));
 }
 
 #[test]
@@ -516,6 +627,10 @@ fn fixed_report() -> RunReport {
         gzip: false,
         declare_typed_columns: false,
         max_flush_delay_ms: 2_000,
+        target_bytes: DEFAULT_TARGET_BYTES as usize,
+        budget_limit_bytes: None,
+        budget_peak_bytes: 1,
+        budget_sheds: 0,
         clients: 1,
         requests: 1,
         http_failures: 0,

@@ -20,6 +20,24 @@ CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --bench logs_ingest_cpu -- --shape
 # With the ingest crate's stage clocks compiled in
 CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --features stage-timing \
   --bench logs_ingest_cpu
+
+# Stage 0 of issue #5200: byte budget bounded at 512 MiB, then the 16 MiB
+# target with a band stated for it (cluster; repeat with --shape grouped and
+# a band derived from the grouped run's rows per object)
+CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --bench logs_ingest_cpu -- \
+  --shape cluster --max-ingest-buffer-bytes 536870912
+CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --bench logs_ingest_cpu -- \
+  --shape cluster --max-ingest-buffer-bytes 536870912 \
+  --target-bytes 16777216 --rows-per-object-band 17000,22000
+
+# Compaction profile inputs of Stage 0, cluster shape
+CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_profile -- \
+  --shape cluster --streams 1221 --min-streams-per-object 1100 \
+  --max-streams-per-object 1221 --inputs 80 --median-records 11237
+CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_profile -- \
+  --shape cluster --streams 1221 --min-streams-per-object 1100 \
+  --max-streams-per-object 1221 --inputs 44 --median-records 20330 \
+  --min-records 9000 --max-records 52000
 ```
 
 `cargo bench` builds with the release-derived `bench` profile. Flags go after
@@ -37,6 +55,8 @@ CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --features stage-timing \
 | `--flush-delay-ms N` | server default (2,000) | `max_flush_delay`; every other flush setting stays at the server default |
 | `--mode strict\|buffered` | strict | strict sends no ingest-mode header, the server default; buffered sends `buffered` and flushes at the end |
 | `--rows-per-object-band LO,HI` | per shape: 5000,20000 cluster, 2000,10000 grouped | band for the rows-per-object check |
+| `--target-bytes N` | server default (8 MiB) | `IngestConfig::target_bytes` of the log router; refused (exit 2) unless `--rows-per-object-band` is also given, because the default bands are stated against 8 MiB |
+| `--max-ingest-buffer-bytes N` | unlimited | ceiling of the ingest byte budget shared by the three routers and the gateway state; 0 leaves it unlimited |
 | `--replay-requests N` | 200 | requests the request-side replay times |
 | `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 27 to 40 µs cluster, 11 to 16 µs grouped |
 
@@ -115,7 +135,8 @@ first repetition (default seed, 2,000,000 lines):
 The server state uses the server defaults for logs:
 `IngestConfig::default()` (4 shards, 8 MiB target, 2 s maximum flush delay,
 200 ms flush tick), the host's write gate, `StrictFlushPolicy::Aged`, no
-indexed fields, no IPCrypt rules, and no admission or byte-budget limit. The
+indexed fields, no IPCrypt rules, and no admission limit. The byte budget is
+unlimited unless `--max-ingest-buffer-bytes` sets it. The
 object store is a `MemoryStore`.
 
 ## What a run reports
@@ -184,6 +205,20 @@ run inside `flush_encode_phase`, which the `flush_wall` account covers.
 The check `stage_accounts_reconcile` fails when a named row is missing or has no
 figure, when a row's clock differs from its account's, or when the printed
 sum differs from the sum of the rows.
+
+### Target size and byte budget
+
+Each run reports four figures, in the text table's `target_bytes` line
+and in the JSON, once each: `target_bytes` (the log router's
+`IngestConfig::target_bytes`), `budget_limit_bytes` (the ceiling, `null` when
+unlimited), `budget_peak_bytes` (the shared budget's highest in-flight
+estimate) and `budget_sheds` (requests it shed). Two checks use them:
+`budget_sheds_zero` fails when `budget_sheds` is above 0, and
+`budget_peak_positive` fails when lines were stored and the peak is 0. A shed
+request is a 429, so it also fails `http_failures_zero`.
+
+`--target-bytes` applies to the log router only; the metrics and span routers
+in the same server state keep `IngestConfig::default()`.
 
 ### Hooks the ingest path does not have
 
