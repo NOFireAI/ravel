@@ -152,6 +152,8 @@ mod logs_striped_directory_accounting;
 mod logs_topk_global_block_order;
 #[path = "logs_topk_late_materialization.rs"]
 mod logs_topk_late_materialization;
+#[path = "logs_topk_threshold_fetch.rs"]
+mod logs_topk_threshold_fetch;
 #[path = "logs_topk_threshold_skip.rs"]
 mod logs_topk_threshold_skip;
 #[path = "logs_trace_id_hex_literal.rs"]
