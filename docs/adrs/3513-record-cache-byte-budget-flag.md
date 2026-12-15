@@ -366,9 +366,12 @@ no longer holds once `B` is not a carve. The band now keeps the caches from
 charging more than 10% of a small budget.
 
 **Why.** D5 carved `B` out of the shared SQL and fetch remainder whether or
-not the record caches held anything, and checked only the 32 GB reference
-host, where 90% of the remainder stays above the SQL pools. With an explicit
-`--memory-budget-bytes`, or wherever that cap binds, the SQL pools shrink by
+not the record caches held anything. It recorded that the SQL pools do not
+move on the 32 GB reference host, where 90% of the remainder stays above
+them, and that they shrink on an 8 GiB host, where that cap binds, and judged
+the shrink acceptable; it did not consider an explicit
+`--memory-budget-bytes`, under which the same cap binds on a large host. With
+an explicit budget, or wherever that cap binds, the SQL pools shrink by
 up to `B`, and the shared pool's limit shrinks by `B` on every host. On the
 ClickBench kit (c6a.4xlarge, `--memory-budget-bytes 25769803776`, `B`
 515,396,075) the shared pool's limit fell from 17,781,164,607 to
@@ -411,10 +414,11 @@ an entry's charged bytes reserves the same way first: a stored derivation
 (`store_derivation`, which adds the L0 decode's resident bytes to the
 entry) reserves what it adds, and when that reservation is refused the
 derivation is not stored and the entry keeps its record. One rule covers
-every reservation taken before the lock: once the lock is held, the
+every reservation taken before the lock: when the call returns, the
 reservation is cut to the bytes the call actually charged, and released in
-full when it charged nothing. An admission charges nothing when the key is
-already held; a derivation charges nothing when its entry was evicted
+full when it charged nothing, whether or not the call reached the lock. An
+admission charges nothing when the key is already held or when the
+per-tenant capacity is 0 (D4); a derivation charges nothing when its entry was evicted
 before the store, holds a different decode, or already carries a
 derivation. The
 reservations are released when the entry leaves the caches, by eviction
