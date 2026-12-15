@@ -5438,7 +5438,7 @@ mod fold_race {
     /// The four catalog-wait samples of each maintained signal, as `/metrics`
     /// renders them for `safety`.
     fn rendered_catalog_waits(safety: &MaintenanceSafetyMetrics) -> Vec<String> {
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety, 0);
         let body = crate::metrics::render(
             crate::config::Mode::Maintain,
             &ravel_object_store::instrument::StoreMetricsSnapshot::default(),

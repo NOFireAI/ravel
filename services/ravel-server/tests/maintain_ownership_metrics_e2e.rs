@@ -1005,7 +1005,7 @@ fn render_safety_exposition(safety: &ravel_server::maintain::MaintenanceSafetyMe
         AdmissionCountersSnapshot, CatalogCountersSnapshot, IngestBufferBudgetSnapshot,
         MaintenanceSafetySnapshot, MemoryBudgetSnapshot,
     };
-    let snapshot = MaintenanceSafetySnapshot::from_metrics(safety);
+    let snapshot = MaintenanceSafetySnapshot::from_metrics(safety, 0);
     ravel_server::metrics::render(
         Mode::Maintain,
         &ravel_object_store::instrument::StoreMetricsSnapshot::default(),

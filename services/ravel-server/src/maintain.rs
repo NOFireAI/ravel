@@ -206,6 +206,52 @@ fn signal_index(signal: Signal) -> usize {
     }
 }
 
+/// What one unit's most recent retention and compaction pass left waiting
+/// for compaction. Kept only while that is at least one bucket.
+#[derive(Debug, Clone, Copy)]
+struct UnitBacklog {
+    /// [`MaintainReport::compaction_backlog_buckets`].
+    buckets: u64,
+    /// [`MaintainReport::compaction_backlog_oldest_plannable_from_ns`].
+    oldest_plannable_from_ns: i64,
+    /// Whether a pass of the cycle in progress reported this entry. An entry
+    /// still unreported when the cycle ends is dropped.
+    reported_this_cycle: bool,
+}
+
+/// One signal's compaction backlog as
+/// [`MaintenanceSafetyMetrics::compaction_backlog`] reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionBacklogReading {
+    /// Buckets waiting for compaction, summed over this process's units.
+    pub buckets: u64,
+    /// When the oldest of them became plannable
+    /// ([`ravel_maintain::late_commit::plannable_from_ns`]), in unix
+    /// nanoseconds. `None` when nothing waits.
+    pub oldest_plannable_from_ns: Option<i64>,
+}
+
+impl CompactionBacklogReading {
+    /// How long the oldest waiting bucket has been plannable at `now_ns`,
+    /// floored at 0, and `0` when nothing waits. Computed by the reader, so
+    /// the age follows the reader's clock between maintenance passes
+    /// instead of holding the value a pass measured.
+    pub fn oldest_age_ns(&self, now_ns: i64) -> i64 {
+        self.oldest_plannable_from_ns
+            .map_or(0, |at| now_ns.saturating_sub(at).max(0))
+    }
+}
+
+/// The earlier of two optional instants, for folding
+/// [`MaintainReport::compaction_backlog_oldest_plannable_from_ns`] across
+/// reports: `None` only when both are.
+fn earlier_of(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (one, None) | (None, one) => one,
+    }
+}
+
 /// Process-global counters for the three maintenance safety controls that
 /// previously only reached an operator through a `tracing` line: a
 /// legal-hold refresh failure (ADR-0048 decision 1), a compaction
@@ -295,20 +341,18 @@ pub struct MaintenanceSafetyMetrics {
     /// this process observed, so a later unit with a smaller lag must not lower
     /// it and units must not add together.
     retention_lag_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
-    /// The published per-signal compaction backlog (issue #3853), paired with
-    /// `compaction_backlog_buckets_accum` as `l0_records_pending` is paired
-    /// with its accumulator: a sum over the cycle's units. Backs
-    /// `ravel_maintain_compaction_backlog_buckets`.
-    compaction_backlog_buckets: [AtomicU64; MAINTAINED_SIGNALS.len()],
-    /// The in-progress cycle's backlog count.
-    compaction_backlog_buckets_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
-    /// The published age of the oldest bucket in that backlog, paired with
-    /// `compaction_backlog_oldest_age_ns_accum` as `retention_lag_ns` is
-    /// paired with its accumulator: a maximum over the cycle's units. Backs
-    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`.
-    compaction_backlog_oldest_age_ns: [AtomicI64; MAINTAINED_SIGNALS.len()],
-    /// The in-progress cycle's oldest backlog age.
-    compaction_backlog_oldest_age_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The compaction backlog (issue #3853): one entry per unit whose most
+    /// recent pass left a bucket waiting. Unlike the accumulator pairs above
+    /// it has no cycle-end swap: [`Self::record_unit_backlog`] replaces a
+    /// unit's entry when that unit's pass returns, so a reader sees the pass
+    /// at once, and a unit the cycle has not reached yet keeps the entry its
+    /// last pass left. [`Self::publish_scan_cycle`] drops the entries no pass
+    /// of the finished cycle reported. Backs
+    /// `ravel_maintain_compaction_backlog_buckets` and
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`. The lock is
+    /// never held across an await.
+    compaction_backlog_units:
+        parking_lot::Mutex<std::collections::HashMap<(TenantHash, Signal, u32), UnitBacklog>>,
     /// The published count of units whose retention/compaction scan failed, or
     /// that a failed provisioning or shard-generation read skipped, in the most
     /// recent completed cycle (issue #2073), paired with
@@ -913,25 +957,52 @@ impl MaintenanceSafetyMetrics {
         self.retention_lag_ns[signal_index(signal)].load(Ordering::Relaxed)
     }
 
-    /// Buckets of `signal` this process's most recent completed maintenance
-    /// cycle left waiting for compaction
+    /// The compaction backlog of `signal` (issue #3853), both figures read
+    /// under one lock so they describe the same set of units: the buckets
+    /// each unit's most recent pass left waiting
     /// ([`MaintainReport::compaction_backlog_buckets`], which lists what is
-    /// counted), summed over every unit the cycle scanned. A gauge published
-    /// like [`l0_records_pending`](Self::l0_records_pending); a unit whose
-    /// scan failed contributes nothing. Backs
-    /// `ravel_maintain_compaction_backlog_buckets` (issue #3853).
-    pub fn compaction_backlog_buckets(&self, signal: Signal) -> u64 {
-        self.compaction_backlog_buckets[signal_index(signal)].load(Ordering::Relaxed)
+    /// counted), summed over this process's units, and the earliest instant
+    /// one of them became plannable.
+    ///
+    /// A unit's figures are replaced when its pass returns
+    /// ([`record_unit_backlog`](Self::record_unit_backlog)), not when the
+    /// cycle ends, so a bucket a pass compacted leaves this reading when
+    /// that pass returns and a unit the cycle in progress has not reached
+    /// keeps its last pass's figures. A unit no pass of a finished cycle
+    /// reported (a failed scan, a unit this process no longer owns) is
+    /// dropped when that cycle ends
+    /// ([`publish_scan_cycle`](Self::publish_scan_cycle)).
+    pub fn compaction_backlog(&self, signal: Signal) -> CompactionBacklogReading {
+        let units = self.compaction_backlog_units.lock();
+        let mut reading = CompactionBacklogReading::default();
+        for unit in units
+            .iter()
+            .filter_map(|((_, unit_signal, _), unit)| (*unit_signal == signal).then_some(unit))
+        {
+            reading.buckets = reading.buckets.saturating_add(unit.buckets);
+            reading.oldest_plannable_from_ns = Some(
+                reading
+                    .oldest_plannable_from_ns
+                    .map_or(unit.oldest_plannable_from_ns, |at| {
+                        at.min(unit.oldest_plannable_from_ns)
+                    }),
+            );
+        }
+        reading
     }
 
-    /// How long the oldest bucket under
-    /// [`compaction_backlog_buckets`](Self::compaction_backlog_buckets) had
-    /// been plannable when its unit's pass ended, in nanoseconds
-    /// ([`MaintainReport::compaction_backlog_oldest_age_ns`]): the per-cycle
-    /// MAXIMUM over this process's units, `0` when no unit reported a
-    /// backlog. Backs `ravel_maintain_compaction_backlog_oldest_age_seconds`.
-    pub fn compaction_backlog_oldest_age_ns(&self, signal: Signal) -> i64 {
-        self.compaction_backlog_oldest_age_ns[signal_index(signal)].load(Ordering::Relaxed)
+    /// [`CompactionBacklogReading::buckets`] of
+    /// [`compaction_backlog`](Self::compaction_backlog). Backs
+    /// `ravel_maintain_compaction_backlog_buckets`.
+    pub fn compaction_backlog_buckets(&self, signal: Signal) -> u64 {
+        self.compaction_backlog(signal).buckets
+    }
+
+    /// [`CompactionBacklogReading::oldest_age_ns`] of
+    /// [`compaction_backlog`](Self::compaction_backlog) at `now_ns`. Backs
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`.
+    pub fn compaction_backlog_oldest_age_ns(&self, signal: Signal, now_ns: i64) -> i64 {
+        self.compaction_backlog(signal).oldest_age_ns(now_ns)
     }
 
     /// The age, in nanoseconds, of the oldest erasure request of `signal` that
@@ -1207,12 +1278,6 @@ impl MaintenanceSafetyMetrics {
         // single oldest still-present expired bucket, so a later unit with a
         // smaller lag must not lower it and two units must not add together.
         self.retention_lag_ns_accum[index].fetch_max(report.retention_lag_ns, Ordering::Relaxed);
-        // The compaction backlog sums across units; its oldest age takes the
-        // maximum, since it names one bucket.
-        self.compaction_backlog_buckets_accum[index]
-            .fetch_add(report.compaction_backlog_buckets as u64, Ordering::Relaxed);
-        self.compaction_backlog_oldest_age_ns_accum[index]
-            .fetch_max(report.compaction_backlog_oldest_age_ns, Ordering::Relaxed);
         // Claim counters (ADR-1029 decision 3, issue #1035): plain running
         // totals, unlike the two accumulators above, so they need no
         // begin/publish pairing and are visible on the next scrape.
@@ -1220,6 +1285,39 @@ impl MaintenanceSafetyMetrics {
         self.claims_stolen[index].fetch_add(report.claims_stolen as u64, Ordering::Relaxed);
         self.claims_lost[index].fetch_add(report.claim_cancelled as u64, Ordering::Relaxed);
         self.claims_skipped[index].fetch_add(report.claim_skipped as u64, Ordering::Relaxed);
+    }
+
+    /// The compaction backlog one unit's pass just reported, replacing what
+    /// that unit's previous pass left. The tick calls it as soon as the pass
+    /// returns, while the cycle's other units may still be running or
+    /// waiting their turn, so [`compaction_backlog`](Self::compaction_backlog)
+    /// holds each unit as its last returned pass left it.
+    ///
+    /// A pass that left nothing waiting removes the unit's entry.
+    pub fn record_unit_backlog(
+        &self,
+        tenant: TenantHash,
+        signal: Signal,
+        shard: u32,
+        report: &MaintainReport,
+    ) {
+        let key = (tenant, signal, shard);
+        let mut units = self.compaction_backlog_units.lock();
+        match report.compaction_backlog_oldest_plannable_from_ns {
+            Some(oldest_plannable_from_ns) if report.compaction_backlog_buckets > 0 => {
+                units.insert(
+                    key,
+                    UnitBacklog {
+                        buckets: report.compaction_backlog_buckets as u64,
+                        oldest_plannable_from_ns,
+                        reported_this_cycle: true,
+                    },
+                );
+            }
+            _ => {
+                units.remove(&key);
+            }
+        }
     }
 
     /// Clear the L0-pending accumulator at the top of a maintenance cycle.
@@ -1232,12 +1330,15 @@ impl MaintenanceSafetyMetrics {
 
     /// [`begin_scan_cycle`](Self::begin_scan_cycle) for a pass at `scope`. At
     /// [`PassScope::Scan`] it clears only the accumulators the retention and
-    /// compaction scan feeds (L0 pending, retention lag, the compaction
-    /// backlog and its oldest age, units whose scan failed). The erasure and
-    /// catalog-hold accumulators, which only the
+    /// compaction scan feeds (L0 pending, retention lag, units whose scan
+    /// failed). The erasure and catalog-hold accumulators, which only the
     /// interval work feeds, keep the last full pass's totals, so the
     /// [`publish_scan_cycle`](Self::publish_scan_cycle) closing a scan pass
     /// republishes those totals instead of zeroing the gauges.
+    ///
+    /// At either scope it also marks every unit's compaction backlog entry
+    /// as not yet reported, changing no figure a reader sees: the cycle's
+    /// passes replace the entries one unit at a time.
     pub fn begin_scan_cycle_scoped(&self, scope: PassScope) {
         for accum in &self.l0_records_pending_accum {
             accum.store(0, Ordering::Relaxed);
@@ -1245,11 +1346,8 @@ impl MaintenanceSafetyMetrics {
         for accum in &self.retention_lag_ns_accum {
             accum.store(0, Ordering::Relaxed);
         }
-        for accum in &self.compaction_backlog_buckets_accum {
-            accum.store(0, Ordering::Relaxed);
-        }
-        for accum in &self.compaction_backlog_oldest_age_ns_accum {
-            accum.store(0, Ordering::Relaxed);
+        for unit in self.compaction_backlog_units.lock().values_mut() {
+            unit.reported_this_cycle = false;
         }
         for accum in &self.units_scan_failed_accum {
             accum.store(0, Ordering::Relaxed);
@@ -1306,20 +1404,12 @@ impl MaintenanceSafetyMetrics {
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        for (published, accum) in self
-            .compaction_backlog_buckets
-            .iter()
-            .zip(self.compaction_backlog_buckets_accum.iter())
-        {
-            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
-        for (published, accum) in self
-            .compaction_backlog_oldest_age_ns
-            .iter()
-            .zip(self.compaction_backlog_oldest_age_ns_accum.iter())
-        {
-            published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
-        }
+        // The compaction backlog was already replaced unit by unit. What is
+        // left is a unit no pass of this cycle reported: its scan failed, or
+        // this process no longer owns it.
+        self.compaction_backlog_units
+            .lock()
+            .retain(|_, unit| unit.reported_this_cycle);
         for (published, accum) in self
             .erasure_oldest_pending_age_ns
             .iter()
@@ -2777,6 +2867,10 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
         total.compaction_backlog_oldest_age_ns = total
             .compaction_backlog_oldest_age_ns
             .max(report.compaction_backlog_oldest_age_ns);
+        total.compaction_backlog_oldest_plannable_from_ns = earlier_of(
+            total.compaction_backlog_oldest_plannable_from_ns,
+            report.compaction_backlog_oldest_plannable_from_ns,
+        );
         total.retention_objects_deleted += report.retention_objects_deleted;
     }
 
@@ -3377,20 +3471,25 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
             units,
             move |(shard, owned, mut unit_memo)| async move {
                 let scan = if owned {
-                    Some(
-                        scan_and_maintain_with_memo(
-                            &mut unit_memo,
-                            store,
-                            clock_ref,
-                            compactor,
-                            retention,
-                            hold_ref,
-                            *tenant,
-                            signal,
-                            shard,
-                        )
-                        .await,
+                    let scan = scan_and_maintain_with_memo(
+                        &mut unit_memo,
+                        store,
+                        clock_ref,
+                        compactor,
+                        retention,
+                        hold_ref,
+                        *tenant,
+                        signal,
+                        shard,
                     )
+                    .await;
+                    // Here rather than with the accounting after the fan-out
+                    // joins: the backlog gauges must not wait for the pair's
+                    // other units, each of which can run for many minutes.
+                    if let Ok(report) = &scan {
+                        safety.record_unit_backlog(*tenant, signal, shard, report);
+                    }
+                    Some(scan)
                 } else {
                     None
                 };
@@ -3569,6 +3668,10 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                     total.compaction_backlog_oldest_age_ns = total
                         .compaction_backlog_oldest_age_ns
                         .max(report.compaction_backlog_oldest_age_ns);
+                    total.compaction_backlog_oldest_plannable_from_ns = earlier_of(
+                        total.compaction_backlog_oldest_plannable_from_ns,
+                        report.compaction_backlog_oldest_plannable_from_ns,
+                    );
                     total.retention_objects_deleted += report.retention_objects_deleted;
                     deleted += report.retention_objects_deleted;
                 }
@@ -7932,7 +8035,7 @@ mod tests {
 
         assert!(store.get(&unreferenced_leaf, GetRange::Full).await.is_err());
         assert!(store.get(&referenced_leaf, GetRange::Full).await.is_ok());
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         assert_eq!(
             snapshot.catalog_objects_deleted,
             vec![
@@ -12294,7 +12397,7 @@ mod tests {
             store.get(&dreq_key, GetRange::Full).await.is_ok(),
             "the .dreq outlives its horizon while the input its rewrite superseded is held"
         );
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let held: Vec<(Signal, u64)> = snapshot
             .signals
             .iter()
@@ -14512,7 +14615,13 @@ mod tests {
     /// what makes a gauge test speak about the sample an operator's alert
     /// rule reads.
     fn rendered_metrics(safety: &MaintenanceSafetyMetrics) -> String {
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety);
+        rendered_metrics_at(safety, 0)
+    }
+
+    /// [`rendered_metrics`] for a scrape at `now_ns`, the instant the
+    /// compaction backlog's oldest age is measured to.
+    fn rendered_metrics_at(safety: &MaintenanceSafetyMetrics, now_ns: i64) -> String {
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety, now_ns);
         crate::metrics::render(
             crate::config::Mode::Maintain,
             &StoreMetricsSnapshot::default(),
@@ -14667,46 +14776,66 @@ mod tests {
         );
     }
 
-    /// The compaction backlog publishes the per-cycle SUM of its units' bucket
-    /// counts and the per-cycle MAXIMUM of their oldest ages, in seconds, reads
-    /// the previous complete values mid-cycle, and falls to 0 after a cycle
-    /// with no backlog (issue #3853). Two metrics units at 3 buckets, 11,220 s
-    /// and 2 buckets, 4,020 s publish 5 and 11,220.
-    #[test]
-    fn compaction_backlog_publishes_the_cycle_sum_and_the_oldest_age() {
-        let safety = MaintenanceSafetyMetrics::default();
-        let backlog = |safety: &MaintenanceSafetyMetrics, signal| {
+    /// One unit's pass report as far as the compaction backlog reads it:
+    /// `buckets` left waiting, the oldest plannable since
+    /// `oldest_plannable_from_ns`.
+    fn backlog_report(buckets: usize, oldest_plannable_from_ns: Option<i64>) -> MaintainReport {
+        MaintainReport {
+            compaction_backlog_buckets: buckets,
+            compaction_backlog_oldest_plannable_from_ns: oldest_plannable_from_ns,
+            ..Default::default()
+        }
+    }
+
+    /// `(buckets, oldest age in ns)` of `signal`'s compaction backlog as a
+    /// scrape at `now_ns` reads it.
+    fn backlog_at(safety: &MaintenanceSafetyMetrics, signal: Signal, now_ns: i64) -> (u64, i64) {
+        let reading = safety.compaction_backlog(signal);
+        assert_eq!(
             (
                 safety.compaction_backlog_buckets(signal),
-                safety.compaction_backlog_oldest_age_ns(signal),
-            )
-        };
+                safety.compaction_backlog_oldest_age_ns(signal, now_ns)
+            ),
+            (reading.buckets, reading.oldest_age_ns(now_ns)),
+            "the two per-figure accessors agree with the paired reading"
+        );
+        (reading.buckets, reading.oldest_age_ns(now_ns))
+    }
+
+    const BACKLOG_SECOND_NS: i64 = 1_000_000_000;
+    /// The scrape instant the synthetic backlog tests measure ages to.
+    const BACKLOG_NOW_NS: i64 = 1_700_000_000 * BACKLOG_SECOND_NS;
+
+    /// The compaction backlog reads the SUM of its units' bucket counts and
+    /// the age of the single oldest bucket among them, in seconds, and reads
+    /// 0 and 0 once every unit's pass leaves nothing waiting (issue #3853).
+    /// Two metrics units at 3 buckets, 11,220 s and 2 buckets, 4,020 s read 5
+    /// and 11,220.
+    #[test]
+    fn compaction_backlog_sums_the_units_and_ages_the_oldest_bucket() {
+        let tenant = TenantId::new("acme").hash();
+        let safety = MaintenanceSafetyMetrics::default();
+        let backlog = |signal| backlog_at(&safety, signal, BACKLOG_NOW_NS);
+        assert_eq!(backlog(Signal::Metrics), (0, 0), "nothing recorded yet");
 
         safety.begin_scan_cycle();
-        for (buckets, age_ns) in [(3, 11_220_000_000_000), (2, 4_020_000_000_000)] {
-            safety.record_scan(
+        for (shard, buckets, age_s) in [(0, 3, 11_220), (1, 2, 4_020)] {
+            safety.record_unit_backlog(
+                tenant,
                 Signal::Metrics,
-                &MaintainReport {
-                    compaction_backlog_buckets: buckets,
-                    compaction_backlog_oldest_age_ns: age_ns,
-                    ..Default::default()
-                },
+                shard,
+                &backlog_report(buckets, Some(BACKLOG_NOW_NS - age_s * BACKLOG_SECOND_NS)),
             );
         }
-        assert_eq!(
-            backlog(&safety, Signal::Metrics),
-            (0, 0),
-            "mid-cycle, before publish, the gauges hold the previous complete values"
-        );
         safety.publish_scan_cycle();
         assert_eq!(
-            backlog(&safety, Signal::Metrics),
-            (5, 11_220_000_000_000),
+            backlog(Signal::Metrics),
+            (5, 11_220 * BACKLOG_SECOND_NS),
             "the count sums the units and the age is the older unit's"
         );
-        assert_eq!(backlog(&safety, Signal::Logs), (0, 0));
+        assert_eq!(backlog(Signal::Logs), (0, 0));
 
-        let body = rendered_metrics(&safety);
+        let body = rendered_metrics_at(&safety, BACKLOG_NOW_NS);
         for sample in [
             "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 5\n",
             "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 11220\n",
@@ -14716,12 +14845,505 @@ mod tests {
             assert!(body.contains(sample), "missing {sample:?}:\n{body}");
         }
 
-        // A scan-scope cycle clears both, and a cycle with nothing waiting
-        // publishes 0 and 0.
+        // A scan-scope cycle whose passes leave nothing waiting reads 0 and 0.
         safety.begin_scan_cycle_scoped(PassScope::Scan);
-        safety.record_scan(Signal::Metrics, &MaintainReport::default());
+        for shard in [0, 1] {
+            safety.record_unit_backlog(tenant, Signal::Metrics, shard, &backlog_report(0, None));
+        }
         safety.publish_scan_cycle();
-        assert_eq!(backlog(&safety, Signal::Metrics), (0, 0));
+        assert_eq!(backlog(Signal::Metrics), (0, 0));
+        let body = rendered_metrics_at(&safety, BACKLOG_NOW_NS);
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 0\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 0\n",
+        ] {
+            assert!(body.contains(sample), "missing {sample:?}:\n{body}");
+        }
+    }
+
+    /// Issue #3853: a unit's backlog is read as soon as its pass returns,
+    /// while the cycle's other units have not run, and the age is measured
+    /// at the scrape, so it advances with the clock between passes.
+    ///
+    /// The previous cycle left unit 0 one bucket, plannable for 9,000 s. In
+    /// this cycle unit 0's pass compacts it and leaves a younger one,
+    /// plannable for A = 1,800 s when the pass returns. Before unit 1's pass
+    /// and before the cycle ends, a scrape reads 1 bucket at 1,800 s, and
+    /// one 1,020 s later reads 2,820 s. Unit 1's pass then adds 2 buckets,
+    /// the oldest plannable for 4,000 s.
+    #[test]
+    fn a_units_backlog_is_read_when_its_pass_returns_and_ages_with_the_clock() {
+        let s = BACKLOG_SECOND_NS;
+        let tenant = TenantId::new("acme").hash();
+        let safety = MaintenanceSafetyMetrics::default();
+        let cycle_1_end = BACKLOG_NOW_NS;
+
+        safety.begin_scan_cycle();
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Metrics,
+            0,
+            &backlog_report(1, Some(cycle_1_end - 9_000 * s)),
+        );
+        safety.record_unit_backlog(tenant, Signal::Metrics, 1, &backlog_report(0, None));
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, cycle_1_end),
+            (1, 9_000 * s)
+        );
+
+        // Cycle 2 opens 600 s later. Opening it changes no figure.
+        let pass_0_end = cycle_1_end + 600 * s;
+        safety.begin_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, pass_0_end),
+            (1, 9_600 * s),
+            "a unit the cycle has not reached keeps its last pass's bucket, aged to the scrape"
+        );
+
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Metrics,
+            0,
+            &backlog_report(1, Some(pass_0_end - 1_800 * s)),
+        );
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, pass_0_end),
+            (1, 1_800 * s),
+            "mid-cycle, the pass that just returned is what a scrape reads"
+        );
+        let between_passes = pass_0_end + 1_020 * s;
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, between_passes),
+            (1, 2_820 * s),
+            "a scrape between passes reads the age advanced by the clock"
+        );
+        let body = rendered_metrics_at(&safety, between_passes);
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 1\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 2820\n",
+        ] {
+            assert!(body.contains(sample), "missing {sample:?}:\n{body}");
+        }
+
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Metrics,
+            1,
+            &backlog_report(2, Some(between_passes - 4_000 * s)),
+        );
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, between_passes),
+            (3, 4_000 * s),
+            "the second unit's pass adds its buckets and its older bucket"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, between_passes),
+            (3, 4_000 * s),
+            "ending the cycle drops nothing a pass of it reported"
+        );
+    }
+
+    /// A unit whose pass compacted everything it had waiting leaves the
+    /// backlog when that pass returns, before the cycle ends. A unit no pass
+    /// of the cycle reported (its scan failed) keeps its figures until the
+    /// cycle ends and is dropped then.
+    #[test]
+    fn a_drained_unit_leaves_at_its_pass_and_an_unreported_one_at_cycle_end() {
+        let s = BACKLOG_SECOND_NS;
+        let now = BACKLOG_NOW_NS;
+        let tenant = TenantId::new("acme").hash();
+        let safety = MaintenanceSafetyMetrics::default();
+
+        safety.begin_scan_cycle();
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Logs,
+            0,
+            &backlog_report(2, Some(now - 7_000 * s)),
+        );
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Logs,
+            1,
+            &backlog_report(1, Some(now - 5_000 * s)),
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(backlog_at(&safety, Signal::Logs, now), (3, 7_000 * s));
+
+        safety.begin_scan_cycle();
+        safety.record_unit_backlog(tenant, Signal::Logs, 0, &backlog_report(0, None));
+        assert_eq!(
+            backlog_at(&safety, Signal::Logs, now),
+            (1, 5_000 * s),
+            "the drained unit's buckets leave mid-cycle, when its pass returns"
+        );
+        safety.record_scan_failed(Signal::Logs);
+        assert_eq!(
+            backlog_at(&safety, Signal::Logs, now),
+            (1, 5_000 * s),
+            "a unit whose scan failed keeps its last figures while the cycle runs"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Logs, now),
+            (0, 0),
+            "and is dropped when the cycle ends without a report for it"
+        );
+    }
+
+    /// Passes every request through to `inner`, and while armed reads the
+    /// metrics compaction backlog the first time a request lists under
+    /// `trigger_prefix`: once on the clock as that request found it, then
+    /// again after moving the clock forward by `elapsed_ns`. With one unit
+    /// at a time and `trigger_prefix` the second shard's commit prefix, that
+    /// request is the second shard's pass starting, so both readings are
+    /// taken between the two passes of one cycle.
+    struct BetweenPassesProbe<S> {
+        inner: S,
+        trigger_prefix: String,
+        safety: Arc<MaintenanceSafetyMetrics>,
+        clock: FixedClock,
+        elapsed_ns: i64,
+        armed: std::sync::atomic::AtomicBool,
+        readings: parking_lot::Mutex<Vec<BetweenPassesReading>>,
+    }
+
+    /// What [`BetweenPassesProbe`] read: `(buckets, oldest age in ns)` when
+    /// the second pass started and after the clock moved, and the scrape
+    /// body at that later instant.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BetweenPassesReading {
+        at_pass_end: (u64, i64),
+        after_elapsed: (u64, i64),
+        body_after_elapsed: String,
+    }
+
+    impl<S> BetweenPassesProbe<S> {
+        fn observe(&self, prefix: &str) {
+            if !prefix.starts_with(&self.trigger_prefix)
+                || !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            let at_pass_end = backlog_at(&self.safety, Signal::Metrics, self.clock.now_ns());
+            self.clock.set(self.clock.now_ns() + self.elapsed_ns);
+            let now_ns = self.clock.now_ns();
+            self.readings.lock().push(BetweenPassesReading {
+                at_pass_end,
+                after_elapsed: backlog_at(&self.safety, Signal::Metrics, now_ns),
+                body_after_elapsed: rendered_metrics_at(&self.safety, now_ns),
+            });
+        }
+
+        /// Arm the probe for one cycle and return what it read last time.
+        fn rearm(&self) -> Option<BetweenPassesReading> {
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.readings.lock().pop()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<S: ObjectStoreBackend> ObjectStoreBackend for BetweenPassesProbe<S> {
+        async fn put(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            opts: PutOptions,
+        ) -> Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+            range: GetRange,
+        ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+            self.inner.get(key, range).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<ravel_object_store::PageToken>,
+        ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+            self.observe(prefix);
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+            self.observe(prefix);
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> ravel_object_store::Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// When [`held_bucket_fixture`]'s clock stands, which is when the first
+    /// pass over its bucket runs: 1,700,000,001 s.
+    const HELD_PASS_NS: i64 = 1_700_000_001 * BACKLOG_SECOND_NS;
+    /// The fixture's bucket became plannable 7,500 s after the epoch, so at
+    /// [`HELD_PASS_NS`] it has been plannable for A = 1,699,992,501 s.
+    const HELD_AGE_NS: i64 = 1_699_992_501 * BACKLOG_SECOND_NS;
+    /// How far the fixture's probe moves the clock between its two readings.
+    const HELD_ELAPSED_NS: i64 = 1_020 * BACKLOG_SECOND_NS;
+
+    /// Tenant `acme` with one compactable hour-0 metrics bucket on shard 0
+    /// whose claim another attempt holds on a 3 s lease, so a pass at
+    /// [`HELD_PASS_NS`] leaves the bucket waiting; shard 1 holds nothing. The
+    /// store is a [`BetweenPassesProbe`], not yet armed, that reads the
+    /// gauges when shard 1's pass starts.
+    struct HeldBucketFixture {
+        store: BetweenPassesProbe<MemoryStore>,
+        clock: FixedClock,
+        tenant: TenantHash,
+        config: CompactorConfig,
+        safety: Arc<MaintenanceSafetyMetrics>,
+    }
+
+    async fn held_bucket_fixture() -> HeldBucketFixture {
+        const S: i64 = BACKLOG_SECOND_NS;
+        const LEASE: std::time::Duration = std::time::Duration::from_secs(3);
+        const PLANNABLE_FROM_NS: i64 = 7_500 * S;
+        let written_ns = HELD_PASS_NS - S;
+
+        let inner = MemoryStore::new();
+        inner.set_clock_ms((written_ns / 1_000_000) as u64);
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        for seq in 1..=2 {
+            publish_compactable_input(&inner, &tenant_id, 0, seq).await;
+        }
+        let clock = FixedClock::new(written_ns);
+        let waiting = Bucket::new(tenant, Signal::Metrics, 0, 0);
+        let holder = ravel_maintain::claim_guard::ClaimGuard::new(
+            &waiting,
+            &ClaimParticipant::new(
+                Uuid::from_u128(0xC1A1),
+                Arc::new(clock.clone()) as Arc<dyn Clock>,
+            ),
+            ravel_fleet::claim::ClaimConfig {
+                lease_duration: LEASE,
+                ..ravel_fleet::claim::ClaimConfig::default()
+            },
+            None,
+        );
+        assert!(matches!(
+            holder.acquire(&inner).await.expect("holder acquires"),
+            ravel_maintain::claim_guard::Acquire::Acquired
+        ));
+
+        let config = CompactorConfig {
+            coordination: Coordination::On,
+            claim_min_input_bytes: 1,
+            claim_lease_duration: LEASE,
+            ..CompactorConfig::default()
+        };
+        assert_eq!(
+            ravel_maintain::late_commit::plannable_from_ns(&waiting, &config),
+            PLANNABLE_FROM_NS,
+            "hour 0 ends at 3,600 s and the default seal margin is 3,900 s"
+        );
+        assert_eq!(HELD_PASS_NS - PLANNABLE_FROM_NS, HELD_AGE_NS);
+        clock.set(HELD_PASS_NS);
+        let safety = Arc::new(MaintenanceSafetyMetrics::default());
+        let store = BetweenPassesProbe {
+            inner,
+            trigger_prefix: keys::commit_shard_prefix(&tenant, Signal::Metrics, 1).expect("prefix"),
+            safety: Arc::clone(&safety),
+            clock: clock.clone(),
+            elapsed_ns: HELD_ELAPSED_NS,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            readings: parking_lot::Mutex::new(Vec::new()),
+        };
+        HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        }
+    }
+
+    /// Issue #3853, through the real tick: a cycle of two shard passes, one
+    /// at a time, over [`held_bucket_fixture`]. Shard 0's pass leaves its
+    /// bucket waiting at age A = 1,699,992,501 s.
+    ///
+    /// Between the two passes, before the cycle ends, a scrape reads 1
+    /// bucket at A, and one 1,020 s later reads A + 1,020 s. Ending the
+    /// cycle changes neither figure. In the next cycle the lease has run out,
+    /// shard 0's pass steals the claim and compacts, and the scrape between
+    /// its passes already reads 0 and 0.
+    #[tokio::test]
+    async fn the_backlog_gauges_are_current_between_the_shard_passes_of_one_cycle() {
+        const S: i64 = BACKLOG_SECOND_NS;
+        const ELAPSED_NS: i64 = HELD_ELAPSED_NS;
+        const AGE_NS: i64 = HELD_AGE_NS;
+        let HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        } = held_bucket_fixture().await;
+        let retention = RetentionConfig::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let mut memo = MaintainMemo::with_default_interval();
+        // One unit at a time, so shard 1's pass starts after shard 0's ended.
+        let worker = WorkerSet::new(0, Duration::from_secs(60), 3, 1);
+        let live = worker.solo_live_set();
+
+        // Cycle 1: the claim is held, so shard 0's pass leaves its bucket.
+        let pass_0_ns = HELD_PASS_NS;
+        assert_eq!(clock.now_ns(), pass_0_ns);
+        assert_eq!(store.rearm(), None);
+        safety.begin_scan_cycle();
+        let first = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &live,
+        )
+        .await;
+        assert_eq!(
+            (first.claim_skipped, first.compacted),
+            (1, 0),
+            "the held claim leaves the bucket waiting"
+        );
+        let between = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            between.at_pass_end,
+            (1, AGE_NS),
+            "between the cycle's two passes the gauges read the pass that just returned"
+        );
+        assert_eq!(
+            between.after_elapsed,
+            (1, AGE_NS + ELAPSED_NS),
+            "a scrape between passes reads the age advanced by the clock"
+        );
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 1\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 1699993521\n",
+        ] {
+            assert!(
+                between.body_after_elapsed.contains(sample),
+                "missing {sample:?}:\n{}",
+                between.body_after_elapsed
+            );
+        }
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (1, AGE_NS + ELAPSED_NS),
+            "ending the cycle changes neither figure"
+        );
+
+        // Cycle 2, 600 s on and long past the 3 s lease: shard 0's pass steals
+        // the claim and compacts, and the bucket leaves the gauges when that
+        // pass returns.
+        clock.set(pass_0_ns + ELAPSED_NS + 600 * S);
+        safety.begin_scan_cycle();
+        let second = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &live,
+        )
+        .await;
+        assert_eq!((second.compacted, second.claim_skipped), (1, 0));
+        let between = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            (between.at_pass_end, between.after_elapsed),
+            ((0, 0), (0, 0)),
+            "a bucket compacted mid-cycle is gone before the cycle ends"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(backlog_at(&safety, Signal::Metrics, clock.now_ns()), (0, 0));
+    }
+
+    /// A unit this process stopped owning keeps its backlog while the cycle
+    /// that no longer scans it runs, and leaves when that cycle ends. Alone,
+    /// the worker leaves [`held_bucket_fixture`]'s shard 0 bucket waiting in
+    /// cycle 1. Before cycle 2 a peer joins that outweighs it for shard 0,
+    /// so cycle 2 scans shard 1 only: the scrape taken as that pass starts
+    /// still reads 1 bucket, aged to the scrape, and the end of the cycle
+    /// drops it to 0 and 0.
+    #[tokio::test]
+    async fn a_unit_this_process_stopped_owning_leaves_the_backlog_when_the_cycle_ends() {
+        const S: i64 = BACKLOG_SECOND_NS;
+        let HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        } = held_bucket_fixture().await;
+        let retention = RetentionConfig::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let mut memo = MaintainMemo::with_default_interval();
+        let worker = pinned_worker();
+        let alone = worker.solo_live_set();
+        let with_peer = vec![PINNED_WORKER_ID, PINNED_PEER_ID];
+        assert_eq!(
+            [0, 1].map(|shard| worker.owns_unit(&with_peer, &tenant, Signal::Metrics, shard)),
+            [false, true],
+            "the peer takes shard 0 and leaves shard 1"
+        );
+
+        safety.begin_scan_cycle();
+        let first = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &alone,
+        )
+        .await;
+        safety.publish_scan_cycle();
+        assert_eq!(first.claim_skipped, 1);
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (1, HELD_AGE_NS)
+        );
+
+        clock.set(HELD_PASS_NS + 600 * S);
+        assert_eq!(store.rearm(), None, "the probe was not armed in cycle 1");
+        safety.begin_scan_cycle();
+        let second = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &with_peer,
+        )
+        .await;
+        assert_eq!(
+            (second.claim_skipped, second.compacted),
+            (0, 0),
+            "shard 0 is the peer's now, so no pass of this process read its bucket"
+        );
+        let during = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            (during.at_pass_end, during.after_elapsed),
+            (
+                (1, HELD_AGE_NS + 600 * S),
+                (1, HELD_AGE_NS + 600 * S + HELD_ELAPSED_NS)
+            ),
+            "while the cycle runs the unit keeps its last pass's bucket, aged to the scrape"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (0, 0),
+            "the cycle ended without a pass over the unit"
+        );
     }
 
     /// One tick over a tenant with two metrics shards: shard 0's commit listing
@@ -19381,7 +20003,7 @@ mod alert_retention_tests {
                 meta.key
             );
         }
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         assert_eq!(
             snapshot.unmaintained_superseded,
             vec![
