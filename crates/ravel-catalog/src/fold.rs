@@ -8049,9 +8049,10 @@ impl Catalog {
         for ckey in &compaction_keys {
             let record = self
                 .load_and_validate_compaction(tenant, signal, shard, ckey, accounting)
-                .await?;
+                .await;
             counters.get_requests += 1;
             counters.commit_record_gets += 1;
+            let record = record?;
             compaction_records.push(((*ckey).to_string(), record));
         }
 
@@ -8061,9 +8062,10 @@ impl Catalog {
         for rkey in &rewrite_keys {
             let record = self
                 .load_and_validate_rewrite(tenant, signal, shard, rkey, accounting)
-                .await?;
+                .await;
             counters.get_requests += 1;
             counters.commit_record_gets += 1;
+            let record = record?;
             rewrite_records.push(((*rkey).to_string(), record));
         }
 
@@ -8177,10 +8179,15 @@ impl Catalog {
         // listing order (`buffered`, not `buffer_unordered`), so the first
         // listed of two records sharing an identity is still the one
         // `fold_in_entry` keeps, and the first listed failure is the one
-        // returned.
+        // returned. After the first error no further read starts, and the
+        // reads already started run to completion and are counted, so the
+        // counters match the GETs the store saw on the error path too.
         let concurrency = self.config().fold_bucket_concurrency.max(1);
         let l0_keys = &l0_keys;
+        let admitting = std::sync::atomic::AtomicBool::new(true);
+        let admitting = &admitting;
         let mut records = stream::iter(0..l0_keys.len())
+            .take_while(move |_| std::future::ready(admitting.load(std::sync::atomic::Ordering::Relaxed)))
             .map(|index| async move {
                 let key = l0_keys[index];
                 let record = self
@@ -8189,20 +8196,37 @@ impl Catalog {
                 (key, record)
             })
             .buffered(concurrency);
+        let mut first_error: Option<CatalogError> = None;
         while let Some((key, record)) = records.next().await {
-            let record = record?;
             counters.get_requests += 1;
             counters.commit_record_gets += 1;
-            if excluded.contains(&(
-                record.writer_id.clone(),
-                record.writer_epoch,
-                record.writer_seq,
-            )) {
+            if first_error.is_some() {
                 continue;
             }
-            let entry = build_snapshot_entry(key, &record, coverage)?;
-            let is_canonical = hour == entry.ingest_hour_bucket;
-            contributed.push((entry, is_canonical));
+            let entry = record.and_then(|record| {
+                if excluded.contains(&(
+                    record.writer_id.clone(),
+                    record.writer_epoch,
+                    record.writer_seq,
+                )) {
+                    return Ok(None);
+                }
+                build_snapshot_entry(key, &record, coverage).map(Some)
+            });
+            match entry {
+                Ok(Some(entry)) => {
+                    let is_canonical = hour == entry.ingest_hour_bucket;
+                    contributed.push((entry, is_canonical));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    admitting.store(false, std::sync::atomic::Ordering::Relaxed);
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         Ok(contributed)
