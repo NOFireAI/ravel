@@ -3083,9 +3083,11 @@ async fn without_a_topk_the_count_rule_stands() {
         Statement {
             total_order: true,
             read_cache: false,
-            // The newest object, a medium one, fills the heap; of the other
-            // eleven whole-object units the catalog spans exclude all but
-            // the large object that holds the late row.
+            // Without a read cache every object is one unit on its catalog
+            // span. The large object that holds the late row and the newest
+            // object, a medium one, are read, one GET each; their rows fill
+            // the heap and every other unit is excluded, the other three
+            // large objects' 27 blocks among them.
             ..Statement::new(
                 "a TopK on ts with no read cache",
                 "ts DESC, body",
