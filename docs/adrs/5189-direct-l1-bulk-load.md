@@ -1,0 +1,426 @@
+# ADR-5189: A bulk logs load can publish L1 parts directly
+
+Status: Proposed. Issue #5189. The number is the issue number. This ADR
+changes no code, no stored object and no normative document. If an owner
+accepts it, the documents named under "Documents that change on acceptance"
+change in the same commits as the code, not before.
+
+Every figure below is marked measured, derived or predicted, with its
+source.
+
+## Context
+
+### Where a bulk load's time goes
+
+Issue #5189 measured one searchbench load of the 1B logs tenant end to end
+(run `searchbench-20261214T165301Z-25049-9034`, main `4a7fb7c74`; the timed
+load is ADR-4991 decision 4, docs/adrs/4991-searchbench-on-s3.md:128):
+
+| Phase | Wall seconds | Kind and source |
+|---|---|---|
+| Ingest (`ravel-cli load`) | 879 | measured, issue #5189 phase table |
+| Seal wait | 2,340 | measured, issue #5189 phase table |
+| Compaction to settled | 2,735 | measured, issue #5189 phase table |
+| Fold | 345 | measured, issue #5189 phase table |
+| Whole load | 6,306 | measured, issue #5189 phase table; the four rows sum to 6,299, and the 7 s left are the load's other steps |
+| Compaction CPU | 2,531 of 5,724 core-seconds (44%) | measured, issue #5189 phase table; the share is derived |
+
+### What a row pays today
+
+Each row is decoded from Parquet, routed to its shard, sorted into an L0
+block, encoded at zstd level 3, hashed and PUT as an L0 object with a
+commit record (crates/ravel-ingest/src/log_shard.rs:1127, the L0
+`RlogWriter`; the level is the ingest default,
+crates/ravel-ingest/src/config.rs:1782). After the hour seals, compaction
+GETs every L0 object, decodes it, restores the merge order, encodes again
+at zstd level 3, hashes and PUTs the L1 parts and the compaction record
+(crates/ravel-maintain/src/rlog.rs:1372, the merge entry; the level is the
+maintain default, crates/ravel-maintain/src/config.rs:1759). Every row is
+encoded twice and decoded from the store once between the two encodes.
+
+### What the contracts say
+
+Two sentences stand in the way of skipping the first encode:
+
+- docs/catalog-and-mvcc.md:4310-4313: a compaction run writes its L1
+  segments, then publishes one `CompactionRecord` that "names its exact
+  input set", the sorted `(writer_id, writer_epoch, writer_seq)` list.
+- docs/guides/ingest.md:754-757: the loader is an in-process caller of the
+  log ingest router and "is not a parallel write path".
+
+### What is left after issues #5187 and #3243
+
+The plan for issue #5189 takes those two issues as landing first. In its
+derivation they remove the seal wait from the load's wall time and divide
+compaction's wall time by 8 (derived, issue #5189 plan; the division by 8
+does not hold, see the next section):
+
+    879 + 2,735 / 8 + 345 = 1,566 s
+
+This ADR removes compaction from the load. Its floor is ingest plus fold,
+879 + 345 = 1,224 s, plus the spill this ADR adds (derived). So on top of
+those two issues it can win at most 1,566 - 1,224 = 342 s, 22% of the
+1,566 s wall, and up to the 2,531 compaction core-seconds (derived, from
+the measured table above). Whether that is worth a second write path is
+what decision 12 decides.
+
+### What issue #5187 found after the plan
+
+The result comment of 2026-12-15 on issue #5187 postdates the plan. Run
+three buckets at once with the default 20 GiB cursor budget, compaction
+failed closed on the five 801-input buckets of the 1B searchbench tenant,
+and the three buckets that did compact took 32 to 35 percent longer each
+than each took alone (measured 2026-12-15, issue #5187 result comment).
+Compaction wall time therefore does not divide by the bucket count, so the
+2,735 / 8 = 342 s for compaction at eight buckets at once does not hold.
+The 1,566 s wall built on it is not reachable with the bucket concurrency
+flag alone, and the 342 s gain ceiling and its 22% above rest on the same
+division and fall with it. This ADR recomputes none of them; tenant run 3
+of D12 measures the figure they stood in for.
+
+### The building block
+
+The ADR-3853 scatter route already decodes each L0 row once into scratch
+extents, orders them and encodes once through the shared `RlogWriter`
+(docs/adrs/3853-two-level-rlog-merge.md:1511-1552, S1; scratch extents
+S4 at :1617; scratch factor at :3783). A loader already holds decoded rows,
+so the scatter build can take its rows from the loader instead of from L0
+objects, and the L0 encode, PUT, GET and decode drop out.
+
+## Decision
+
+```mermaid
+flowchart LR
+    subgraph today [Today]
+        A1[Parquet file] --> A2[decode and route per shard]
+        A2 --> A3[L0 objects and commit records]
+        A3 --> A4[wait for the seal]
+        A4 --> A5[compaction: GET, decode, order, encode]
+        A5 --> A6[L1 parts and compaction record]
+    end
+    subgraph direct [load --direct-l1]
+        B1[Parquet file] --> B2[decode and route per shard]
+        B2 --> B3[scratch extents<br/>local, not durable]
+        B3 --> B4[order and encode once<br/>shared RlogWriter]
+        B4 --> B5[PUT L1 parts]
+        B5 --> B6[conservation check]
+        B6 --> B7[PUT compaction record<br/>naming elided inputs]
+        B7 --> B8[acknowledge rows]
+    end
+    A6 --> R[reader: LIST the bucket, include the record's parts;<br/>a token for an elided input gets NotFound on its commit key<br/>and is satisfied by the record that names it]
+    B7 --> R
+```
+
+### D1. Scope
+
+An opt-in flag, `ravel-cli load --direct-l1`. Logs only. The loader refuses
+it for a tenant with a clustering key, because the scatter build needs a
+merge width of 1 ns, which only a bucket with no sort descriptor has
+(ADR-3853 S2, docs/adrs/3853-two-level-rlog-merge.md:1553-1567). Without
+the flag the load path is unchanged.
+
+### D2. The record
+
+One version 1 `CompactionRecord` per shard and ingest hour, level 1,
+published with `CreateIfAbsent`. No proto change. Its inputs are elided
+inputs: commit identities the loader reserves and never publishes as L0.
+One identity per record: a fresh writer uuid per load, the epoch drawn as
+`draw_writer_identity` draws it (crates/ravel-ingest/src/router.rs:274-277:
+`rng.new_uuid()` and the clock's whole seconds), and seq 0. The record key
+is the existing `l1.<input_set_hash16>.cmt` shape
+(crates/ravel-commit/src/keys.rs:553), so the hash differs per load.
+
+On acceptance the catalog document's sentence becomes: the record names its
+exact input set, and an input may be elided, meaning its rows are carried by
+the parts and no L0 object was ever published under it.
+
+### D3. Equivalence
+
+A direct-loaded bucket is in the state a compacted bucket reaches after the
+superseded-input sweep (ADR-0018 decision 6,
+docs/adrs/0018-l0-l1-compaction.md:195-211): a compaction record and its
+parts, and no L0 commit record or data object for any input it names.
+Readers and sweeps already handle that state, because every compacted bucket
+whose superseded-input sweep has run is in it. Token resolution is ADR-0018 decision 5
+(docs/adrs/0018-l0-l1-compaction.md:183-194): a token whose commit record
+GET returns NotFound is satisfied by the compaction record whose input list
+names it.
+
+The proof is task S0-3 of the task decomposition below, acceptance test
+`elided_input_bucket::bucket_whose_inputs_never_existed_reads_and_sweeps_as_swept`
+(crates/ravel-maintain/tests/elided_input_bucket.rs, not yet written).
+S0-3 has not run, so there is no outcome table: this decision is a claim,
+not a result, until S0-3 produces one. The result that changes it is any
+pass that reads, resolves or sweeps a bucket whose inputs never existed
+differently from a compacted, swept bucket, for example a reader that
+drops or doubles its rows, a token that does not resolve, or a sweep that
+deletes its parts. Then a version 1 record with elided inputs does not
+stand, and open decision 1 is reopened.
+
+### D4. The hour
+
+The ingest hour is pinned when a shard's first part PUT starts. The record
+must be published within `max_flush_lifetime` of the pin, or the load
+aborts and publishes nothing for that shard. That keeps the ADR-0010 writer
+interlock (docs/adrs/0010-spec-amendments-review-1.md:83-85): a write older
+than `max_flush_lifetime` is never published, so the fold seals the hour
+as it does for any flush (ADR-0018 decision 1,
+docs/adrs/0018-l0-l1-compaction.md:120-126).
+
+### D5. An exclusive bucket
+
+At the pin, and again before the record PUT, the loader lists the bucket's
+commit prefix and refuses if it holds any key. A commit that lands after the
+second listing is served as a late L0 is today: the resolver includes an L0
+record no input list names (ADR-0018 decision 5). A second compaction record
+in the bucket would be served too, but raises
+`compaction_input_set_conflicts`
+(crates/ravel-catalog/src/catalog.rs:4211-4224), and the compactor never
+touches a bucket that holds a compaction record again
+(crates/ravel-maintain/src/compact.rs:2719-2721, `AlreadyCompacted`).
+
+### D6. Order and bytes
+
+Rows are ordered by `(stream, ts, chunk ordinal, row ordinal)` and encoded
+once by the shared `RlogWriter` through the scatter build. The chunk ordinal
+stands where the scatter route has the canonical input ordinal (ADR-3853 S1,
+docs/adrs/3853-two-level-rlog-merge.md:1525-1533). For fixed input
+identities the parts equal what compaction publishes from the same rows in
+arrival order. That is a claim until task S0-2 of the task decomposition
+below produces its result, through acceptance test
+`ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes`.
+S0-2 has not run. The result that changes this decision is any byte
+difference between the parts built from directly written extents and the
+parts compaction publishes from the same rows and identities. Then the
+order or the encode path above is wrong, and the hits check and query
+figures of today's load do not carry over to a direct load (issue #5189,
+stage 0 item 3).
+
+Byte equality with a past load is not promised: writer ids are random
+(crates/ravel-ingest/src/router.rs:275), so the input set hash, the record
+key and the part keys differ per load.
+
+### D7. Conservation
+
+The rows routed to a shard, counted before the spill, must equal the rows
+the extents hold and the sum of the parts' record counts. A mismatch is a
+typed error and nothing is published for that shard. This is the ADR-0048
+compaction conservation gate (docs/consistency-model.md:724-727) with the
+loader's routed count in place of the inputs' `sample_count`.
+
+### D8. Acknowledgement and crash
+
+Rows are acknowledged, and the commit token printed, only after the record
+PUT. A crash before it leaves unreferenced parts that no reader serves,
+because a reader serves parts only through a record. A rerun draws a new
+identity (D2). Scratch is never read on recovery: the scratch directory
+follows ADR-3853 D2's lock and wipe rules
+(docs/adrs/3853-two-level-rlog-merge.md:1617-1648, S4).
+
+### D9. Stream order
+
+Extents need every stream's ordinal before the first spill. The loader
+first takes one pass over the mapped resource attribute columns to assign
+them.
+
+### D10. Memory and scratch
+
+The spill charges the loader's byte budget of ADR-2614 decision 5
+(docs/adrs/2614-loader-memory-typed-columnar-batch-and-byte-budget.md:161).
+The build runs under the merge memory tracker (ADR-3853 S5,
+docs/adrs/3853-two-level-rlog-merge.md:1650). Scratch is admitted at 3
+times the predicted stored bytes before the first write, under the lock and
+wipe rules of ADR-3853 D2. A real shard-hour spilled 1.985 to 2.015 times
+its stored bytes on the scatter route (measured, the real shard-hour scratch
+amendment, docs/adrs/3853-two-level-rlog-merge.md:3793-3797), and the
+compactor's route admits a unit only when 3 times its stored input bytes
+are free (:3808-3812). The loader takes the same factor.
+
+### D11. Cost report
+
+The load report gains: direct parts, records, scratch bytes, spill seconds,
+build seconds, and the PUT requests and wire bytes of the direct path under
+a phase of their own.
+
+### D12. Go or no-go
+
+Stage 0 of the plan for issue #5189 (section 4) sets the bands below; they
+are pre-registered on issue #5189 before the first run. The result column
+is empty until stage 0 runs.
+
+Executor runs use `rlog_compaction_profile`. Run E1 is the existing scatter
+arm: `--scatter --scratch-dir DIR --inputs 128 --streams 16
+--min-streams-per-object 16 --max-streams-per-object 16 --median-records
+250000 --min-records 200000 --max-records 300000 --seed 5189`, reading
+`spill_cpu_us_per_record`, `build_cpu_us_per_record` and `scratch_per_row`.
+Run E2 is the same binary with the `--direct-spill` flag of task S0-1.
+Tenant runs use run `searchbench-20261214T165301Z-25049-9034`: T1 reads
+`decode_wait` and `write_wait` from its `load-ingest-1.out` with no new
+run; T2 runs `rlog_compaction_profile --l0-dir` with `--scatter
+--scratch-dir` over the L0 objects of its largest shard-hour (182 million
+rows); T3 is one load with `--bucket-concurrency 8` after issues #5187 and
+#3243.
+
+The decision ratio is (direct spill + build) / (L0 encode + scatter spill
++ build), CPU per row, from runs E1 and E2.
+
+| Run | Band | Source | Result |
+|---|---|---|---|
+| E1 | `run.route` is scatter, else the run is void | the scatter route check, crates/ravel-bench/src/bin/rlog_compaction_profile.rs:4666 | |
+| E2 | rows spilled equal the bucket's rows, exactly | the ADR-0048 conservation gate, docs/consistency-model.md:724; issue #5189 plan section 4 | |
+| E2 | spill CPU per row at most 0.5 times L0 encode CPU per row | predicted; ADR-3853 budgets 2.0 us for ordering and scratch against 13.5 us for the final encode, docs/adrs/3853-two-level-rlog-merge.md:1508 | |
+| E2 | scratch at most 3.0 times the L0 stored bytes | the 300 percent scratch need, docs/adrs/3853-two-level-rlog-merge.md:3802 | |
+| E2 | peak RSS at most 12 GiB | predicted; ADR-3853 S5 RSS target, docs/adrs/3853-two-level-rlog-merge.md:1655 | |
+| E1, E2 | decision ratio at most 0.6 is go; above 0.8 is do not build; between is the owner's call | predicted, issue #5189 plan section 4; no measurement stands behind the cut points | |
+| T1 | miss: decode above 60% of the 879 s ingest, since the direct path keeps that part | 879 s measured 2026-12-14 (issue #5189 phase table); the 60% is predicted, issue #5189 plan section 4 | |
+| T2 | miss: route not scatter | crates/ravel-bench/src/bin/rlog_compaction_profile.rs:4666 | |
+| T2 | miss: scratch above 3.0 times the stored bytes | docs/adrs/3853-two-level-rlog-merge.md:3802 | |
+| T2 | miss: build CPU scaled to 1 B rows above 2,531 core-seconds | compaction CPU measured 2026-12-14 (issue #5189 phase table) | |
+| T3 | miss: ingest + compaction + fold at or under 1,400 s, under 13% left above the 1,224 s floor | predicted, issue #5189 plan section 4; the 1,224 s floor measured 2026-12-14; the 1,566 s it was set against is not reachable with the flag alone (Context, issue #5187 result comment of 2026-12-15) | |
+
+Tasks S0-2 and S0-3 are the other stage 0 items: each passes or fails, and
+D6 and D3 state what a failure changes.
+
+The ADR is not accepted while the decision ratio is above 0.8, or while the
+tenant run after issues #5187 and #3243 is at or under 1,400 s. Between 0.6
+and 0.8 the owner decides.
+
+### Tests that fail on a wrong implementation
+
+The task rows are those of the task decomposition below.
+
+| Decision | Task | What it catches |
+|---|---|---|
+| D2 | S0-3 | a record whose inputs a reader or token resolve cannot handle |
+| D3 | S0-3 | a reader or sweep that treats an elided input differently from a swept one |
+| D4 | T3, `crash_before_record_serves_and_acks_nothing` | a record PUT after pin plus `max_flush_lifetime` that is not aborted, under an injected clock |
+| D5 | T2, `direct_load_serves_each_row_once_and_resolves_its_token` | a commit key seeded before the pin or between the pin and the record PUT that is not refused |
+| D6 | S0-2 | parts that differ from compaction's over the same rows and identities |
+| D7 | T1, `direct_build_conserves_and_matches_compaction_bytes` | a dropped or duplicated row that publishes, asserted with `FaultStore` counters showing zero record PUTs |
+| D8 | T3, `crash_before_record_serves_and_acks_nothing` | a token printed before the record PUT, a rerun that reuses an identity, or a recovery that reads scratch |
+
+The acceptance test names of T2 and T3 pin the served-once and the
+crash-before-record cases. The late-record abort of D4 and the non-empty
+bucket refusal of D5 are cases their task rows must add; their names do
+not cover them, and no T row has a spec yet.
+
+## Rejected alternatives
+
+- **A record with empty inputs.** The input set hash would be constant, so
+  every such record in a bucket has one key
+  (crates/ravel-commit/src/keys.rs:553), and no commit token can resolve
+  through a record that names nothing.
+- **A version 3 record or a new key shape.** An older reader refuses a
+  record version above its ceiling (crates/ravel-commit/src/record.rs:58)
+  and an unknown key shape in the bucket listing
+  (crates/ravel-commit/src/keys.rs:1500), and either fails the whole
+  bucket. The supported-version sites change with it
+  (crates/ravel-commit/src/record.rs:16-20,
+  crates/ravel-maintain/src/compat_policy.rs:84-87,
+  crates/ravel-maintain/src/compat_init.rs:753,
+  crates/ravel-catalog/src/seal_divergence.rs:534). It buys an explicit
+  marker and no behaviour.
+- **Large sorted L0 objects and no compaction.** A bucket with two or more
+  of them is compacted anyway (`min_compaction_inputs` default 2,
+  crates/ravel-maintain/src/config.rs:1622), and compaction decodes and
+  re-encodes every row (ADR-3853 scatter amendment,
+  docs/adrs/3853-two-level-rlog-merge.md:1481-1487). A bucket left at L0
+  keeps the 4-range GET cap per L0 segment
+  (crates/ravel-query/src/fetcher.rs:411).
+- **L0 on local scratch, then compaction in the loader.** Identical bytes
+  by construction, but two encodes remain, so no CPU gain over issues
+  #5187 and #3243.
+- **A sort and encoder owned by the loader.** Forks the one writer, the
+  objection ADR-0979 raised and ADR-3853 S3 answered
+  (docs/adrs/3853-two-level-rlog-merge.md:1586-1615).
+- **Loading into a past, sealed hour.** Publishes rows into an hour the
+  fold already sealed.
+
+## Consequences
+
+- Logs gain a second write path. The documents listed below change in the
+  same commits as the code.
+- A reader sees a direct-loaded bucket appear whole at the record PUT, not
+  object by object.
+- A direct-loaded bucket is never compacted again (D5).
+- A compaction record no longer proves that its inputs once existed in the
+  store.
+- A crashed direct load into an empty bucket leaves its parts until
+  retention removes them: the unreferenced-part rule acts only in a bucket
+  that holds a record or a tombstone
+  (crates/ravel-maintain/src/sweep.rs:3911-3913).
+- The loader needs local scratch of about 3 times the stored bytes of the
+  shards it holds at once (D10).
+- Metrics and spans are unchanged.
+
+### Documents that change on acceptance
+
+A grep of docs/ and README.md for "exact input set" and "parallel write
+path" found these. None is edited by this ADR.
+
+- docs/catalog-and-mvcc.md:4310-4313, the compaction protocol: an input may
+  be elided (D2).
+- docs/consistency-model.md:709-711, the compaction protocol summary: same.
+- docs/concepts.md:317, compaction step 3: same.
+- docs/guides/ingest.md:754-757, bulk import: `--direct-l1` is a second
+  write path for logs.
+- docs/deletion-and-gc.md:598, superseded input and unreferenced part: a
+  record whose inputs never existed, and the crashed-load parts of the
+  Consequences above.
+
+Checked and not affected: docs/adrs/0064-selective-subject-erasure.md:224
+(a `RewriteRecord`, not a compaction record), and the "parallel write path"
+hits in docs/adrs/0042-compliance-custody.md:112,
+docs/adrs/0055-storage-credential-scoping.md:30 and
+docs/adrs/2637-raw-key-s3-listing.md:378 (a write path that bypasses
+`ObjectStoreBackend`; the direct load does not).
+
+## Task decomposition
+
+From the plan's task table (issue #5189, plan section 5). The S0 rows may
+start now. The T rows wait for this ADR to be accepted and have no spec
+yet.
+
+| ID | Title | Crates | Predicted files | Depends on | Acceptance test | Risk | Implementer | gate_tier | disk_floor_gb |
+|---|---|---|---|---|---|---|---|---|---|
+| S0-1 | `--direct-spill` bench arm | ravel-bench | crates/ravel-bench/src/bin/rlog_compaction_profile.rs; benchmarks/rlog-compaction/README.md | none | `rlog_compaction_profile::tests::direct_spill_arm_spills_every_row_once` | low | sonnet | executor | 60 |
+| S0-2 | Direct-extent byte differential (test only) | ravel-maintain | crates/ravel-maintain/src/rlog/tests/read_plan/direct_extent_differential.rs; rlog.rs (one mod line) | none | `ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes` | medium | opus | executor | 60 |
+| S0-3 | Elided-input bucket probe (test only) | ravel-maintain | crates/ravel-maintain/tests/elided_input_bucket.rs | none | `elided_input_bucket::bucket_whose_inputs_never_existed_reads_and_sweeps_as_swept` | medium | opus | executor | 60 |
+| S0-4 | ADR-5189 draft, Proposed | docs | docs/adrs/5189-direct-l1-bulk-load.md; docs/adrs/README.md | none | `bin/agent-cli docs-check` exits 0 | low | opus | script-only | 10 |
+| T1 | Public direct build and publish | ravel-maintain | crates/ravel-maintain/src/rlog/direct.rs, rlog.rs, publish.rs; docs/catalog-and-mvcc.md | this ADR, S0-2, S0-3 | `ravel_maintain::rlog::direct::tests::direct_build_conserves_and_matches_compaction_bytes` | high | opus | executor | 60 |
+| T2 | `load --direct-l1` | ravel-cli | services/ravel-cli/src/load/direct.rs, logs.rs, cli.rs; docs/guides/ingest.md | T1 | `ravel_cli::load::direct::tests::direct_load_serves_each_row_once_and_resolves_its_token` | high | opus | executor | 60 |
+| T3 | Crash and fault matrix | ravel-cli | services/ravel-cli/src/load/direct_fault_tests.rs | T2 | `ravel_cli::load::direct_fault_tests::crash_before_record_serves_and_acks_nothing` | high | opus | executor | 60 |
+| T4 | searchbench adapter switch | scripts | benchmarks/searchbench/ravel/load, lib.sh; searchbench.test.sh | T2 | searchbench.test.sh case `direct_l1_load_skips_compaction` | low | sonnet | script-only | 10 |
+
+The dry-run `-p` lists are `-p ravel-bench` (S0-1), `-p ravel-maintain`
+(S0-2, S0-3, T1) and `-p ravel-cli` (T2, T3). Each lists feature-lane runs,
+hence the 60 GB disk floor.
+
+## Open decisions (open until the owner accepts this ADR)
+
+The plan's open decisions, each with its recommendation (issue #5189, plan
+section 7). None is decided until the owner accepts this ADR.
+
+1. Record shape: version 1 with elided inputs, or version 3 with a marker.
+   Recommended: version 1 (D2), unless S0-3 finds a pass that misreads it.
+2. Order of work. Recommended: issues #5187 and #3243 first; tenant run T3
+   of D12 then decides whether to accept this ADR.
+3. Bucket exclusivity. Recommended: refuse a non-empty bucket (D5).
+4. Orphan parts after a crashed direct load. Recommended: leave them to
+   retention and print their keys.
+5. Stream order. Recommended: a pre-pass over the mapped resource attribute
+   columns (D9).
+6. Elided identities per record. Recommended: one (D2).
+7. Scope. Recommended: logs only (D1).
+
+Two more came up while writing this ADR:
+
+- Run T3 of D12 loads with `--bucket-concurrency 8`. With the default
+  20 GiB cursor budget, issue #5187 saw three buckets at once fail closed
+  on the 801-input buckets of this tenant (Context). Whether T3 can
+  complete at eight with that budget is not known, and the run has to
+  state the cursor budget it used.
+- The derivation in Context reads issues #5187 and #3243 as removing the
+  seal wait and dividing compaction wall time by 8. The second half no
+  longer holds; the 1,566 s, the 342 s and the 22% are recomputed from
+  run T3, not from a division.
