@@ -1419,7 +1419,7 @@ What these add over the two existing tests the issue names:
   so it passes today, when every skipped block's bytes were fetched. The
   new tests pin the ranges.
 - `q73_shape_plans_from_the_tail_sections`
-  (crates/ravel-sql/tests/logs_has_word_plan_bytes.rs:2340-2390) pins the
+  (crates/ravel-sql/tests/logs_has_word_plan_bytes.rs:2348-2390) pins the
   plan's tail bytes and the rows, and says at lines 2387-2389 that it
   leaves block counts unpinned because they depend on interleaving. The
   hand-driven test removes the interleaving and pins them.
@@ -1457,7 +1457,144 @@ fewer objects at or under the plan bound than partitions:
   `ORDER BY` plans the small objects as today. It must fail against a
   rule keyed on the read cache alone.
 
-PENDING: tasks-2
+### T3: the fast path's refusal (ravel-sql)
+
+The one behaviour change that can alter rows: a statement the fast path
+takes today runs the planned route when decision 2's three conditions
+hold.
+
+Predicted files: `crates/ravel-sql/src/logs_scan/mod.rs` and
+`threshold.rs`; `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`;
+re-pinned figures in `crates/ravel-sql/tests/logs_topk_threshold_skip.rs`
+and `logs_selective_scan_amplification.rs` where a pinned route moves;
+`docs/query-engine.md`; the file of ADR-0102; one `changelog.d`
+fragment.
+
+Acceptance tests, in `logs_topk_threshold_fetch.rs`:
+
+- `time_disjoint_objects_keep_the_fast_path`. 64 objects above the plan
+  bound with pairwise disjoint spans inside the window, plus 8 objects
+  outside the window whose spans all overlap one another; 4 partitions;
+  `ORDER BY ts DESC LIMIT k` with no predicate, `k` rows inside the
+  newest object. It asserts no plan-phase GET, at most 8 distinct objects
+  touched, `fast_path_rejected_topk_threshold` equal to 0, an overlap
+  depth of 1 on the explain line, and the oracle. This pins decision 2's
+  predicted band at the fixture's size. It must fail against (i) a
+  refusal for every confirmed TopK with a cache, which probes all 64
+  objects, and (ii) a depth counted over every segment of the snapshot,
+  which the 8 outside the window push above 4.
+- `overlapping_spans_refuse_the_fast_path_under_a_topk`. More than `P`
+  objects above the plan bound whose spans share an instant; a statement
+  with no predicate, one with a body `LIKE`, one with a body regex. It
+  asserts `fast_path_rejected_topk_threshold` above 0, the exact
+  scan-phase GET list under a hand-published bound (as T1's first test),
+  and the oracle. It must fail against (i) a refusal tested ahead of the
+  four existing reasons, which reports this reason for a statement with
+  a partial window, and (ii) a refusal that never fires, which reads
+  whole objects where the list holds unit runs.
+- `a_moved_statement_plans_from_its_tail_on_every_branch`. The three
+  statements above take the directory-only branch (no predicate, and the
+  regex once its arm is stripped) and the skip-decidable one (the
+  `LIKE`); a `has_word` statement takes the keyed tail one. For each it
+  asserts the plan's ranges share no byte with BLOCKS beyond a suffix
+  probe and the plan entry's `wholeObjectWireBytes` is 0. It must fail
+  against (i) a `BodyMatch` arm left in the plan's query, which sends
+  every object to the whole-object plan read, and (ii) a moved statement
+  on a tenant with fewer small objects than partitions before T2's rule,
+  which reads them whole in the plan.
+- `the_fast_path_stays_when_nothing_is_planned`: every object at or
+  under the plan bound, and the same statements under `request-minimal`.
+  It asserts the fast path's GET list unchanged. It must fail against a
+  refusal that does not test `plans_segment`.
+- Three cases added to `threshold_fetch_returns_the_oracle_rows` for the
+  moved shapes, one of them with a decoded cache wired and a `LIKE`
+  statement ("What the review could not determine", item 4).
+
+### T4: reachability through the server (ravel-server)
+
+No behaviour change.
+
+Predicted files: new
+`services/ravel-server/tests/sql_topk_threshold_fetch.rs` (feature
+`sql`); `services/ravel-server/src/query.rs` only if a counter does not
+reach the response.
+
+Acceptance test `a_ts_topk_over_http_skips_units_before_their_fetch`: a
+server whose cache is built by the shipping `build_cache` with
+`--cache-admit tail`, as
+`services/ravel-server/tests/cache_admit_tail.rs:372` does, started with
+`--sql-partition-count 1`, answering a Q69-shaped and a Q74-shaped
+statement on the HTTP SQL endpoint. **One partition, because the bytes a
+threshold scan reads depend on how partitions interleave**: with one,
+the take order and the bound each take sees are fixed, and the scan
+bytes can be pinned. It asserts, from the response's `stats`:
+`blocksSkippedBeforeFetch` and `thresholdUnitsFetched` equal to the
+fixture's pinned counts; the scan entry's `thresholdUnitWireBytes` equal
+to the pinned sum of the fetched units' runs; the rows of the same
+server started with no cache; and on a second run, plan tail bytes
+served from the cache while every unit byte comes from the store and the
+cache holds no BLOCKS range. It must fail against (i) a route gated on a
+cache that admits data extents, which a tail-scope server never takes,
+and (ii) a new stats key that does not reach the HTTP response, which a
+reader taking a missing key as 0 would pass.
+
+This is the end-to-end test through a real entry point. It adds the
+cache scope and the HTTP stats over T1 to T3's tests, which build a
+session directly.
+
+### T5: the kit (benchmarks/searchbench)
+
+No behaviour change in the product.
+
+Predicted files: `benchmarks/searchbench/kit/judge`,
+`benchmarks/searchbench/kit/lib/sbkit.py`,
+`benchmarks/searchbench/kit/prereg.toml`,
+`benchmarks/searchbench/kit/kit.test.sh`,
+`benchmarks/searchbench/ravel/query`,
+`docs/adrs/4991-searchbench-on-s3.md`,
+`docs/adrs/5087-cache-tail-sections-between-tries.md`.
+
+- The adapter's stats line gains the counters and byte figures of
+  decision 6 and the scan entry's `s3GetWireBytes`.
+- `judge` applies the ADR-5087 text above (the scan-byte exemption and
+  `leak_scan_exempt`), applies decision 6's shape rule, and carries both
+  band tables for `otel_logs_1b`.
+- The adapter keeps each statement's returned rows per try. It prints
+  them today and records only their count
+  (benchmarks/searchbench/ravel/query:102-119), and `judge` checks no
+  row content. A new `kit/compare-rows` takes two runs and applies
+  decision 3's tie-aware comparison per statement.
+
+Acceptance: `kit.test.sh` cases. (a) A hot try at half its cold try's
+scan bytes is a LEAK when neither try reports
+`blocksSkippedBeforeFetch`, and is counted in `leak_scan_exempt` when one
+does; a hot try at half its cold try's plan whole-object bytes is a LEAK
+in both. It must fail against an exemption keyed on the statement's
+text, and against one that drops the whole statement. (b) A
+threshold-route line missing `thresholdUnitsFetched` fails the shape
+rule; it must fail against a reader that takes a missing key as 0. (c) A
+line with plan `wholeObjectWireBytes` above 0 is listed by name. (d)
+`compare-rows` passes two answers that differ only in which of two rows
+tying on `ts` at the cut they kept, fails two that differ in a row whose
+`ts` is unique, and fails two whose `ts` multisets differ; it must fail
+against a byte-for-byte comparison and against one that compares `ts`
+values only.
+
+### T6: the re-measure (operator)
+
+Runs the kit's 1B round with the binary carrying T1 to T5. Before the
+first statement it posts this ADR's band tables to issue #5173, replaces
+the Q68, Q72 and Q73 rows and the hot wall column from the baseline's
+lines, replaces the 2.02 GB term with the catalog's sum, and stamps the
+preconditions listed under the tables. It captures the baseline's rows
+by running the baseline binary (`67b4ea691`, at the path that names it)
+on the same tenant, and runs `compare-rows` between that and the new
+binary's rows for all eight statements. It then runs the measurements of
+the open questions, one variable at a time. Acceptance: every band
+judged, every figure present exactly once, `compare-rows` clean on all
+eight, each open question answered on the issue with its output quoted,
+and a recommendation on stage B argued from the three figures its
+section names.
 
 ## What the review could not determine
 
