@@ -23,7 +23,8 @@
 //! `page_tasks`) do not overlap: an encode job that runs inside a flush
 //! task's poll is carved out of it. Every other CPU stage is nested inside
 //! one of the four. Unit tests may replace the CPU clock
-//! (`LogStageTimings::set_test_cpu_clock`, `cfg(test)` only).
+//! (`LogStageTimings::set_test_cpu_clock`) and call a hook inside the nested
+//! stage windows (`LogStageTimings::set_test_cpu_hook`), `cfg(test)` only.
 //!
 //! The accumulated values are read ONLY by the bench reporter (next wave). No
 //! control-flow, flush trigger, flush identity, or backpressure choice reads a
