@@ -38,6 +38,7 @@ use ravel_cache::{Cache, CacheLimits};
 use ravel_catalog::{SegmentLevel, SegmentRef, Snapshot};
 use ravel_cpu_gate::{CpuGateConfig, InstantClock, ReadGate};
 use ravel_logseg::footer::{COMP_ZSTD, kind};
+use ravel_logseg::record::COL_TS;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
@@ -672,6 +673,8 @@ async fn two_partitions_move_each_runs_span_once() {
     let reader = RlogReader::new(&obj[..], &cfg).expect("open");
     assert_eq!(reader.row_group_count(), GROUPS);
     let dirs = RlogReader::decode_directories(&obj[..], &cfg).expect("directories");
+    // The scan projects no `ts` and has no ts window, so it reads `ts` on demand
+    // and every block without its `ts` pages: no run reads a `ts` chunk.
     let selected = ColumnSelection::fixed_only()
         .with_body()
         .resolve(dirs.field_dir())
@@ -680,6 +683,7 @@ async fn two_partitions_move_each_runs_span_once() {
         .map(|g| {
             let chunks: Vec<(u64, u64)> = selected
                 .iter()
+                .filter(|c| **c != COL_TS)
                 .filter_map(|c| reader.column_chunk_range(g, *c))
                 .collect();
             let start = chunks.iter().map(|c| c.0).min().expect("a chunk");

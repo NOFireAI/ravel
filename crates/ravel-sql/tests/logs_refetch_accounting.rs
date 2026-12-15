@@ -17,10 +17,15 @@ use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use ravel_catalog::{SegmentLevel, SegmentRef, Snapshot};
+use ravel_logseg::footer::{self, kind};
+use ravel_logseg::page_dir::PageDir;
+use ravel_logseg::record::COL_TS;
 use ravel_logseg::writer::ObjectIdentity;
-use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+use ravel_logseg::{
+    AttrValue, LogRecord, RlogConfig, RlogWriter, read_section, stream_attrs_bytes,
+};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_query::{
     BlockRangeFetcher, LogSegmentFetcher, PhaseAccounting, PhaseAccountingSnapshot, QueryPhase,
     RefetchCause,
@@ -110,6 +115,46 @@ async fn fixture() -> (Arc<dyn ObjectStoreBackend>, Snapshot) {
     (store, snapshot)
 }
 
+/// The stored bytes of the `ts` pages of the fixture object's blocks
+/// `from..BLOCKS`, plus the `ts` dictionary page of every row group holding
+/// one of them, from its PAGE_DIR: what a fetch omitting `ts` in each of
+/// those blocks, and reading no other block, leaves unread. A chunk's
+/// dictionary page is fetched ahead of its first `ts` page, so it goes when
+/// none is fetched.
+async fn ts_page_bytes(
+    store: &Arc<dyn ObjectStoreBackend>,
+    snapshot: &Snapshot,
+    from: usize,
+) -> u64 {
+    let key = &snapshot.segments[0].data_object_key;
+    let object = store.get(key, GetRange::Full).await.expect("get").data;
+    let f = footer::open(&object).expect("footer");
+    let section = f.section(kind::PAGE_DIR).expect("PAGE_DIR");
+    let page_dir =
+        PageDir::decode(&read_section(&object, section, &RlogConfig::default()).expect("read"))
+            .expect("decode PAGE_DIR");
+    let pages: u64 = (from..BLOCKS)
+        .map(|b| {
+            page_dir
+                .block_pages(b as u32)
+                .expect("block pages")
+                .iter()
+                .filter(|p| p.desc.column_id == COL_TS)
+                .map(|p| p.desc.len)
+                .sum::<u64>()
+        })
+        .sum();
+    let dicts: u64 = page_dir
+        .groups
+        .iter()
+        .filter(|g| (g.first_block + g.block_count) as usize > from)
+        .filter_map(|g| g.chunks.iter().find(|c| c.column_id == COL_TS))
+        .filter_map(|c| c.dict_page())
+        .map(|d| d.len)
+        .sum();
+    pages + dicts
+}
+
 /// No read cache, every object ranged, and a plan bound of zero, so a scan
 /// that leaves the whole-segment fast path plans the object before opening
 /// it.
@@ -188,7 +233,12 @@ fn causes(snap: &PhaseAccountingSnapshot) -> [u64; 3] {
 /// their re-fetch lands on the probe entry, whose handle counted no GET. The
 /// figures are this fixture's exact ones: the plan's six GETs re-read 248
 /// bytes of its own once (`samePartition`), and all five of the open's GETs
-/// re-read 3,754 of the plan's bytes.
+/// re-read the plan's bytes, every byte the open reads. The scan projects
+/// `body` alone, so it reads `ts` on demand: the window holds blocks 3 to 11
+/// whole, and the open reads none of their `ts` pages: 3,745 bytes against
+/// 3,757 for a scan reading `ts`. The 12 bytes are those 9 bytes of `ts`
+/// pages ([`ts_page_bytes`]) and 3 bytes of holes the L0 four-run bridge
+/// covered in the `ts` reading fetch and no longer needs to.
 ///
 /// Fails against charging each GET by its read label (the probe entry reports
 /// re-fetches with zero GETs, and the scan entry's figures drop).
@@ -217,6 +267,8 @@ async fn a_planned_open_refetches_the_plans_bytes_on_the_scan_entry() {
         BLOCKS - 3
     );
 
+    let scan_bytes = 3_745;
+    assert_eq!(ts_page_bytes(&store, &snapshot, 3).await, 9);
     let snap = phase.snapshot();
     assert_refetch_within_gets(&snap);
     // resolve, plan, probe, scan, keyIndex, fetch.
@@ -226,12 +278,12 @@ async fn a_planned_open_refetches_the_plans_bytes_on_the_scan_entry() {
             (0, 0, 0, 0),
             (6, 4_267, 1, 248),
             (0, 0, 0, 0),
-            (5, 3_757, 5, 3_754),
+            (5, scan_bytes, 5, scan_bytes),
             (0, 0, 0, 0),
             (0, 0, 0, 0),
         ]
     );
-    assert_eq!(causes(&snap), [3_754, 0, 248]);
+    assert_eq!(causes(&snap), [scan_bytes, 0, 248]);
     assert_eq!(snap.refetch.unattributed_gets, 0);
 }
 

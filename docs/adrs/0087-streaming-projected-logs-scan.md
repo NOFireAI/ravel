@@ -243,9 +243,15 @@ bounds test alone, since each arm contains the window. In every other block
   always carries a decoded `ts`.
 
 The fetch side takes the same decision without a scan, because a ranged
-fetch plans its pages before any scan exists. The decode and the fetch both
-compute the window with `ravel_logseg::scan_ts_window` on the same content
-predicate, and both apply `block_reads_ts` to each block's SKIP_IDX
+fetch plans its pages before any scan exists. On the tenant scan funnel
+(`LogSegmentFetcher`'s `scan_*_with_tenant*` entry points) the decode and
+the fetch both compute the window with `ravel_logseg::scan_ts_window` on the
+same content predicate, and the fetch computes it only for a selection that
+reads `ts` on demand. The public `BlockRangeFetcher` methods
+`fetch_object_projected` and `fetch_object_with_footer` take the caller's `ts_min_ns` and `ts_max_ns` as the fetch window instead,
+and a decode of their bytes must apply a window that contains it, or a
+block inside the fetch window and outside the decode's fails with
+`Unplaced`. Both sides apply `block_reads_ts` to each block's SKIP_IDX
 level-0 bounds. The fetcher passes the blocks of each row group for which
 that is false to `PageDir::projected_page_ranges_omitting` with `ts` as the
 omitted column, which leaves out the `ts` pages of exactly those blocks.

@@ -4053,7 +4053,7 @@ impl LogSegmentFetcher {
                         tenant_hash,
                         query.ts_min_ns,
                         query.ts_max_ns,
-                        query_ts_window(query),
+                        fetch_ts_window(query, columns),
                         &query.prune,
                         columns,
                         carried,
@@ -4899,6 +4899,19 @@ fn combined_predicate_with_streams(
 /// set the decode resolves later is not needed here.
 fn query_ts_window(query: &LogQuery) -> (i64, i64) {
     ravel_logseg::scan_ts_window(&combined_predicate_with_streams(query, None))
+}
+
+/// The ts window a tenant scan's fetch of `query` under `columns` leaves `ts`
+/// pages out by: [`query_ts_window`] when `columns` reads `ts` on demand. Any
+/// other selection reads `ts` in every block whatever the window
+/// ([`ColumnSelection::block_reads_ts`]), so it gets the query's own bounds and
+/// the combined predicate is not built.
+fn fetch_ts_window(query: &LogQuery, columns: &ColumnSelection) -> (i64, i64) {
+    if columns.reads_ts_on_demand() {
+        query_ts_window(query)
+    } else {
+        (query.ts_min_ns, query.ts_max_ns)
+    }
 }
 
 /// Default suffix length of the etag-establishing probe GET (ADR-0107 decision
@@ -8409,9 +8422,13 @@ impl BlockRangeFetcher {
     /// (ADR-0087).
     ///
     /// Under [`ColumnSelection::with_ts_on_demand`] the fetch window is
-    /// `[ts_min_ns, ts_max_ns]`, so the decode must apply that same window
-    /// ([`ravel_logseg::scan_ts_window`]): a narrower one can need a `ts` page
-    /// this read left out and fails with [`LogSegError::Unplaced`].
+    /// `[ts_min_ns, ts_max_ns]`. A decode with the same selection fails with
+    /// [`LogSegError::Unplaced`] exactly when a candidate block's well-formed
+    /// bounds lie inside that window and not inside the decode's own
+    /// ([`ravel_logseg::scan_ts_window`] of its predicate), since that block's
+    /// `ts` pages were left out: any decode window that does not contain the
+    /// fetch window can fail, a shifted one as well as a narrower one (fetch 0
+    /// to 10, decode 5 to 15, block 3 to 7). Apply the same window to be safe.
     pub async fn fetch_object_projected(
         &self,
         seg_ref: &SegmentRef,
@@ -9127,8 +9144,13 @@ impl BlockRangeFetcher {
     /// ([`ravel_logseg::scan_ts_window`] of its predicate). Under a selection
     /// that reads `ts` on demand, a candidate block whose SKIP_IDX bounds lie
     /// inside it is fetched without its `ts` pages, as the decode reads it. A
-    /// decode whose window is narrower than `ts_window` can need a `ts` page
-    /// this fetch left out, and fails with [`LogSegError::Unplaced`].
+    /// decode with the same selection fails with [`LogSegError::Unplaced`]
+    /// exactly when a candidate block's well-formed bounds lie inside
+    /// `ts_window` and not inside the decode's own window: that block's `ts`
+    /// pages were left out and the decode reads them. So any decode window
+    /// that does not contain `ts_window` can fail, a shifted one as well as a
+    /// narrower one (fetch 0 to 10, decode 5 to 15, block 3 to 7); the tenant
+    /// scans give the decode `ts_window` itself.
     ///
     /// # Checksums
     ///
@@ -21784,6 +21806,34 @@ mod fetch_ts_window_tests {
                 want,
                 "a StreamIn arm leaves the window alone: {query:?}"
             );
+        }
+    }
+
+    /// Only a selection that reads `ts` on demand gets the combined window. A
+    /// selection without the opt-in gets the query's own bounds, here wider
+    /// than the content arm, and reads `ts` in every block under either
+    /// window, so the pages it plans are the ones it planned before.
+    #[test]
+    fn fetch_ts_window_combines_the_predicate_only_under_ts_on_demand() {
+        let query = LogQuery::new(10, 90).with_content(ts(20, 95));
+        let flagged = ColumnSelection::fixed_only().with_ts_on_demand();
+        assert_eq!(fetch_ts_window(&query, &flagged), (20, 90));
+        for columns in [
+            ColumnSelection::fixed_only(),
+            ColumnSelection::all().with_ts_on_demand(),
+            ColumnSelection::fixed_only().with_ts().with_ts_on_demand(),
+            ColumnSelection::fixed_only()
+                .with_observed_ts()
+                .with_ts_on_demand(),
+        ] {
+            assert_eq!(fetch_ts_window(&query, &columns), (10, 90), "{columns:?}");
+            for block in [(10, 90), (20, 90), (30, 40), (5, 95), (50, 40)] {
+                assert!(
+                    columns.block_reads_ts(fetch_ts_window(&query, &columns), block)
+                        && columns.block_reads_ts(query_ts_window(&query), block),
+                    "{columns:?} reads ts in {block:?} under either window"
+                );
+            }
         }
     }
 }

@@ -7656,9 +7656,20 @@ Two consequences an operator and a plan reader both see:
 - **Projection reaches the reader.** The scan's output schema *is* DataFusion's
   requested projection; there is no `ProjectionExec` above it discarding
   columns the scan already decoded. The decoded column set is the projected
-  columns, plus `ts`/`stream_ref` (always), plus every field a pushed content
-  predicate names, plus every attribute key a pending erasure predicate names
-  (ADR-0064). `read_block` decompresses and decodes only those columns' pages.
+  columns, plus `stream_ref` (always), plus `ts` by the rule below, plus every
+  field a pushed content predicate names, plus every attribute key a pending
+  erasure predicate names (ADR-0064). `read_block` decompresses and decodes
+  only those columns' pages. `ts` is read on demand (ADR-0087)
+  exactly when the scan's build projection (its output columns plus the
+  columns its row filters read) holds neither `ts` nor `observed_ts`, no
+  erasure is pending, and the selection is not all columns: a surviving block
+  whose skip-index bounds are well-formed and lie inside the statement's ts
+  window is then fetched and decoded without its `ts` pages, and every other
+  block reads them. The plan line shows `ts=on_demand` and the
+  `blocks_ts_omitted` metric counts the blocks decoded without `ts`. A scan
+  that projects `ts`, sorts or groups by it, or filters on it after the scan
+  reads `ts` in every block, and a TopK threshold is kept only on a scan whose
+  projection holds `ts`.
   Because `attrs` is one merged map column, a query that uses the whole map
   -- `SELECT *` included -- resolves to every dynamic column plus the
   `attrs_raw` overflow. A query that reads `attrs` only through literal

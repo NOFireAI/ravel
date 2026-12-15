@@ -156,6 +156,8 @@ mod logs_topk_late_materialization;
 mod logs_topk_threshold_skip;
 #[path = "logs_trace_id_hex_literal.rs"]
 mod logs_trace_id_hex_literal;
+#[path = "logs_ts_on_demand.rs"]
+mod logs_ts_on_demand;
 #[path = "logs_uncached_assignment.rs"]
 mod logs_uncached_assignment;
 #[path = "logs_whole_object_phase_wire_bytes.rs"]

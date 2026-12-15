@@ -53,7 +53,7 @@ use futures::TryStreamExt;
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
 use ravel_logseg::footer::{self, kind};
 use ravel_logseg::page_dir::PageDir;
-use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT, COL_TS};
+use ravel_logseg::record::{COL_BODY, COL_SEVERITY_TEXT, COL_STREAM_REF, COL_TS};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, FieldSel, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
@@ -1284,10 +1284,10 @@ async fn or_of_has_word_prunes_blocks_and_matches_udf() {
 
 /// The scan of a `has_word`-only statement applies the projection: with no
 /// coalesce gap every surviving `(row group, column)` chunk is its own range,
-/// so `SELECT ts, body` reads exactly the survivors' `body` pages more than
-/// `COUNT(*)` does under the same `severity_text` arm. (Under a `body` arm
-/// the two read the same bytes: the arm needs `body`, and `ts` is always
-/// decoded.)
+/// so `SELECT ts, body` reads exactly the survivors' `body` and `ts` pages
+/// more than `COUNT(*)` does under the same `severity_text` arm: the count
+/// projects no `ts` and has no ts window, so it reads `ts` on demand and every
+/// surviving block without its `ts` pages.
 #[tokio::test]
 async fn the_scan_reads_only_the_projected_pages() {
     let fx = fixture().await;
@@ -1339,14 +1339,14 @@ async fn the_scan_reads_only_the_projected_pages() {
     let body = pages(&[COL_BODY]);
     let counted_bytes = counted.phases.phase(QueryPhase::Scan);
     assert!(
-        counted_bytes >= pages(&[COL_TS, COL_SEVERITY_TEXT]) && counted_bytes < body,
-        "COUNT(*) reads the survivors' ts and severity_text pages and no body page: \
+        counted_bytes >= pages(&[COL_STREAM_REF, COL_SEVERITY_TEXT]) && counted_bytes < body,
+        "COUNT(*) reads the survivors' stream_ref and severity_text pages and no body page: \
          {counted_bytes}"
     );
     assert_eq!(
         selected.phases.phase(QueryPhase::Scan) - counted.phases.phase(QueryPhase::Scan),
-        body,
-        "SELECT ts, body reads the survivors' body pages on top of what COUNT(*) reads"
+        body + pages(&[COL_TS]),
+        "SELECT ts, body reads the survivors' body and ts pages on top of what COUNT(*) reads"
     );
     assert_eq!(count(&counted.batches), OBJECTS as i64 * 4);
     assert_eq!(sorted_rows(&selected.batches).len(), OBJECTS * 4);

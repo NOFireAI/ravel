@@ -383,6 +383,32 @@ fn regions(object: &[u8]) -> Vec<Region> {
     out
 }
 
+/// The bytes from the start of row group 0's `ts` chunk to the start of its
+/// `stream_ref` chunk: the `ts` chunk and the `observed_ts` chunk between the
+/// two, which a fetch reading `ts` would coalesce into its first range and a
+/// fetch omitting every block's `ts` pages starts after.
+fn ts_lead(object: &[u8]) -> u64 {
+    let regions = regions(object);
+    let start = |label: &str| {
+        regions
+            .iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("{label}"))
+            .start
+    };
+    let lead = start("g0/c2:stream_ref") - start("g0/c0:ts");
+    let observed = regions
+        .iter()
+        .find(|r| r.label == "g0/c1:observed_ts")
+        .expect("observed_ts chunk");
+    assert_eq!(
+        observed.end,
+        start("g0/c2:stream_ref"),
+        "observed_ts is the only chunk between ts and stream_ref"
+    );
+    lead
+}
+
 /// The regions `[start, end)` overlaps, with the bytes of each it covers.
 fn covered(regions: &[Region], start: u64, end: u64) -> Vec<(String, u64)> {
     let mut out = Vec::new();
@@ -600,7 +626,11 @@ async fn pushed_contains_fetches_no_bloom_section() {
 
     // GETs and bytes per object: (plain GETs, plain bytes, pushed GETs,
     // pushed bytes). Both are a 4 KiB suffix probe plus four projection
-    // ranges.
+    // ranges. The figures in the table are a scan that reads `ts`; both
+    // statements read `ts` on demand with no window, so each reads every block
+    // without its `ts` pages and its first range no longer starts at row group
+    // 0's `ts` chunk ([`ts_lead`]). Groups 1 to 3 keep their ranges: their
+    // `ts` chunks sit in the coalesced gap after the previous group's `URL`.
     let per_key = |run: &Run, key: &str| {
         let gets: Vec<&Get> = run.gets.iter().filter(|g| g.key == key).collect();
         (
@@ -615,17 +645,20 @@ async fn pushed_contains_fetches_no_bloom_section() {
         (5, 118_379, 5, 118_379),
     ];
     for (n, want) in expected_per_key.iter().enumerate() {
+        let lead = ts_lead(&fx.objects[&key(n)]);
+        let want = (want.0, want.1 - lead, want.2, want.3 - lead);
         let (plain_gets, plain_bytes) = per_key(&plain, &key(n));
         let (pushed_gets, pushed_bytes) = per_key(&pushed, &key(n));
         assert_eq!(
             (plain_gets, plain_bytes, pushed_gets, pushed_bytes),
-            *want,
+            want,
             "{}",
             key(n)
         );
     }
-    assert_eq!((plain.gets.len(), plain.bytes()), (20, 473_456));
-    assert_eq!((pushed.gets.len(), pushed.bytes()), (20, 473_456));
+    let leads: u64 = fx.objects.values().map(|o| ts_lead(o)).sum();
+    assert_eq!((plain.gets.len(), plain.bytes()), (20, 473_456 - leads));
+    assert_eq!((pushed.gets.len(), pushed.bytes()), (20, 473_456 - leads));
 
     // The same ranges at the same offsets: the same column chunks, and no
     // GET of the BLOOM section, which the reader never parses for a

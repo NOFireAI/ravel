@@ -1068,6 +1068,12 @@ pub struct SqlStats {
     /// fast path (ADR-0099 decision 2), read off the scans'
     /// `columnar_batches` counter and summed the same way.
     pub columnar_batches: u64,
+    /// Decoded blocks the successful attempt's logs scans built batches from
+    /// without a `ts` column, because the scan reads `ts` on demand (ADR-0087,
+    /// ts on demand amendment), read off the scans' `blocks_ts_omitted`
+    /// counter ([`crate::METRIC_BLOCKS_TS_OMITTED`]) and summed the same way.
+    /// Zero for a statement whose scan reads `ts`.
+    pub blocks_ts_omitted: u64,
     /// This query's spill totals (ADR-0954), read off the executed plan's own
     /// DataFusion counters after the stream stopped, the same way the block
     /// counters above are. All zero on the default configuration, where the
@@ -1457,6 +1463,7 @@ struct BlockCounts {
     str_dict_values_built: u64,
     rowpath_batches: u64,
     columnar_batches: u64,
+    blocks_ts_omitted: u64,
     timing: ScanTiming,
     /// Summed from the counter `RsegScanExec` publishes (crate::scan). Lives
     /// here rather than in a second walk because one traversal already reads
@@ -1480,10 +1487,11 @@ struct BlockCounts {
 /// `segments_skipped_by_threshold` / `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
 /// `contains_cells_tested` / `str_cells_validated` /
-/// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
+/// `str_dict_values_built` / `rowpath_batches` / `columnar_batches` /
+/// `blocks_ts_omitted`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
 /// scan's `histogram_series_skipped`. Only `LogsScanExec` publishes the first
-/// fourteen names (crate::logs_scan) and only `RsegScanExec` the last
+/// fifteen names (crate::logs_scan) and only `RsegScanExec` the last
 /// (crate::scan), so each sum is that scan's total however the optimizer
 /// nested it, and a plan carrying neither scan contributes nothing. The
 /// `segments_pruned_by_key_index` and `blocks_pruned_by_key_index` sums come
@@ -1524,6 +1532,7 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.str_dict_values_built += sum("str_dict_values_built");
         counts.rowpath_batches += sum("rowpath_batches");
         counts.columnar_batches += sum("columnar_batches");
+        counts.blocks_ts_omitted += sum(crate::logs_scan::METRIC_BLOCKS_TS_OMITTED);
         counts.histogram_series_skipped += sum(crate::scan::HISTOGRAM_SERIES_SKIPPED_METRIC);
         if let Some(figures) = KeyIndexStats::from_metrics(&metrics) {
             counts.key_index.get_or_insert_default().add(&figures);
@@ -3111,6 +3120,7 @@ impl SqlExecutor {
                     stats.str_dict_values_built = blocks.str_dict_values_built;
                     stats.rowpath_batches = blocks.rowpath_batches;
                     stats.columnar_batches = blocks.columnar_batches;
+                    stats.blocks_ts_omitted = blocks.blocks_ts_omitted;
                     stats.scan_timing = blocks.timing;
                     stats.wall = caps.wall.with_resolve(resolve_ns, resolve_parts);
                     stats.histogram_series_skipped = blocks.histogram_series_skipped;

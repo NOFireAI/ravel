@@ -138,7 +138,9 @@ fn object(tenant_hash: [u8; 16]) -> Vec<u8> {
 }
 
 /// Each block's decoded footprint under the scan's column selection, decoded
-/// straight off the object rather than read off the pool.
+/// straight off the object rather than read off the pool. The scan projects
+/// no `ts` and its window holds every block, so it reads `ts` on demand and
+/// decodes no block's `ts` column.
 fn decoded_bytes(obj: &[u8]) -> Vec<usize> {
     let reader = RlogReader::new(obj, &RlogConfig::default()).expect("reader");
     let mut scan = reader
@@ -148,7 +150,9 @@ fn decoded_bytes(obj: &[u8]) -> Vec<usize> {
                 max_ns: i64::MAX,
             },
             &[],
-            &ColumnSelection::fixed_only().with_attr(KEY),
+            &ColumnSelection::fixed_only()
+                .with_attr(KEY)
+                .with_ts_on_demand(),
         )
         .expect("scan");
     let mut sizes = Vec::new();
@@ -433,12 +437,17 @@ fn region_texts(batches: &[RecordBatch], column: usize) -> Vec<Option<String>> {
 /// over the fixture completes on the columnar path and returns the rows the
 /// row path returns (`SELECT region, attrs FROM logs`, which projects the
 /// `attrs` map and so drains the row path), every record's own value. Its
-/// peak is 659,568 bytes.
+/// peak is 528,496 bytes: the statement projects no `ts` and its window holds
+/// every block, so the resident block carries no decoded `ts` column, 131,072
+/// bytes ([`BLOCK_ROWS`] values of 8 bytes) under the 659,568 a scan reading
+/// `ts` peaks at.
 ///
 /// Flipped: with the per-batch charge (`get_array_memory_size` summed in
 /// `hold_batches`, block keys sliced rather than copied) the same statement
-/// is refused with `ResourcesExhausted` under the ceiling.
-const CEILING: usize = 850_000;
+/// is refused with `ResourcesExhausted` under the ceiling. The ceiling is
+/// 850,000 less the same 131,072, so the per-batch charge's extra 209,020
+/// bytes (418,328 less 209,308, see the test above) still crosses it.
+const CEILING: usize = 718_928;
 
 #[tokio::test]
 async fn a_statement_the_per_batch_charge_refused_fits_the_ceiling() {
@@ -457,7 +466,11 @@ async fn a_statement_the_per_batch_charge_refused_fits_the_ceiling() {
         Err(e) => panic!("query failed: {e:?}"),
     };
     let peak = columnar.accounting.peak_intermediate_bytes;
-    assert_eq!(peak, 659_568, "the statement's peak under the fixed charge");
+    assert_eq!(
+        peak,
+        (659_568 - BLOCK_ROWS * std::mem::size_of::<i64>()) as u64,
+        "the statement's peak under the fixed charge, with no decoded ts column"
+    );
 
     let rows = executor(&store, SqlConfig::default().max_query_bytes)
         .execute(t.hash(), &request("SELECT region, attrs FROM logs"))

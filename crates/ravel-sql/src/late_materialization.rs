@@ -63,8 +63,11 @@
 //!   matching the exact content predicate, evaluated once per block by
 //!   `BlockScan::decode_block`. `resolve_columns` always adds every column a
 //!   content predicate names, on both the narrow and the wide selection, so
-//!   widening the selection cannot change the evaluation. Position `i` in the
-//!   surviving-row list is therefore the same row.
+//!   widening the selection cannot change the evaluation. A `TsRange` arm is
+//!   dropped for a block only where the block's bounds prove it holds, with
+//!   or without the `ts` column decoded, so phase 1 reading `ts` on demand and
+//!   phase 2 reading it keep the same rows. Position `i` in the surviving-row
+//!   list is therefore the same row.
 //! - **Same ties.** Phase 1's TopK is the same `SortExec` with the same fetch
 //!   over the same rows in the same input order, so it selects the same `k`
 //!   rows in the same order the single-phase plan would have. Phase 2 does not

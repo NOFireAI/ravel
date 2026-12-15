@@ -273,7 +273,10 @@
 //! [`crate::attrs_per_key::AttrsPerKeyProjection`] into synthetic per-key
 //! columns (issue #1768), which resolve to just those keys' FIELD_DIR columns
 //! plus `attrs_raw` like a declared column does (ADR-0087, amended
-//! 2026-09-14).
+//! 2026-09-14). A scan whose build projection names neither `ts` nor
+//! `observed_ts`, with no pending erasure, reads `ts` on demand (ADR-0087,
+//! amended 2026-12-15): its plan line shows `ts=on_demand`, and
+//! `blocks_ts_omitted` counts the decoded blocks it read without `ts`.
 //!
 //! # Row refs, for TopK late materialization (ADR-0774)
 //!
@@ -482,6 +485,12 @@ pub(crate) use threshold::ConfirmTopKThreshold;
 /// it.
 pub const METRIC_ROWS_CONSUMED: &str = "rows_consumed";
 
+/// The per-partition counter of decoded blocks a logs scan built batches from
+/// without a `ts` column: the blocks a scan that reads `ts` on demand (its plan
+/// line shows `ts=on_demand`) read without their `ts` pages, on the columnar
+/// path and the row path alike.
+pub const METRIC_BLOCKS_TS_OMITTED: &str = "blocks_ts_omitted";
+
 /// `rows` as a counter increment, saturating on a target where `usize` is
 /// narrower.
 fn rows_usize(rows: u64) -> usize {
@@ -537,9 +546,9 @@ fn attr_value_memory(v: &AttrValue) -> usize {
 /// alongside the tenant's declared attribute columns.
 const FIXED_OBJECT_COLUMNS: usize = 10;
 
-/// Object columns a [`ColumnSelection`] decodes whatever it names: `ts` (the
-/// exact ts re-check) and `stream_ref` (stream identity). See
-/// `ravel_logseg::columns`.
+/// Object columns every resolved [`ColumnSelection`] holds whatever it names:
+/// `ts` (the exact ts re-check, read on demand when nothing projects it) and
+/// `stream_ref` (stream identity). See `ravel_logseg::columns`.
 const IMPLICIT_OBJECT_COLUMNS: usize = 2;
 
 /// The column selection one query resolves to, and how wide it is.
@@ -592,9 +601,14 @@ impl ResolvedColumns {
 ///   DataFusion hands `TableProvider::scan` already includes the columns its
 ///   residual filters need, which is why the residual is safe over a projected
 ///   scan);
-/// - the **`ts`/`stream_ref` fixed columns**, added unconditionally by
-///   [`ColumnSelection`] because every rebuilt record and every exact
-///   ts re-check needs them;
+/// - the **`ts`/`stream_ref` fixed columns**, in every resolved set of
+///   [`ColumnSelection`]. `stream_ref` is read in every block. `ts` is named
+///   with `with_ts` when the build projection holds it; otherwise, when no
+///   erasure is pending and `observed_ts` is not projected, the selection reads
+///   `ts` on demand (`with_ts_on_demand`, ADR-0087's ts on demand amendment):
+///   a block whose skip-index bounds lie inside the scan's ts window is read
+///   without its `ts` pages, and every other block reads them for the exact
+///   ts re-check;
 /// - every field a **pushed content predicate** names, because
 ///   `RlogReader` evaluates those exactly per row and a column it cannot see
 ///   reads as absent, i.e. as not matching, i.e. as dropped rows;
@@ -638,13 +652,15 @@ fn resolve_columns(
     // free to drift from it.
     let mut all = false;
     let mut all_attrs = false;
+    let mut names_ts = false;
     let mut fixed: BTreeSet<usize> = BTreeSet::new();
     let mut attrs: BTreeSet<String> = BTreeSet::new();
 
     for &i in projection {
         match i {
-            // `ts` is always decoded; naming it changes nothing.
-            LOG_COL_TS => {}
+            // Named on the selection below, not counted in `fixed`: the width
+            // already counts `ts` among the implicit columns.
+            LOG_COL_TS => names_ts = true,
             LOG_COL_OBSERVED_TS
             | LOG_COL_SEVERITY_NUM
             | LOG_COL_SEVERITY_TEXT
@@ -718,8 +734,18 @@ fn resolve_columns(
         for key in &attrs {
             sel = sel.with_attr(key.clone());
         }
+        // Nothing above the scan reads `ts` values unless the build projection
+        // names `ts` or `observed_ts` (a tag-11 `observed_ts` page copies
+        // `ts`), and the row path's erasure check reads `ts` per row.
+        if names_ts {
+            sel = sel.with_ts();
+        } else if erasure.is_empty() && !projection.contains(&LOG_COL_OBSERVED_TS) {
+            sel = sel.with_ts_on_demand();
+        }
         sel
     };
+    // `ts` stays counted under ts on demand: the routing fraction is a
+    // conservative count, and a block the window does not contain reads it.
     let width = if all || all_attrs {
         None
     } else {
@@ -728,8 +754,22 @@ fn resolve_columns(
     ResolvedColumns { selection, width }
 }
 
+/// `columns` for a read through the record exit (`BlockScan::next_block`),
+/// which refuses a scan that reads `ts` on demand because a rebuilt record
+/// carries `ts`: the same selection with `ts` named, so it reads `ts` in every
+/// block. Without the opt-in `ts` is read in every block already, so naming it
+/// changes no page the fetch or the decode reads.
+fn record_exit_columns(columns: &ColumnSelection) -> ColumnSelection {
+    if columns.reads_ts_on_demand() {
+        columns.clone().with_ts()
+    } else {
+        columns.clone()
+    }
+}
+
 /// Add every column an exact content predicate reads. `TsRange` and `StreamIn`
-/// need only the two always-decoded fixed columns.
+/// add none: the reader resolves `ts` and `stream_ref` for them, and reads
+/// `ts` in every block where a `TsRange` arm needs it per row.
 fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BTreeSet<String>) {
     match pred {
         Predicate::And(arms) => {
@@ -1798,6 +1838,11 @@ struct BlockMetrics {
     /// filter, only the rows it keeps (ADR-0093, I64 equality amendment;
     /// `row_path_builds_attrs_only_for_rows_the_row_filter_keeps`).
     attrs_rows_built: Count,
+    /// Decoded blocks this partition built batches from whose view holds no
+    /// `ts` column, on the columnar path and the row path: the blocks a scan
+    /// that reads `ts` on demand read without it. A block the columnar path
+    /// handed to the `attrs_raw` row fallback is counted once, by the row path.
+    blocks_ts_omitted: Count,
     /// The scan's input rows this partition consumed ([`METRIC_ROWS_CONSUMED`]).
     rows_consumed: Count,
     /// String cells this partition UTF-8 validated: the reader's dictionary
@@ -2031,6 +2076,8 @@ impl BlockMetrics {
             rows_dropped_by_row_filter: MetricBuilder::new(metrics)
                 .counter("rows_dropped_by_row_filter", partition),
             attrs_rows_built: MetricBuilder::new(metrics).counter("attrs_rows_built", partition),
+            blocks_ts_omitted: MetricBuilder::new(metrics)
+                .counter(METRIC_BLOCKS_TS_OMITTED, partition),
             rows_consumed: MetricBuilder::new(metrics).counter(METRIC_ROWS_CONSUMED, partition),
             str_cells_validated: MetricBuilder::new(metrics)
                 .counter("str_cells_validated", partition),
@@ -2484,9 +2531,17 @@ impl LogsScanExec {
     /// skips by. The threshold names the `ts` column by name, not by index,
     /// so it stays valid across [`Self::reproject`] and
     /// [`Self::reproject_attr_keys`], which change the output column indices.
+    ///
+    /// Kept only when [`Self::keeps_topk`] holds.
     fn with_topk(mut self, topk: Option<TopKThreshold>) -> Self {
-        self.topk = topk;
+        self.topk = topk.filter(|_| self.keeps_topk());
         self
+    }
+
+    /// Whether this scan may carry a TopK threshold: only when its projection
+    /// holds `ts`, so a scan that reads `ts` on demand never carries one.
+    fn keeps_topk(&self) -> bool {
+        self.projection.contains(&LOG_COL_TS)
     }
 
     /// This scan keeping `filter`, the dynamic filter of a `SortExec` TopK
@@ -3338,7 +3393,7 @@ impl LogsScanExec {
             ts_max: self.ts_max,
             content: Arc::clone(&self.content),
             prune: Arc::clone(&self.prune),
-            columns: self.columns.clone(),
+            columns: record_exit_columns(&self.columns),
             projection: Arc::clone(&self.projection),
             declared: Arc::clone(&self.declared),
             attr_keys: Arc::clone(&self.attr_keys),
@@ -3381,8 +3436,10 @@ pub(crate) struct RowFetchSource {
     content: Arc<Vec<Predicate>>,
     prune: Arc<Vec<Predicate>>,
     /// The FULL projection's column selection, i.e. what the single-phase scan
-    /// would have decoded. Used as both the fetch and the decode selection, as
-    /// `scan_accounted_with_tenant_subset` requires (ADR-0699 decision 5).
+    /// would have decoded, with `ts` named when that scan reads it on demand
+    /// ([`record_exit_columns`]). Used as both the fetch and the decode
+    /// selection, as `scan_accounted_with_tenant_subset` requires (ADR-0699
+    /// decision 5).
     columns: ColumnSelection,
     projection: Arc<Vec<usize>>,
     declared: Arc<Vec<DeclaredColumn>>,
@@ -3585,6 +3642,9 @@ impl DisplayAs for LogsScanExec {
         if !self.row_filters.is_empty() {
             write!(f, ", row_filters=[{}]", self.row_filters)?;
         }
+        if self.columns.reads_ts_on_demand() {
+            f.write_str(", ts=on_demand")?;
+        }
         if let Some(direction) = self.topk_direction() {
             write!(f, ", topk_threshold=ts {direction}")?;
         }
@@ -3672,7 +3732,7 @@ impl ExecutionPlan for LogsScanExec {
             TopKThreshold::from_filter(&dynamic)
         });
         let mut propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);
-        if let Some(topk) = topk {
+        if let Some(topk) = topk.filter(|_| self.keeps_topk()) {
             let node: Arc<dyn ExecutionPlan> = Arc::new(self.sibling(self.fetch, Some(topk)));
             propagation = propagation.with_updated_node(node);
         }
@@ -4752,7 +4812,8 @@ mod projection_width_tests {
     //! fast path's routing decision (issue #862).
     //!
     //! The width counts DISTINCT OBJECT COLUMNS, which is not the length of the
-    //! projection: `ts` and `stream_ref` are always decoded and never named, a
+    //! projection: `ts` and `stream_ref` are always counted and never in
+    //! `fixed` (`ts` is counted under ts on demand too, conservatively), a
     //! declared column and an erasure matcher on the same key are one column,
     //! and the merged `attrs` map is every dynamic column at once.
 
@@ -4782,7 +4843,7 @@ mod projection_width_tests {
         assert!(!r.selection.wants_all_attrs());
     }
 
-    /// Naming `ts` alone adds nothing: it is decoded either way.
+    /// Naming `ts` alone adds nothing to the width: it is counted either way.
     #[test]
     fn ts_alone_is_the_two_implicit_columns() {
         let r = resolve(&[LOG_COL_TS]);
@@ -4857,6 +4918,149 @@ mod projection_width_tests {
         let r = resolve_columns(&[LOG_COL_TS], &[], &[], &[], &[], FIRST_DECLARED_COL);
         assert_eq!(r.width, Some(2));
         assert_eq!(r.fraction_of(0), 2.0 / 10.0);
+    }
+
+    /// The selection reads `ts` on demand exactly when the projection names
+    /// neither `ts` nor `observed_ts`, no erasure is pending and it does not
+    /// decode every column; a projection naming `ts` names it on the selection.
+    /// The width counts `ts` either way.
+    #[test]
+    fn ts_is_read_on_demand_only_when_nothing_reads_it() {
+        let declared = declared();
+        let full_len = FIRST_DECLARED_COL + declared.len();
+        let body = Predicate::HasWord {
+            field: FieldSel::Body,
+            word: "x".to_string(),
+        };
+        let erasure = vec![ErasurePredicate::windowless(vec![(
+            "d00".to_string(),
+            "v".to_string(),
+        )])];
+        let on_demand = |projection: &[usize], erasure: &[ErasurePredicate]| {
+            let r = resolve_columns(
+                projection,
+                std::slice::from_ref(&body),
+                erasure,
+                &declared,
+                &[],
+                full_len,
+            );
+            (
+                r.selection.reads_ts_on_demand(),
+                r.selection.wants_ts(),
+                r.width,
+            )
+        };
+        assert_eq!(on_demand(&[], &[]), (true, false, Some(3)));
+        assert_eq!(
+            on_demand(&[LOG_COL_SEVERITY_TEXT, FIRST_DECLARED_COL], &[]),
+            (true, false, Some(5))
+        );
+        assert_eq!(on_demand(&[LOG_COL_TS], &[]), (false, true, Some(3)));
+        assert_eq!(
+            on_demand(&[LOG_COL_BODY, LOG_COL_TS], &[]),
+            (false, true, Some(3))
+        );
+        assert_eq!(
+            on_demand(&[LOG_COL_OBSERVED_TS], &[]),
+            (false, false, Some(4))
+        );
+        assert_eq!(on_demand(&[], &erasure), (false, false, Some(4)));
+        assert_eq!(on_demand(&[LOG_COL_ATTRS], &[]), (true, false, None));
+        let mut every: Vec<usize> = (0..full_len).collect();
+        every.push(full_len);
+        assert_eq!(on_demand(&every, &[]), (false, true, None), "all");
+    }
+
+    /// A row filter column joins the build projection, and the decision reads
+    /// the build projection: a filter on `ts` over a projection without it
+    /// names `ts` on the selection, so the filter's `ts` column is built from
+    /// a decoded `ts` in every block. Deciding from the output projection
+    /// would read `ts` on demand here, and the filter's build would hit the
+    /// missing-column guard of `fixed_column_array`.
+    #[test]
+    fn a_row_filter_on_ts_turns_ts_on_demand_off() {
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+        let scan = scan_projecting(vec![LOG_COL_BODY]);
+        assert!(scan.columns.reads_ts_on_demand(), "nothing reads ts");
+        let ts_after = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("ts", LOG_COL_TS)),
+            Operator::Gt,
+            lit(ScalarValue::TimestampNanosecond(Some(5), None)),
+        ));
+        let filtered = scan
+            .with_row_filters(RowFilters::new(vec![ts_after]))
+            .expect("filtered scan");
+        assert_eq!(filtered.projection.as_ref(), &vec![LOG_COL_BODY]);
+        assert!(filtered.build_projection.contains(&LOG_COL_TS));
+        assert!(filtered.columns.wants_ts());
+        assert!(!filtered.columns.reads_ts_on_demand());
+    }
+
+    /// A scan over an empty snapshot projecting `projection`.
+    fn scan_projecting(projection: Vec<usize>) -> LogsScanExec {
+        let declared = Arc::new(declared());
+        let full = crate::logs_schema::logs_schema_with_declared(&declared);
+        let store: Arc<dyn ravel_object_store::ObjectStoreBackend> =
+            Arc::new(ravel_object_store::memory::MemoryStore::new());
+        LogsScanExec::new(
+            TenantHash([1u8; 16]),
+            LogSegmentFetcher::new(store),
+            &[],
+            1,
+            i64::MIN,
+            i64::MAX,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Some(&projection),
+            PhaseAccounting::new(),
+            full,
+            declared,
+        )
+        .expect("scan")
+    }
+
+    /// A `ts` TopK filter is kept as a threshold only by a scan whose
+    /// projection holds `ts`; a scan reading `ts` on demand drops it.
+    #[test]
+    fn a_topk_threshold_is_kept_only_when_ts_is_projected() {
+        use datafusion::physical_expr::expressions::{Column, lit};
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("ts", 0)) as Arc<dyn PhysicalExpr>],
+            lit(true),
+        ));
+        let with_ts = scan_projecting(vec![LOG_COL_TS, LOG_COL_BODY]).with_topk_filter(&filter);
+        assert!(with_ts.topk.is_some());
+        let on_demand = scan_projecting(vec![LOG_COL_BODY]);
+        assert!(on_demand.columns.reads_ts_on_demand());
+        assert!(on_demand.with_topk_filter(&filter).topk.is_none());
+    }
+
+    /// Phase 2 of a late-materialized TopK reads through the record exit,
+    /// which refuses a scan that reads `ts` on demand, so its selection names
+    /// `ts`; any other selection passes through unchanged.
+    #[test]
+    fn the_record_exit_selection_names_ts_only_under_the_opt_in() {
+        let on_demand = ColumnSelection::fixed_only()
+            .with_body()
+            .with_ts_on_demand();
+        let record = record_exit_columns(&on_demand);
+        assert!(record.wants_ts() && !record.reads_ts_on_demand());
+        assert_eq!(
+            record,
+            ColumnSelection::fixed_only()
+                .with_body()
+                .with_ts()
+                .with_ts_on_demand()
+        );
+        for unchanged in [
+            ColumnSelection::all(),
+            ColumnSelection::fixed_only().with_body(),
+            ColumnSelection::fixed_only().with_ts().with_ts_on_demand(),
+        ] {
+            assert_eq!(record_exit_columns(&unchanged), unchanged);
+        }
     }
 }
 

@@ -933,6 +933,9 @@ struct ColumnarBlockJob {
     /// [`BlockMetrics::rows_consumed`], which the job adds the decoded
     /// block's rows to.
     rows_consumed: Count,
+    /// [`BlockMetrics::blocks_ts_omitted`], which the job adds a block built
+    /// without a `ts` column to.
+    blocks_ts_omitted: Count,
     declared: Arc<Vec<DeclaredColumn>>,
     attr_keys: Arc<Vec<String>>,
     full_len: usize,
@@ -981,6 +984,9 @@ impl ColumnarBlockJob {
                     return ColumnarStep::Fallback;
                 }
                 self.rows_consumed.add(view.record_count());
+                if !view.ts_values().is_column_present() {
+                    self.blocks_ts_omitted.add(1);
+                }
                 let built = self.block.and_then(|block| {
                     build_columnar_batches(
                         &view,
@@ -1735,6 +1741,9 @@ impl LogScanStream {
         let bytes = block.decoded_bytes();
         self.reservation.try_grow(bytes)?;
         self.held = bytes;
+        if !block.view().ts_values().is_column_present() {
+            self.blocks.blocks_ts_omitted.add(1);
+        }
         self.pending = Pending::Rows(Box::new(RowsPending {
             block,
             pos: 0,
@@ -2462,6 +2471,7 @@ impl LogScanStream {
                                     .rows_dropped_by_row_filter
                                     .clone(),
                                 rows_consumed: this.blocks.rows_consumed.clone(),
+                                blocks_ts_omitted: this.blocks.blocks_ts_omitted.clone(),
                                 declared: Arc::clone(&this.declared),
                                 attr_keys: Arc::clone(&this.attr_keys),
                                 full_len: this.full_len,

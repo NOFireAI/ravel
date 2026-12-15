@@ -3406,6 +3406,11 @@ where
 /// array, or `None` when `idx` is not a fixed column. Shared by the columnar
 /// path and the row path ([`build_row_batch`]), which build every fixed column
 /// the same way from a block's decoded columns.
+///
+/// A block read without `ts` (ts on demand) has no `ts` column, and building
+/// `ts` from it is an internal error rather than a column of zeros: a scan
+/// whose build projection holds `ts` never reads `ts` on demand
+/// ([`resolve_columns`]).
 fn fixed_column_array(
     view: &ColumnarBlockView<'_>,
     idx: usize,
@@ -3413,9 +3418,17 @@ fn fixed_column_array(
     end: usize,
 ) -> DFResult<Option<ArrayRef>> {
     let array: ArrayRef = match idx {
-        LOG_COL_TS => Arc::new(int_column_array::<
-            datafusion::arrow::datatypes::TimestampNanosecondType,
-        >(&view.ts_values(), start, end, false)?),
+        LOG_COL_TS => {
+            let ts = view.ts_values();
+            if !ts.is_column_present() {
+                return Err(DataFusionError::Internal(
+                    "logs scan: ts projected from a block read without its ts column".into(),
+                ));
+            }
+            Arc::new(int_column_array::<
+                datafusion::arrow::datatypes::TimestampNanosecondType,
+            >(&ts, start, end, false)?)
+        }
         LOG_COL_OBSERVED_TS => Arc::new(int_column_array::<
             datafusion::arrow::datatypes::TimestampNanosecondType,
         >(&view.observed_ts_values(), start, end, false)?),
@@ -9293,5 +9306,100 @@ mod row_path_tests {
         fn filter_first_equals_build_then_filter(case in case(), v in -2i64..3) {
             check_filter_first(&case, v)?;
         }
+    }
+
+    /// A block read without `ts` (ts on demand, its bounds inside the scan's
+    /// window) has no `ts` column, and a projection naming `ts` over it is an
+    /// internal error on the columnar build and on the row build, never a
+    /// column of zeros. The same block read with `ts` builds its four values.
+    #[test]
+    fn ts_from_a_block_read_without_ts_is_an_internal_error() {
+        let cfg = RlogConfig {
+            block_target_records: 64,
+            ..RlogConfig::default()
+        };
+        let stream = Stream {
+            resource: Vec::new(),
+            scope: Vec::new(),
+        };
+        let records: Vec<LogRecord> = (100..104)
+            .map(|ts| record(0, &stream, ts, Vec::new()))
+            .collect();
+        let obj = write(&records, &cfg);
+        let reader = RlogReader::new(&obj, &cfg).expect("open");
+        let window = Predicate::TsRange {
+            min_ns: i64::MIN,
+            max_ns: i64::MAX,
+        };
+        let open = |selection: &ColumnSelection| {
+            reader.scan_blocks(&window, &[], selection).expect("scan")
+        };
+        let declared: Vec<DeclaredColumn> = Vec::new();
+        let full = logs_schema_with_declared(&declared);
+        let full_len = full.fields().len();
+        let projection = vec![LOG_COL_TS];
+        let schema: SchemaRef = Arc::new(full.project(&projection).expect("project"));
+        let omitted = ColumnSelection::fixed_only().with_ts_on_demand();
+        let is_internal = |e: &DataFusionError| matches!(e, DataFusionError::Internal(m) if m.contains("without its ts column"));
+
+        let mut columnar = open(&omitted);
+        let view = columnar
+            .next_block_columnar(&obj)
+            .expect("columnar exit")
+            .expect("one block");
+        assert!(!view.ts_values().is_column_present(), "ts was not read");
+        let built = build_columnar_batches(
+            &view,
+            &schema,
+            &projection,
+            &declared,
+            &[],
+            full_len,
+            None,
+            &test_str_values(&unbounded_pool()),
+            &Count::new(),
+        );
+        assert!(
+            built.as_ref().is_err_and(is_internal),
+            "columnar: {built:?}"
+        );
+
+        let block = open(&omitted)
+            .next_row_block(&obj)
+            .expect("row exit")
+            .expect("one block");
+        assert!(!block.view().ts_values().is_column_present());
+        let shape = shape(&schema, &projection, &declared, &[], full_len, &[]);
+        let built = build_row_batch(
+            &block,
+            0,
+            block.len(),
+            &mut StreamAttrsCache::new(),
+            &shape,
+            &unbounded(),
+            None,
+        );
+        assert!(built.as_ref().is_err_and(is_internal), "row: {built:?}");
+
+        let block = open(&ColumnSelection::fixed_only())
+            .next_row_block(&obj)
+            .expect("row exit")
+            .expect("one block");
+        let batch = build_row_batch(
+            &block,
+            0,
+            block.len(),
+            &mut StreamAttrsCache::new(),
+            &shape,
+            &unbounded(),
+            None,
+        )
+        .expect("ts read");
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::TimestampNanosecondArray>()
+            .expect("ts");
+        assert_eq!(ts.values().to_vec(), vec![100, 101, 102, 103]);
     }
 }
