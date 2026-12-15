@@ -148,6 +148,11 @@ struct PlannedBlocks {
     /// Per entry of `groups`, its [`group_max_key`]: the order
     /// [`global_order`] sorts the group in under a descending TopK.
     group_max_ts: Vec<i64>,
+    /// Per entry of `groups`, its [`group_pair`]: what a confirmed TopK's
+    /// bound is tested against before a unit holding the group is opened
+    /// ([`OwnedSeg::pair`]). Not the sort keys above, whose sentinels order a
+    /// group and bound nothing.
+    group_pairs: Vec<Option<(i64, i64)>>,
     /// Per entry of `groups`, the sum of its blocks' skip-index
     /// `record_count`: the rows a unit holding that group stands for
     /// ([`OwnedSeg::rows`]).
@@ -183,14 +188,11 @@ impl PlannedBlocks {
         let groups = row_groups(dealt.unwrap_or(&indices), dirs.page_dir());
         let l0 = &dirs.skip_index().l0;
         let bounds = |block: usize| l0.get(block).map(|e| (e.min_ts, e.max_ts));
-        let group_min_ts = groups
-            .iter()
-            .map(|group| group_key(group, bounds))
-            .collect();
-        let group_max_ts = groups
-            .iter()
-            .map(|group| group_max_key(group, bounds))
-            .collect();
+        let GroupBounds {
+            min_keys: group_min_ts,
+            max_keys: group_max_ts,
+            pairs: group_pairs,
+        } = GroupBounds::of(&groups, bounds);
         let group_rows = groups
             .iter()
             .map(|group| {
@@ -206,6 +208,7 @@ impl PlannedBlocks {
             groups,
             group_min_ts,
             group_max_ts,
+            group_pairs,
             group_rows,
             carried: CarrySlot::new(
                 CarriedDirs {
@@ -215,6 +218,26 @@ impl PlannedBlocks {
                 },
                 whole_object,
             ),
+        }
+    }
+}
+
+/// What a segment's per-block `ts` bounds say about each of its row groups:
+/// the two sort keys and the pair, each one entry per group.
+struct GroupBounds {
+    min_keys: Vec<i64>,
+    max_keys: Vec<i64>,
+    pairs: Vec<Option<(i64, i64)>>,
+}
+
+impl GroupBounds {
+    /// The keys and pairs of `groups` (whole-object block indices), read
+    /// through `bounds`, a block's skip-index level-0 `(min_ts, max_ts)`.
+    fn of(groups: &[Vec<usize>], bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy) -> Self {
+        GroupBounds {
+            min_keys: groups.iter().map(|g| group_key(g, bounds)).collect(),
+            max_keys: groups.iter().map(|g| group_max_key(g, bounds)).collect(),
+            pairs: groups.iter().map(|g| group_pair(g, bounds)).collect(),
         }
     }
 }
@@ -1292,6 +1315,7 @@ impl PlanCounts {
                 if blocks == UnitBlocks::Unplanned {
                     return Some(OwnedSeg {
                         rows: seg.sample_count,
+                        pair: Some(catalog_span(&seg)),
                         seg,
                         ordinal: seg_idx,
                         indices: Vec::new(),
@@ -1305,7 +1329,7 @@ impl PlanCounts {
                 }
                 let unit = self.segs.get(seg_idx)?.as_ref()?;
                 let planned = unit.planned.as_ref()?;
-                let (indices, rows) = match blocks {
+                let (indices, rows, pair) = match blocks {
                     UnitBlocks::Groups(run) => (
                         run.iter()
                             .filter_map(|&pos| planned.groups.get(pos))
@@ -1315,16 +1339,25 @@ impl PlanCounts {
                         run.iter()
                             .filter_map(|&pos| planned.group_rows.get(pos))
                             .sum(),
+                        union_pairs(
+                            run.iter()
+                                .map(|&pos| planned.group_pairs.get(pos).copied().flatten()),
+                        ),
                     ),
-                    UnitBlocks::Unplanned | UnitBlocks::All => {
-                        (planned.groups.concat(), planned.group_rows.iter().sum())
-                    }
+                    // The segment-granular unit of a scan with no read cache
+                    // is tested on its catalog span, as a whole segment is.
+                    UnitBlocks::Unplanned | UnitBlocks::All => (
+                        planned.groups.concat(),
+                        planned.group_rows.iter().sum(),
+                        Some(catalog_span(&seg)),
+                    ),
                 };
                 let Carry { dirs, whole_object } = planned.carried.take();
                 Some(OwnedSeg {
                     seg,
                     ordinal: seg_idx,
                     rows,
+                    pair,
                     indices,
                     survivors: Some(Arc::clone(&planned.indices)),
                     footer: unit.footer.clone(),
@@ -1511,6 +1544,37 @@ fn group_max_key(group: &[usize], bounds: impl Fn(usize) -> Option<(i64, i64)>) 
         .unwrap_or(i64::MAX)
 }
 
+/// The pair of a row group whose blocks are `group` (ADR-5173 decision 1):
+/// the least stored minimum and the greatest stored maximum `ts` of its
+/// blocks, read through `bounds` as [`group_key`] reads them. `None` when any
+/// block has no bounds or inverted ones, and for an empty group: the bounded
+/// blocks alone say nothing about the rows of the others, so such a group
+/// carries no pair.
+fn group_pair(group: &[usize], bounds: impl Fn(usize) -> Option<(i64, i64)>) -> Option<(i64, i64)> {
+    union_pairs(
+        group
+            .iter()
+            .map(|&block| bounds(block).filter(|(min, max)| min <= max)),
+    )
+}
+
+/// The least minimum and the greatest maximum over `pairs`, or `None` when
+/// there are none or any of them is `None`.
+fn union_pairs(pairs: impl IntoIterator<Item = Option<(i64, i64)>>) -> Option<(i64, i64)> {
+    let mut union: Option<(i64, i64)> = None;
+    for pair in pairs {
+        let (min, max) = pair?;
+        union = Some(union.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max))));
+    }
+    union
+}
+
+/// A segment's catalog `ts` span, the pair of a unit that is the whole
+/// segment. It covers every row the segment holds.
+fn catalog_span(seg: &SegmentRef) -> (i64, i64) {
+    (seg.min_event_ts_ns, seg.max_event_ts_ns)
+}
+
 /// One unit of [`global_order`]: a row group of a planned segment (`group` is
 /// its position into the segment's [`PlannedBlocks::groups`]), or an unplanned
 /// segment (`group` is `None`). Fields are in ascending sort order.
@@ -1652,6 +1716,14 @@ pub(super) struct OwnedSeg {
     /// otherwise. Its partition counts them as consumed once it finishes the
     /// unit, however many of them it decoded.
     pub(super) rows: u64,
+    /// The `ts` values a confirmed TopK's bound is tested against before this
+    /// unit is opened (ADR-5173 decision 1, [`Self::excluded_by`]). For a run
+    /// of row groups, the least stored minimum and the greatest stored
+    /// maximum of the blocks in `indices`, and `None` when one of them has no
+    /// stored bounds or inverted ones. For a unit that is a whole segment
+    /// (unplanned, the fast path's, or the planned route's without a read
+    /// cache), the segment's catalog span.
+    pub(super) pair: Option<(i64, i64)>,
     pub(super) indices: Vec<usize>,
     /// The segment's whole surviving-block list this query's plan produced
     /// (ascending whole-object block indices), of which `indices` is this
@@ -1685,6 +1757,16 @@ pub(super) struct OwnedSeg {
     /// segment, or an unplanned one the KEY_IDX probe read), so the scan's
     /// open of this unit records none (issue #3745).
     pub(super) footer_counted: bool,
+}
+
+impl OwnedSeg {
+    /// Whether `bound` proves that no row of this unit can still enter the
+    /// TopK, so the unit need not be opened: [`TsBound::excludes`] on
+    /// [`Self::pair`]. A unit with no pair is not excluded, and neither is
+    /// one whose pair is inverted or touches the bound.
+    pub(super) fn excluded_by(&self, bound: TsBound) -> bool {
+        self.pair.is_some_and(|(min, max)| bound.excludes(min, max))
+    }
 }
 
 /// Groups `indices` (a segment's surviving whole-object block indices,
@@ -1742,6 +1824,7 @@ pub(super) fn owned_whole_segments(
                 seg: seg.clone(),
                 ordinal: seg_idx,
                 rows: seg.sample_count,
+                pair: Some(catalog_span(seg)),
                 indices: Vec::new(),
                 survivors: None,
                 footer: None,
@@ -3398,6 +3481,184 @@ mod unit_queue_tests {
         assert_eq!(record.count(key(1)), Some(2), "counted again, so kept");
         assert_eq!(record.count(key(2)), None, "now the oldest, so dropped");
         assert_eq!(record.next(key(0)), 0, "a dropped scan counts from zero");
+    }
+
+    // ---- the unit's pair (ADR-5173 decision 1) ---------------------------
+
+    /// `planned` with its keys and pairs read through `bounds` instead of
+    /// the fixture object's skip index, by the function the plan reads them
+    /// with ([`GroupBounds::of`]). The writer stores ordered bounds for every
+    /// block, so an absent or inverted level-0 entry exists only here.
+    fn rebound(planned: &mut PlannedBlocks, bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy) {
+        let GroupBounds {
+            min_keys,
+            max_keys,
+            pairs,
+        } = GroupBounds::of(&planned.groups, bounds);
+        planned.group_min_ts = min_keys;
+        planned.group_max_ts = max_keys;
+        planned.group_pairs = pairs;
+    }
+
+    /// A planned segment surviving `indices` of the fixture object whose
+    /// blocks carry the synthetic `bounds`.
+    fn planned_seg_bounded(
+        indices: Vec<usize>,
+        bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy,
+        budget: &Arc<ravel_memory::MemoryBudget>,
+    ) -> Option<PlannedUnit> {
+        let mut planned = PlannedBlocks::new(indices, dirs(), budget.reserve(0).expect("reserve"));
+        rebound(&mut planned, bounds);
+        Some(PlannedUnit {
+            planned: Some(planned),
+            stats: ScanStats::default(),
+            footer: None,
+        })
+    }
+
+    /// Every bound a TopK can publish at the values where an exclusion could
+    /// flip: both ends of `i64` and each of `around` with its neighbours.
+    fn every_bound(around: &[i64]) -> Vec<TsBound> {
+        let mut ts = vec![i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX];
+        for &t in around {
+            ts.extend([t.saturating_sub(1), t, t.saturating_add(1)]);
+        }
+        ts.into_iter()
+            .flat_map(|t| [TsBound::Ceiling(t), TsBound::Floor(t)])
+            .collect()
+    }
+
+    /// Segment 0 is planned with all twelve blocks surviving, three row
+    /// groups of four, over synthetic level-0 entries: group 0's blocks are
+    /// bounded `10..=19`, `20..=29`, `12..=13`, `5..=6`; group 1's block 5
+    /// has no entry; group 2's block 9 has an inverted one. Segment 1 is
+    /// unplanned with an inverted catalog span, segment 2 unplanned with an
+    /// ordered one.
+    ///
+    /// Group 0's unit carries `(5, 29)` and is excluded exactly by a floor
+    /// above 29 or a ceiling below 5. Group 1's and group 2's units carry no
+    /// pair, the inverted segment carries its inverted span, and none of the
+    /// three is excluded under any bound in either direction, at one
+    /// partition (where an ascending deal merges segment 0's groups into
+    /// runs) and at three.
+    ///
+    /// Fails against a pair folded over the bounded blocks only (group 1
+    /// carries `(30, 60)` and a floor of 61 excludes it) and against a sort
+    /// key's sentinel handed over as the pair's other end (group 1 carries
+    /// `(30, i64::MAX)` and every ceiling below 30 excludes it).
+    #[test]
+    fn a_unit_with_an_unbounded_block_is_never_excluded() {
+        let bounds = |block: usize| match block {
+            0 => Some((10, 19)),
+            1 => Some((20, 29)),
+            2 => Some((12, 13)),
+            3 => Some((5, 6)),
+            4 => Some((30, 39)),
+            5 => None,
+            6 => Some((40, 49)),
+            7 => Some((50, 60)),
+            8 => Some((70, 79)),
+            9 => Some((95, 85)),
+            10 => Some((80, 89)),
+            11 => Some((90, 99)),
+            _ => None,
+        };
+        let bounds_to_try = every_bound(&[5, 29, 30, 39, 40, 60, 70, 79, 85, 95, 99, 200, 300]);
+        for (ascending, n) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let refs = vec![
+                seg_ref("planned"),
+                SegmentRef {
+                    min_event_ts_ns: 300,
+                    max_event_ts_ns: 200,
+                    ..seg_ref("inverted")
+                },
+                SegmentRef {
+                    min_event_ts_ns: 200,
+                    max_event_ts_ns: 300,
+                    ..seg_ref("ordered")
+                },
+            ];
+            let segs = vec![
+                planned_seg_bounded((0..BLOCKS).collect(), bounds, &budget),
+                None,
+                None,
+            ];
+            let direction = if ascending {
+                TopKDirection::Ascending
+            } else {
+                TopKDirection::Descending
+            };
+            let counts = PlanCounts::assemble(
+                segs,
+                vec![false, true, true],
+                0,
+                KeyIndexPruning::default(),
+                &refs,
+                true,
+                Some(direction),
+            );
+            let units = counts.publish(&refs, &[0, 1, 2], true, n);
+            let case = format!("ascending={ascending} partitions={n}");
+            let mut seen_groups = Vec::new();
+            for owned in &units {
+                let never = |why: &str| {
+                    for &bound in &bounds_to_try {
+                        assert!(
+                            !owned.excluded_by(bound),
+                            "{case}: {why} must be fetched under {bound:?}, pair {:?}",
+                            owned.pair
+                        );
+                    }
+                };
+                match (owned.ordinal, owned.unplanned) {
+                    (1, true) => {
+                        assert_eq!(owned.pair, Some((300, 200)), "{case}: the span as stored");
+                        never("an unplanned unit with an inverted span");
+                    }
+                    (2, true) => {
+                        assert_eq!(owned.pair, Some((200, 300)), "{case}");
+                        assert!(owned.excluded_by(TsBound::Floor(301)), "{case}");
+                        assert!(!owned.excluded_by(TsBound::Floor(300)), "{case}: a tie");
+                        assert!(owned.excluded_by(TsBound::Ceiling(199)), "{case}");
+                        assert!(!owned.excluded_by(TsBound::Ceiling(200)), "{case}: a tie");
+                    }
+                    (0, false) => {
+                        seen_groups.push(owned.indices.clone());
+                        if owned.indices == group(0) {
+                            assert_eq!(
+                                owned.pair,
+                                Some((5, 29)),
+                                "{case}: least min, greatest max"
+                            );
+                            assert!(owned.excluded_by(TsBound::Floor(30)), "{case}");
+                            assert!(!owned.excluded_by(TsBound::Floor(29)), "{case}: a tie");
+                            assert!(owned.excluded_by(TsBound::Ceiling(4)), "{case}");
+                            assert!(!owned.excluded_by(TsBound::Ceiling(5)), "{case}: a tie");
+                        } else {
+                            assert_eq!(
+                                owned.pair, None,
+                                "{case}: a unit owning block 5 or block 9 has no pair: {:?}",
+                                owned.indices
+                            );
+                            never("a unit with an absent or inverted block");
+                        }
+                    }
+                    other => panic!("{case}: unexpected unit {other:?}"),
+                }
+            }
+            // The cases cover a unit of group 0 alone and units holding the
+            // unbounded groups, alone and merged.
+            let expected = match (ascending, n) {
+                // Keys: group 0 at 5, groups 1 and 2 at `i64::MIN`, so the
+                // two lead, and one partition's deal merges all three in
+                // position order only where positions ascend.
+                (true, 1) => vec![[group(1), group(2)].concat(), group(0)],
+                (true, _) => vec![group(1), group(2), group(0)],
+                (false, _) => vec![group(1), group(2), group(0)],
+            };
+            assert_eq!(seen_groups, expected, "{case}: segment 0's units");
+        }
     }
 
     #[derive(Clone, Debug)]

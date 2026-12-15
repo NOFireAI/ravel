@@ -2207,28 +2207,31 @@ impl LogScanStream {
                         None => this.queue.as_ref().and_then(|queue| queue.take_next()),
                     };
                     match next {
-                        Some(OwnedSeg {
-                            seg,
-                            ordinal,
-                            rows,
-                            indices,
-                            survivors,
-                            footer,
-                            whole_object,
-                            dirs,
-                            unplanned,
-                            footer_counted,
-                        }) => {
-                            // ADR-2677 decision 6: a segment whose every row
-                            // is beyond the TopK threshold is not opened for
-                            // its blocks.
-                            if topk_bound(this.topk.as_ref()).is_some_and(|bound| {
-                                bound.excludes(seg.min_event_ts_ns, seg.max_event_ts_ns)
-                            }) {
+                        Some(owned) => {
+                            // ADR-5173 decision 2: a unit whose own pair the
+                            // TopK's current bound excludes is not opened.
+                            // Its rows count as consumed here, once, and the
+                            // unit is dropped, never handed back.
+                            if topk_bound(this.topk.as_ref())
+                                .is_some_and(|bound| owned.excluded_by(bound))
+                            {
                                 this.blocks.segments_skipped_by_threshold.add(1);
-                                this.blocks.rows_consumed.add(rows_usize(rows));
+                                this.blocks.rows_consumed.add(rows_usize(owned.rows));
                                 continue;
                             }
+                            let OwnedSeg {
+                                seg,
+                                ordinal,
+                                rows,
+                                pair: _,
+                                indices,
+                                survivors,
+                                footer,
+                                whole_object,
+                                dirs,
+                                unplanned,
+                                footer_counted,
+                            } = owned;
                             this.unit_rows = rows;
                             this.unit_rows_base = this.blocks.rows_consumed.value();
                             this.current_seg = Some(seg.clone());
