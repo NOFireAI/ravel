@@ -78,7 +78,7 @@ stats_line() {
          segmentsPruned: ([$s.signals[]? | .segmentsPruned | numbers] | add)}
       # s3GetHttpRequests (ADR-5171 decision 5) is written only when every
       # phase entry carries it as a number. A missing figure gets no key,
-      # never 0: a 0 would read as a statement that sent no request.
+      # not 0: a 0 would read as a statement that sent no request.
       + ([$s.phases[]?] as $p
          | if ($p | length) > 0 and ($p | all((.s3GetHttpRequests | type) == "number"))
            then {s3GetHttpRequests: ([$p[].s3GetHttpRequests] | add)} else {} end)' "$body")" \

@@ -481,6 +481,13 @@ mod with_esql {
             stats["accounting"]["s3GetHttpRequests"], stats["accounting"]["s3GetRequests"],
             "{stats}"
         );
+        for phase in stats["phases"].as_array().expect("phases is an array") {
+            assert!(phase["s3GetRequests"].is_u64(), "{phase}");
+            assert_eq!(
+                phase["s3GetHttpRequests"], phase["s3GetRequests"],
+                "{phase}"
+            );
+        }
         assert!(
             stats["pruning"]["segments"].as_u64().is_some_and(|n| n > 0),
             "{stats}"

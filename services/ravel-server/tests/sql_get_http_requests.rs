@@ -378,9 +378,14 @@ async fn post_sql(app: &Router, sql: &str) -> Value {
 /// `(s3GetRequests, s3GetHttpRequests)` of every `stats.phases[]` entry, in
 /// the response's order. Panics if an entry lacks either figure.
 fn phase_gets(v: &Value) -> Vec<(String, u64, u64)> {
-    v["stats"]["phases"]
+    entry_gets(&v["stats"]["phases"])
+}
+
+/// [`phase_gets`] over one rendered `phases` array.
+fn entry_gets(phases: &Value) -> Vec<(String, u64, u64)> {
+    phases
         .as_array()
-        .unwrap_or_else(|| panic!("no phases in {v}"))
+        .unwrap_or_else(|| panic!("not a phases array: {phases}"))
         .iter()
         .map(|p| {
             let figure = |field: &str| {
@@ -517,6 +522,15 @@ async fn each_phase_reports_its_get_calls_plus_its_own_extra_http_requests() {
             .unwrap_or_else(|| panic!("no {phase} entry in {got}"));
         assert_eq!((*gets, *http), (calls, calls + extra), "{phase}: {got}");
     }
+
+    // The statement reads one table, so that table's own `phases` under
+    // `stats.signals` carry the statement's figures.
+    let signals = got["stats"]["signals"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no signals in {got}"));
+    assert_eq!(signals.len(), 1, "{got}");
+    assert_eq!(signals[0]["table"], "logs", "{got}");
+    assert_eq!(entry_gets(&signals[0]["phases"]), got_phases, "{got}");
 
     // `stats.accounting` reports the sum over the phases, for both figures.
     for (v, gets, http) in [(&base, 10, 10), (&got, 10, 25)] {
