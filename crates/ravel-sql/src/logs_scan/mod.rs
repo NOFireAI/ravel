@@ -1996,9 +1996,9 @@ struct BlockMetrics {
     threshold_unit_wire_bytes: Count,
     threshold_unit_get_requests: Count,
     /// The same two figures for this partition's opens of the units counted
-    /// in [`Self::unplanned_segments`]. The scan entry's GET bytes in
-    /// neither pair are those of every other open: a fast-path segment, and
-    /// a planned unit of a scan with no confirmed TopK.
+    /// in [`Self::unplanned_segments`]. This scan's GET bytes in neither
+    /// pair are those of its other opens: a fast-path segment, and a planned
+    /// unit of a scan with no confirmed TopK.
     unplanned_wire_bytes: Count,
     unplanned_get_requests: Count,
     /// The fast path's ranged-open prefetch depth this partition ran with
