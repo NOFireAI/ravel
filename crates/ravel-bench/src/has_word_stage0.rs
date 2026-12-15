@@ -185,6 +185,15 @@ impl Config {
             .rows
             .checked_sub(absent + hit)
             .ok_or_else(|| "--absent-share plus --hit-share exceeds 1".to_string())?;
+        for (name, n) in [("absent", absent), ("byte-only", byte), ("hit", hit)] {
+            if n == 0 {
+                return Err(format!(
+                    "--absent-share {} and --hit-share {} leave the {name} class with 0 of {} \
+rows; every class needs at least one row",
+                    self.absent_share, self.hit_share, self.rows
+                ));
+            }
+        }
         Ok((hit, byte, absent))
     }
 
@@ -343,6 +352,42 @@ pub fn build_classified(cfg: &Config) -> Result<(Vec<String>, Vec<RowClass>, Fix
             non_ascii_rows,
         },
     ))
+}
+
+/// Absent shares of the sweep.
+pub const SWEEP_ABSENT: [f64; 3] = [0.50, 0.80, 0.95];
+/// Body sizes of the sweep.
+pub const SWEEP_BODY_BYTES: [usize; 3] = [40, 120, 300];
+
+/// The nine cases of `--sweep`, absent share outer and body size inner. Each
+/// keeps the ratio of `base.hit_share` to `1 - base.absent_share`, so its hit
+/// share is `(1 - absent) * ratio`. Every case is validated here, so a case
+/// with an empty class is refused before anything is timed.
+pub fn sweep_cases(base: &Config) -> Result<Vec<Config>, String> {
+    let rest = 1.0 - base.absent_share;
+    if !rest.is_finite() || rest <= 0.0 {
+        return Err(format!(
+            "--sweep needs --absent-share below 1, got {}",
+            base.absent_share
+        ));
+    }
+    let ratio = base.hit_share / rest;
+    let ratio = if ratio > 1.0 { 1.0 } else { ratio };
+    let mut cases = Vec::new();
+    for absent in SWEEP_ABSENT {
+        for body_bytes in SWEEP_BODY_BYTES {
+            let case = Config {
+                absent_share: absent,
+                hit_share: (1.0 - absent) * ratio,
+                body_bytes,
+                ..base.clone()
+            };
+            case.validate()
+                .map_err(|e| format!("--sweep case absent {absent} body {body_bytes}: {e}"))?;
+            cases.push(case);
+        }
+    }
+    Ok(cases)
 }
 
 /// The bodies of a fixture, one per row, and its exact counts.
@@ -745,9 +790,10 @@ pub fn validate_reps(reps: usize) -> Result<usize, String> {
 /// What the fixture checks found. All true is a fixture as configured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Checks {
-    /// Decode and scan row counts, the evaluated count and the ASCII-only
-    /// fixture are as configured.
+    /// Decode and scan row counts and the evaluated count are as configured.
     pub scan_counts_ok: bool,
+    /// The fixture holds no byte at or above 0x80.
+    pub ascii_ok: bool,
     /// Matches per class are zero, zero and every hit row.
     pub class_counts_ok: bool,
     /// The pre-check set one bit per hit row and per byte-only row.
@@ -762,6 +808,7 @@ impl Checks {
     pub fn all_ok() -> Self {
         Self {
             scan_counts_ok: true,
+            ascii_ok: true,
             class_counts_ok: true,
             precheck_bits_ok: true,
             page_shape_ok: true,
@@ -770,7 +817,11 @@ impl Checks {
     }
 
     pub fn fixture_ok(&self) -> bool {
-        self.scan_counts_ok && self.class_counts_ok && self.precheck_bits_ok && self.page_shape_ok
+        self.scan_counts_ok
+            && self.ascii_ok
+            && self.class_counts_ok
+            && self.precheck_bits_ok
+            && self.page_shape_ok
     }
 }
 
@@ -823,11 +874,12 @@ pub fn saving_of(f: &Figures) -> Option<f64> {
 /// `max_spread`. For layout plain, MISS also: scan is not above decode;
 /// `reference_ns` is outside half to twice of `scan - decode`;
 /// `reference_ns` and `reference_mix_ns` differ by more than `max_mix_gap` of
-/// `reference_ns`; `reference_absent` is not above `reference_hit`; the
-/// pre-check is above half of `reference_absent`; or `predicate_share` is
-/// above `max_share`. CLOSE (plain only): `predicate_share` is below
-/// `min_share` or `estimated_saving_share` is below `min_saving`. Otherwise
-/// PASS for plain.
+/// `reference_ns`; or `predicate_share` is above `max_share`. CLOSE (plain
+/// only): `predicate_share` is below `min_share` or `estimated_saving_share`
+/// is below `min_saving`. Otherwise PASS for plain. A `reference_absent` not
+/// above `reference_hit`, or a pre-check above half of `reference_absent`, is
+/// not a MISS: it is a plain finding that the pre-check does not pay, so
+/// [`verdict_notes`] prints it and the saving against `min_saving` decides.
 ///
 /// Layout dict never returns CLOSE or PASS. The reader matches once per
 /// distinct dictionary entry, so a per-row reference cannot agree with the
@@ -844,11 +896,11 @@ pub fn verdict(f: &Figures, checks: &Checks, bars: &Bars, layout: Layout) -> Ver
         Some(decode),
         Some(scan),
         Some(reference),
-        Some(absent),
         Some(_),
-        Some(hit),
+        Some(_),
+        Some(_),
         Some(mix),
-        Some(precheck),
+        Some(_),
         Some(spread),
         Some(_),
     ) = (
@@ -881,8 +933,6 @@ pub fn verdict(f: &Figures, checks: &Checks, bars: &Bars, layout: Layout) -> Ver
         || reference < kernel / REFERENCE_BAND
         || reference > kernel * REFERENCE_BAND
         || !mix_gap_ok(reference, mix, bars.max_mix_gap)
-        || absent <= hit
-        || precheck > absent / 2.0
         || share > bars.max_share
     {
         return Verdict::Miss;
@@ -894,9 +944,40 @@ pub fn verdict(f: &Figures, checks: &Checks, bars: &Bars, layout: Layout) -> Ver
     }
 }
 
+/// Notes for a plain case whose figures say the pre-check does not pay:
+/// `note=absent_not_above_hit` when `reference_absent` is not above
+/// `reference_hit`, `note=precheck_above_half_absent` when the pre-check is
+/// above half of `reference_absent`. They do not change the verdict. Empty
+/// for dict, which does not judge them, and when a figure is missing.
+pub fn verdict_notes(f: &Figures, layout: Layout) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if layout != Layout::Plain {
+        return notes;
+    }
+    let (Some(absent), Some(hit), Some(precheck)) =
+        (f.reference_absent_ns, f.reference_hit_ns, f.precheck_ns)
+    else {
+        return notes;
+    };
+    if absent <= hit {
+        notes.push("note=absent_not_above_hit");
+    }
+    if precheck > absent / 2.0 {
+        notes.push("note=precheck_above_half_absent");
+    }
+    notes
+}
+
 /// The exit code of a run over several verdicts. With mixed cases the first
 /// present of WRONG-FIXTURE (4), MISS (1), CLOSE (3), NO-VERDICT (5) wins,
 /// else 0. An empty run is 1.
+///
+/// Exit codes of the binary, one meaning each: 0 every case PASS; 1 MISS, the
+/// run is not a result (see [`verdict`] for the rules); 2 not a release
+/// build, or a bad flag, including a config in which the absent, byte-only or
+/// hit class rounds to zero rows; 3 CLOSE, the issue closes without the reader
+/// change (a pre-check that does not pay is CLOSE, not MISS); 4 WRONG-FIXTURE;
+/// 5 NO-VERDICT (layout dict, with no WRONG-FIXTURE or MISS).
 pub fn run_exit_code(verdicts: &[Verdict]) -> i32 {
     if verdicts.is_empty() {
         return 1;
@@ -1036,11 +1117,12 @@ pub fn figures_present_once(line: &str) -> bool {
 }
 
 /// The printed line of a case: the figures, a note for each failed fixture
-/// check, then the verdict.
-pub fn format_line(figures: &str, checks: &Checks, v: Verdict) -> String {
+/// check, the `notes` of [`verdict_notes`], then the verdict.
+pub fn format_line(figures: &str, checks: &Checks, notes: &[&str], v: Verdict) -> String {
     let mut s = figures.to_string();
     for (ok, name) in [
         (checks.scan_counts_ok, "scan_counts"),
+        (checks.ascii_ok, "non_ascii"),
         (checks.class_counts_ok, "class_counts"),
         (checks.precheck_bits_ok, "precheck_bits"),
         (checks.page_shape_ok, "page_shape"),
@@ -1048,6 +1130,9 @@ pub fn format_line(figures: &str, checks: &Checks, v: Verdict) -> String {
         if !ok {
             let _ = write!(s, " fixture=WRONG({name})");
         }
+    }
+    for note in notes {
+        let _ = write!(s, " {note}");
     }
     if v == Verdict::NoVerdict {
         s.push_str(
@@ -1178,6 +1263,59 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_class_is_refused_naming_the_flags() {
+        // rows 1000: absent 700, hit 300, byte-only 0.
+        let e = build_bodies(&cfg(1_000, 0.7, 0.3, Layout::Plain)).expect_err("empty byte class");
+        assert!(
+            e.contains("--absent-share") && e.contains("--hit-share"),
+            "{e}"
+        );
+        assert!(e.contains("byte-only"), "{e}");
+        // All absent: hit and byte-only are empty; hit is named first.
+        let e = cfg(1_000, 1.0, 0.0, Layout::Plain)
+            .validate()
+            .expect_err("all absent");
+        assert!(e.contains("hit"), "{e}");
+        // A share that rounds down to zero rows is empty too: 0.0009 of 1000.
+        let e = cfg(1_000, 0.0009, 0.5, Layout::Plain)
+            .validate()
+            .expect_err("absent rounds to 0");
+        assert!(e.contains("absent class"), "{e}");
+        // One row in each class is accepted: 1000 rows, 1 / 1 / 998.
+        assert!(cfg(1_000, 0.998, 0.001, Layout::Plain).validate().is_ok());
+    }
+
+    #[test]
+    fn sweep_cases_keep_the_hit_ratio_and_refuse_empty_classes() {
+        // Ratio 0.1 / (1 - 0.8) = 0.5 of the non-absent share is hit.
+        let cases = sweep_cases(&cfg(1_000_000, 0.8, 0.1, Layout::Plain)).expect("cases");
+        assert_eq!(cases.len(), 9);
+        let pairs: Vec<(f64, usize)> = cases
+            .iter()
+            .map(|c| (c.absent_share, c.body_bytes))
+            .collect();
+        let mut want = Vec::new();
+        for a in [0.50, 0.80, 0.95] {
+            for b in [40, 120, 300] {
+                want.push((a, b));
+            }
+        }
+        assert_eq!(pairs, want);
+        for c in &cases {
+            let hit = (1.0 - c.absent_share) * 0.5;
+            assert!((c.hit_share - hit).abs() < 1e-12, "{c:?}");
+            assert!(c.hit_share.is_finite());
+        }
+        // All-absent flags: no NaN ratio, a refusal.
+        let e = sweep_cases(&cfg(1_000_000, 1.0, 0.0, Layout::Plain)).expect_err("absent 1");
+        assert!(e.contains("--absent-share"), "{e}");
+        // Hit share equal to the whole rest: ratio 1, byte-only class empty in
+        // every case.
+        let e = sweep_cases(&cfg(1_000_000, 0.5, 0.5, Layout::Plain)).expect_err("no byte");
+        assert!(e.contains("--sweep case") && e.contains("byte-only"), "{e}");
+    }
+
+    #[test]
     fn shares_over_one_are_refused() {
         assert!(build_bodies(&cfg(100, 0.8, 0.3, Layout::Plain)).is_err());
         assert!(build_bodies(&cfg(100, f64::NAN, 0.1, Layout::Plain)).is_err());
@@ -1284,22 +1422,6 @@ mod tests {
                 Checks::all_ok(),
             ),
             (
-                "absent not above hit",
-                Figures {
-                    reference_hit_ns: Some(40.0),
-                    ..good()
-                },
-                Checks::all_ok(),
-            ),
-            (
-                "precheck above half of absent",
-                Figures {
-                    precheck_ns: Some(20.1),
-                    ..good()
-                },
-                Checks::all_ok(),
-            ),
-            (
                 // share (40 - 1) / 40 = 0.975; reference 39 is inside the band.
                 "share above max",
                 Figures {
@@ -1351,6 +1473,72 @@ mod tests {
     }
 
     #[test]
+    fn expensive_precheck_below_the_saving_bar_is_close_with_a_note() {
+        // Pre-check 30 over absent 40: saving (0.75 * 10 - 0.25 * 30) / 40 = 0.
+        let f = Figures {
+            precheck_ns: Some(30.0),
+            ..good()
+        };
+        assert_eq!(saving_of(&f).map(f64::to_bits), Some(0.0f64.to_bits()));
+        let v = judge(&f);
+        assert_eq!(v, Verdict::Close);
+        assert_eq!(v.exit_code(), 3);
+        assert_eq!(
+            verdict_notes(&f, Layout::Plain),
+            vec!["note=precheck_above_half_absent"]
+        );
+    }
+
+    #[test]
+    fn expensive_precheck_above_the_saving_bar_is_pass_with_a_note() {
+        // Pre-check 20.1 is above half of absent 40; the saving is
+        // (0.75 * 19.9 - 0.25 * 20.1) / 40 = 0.2475, above the 0.15 bar.
+        let f = Figures {
+            precheck_ns: Some(20.1),
+            ..good()
+        };
+        let saving = saving_of(&f).expect("saving");
+        assert!((saving - 0.2475).abs() < 1e-12, "{saving}");
+        let v = judge(&f);
+        assert_eq!(v, Verdict::Pass);
+        assert_eq!(v.exit_code(), 0);
+        let notes = verdict_notes(&f, Layout::Plain);
+        assert_eq!(notes, vec!["note=precheck_above_half_absent"]);
+        let line = format_line("x=1", &Checks::all_ok(), &notes, v);
+        assert_eq!(line, "x=1 note=precheck_above_half_absent PASS");
+    }
+
+    #[test]
+    fn absent_not_above_hit_is_a_note_not_a_miss() {
+        for hit in [40.0, 45.0] {
+            let f = Figures {
+                reference_hit_ns: Some(hit),
+                ..good()
+            };
+            assert_eq!(judge(&f), Verdict::Pass, "hit {hit}");
+            assert_eq!(
+                verdict_notes(&f, Layout::Plain),
+                vec!["note=absent_not_above_hit"]
+            );
+        }
+        // The good figures and the dict layout carry no note; the edge at
+        // half of absent is not above half.
+        assert!(verdict_notes(&good(), Layout::Plain).is_empty());
+        let edge = Figures {
+            precheck_ns: Some(20.0),
+            ..good()
+        };
+        assert!(verdict_notes(&edge, Layout::Plain).is_empty());
+        let both = Figures {
+            reference_hit_ns: Some(40.0),
+            precheck_ns: Some(21.0),
+            ..good()
+        };
+        assert_eq!(verdict_notes(&both, Layout::Plain).len(), 2);
+        assert!(verdict_notes(&both, Layout::Dict).is_empty());
+    }
+
+    #[test]
     fn verdict_close_cases() {
         // share (40 - 35) / 40 = 0.125 < 0.30; reference 5 matches kernel 5.
         let low_share = Figures {
@@ -1384,6 +1572,10 @@ mod tests {
         for c in [
             Checks {
                 scan_counts_ok: false,
+                ..Checks::all_ok()
+            },
+            Checks {
+                ascii_ok: false,
                 ..Checks::all_ok()
             },
             Checks {
@@ -1756,7 +1948,7 @@ mod tests {
         };
         let figures = format_figures(&c, &fx, &good());
         assert!(figures_present_once(&figures), "{figures}");
-        let line = format_line(&figures, &Checks::all_ok(), Verdict::Pass);
+        let line = format_line(&figures, &Checks::all_ok(), &[], Verdict::Pass);
         for key in [
             "rows=100 ",
             "hit_rows=10 ",
@@ -1814,7 +2006,7 @@ mod tests {
         // good() has a saving of 0.5 on plain; dict prints none.
         let figures = format_figures(&c, &fx, &good());
         assert!(figures_present_once(&figures), "{figures}");
-        let line = format_line(&figures, &Checks::all_ok(), Verdict::NoVerdict);
+        let line = format_line(&figures, &Checks::all_ok(), &[], Verdict::NoVerdict);
         assert_eq!(line.matches("estimated_saving_share=").count(), 1, "{line}");
         assert_eq!(line.matches("estimated_saving_share=skipped ").count(), 1);
         assert!(!line.contains("estimated_saving_share=0"));
@@ -1841,9 +2033,16 @@ mod tests {
             page_shape_ok: false,
             ..Checks::all_ok()
         };
-        let line = format_line(figures, &c, Verdict::WrongFixture);
+        let line = format_line(figures, &c, &[], Verdict::WrongFixture);
         assert_eq!(line, "x=1 fixture=WRONG(page_shape) WRONG-FIXTURE");
-        let line = format_line(figures, &Checks::all_ok(), Verdict::NoVerdict);
+        // An ASCII failure names itself, not the scan counts.
+        let ascii = Checks {
+            ascii_ok: false,
+            ..Checks::all_ok()
+        };
+        let line = format_line(figures, &ascii, &[], Verdict::WrongFixture);
+        assert_eq!(line, "x=1 fixture=WRONG(non_ascii) WRONG-FIXTURE");
+        let line = format_line(figures, &Checks::all_ok(), &[], Verdict::NoVerdict);
         assert!(line.contains("reference_band=skipped saving_bar=skipped reason="));
         assert!(line.ends_with(" NO-VERDICT"));
     }
