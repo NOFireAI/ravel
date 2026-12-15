@@ -954,6 +954,9 @@ fn passes(scrape: &str) -> u64 {
 #[tokio::test]
 async fn the_interval_sweep_runs_a_pass_per_interval_with_no_poll() {
     let fixture = Fixture::new(FaultPlan::empty());
+    // Both counts are totals from zero, so the start needs no read that a
+    // pass could straddle.
+    assert_eq!(fixture.requests.snapshot().0, 0);
     let running = fixture.start_with_interval(SWEEP_INTERVAL_MS).await;
     let api = Api::public(&running);
     create(&api, "o-1").await;
@@ -962,19 +965,24 @@ async fn the_interval_sweep_runs_a_pass_per_interval_with_no_poll() {
         value(&scrape, "ravel_agents_sweep_interval_ms", "mode="),
         SWEEP_INTERVAL_MS
     );
-    let first = passes(&scrape);
-    let lists_before = fixture.requests.snapshot().0;
-    let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(30);
-    let mut last = first;
-    while last < first + 3 && std::time::Instant::now() < deadline {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut counted = passes(&scrape);
+    while counted < 3 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(SWEEP_INTERVAL_MS)).await;
-        last = passes(&api.scrape().await);
+        counted = passes(&api.scrape().await);
     }
-    assert!(last >= first + 3, "{} passes in 30 s", last - first);
+    assert!(counted >= 3, "{counted} passes in 30 s");
+    // Asserts lists >= counted >= 3, reading the pass total first and the
+    // `_wake/` LIST total second. A pass issues its `_wake/` LIST before
+    // `record_sweep` counts it, and only the sweep lists `_wake/`, so at any
+    // instant the LIST total is at least the pass total; it can only grow
+    // between the two reads. This holds however many passes are in flight
+    // (the periodic loop runs one at a time under the sweep cursor lock),
+    // and no pass straddles the start, where both totals are zero.
+    let lists = fixture.requests.snapshot().0;
     assert!(
-        fixture.requests.snapshot().0 >= lists_before + 3,
-        "each pass lists _wake/"
+        lists >= counted,
+        "each pass lists _wake/: {lists} LISTs for {counted} passes"
     );
     running.shutdown().await.expect("server stops");
 }
