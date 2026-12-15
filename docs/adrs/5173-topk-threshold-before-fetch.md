@@ -1286,8 +1286,8 @@ Applied by T5. No band this ADR sets is widened.
 
 ## Task decomposition
 
-Stage A only, plus its re-measure. Five waves. No wave holds two tasks in
-one crate; the three ravel-sql tasks are sequential, so a file two of
+Stage A only, plus its re-measure. Six waves. No wave holds two tasks in
+one crate; the four ravel-sql tasks are sequential, so a file two of
 them name is never edited by two at once. Each task adds its own
 `changelog.d` fragment. **No task carries more than one behaviour change
 that can alter rows**, and each names it. Risk is medium where a defect
@@ -1300,9 +1300,10 @@ that both exist today.
 | T1 | 1 | A unit carries its `ts` pair, and the take tests it | ravel-sql | medium | none |
 | T2 | 2 | On the threshold route an object at or under the plan bound is one unplanned unit | ravel-sql | medium | T1 |
 | T3 | 3 | The fast path refuses a TopK whose catalog spans do not separate its objects | ravel-sql | medium | T1, T2 |
-| T4 | 4 | The route is reachable through the HTTP SQL endpoint under `--cache-admit tail` | ravel-server | low | T3 |
-| T5 | 4 | The kit: new stats keys, the scan-byte leak exemption, the shape rule, row capture, bands | benchmarks/searchbench | low | T3 |
-| T6 | 5 | Re-measure Q68 to Q75, compare their rows, and measure a small ranged GET | operator | low | T1 to T5 |
+| T3b | 4 | The scan byte split of decision 6: a unit open has its own accounting handle, and the four byte figures | ravel-sql | low | T3 |
+| T4 | 5 | The route is reachable through the HTTP SQL endpoint under `--cache-admit tail` | ravel-server | low | T3b |
+| T5 | 5 | The kit: new stats keys, the scan-byte leak exemption, the shape rule, row capture, bands | benchmarks/searchbench | low | T3b |
+| T6 | 6 | Re-measure Q68 to Q75, compare their rows, and measure a small ranged GET | operator | low | T1 to T5 |
 
 T3 waits for T2 because a statement moved off the fast path must not
 meet the whole-object plan read of a small object (decision 2).
@@ -1347,12 +1348,13 @@ re-pinned figures in
 `docs/query-engine.md`; the files of ADR-2677 and ADR-0102 under
 `docs/adrs/`; one `changelog.d` fragment.
 
-It also adds, with no effect on rows, the counters and the scan byte
-split of decision 6. The split gives each unit open its own accounting
-handle, merged into the scan entry when the unit finishes, as the plan
-pass does for its probes (plan.rs:907-913). A test whose pinned skip
-count moves is re-pinned with the reason in the commit message; none is
-deleted.
+It also adds, with no effect on rows, the three counters of decision 6
+that its own tests read: `blocksSkippedBeforeFetch`,
+`thresholdUnitsFetched` and `thresholdUnitsDecoded`. The byte figures of
+decision 6 and `unplannedSegmentsOpened` are T3b's, so that this task
+carries one change to the scan's accounting and not two. A test whose
+pinned skip count moves is re-pinned with the reason in the commit
+message; none is deleted.
 
 Acceptance tests:
 
@@ -1510,6 +1512,32 @@ Acceptance tests, in `logs_topk_threshold_fetch.rs`:
 - Three cases added to `threshold_fetch_returns_the_oracle_rows` for the
   moved shapes, one of them with a decoded cache wired and a `LIKE`
   statement ("What the review could not determine", item 4).
+
+### T3b: the scan byte split (ravel-sql)
+
+No behaviour change and no change to rows.
+
+Predicted files: `crates/ravel-sql/src/logs_scan/scan.rs` and `mod.rs`;
+`crates/ravel-sql/src/stats_json.rs` and `executor.rs`;
+`docs/query-engine.md`; one `changelog.d` fragment.
+
+It gives each unit open its own accounting handle, merged into the scan
+entry when the unit finishes, as the plan pass does for its probes
+(plan.rs:907-913), and reports the byte figures of decision 6 on the
+`scan` entry: `thresholdUnitWireBytes` with `thresholdUnitGetRequests`,
+and `unplannedWireBytes` with `unplannedGetRequests`. It adds
+`unplannedSegmentsOpened` to `stats.pruning`.
+
+Acceptance test: `the_scan_entry_splits_unit_and_unplanned_bytes`, in
+`logs_topk_threshold_fetch.rs`, at one partition over the T1 fixture. It
+asserts, with exact figures, that the two byte figures sum to the scan
+entry's `s3GetWireBytes` less the bytes of any other open the entry
+holds, that each equals the bytes of the GET ranges the recording store
+saw for that kind of open, and that the scan entry's `s3GetRequests` and
+`s3GetWireBytes` are what they were before this task for the same
+statement. It must fail against (i) a handle merged into the plan entry
+and (ii) a unit's bytes charged both to its own figure and to the
+unplanned one.
 
 ### T4: reachability through the server (ravel-server)
 
