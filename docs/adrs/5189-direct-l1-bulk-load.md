@@ -157,6 +157,18 @@ One identity per record: a fresh writer uuid per load, the epoch drawn as
 is the existing `l1.<input_set_hash16>.cmt` shape
 (crates/ravel-commit/src/keys.rs:553), so the hash differs per load.
 
+The parts carry a second identity, their own, in the footer's `writer_id`,
+`writer_epoch` and `writer_seq` (crates/ravel-logseg/src/writer.rs:114-122,
+copied into the footer at :1491-1496). The direct build stamps it as
+compaction does, through `compactor_identity`
+(crates/ravel-maintain/src/rlog.rs:8891-8899): the bucket's tenant hash and
+shard, `writer_id` the `compactor_writer_id` of the `CompactorConfig` the
+build runs under, epoch 0 and seq 0. The loader sets that
+`compactor_writer_id` to a fresh uuid per load, as the maintain service does
+per process (services/ravel-server/src/maintain.rs:1920). It is not the
+elided input's writer uuid: the two identities stay apart, as they do in a
+compacted bucket.
+
 On acceptance the catalog document's sentence becomes: the record names its
 exact input set, and an input may be elided, meaning its rows are carried by
 the parts and no L0 object was ever published under it.
@@ -229,25 +241,71 @@ crates/ravel-maintain/src/config.rs:1622). Input k holds the rows of chunk k
 as one L0 object, and the identities are chosen so that canonical order is
 chunk order. There `(ts, canonical input ordinal, source row ordinal)` is
 `(ts, chunk ordinal, row ordinal)` row for row. The direct side builds from
-extents written directly from the same chunks and is given the same N
-identities, so everything the build derives from the input set is the same
-on both sides. Parts built under D2's one identity differ from that only
-in what derives from the input set hash, as the last paragraph of D6
-states.
+extents written directly from the same chunks.
+
+A part's bytes and key take in more than its rows. Every such input on the
+compaction path is below, read from the shared writer's footer (both build
+paths stamp the same fields: `build_object`,
+crates/ravel-logseg/src/writer.rs:1491-1516, and the columnar build,
+:2965-2986), from the part settings compaction fixes for a unit
+(crates/ravel-maintain/src/rlog.rs:1386-1452) and from `finalize_part`
+(:8795-8812). The last column says how S0-2 gives the direct side the
+compaction side's value.
+
+| Input | Where it enters | Source on the compaction side | Direct side in S0-2 |
+|---|---|---|---|
+| Part identity: `tenant_hash`, `shard`, `writer_id`, `writer_epoch`, `writer_seq` | footer, crates/ravel-logseg/src/writer.rs:1492-1496 | `compactor_identity`, crates/ravel-maintain/src/rlog.rs:8891-8899: `compactor_writer_id`, epoch 0, seq 0 | the same `compactor_identity` under the same `CompactorConfig` (D2) |
+| `level` | footer, writer.rs:1509 | the literal 1 at `finish_compacted_with_stats`, rlog.rs:7407 and :7433 | the same call |
+| `input_set_hash` | footer, writer.rs:1510; first 8 bytes in the part key, rlog.rs:8802-8811 | `read::input_set_hash` over the sorted input identities, crates/ravel-maintain/src/read.rs:430-440, hashed at crates/ravel-commit/src/erasure.rs:320-332 | the same N identities |
+| `part_index` | footer, writer.rs:1511; part key, rlog.rs:8810 | the part's ordinal in the unit's output; where a part closes follows `rlog_stored_target_bytes` and `rlog_memory_target_bytes` (crates/ravel-maintain/src/rlog/scatter.rs:652-653) | the same `CompactorConfig` and the same rows, so the same cuts |
+| `sort_descriptor`, `clustering_generation` | footer, writer.rs:1512-1513 | `OutputClustering::from_inputs`, rlog.rs:1057-1078: none and 0 for a tenant with no key (D1) | none and 0 |
+| Trailer version | trailer, writer.rs:1516 | `rlog_write_version`, crates/ravel-maintain/src/compat_policy.rs:821-830, set at rlog.rs:1447 | the same `CompactorConfig` |
+| zstd level | every compressed section | `rlog_zstd_level`, rlog.rs:1386, default 3 (crates/ravel-maintain/src/config.rs:1763) | the same `CompactorConfig` |
+| Page choice, group and block targets | page encodings and block and group cuts | `L1_PAGE_CHOICE` (rlog.rs:1085) and the `RlogConfig` defaults, set at rlog.rs:1438-1448 and :7364-7370 | the same settings |
+| Bloom seed, dynamic column cap, postings cap | BLOOM, FIELD_DIR, POSTINGS | `RlogConfig::default()`, crates/ravel-logseg/src/writer.rs:101-105 (seed 0), taken through `..RlogConfig::default()` at rlog.rs:7369 | the same defaults |
+| Bloom scope | BLOOM | `read_bloom_scope` over the highest-generation input's BLOOM section, rlog.rs:1168 and :1434-1437; `All` with no such input | the value the compaction side read; there is no L0 object to read it from |
+| Indexed fields | POSTINGS | union of the inputs' lists, `merged_indexed_fields`, rlog.rs:9200 | the same list, handed in |
+| Key-index fields | KEY_IDX | union of the inputs' lists, `merged_key_index_fields`, rlog.rs:9258 | the same list, handed in |
+| Declared stat columns | per-part declared stats | the inputs' commit record stamps, `declared_columns_from_inputs`, rlog.rs:6719, built with `emit_declared_stat_aggregates` at :1425-1429 | the same list, handed in |
+| Content hash | part key only, its first 8 bytes, rlog.rs:8795 and :8803 | blake3 of the part bytes | equal exactly when the bytes are |
+| Tenant hash, signal, shard, ingest hour | part key only, rlog.rs:8804-8812, shape at crates/ravel-commit/src/keys.rs:520-546 | the unit's `Bucket` | the same bucket; in production the hour pinned by D4 |
+
+The stream directory is the sorted union of the inputs' stream ids and
+attribute blobs (rlog.rs:1390-1413); both come from the rows' resource
+attributes, so the same chunks give the same directory. Every other footer
+field (time bounds, counts, section table) is computed from the rows and
+sections.
+
+With every row of the table held equal, the parts are equal byte for byte,
+keys included. S0-2 asserts that. It also builds the direct side a second
+time under D2's production identities, one elided input and the loader's
+own `compactor_writer_id`, and asserts what stays equal there: the decoded
+rows of each part in order, and every footer field but `writer_id` and
+`input_set_hash`. The part keys then differ in their input set hash and
+content hash segments.
 
 That the parts are equal is a claim until S0-2 produces its result, through
 acceptance test
 `ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes`.
 S0-2 has not run. The result that changes this decision is any byte
 difference between the parts built from directly written extents and the
-parts that N-input compaction publishes. Then the
-order or the encode path above is wrong, and the hits check and query
-figures of today's load do not carry over to a direct load (issue #5189,
-stage 0 item 3).
+parts that N-input compaction publishes, with every input in the table above
+held equal, or any decoded-row or footer difference under D2's identities
+outside `writer_id` and `input_set_hash`. Then the order or the encode path
+above is wrong, and the hits check and query figures of today's load do not
+carry over to a direct load (issue #5189, stage 0 item 3). A byte difference
+whose cause is a table input that S0-2 did not hold equal is a defect in the
+test, not in the decision.
 
-Byte equality with a past load is not promised: writer ids are random
-(crates/ravel-ingest/src/router.rs:275), so the input set hash, the record
-key and the part keys differ per load.
+In production three of the table's inputs differ from any compaction's:
+the part identity's `writer_id` (D2), the `input_set_hash` and so the part
+key and record key, which change per load because writer ids are random
+(crates/ravel-ingest/src/router.rs:275), and the content hash, which
+follows the bytes. The bloom scope, indexed fields, key-index fields and
+declared stat columns have no L0 inputs to be read from; task T1 takes them
+from what the ingest L0 writer would have stamped
+(crates/ravel-ingest/src/log_shard.rs:1128-1132). Byte equality with a past
+load or a past compaction is not promised.
 
 ### D7. Conservation
 
@@ -373,7 +431,7 @@ The task rows are those of the task decomposition below.
 | D3 | S0-3 | a reader or sweep that treats an elided input differently from a swept one |
 | D4 | T3, `crash_before_record_serves_and_acks_nothing` | a record PUT after pin plus `max_flush_lifetime` that is not aborted, under an injected clock |
 | D5 | T2, `direct_load_serves_each_row_once_and_resolves_its_token` | a commit key seeded before the pin or between the pin and the record PUT that is not refused |
-| D6 | S0-2 | parts that differ from those an N-input compaction publishes, input k holding chunk k |
+| D6 | S0-2 | parts whose bytes or keys differ from those an N-input compaction publishes, input k holding chunk k, with every non-row input of D6's table held equal; or, under D2's production identities, parts whose decoded rows or footer fields other than `writer_id` and `input_set_hash` differ |
 | D7 | T1, `direct_build_conserves_and_matches_compaction_bytes` | a dropped or duplicated row that publishes, asserted with `FaultStore` counters showing zero record PUTs |
 | D8 | T3, `crash_before_record_serves_and_acks_nothing` | a token printed before the record PUT, a rerun that reuses an identity, or a recovery that reads scratch |
 
