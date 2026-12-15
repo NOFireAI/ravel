@@ -75,7 +75,13 @@ stats_line() {
          planTailSectionWireBytes: ([$s.phases[]? | select(.phase == "plan") | .tailSectionWireBytes // 0] | add // 0),
          probeTailSectionWireBytes: ([$s.phases[]? | select(.phase == "probe") | .tailSectionWireBytes // 0] | add // 0),
          keyIndexS3GetWireBytes: ([$s.phases[]? | select(.phase == "keyIndex") | .s3GetWireBytes // 0] | add // 0),
-         segmentsPruned: ([$s.signals[]? | .segmentsPruned | numbers] | add)}' "$body")" \
+         segmentsPruned: ([$s.signals[]? | .segmentsPruned | numbers] | add)}
+      # s3GetHttpRequests (ADR-5171 decision 5) is written only when every
+      # phase entry carries it as a number. A missing figure gets no key,
+      # not 0: a 0 would read as a statement that sent no request.
+      + ([$s.phases[]?] as $p
+         | if ($p | length) > 0 and ($p | all((.s3GetHttpRequests | type) == "number"))
+           then {s3GetHttpRequests: ([$p[].s3GetHttpRequests] | add)} else {} end)' "$body")" \
       || stats='{}'
   fi
   jq -nc --arg tag "$tag" --arg task "$task" --argjson call "$call" --arg elapsed "$elapsed" \

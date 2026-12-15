@@ -1053,6 +1053,18 @@ async fn complete_coverage_reports_not_partial_either_way() {
             value["stats"]["accounting"].is_object(),
             "the stats block still carries accounting: {value}"
         );
+        // ADR-5171 decision 4: the analytics response's accounting carries
+        // `s3GetHttpRequests`. The fixture's `MemoryStore` issues no HTTP
+        // request, so the figure is one per store call.
+        let accounting = &value["stats"]["accounting"];
+        assert!(
+            accounting["s3GetRequests"].as_u64().is_some_and(|n| n > 0),
+            "the query read a segment: {value}"
+        );
+        assert_eq!(
+            accounting["s3GetHttpRequests"], accounting["s3GetRequests"],
+            "{value}"
+        );
         assert!(
             value["stats"]["estimate"].is_object(),
             "the stats block still carries the estimate: {value}"

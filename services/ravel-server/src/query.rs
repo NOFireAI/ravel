@@ -28,6 +28,11 @@ use crate::ServerConfig;
 /// query path can supply, so both server-owned handlers report exactly that,
 /// and the divergence between the estimate and the actual stays computable from
 /// the response as well as from `/metrics`.
+///
+/// `s3GetRequests` counts store GET calls. `s3GetHttpRequests` (ADR-5171
+/// decision 4) is that count plus the HTTP requests the snapshot's charge
+/// sites counted beyond one per call, a field the PromQL shape does not
+/// carry.
 pub fn accounting_stats_json(
     accounting: &QueryAccountingSnapshot,
     peak_asked_intermediate_bytes: u64,
@@ -36,6 +41,9 @@ pub fn accounting_stats_json(
     serde_json::json!({
         "accounting": {
             "s3GetRequests": accounting.s3_requests(AccountedOp::Get),
+            "s3GetHttpRequests": accounting
+                .s3_requests(AccountedOp::Get)
+                .saturating_add(accounting.s3_get_extra_requests()),
             "s3GetBytes": accounting.s3_bytes(AccountedOp::Get),
             "s3ListRequests": accounting.s3_requests(AccountedOp::List),
             "s3ListBytes": accounting.s3_bytes(AccountedOp::List),

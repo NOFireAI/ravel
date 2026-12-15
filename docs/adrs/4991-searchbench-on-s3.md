@@ -202,7 +202,9 @@ run this benchmark as published.
      and rows returned for top-k and limit queries.
    - It appends each response's summed `s3GetRequests`, `s3GetWireBytes`
      and `segmentsPruned` to a stats log. That gives per-query cold and
-     hot S3 GETs and bytes in the published `s3_requests.json` shape.
+     hot S3 GETs and bytes in the published `s3_requests.json` shape. (The
+     GETs are store calls, and the log now also carries HTTP GET requests:
+     see the store-calls amendment below.)
    - A `check-hits` step compares Ravel's per-query hits with reference
      answers taken from the pinned searchbench commit's published round
      logs. The operator supplies the reference as a local path, and the
@@ -386,3 +388,25 @@ exemptions stand as written. ADR-5087's decision-4 amendment of the same day
 (#5132) widens the data-byte rule to subtract probe tail-section and keyIndex
 bytes as well, and judges the tail-cache ratio per phase; where the two texts
 differ, that amendment governs.
+
+## Amendment (2026-12-15): the stats log's GETs are store calls, and it also carries HTTP GET requests
+
+<!-- amendment-applies: sections="Decision" pointer="store-calls amendment" -->
+
+Decision 7 calls the stats log's summed `s3GetRequests` "per-query cold and
+hot S3 GETs". The figure counts store calls: one per `get`, whatever the
+adapter sent for it. On the S3 adapter a whole-object read above the
+request-body bound is one call and several HTTP requests (ADR-5171, Context),
+so the figure is below the HTTP GET requests such a statement sends.
+
+The stats log also carries `s3GetHttpRequests` (ADR-5171 decision 5): the sum
+over the response's phases of the store calls plus the HTTP requests the
+server counted beyond one per call. The adapter writes the key only when
+every phase entry of the response carries the figure; a response without it
+gets no key, not a 0. The judge prints the cold total as
+`cold_s3_http_gets_common` beside `cold_s3_gets_common`, or prints it as
+missing when a line the sum reads lacks the key. `prereg.toml` sets no band
+for it: ADR-5171 decision 5 leaves the band to a pre-registration on the
+tracking issue before the next 1B run. `cold_s3_gets_common` and its band stay
+as they are, in store calls, and the request figures of earlier runs stay as
+recorded.
