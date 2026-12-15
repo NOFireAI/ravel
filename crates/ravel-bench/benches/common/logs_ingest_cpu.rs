@@ -1399,6 +1399,11 @@ pub struct RunConfig {
     /// Overrides `IngestConfig::max_flush_delay`; every other flush setting
     /// is the server default.
     pub max_flush_delay: Option<Duration>,
+    /// Overrides `IngestConfig::target_bytes` on the log router only.
+    pub target_bytes: Option<usize>,
+    /// Ceiling of the shared ingest byte budget; `None` or zero leaves it
+    /// unlimited.
+    pub max_ingest_buffer_bytes: Option<u64>,
     pub rows_per_object_band: (f64, f64),
     /// Requests the single-thread replay decodes, projects and normalizes.
     pub replay_requests: usize,
@@ -1412,10 +1417,49 @@ impl Default for RunConfig {
             mode: Mode::Strict,
             declare_typed_columns: false,
             max_flush_delay: None,
+            target_bytes: None,
+            max_ingest_buffer_bytes: None,
             rows_per_object_band: RequestShape::Cluster.rows_per_object_band(),
             replay_requests: 200,
             hooks: TestHooks::default(),
         }
+    }
+}
+
+/// A `RunConfig` combination the bench refuses to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunConfigError {
+    /// `target_bytes` is set while the rows-per-object band is still the
+    /// shape default, which is stated against `DEFAULT_TARGET_BYTES`.
+    TargetBytesWithDefaultBand { target_bytes: usize },
+}
+
+impl std::fmt::Display for RunConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunConfigError::TargetBytesWithDefaultBand { target_bytes } => write!(
+                f,
+                "--target-bytes {target_bytes} needs an explicit --rows-per-object-band: the \
+                 default band is stated against 8 MiB"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RunConfigError {}
+
+impl RunConfig {
+    /// Refuses a `target_bytes` override whose rows-per-object band is still
+    /// one of the shape defaults.
+    pub fn validate(&self) -> Result<(), RunConfigError> {
+        if let Some(target_bytes) = self.target_bytes
+            && [RequestShape::Cluster, RequestShape::Grouped]
+                .iter()
+                .any(|s| s.rows_per_object_band() == self.rows_per_object_band)
+        {
+            return Err(RunConfigError::TargetBytesWithDefaultBand { target_bytes });
+        }
+        Ok(())
     }
 }
 
@@ -1467,6 +1511,9 @@ fn ingest_config(cfg: &RunConfig) -> anyhow::Result<IngestConfig> {
     if let Some(delay) = cfg.max_flush_delay {
         config.max_flush_delay = delay;
     }
+    if let Some(target) = cfg.target_bytes {
+        config.target_bytes = target;
+    }
     config
         .validate()
         .map_err(|e| anyhow!("ingest config: {e:?}"))?;
@@ -1474,14 +1521,21 @@ fn ingest_config(cfg: &RunConfig) -> anyhow::Result<IngestConfig> {
 }
 
 /// Gateway state built as `ravel_server::start` builds it for logs: default
-/// ingest config, the host's write gate, no admission or budget limit.
+/// ingest config, the host's write gate, no admission limit. The one byte
+/// budget, shared by the three routers and the gateway state, is returned
+/// for the readout.
 fn gateway_state(
     store: Arc<dyn ObjectStoreBackend>,
     config: IngestConfig,
-) -> (Arc<GatewayState>, Arc<LogIngestRouter>) {
+    limit: IngestByteBudgetLimit,
+) -> (
+    Arc<GatewayState>,
+    Arc<LogIngestRouter>,
+    Arc<IngestByteBudget>,
+) {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let gate = CpuGates::new(CpuGatePermits::derive(cores)).write;
-    let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+    let budget = IngestByteBudget::shared(limit);
     let metrics_router = IngestRouter::new(
         IngestConfig::default(),
         store.clone(),
@@ -1551,12 +1605,12 @@ fn gateway_state(
             ipcrypt: IpcryptPolicy::disabled(),
         },
         admission,
-        budget,
+        budget: budget.clone(),
         ingest_concurrency: IngestConcurrencyController::shared(IngestConcurrencyLimit::Unlimited),
         ingest_byte_metrics: Arc::new(IngestByteMetrics::new()),
         write_gate: Some(gate),
     });
-    (state, log_router)
+    (state, log_router, budget)
 }
 
 async fn declare_typed_columns(
@@ -1667,6 +1721,14 @@ pub struct RunReport {
     pub gzip: bool,
     pub declare_typed_columns: bool,
     pub max_flush_delay_ms: u64,
+    /// The log router's `IngestConfig::target_bytes` for the run.
+    pub target_bytes: usize,
+    /// The byte budget ceiling; `None` when unlimited.
+    pub budget_limit_bytes: Option<u64>,
+    /// Highest estimated in-flight bytes the shared budget held.
+    pub budget_peak_bytes: u64,
+    /// Requests the shared budget shed at its ceiling.
+    pub budget_sheds: u64,
     pub clients: usize,
     pub requests: usize,
     pub http_failures: usize,
@@ -1727,7 +1789,9 @@ pub fn run(
     builds: &FixtureBuilds,
     cfg: &RunConfig,
 ) -> anyhow::Result<RunReport> {
+    cfg.validate()?;
     let ingest = ingest_config(cfg)?;
+    let target_bytes = ingest.target_bytes;
     let max_flush_delay_ms = ingest.max_flush_delay.as_millis() as u64;
     let mut bodies = fixture.bodies.clone();
     if cfg.hooks.drop_one_line {
@@ -1750,6 +1814,10 @@ pub fn run(
         gzip: fixture.config.gzip,
         declare_typed_columns: cfg.declare_typed_columns,
         max_flush_delay_ms,
+        target_bytes,
+        budget_limit_bytes: timed.budget_limit_bytes,
+        budget_peak_bytes: timed.budget_peak_bytes,
+        budget_sheds: timed.budget_sheds,
         clients: cfg.clients,
         requests: fixture.bodies.len(),
         http_failures: timed.http_failures,
@@ -1807,6 +1875,9 @@ struct Timed {
     fixture_builds_in_timed_region: u64,
     router_shards: u32,
     readback: Readback,
+    budget_limit_bytes: Option<u64>,
+    budget_peak_bytes: u64,
+    budget_sheds: u64,
     stage_clock: Option<StageClockTotals>,
     /// (samples, sum_ns) by flush phase.
     flush_phases: Vec<(FlushPhase, u64, u64)>,
@@ -1823,7 +1894,11 @@ async fn timed_run(
     if cfg.declare_typed_columns {
         declare_typed_columns(store.as_ref(), fixture.config.shape).await?;
     }
-    let (state, router) = gateway_state(store.clone(), ingest);
+    let limit = match cfg.max_ingest_buffer_bytes {
+        Some(n) if n > 0 => IngestByteBudgetLimit::Bounded(n),
+        _ => IngestByteBudgetLimit::Unlimited,
+    };
+    let (state, router, budget) = gateway_state(store.clone(), ingest, limit);
     let app = ravel_server::otlp_http::router(state);
     let next = Arc::new(AtomicUsize::new(0));
     let failures = Arc::new(AtomicUsize::new(0));
@@ -1895,6 +1970,9 @@ async fn timed_run(
         fixture_builds_in_timed_region,
         router_shards: router.shard_count(),
         readback,
+        budget_limit_bytes: budget.ceiling(),
+        budget_peak_bytes: budget.peak_bytes(),
+        budget_sheds: budget.shed_total(),
         stage_clock,
         flush_phases,
     })
@@ -2489,6 +2567,19 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
         r.objects_written > 0 && rpo >= lo && rpo <= hi,
         format!("{rpo:.0} rows/object, band [{lo:.0}, {hi:.0}]"),
     );
+    push(
+        "budget_sheds_zero",
+        r.budget_sheds == 0,
+        format!("{} requests shed at the byte budget", r.budget_sheds),
+    );
+    push(
+        "budget_peak_positive",
+        r.lines_stored == 0 || r.budget_peak_bytes > 0,
+        format!(
+            "peak {} bytes with {} lines stored",
+            r.budget_peak_bytes, r.lines_stored
+        ),
+    );
     let f = &r.fixture_stats;
     let b = &r.bands;
     let (s_min, s_med, s_max) = f.streams_per_request_min_median_max();
@@ -2552,6 +2643,10 @@ pub fn report_json(r: &RunReport) -> Value {
         "gzip": r.gzip,
         "declare_typed_columns": r.declare_typed_columns,
         "max_flush_delay_ms": r.max_flush_delay_ms,
+        "target_bytes": r.target_bytes,
+        "budget_limit_bytes": r.budget_limit_bytes,
+        "budget_peak_bytes": r.budget_peak_bytes,
+        "budget_sheds": r.budget_sheds,
         "clients": r.clients,
         "requests": r.requests,
         "http_failures": r.http_failures,
@@ -2604,6 +2699,15 @@ pub fn report_table(r: &RunReport) -> String {
         r.streams_stored,
         r.streams_per_shard,
         r.shards_with_data
+    );
+    let _ = writeln!(
+        s,
+        "target_bytes {} | budget limit {} peak {} bytes sheds {}",
+        r.target_bytes,
+        r.budget_limit_bytes
+            .map_or_else(|| "unlimited".to_string(), |n| format!("{n} bytes")),
+        r.budget_peak_bytes,
+        r.budget_sheds
     );
     let _ = writeln!(
         s,
