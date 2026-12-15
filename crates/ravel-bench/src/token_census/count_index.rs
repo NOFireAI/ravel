@@ -1292,10 +1292,13 @@ impl BoundedCiBuilder {
             .map(|(_, id)| self.states[*id as usize].df)
             .collect();
 
+        let pair = std::mem::size_of::<(u64, u64)>() as u64;
         let mut passing = Vec::with_capacity(order.len());
+        let mut passing_term_bytes = 0u64;
         let mut passing_counts = self.keep_counts.then(Vec::new);
         for (term, id) in &order {
             let counts = decode_postings(&self.states[*id as usize].postings)?;
+            passing_term_bytes += term.len() as u64;
             passing.push(TermDigest {
                 term: term.clone(),
                 df: self.states[*id as usize].df,
@@ -1305,16 +1308,26 @@ impl BoundedCiBuilder {
                 kept.push((term.clone(), counts));
             }
         }
+        // What `finish` holds beside the candidates: the sorted terms, their
+        // block counts and the passing digests (the kept counts are a test
+        // aid and not counted).
+        let held = order_bytes
+            + terms.capacity() as u64 * std::mem::size_of::<&[u8]>() as u64
+            + dfs.capacity() as u64 * 8
+            + passing.capacity() as u64 * std::mem::size_of::<TermDigest>() as u64
+            + passing_term_bytes;
+        self.note_peak(held);
         let sel = select_terms(&terms, &dfs, blocks, self.rule);
+        let held = held + sel.chosen.capacity() as u64 * 8;
         let mut enc = CiEncoder::new(self.rule, blocks, sel.chosen.len());
         for &i in &sel.chosen {
             let counts = decode_postings(&self.states[order[i].1 as usize].postings)?;
             enc.add(terms[i], &counts)?;
-            let held = enc.capacity() + order_bytes;
-            self.note_peak(held);
+            let now = held + enc.capacity() + counts.capacity() as u64 * pair;
+            self.note_peak(now);
         }
         let encoded = enc.finish()?;
-        self.note_peak(order_bytes + encoded.capacity());
+        self.note_peak(held + encoded.capacity());
         Ok(BoundedCi {
             encoded,
             terms_passing: sel.passing,

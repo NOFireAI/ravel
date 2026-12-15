@@ -229,7 +229,9 @@ async fn run(args: &Args) -> Result<bool, String> {
         match probe_delete_prefix(scratch.as_ref(), &prefix).await {
             Ok(n) => println!("deleted prefix={prefix} objects={n}"),
             Err(e) => {
-                eprintln!("error: cleanup: {e}");
+                eprintln!("error: cleanup of prefix={prefix}: {e}");
+                // A failed probe's own error comes first.
+                result?;
                 return Err(e);
             }
         }
