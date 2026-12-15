@@ -149,7 +149,10 @@
 //!   open ([`LogSegmentFetcher::fetch_object_with_footer`]) so those opens skip
 //!   their own re-probe. Any other query shape runs the plan-then-stripe path
 //!   above unchanged, and publishes a `fast_path_rejected_*` counter naming the
-//!   conjunct that sent it there.
+//!   conjunct that sent it there. A scan under a confirmed `ts` TopK with a
+//!   read cache is one such shape when the plan pass plans one of its
+//!   segments and more of their catalog spans than `target_partitions` share
+//!   an instant (ADR-5173 decision 2, `fast_path_rejected_topk_threshold`).
 //!
 //! Above the threshold each partition's read already covers only the pruned
 //! candidate blocks rather than every byte of the segment, so bytes on the wire
@@ -1742,6 +1745,15 @@ enum FastPathRejection {
     /// Fewer relevant segments than partitions: whole-segment round-robin would
     /// leave partitions empty, which is the striped path's job.
     FewerSegmentsThanPartitions,
+    /// The scan is on the threshold route ([`threshold_route`]: a confirmed
+    /// `ts` TopK and a read cache), the plan pass plans at least one relevant
+    /// segment ([`LogSegmentFetcher::plans_segment`]), and more relevant
+    /// segments than partitions have catalog spans that share an instant
+    /// ([`overlap_depth`]), so the segment-span skip cannot separate them
+    /// (ADR-5173 decision 2). The planned route tests each unit on the `ts`
+    /// pair of its own blocks before its fetch. Tested last, so it names
+    /// only statements every other conjunct would have let through.
+    TopKThreshold,
 }
 
 impl FastPathRejection {
@@ -1756,6 +1768,7 @@ impl FastPathRejection {
             FastPathRejection::FewerSegmentsThanPartitions => {
                 "fast_path_rejected_fewer_segments_than_partitions"
             }
+            FastPathRejection::TopKThreshold => "fast_path_rejected_topk_threshold",
         }
     }
 }
@@ -3247,6 +3260,26 @@ impl LogsScanExec {
     /// overlap, a predicate, or a pending erasure falls to the unchanged
     /// plan-then-stripe path, byte for byte.
     ///
+    /// # A `ts` TopK whose spans do not separate its segments (ADR-5173)
+    ///
+    /// A scan every conjunct above lets through is still refused, with
+    /// [`FastPathRejection::TopKThreshold`], when all three of these hold
+    /// (ADR-5173 decision 2):
+    ///
+    /// - it is on the threshold route ([`threshold_route`], the test the plan
+    ///   pass reads);
+    /// - the plan pass plans at least one relevant segment
+    ///   ([`LogSegmentFetcher::plans_segment`]);
+    /// - its overlap depth ([`Self::overlap_depth`]) is greater than
+    ///   `target_partitions`.
+    ///
+    /// The fast path skips a segment only on its catalog span, and at most the
+    /// overlap depth of spans contain any one bound. Past `target_partitions`
+    /// the planned route, which tests each unit on the `ts` pair of its own
+    /// blocks before its fetch, is the one that can separate them. With no
+    /// planned segment every unit of that route is a whole segment tested on
+    /// the same catalog span, so the scan keeps the fast path.
+    ///
     /// # The block-range threshold is not a conjunct (issue #739)
     ///
     /// It used to be one, query-wide: every relevant segment had to satisfy
@@ -3290,6 +3323,7 @@ impl LogsScanExec {
             return Err(FastPathRejection::BlockPredicate);
         }
         let mut relevant = 0usize;
+        let mut planned = false;
         for seg in self.segments.iter() {
             if !LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max) {
                 continue;
@@ -3301,11 +3335,27 @@ impl LogsScanExec {
             if !contained {
                 return Err(FastPathRejection::SegmentNotContained);
             }
+            planned = planned || self.fetcher.plans_segment(seg);
         }
         if relevant < self.target_partitions {
             return Err(FastPathRejection::FewerSegmentsThanPartitions);
         }
+        if planned
+            && threshold_route(self.stripe_blocks, self.topk_direction()).is_some()
+            && self.overlap_depth() > self.target_partitions
+        {
+            return Err(FastPathRejection::TopKThreshold);
+        }
         Ok(relevant)
+    }
+
+    /// The overlap depth `D` of ADR-5173 decision 2 over the segments
+    /// relevant to this scan's window ([`overlap_depth`]). It is not counted
+    /// over the whole segment list: the fast path deals only relevant
+    /// segments to its partitions ([`owned_whole_segments`]), so the span of
+    /// one outside the window is not among those a bound has to separate.
+    fn overlap_depth(&self) -> usize {
+        overlap_depth(&self.segments, self.ts_min, self.ts_max)
     }
 
     /// Indices into the resolved full schema this scan emits, in output order
@@ -3615,6 +3665,11 @@ impl DisplayAs for LogsScanExec {
         if let Some(direction) = self.topk_direction() {
             write!(f, ", topk_threshold=ts {direction}")?;
         }
+        // On the threshold route, the depth the fast path's refusal compares
+        // with `partitions` (ADR-5173 decision 6).
+        if threshold_route(self.stripe_blocks, self.topk_direction()).is_some() {
+            write!(f, ", overlap_depth={}", self.overlap_depth())?;
+        }
         if let Some(hint) = self.limit_hint {
             write!(f, ", limit_hint={hint}")?;
         }
@@ -3888,9 +3943,10 @@ impl ExecutionPlan for LogsScanExec {
         // `target_partitions` of them, skips the plan phase entirely, whatever
         // those segments' sizes are. Each partition computes its whole-segment
         // round-robin share with no I/O and opens each owned segment with one
-        // whole-object GET (no plan probe, no scan-side probe). Any other shape
-        // falls to the plan-then-stripe path below, byte for byte, and records
-        // which conjunct sent it there.
+        // whole-object GET (no plan probe, no scan-side probe). Any other shape,
+        // and a `ts` TopK the catalog spans do not separate (ADR-5173 decision
+        // 2), falls to the plan-then-stripe path below, byte for byte, and
+        // records which conjunct sent it there.
         let blocks = BlockMetrics::new(&self.metrics, partition, self.has_key_equals());
         let (work, round, alternation, fast_whole_segment, state) =
             match self.whole_segment_fast_path(&ctx.query) {

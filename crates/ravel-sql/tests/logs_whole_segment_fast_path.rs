@@ -561,13 +561,14 @@ async fn conjunct_fewer_segments_than_partitions_takes_striped_path() {
 // ---- issue #739: the threshold is not a query-wide conjunct ---------------
 
 /// Every `fast_path_rejected_*` counter the scan can publish. A test that expects
-/// one of them asserts the other three are absent, so a reason is pinned rather
+/// one of them asserts the other four are absent, so a reason is pinned rather
 /// than merely present.
-const REJECTION_METRICS: [&str; 4] = [
+const REJECTION_METRICS: [&str; 5] = [
     "fast_path_rejected_pending_erasure",
     "fast_path_rejected_block_predicate",
     "fast_path_rejected_segment_not_contained",
     "fast_path_rejected_fewer_segments_than_partitions",
+    "fast_path_rejected_topk_threshold",
 ];
 
 /// Assert `expected` is the only rejection reason the executed `plan` recorded,
