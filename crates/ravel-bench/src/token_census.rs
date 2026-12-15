@@ -1674,6 +1674,7 @@ pub const FIGURES: &[&str] = &[
     "ci_per_object_bytes.cap4096",
     "ci_per_object_share.cap4096",
     "ci_bounded_candidates_total",
+    "ci_bounded_candidates_largest",
     "ci_bounded_cpu_s_median",
     "ci_bounded_cpu_us_per_row",
     "ci_bounded_peak_tracked_bytes",
@@ -1988,11 +1989,11 @@ mod tests {
         }
     }
 
-    /// A bounded pass of 4 s per repeat with a process high-water read, so
+    /// A bounded pass of 6 s per repeat with a process high-water read, so
     /// every count index figure has a value.
     fn bounded() -> count_index::BoundedRun {
         count_index::BoundedRun {
-            cpu_s: vec![4.0],
+            cpu_s: vec![6.0],
             process_hwm_bytes: Some(1 << 20),
             ..count_index::BoundedRun::default()
         }
@@ -2937,9 +2938,10 @@ mod tests {
             FIGURES[FIGURES.len() - count_index::CI_FIGURES.len()..],
             count_index::CI_FIGURES
         );
-        // The bounded pass's 4 s over the tokenize median 2.5 s, per row.
-        assert_eq!(figure(&f, "ci_bounded_cpu_s_median"), Some(4.0));
-        assert_eq!(figure(&f, "ci_bounded_cpu_us_per_row"), Some(1.5e6 / 8.0));
+        // The bounded pass's 6 s over two passes of the tokenize median
+        // 2.5 s, per row.
+        assert_eq!(figure(&f, "ci_bounded_cpu_s_median"), Some(6.0));
+        assert_eq!(figure(&f, "ci_bounded_cpu_us_per_row"), Some(1e6 / 8.0));
         assert_eq!(figure(&f, "tokenize_cpu_s_median"), Some(2.5));
         assert_eq!(
             figure(&f, "build_cpu_us_per_row_incl_tokenize"),
@@ -2989,7 +2991,7 @@ mod tests {
         let c = fixture_census();
         // index - decode = -1 s, index - tokenize = NaN, row sets - index =
         // -0.5 s, over 8 rows.
-        // The bounded pass's 4 s over the NaN tokenize median is NaN too.
+        // The bounded pass's 6 s over the NaN tokenize median is NaN too.
         let f = figures(
             &c,
             10_000,
@@ -3039,11 +3041,12 @@ mod tests {
             &[1.0],
             Some(&[1.0]),
             &count_index::BoundedRun {
-                cpu_s: vec![1.0],
+                cpu_s: vec![2.0],
                 ..bounded()
             },
         );
         assert!(f.iter().all(|x| !x.noisy));
+        assert_eq!(figure(&f, "ci_bounded_cpu_us_per_row"), Some(0.0));
     }
 
     #[test]

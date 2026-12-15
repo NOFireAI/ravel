@@ -29,6 +29,7 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
         .args(["--fixture", "--decide", "--repeat", "3"])
         .args(["--term", "ERROR", "--term", "  ", "--term", "ok ok"])
+        .args(["--expect-rows", "ERROR=4"])
         .arg("--out")
         .arg(&out_path)
         .output()
@@ -106,22 +107,27 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     for want in [
         // The count index of each output, summed: `CI(16, 4096)` holds every
         // term of the three outputs (each in more than 1/16 of 1 or 3
-        // blocks), 6 + 5 + 4. Each output's index is its dictionary, payload
-        // and metadata; the divisor 256 takes one more metadata byte per
-        // output than 16 and 64.
-        "figure ci_bytes.d16 422",
-        "figure ci_share.d16 0.173306",
-        "figure ci_bytes.d64 422",
-        "figure ci_bytes.d256 425",
+        // blocks), 6 + 5 + 4. Each output's index is its dictionary, payload,
+        // metadata and 8-byte trailer (3 outputs, 24 bytes, so 446 is the
+        // probe's `probe_ci_bytes` on the same fixture); the divisor 256
+        // takes one more metadata byte per output than 16 and 64.
+        "figure ci_bytes.d16 446",
+        // 446 of the 2,435 live bytes.
+        "figure ci_share.d16 0.183162",
+        "figure ci_bytes.d64 446",
+        "figure ci_bytes.d256 449",
         "figure ci_terms_passing_total.d16 15",
         "figure ci_terms_passing_largest.d16 6",
         "figure ci_terms_indexed_total.d16 15",
         "figure ci_cap_left_out_block_share_max.d16 0",
-        // One dictionary per object: four objects, A and B apart.
-        "figure ci_per_object_bytes.cap1024 551",
-        "figure ci_per_object_bytes.cap4096 551",
-        // A 2^20-cell sketch rules out no term here: every candidate passes.
+        // One dictionary per object: four objects, A and B apart, each with
+        // its 8-byte trailer (32 bytes).
+        "figure ci_per_object_bytes.cap1024 583",
+        "figure ci_per_object_bytes.cap4096 583",
+        // A 2^20-cell sketch rules out no term here: every candidate passes,
+        // and the largest output tracks its 6 terms.
         "figure ci_bounded_candidates_total 15",
+        "figure ci_bounded_candidates_largest 6",
         // The largest output's bounded peak, in its sketch pass: four rows
         // of 2^20 4-byte counts (16,777,216), the 2^22-bit mark of cells
         // touched in a block (524,288) and the list of those cells (32
@@ -142,12 +148,15 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         "ci_band ci_bounded_peak_bytes GO <= 268435456 STOP > 1073741824",
         "ci_band exactness GO equal STOP any difference",
         "ci_band cold_read_s GO <= 0.4 STOP > 0.6 (count_index_probe)",
-        "ci_decide size.d16 STOP ci_share.d16=0.173306 (GO <= 0.02, STOP > 0.04)",
-        "ci_decide size.d64 STOP ci_share.d64=0.173306 (GO <= 0.02, STOP > 0.04)",
-        "ci_decide size.d256 STOP ci_share.d256=0.174538 (GO <= 0.02, STOP > 0.04)",
+        "ci_band q01_read gets <= 24 bytes <= 20000000 (count_index_probe)",
+        "ci_decide size.d16 STOP ci_share.d16=0.183162 (GO <= 0.02, STOP > 0.04)",
+        "ci_decide size.d64 STOP ci_share.d64=0.183162 (GO <= 0.02, STOP > 0.04)",
+        "ci_decide size.d256 STOP ci_share.d256=0.184394 (GO <= 0.02, STOP > 0.04)",
         "ci_decide peak.tracked GO ci_bounded_peak_tracked_bytes=17301632 \
          (GO <= 268435456, STOP > 1073741824)",
-        "ci_decide exactness GO ci_count_mismatches=0 figure6=equal \
+        // Figure 6 against the registered total: `error` holds 4 rows.
+        "ci_expect_rows token=\"error\" expected=4 rows_sum=4 equal",
+        "ci_decide exactness GO ci_count_mismatches=0 figure6=equal expected_totals=1/1 \
          (GO: equal; STOP: any difference)",
     ] {
         assert!(lines.contains(&want), "{want}: {stdout}");
@@ -401,6 +410,10 @@ fn fixture_run_prints_every_figure_once_and_decides() {
     assert_eq!(report["ci_terms"][0]["token"].as_str(), Some("error"));
     assert_eq!(report["ci_terms"][0]["rows_indexed"].as_u64(), Some(4));
     assert_eq!(report["ci_decisions"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        report["ci_expect_rows"],
+        serde_json::json!([{"token": "error", "expected": 4, "rows_sum": 4}])
+    );
     for f in report["figures"].as_array().unwrap() {
         let name = f["name"].as_str().unwrap();
         let noisy = f["noisy"].as_bool().unwrap_or_else(|| panic!("{f}"));
@@ -457,6 +470,95 @@ fn row_sets_off_leaves_out_their_figures_and_still_decides() {
     assert_eq!(report["row_sets"], serde_json::Value::Bool(false));
     assert_eq!(report["complete"], serde_json::Value::Bool(true));
     let _ = std::fs::remove_file(&out_path);
+}
+
+/// Figure 6 against a registered total: the fixture's `error` holds 4 rows,
+/// so `--expect-rows error=5` fails the run, and so does a total for a token
+/// no `--term` names.
+#[test]
+fn a_registered_total_that_differs_or_names_no_term_fails_the_run() {
+    for (expect, check) in [
+        (
+            "error=5",
+            "ci_expect_rows token=\"error\" expected=5 rows_sum=4 unequal",
+        ),
+        (
+            "cache=3",
+            "ci_expect_rows token=\"cache\" expected=3 rows_sum=none unequal: no --term names \
+             the token",
+        ),
+    ] {
+        let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "token_census_cli_expect_{}_{}.json",
+            expect.replace('=', "_"),
+            std::process::id()
+        ));
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--repeat", "1", "--row-sets", "false"])
+            .args(["--term", "error", "--expect-rows", expect])
+            .arg("--out")
+            .arg(&out_path)
+            .output()
+            .expect("run token_census");
+        let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+        assert_eq!(out.status.code(), Some(1), "{expect}: {stdout}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert!(lines.contains(&check), "{expect}: {stdout}");
+        let exactness = lines
+            .iter()
+            .find(|l| l.starts_with("ci_decide exactness "))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(
+            exactness.starts_with(
+                "ci_decide exactness STOP ci_count_mismatches=0 figure6=unequal \
+                 expected_totals=0/1 "
+            ),
+            "{exactness}"
+        );
+        assert!(stdout.contains("\ninexact: "), "{stdout}");
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report written"))
+                .expect("report is JSON");
+        assert_eq!(report["ci_exact"], serde_json::Value::Bool(false));
+        let _ = std::fs::remove_file(&out_path);
+    }
+}
+
+/// A sketch row past 2^30 cells would overflow the u32 cell index: refused
+/// before any pass, and so is one token registered twice.
+#[test]
+fn a_sketch_past_two_to_the_thirty_and_a_twice_registered_total_are_refused() {
+    for (args, want) in [
+        (
+            &["--fixture", "--ci-sketch-width", "1073741825"][..],
+            "--ci-sketch-width 1073741825 is above 2^30",
+        ),
+        (
+            &[
+                "--fixture",
+                "--term",
+                "error",
+                "--expect-rows",
+                "error=4",
+                "--expect-rows",
+                "ERROR=4",
+            ][..],
+            "--expect-rows names the token \"error\" twice",
+        ),
+        (
+            &["--fixture", "--expect-rows", "error"][..],
+            "is not TOKEN=N",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(args)
+            .output()
+            .expect("run token_census");
+        let stderr = String::from_utf8(out.stderr).expect("utf-8 stderr");
+        assert_ne!(out.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains(want), "{want}: {stderr}");
+        assert!(out.stdout.is_empty());
+    }
 }
 
 /// Each single token names its count index figures, so two `--term` values

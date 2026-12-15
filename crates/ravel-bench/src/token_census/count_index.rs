@@ -20,12 +20,15 @@
 //!   bitset form on a tie.
 //! - **metadata**: the tokenizer id, the rule id, the divisor, the cap, the
 //!   output's block count, the term count and the three layer lengths.
+//! - **trailer**: the sparse index's and the metadata's lengths, two u32 LE,
+//!   [`CI_TRAILER_LEN`] bytes.
 //!
 //! [`BoundedCiBuilder`] builds `CI(16, 4096)` from two passes over an output:
 //! a count-min sketch of each term's block frequency, then exact counts for the
 //! terms the sketch cannot rule out. A sketch never underestimates, so every
 //! term that passes the rule is tracked from its first block, and its counts
-//! equal the full census's.
+//! equal the full census's. Its memory is the sketch plus those candidates;
+//! the candidate set has no cap of its own.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,12 +62,26 @@ pub const CI_RULE_ID: &str = "df_times_divisor_gt_blocks";
 pub const CI_SKETCH_DEPTH: usize = 4;
 /// Cells per sketch row, by default; a power of two.
 pub const CI_SKETCH_WIDTH: usize = 1 << 20;
+/// The widest sketch row: a cell's index over every row must fit a u32.
+pub const CI_SKETCH_WIDTH_MAX: usize = 1 << 30;
 /// Bytes the probe reads from an object's tail first: the trailer, metadata
 /// and sparse index, and on a small object everything.
 pub const CI_TAIL_READ: u64 = 4_096;
-/// The trailer of a probe object: the sparse index's and metadata's lengths,
+/// The trailer of a count index: the sparse index's and metadata's lengths,
 /// each a u32 LE.
 pub const CI_TRAILER_LEN: u64 = 8;
+
+/// The sketch row width a builder asked for `requested` cells uses: at least
+/// 64, rounded up to a power of two. Refused above [`CI_SKETCH_WIDTH_MAX`].
+pub fn sketch_width(requested: usize) -> Result<usize, String> {
+    if requested > CI_SKETCH_WIDTH_MAX {
+        return Err(format!(
+            "--ci-sketch-width {requested} is above 2^30 ({CI_SKETCH_WIDTH_MAX}): the sketch's \
+             cell index is a u32 over {CI_SKETCH_DEPTH} rows"
+        ));
+    }
+    Ok(requested.max(64).next_power_of_two())
+}
 
 /// The rule and cap of one count index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,17 +304,22 @@ pub struct CiLayerBytes {
     pub dictionary: u64,
     pub payload: u64,
     pub metadata: u64,
+    /// [`CI_TRAILER_LEN`] per index.
+    #[serde(default)]
+    pub trailer: u64,
 }
 
 impl CiLayerBytes {
+    /// Every layer, the trailer included: the bytes of [`CiEncoded::to_object`].
     pub fn total(&self) -> u64 {
-        self.dictionary + self.payload + self.metadata
+        self.dictionary + self.payload + self.metadata + self.trailer
     }
 
     fn add(&mut self, o: &CiLayerBytes) {
         self.dictionary += o.dictionary;
         self.payload += o.payload;
         self.metadata += o.metadata;
+        self.trailer += o.trailer;
     }
 }
 
@@ -320,6 +342,7 @@ impl CiEncoded {
             dictionary: (self.dictionary_blocks.len() + self.dictionary_index.len()) as u64,
             payload: self.payload.len() as u64,
             metadata: self.metadata.len() as u64,
+            trailer: CI_TRAILER_LEN,
         }
     }
 
@@ -732,11 +755,11 @@ impl CiTermFigures {
         self.rows_indexed + self.rows_unindexed
     }
 
-    /// Figure 6 under the approved reading: every indexing unit's index rows
-    /// equal the census's there, and indexed plus unindexed rows equal the
-    /// census total.
-    pub fn holds(&self) -> bool {
-        self.outputs_unequal == 0 && self.rows_sum() == self.rows_total
+    /// Every indexing unit's index rows equal the census's there. With that,
+    /// `rows_sum` equals `rows_total` by construction, so figure 6's second
+    /// equality is against a registered total ([`expect_checks`]).
+    pub fn index_rows_equal(&self) -> bool {
+        self.outputs_unequal == 0
     }
 
     fn add(&mut self, o: &CiTermFigures) {
@@ -749,6 +772,77 @@ impl CiTermFigures {
         self.fallback_body_bytes += o.fallback_body_bytes;
         self.fallback_blocks += o.fallback_blocks;
     }
+}
+
+/// A registered row total for one token (figure 6), from
+/// `--expect-rows TOKEN=N`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectRows {
+    /// The token `TOKEN` tokenizes to.
+    pub token: String,
+    pub rows: u64,
+}
+
+/// Parses `TOKEN=N`; `TOKEN` must be one token, and is kept as that token.
+pub fn parse_expect_rows(s: &str) -> Result<ExpectRows, String> {
+    let (text, rows) = s
+        .rsplit_once('=')
+        .ok_or_else(|| format!("--expect-rows {s:?} is not TOKEN=N"))?;
+    let token = single_token(text)
+        .ok_or_else(|| format!("--expect-rows {s:?}: {text:?} is not exactly one token"))?;
+    let rows = rows
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| format!("--expect-rows {s:?}: {rows:?} is not a row count: {e}"))?;
+    Ok(ExpectRows {
+        token: String::from_utf8_lossy(&token).into_owned(),
+        rows,
+    })
+}
+
+/// One registered total against the run: `rows_sum` is the term's indexed
+/// plus unindexed rows, `None` when no `--term` names the token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectCheck {
+    pub token: String,
+    pub expected: u64,
+    pub rows_sum: Option<u64>,
+}
+
+impl ExpectCheck {
+    pub fn holds(&self) -> bool {
+        self.rows_sum == Some(self.expected)
+    }
+
+    /// `ci_expect_rows token=T expected=N rows_sum=M equal|unequal`.
+    pub fn line(&self) -> String {
+        let (sum, verdict) = match self.rows_sum {
+            Some(s) if s == self.expected => (s.to_string(), "equal"),
+            Some(s) => (s.to_string(), "unequal"),
+            None => ("none".to_string(), "unequal: no --term names the token"),
+        };
+        format!(
+            "ci_expect_rows token={:?} expected={} rows_sum={sum} {verdict}",
+            self.token, self.expected
+        )
+    }
+}
+
+/// Each registered total against the term figures of `ci`, in `expects`'
+/// order.
+pub fn expect_checks(ci: &CountIndexCensus, expects: &[ExpectRows]) -> Vec<ExpectCheck> {
+    expects
+        .iter()
+        .map(|e| ExpectCheck {
+            token: e.token.clone(),
+            expected: e.rows,
+            rows_sum: ci
+                .terms
+                .iter()
+                .find(|t| t.token == e.token)
+                .map(CiTermFigures::rows_sum),
+        })
+        .collect()
 }
 
 /// The count index figures of one unit, or summed over units.
@@ -1063,10 +1157,10 @@ pub struct BoundedCiBuilder {
 }
 
 impl BoundedCiBuilder {
-    /// A builder for `rule` with sketch rows of `width` cells, rounded up to a
-    /// power of two.
-    pub fn new(rule: CiRule, width: usize) -> Self {
-        let width = width.max(64).next_power_of_two();
+    /// A builder for `rule` with sketch rows of [`sketch_width`]`(width)`
+    /// cells; refused above [`CI_SKETCH_WIDTH_MAX`].
+    pub fn new(rule: CiRule, width: usize) -> Result<Self, String> {
+        let width = sketch_width(width)?;
         let cells = width * CI_SKETCH_DEPTH;
         let mut b = BoundedCiBuilder {
             rule,
@@ -1088,7 +1182,7 @@ impl BoundedCiBuilder {
             peak: 0,
         };
         b.note_peak(0);
-        b
+        Ok(b)
     }
 
     /// Also return every passing term's counts from [`Self::finish`].
@@ -1358,7 +1452,7 @@ pub fn bounded_output(
     keep_counts: bool,
 ) -> Result<BoundedCi, String> {
     let cfg = RlogConfig::default();
-    let mut b = BoundedCiBuilder::new(rule, width);
+    let mut b = BoundedCiBuilder::new(rule, width)?;
     if keep_counts {
         b = b.keep_counts();
     }
@@ -1400,7 +1494,7 @@ pub async fn probe_build(
     let cfg = RlogConfig::default();
     let mut built = Vec::new();
     for (key, segs) in served.outputs() {
-        let mut b = BoundedCiBuilder::new(CiRule::APPROVED, width);
+        let mut b = BoundedCiBuilder::new(CiRule::APPROVED, width)?;
         for exact in [false, true] {
             if exact {
                 b.start_exact()?;
@@ -1432,6 +1526,13 @@ pub const CI_STOP_PEAK_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
 /// Cold read of a Q01 count, seconds.
 pub const CI_GO_COLD_READ_S: f64 = 0.4;
 pub const CI_STOP_COLD_READ_S: f64 = 0.6;
+/// Figure 9's registered limits on one Q01 count read over every output:
+/// GET requests, and bytes the GETs return (decimal megabytes, 20 MB).
+pub const CI_Q01_MAX_GETS: u64 = 24;
+pub const CI_Q01_MAX_BYTES: u64 = 20_000_000;
+/// Passes the bounded builder decodes and tokenizes each object in: the
+/// sketch pass and the exact pass.
+pub const CI_BOUNDED_PASSES: f64 = 2.0;
 
 /// GO at or under `go`, STOP above `stop`, EXPERIMENTAL between.
 pub fn decide_band(value: f64, go: f64, stop: f64) -> super::Decision {
@@ -1453,7 +1554,7 @@ fn decision_name(d: super::Decision) -> &'static str {
 }
 
 /// The count index figures the census reports for every run, in order.
-pub const CI_FIGURES: [&str; 20] = [
+pub const CI_FIGURES: [&str; 21] = [
     "ci_bytes.d16",
     "ci_share.d16",
     "ci_bytes.d64",
@@ -1469,6 +1570,7 @@ pub const CI_FIGURES: [&str; 20] = [
     "ci_per_object_bytes.cap4096",
     "ci_per_object_share.cap4096",
     "ci_bounded_candidates_total",
+    "ci_bounded_candidates_largest",
     "ci_bounded_cpu_s_median",
     "ci_bounded_cpu_us_per_row",
     "ci_bounded_peak_tracked_bytes",
@@ -1501,7 +1603,10 @@ pub fn term_figure_names(tokens: &[String]) -> Vec<String> {
 pub struct BoundedRun {
     /// Process CPU of each repeat's bounded pass, both passes and the encode.
     pub cpu_s: Vec<f64>,
+    /// Terms tracked exactly, summed over outputs.
     pub candidates_total: u64,
+    /// The most terms any one output's builder tracked exactly.
+    pub candidates_max: u64,
     /// The largest output's tracked peak.
     pub peak_tracked_bytes: u64,
     /// The process's resident high-water while a builder was alive, the
@@ -1514,7 +1619,9 @@ pub struct BoundedRun {
 
 /// The count index figures: [`CI_FIGURES`], then [`CI_TERM_FIGURES`] per
 /// term. `rows` and `tokenize_cpu_s` price the bounded pass per row over the
-/// decode-and-tokenize baseline.
+/// decode-and-tokenize baseline: the bounded build decodes and tokenizes every
+/// object in each of its [`CI_BOUNDED_PASSES`] passes, so that many baseline
+/// medians come off its median.
 pub fn ci_figures(
     ci: &CountIndexCensus,
     bounded: &BoundedRun,
@@ -1555,11 +1662,15 @@ pub fn ci_figures(
         "ci_bounded_candidates_total".into(),
         Some(bounded.candidates_total as f64),
     ));
+    out.push((
+        "ci_bounded_candidates_largest".into(),
+        Some(bounded.candidates_max as f64),
+    ));
     let cpu = crate::t13::median(&bounded.cpu_s);
     let tokenize = crate::t13::median(tokenize_cpu_s);
     out.push(("ci_bounded_cpu_s_median".into(), cpu));
     let per_row = match (tokenize, cpu) {
-        (Some(t), Some(c)) if rows > 0 => Some((c - t) * 1e6 / rows as f64),
+        (Some(t), Some(c)) if rows > 0 => Some((c - CI_BOUNDED_PASSES * t) * 1e6 / rows as f64),
         _ => None,
     };
     out.push(("ci_bounded_cpu_us_per_row".into(), per_row));
@@ -1593,10 +1704,17 @@ pub fn ci_figures(
     out
 }
 
+/// Figure 6: every term's index rows equal the census's in each output
+/// indexing it, and every registered total in `checks` equals its term's
+/// indexed plus unindexed rows, with a `--term` naming each.
+pub fn figure_six(ci: &CountIndexCensus, checks: &[ExpectCheck]) -> bool {
+    ci.terms.iter().all(CiTermFigures::index_rows_equal) && checks.iter().all(ExpectCheck::holds)
+}
+
 /// True when every count the run compared was equal: no bounded mismatch,
-/// and figure 6 holds for every term.
-pub fn exact(ci: &CountIndexCensus, bounded: &BoundedRun) -> bool {
-    bounded.mismatches == 0 && ci.terms.iter().all(CiTermFigures::holds)
+/// and figure 6 holds.
+pub fn exact(ci: &CountIndexCensus, bounded: &BoundedRun, checks: &[ExpectCheck]) -> bool {
+    bounded.mismatches == 0 && figure_six(ci, checks)
 }
 
 /// The ADR-5165 bands, one line each.
@@ -1613,6 +1731,9 @@ pub fn band_lines() -> Vec<String> {
         format!(
             "ci_band cold_read_s GO <= {CI_GO_COLD_READ_S} STOP > {CI_STOP_COLD_READ_S} (count_index_probe)"
         ),
+        format!(
+            "ci_band q01_read gets <= {CI_Q01_MAX_GETS} bytes <= {CI_Q01_MAX_BYTES} (count_index_probe)"
+        ),
     ]
 }
 
@@ -1621,6 +1742,7 @@ pub fn decision_lines(
     figures: &[Figure],
     ci: &CountIndexCensus,
     bounded: &BoundedRun,
+    checks: &[ExpectCheck],
 ) -> Vec<String> {
     let mut out = Vec::new();
     let band = |cell: &str, name: &str, go: f64, stop: f64| -> String {
@@ -1666,12 +1788,22 @@ pub fn decision_lines(
         CI_GO_PEAK_BYTES,
         CI_STOP_PEAK_BYTES,
     ));
-    let figure6 = ci.terms.iter().all(CiTermFigures::holds);
     out.push(format!(
-        "ci_decide exactness {} ci_count_mismatches={} figure6={} (GO: equal; STOP: any difference)",
-        if exact(ci, bounded) { "GO" } else { "STOP" },
+        "ci_decide exactness {} ci_count_mismatches={} figure6={} expected_totals={}/{} \
+         (GO: equal; STOP: any difference)",
+        if exact(ci, bounded, checks) {
+            "GO"
+        } else {
+            "STOP"
+        },
         bounded.mismatches,
-        if figure6 { "equal" } else { "unequal" },
+        if figure_six(ci, checks) {
+            "equal"
+        } else {
+            "unequal"
+        },
+        checks.iter().filter(|c| c.holds()).count(),
+        checks.len(),
     ));
     out
 }
@@ -1818,27 +1950,33 @@ pub fn single_token(term: &str) -> Option<Vec<u8>> {
     (toks.len() == 1).then(|| toks.remove(0))
 }
 
+/// The key the probe writes output `(shard, hour)`'s index under.
+pub fn probe_index_key(prefix: &str, shard: u32, hour: u32) -> String {
+    format!("{prefix}/s{shard:05}-h{hour:010}.ci")
+}
+
 /// Writes each output's encoded index under `prefix` in `scratch`, then the
-/// manifest with each of `terms`' counts as written.
+/// manifest with each of `terms`' counts as written. Every key it puts is
+/// pushed to `written` as soon as the put succeeds, so a write that fails part
+/// way still names what it left.
 pub async fn probe_write(
     scratch: &dyn ObjectStoreBackend,
     prefix: &str,
     tenant: &str,
     built: &[(OutputKey, CiEncoded)],
     terms: &[String],
+    written: &mut Vec<String>,
 ) -> Result<ProbeManifest, String> {
     let mut outputs = Vec::with_capacity(built.len());
     for (key, enc) in built {
         let object = enc.to_object()?;
-        let name = format!(
-            "{prefix}/s{:05}-h{:010}.ci",
-            key.shard, key.ingest_hour_bucket
-        );
+        let name = probe_index_key(prefix, key.shard, key.ingest_hour_bucket);
         let size = object.len() as u64;
         scratch
             .put(&name, Bytes::from(object), PutOptions::default())
             .await
             .map_err(|e| format!("put {name}: {e}"))?;
+        written.push(name.clone());
         outputs.push(ProbeOutput {
             shard: key.shard,
             ingest_hour_bucket: key.ingest_hour_bucket,
@@ -1876,7 +2014,27 @@ pub async fn probe_write(
         .put(&name, Bytes::from(json), PutOptions::default())
         .await
         .map_err(|e| format!("put {name}: {e}"))?;
+    written.push(name);
     Ok(manifest)
+}
+
+/// The keys a write run put under `prefix`, as its `manifest` records them:
+/// each output's index, then the manifest. Refused when an index key is not
+/// the name [`probe_index_key`] gives that output under `prefix`.
+pub fn probe_manifest_keys(manifest: &ProbeManifest, prefix: &str) -> Result<Vec<String>, String> {
+    let mut keys = Vec::with_capacity(manifest.outputs.len() + 1);
+    for o in &manifest.outputs {
+        let want = probe_index_key(prefix, o.shard, o.ingest_hour_bucket);
+        if o.key != want {
+            return Err(format!(
+                "the manifest names {:?} for output s{}-h{}, not the probe's {want:?}",
+                o.key, o.shard, o.ingest_hour_bucket
+            ));
+        }
+        keys.push(want);
+    }
+    keys.push(format!("{prefix}/{PROBE_MANIFEST}"));
+    Ok(keys)
 }
 
 /// Reads the manifest under `prefix`.
@@ -2065,32 +2223,101 @@ pub async fn probe_read(
     Ok(read)
 }
 
-/// Deletes every object under `prefix` in `scratch`; returns how many.
-pub async fn probe_delete_prefix(
+/// Deletes exactly `keys` from `scratch`, never a listing; returns how many.
+pub async fn probe_delete_keys(
     scratch: &dyn ObjectStoreBackend,
-    prefix: &str,
+    keys: &[String],
 ) -> Result<u64, String> {
-    let list_prefix = format!("{prefix}/");
-    let mut keys = Vec::new();
-    let mut page = None;
-    loop {
-        let got = scratch
-            .list(&list_prefix, page)
-            .await
-            .map_err(|e| format!("list {list_prefix}: {e}"))?;
-        keys.extend(got.objects.into_iter().map(|o| o.key));
-        match got.next {
-            Some(next) => page = Some(next),
-            None => break,
-        }
-    }
-    for key in &keys {
+    for key in keys {
         scratch
             .delete(key)
             .await
             .map_err(|e| format!("delete {key}: {e}"))?;
     }
     Ok(keys.len() as u64)
+}
+
+/// The probe's figures and decision lines over one invocation's reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeSummary {
+    /// `(name, value)`, `None` for a warm median with no warm read.
+    pub figures: Vec<(String, Option<f64>)>,
+    pub decisions: Vec<String>,
+    /// False when a term's read passes figure 9's GET or byte limit.
+    pub within_limits: bool,
+}
+
+/// Per token, a figure name suffix.
+pub const PROBE_TERM_FIGURES: [&str; 6] = [
+    "probe_gets",
+    "probe_bytes",
+    "probe_outputs_hit",
+    "probe_rows",
+    "probe_warm_reads",
+    "probe_warm_wall_s_median",
+];
+
+/// Figures and decisions over `reads`, per token in read order, each token's
+/// reads in order. The invocation's first read (the first token's first) is
+/// the cold read, and the cold-read band is decided on it alone; every later
+/// read is warm, and each token's warm reads are reported apart. Figure 9's
+/// GET and byte limits are decided per token. Refused when a token has no
+/// read, or its reads moved different requests or rows.
+pub fn probe_summary(reads: &[(String, Vec<ProbeRead>)]) -> Result<ProbeSummary, String> {
+    let cold = reads
+        .first()
+        .and_then(|(t, r)| r.first().map(|r| (t, r.wall_s)))
+        .ok_or("no read")?;
+    let mut figures: Vec<(String, Option<f64>)> = vec![("probe_cold_read_s".into(), Some(cold.1))];
+    let mut decisions = vec![format!(
+        "probe_decide cold_read {} probe_cold_read_s={:.6} token={:?} (GO <= {CI_GO_COLD_READ_S}, \
+         STOP > {CI_STOP_COLD_READ_S}; the invocation's first read, cold only when the page cache \
+         was dropped before it)",
+        decision_name(decide_band(cold.1, CI_GO_COLD_READ_S, CI_STOP_COLD_READ_S)),
+        cold.1,
+        cold.0,
+    )];
+    let mut within_limits = true;
+    for (i, (token, rs)) in reads.iter().enumerate() {
+        let first = rs.first().ok_or_else(|| format!("no read of {token:?}"))?;
+        if rs
+            .iter()
+            .any(|r| (r.cost, r.outputs_hit, r.rows) != (first.cost, first.outputs_hit, first.rows))
+        {
+            return Err(format!(
+                "reads of {token:?} moved different requests or rows"
+            ));
+        }
+        let warm: Vec<f64> = rs
+            .iter()
+            .skip(usize::from(i == 0))
+            .map(|r| r.wall_s)
+            .collect();
+        for (name, v) in [
+            ("probe_gets", Some(first.cost.gets as f64)),
+            ("probe_bytes", Some(first.cost.bytes as f64)),
+            ("probe_outputs_hit", Some(first.outputs_hit as f64)),
+            ("probe_rows", Some(first.rows as f64)),
+            ("probe_warm_reads", Some(warm.len() as f64)),
+            ("probe_warm_wall_s_median", crate::t13::median(&warm)),
+        ] {
+            figures.push((format!("{name}.{token}"), v));
+        }
+        let ok = first.cost.gets <= CI_Q01_MAX_GETS && first.cost.bytes <= CI_Q01_MAX_BYTES;
+        within_limits &= ok;
+        decisions.push(format!(
+            "probe_decide q01_read.{token} {} gets={} bytes={} (figure 9: gets <= \
+             {CI_Q01_MAX_GETS}, bytes <= {CI_Q01_MAX_BYTES})",
+            if ok { "GO" } else { "STOP" },
+            first.cost.gets,
+            first.cost.bytes,
+        ));
+    }
+    Ok(ProbeSummary {
+        figures,
+        decisions,
+        within_limits,
+    })
 }
 
 #[cfg(test)]
@@ -2138,7 +2365,7 @@ mod tests {
 
     /// The bounded builder over the same blocks.
     fn unit_bounded(blocks: &[Vec<String>], rule: CiRule, width: usize) -> BoundedCi {
-        let mut b = BoundedCiBuilder::new(rule, width).keep_counts();
+        let mut b = BoundedCiBuilder::new(rule, width).unwrap().keep_counts();
         for exact in [false, true] {
             if exact {
                 b.start_exact().unwrap();
@@ -2240,6 +2467,7 @@ mod tests {
                 dictionary: DICT_3_TERMS,
                 payload: 9 + 7 + 5,
                 metadata: 20 + 27 + 1 + 2 + 1 + 1 + 3,
+                trailer: CI_TRAILER_LEN,
             }
         );
 
@@ -2251,6 +2479,9 @@ mod tests {
         let (enc, sel) =
             encode_selection(&terms, &dfs, 32, rule, |i| Ok(counts[terms[i]].clone())).unwrap();
         assert_eq!(enc.digest(), ci.approved_digest);
+        // The counted bytes are the probe object's, trailer included.
+        assert_eq!(enc.to_object().unwrap().len() as u64, a.bytes.total());
+        assert_eq!(a.bytes.total(), DICT_3_TERMS + 21 + 55 + 8);
         let want_payload: Vec<u8> = [&ALL_DENSE[..], &HALF_BITSET, &THREE_BITSET].concat();
         assert_eq!(enc.payload, want_payload);
         assert_eq!(sel.passing, 3);
@@ -2290,9 +2521,14 @@ mod tests {
                 dictionary: DICT_2_TERMS,
                 payload: 16,
                 metadata: 20 + 27 + 1 + 1 + 1 + 1 + 3,
+                trailer: CI_TRAILER_LEN,
             }
         );
         assert_eq!(capped.lookup(b"three").unwrap(), None);
+        assert_eq!(
+            capped.to_object().unwrap().len() as u64,
+            capped.bytes().total()
+        );
 
         // At 1/64 and 1/256 of 32 blocks every term passes; their metadata
         // carries divisor 64 in 1 byte and 256 in 2.
@@ -2599,7 +2835,7 @@ mod tests {
         // the unindexed output it does.
         assert_ne!(foo.rows_indexed, foo.rows_total);
         assert_eq!(foo.rows_sum(), foo.rows_total);
-        assert!(foo.holds());
+        assert!(foo.index_rows_equal());
         // `bar` is indexed in both outputs: no fallback.
         let bar = &tenant.count_index.terms[1];
         assert_eq!(
@@ -2611,7 +2847,7 @@ mod tests {
             ),
             (4 + 32, 0, 4 + 32, 2)
         );
-        assert!(bar.holds());
+        assert!(bar.index_rows_equal());
         // The census figures carry the same numbers, once each.
         let figs = ci_figures(&tenant.count_index, &BoundedRun::default(), 1, 1, &[]);
         let value = |n: &str| {
@@ -2624,15 +2860,116 @@ mod tests {
         assert_eq!(value("ci_term_rows_sum.foo"), Some(6.0));
         assert_eq!(value("ci_term_rows_total.foo"), Some(6.0));
         assert_eq!(value("ci_term_fallback_body_bytes.foo"), Some(103.0));
-        assert!(exact(&tenant.count_index, &BoundedRun::default()));
+        assert!(exact(&tenant.count_index, &BoundedRun::default(), &[]));
+    }
 
-        // An index short of the census in an indexed output breaks it.
-        let mut broken = foo.clone();
-        broken.outputs_unequal = 1;
-        assert!(!broken.holds());
-        let mut short = foo.clone();
-        short.rows_unindexed -= 1;
-        assert!(!short.holds());
+    /// Figure 6 against registered totals, through the census of the
+    /// partly indexed fixture above: `foo` has 6 rows (4 indexed, 2 not).
+    #[test]
+    fn a_registered_total_that_differs_from_the_row_sum_stops_exactness() {
+        let a = bodies(4, |_| vec!["foo bar".to_string()]);
+        let b = bodies(32, |b| {
+            if b == 3 {
+                vec!["foo".to_string(), "bar foo".to_string()]
+            } else {
+                vec!["bar".to_string()]
+            }
+        });
+        let tenant = Census::combine(vec![
+            (key(0, 0), unit_census(&a, cfg(&["FOO", "bar"]))),
+            (key(0, 1), unit_census(&b, cfg(&["FOO", "bar"]))),
+        ]);
+        let ci = &tenant.count_index;
+        let run = BoundedRun::default();
+        let decide = |expects: &[&str]| {
+            let expects: Vec<ExpectRows> = expects
+                .iter()
+                .map(|e| parse_expect_rows(e).unwrap())
+                .collect();
+            let checks = expect_checks(ci, &expects);
+            let lines = decision_lines(&[], ci, &run, &checks);
+            (
+                exact(ci, &run, &checks),
+                lines[lines.len() - 1].clone(),
+                checks,
+            )
+        };
+
+        // The registered totals: `FOO` names the token `foo`.
+        let (ok, line, checks) = decide(&["FOO=6", "bar=36"]);
+        assert!(ok, "{line}");
+        assert_eq!(
+            line,
+            "ci_decide exactness GO ci_count_mismatches=0 figure6=equal expected_totals=2/2 \
+             (GO: equal; STOP: any difference)"
+        );
+        assert_eq!(
+            checks[0].line(),
+            "ci_expect_rows token=\"foo\" expected=6 rows_sum=6 equal"
+        );
+
+        // One row off, either way, stops it.
+        for wrong in ["foo=5", "foo=7"] {
+            let (ok, line, checks) = decide(&["bar=36", wrong]);
+            assert!(!ok, "{wrong}");
+            assert!(
+                line.starts_with(
+                    "ci_decide exactness STOP ci_count_mismatches=0 figure6=unequal \
+                     expected_totals=1/2"
+                ),
+                "{line}"
+            );
+            assert!(checks[1].line().ends_with(" rows_sum=6 unequal"), "{wrong}");
+        }
+
+        // A total for a token no --term names stops it too.
+        let (ok, line, checks) = decide(&["baz=0"]);
+        assert!(!ok);
+        assert!(line.starts_with("ci_decide exactness STOP "), "{line}");
+        assert_eq!(
+            checks[0].line(),
+            "ci_expect_rows token=\"baz\" expected=0 rows_sum=none unequal: no --term names the token"
+        );
+
+        // Not TOKEN=N, two tokens, or no count: refused.
+        for bad in ["foo", "foo bar=6", "=6", "foo=", "foo=-1"] {
+            assert!(parse_expect_rows(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_bounded_cpu_figure_takes_off_both_passes_decode_and_tokenize() {
+        // A bounded build of 5 s per repeat over a decode-and-tokenize
+        // baseline of 2 s, over 1,000,000 rows: its own work is 5 - 2 * 2 s,
+        // 1 us per row (one pass off would leave 3).
+        let run = BoundedRun {
+            cpu_s: vec![5.0, 9.0, 4.0],
+            ..BoundedRun::default()
+        };
+        let figs = ci_figures(
+            &CountIndexCensus::default(),
+            &run,
+            1,
+            1_000_000,
+            &[2.0, 1.0, 3.0],
+        );
+        let value = |n: &str| figs.iter().find(|(name, _)| name == n).unwrap().1;
+        assert_eq!(value("ci_bounded_cpu_s_median"), Some(5.0));
+        assert_eq!(
+            value("ci_bounded_cpu_us_per_row").map(f64::to_bits),
+            Some(1.0f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn a_sketch_wider_than_two_to_the_thirty_is_refused() {
+        assert_eq!(sketch_width(1 << 30), Ok(1 << 30));
+        assert_eq!(sketch_width(1), Ok(64));
+        assert_eq!(sketch_width(1000), Ok(1024));
+        let err = sketch_width((1 << 30) + 1).unwrap_err();
+        assert!(err.contains("above 2^30"), "{err}");
+        assert!(BoundedCiBuilder::new(CiRule::APPROVED, (1 << 30) + 1).is_err());
+        assert!(BoundedCiBuilder::new(CiRule::APPROVED, usize::MAX).is_err());
     }
 
     #[test]
@@ -2655,7 +2992,7 @@ mod tests {
             },
         ];
         let ci = CountIndexCensus::default();
-        let lines = decision_lines(&figs, &ci, &BoundedRun::default());
+        let lines = decision_lines(&figs, &ci, &BoundedRun::default(), &[]);
         assert_eq!(
             lines,
             [
@@ -2666,15 +3003,15 @@ mod tests {
                 "ci_decide peak.tracked STOP ci_bounded_peak_tracked_bytes=1073741825 \
                  (GO <= 268435456, STOP > 1073741824)",
                 "ci_decide peak.process_hwm missing: ci_bounded_process_hwm_bytes absent",
-                "ci_decide exactness GO ci_count_mismatches=0 figure6=equal (GO: equal; STOP: any \
-                 difference)",
+                "ci_decide exactness GO ci_count_mismatches=0 figure6=equal expected_totals=0/0 \
+                 (GO: equal; STOP: any difference)",
             ]
         );
         let bad = BoundedRun {
             mismatches: 2,
             ..BoundedRun::default()
         };
-        let lines = decision_lines(&figs, &ci, &bad);
+        let lines = decision_lines(&figs, &ci, &bad, &[]);
         assert!(
             lines[6].starts_with("ci_decide exactness STOP ci_count_mismatches=2"),
             "{}",
@@ -2685,7 +3022,7 @@ mod tests {
             value: Some(-1.0),
             noisy: true,
         }];
-        let lines = decision_lines(&noisy, &ci, &BoundedRun::default());
+        let lines = decision_lines(&noisy, &ci, &BoundedRun::default(), &[]);
         assert_eq!(
             lines[3],
             "ci_decide cpu refused: ci_bounded_cpu_us_per_row is noisy; no decision"
@@ -2768,9 +3105,31 @@ mod tests {
         };
         let built = vec![(key(0, 0), big.clone()), (key(1, 0), small.clone())];
         let terms = ["term0000", "term0399", "termzzzz", "all", "nope"].map(String::from);
-        let manifest = probe_write(scratch.as_ref(), "p/run", "t", &built, &terms)
+        // An object this run did not write, under the same prefix.
+        scratch
+            .put(
+                "p/run/not-the-probes",
+                Bytes::from_static(b"x"),
+                PutOptions::default(),
+            )
             .await
             .unwrap();
+        let mut written = Vec::new();
+        let manifest = probe_write(scratch.as_ref(), "p/run", "t", &built, &terms, &mut written)
+            .await
+            .unwrap();
+        assert_eq!(
+            written,
+            [
+                "p/run/s00000-h0000000000.ci",
+                "p/run/s00001-h0000000000.ci",
+                "p/run/manifest.json"
+            ]
+        );
+        assert_eq!(probe_manifest_keys(&manifest, "p/run").unwrap(), written);
+        let mut moved = manifest.clone();
+        moved.outputs[1].key = "p/run/not-the-probes".into();
+        assert!(probe_manifest_keys(&moved, "p/run").is_err());
         assert_eq!(
             manifest,
             probe_manifest(scratch.as_ref(), "p/run").await.unwrap()
@@ -2862,15 +3221,158 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("read back"), "{err}");
 
-        // Cleanup removes both indexes and the manifest, over listing pages
-        // of two.
+        // Cleanup removes both indexes and the manifest, and leaves the
+        // object it did not write under the same prefix.
         assert_eq!(
-            probe_delete_prefix(scratch.as_ref(), "p/run")
-                .await
-                .unwrap(),
+            probe_delete_keys(scratch.as_ref(), &written).await.unwrap(),
             3
         );
-        assert!(scratch.list("p/", None).await.unwrap().objects.is_empty());
+        let left: Vec<String> = scratch
+            .list("p/", None)
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(left, ["p/run/not-the-probes"]);
+    }
+
+    /// A write that fails at the manifest still names the two indexes it put,
+    /// so the cleanup deletes them and nothing else.
+    #[tokio::test]
+    async fn a_write_that_fails_part_way_names_the_keys_it_left() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault,
+        };
+        let fault = Arc::new(FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Permanent("full".into()))
+                    .with_key_contains(PROBE_MANIFEST),
+            ),
+        ));
+        fault
+            .put(
+                "p/run/other",
+                Bytes::from_static(b"x"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        let built = vec![(key(0, 0), big_index()), (key(1, 0), big_index())];
+        let mut written = Vec::new();
+        let err = probe_write(
+            fault.as_ref(),
+            "p/run",
+            "t",
+            &built,
+            &["term0000".to_string()],
+            &mut written,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("manifest.json"), "{err}");
+        assert_eq!(fault.fault_count(Op::Put, FaultKind::Permanent), 1);
+        assert_eq!(
+            written,
+            ["p/run/s00000-h0000000000.ci", "p/run/s00001-h0000000000.ci"]
+        );
+        assert_eq!(
+            probe_delete_keys(fault.as_ref(), &written).await.unwrap(),
+            2
+        );
+        let left: Vec<String> = fault
+            .list("p/", None)
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(left, ["p/run/other"]);
+    }
+
+    fn read(gets: u64, bytes: u64, wall_s: f64) -> ProbeRead {
+        ProbeRead {
+            cost: ReadCost { gets, bytes },
+            wall_s,
+            outputs_hit: 1,
+            rows: 7,
+        }
+    }
+
+    #[test]
+    fn the_probe_decides_the_cold_read_on_the_first_read_and_reports_warm_reads_apart() {
+        // The first read is 0.5 s, past GO; every warm read is 0.1 s. A
+        // median over all of `error`'s reads (0.1), or over the warm ones,
+        // would decide GO.
+        let reads = vec![
+            (
+                "error".to_string(),
+                vec![read(3, 446, 0.5), read(3, 446, 0.1), read(3, 446, 0.1)],
+            ),
+            ("cache".to_string(), vec![read(24, 20_000_000, 0.1)]),
+        ];
+        let s = probe_summary(&reads).unwrap();
+        assert_eq!(
+            s.decisions[0],
+            "probe_decide cold_read EXPERIMENTAL probe_cold_read_s=0.500000 token=\"error\" \
+             (GO <= 0.4, STOP > 0.6; the invocation's first read, cold only when the page cache \
+             was dropped before it)"
+        );
+        let value = |n: &str| {
+            let hits: Vec<_> = s.figures.iter().filter(|(name, _)| name == n).collect();
+            assert_eq!(hits.len(), 1, "{n}");
+            hits[0].1
+        };
+        assert_eq!(value("probe_cold_read_s"), Some(0.5));
+        assert_eq!(value("probe_warm_reads.error"), Some(2.0));
+        assert_eq!(value("probe_warm_wall_s_median.error"), Some(0.1));
+        // A later token's first read is warm: the tails are already read.
+        assert_eq!(value("probe_warm_reads.cache"), Some(1.0));
+        assert_eq!(value("probe_warm_wall_s_median.cache"), Some(0.1));
+        assert_eq!(s.figures.len(), 1 + 2 * PROBE_TERM_FIGURES.len());
+        // Figure 9's limits, inclusive.
+        assert!(s.within_limits);
+        assert_eq!(
+            s.decisions[1..],
+            [
+                "probe_decide q01_read.error GO gets=3 bytes=446 (figure 9: gets <= 24, bytes \
+                 <= 20000000)",
+                "probe_decide q01_read.cache GO gets=24 bytes=20000000 (figure 9: gets <= 24, \
+                 bytes <= 20000000)",
+            ]
+        );
+
+        // One read alone: cold, and no warm median.
+        let s = probe_summary(&[("error".to_string(), vec![read(3, 446, 0.7)])]).unwrap();
+        assert!(s.decisions[0].starts_with("probe_decide cold_read STOP "));
+        assert_eq!(
+            s.figures.last(),
+            Some(&("probe_warm_wall_s_median.error".to_string(), None))
+        );
+
+        // One GET or one byte past figure 9 stops the read.
+        for (gets, bytes) in [(25, 1), (1, 20_000_001)] {
+            let s = probe_summary(&[("error".to_string(), vec![read(gets, bytes, 0.1)])]).unwrap();
+            assert!(!s.within_limits, "{gets} {bytes}");
+            assert!(
+                s.decisions[1].starts_with("probe_decide q01_read.error STOP "),
+                "{}",
+                s.decisions[1]
+            );
+        }
+        // Reads that moved different bytes, or no read, are refused.
+        assert!(
+            probe_summary(&[(
+                "error".to_string(),
+                vec![read(3, 446, 0.1), read(3, 447, 0.1)]
+            )])
+            .is_err()
+        );
+        assert!(probe_summary(&[("error".to_string(), vec![])]).is_err());
+        assert!(probe_summary(&[]).is_err());
     }
 
     #[tokio::test]
@@ -2905,12 +3407,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(built.len(), 3);
+        let mut written = Vec::new();
         let manifest = probe_write(
             scratch.as_ref(),
             "probe",
             "t",
             &built,
             &["ERROR".to_string()],
+            &mut written,
         )
         .await
         .unwrap();
@@ -2924,11 +3428,10 @@ mod tests {
             (3, 446, 2, 4)
         );
         assert_eq!(
-            probe_delete_prefix(scratch.as_ref(), "probe")
-                .await
-                .unwrap(),
+            probe_delete_keys(scratch.as_ref(), &written).await.unwrap(),
             4
         );
+        assert!(scratch.list("", None).await.unwrap().objects.is_empty());
         assert_eq!(all_keys(Arc::clone(&inner)).await, before);
     }
 }

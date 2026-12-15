@@ -23,15 +23,16 @@
 //! A CPU-per-row figure that is negative or not finite is printed with a
 //! `noisy` marker. Exit codes: 0 when every figure is present exactly once,
 //! the gate does not refuse (it refuses only when `base_index_share` is within
-//! the stop bound and `build_cpu_us_per_row` is noisy) and every count index
-//! count compared equal, 1 otherwise or on any error.
+//! the stop bound and `build_cpu_us_per_row` is noisy), every count index
+//! count compared equal and every `--expect-rows` total equals its term's
+//! indexed plus unindexed rows, 1 otherwise or on any error.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use ravel_bench::token_census::count_index::{
-    self, BoundedCiBuilder, BoundedRun, CiRule, bounded_mismatches,
+    self, BoundedCiBuilder, BoundedRun, CiRule, ExpectRows, bounded_mismatches,
 };
 use ravel_bench::token_census::{
     self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
@@ -93,9 +94,15 @@ struct Args {
     #[arg(long)]
     decide: bool,
     /// Cells per row of the bounded count index builder's sketch, rounded up
-    /// to a power of two; the sketch holds four rows of 4-byte counts.
+    /// to a power of two; the sketch holds four rows of 4-byte counts. Refused
+    /// above 2^30.
     #[arg(long, default_value_t = count_index::CI_SKETCH_WIDTH)]
     ci_sketch_width: usize,
+    /// A registered row total for one token, TOKEN=N (repeatable): figure 6
+    /// holds only when the token's indexed plus unindexed rows equal N, and
+    /// the token must also be given as --term.
+    #[arg(long = "expect-rows", value_parser = count_index::parse_expect_rows)]
+    expect_rows: Vec<ExpectRows>,
 }
 
 #[derive(Serialize)]
@@ -160,6 +167,7 @@ struct Report<'a> {
     groups: &'a [token_census::UnitFigures],
     ci_groups: &'a [CiGroup],
     ci_terms: &'a [count_index::CiTermFigures],
+    ci_expect_rows: &'a [count_index::ExpectCheck],
     ci_decisions: &'a [String],
     ci_exact: bool,
 }
@@ -201,6 +209,16 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
 async fn run(args: &Args) -> Result<bool, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
+    }
+    let sketch_width = count_index::sketch_width(args.ci_sketch_width)?;
+    let mut expected_seen = std::collections::BTreeSet::new();
+    for e in &args.expect_rows {
+        if !expected_seen.insert(&e.token) {
+            return Err(format!(
+                "--expect-rows names the token {:?} twice; name each token once",
+                e.token
+            ));
+        }
     }
     // Each single token names its count index figures, so two --term values
     // with the same token would print each of them twice.
@@ -333,6 +351,7 @@ async fn run(args: &Args) -> Result<bool, String> {
     let [decode_cpu, tokenize_cpu, index_cpu, row_set_cpu] = &cpu;
     bounded.process_hwm_bytes = (!hwm_missing).then_some(hwm_max);
     bounded.candidates_total = ci_groups.iter().map(|g| g.candidates).sum();
+    bounded.candidates_max = ci_groups.iter().map(|g| g.candidates).max().unwrap_or(0);
     bounded.peak_tracked_bytes = ci_groups
         .iter()
         .map(|g| g.peak_tracked_bytes)
@@ -368,7 +387,7 @@ async fn run(args: &Args) -> Result<bool, String> {
             "release"
         },
         cpu_clock: CPU_CLOCK,
-        ci_sketch_width: args.ci_sketch_width.max(64).next_power_of_two(),
+        ci_sketch_width: sketch_width,
         ci_hwm_reset: hwm_reset,
     };
     println!(
@@ -420,11 +439,16 @@ async fn run(args: &Args) -> Result<bool, String> {
     for line in count_index::band_lines() {
         println!("{line}");
     }
-    let ci_decisions = count_index::decision_lines(&figs, &census.count_index, &bounded);
+    let ci_expect_rows = count_index::expect_checks(&census.count_index, &args.expect_rows);
+    for check in &ci_expect_rows {
+        println!("{}", check.line());
+    }
+    let ci_decisions =
+        count_index::decision_lines(&figs, &census.count_index, &bounded, &ci_expect_rows);
     for line in &ci_decisions {
         println!("{line}");
     }
-    let ci_exact = count_index::exact(&census.count_index, &bounded);
+    let ci_exact = count_index::exact(&census.count_index, &bounded, &ci_expect_rows);
     let (decision, refused) = match gate(&figs) {
         Ok(d) => (d, None),
         Err(e) => (None, Some(e)),
@@ -465,6 +489,7 @@ async fn run(args: &Args) -> Result<bool, String> {
         groups: &census.units,
         ci_groups: &ci_groups,
         ci_terms: &census.count_index.terms,
+        ci_expect_rows: &ci_expect_rows,
         ci_decisions: &ci_decisions,
         ci_exact,
     };
@@ -475,8 +500,9 @@ async fn run(args: &Args) -> Result<bool, String> {
     }
     if !ci_exact {
         println!(
-            "inexact: a bounded count index count differs from the full census's, or a term's \
-             indexed and unindexed rows do not sum to its total"
+            "inexact: a bounded count index count differs from the full census's, an indexed \
+             output's index rows differ from the census's, or a term's indexed and unindexed \
+             rows differ from its --expect-rows total"
         );
     }
     Ok(ok && refused.is_none() && ci_exact)
@@ -600,7 +626,7 @@ async fn census_output(
     // output is dropped, and the high-water is reset, so its peak is its own.
     let reset = reset_hwm();
     let t0 = process_cpu_s();
-    let mut b = BoundedCiBuilder::new(CiRule::APPROVED, args.ci_sketch_width);
+    let mut b = BoundedCiBuilder::new(CiRule::APPROVED, args.ci_sketch_width)?;
     *ci_spent += process_cpu_s() - t0;
     for exact_pass in [false, true] {
         if exact_pass {

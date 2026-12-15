@@ -5,6 +5,8 @@
 
 use std::process::Command;
 
+use ravel_bench::token_census::count_index;
+
 #[test]
 fn fixture_run_prints_each_read_and_every_figure_once() {
     let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -36,20 +38,21 @@ fn fixture_run_prints_each_read_and_every_figure_once() {
         "figure probe_rows.cache 3",
         "figure probe_outputs_hit.absent 0",
         "figure probe_rows.absent 0",
+        // The invocation's first read is the cold one; every later read is
+        // warm: one more of `error`, both of `cache` and of `absent`.
+        "figure probe_warm_reads.error 1",
+        "figure probe_warm_reads.cache 2",
+        "figure probe_warm_reads.absent 2",
         "ci_band cold_read_s GO <= 0.4 STOP > 0.6",
+        "ci_band q01_read gets <= 24 bytes <= 20000000",
+        "probe_decide q01_read.error GO gets=3 bytes=446 (figure 9: gets <= 24, bytes <= 20000000)",
+        "probe_decide q01_read.cache GO gets=3 bytes=446 (figure 9: gets <= 24, bytes <= 20000000)",
     ] {
         let hits = lines.iter().filter(|l| **l == want).count();
         assert_eq!(hits, 1, "{want}: {stdout}");
     }
     for token in ["error", "cache", "absent"] {
-        for name in [
-            "probe_gets",
-            "probe_bytes",
-            "probe_outputs_hit",
-            "probe_rows",
-            "probe_first_wall_s",
-            "probe_wall_s_median",
-        ] {
+        for name in count_index::PROBE_TERM_FIGURES {
             let prefix = format!("figure {name}.{token} ");
             let hits = lines.iter().filter(|l| l.starts_with(&prefix)).count();
             assert_eq!(hits, 1, "{name}.{token}: {stdout}");
@@ -60,19 +63,37 @@ fn fixture_run_prints_each_read_and_every_figure_once() {
             2,
             "{stdout}"
         );
-        let decide = format!("probe_decide cold_read.{token} GO probe_wall_s_median=");
+        let decide = format!("probe_decide q01_read.{token} GO ");
         assert_eq!(
             lines.iter().filter(|l| l.starts_with(&decide)).count(),
             1,
             "{stdout}"
         );
     }
-    assert_eq!(
-        lines.iter().filter(|l| l.starts_with("figure ")).count(),
-        2 + 3 * 6,
+    // One cold read, `error`'s first, decided on its own wall time.
+    let cold: f64 = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("figure probe_cold_read_s "))
+        .unwrap_or_else(|| panic!("{stdout}"))
+        .parse()
+        .unwrap();
+    let decide = lines
+        .iter()
+        .filter(|l| l.starts_with("probe_decide cold_read "))
+        .collect::<Vec<_>>();
+    assert_eq!(decide.len(), 1, "{stdout}");
+    assert!(
+        decide[0].starts_with(&format!(
+            "probe_decide cold_read GO probe_cold_read_s={cold:.6} token=\"error\" "
+        )),
         "{stdout}"
     );
-    // The scratch prefix is deleted: three indexes and the manifest.
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("figure ")).count(),
+        3 + 3 * count_index::PROBE_TERM_FIGURES.len(),
+        "{stdout}"
+    );
+    // The run deletes what it wrote: three indexes and the manifest.
     let deleted = lines
         .iter()
         .find(|l| l.starts_with("deleted prefix=count-index-probe/"))
@@ -88,6 +109,23 @@ fn fixture_run_prints_each_read_and_every_figure_once() {
     assert_eq!(reads.len(), 2);
     assert_eq!(reads[0]["cost"]["gets"].as_u64(), Some(3));
     assert_eq!(reads[0]["cost"]["bytes"].as_u64(), Some(446));
+    // The report's cold figure is the first read's wall time.
+    let first_wall = reads[0]["wall_s"].as_f64().unwrap();
+    let figure = |name: &str| {
+        report["figures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f[0].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("{name}: {report}"))[1]
+            .as_f64()
+    };
+    assert_eq!(figure("probe_cold_read_s"), Some(first_wall));
+    assert_eq!(
+        figure("probe_warm_wall_s_median.error"),
+        reads[1]["wall_s"].as_f64()
+    );
+    assert_eq!(report["within_limits"], serde_json::Value::Bool(true));
     let _ = std::fs::remove_file(&out_path);
 }
 
@@ -144,6 +182,21 @@ fn a_term_that_is_not_one_token_and_a_fixture_read_only_run_are_refused() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
         stderr.contains("--fixture --read-only reads nothing"),
+        "{stderr}"
+    );
+    let (code, stderr) = refused(
+        &[],
+        &[
+            "--fixture",
+            "--term",
+            "ok",
+            "--ci-sketch-width",
+            "1073741825",
+        ],
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("--ci-sketch-width 1073741825 is above 2^30"),
         "{stderr}"
     );
 }

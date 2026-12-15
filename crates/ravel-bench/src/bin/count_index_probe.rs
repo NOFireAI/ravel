@@ -11,12 +11,17 @@
 //! per `--term`, it reads every output's index for that term (its tail, the
 //! dictionary block that would hold the term and the term's payload) and
 //! reports GETs, bytes and wall time per read, checking each read against the
-//! counts it wrote. A `--read-only --prefix P` run skips the build and reads
-//! what an earlier `--keep` run left, so the caller can drop the page cache
-//! between the two. The prefix is deleted on exit unless `--keep`.
+//! counts it wrote. The invocation's first read is the cold read, and the
+//! cold-read band is decided on it; later reads are reported as warm. Each
+//! term's read is held to figure 9's GET and byte limits. A
+//! `--read-only --prefix P` run skips the build and reads what an earlier
+//! `--keep` run left, so the caller can drop the page cache between the two.
+//! Unless `--keep`, the run deletes the objects it wrote, or, read-only, the
+//! objects the write run's manifest records; never a listing of the prefix.
 //!
-//! Exit codes: 0 when every read matched the counts written and the cleanup
-//! succeeded, 1 otherwise or on any error.
+//! Exit codes: 0 when every read matched the counts written, every term's read
+//! is within figure 9's limits and the cleanup succeeded, 1 otherwise or on
+//! any error.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -24,8 +29,9 @@ use std::sync::Arc;
 use clap::{Parser, ValueEnum};
 use ravel_bench::token_census;
 use ravel_bench::token_census::count_index::{
-    self, CiRule, ProbeManifest, ProbeRead, ReadOnlyStore, probe_build, probe_delete_prefix,
-    probe_manifest, probe_read, probe_write, refuse_same_bucket, single_token,
+    self, CiRule, ProbeManifest, ProbeRead, ReadOnlyStore, probe_build, probe_delete_keys,
+    probe_manifest, probe_manifest_keys, probe_read, probe_summary, probe_write,
+    refuse_same_bucket, single_token,
 };
 use ravel_bench::token_census_tenant::{FIXTURE_NOW_NS, publish_fixture};
 use ravel_object_store::ObjectStoreBackend;
@@ -65,7 +71,8 @@ struct Args {
     /// A word to count (repeatable); each must be one token.
     #[arg(long = "term", required = true)]
     terms: Vec<String>,
-    /// Reads per term; the wall figure is their median.
+    /// Reads per term. The invocation's first read is the cold read; every
+    /// later read is warm, and each term's warm reads give a median.
     #[arg(long, default_value_t = 5)]
     repeat: usize,
     /// The scratch prefix. A write run without it makes one from the tenant
@@ -76,10 +83,10 @@ struct Args {
     /// write nothing.
     #[arg(long)]
     read_only: bool,
-    /// Leave the scratch prefix in place on exit.
+    /// Leave the probe's objects in place on exit.
     #[arg(long)]
     keep: bool,
-    /// Cells per row of the bounded builder's sketch.
+    /// Cells per row of the bounded builder's sketch; refused above 2^30.
     #[arg(long, default_value_t = count_index::CI_SKETCH_WIDTH)]
     ci_sketch_width: usize,
     /// Where to write the JSON report.
@@ -102,7 +109,9 @@ struct Report<'a> {
     outputs: usize,
     ci_bytes: u64,
     terms: Vec<TermReport<'a>>,
-    figures: Vec<(String, f64)>,
+    figures: Vec<(String, Option<f64>)>,
+    decisions: Vec<String>,
+    within_limits: bool,
 }
 
 fn main() -> ExitCode {
@@ -178,6 +187,7 @@ async fn run(args: &Args) -> Result<bool, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
     }
+    count_index::sketch_width(args.ci_sketch_width)?;
     let mut tokens = Vec::with_capacity(args.terms.len());
     for t in &args.terms {
         let tok =
@@ -190,7 +200,8 @@ async fn run(args: &Args) -> Result<bool, String> {
         }
         tokens.push(tok);
     }
-    let (data, scratch, tenant, now_ns) = stores(args).await?;
+    let stores = stores(args).await?;
+    let (scratch, tenant) = (Arc::clone(&stores.1), stores.2);
     let prefix = match (&args.prefix, args.read_only) {
         (Some(p), _) => p.trim_end_matches('/').to_string(),
         (None, true) => {
@@ -215,18 +226,12 @@ async fn run(args: &Args) -> Result<bool, String> {
         CiRule::APPROVED.divisor,
         CiRule::APPROVED.cap,
     );
-    let result = probe(
-        args,
-        &tokens,
-        data,
-        Arc::clone(&scratch),
-        tenant,
-        now_ns,
-        &prefix,
-    )
-    .await;
+    // The keys the cleanup may delete: what this run put, or, read-only, what
+    // the write run's manifest records. Never a listing of the prefix.
+    let mut written = Vec::new();
+    let result = probe(args, &tokens, stores, &prefix, &mut written).await;
     if !args.keep {
-        match probe_delete_prefix(scratch.as_ref(), &prefix).await {
+        match probe_delete_keys(scratch.as_ref(), &written).await {
             Ok(n) => println!("deleted prefix={prefix} objects={n}"),
             Err(e) => {
                 eprintln!("error: cleanup of prefix={prefix}: {e}");
@@ -236,7 +241,7 @@ async fn run(args: &Args) -> Result<bool, String> {
             }
         }
     } else {
-        println!("kept prefix={prefix}");
+        println!("kept prefix={prefix} objects={}", written.len());
     }
     result
 }
@@ -244,14 +249,14 @@ async fn run(args: &Args) -> Result<bool, String> {
 async fn probe(
     args: &Args,
     tokens: &[String],
-    data: Arc<dyn ObjectStoreBackend>,
-    scratch: Arc<dyn ObjectStoreBackend>,
-    tenant: TenantHash,
-    now_ns: i64,
+    (data, scratch, tenant, now_ns): Stores,
     prefix: &str,
+    written: &mut Vec<String>,
 ) -> Result<bool, String> {
     let manifest: ProbeManifest = if args.read_only {
-        probe_manifest(scratch.as_ref(), prefix).await?
+        let manifest = probe_manifest(scratch.as_ref(), prefix).await?;
+        *written = probe_manifest_keys(&manifest, prefix)?;
+        manifest
     } else {
         let built =
             probe_build(data, tenant, now_ns, args.shard_count, args.ci_sketch_width).await?;
@@ -261,18 +266,18 @@ async fn probe(
             &tenant.to_hex(),
             &built,
             &args.terms,
+            written,
         )
         .await?
     };
     let ci_bytes: u64 = manifest.outputs.iter().map(|o| o.size).sum();
-    let mut figures: Vec<(String, f64)> = vec![
-        ("probe_outputs".into(), manifest.outputs.len() as f64),
-        ("probe_ci_bytes".into(), ci_bytes as f64),
+    let mut figures: Vec<(String, Option<f64>)> = vec![
+        ("probe_outputs".into(), Some(manifest.outputs.len() as f64)),
+        ("probe_ci_bytes".into(), Some(ci_bytes as f64)),
     ];
     let start = std::time::Instant::now();
     let now_s = move || start.elapsed().as_secs_f64();
     let mut terms = Vec::new();
-    let mut decisions = Vec::new();
     for (term, token) in args.terms.iter().zip(tokens) {
         let mut reads = Vec::with_capacity(args.repeat);
         for i in 0..args.repeat {
@@ -283,62 +288,41 @@ async fn probe(
             );
             reads.push(r);
         }
-        let first = &reads[0];
-        if reads
-            .iter()
-            .any(|r| (r.cost, r.outputs_hit, r.rows) != (first.cost, first.outputs_hit, first.rows))
-        {
-            return Err(format!(
-                "reads of {token:?} moved different requests or rows"
-            ));
-        }
-        let walls: Vec<f64> = reads.iter().map(|r| r.wall_s).collect();
-        let median = ravel_bench::t13::median(&walls).ok_or("no read")?;
-        for (name, v) in [
-            ("probe_gets", first.cost.gets as f64),
-            ("probe_bytes", first.cost.bytes as f64),
-            ("probe_outputs_hit", first.outputs_hit as f64),
-            ("probe_rows", first.rows as f64),
-            ("probe_first_wall_s", first.wall_s),
-            ("probe_wall_s_median", median),
-        ] {
-            figures.push((format!("{name}.{token}"), v));
-        }
-        let d = count_index::decide_band(
-            median,
-            count_index::CI_GO_COLD_READ_S,
-            count_index::CI_STOP_COLD_READ_S,
-        );
-        decisions.push(format!(
-            "probe_decide cold_read.{token} {} probe_wall_s_median={median:.6} (GO <= {}, STOP > {}; \
-             cold only when the page cache was dropped before this run)",
-            serde_json::to_value(d)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default(),
-            count_index::CI_GO_COLD_READ_S,
-            count_index::CI_STOP_COLD_READ_S,
-        ));
         terms.push(TermReport {
             term,
             token: token.clone(),
             reads,
         });
     }
+    let by_token: Vec<(String, Vec<ProbeRead>)> = terms
+        .iter()
+        .map(|t| (t.token.clone(), t.reads.clone()))
+        .collect();
+    let summary = probe_summary(&by_token)?;
+    figures.extend(summary.figures);
     for (name, v) in &figures {
-        if v.fract() == 0.0 && v.abs() < 1e15 {
-            println!("figure {name} {}", *v as i64);
-        } else {
-            println!("figure {name} {v:.6}");
+        match v {
+            Some(v) if v.fract() == 0.0 && v.abs() < 1e15 => {
+                println!("figure {name} {}", *v as i64)
+            }
+            Some(v) => println!("figure {name} {v:.6}"),
+            None => println!("figure {name} none"),
         }
     }
-    println!(
-        "ci_band cold_read_s GO <= {} STOP > {}",
-        count_index::CI_GO_COLD_READ_S,
-        count_index::CI_STOP_COLD_READ_S
-    );
-    for d in &decisions {
+    for line in count_index::band_lines() {
+        if let Some(probe_band) = line.strip_suffix(" (count_index_probe)") {
+            println!("{probe_band}");
+        }
+    }
+    for d in &summary.decisions {
         println!("{d}");
+    }
+    if !summary.within_limits {
+        println!(
+            "over_limits: a term's read passes figure 9's {} GETs or {} bytes",
+            count_index::CI_Q01_MAX_GETS,
+            count_index::CI_Q01_MAX_BYTES
+        );
     }
     let report = Report {
         prefix,
@@ -348,8 +332,10 @@ async fn probe(
         ci_bytes,
         terms,
         figures,
+        decisions: summary.decisions,
+        within_limits: summary.within_limits,
     };
     let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
     std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
-    Ok(true)
+    Ok(report.within_limits)
 }
