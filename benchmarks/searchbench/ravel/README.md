@@ -92,6 +92,7 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   running it exits 0.
 - `check` exits 0 when `SELECT 1` on `/api/v1/sql` answers HTTP 200 with
   `"status": "success"`.
+- `load` refuses, before it restarts the server or runs any `ravel-cli` command, a tenant that already holds objects (`data-size` not 0, or not measurable), as `install` does: a second copy of every part would be counted twice, and the count check would report it only after the whole load.
 - `load` runs these steps in order, each one to completion:
   1. Sum the row counts that the footers of `$SEARCHBENCH_DATA_DIR/part_*.parquet`
      declare (`parquet_rows.py`, standard library only).
