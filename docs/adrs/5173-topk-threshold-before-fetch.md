@@ -931,4 +931,184 @@ check leaves out a LIMIT with no ORDER BY". Pointer phrase:
 
 ## Task decomposition
 
+Four waves. No wave holds two tasks in one crate, and no file is named by
+two tasks; each task adds its own `changelog.d` fragment. Risk is high
+where a defect can change an answer.
+
+| ID | Wave | Title | Crates | Risk | Deps |
+|---|---|---|---|---|---|
+| T1 | 1 | The block-exact read, and a plan read that stays in the tail between the two bounds | ravel-query | medium | none |
+| T2 | 2 | The threshold queue: plan every object, order by block, read the bound at the take | ravel-sql | high | T1 |
+| T3 | 3 | The route is reachable through the HTTP SQL endpoint under `--cache-admit tail` | ravel-server | low | T2 |
+| T4 | 3 | The kit reads the new counters: leak check, shape rule, bands | benchmarks/searchbench | low | T2 |
+| T5 | 4 | Re-measure Q68 to Q75 on the box | operator | low | T1 to T4 |
+
+### T1: the block-exact read (ravel-query)
+
+Predicted files: `crates/ravel-query/src/log_fetcher.rs`,
+`crates/ravel-query/src/phase_accounting.rs`,
+`docs/adrs/0904-request-cost-latency-knob.md`,
+`docs/adrs/0996-request-cost-aware-fetching.md`, one `changelog.d`
+fragment.
+
+Adds a read mode to the subset open that takes a block list and applies
+decision 1's three rules, a plan-read entry whose whole-object bound is
+`block_range_threshold()`, and the scan-phase bridged split of
+decision 6. No caller in a shipping path until T2; nothing off the new
+entry points changes.
+
+Acceptance tests, in `log_fetcher.rs`'s test module over a recording
+store, under `cost-based` with the request cost at 6,300,000:
+
+- `a_block_exact_read_issues_only_its_blocks_page_ranges`. An object
+  under the 18,900,000-byte break-even with three row groups; the read
+  names one block in the middle of the second group. It asserts the exact
+  list of GET ranges against the block's page extents read off PAGE_DIR
+  and merged at 64 KiB, that the bytes fetched are their sum, and that
+  the decoded block equals the same block decoded from a whole-object
+  read, compared by bit pattern. It must fail against (i) a read that
+  keeps the size crossover, which issues one whole-object GET, and (ii) a
+  read that coalesces at `effective_coalesce_gap()`, which issues one
+  range from the `ts` page to the `body` page.
+- `a_block_exact_coverage_ratio_counts_wanted_pages_only`. A block whose
+  pages cover under 0.75 of their span. It must fail against a ratio
+  taken over bridged runs, which reads the span as one range.
+- `a_threshold_plan_read_between_the_bounds_stays_in_the_tail`. An object
+  between 512 KiB and the break-even. It asserts the plan read's ranges
+  share no byte with BLOCKS beyond the suffix probe, and the plan entry's
+  `wholeObjectWireBytes` is 0. It must fail against (i) a plan read still
+  gated on `plan_whole_object_bound()` and (ii) one that reads the object
+  whole and reports it as a tail read.
+
+### T2: the threshold queue (ravel-sql)
+
+Predicted files: `crates/ravel-sql/src/logs_scan/plan.rs`, `scan.rs`,
+`mod.rs` and `threshold.rs`; `crates/ravel-sql/src/stats_json.rs` and
+`executor.rs`; new `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`
+with its proptest seed file; re-pinned figures in
+`crates/ravel-sql/tests/logs_topk_global_block_order.rs`,
+`topk_threshold_skip_order.rs`, `logs_topk_threshold_skip.rs`,
+`logs_has_word_plan_bytes.rs` and `logs_selective_scan_amplification.rs`;
+`docs/query-engine.md`; `docs/adrs/2677-clickbench-floor-fetch-and-pruning.md`,
+`docs/adrs/0102-intra-segment-scan-partitioning-and-spill-policy.md` and
+`docs/adrs/2414-read-path-narrow-projections-and-stock-memory-for-the-reference-suite.md`;
+one `changelog.d` fragment.
+
+Decisions 2, 3 and 6 and the widening rule of decision 1. A test whose
+pinned unit order or count moves is re-pinned in this task with the
+reason in the commit message; none is deleted.
+
+Acceptance tests, in `logs_topk_threshold_fetch.rs`. The fixture extends
+the one in `logs_topk_threshold_skip.rs`: several streams per segment so
+block bounds are not monotone inside a segment, a late segment, blocks
+that tie on `ts`, and objects on both sides of the plan bound. The store
+records every GET's key and byte range per phase.
+
+- `blocks_the_threshold_excludes_are_never_fetched`, descending and
+  ascending. Hand-driven as `topk_threshold_skip_order.rs` drives its
+  scan: one partition, the test publishes the bound through the sort's
+  own dynamic filter at a fixed point. It asserts the exact list of
+  scan-phase ranges issued after the publish (the pages of the blocks the
+  bound does not exclude, in queue order), `blocksSkippedBeforeFetch`
+  equal to the excluded blocks' count, and `blocksSkippedByThreshold`
+  equal to 0. It must fail against (i) a take that tests the segment's
+  span or the row group's key and fetches the group, (ii) a queue ordered
+  by row group or segment that stops at the first excluded head, which
+  leaves a newer block of an interleaved stream unread and returns other
+  rows than the oracle, and (iii) a non-strict comparison, which drops
+  the tying block and fails the two-key variant.
+- `threshold_fetch_returns_the_oracle_rows`. End to end through
+  `ravel_sql::build_session`, pushdown on against pushdown off, at 1, 2
+  and 8 partitions: ties with a second sort key, a late row, a window
+  that cuts a segment, fewer than `k` matches, `k` larger than a block, a
+  pending erasure, `ASC NULLS FIRST` (which must not take the route). It
+  must fail against (i) a queue that hands one block to two takes and
+  (ii) a route that drops the reader's window test for a block it
+  fetched alone.
+- `a_threshold_that_never_forms_widens_to_row_groups`. Fewer than `k`
+  matches at 2 partitions. It asserts `thresholdBlockUnits` equal to 8,
+  every later unit a group unit, each block decoded once, and the rows of
+  the oracle. It must fail against (i) a scan that never widens and (ii)
+  a widened unit that takes a block an earlier unit already took.
+- `every_surviving_block_is_taken_once_or_excluded_once`, a proptest in
+  `plan.rs` over random block bounds (inverted ones included), partition
+  counts and non-loosening bound sequences. It must fail against a stop
+  that counts the head but not the entries behind it.
+
+What these add over the two existing tests the issue names:
+
+- `crates/ravel-sql/tests/logs_topk_threshold_skip.rs` compares an oracle
+  run with a skipping run and records, per key, the first GET and the
+  GET count (its `Run` struct, lines 364-376). It records no byte range,
+  so it passes today, when every skipped block's bytes were fetched. The
+  new tests pin the ranges.
+- `q73_shape_plans_from_the_tail_sections`
+  (crates/ravel-sql/tests/logs_has_word_plan_bytes.rs:2340-2390) pins the
+  plan's tail bytes and the rows, and says at lines 2387-2389 that it
+  leaves block counts unpinned because they depend on interleaving. The
+  hand-driven test removes the interleaving and pins them; the plan-read
+  test of T1 pins the objects between the bounds, which that test's
+  fixture does not hold.
+
+### T3: reachability through the server (ravel-server)
+
+Predicted files: new
+`services/ravel-server/tests/sql_topk_threshold_fetch.rs` (feature
+`sql`); `services/ravel-server/src/query.rs` only if a counter does not
+reach the response.
+
+Acceptance test `a_ts_topk_over_http_fetches_blocks_not_objects`: a
+server whose cache is built by the shipping `build_cache` with
+`--cache-admit tail`, as
+`services/ravel-server/tests/cache_admit_tail.rs:524` does, answering a
+Q69-shaped and a Q74-shaped statement on the HTTP SQL endpoint. It
+asserts, from the response's `stats`: `thresholdBlockUnits` above 0 and
+`thresholdGroupUnits` 0; scan-phase wire bytes equal to the pinned sum of
+the fetched blocks' pages; the rows of the same server started with no
+cache; and on a second run, plan tail bytes served from the cache while
+every block byte comes from the store and the cache holds no BLOCKS
+range. It must fail against (i) a route gated on a cache that admits
+data extents, which a tail-scope server never takes, and (ii) a
+block-exact read admitted to the tail-scope cache.
+
+This is the end-to-end test through a real entry point. It adds the
+cache scope and the HTTP stats over T2's tests, which build a session
+directly.
+
+### T4: the kit (benchmarks/searchbench)
+
+Predicted files: `benchmarks/searchbench/kit/judge`,
+`benchmarks/searchbench/kit/lib/sbkit.py`,
+`benchmarks/searchbench/kit/prereg.toml`,
+`benchmarks/searchbench/kit/kit.test.sh`,
+`benchmarks/searchbench/ravel/query`,
+`docs/adrs/4991-searchbench-on-s3.md`,
+`docs/adrs/5087-cache-tail-sections-between-tries.md`.
+
+The adapter's stats line gains `thresholdBlockUnits`,
+`thresholdGroupUnits`, `blocksSkippedBeforeFetch`,
+`blocksSkippedByThreshold`, `blocksScanned` and the scan entry's
+`bridgedWireBytes`. `judge` keys the leak-check exemption on the first
+two, applies decision 6's rule with `c` declared per statement in
+`prereg.toml`, and carries the band table above for `otel_logs_1b`.
+
+Acceptance: `kit.test.sh` cases. (a) A hot try at half its cold try's
+data bytes is a LEAK without threshold units and is counted in
+`leak_unchecked` with them; it must fail against an exemption keyed on
+the statement's text. (b) A threshold-route line missing
+`thresholdBlockUnits`, or with no declared `c`, fails the rule; it must
+fail against a reader that takes a missing key as 0. (c) A line whose
+`bridgedWireBytes` exceeds its budget fails, and one with
+`thresholdGroupUnits` above 0 is listed and not judged by the rule.
+
+### T5: the re-measure (operator)
+
+Runs the kit's 1B round with the binary carrying T1 to T4. Before the
+first statement it posts this ADR's band table to issue #5173, replaces
+the Q68, Q72 and Q73 rows from the baseline's per-phase lines, and stamps
+the preconditions listed under the table. It then runs the measurements
+of the open questions below, one variable at a time. Acceptance: every
+band judged, every figure present exactly once, and each open question
+answered on the issue with its output quoted.
+
 ## Open questions
