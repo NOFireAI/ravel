@@ -1065,6 +1065,35 @@ fn k_inside_a_tie(descending: bool) -> usize {
         .expect("the fixture has ties near the top")
 }
 
+/// Whether a planned object has a surviving row group whose greatest stored
+/// maximum is at or above `cut`, the `ts` of a descending answer's last row,
+/// while the greatest maximum of the blocks found at its blocks' positions in
+/// the survivor list is strictly below it. A pair read by position then
+/// excludes, under a floor at `cut`, a unit that holds a row of the answer.
+fn position_would_mislead(fixture: &Fixture, statement: &Statement, cut: i64) -> bool {
+    fixture
+        .objects
+        .iter()
+        .filter(|o| o.class == Class::Large)
+        .any(|object| {
+            let kept = statement.survivors(object);
+            object.groups.iter().any(|group| {
+                let max_of = |blocks: &mut dyn Iterator<Item = usize>| {
+                    blocks.map(|b| object.blocks[b].max).max()
+                };
+                let own = max_of(&mut kept.iter().copied().filter(|b| group.blocks.contains(b)));
+                let by_position = max_of(
+                    &mut kept
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| group.blocks.contains(b))
+                        .map(|(position, _)| position),
+                );
+                matches!((own, by_position), (Some(own), Some(by)) if by < cut && cut <= own)
+            })
+        })
+}
+
 /// End to end through `ravel_sql::build_session`, at 1, 2 and 8 partitions.
 /// The HTTP entry point is ADR-5173's T4.
 ///
@@ -1178,11 +1207,11 @@ async fn threshold_fetch_returns_the_oracle_rows() {
             predicate: "uid = 2".to_string(),
             blocks: Blocks::Key(2),
             total_order: true,
-            ..Statement::new(
-                "KEY_IDX on the last stream, descending",
-                "ts DESC, body",
-                10,
-            )
+            // At 8 the answer's last row sits in a row group of a planned
+            // object that is taken after the bound appears, above the
+            // bounds of the blocks at its blocks' positions among the
+            // survivors (asserted below).
+            ..Statement::new("KEY_IDX on the last stream, descending", "ts DESC, body", 8)
         },
         Statement {
             total_order: true,
@@ -1233,6 +1262,14 @@ async fn threshold_fetch_returns_the_oracle_rows() {
                                 || kept[0] != 0 && kept.len() < object.blocks.len(),
                             "{}: {kept:?}",
                             object.key
+                        );
+                    }
+                    if statement.name == "KEY_IDX on the last stream, descending" {
+                        let cut = run.rows.last().expect("k rows").0;
+                        assert!(
+                            position_would_mislead(&run.fixture, statement, cut),
+                            "a row group holds a row of the answer while the blocks at its \
+                             blocks' positions among the survivors lie below the cut {cut}"
                         );
                     }
                 }
