@@ -1002,6 +1002,36 @@ else
   fail "cgroup" "exit $code; $(cat "$TMP/cgroup.log")"
 fi
 
+# Catches: a refused ./start (a running server in another mode, refused extra
+# flags) that the rows step ignores: it then waits 120 s for ./check with no
+# message, or counts rows through a server it did not start.
+CRSB="$TMP/sb-count-rows"
+mkdir -p "$CRSB/searchbench/ravel" "$CRSB/state"
+cat >"$CRSB/searchbench/ravel/start" <<'STUB'
+#!/usr/bin/env bash
+echo "ravel adapter: refused by the stub start" >&2
+exit 3
+STUB
+for v in check query stop; do
+  printf '#!/usr/bin/env bash\necho %s >>"%s"\nexit 0\n' "$v" "$CRSB/calls" >"$CRSB/searchbench/ravel/$v"
+done
+chmod +x "$CRSB"/searchbench/ravel/*
+code=0
+cr_t0="$(date +%s)"
+(
+  export KIT_ROOT="$BOX" KIT_SB_ROOT="$CRSB" KIT_RUN_SH_LIB=1
+  # shellcheck source=/dev/null
+  . "$BOX/kit/kit/box/run.sh"
+  load_config && mkdir -p "$OUT" && count_rows
+) >"$TMP/count-rows.log" 2>&1 || code=$?
+cr_wall=$(($(date +%s) - cr_t0))
+if [ "$code" = 3 ] && grep -q 'refused by the stub start' "$TMP/count-rows.log" \
+  && [ "$cr_wall" -lt 20 ] && [ ! -e "$CRSB/calls" ] && [ ! -e "$BOX/kit/out/rows.txt" ]; then
+  pass "the rows step stops with start's message and exit code when start refuses, and does not wait"
+else
+  fail "count_rows refused start" "exit $code after ${cr_wall}s; calls: $(cat "$CRSB/calls" 2>&1); $(tail -n 5 "$TMP/count-rows.log")"
+fi
+
 # Catches: the server's bearer token uploaded with the run's evidence.
 code=0
 (
@@ -1392,14 +1422,23 @@ done
 # file does not match itself.
 jq_kw='and|or|not|if|then|elif|else|end|as|def|reduce|foreach|try|catch|label|import|include|__loc__'
 jq_flags='--arg|--argjson|--slurpfile|--rawfile'
-jq_as='as'
+nm='[^[:alnum:]_]'
+# One alternative per form: a keyword after a flag (bare or quoted), after "as"
+# and a dollar sign, as a destructuring binding after "as" and a bracket or
+# brace (the first bracket group on the line only), after "label", and as a
+# parameter of "def". A name that sits on the line after its flag is not
+# matched: the guard reads one line at a time, so it cannot see that form.
+jq_pat="(${jq_flags})[[:space:]]+[\"']?(${jq_kw})[\"']?([[:space:]]|\$)"
+jq_pat="${jq_pat}|(^|${nm})as[[:space:]]+[\$](${jq_kw})(${nm}|\$)"
+jq_pat="${jq_pat}|(^|${nm})as[[:space:]]*[[{][^]}|]*[\$](${jq_kw})(${nm}|\$)"
+jq_pat="${jq_pat}|(^|${nm})label[[:space:]]+[\$](${jq_kw})(${nm}|\$)"
+jq_pat="${jq_pat}|(^|${nm})def[[:space:]]+[[:alnum:]_]+[[:space:]]*\\([^)]*[\$](${jq_kw})(${nm}|\$)"
 # jq_kw_hits PATH...: the lines under PATH (recursively) that name a jq
-# variable after a keyword: a keyword straight after one of the four flags, or
-# after "as" and a dollar sign. A keyword that only begins a longer name does
-# not match. Exit status above 1 from grep is returned as is.
+# variable after a keyword in one of those forms. A keyword that only begins a
+# longer name does not match. Exit status above 1 from grep is returned as is.
 jq_kw_hits() {
   local rc=0 out
-  out="$(grep -rnE -- "(${jq_flags})[[:space:]]+(${jq_kw})([[:space:]]|\$)|(^|[^[:alnum:]_])${jq_as}[[:space:]]+[\$](${jq_kw})([^[:alnum:]_]|\$)" "$@")" || rc=$?
+  out="$(grep -rnE -- "$jq_pat" "$@")" || rc=$?
   [ "$rc" -le 1 ] || return "$rc"
   [ -z "$out" ] || printf '%s\n' "$out"
 }
@@ -1428,6 +1467,15 @@ done
 printf '. as $%s | .\n' "try" >"$kwd/as.txt"
 printf 'jq -n %s endpoint "$x" .\n' "--arg" >"$kwd/endpoint.txt"
 printf '. as $%s | .\n' "tryit" >"$kwd/asname.txt"
+printf '. as [$a, $%s] | .\n' "end" >"$kwd/destr-array.txt"
+printf '. as {a: $%s} | .\n' "end" >"$kwd/destr-object.txt"
+printf 'jq -n --arg "%s" "$x" .\n' "end" >"$kwd/quoted.txt"
+printf "jq -n --argjson '%s' 1 .\n" "if" >"$kwd/quoted-single.txt"
+printf 'label $%s | .\n' "end" >"$kwd/label.txt"
+printf 'def f($%s): .;\n' "end" >"$kwd/def.txt"
+printf 'def f(a; $%s): .;\n' "or" >"$kwd/def2.txt"
+printf '. as [$a, $%s] | .\n' "endpoint" >"$kwd/destr-prefix.txt"
+printf 'jq -n --arg "%s" "$x" .\n' "endpoint" >"$kwd/quoted-prefix.txt"
 if [ "$(jq_kw_hits "$kwd/flag--arg.txt" | wc -l | tr -d ' ')" = 1 ] \
   && [ "$(jq_kw_hits "$kwd/flag--argjson.txt" | wc -l | tr -d ' ')" = 1 ] \
   && [ "$(jq_kw_hits "$kwd/flag--slurpfile.txt" | wc -l | tr -d ' ')" = 1 ] \
@@ -1437,10 +1485,19 @@ if [ "$(jq_kw_hits "$kwd/flag--arg.txt" | wc -l | tr -d ' ')" = 1 ] \
 else
   fail "jq keyword guard: fires" "a fixture gave no hit or more than one"
 fi
-if [ -z "$(jq_kw_hits "$kwd/endpoint.txt" "$kwd/asname.txt")" ]; then
+kw_forms_ok=1
+for f in destr-array destr-object quoted quoted-single label def def2; do
+  [ "$(jq_kw_hits "$kwd/$f.txt" | wc -l | tr -d ' ')" = 1 ] || { kw_forms_ok=0; echo "no single hit for $f" >&2; }
+done
+if [ "$kw_forms_ok" = 1 ]; then
+  pass "jq keyword guard: destructuring, quoted name, label and def parameter are one hit each"
+else
+  fail "jq keyword guard: forms" "a destructuring, quoted, label or def fixture gave no hit or more than one"
+fi
+if [ -z "$(jq_kw_hits "$kwd/endpoint.txt" "$kwd/asname.txt" "$kwd/destr-prefix.txt" "$kwd/quoted-prefix.txt")" ]; then
   pass "jq keyword guard: a name that only starts with a keyword gives no hit"
 else
-  fail "jq keyword guard: prefix" "endpoint or tryit matched"
+  fail "jq keyword guard: prefix" "endpoint, tryit or a prefixed name matched"
 fi
 
 # --- shell syntax ------------------------------------------------------------

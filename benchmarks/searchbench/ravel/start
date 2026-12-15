@@ -5,8 +5,15 @@
 #
 # Every server runs in --mode query: it serves queries and runs no maintenance
 # loop and no scheduled fold; any other mode can write to the tenant. The flag is
-# added unless RAVEL_SB_SERVER_EXTRA_FLAGS already carries --mode query; any
-# other --mode and --disable-maintenance are refused before anything is written.
+# added unless RAVEL_SB_SERVER_EXTRA_FLAGS already carries --mode query. Before
+# anything is written, start refuses: any other --mode, --disable-maintenance,
+# --audit-mode (the audit writer puts audit objects and commit records under the
+# tenant), --alert-rules-file (the alert evaluator writes), a value of
+# RAVEL_AUDIT_MODE other than off, and a newline in RAVEL_SB_SERVER_EXTRA_FLAGS
+# (only its first line would be checked and passed, yet all of it is stamped).
+# A server started this way runs no maintenance loop, no scheduled fold, no
+# audit writer and no alert evaluator. The admin fold route (POST
+# /api/v1/admin/fold) stays mounted in query mode; the adapter never calls it.
 #
 # Every start writes server-<n>.log (the server's own startup and run log) and
 # settings-<n>.txt (that log's "resolved" lines, ANSI colour removed: each
@@ -41,6 +48,13 @@ if [ -n "$running" ]; then
   sb_die "the running server pid $running was not started in query mode (no mode=query or --mode query in its start record for n=${cur:-unknown}); run ./stop first"
 fi
 
+case "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" in
+  *$'\n'*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS holds a newline: only its first line would be checked and passed, so the flags checked, passed and stamped would differ" ;;
+esac
+if [ -n "${RAVEL_AUDIT_MODE+set}" ] && [ "${RAVEL_AUDIT_MODE}" != off ] && [ -n "${RAVEL_AUDIT_MODE}" ]; then
+  sb_die "RAVEL_AUDIT_MODE is '$RAVEL_AUDIT_MODE': the server reads it as --audit-mode, and an audit writes audit objects and commit records under the tenant; unset it or set it to off"
+fi
+
 extra=()
 if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
   read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
@@ -63,6 +77,8 @@ for w in ${extra[@]+"${extra[@]}"}; do
       ;;
     --mode=query) have_mode=$((have_mode + 1)) ;;
     --mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter starts servers only in --mode query because any other mode can write to the tenant" ;;
+    --audit-mode | --audit-mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': a server with the audit on writes audit objects and commit records under the tenant" ;;
+    --alert-rules-file | --alert-rules-file=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the alert evaluator writes to the tenant" ;;
     --disable-maintenance | --disable-maintenance=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter starts servers only in --mode query because any other mode can write to the tenant" ;;
   esac
 done

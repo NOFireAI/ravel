@@ -311,7 +311,12 @@ count_rows() {
     export RAVEL_SB_SHARDS="$SHARDS" RAVEL_SB_HTTP_PORT="$HTTP_PORT" RAVEL_SB_STATE_DIR="$STATE_DIR"
     export RAVEL_SB_SCRATCH_DIR="$SB_ROOT/scratch"
     [ -z "$EXTRA_FLAGS" ] || export RAVEL_SB_SERVER_EXTRA_FLAGS="$EXTRA_FLAGS"
-    ./start >/dev/null 2>&1 || true
+    local start_rc=0
+    ./start >/dev/null || start_rc=$?
+    if [ "$start_rc" -ne 0 ]; then
+      say "./start exited $start_rc; not waiting for the server"
+      exit "$start_rc"
+    fi
     local i ok=0
     for i in $(seq 1 120); do
       if ./check >/dev/null 2>&1; then ok=1; break; fi
