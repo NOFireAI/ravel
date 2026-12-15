@@ -429,16 +429,17 @@ fn check_fold_bands(
     Ok(())
 }
 
-/// The flags only the resolve scenario reads.
+/// The flags only the resolve scenario reads: refused with `--scenario gate`,
+/// the one scenario that does not run it (`all` runs it).
 fn refuse_resolve_only_flags(args: &Args) -> Result<(), String> {
-    if matches!(args.scenario, Scenario::Resolve) {
+    if !matches!(args.scenario, Scenario::Gate) {
         return Ok(());
     }
     if args.assert_bands {
-        return Err("--assert-bands is read only by --scenario resolve".to_string());
+        return Err("--assert-bands is ignored by --scenario gate".to_string());
     }
     if args.record_get_delay_ms != 0 {
-        return Err("--record-get-delay-ms is read only by --scenario resolve".to_string());
+        return Err("--record-get-delay-ms is ignored by --scenario gate".to_string());
     }
     Ok(())
 }
@@ -974,7 +975,10 @@ mod tests {
                 .expect_err("refused")
                 .contains("--record-get-delay-ms")
         );
-        assert!(refuse_resolve_only_flags(&parse(&["--assert-bands"])).is_err());
+        // The default scenario, all, runs the resolve scenario too.
+        assert!(refuse_resolve_only_flags(&parse(&["--assert-bands"])).is_ok());
+        let all_delay = ["--scenario", "all", "--record-get-delay-ms", "5"];
+        assert!(refuse_resolve_only_flags(&parse(&all_delay)).is_ok());
         assert!(refuse_resolve_only_flags(&parse(&["--scenario", "gate"])).is_ok());
         let ok = [
             "--scenario",
