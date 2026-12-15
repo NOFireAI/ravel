@@ -2414,12 +2414,31 @@ mod unit_queue_tests {
     /// 5), against taking an inverted block's `min` at face value (`[1, 7]`
     /// would key 5), and against leaving bound-less blocks out of the minimum
     /// (`[9, 100]` would key 9).
+    ///
+    /// The planned segment's pairs come from the plan's own read of level 0
+    /// ([`PlannedBlocks::restricted`]), by each block's number in the object:
+    /// the survivors 1, 2, 3, 4, 9 and 100 sit at positions 0 to 5 of the
+    /// survivor list, so a read by position gives `(0, 2)`, `(3, 3)`,
+    /// `(4, 4)` and `(5, 5)`, and fails the pairs and the published units'
+    /// pairs below.
     #[test]
     fn group_keys_are_the_least_block_minimum_and_boundless_blocks_lead() {
         let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        let dirs = dirs();
+        let stored: Vec<(i64, i64)> = dirs
+            .skip_index()
+            .l0
+            .iter()
+            .map(|e| (e.min_ts, e.max_ts))
+            .collect();
+        assert_eq!(
+            stored,
+            (0..BLOCKS as i64).map(|ts| (ts, ts)).collect::<Vec<_>>(),
+            "block b of the fixture object holds the one row at ts b"
+        );
         let planned = PlannedBlocks::new(
             vec![1, 2, 3, 4, 9, 100],
-            dirs(),
+            dirs,
             budget.reserve(0).expect("reserve"),
         );
         assert_eq!(
@@ -2427,6 +2446,44 @@ mod unit_queue_tests {
             vec![vec![1, 2, 3], vec![4], vec![9], vec![100]]
         );
         assert_eq!(planned.group_min_ts, vec![1, 4, 9, i64::MIN]);
+        let pairs = vec![Some((1, 3)), Some((4, 4)), Some((9, 9)), None];
+        assert_eq!(
+            planned.group_pairs, pairs,
+            "each group's pair is read at its blocks' numbers in the object"
+        );
+
+        // The pair each published unit carries to the take, under a
+        // descending TopK, which publishes every row group alone.
+        let refs = vec![seg_ref("a")];
+        let counts = PlanCounts::assemble(
+            vec![Some(PlannedUnit {
+                planned: Some(planned),
+                stats: ScanStats::default(),
+                footer: None,
+            })],
+            vec![false],
+            0,
+            KeyIndexPruning::default(),
+            &refs,
+            true,
+            Some(TopKDirection::Descending),
+        );
+        let mut published: Vec<_> = counts
+            .publish(&refs, &[0], true, 1)
+            .iter()
+            .map(|owned| (owned.indices.clone(), owned.pair))
+            .collect();
+        published.sort();
+        assert_eq!(
+            published,
+            vec![
+                (vec![1, 2, 3], Some((1, 3))),
+                (vec![4], Some((4, 4))),
+                (vec![9], Some((9, 9))),
+                (vec![100], None),
+            ],
+            "a unit's pair is its own blocks' bounds"
+        );
 
         let bounds = |block: usize| match block {
             1 => Some((5, 6)),
