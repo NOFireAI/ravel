@@ -6,17 +6,20 @@
 //! carries the same stamp and figures. The CPU figures are timings, so the
 //! test asserts only that each is printed once, finite or marked noisy, and
 //! that the decision does not hang on them: the fixture's share is past the
-//! stop bound.
+//! stop bound. The count index figures, bands and decision lines (issue
+//! #5165) are on the same stdout and in the same report.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::process::Command;
 
+use ravel_bench::token_census::count_index::{CI_TERM_FIGURES, term_figure_names};
 use ravel_bench::token_census::{self, FIGURES};
 
-const CPU_PER_ROW: [&str; 3] = [
+const CPU_PER_ROW: [&str; 4] = [
     "build_cpu_us_per_row_incl_tokenize",
     "build_cpu_us_per_row",
     "row_set_cpu_us_per_row",
+    "ci_bounded_cpu_us_per_row",
 ];
 
 #[test]
@@ -78,10 +81,85 @@ fn fixture_run_prints_every_figure_once_and_decides() {
             _ => panic!("{line}"),
         }
     }
+    // The one single-token --term adds its count index figures, once each.
+    let term_names = term_figure_names(&["error".to_string()]);
+    for name in &term_names {
+        let prefix = format!("figure {name} ");
+        let hits = lines.iter().filter(|l| l.starts_with(&prefix)).count();
+        assert_eq!(hits, 1, "{name}: {stdout}");
+    }
     assert_eq!(
         lines.iter().filter(|l| l.starts_with("figure ")).count(),
-        FIGURES.len()
+        FIGURES.len() + CI_TERM_FIGURES.len()
     );
+    assert!(
+        stamp.contains(" ci_sketch_width=1048576 ci_hwm_reset="),
+        "{stamp}"
+    );
+    let hwm: f64 = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("figure ci_bounded_process_hwm_bytes "))
+        .unwrap_or_else(|| panic!("{stdout}"))
+        .parse()
+        .unwrap();
+    assert!(hwm > 0.0, "{stdout}");
+    for want in [
+        // The count index of each output, summed: `CI(16, 4096)` holds every
+        // term of the three outputs (each in more than 1/16 of 1 or 3
+        // blocks), 6 + 5 + 4. Each output's index is its dictionary, payload
+        // and metadata; the divisor 256 takes one more metadata byte per
+        // output than 16 and 64.
+        "figure ci_bytes.d16 422",
+        "figure ci_share.d16 0.173306",
+        "figure ci_bytes.d64 422",
+        "figure ci_bytes.d256 425",
+        "figure ci_terms_passing_total.d16 15",
+        "figure ci_terms_passing_largest.d16 6",
+        "figure ci_terms_indexed_total.d16 15",
+        "figure ci_cap_left_out_block_share_max.d16 0",
+        // One dictionary per object: four objects, A and B apart.
+        "figure ci_per_object_bytes.cap1024 551",
+        "figure ci_per_object_bytes.cap4096 551",
+        // A 2^20-cell sketch rules out no term here: every candidate passes.
+        "figure ci_bounded_candidates_total 15",
+        // The largest output's bounded peak, in its sketch pass: four rows
+        // of 2^20 4-byte counts (16,777,216), the 2^22-bit mark of cells
+        // touched in a block (524,288) and the list of those cells (32
+        // 4-byte slots).
+        "figure ci_bounded_peak_tracked_bytes 17301632",
+        "figure ci_count_mismatches 0",
+        // Figure 6: `error` is indexed in both outputs holding it.
+        "figure ci_term_rows_indexed.error 4",
+        "figure ci_term_rows_unindexed.error 0",
+        "figure ci_term_rows_sum.error 4",
+        "figure ci_term_rows_total.error 4",
+        "figure ci_term_outputs_indexed.error 2",
+        "figure ci_term_outputs_unequal.error 0",
+        "figure ci_term_fallback_body_bytes.error 0",
+        "figure ci_term_fallback_blocks.error 0",
+        "ci_band ci_share GO <= 0.02 STOP > 0.04",
+        "ci_band ci_bounded_cpu_us_per_row GO <= 2.5 STOP > 4",
+        "ci_band ci_bounded_peak_bytes GO <= 268435456 STOP > 1073741824",
+        "ci_band exactness GO equal STOP any difference",
+        "ci_band cold_read_s GO <= 0.4 STOP > 0.6 (count_index_probe)",
+        "ci_decide size.d16 STOP ci_share.d16=0.173306 (GO <= 0.02, STOP > 0.04)",
+        "ci_decide size.d64 STOP ci_share.d64=0.173306 (GO <= 0.02, STOP > 0.04)",
+        "ci_decide size.d256 STOP ci_share.d256=0.174538 (GO <= 0.02, STOP > 0.04)",
+        "ci_decide peak.tracked GO ci_bounded_peak_tracked_bytes=17301632 \
+         (GO <= 268435456, STOP > 1073741824)",
+        "ci_decide exactness GO ci_count_mismatches=0 figure6=equal \
+         (GO: equal; STOP: any difference)",
+    ] {
+        assert!(lines.contains(&want), "{want}: {stdout}");
+    }
+    for cell in ["cpu", "peak.process_hwm"] {
+        let prefix = format!("ci_decide {cell} ");
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with(&prefix)).count(),
+            1,
+            "{cell}: {stdout}"
+        );
+    }
     for want in [
         "figure live_bytes 2435",
         "figure rows 13",
@@ -296,7 +374,33 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         .iter()
         .map(|f| f["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, FIGURES);
+    assert_eq!(names[..FIGURES.len()], *FIGURES);
+    assert_eq!(names[FIGURES.len()..], term_names);
+    // Each output's bounded build: terms passing, candidates and no
+    // mismatch, by shard then hour.
+    let ci_groups: Vec<(u64, u64, u64, u64, u64)> = report["ci_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            assert!(g["process_hwm_bytes"].as_u64().is_some(), "{g}");
+            (
+                g["output"]["shard"].as_u64().unwrap(),
+                g["output"]["ingest_hour_bucket"].as_u64().unwrap(),
+                g["terms_passing"].as_u64().unwrap(),
+                g["candidates"].as_u64().unwrap(),
+                g["mismatches"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ci_groups,
+        [(0, 0, 6, 6, 0), (0, 1, 5, 5, 0), (1, 1, 4, 4, 0)]
+    );
+    assert_eq!(report["ci_exact"], serde_json::Value::Bool(true));
+    assert_eq!(report["ci_terms"][0]["token"].as_str(), Some("error"));
+    assert_eq!(report["ci_terms"][0]["rows_indexed"].as_u64(), Some(4));
+    assert_eq!(report["ci_decisions"].as_array().unwrap().len(), 7);
     for f in report["figures"].as_array().unwrap() {
         let name = f["name"].as_str().unwrap();
         let noisy = f["noisy"].as_bool().unwrap_or_else(|| panic!("{f}"));
