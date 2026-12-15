@@ -8305,6 +8305,232 @@ mod tests {
         let forced = flush_in_order(records, true, Some(FlushRowOrder::Arrival)).await;
         assert!(clustered.object == forced.object, "the objects differ");
     }
+
+    /// The thread-CPU stages (ADR-0104, thread-CPU stages amendment), read
+    /// from the real flush path with a test CPU clock that only the test's
+    /// hooks advance.
+    #[cfg(feature = "stage-timing")]
+    mod cpu_stages {
+        use std::cell::Cell;
+
+        use super::*;
+
+        const ENCODE_NS: u64 = 1_000_000;
+        const COMMIT_BUILD_NS: u64 = 7;
+
+        thread_local! {
+            /// The fake CPU clock of this thread: what the hooks on this
+            /// thread have advanced it by.
+            static CPU: Cell<u64> = const { Cell::new(0) };
+        }
+
+        fn advance(ns: u64) {
+            CPU.with(|c| c.set(c.get() + ns));
+        }
+
+        /// A harness whose CPU clock is the calling thread's [`CPU`], with
+        /// `pushed_batch_hook` advancing it by [`ENCODE_NS`] inside the
+        /// encode job and the commit-build phase hook advancing it by
+        /// [`COMMIT_BUILD_NS`], and with `gate` attached when given.
+        fn cpu_harness(
+            config: IngestConfig,
+            store: Arc<dyn ObjectStoreBackend>,
+            gate: Option<Arc<ravel_cpu_gate::WriteGate>>,
+        ) -> (Harness, Arc<LogStageTimings>) {
+            let timings = Arc::new(std::sync::OnceLock::<Arc<LogStageTimings>>::new());
+            let seen = Arc::clone(&timings);
+            let h = Harness::spawn_seeded(config, store, move |ctx| {
+                ctx.stage_timings
+                    .set_test_cpu_clock(Arc::new(|| CPU.with(Cell::get)));
+                let _ = seen.set(Arc::clone(&ctx.stage_timings));
+                let _ = ctx
+                    .pushed_batch_hook
+                    .set(Arc::new(|_: &ColumnarLogBatch| advance(ENCODE_NS)));
+                let _ = ctx.phase_hook.set(Arc::new(|phase| {
+                    if phase == FlushPhase::CommitBuild {
+                        advance(COMMIT_BUILD_NS);
+                    }
+                }));
+                if let Some(gate) = gate {
+                    ctx.write_gate.set(gate);
+                }
+            });
+            let timings = Arc::clone(timings.get().expect("configure ran"));
+            (h, timings)
+        }
+
+        fn totals(snap: &crate::stage_timing::LogCpuSnapshot, stage: LogCpuStage) -> (u64, u64) {
+            let t = snap
+                .get(stage)
+                .unwrap_or_else(|| panic!("{} recorded no sample", stage.name()));
+            (t.samples, t.total_ns)
+        }
+
+        /// With no write gate the encode job runs inside the flush task's
+        /// poll. The job's CPU is recorded as `encode_job` and carved out of
+        /// that poll, so `flush_task` holds only the commit build's 7 ns, not
+        /// 1,000,007 ns. `put` and `commit_publish` poll without the clock
+        /// moving and record 0.
+        #[tokio::test]
+        async fn cpu_stages_carve_the_inline_encode_out_of_the_flush_task() {
+            let (h, timings) = cpu_harness(flush_on_first(), Arc::new(MemoryStore::new()), None);
+            strict_write_one(&h).await.expect("strict write commits");
+            h.shutdown().await;
+
+            let snap = timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, ENCODE_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::FlushTask).1,
+                COMMIT_BUILD_NS,
+                "the inline encode is carved out of the flush task's poll"
+            );
+            assert_eq!(totals(&snap, LogCpuStage::CommitBuild), (1, COMMIT_BUILD_NS));
+            let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
+            assert_eq!(put_ns, 0);
+            assert!(
+                (1..=2).contains(&put_samples),
+                "one PUT attempt polls once, or twice if it parks: {put_samples}"
+            );
+            let (publish_samples, publish_ns) = totals(&snap, LogCpuStage::CommitPublish);
+            assert_eq!(publish_ns, 0);
+            assert!(
+                (1..=3).contains(&publish_samples),
+                "one publish attempt and its evidence read: {publish_samples}"
+            );
+            // The harness spawns its actor without the router's wrapper.
+            assert_eq!(snap.get(LogCpuStage::ShardActor), None);
+            assert_eq!(totals(&snap, LogCpuStage::Merge), (1, 0));
+            assert_eq!(totals(&snap, LogCpuStage::Pivot), (1, 0));
+            assert_eq!(totals(&snap, LogCpuStage::RowSort), (1, 0));
+            assert_eq!(totals(&snap, LogCpuStage::ContentHash), (1, 0));
+            assert_eq!(snap.get(LogCpuStage::DeclaredStatFold), None);
+            assert_eq!(snap.get(LogCpuStage::PageTasks), None);
+            for stage in [
+                LogCpuStage::EncSortGroup,
+                LogCpuStage::EncColumnBuild,
+                LogCpuStage::EncPageEncode,
+                LogCpuStage::EncGroupLayout,
+                LogCpuStage::EncSectionZstd,
+                LogCpuStage::EncBloom,
+                LogCpuStage::EncPostings,
+                LogCpuStage::EncSkipKeyIdx,
+                LogCpuStage::EncFraming,
+            ] {
+                assert_eq!(
+                    snap.get(stage).map(|t| t.samples),
+                    Some(1),
+                    "{} records one sample per flush",
+                    stage.name()
+                );
+            }
+        }
+
+        /// With a write gate above its floor the encode job runs on the
+        /// blocking pool, on another thread: `encode_job` records the job
+        /// once, and the flush task's figure is not reduced by it, because
+        /// the carve lands on the thread that ran the job. One permit leaves
+        /// no page task a permit, so `page_tasks` records nothing.
+        #[tokio::test]
+        async fn a_gated_encode_job_is_its_own_sample_and_leaves_the_flush_task_alone() {
+            let gate = Arc::new(ravel_cpu_gate::WriteGate::new(
+                ravel_cpu_gate::CpuGateConfig {
+                    inline_floor_bytes: 0,
+                    ..ravel_cpu_gate::CpuGateConfig::with_permits(1)
+                },
+                Arc::new(ravel_cpu_gate::InstantClock::new()),
+            ));
+            let (h, timings) = cpu_harness(
+                flush_on_first(),
+                Arc::new(MemoryStore::new()),
+                Some(Arc::clone(&gate)),
+            );
+            strict_write_one(&h).await.expect("first flush commits");
+            strict_write_one(&h).await.expect("second flush commits");
+            h.shutdown().await;
+
+            let snap = timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (2, 2 * ENCODE_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::FlushTask).1,
+                2 * COMMIT_BUILD_NS,
+                "an encode on another thread is not carved out of the flush task"
+            );
+            assert_eq!(snap.get(LogCpuStage::PageTasks), None);
+        }
+
+        /// A data PUT that fails until its retries run out still records the
+        /// flush task's and the PUT's polls, and no commit is built or
+        /// published.
+        #[tokio::test]
+        async fn an_exhausted_data_put_records_put_and_no_commit_publish() {
+            let max_attempts = 3;
+            let plan = FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Transient("data down".into()))
+                    .with_key_contains("/l0/"),
+            );
+            let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+            let (h, timings) = cpu_harness(exhaustion_config(max_attempts), fault.clone(), None);
+            let err = strict_write_one(&h)
+                .await
+                .expect_err("a data PUT that always fails abandons the flush");
+            assert!(matches!(err, LogWriteError::Abandoned(_)));
+            h.shutdown().await;
+            assert_eq!(
+                fault.fault_count(Op::Put, FaultKind::Transient),
+                u64::from(max_attempts) + 1
+            );
+
+            let snap = timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, ENCODE_NS));
+            assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
+            let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
+            assert_eq!(put_ns, 0);
+            // Each attempt parks at most at its PUT and its backoff sleep.
+            let attempts = u64::from(max_attempts) + 1;
+            assert!(
+                (1..=2 * attempts).contains(&put_samples),
+                "PUT polls {put_samples} outside 1..={}",
+                2 * attempts
+            );
+            assert_eq!(snap.get(LogCpuStage::CommitBuild), None);
+            assert_eq!(snap.get(LogCpuStage::CommitPublish), None);
+        }
+
+        /// A stream-id collision refuses the object at `finish`: like
+        /// `encode`, no `encode_job` sample and none of its nested stages.
+        #[tokio::test]
+        async fn a_stream_id_collision_records_no_encode_job() {
+            let (h, timings) = cpu_harness(flush_on_first(), Arc::new(MemoryStore::new()), None);
+            let good = norm_record(&[("service.name", "api")], "scope", 1_000, "x");
+            let mut collider = good.clone();
+            collider.stream_attrs = b"deliberately-different-attrs".as_slice().into();
+            let (ack_tx, ack_rx) = oneshot::channel();
+            h.tx.send(LogShardMsg::Write {
+                arrival: false,
+                tenant: TenantId::new("acme"),
+                records: vec![good, collider].into(),
+                ack: Some(ack_tx),
+                charge: None,
+            })
+            .await
+            .expect("send write");
+            let err = ack_rx
+                .await
+                .expect("ack sender not dropped")
+                .expect_err("a stream-id collision fails the flush");
+            assert!(matches!(err, LogWriteError::StreamIdCollision(_)));
+            assert_eq!(h.metrics.snapshot().stream_id_collisions, 1);
+            h.shutdown().await;
+
+            let snap = timings.cpu_snapshot();
+            assert_eq!(
+                snap.stages().collect::<Vec<_>>(),
+                vec![LogCpuStage::FlushTask, LogCpuStage::Merge],
+                "a refused encode records none of its stages"
+            );
+            assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
+        }
+    }
 }
 
 #[cfg(test)]

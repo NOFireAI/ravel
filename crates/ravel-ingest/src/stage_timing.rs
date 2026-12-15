@@ -1097,6 +1097,44 @@ mod tests {
         router.shutdown().await;
     }
 
+    /// A strict logs write through the router, on the real thread CPU clock,
+    /// records exactly the CPU stages a row flush with no write gate and no
+    /// declared typed column reaches: the shard actor the router spawns, the
+    /// flush task, the encode job with its nested parts and writer sections,
+    /// the PUT, and the commit build and publish. No `page_tasks` (the
+    /// encode runs inline) and no `declared_stats_fold`.
+    #[cfg(feature = "stage-timing")]
+    #[tokio::test]
+    async fn logs_pipeline_records_every_wired_cpu_stage() {
+        use super::LogCpuStage;
+
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let router = test_router(Arc::clone(&store));
+        let timings = router.stage_timings();
+        router
+            .write(
+                TenantId::new("acme"),
+                vec![norm_record("api", 1_000, "first")],
+                WriteMode::Strict,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("a strict logs write commits");
+        router.shutdown().await;
+
+        let recorded: Vec<LogCpuStage> = timings.cpu_snapshot().stages().collect();
+        let expected: Vec<LogCpuStage> = LogCpuStage::ALL
+            .into_iter()
+            .filter(|s| !matches!(s, LogCpuStage::PageTasks | LogCpuStage::DeclaredStatFold))
+            .collect();
+        assert_eq!(
+            recorded,
+            expected,
+            "got {:?}",
+            recorded.iter().map(|s| s.name()).collect::<Vec<_>>()
+        );
+    }
+
     /// A clock the test moves by hand: `now()` is a fixed base plus the
     /// nanoseconds the test has added.
     #[cfg(feature = "stage-timing")]
@@ -1169,6 +1207,118 @@ mod tests {
         assert_eq!((fold.samples, fold.total_ns), (2, 750));
         let encode = snap.get(LogStage::Encode).expect("encode");
         assert_eq!((encode.samples, encode.total_ns), (1, 330));
+    }
+
+    /// A poll records the CPU inside it and nothing between polls: an inner
+    /// future that is polled twice and spends 3 ns in each poll, with 100 ns
+    /// spent between the polls, records 2 samples summing to 6 ns. A wrapper
+    /// that read the clock at creation and at completion would record one
+    /// sample of 106 ns.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn poll_cpu_records_one_sample_per_poll_and_nothing_between_polls() {
+        use std::cell::Cell;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        use super::{LogCpuStage, LogStageTimings, PollCpu};
+
+        thread_local! {
+            static CPU: Cell<u64> = const { Cell::new(0) };
+        }
+        let advance = |ns: u64| CPU.with(|c| c.set(c.get() + ns));
+
+        let timings = Arc::new(LogStageTimings::new());
+        timings.set_test_cpu_clock(Arc::new(|| CPU.with(Cell::get)));
+        let mut polls = 0u32;
+        let inner = std::future::poll_fn(move |_cx| {
+            advance(3);
+            polls += 1;
+            if polls == 1 {
+                Poll::Pending
+            } else {
+                Poll::Ready(polls)
+            }
+        });
+        let mut fut = PollCpu::new(Arc::clone(&timings), LogCpuStage::Put, inner);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+        advance(100);
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(2));
+
+        let snap = timings.cpu_snapshot();
+        assert_eq!(snap.stages().collect::<Vec<_>>(), vec![LogCpuStage::Put]);
+        let put = snap.get(LogCpuStage::Put).expect("put");
+        assert_eq!((put.samples, put.total_ns), (2, 6));
+    }
+
+    /// A carve on this thread during a poll is left out of that poll, and a
+    /// carve outside every poll is left out of none.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn poll_cpu_leaves_out_what_was_carved_during_the_poll() {
+        use std::cell::Cell;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        use super::{LogCpuStage, LogStageTimings, PollCpu, imp::carve};
+
+        thread_local! {
+            static CPU: Cell<u64> = const { Cell::new(0) };
+        }
+        let timings = Arc::new(LogStageTimings::new());
+        timings.set_test_cpu_clock(Arc::new(|| CPU.with(Cell::get)));
+        let inner = std::future::poll_fn(|_cx| {
+            CPU.with(|c| c.set(c.get() + 50));
+            carve(40);
+            Poll::Ready(())
+        });
+        carve(1_000);
+        let mut fut = PollCpu::new(Arc::clone(&timings), LogCpuStage::FlushTask, inner);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_ready());
+        let task = timings
+            .cpu_snapshot()
+            .get(LogCpuStage::FlushTask)
+            .expect("flush task");
+        assert_eq!((task.samples, task.total_ns), (1, 10));
+    }
+
+    /// Every CPU stage has its own stable name.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn cpu_stage_names_are_stable() {
+        use super::LogCpuStage;
+
+        let names: Vec<&str> = LogCpuStage::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "shard_actor",
+                "flush_task",
+                "encode_job",
+                "page_tasks",
+                "buffer_merge",
+                "encode_row_sort",
+                "encode_pivot",
+                "declared_stats_fold",
+                "content_hash",
+                "put",
+                "commit_build",
+                "commit_publish",
+                "enc_sort_group",
+                "enc_column_build",
+                "enc_page_encode",
+                "enc_group_layout",
+                "enc_section_zstd",
+                "enc_bloom",
+                "enc_postings",
+                "enc_skip_key_idx",
+                "enc_framing",
+            ]
+        );
     }
 
     /// One strict flush of the same two rows for a tenant that declares `n` as
