@@ -8187,7 +8187,9 @@ impl Catalog {
         let admitting = std::sync::atomic::AtomicBool::new(true);
         let admitting = &admitting;
         let mut records = stream::iter(0..l0_keys.len())
-            .take_while(move |_| std::future::ready(admitting.load(std::sync::atomic::Ordering::Relaxed)))
+            .take_while(move |_| {
+                std::future::ready(admitting.load(std::sync::atomic::Ordering::Relaxed))
+            })
             .map(|index| async move {
                 let key = l0_keys[index];
                 let record = self
