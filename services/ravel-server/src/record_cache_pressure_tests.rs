@@ -183,7 +183,7 @@ fn a_refused_reservation_evicts_no_record_cache_entry_and_nothing_deadlocks() {
     let counters = catalog.commit_record_cache_counters();
     assert_eq!(counters.evictions_process_budget, 0);
     assert_eq!(counters.evictions_tenant_ceiling, 0);
-    assert_eq!(counters.declined, 0);
+    assert_eq!(catalog.commit_record_cache_declined(), 0);
     assert_eq!(budget.reserved(), totals.charged_bytes);
     assert_eq!(budget.accounted_refusals(), 200);
     assert_eq!(catalog.decoded_cache_memory_evictions(), 0);

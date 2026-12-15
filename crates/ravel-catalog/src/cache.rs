@@ -371,10 +371,6 @@ pub struct RecordCacheCounters {
     /// Entries evicted to hold every tenant's caches inside the process-wide
     /// budget (`CatalogConfig::record_cache_budget`).
     pub evictions_process_budget: u64,
-    /// Admissions declined because the process memory budget refused their
-    /// reservation: an entry the resolve then used uncached, or the
-    /// derivation of a cached commit entry. Neither fails the resolve.
-    pub declined: u64,
 }
 
 /// Which of the two record caches an operation is on.
@@ -390,6 +386,9 @@ struct SideCounters {
     misses: AtomicU64,
     evictions_tenant_ceiling: AtomicU64,
     evictions_process_budget: AtomicU64,
+    /// Admissions declined because the process memory budget refused their
+    /// reservation: an entry the resolve then used uncached, or the
+    /// derivation of a cached commit entry. Neither fails the resolve.
     declined: AtomicU64,
 }
 
@@ -400,8 +399,11 @@ impl SideCounters {
             misses: self.misses.load(Ordering::Relaxed),
             evictions_tenant_ceiling: self.evictions_tenant_ceiling.load(Ordering::Relaxed),
             evictions_process_budget: self.evictions_process_budget.load(Ordering::Relaxed),
-            declined: self.declined.load(Ordering::Relaxed),
         }
+    }
+
+    fn declined(&self) -> u64 {
+        self.declined.load(Ordering::Relaxed)
     }
 }
 
@@ -554,8 +556,9 @@ impl RecordCachesState {
 /// entry holds that [`Reservation`], so it is released, for exactly the bytes
 /// charged, whenever the entry leaves (either eviction, prefix invalidation,
 /// tenant removal). A refused reservation declines the entry and counts it in
-/// [`RecordCacheCounters::declined`]; floors do not exempt an entry. Nothing
-/// here evicts for memory pressure.
+/// its cache's declined count ([`RecordCache::declined`],
+/// [`CompactionRecordCache::declined`]); floors do not exempt an entry.
+/// Nothing here evicts for memory pressure.
 pub(crate) struct RecordCaches {
     state: Mutex<RecordCachesState>,
     budget: Option<RecordCacheBudget>,
@@ -965,6 +968,12 @@ impl RecordCache {
         self.shared.counters(Side::Commit).snapshot()
     }
 
+    /// Admissions to this cache the process memory budget declined since the
+    /// process started (see [`RecordCaches`]).
+    pub(crate) fn declined(&self) -> u64 {
+        self.shared.counters(Side::Commit).declined()
+    }
+
     /// Drop the whole per-tenant outer-map entry for `tenant` (ADR-0069
     /// decision 2, idle-tenant state eviction). Returns whether an entry was
     /// present. Safe because commit records are immutable and re-derivable: a
@@ -1342,6 +1351,12 @@ impl CompactionRecordCache {
     /// Hits, misses and evictions since the process started.
     pub(crate) fn counters(&self) -> RecordCacheCounters {
         self.shared.counters(Side::Compaction).snapshot()
+    }
+
+    /// Admissions to this cache the process memory budget declined since the
+    /// process started (see [`RecordCaches`]).
+    pub(crate) fn declined(&self) -> u64 {
+        self.shared.counters(Side::Compaction).declined()
     }
 
     /// Drop the whole per-tenant outer-map entry for `tenant` (ADR-0069
@@ -3124,7 +3139,7 @@ mod tests {
             1,
             UNBOUNDED_BYTES,
         );
-        assert_eq!(cache.counters().declined, 1);
+        assert_eq!(cache.declined(), 1);
         assert_eq!(cache.charged_bytes(&tenant), admitted);
         assert_eq!(memory.reserved(), 2 * admitted + 1);
         let accounting = QueryAccounting::new();
@@ -5988,8 +6003,8 @@ mod process_budget_tests {
 
         assert!(commits.evict_tenant(&b));
         ledger(0);
-        assert_eq!(commits.counters().declined, 0);
-        assert_eq!(compactions.counters().declined, 0);
+        assert_eq!(commits.declined(), 0);
+        assert_eq!(compactions.declined(), 0);
     }
 
     /// A budget with no room left declines the entry: nothing is cached,
@@ -6026,8 +6041,8 @@ mod process_budget_tests {
         assert_eq!(compactions.entry_count(&a), 0);
         assert_eq!(memory.reserved(), e, "a declined entry reserves nothing");
         assert_eq!(commits.shared().charged_total(), e);
-        assert_eq!(commits.counters().declined, 1);
-        assert_eq!(compactions.counters().declined, 1);
+        assert_eq!(commits.declined(), 1);
+        assert_eq!(compactions.declined(), 1);
         assert_eq!(
             memory.accounted_refusals(),
             0,
@@ -6039,7 +6054,7 @@ mod process_budget_tests {
         let _holder = memory.reserve(e - 1).expect("the rest of the budget");
         insert(&commits, a, key('k', 0));
         assert!(commits.contains(&a, &key('k', 0)));
-        assert_eq!(commits.counters().declined, 1);
+        assert_eq!(commits.declined(), 1);
         assert_eq!(memory.reserved(), 2 * e - 1);
     }
 }

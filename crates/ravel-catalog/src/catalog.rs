@@ -919,7 +919,7 @@ impl Catalog {
     /// The commit-record and compaction-record caches charge the same budget
     /// for the bytes each entry holds, and decline an entry the budget has no
     /// room for (ADR-3513, record-cache charge amendment;
-    /// [`RecordCacheCounters::declined`](crate::RecordCacheCounters::declined)).
+    /// [`Catalog::commit_record_cache_declined`]).
     #[must_use]
     pub fn with_memory_budget(mut self, budget: Arc<ravel_memory::MemoryBudget>) -> Self {
         self.cache.set_memory_budget(Arc::clone(&budget));
@@ -2349,6 +2349,23 @@ impl Catalog {
     /// cache; exported with `cache="compaction"`.
     pub fn compaction_record_cache_counters(&self) -> RecordCacheCounters {
         self.compaction_cache.counters()
+    }
+
+    /// Admissions to the commit-record cache declined since the process
+    /// started because this catalog's memory budget
+    /// ([`Catalog::with_memory_budget`]) refused the bytes the entry would
+    /// hold: an entry the resolve then used uncached, or a cached entry's
+    /// derivation (ADR-3513, record-cache charge amendment). Neither fails the
+    /// resolve. Exported as `ravel_catalog_record_cache_declined_total` with
+    /// `cache="commit"`.
+    pub fn commit_record_cache_declined(&self) -> u64 {
+        self.cache.declined()
+    }
+
+    /// [`Catalog::commit_record_cache_declined`] for the L1 compaction-record
+    /// cache; exported with `cache="compaction"`.
+    pub fn compaction_record_cache_declined(&self) -> u64 {
+        self.compaction_cache.declined()
     }
 
     /// Cumulative decompressed body bytes of the column-statistics objects
@@ -14748,8 +14765,8 @@ mod tests {
         assert_eq!(snapshot.segments.len(), 1);
         assert_eq!(catalog.cache.entry_count(&tenant()), 0);
         assert_eq!(budget.reserved(), 1_000);
-        assert_eq!(catalog.commit_record_cache_counters().declined, 1);
-        assert_eq!(catalog.compaction_record_cache_counters().declined, 0);
+        assert_eq!(catalog.commit_record_cache_declined(), 1);
+        assert_eq!(catalog.compaction_record_cache_declined(), 0);
         assert_eq!(budget.accounted_refusals(), 0);
     }
 

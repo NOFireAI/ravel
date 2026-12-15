@@ -3180,6 +3180,14 @@ pub struct CatalogCountersSnapshot {
     /// The L1 compaction-record cache's hits, misses and evictions, counters
     /// ([`ravel_catalog::Catalog::compaction_record_cache_counters`]).
     pub compaction_record_cache_counters: ravel_catalog::RecordCacheCounters,
+    /// Admissions to the commit-record cache the shared memory budget
+    /// declined, a counter
+    /// ([`ravel_catalog::Catalog::commit_record_cache_declined`]).
+    pub commit_record_cache_declined: u64,
+    /// Admissions to the L1 compaction-record cache the shared memory budget
+    /// declined, a counter
+    /// ([`ravel_catalog::Catalog::compaction_record_cache_declined`]).
+    pub compaction_record_cache_declined: u64,
     /// Decompressed body bytes of the column-statistics objects the catalog
     /// decoded ([`ravel_catalog::Catalog::column_stats_decoded_bytes`]).
     pub column_stats_decoded_bytes: u64,
@@ -3234,6 +3242,8 @@ impl Default for CatalogCountersSnapshot {
             compaction_record_cache: ravel_catalog::RecordCacheTotals::default(),
             commit_record_cache_counters: ravel_catalog::RecordCacheCounters::default(),
             compaction_record_cache_counters: ravel_catalog::RecordCacheCounters::default(),
+            commit_record_cache_declined: 0,
+            compaction_record_cache_declined: 0,
             column_stats_decoded_bytes: 0,
             decoded_part_cache_reserved_bytes: 0,
             decoded_postings_cache_reserved_bytes: 0,
@@ -3269,6 +3279,8 @@ impl CatalogCountersSnapshot {
             compaction_record_cache: catalog.compaction_record_cache_totals(),
             commit_record_cache_counters: catalog.commit_record_cache_counters(),
             compaction_record_cache_counters: catalog.compaction_record_cache_counters(),
+            commit_record_cache_declined: catalog.commit_record_cache_declined(),
+            compaction_record_cache_declined: catalog.compaction_record_cache_declined(),
             column_stats_decoded_bytes: catalog.column_stats_decoded_bytes(),
             decoded_part_cache_reserved_bytes: catalog.decoded_part_cache_reserved_bytes(),
             decoded_postings_cache_reserved_bytes: catalog.decoded_postings_cache_reserved_bytes(),
@@ -3533,12 +3545,21 @@ fn render_catalog_family(out: &mut String, mode: Mode, snapshot: &CatalogCounter
         "Admissions the commit-record (cache=\"commit\") or L1 compaction-record (cache=\"compaction\") cache declined because the shared memory budget (ravel_memory_budget_bytes) refused the bytes they would hold: the resolve used the record uncached and failed nothing. A commit entry's derivation declined this way counts too.",
         "counter",
     );
-    for (kind, counters) in record_cache_counters {
+    for (kind, declined) in [
+        (
+            RecordCacheKind::Commit,
+            snapshot.commit_record_cache_declined,
+        ),
+        (
+            RecordCacheKind::Compaction,
+            snapshot.compaction_record_cache_declined,
+        ),
+    ] {
         write_sample(
             out,
             "ravel_catalog_record_cache_declined_total",
             &[Label::Mode(mode), Label::RecordCache(kind)],
-            counters.declined,
+            declined,
         );
     }
 
