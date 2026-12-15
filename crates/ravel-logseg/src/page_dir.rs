@@ -731,10 +731,12 @@ impl PageDir {
     ///
     /// This is the fetch side of a ts on demand scan
     /// ([`crate::ColumnSelection::block_reads_ts`]): `omit_column` is `ts`
-    /// and `omit_blocks` the list
-    /// [`BlockScan::ts_omitted_blocks_in_group`](crate::BlockScan::ts_omitted_blocks_in_group)
-    /// returns for `group`, so the fetcher reads exactly the pages the decode
-    /// goes on to use.
+    /// and `omit_blocks` the blocks of `group` for which `block_reads_ts` is
+    /// false under the scan's window ([`crate::scan_ts_window`]), so the
+    /// fetcher reads no `ts` page the decode leaves unread. It reads exactly
+    /// the pages the decode goes on to use only when the decode skips none of
+    /// `blocks` and serves none from the decoded-column cache; otherwise it
+    /// reads more, which is safe.
     ///
     /// A page is left out only when its block is found in `omit_blocks`, so
     /// an `omit_blocks` that is not ascending can at worst keep a page it
@@ -1877,21 +1879,41 @@ mod proptests {
             }
         }
 
-        /// Whatever the omit list holds (unsorted, duplicated, past the
-        /// group, naming blocks the scan does not keep), the omitting form
-        /// never panics, lists every page a kept block needs, lists a
-        /// chunk's dictionary page whenever it lists one of its id pages, and
-        /// lists nothing else.
+        /// For an ascending omit list the omitting form returns exactly, in
+        /// order: per kept chunk, the pages of the kept blocks less the
+        /// omit column's pages of omitted blocks, with the chunk's dictionary
+        /// page first exactly when one of those pages is listed. Whatever the
+        /// omit list holds (unsorted, duplicated, past the group, naming
+        /// blocks the scan does not keep) it never panics, never drops a page
+        /// the exact list holds, and lists nothing the unomitted form does
+        /// not.
+        ///
+        /// `omit_column` is one of the directory's own columns in three draws
+        /// of four (when the directory has a column), so the omission is
+        /// exercised rather than vacuous.
         #[test]
         fn projected_page_ranges_omitting_keeps_every_needed_page(
             dir in arb_page_dir(),
             group in 0usize..5,
             keep_mask in any::<u8>(),
             columns in proptest::option::of(proptest::collection::hash_set(0u32..40, 0..6)),
-            omit_column in 0u32..40,
-            omit_blocks in proptest::collection::vec(0u32..8, 0..8),
+            (from_dir, pick, other_column) in (0u8..4, any::<usize>(), 0u32..40),
+            omit_mask in any::<u8>(),
+            scrambled in proptest::collection::vec(0u32..10, 0..8),
         ) {
             let blocks: Vec<u32> = (0u32..8).filter(|b| keep_mask & (1 << b) != 0).collect();
+            let dir_columns: Vec<u32> = dir
+                .groups
+                .get(group)
+                .or_else(|| dir.groups.first())
+                .map(|g| g.chunks.iter().map(|c| c.column_id).collect())
+                .unwrap_or_default();
+            let omit_column = if from_dir != 0 && !dir_columns.is_empty() {
+                dir_columns[pick % dir_columns.len()]
+            } else {
+                other_column
+            };
+            let omit_blocks: Vec<u32> = (0u32..8).filter(|b| omit_mask & (1 << b) != 0).collect();
             let got = dir.projected_page_ranges_omitting(
                 group,
                 &blocks,
@@ -1904,38 +1926,52 @@ mod proptests {
                 return Ok(());
             };
             let got = got.expect("an in-range group");
-            let mut needed = Vec::new();
-            let mut allowed = Vec::new();
-            for chunk in &g.chunks {
-                if !columns.as_ref().is_none_or(|s| s.contains(&chunk.column_id)) {
-                    continue;
-                }
-                let mut at = chunk.offset;
-                let mut ids_needed = false;
-                for p in &chunk.pages {
-                    let extent = (at, p.len);
-                    at += p.len;
-                    if p.enc == Enc::DictPage || !blocks.contains(&p.block) {
+            let exact = |omitted: &[u32]| {
+                let mut out = Vec::new();
+                for chunk in &g.chunks {
+                    if !columns.as_ref().is_none_or(|s| s.contains(&chunk.column_id)) {
                         continue;
                     }
-                    allowed.push(extent);
-                    if !(chunk.column_id == omit_column && omit_blocks.contains(&p.block)) {
-                        needed.push(extent);
-                        ids_needed = true;
+                    let mut pages = Vec::new();
+                    let mut at = chunk.offset;
+                    for p in &chunk.pages {
+                        let extent = (at, p.len);
+                        at += p.len;
+                        if p.enc != Enc::DictPage
+                            && blocks.contains(&p.block)
+                            && !(chunk.column_id == omit_column && omitted.contains(&p.block))
+                        {
+                            pages.push(extent);
+                        }
                     }
-                }
-                if let Some(d) = chunk.dict_page() {
-                    allowed.push((chunk.offset, d.len));
-                    if ids_needed {
-                        needed.push((chunk.offset, d.len));
+                    if !pages.is_empty()
+                        && let Some(d) = chunk.dict_page()
+                    {
+                        out.push((chunk.offset, d.len));
                     }
+                    out.extend(pages);
                 }
+                out
+            };
+            prop_assert_eq!(&got, &exact(&omit_blocks));
+
+            let loose = dir
+                .projected_page_ranges_omitting(
+                    group,
+                    &blocks,
+                    columns.as_ref(),
+                    omit_column,
+                    &scrambled,
+                )
+                .expect("an in-range group");
+            let widest = dir
+                .projected_page_ranges(group, &blocks, columns.as_ref())
+                .expect("an in-range group");
+            for extent in &exact(&scrambled) {
+                prop_assert!(loose.contains(extent), "missing {:?} from {:?}", extent, loose);
             }
-            for extent in &needed {
-                prop_assert!(got.contains(extent), "missing {:?} from {:?}", extent, got);
-            }
-            for extent in &got {
-                prop_assert!(allowed.contains(extent), "extra {:?} in {:?}", extent, got);
+            for extent in &loose {
+                prop_assert!(widest.contains(extent), "extra {:?} in {:?}", extent, loose);
             }
         }
 

@@ -242,10 +242,12 @@ bounds test alone, since each arm contains the window. In every other block
   scan with `LimitExceeded` before it decodes anything, so a rebuilt record
   always carries a decoded `ts`.
 
-The fetch side reads the same pages without recomputing the window:
-`BlockScan::ts_omitted_blocks_in_group` returns, per row group, the
-surviving blocks the decode reads without `ts`, and a fetcher passes that
-list unchanged to `PageDir::projected_page_ranges_omitting` with `ts` as the
+The fetch side takes the same decision without a scan, because a ranged
+fetch plans its pages before any scan exists. The decode and the fetch both
+compute the window with `ravel_logseg::scan_ts_window` on the same content
+predicate, and both apply `block_reads_ts` to each block's SKIP_IDX
+level-0 bounds. The fetcher passes the blocks of each row group for which
+that is false to `PageDir::projected_page_ranges_omitting` with `ts` as the
 omitted column, which leaves out the `ts` pages of exactly those blocks.
 
 One difference on corrupt input only. A block whose `ts` column has an

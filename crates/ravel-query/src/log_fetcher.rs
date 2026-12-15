@@ -43,7 +43,11 @@
 //! in PAGE_DIR (ADR-0699), so a block is not a byte range at all: the ranges
 //! are the surviving blocks' pages inside each projected column's chunk, and
 //! the [`ColumnSelection`] the scan passes to decode is the fetch selection too
-//! (decision 5). Every GET of either shape is routed through ADR-0046's
+//! (decision 5). That includes its per-block `ts` rule: under
+//! [`ColumnSelection::with_ts_on_demand`] a candidate block whose SKIP_IDX
+//! bounds lie inside the decode's ts window ([`ravel_logseg::scan_ts_window`] of
+//! the predicate the decode is given) is fetched without its `ts` pages, as the
+//! decode reads it. Every GET of either shape is routed through ADR-0046's
 //! read cache when one is wired, keyed by the extent it fetched, so concurrent
 //! callers for the same extent collapse onto one request. The untenanted
 //! [`LogSegmentFetcher::fetch`]/[`LogSegmentFetcher::fetch_accounted`] entry
@@ -78,6 +82,7 @@ use ravel_logseg::key_index::{
     Key8, KeyProbe, KeyProbeStep, KeyType, key_probe_prefix_range, locate_key,
 };
 use ravel_logseg::page_dir::PageDir;
+use ravel_logseg::record::COL_TS;
 use ravel_logseg::skip_index::{Level0Entry, NumArm, SkipIndex, merge_stats};
 use ravel_logseg::stream_dir::StreamDir;
 use ravel_logseg::{
@@ -4048,6 +4053,7 @@ impl LogSegmentFetcher {
                         tenant_hash,
                         query.ts_min_ns,
                         query.ts_max_ns,
+                        query_ts_window(query),
                         &query.prune,
                         columns,
                         carried,
@@ -4885,6 +4891,14 @@ fn combined_predicate_with_streams(
     }
     arms.extend(query.content.iter().cloned());
     Predicate::And(arms)
+}
+
+/// The ts window the decode of `query` applies: [`ravel_logseg::scan_ts_window`]
+/// of [`combined_predicate_with_streams`], the predicate every decode of the
+/// query is given. A `StreamIn` arm does not move the window, so the stream
+/// set the decode resolves later is not needed here.
+fn query_ts_window(query: &LogQuery) -> (i64, i64) {
+    ravel_logseg::scan_ts_window(&combined_predicate_with_streams(query, None))
 }
 
 /// Default suffix length of the etag-establishing probe GET (ADR-0107 decision
@@ -8393,6 +8407,11 @@ impl BlockRangeFetcher {
     /// `columns` changes nothing about what is fetched -- a block is one
     /// contiguous range there and the projection is a decode choice only
     /// (ADR-0087).
+    ///
+    /// Under [`ColumnSelection::with_ts_on_demand`] the fetch window is
+    /// `[ts_min_ns, ts_max_ns]`, so the decode must apply that same window
+    /// ([`ravel_logseg::scan_ts_window`]): a narrower one can need a `ts` page
+    /// this read left out and fails with [`LogSegError::Unplaced`].
     pub async fn fetch_object_projected(
         &self,
         seg_ref: &SegmentRef,
@@ -8449,7 +8468,9 @@ impl BlockRangeFetcher {
     /// `columns` is the query's [`ColumnSelection`]. On a version-4 object it
     /// selects which column chunks are fetched as well as which are decoded
     /// (ADR-0699 decision 5); on a version-3 object it is ignored by the fetch,
-    /// which reads whole blocks.
+    /// which reads whole blocks. Under [`ColumnSelection::with_ts_on_demand`]
+    /// the version-4 fetch window is `[ts_min_ns, ts_max_ns]`, with the same
+    /// contract as [`fetch_object_projected`](Self::fetch_object_projected).
     ///
     /// `phases` splits this read's WIRE bytes between the phase that pays for
     /// finding the data and the phase that pays for the data (#913). A caller
@@ -8474,6 +8495,7 @@ impl BlockRangeFetcher {
             tenant_hash,
             ts_min_ns,
             ts_max_ns,
+            (ts_min_ns, ts_max_ns),
             prune,
             columns,
             plan_footer,
@@ -8505,6 +8527,7 @@ impl BlockRangeFetcher {
         tenant_hash: TenantHash,
         ts_min_ns: i64,
         ts_max_ns: i64,
+        ts_window: (i64, i64),
         prune: &[Predicate],
         columns: &ColumnSelection,
         plan_footer: Option<CarriedFooter<'_>>,
@@ -8520,6 +8543,7 @@ impl BlockRangeFetcher {
             tenant_hash,
             ts_min_ns,
             ts_max_ns,
+            ts_window,
             prune,
             columns,
             plan_footer,
@@ -8540,6 +8564,7 @@ impl BlockRangeFetcher {
         tenant_hash: TenantHash,
         ts_min_ns: i64,
         ts_max_ns: i64,
+        ts_window: (i64, i64),
         prune: &[Predicate],
         columns: &ColumnSelection,
         plan_footer: Option<CarriedFooter<'_>>,
@@ -8799,6 +8824,7 @@ impl BlockRangeFetcher {
                     tenant_hash,
                     ts_min_ns,
                     ts_max_ns,
+                    ts_window,
                     prune,
                     columns,
                     &footer,
@@ -9097,6 +9123,13 @@ impl BlockRangeFetcher {
     /// behavior (the version-4 whole-segment and ordinal-subset paths, which
     /// have no per-partition block list to restrict by).
     ///
+    /// `ts_window` is the ts window the decode of these bytes applies
+    /// ([`ravel_logseg::scan_ts_window`] of its predicate). Under a selection
+    /// that reads `ts` on demand, a candidate block whose SKIP_IDX bounds lie
+    /// inside it is fetched without its `ts` pages, as the decode reads it. A
+    /// decode whose window is narrower than `ts_window` can need a `ts` page
+    /// this fetch left out, and fails with [`LogSegError::Unplaced`].
+    ///
     /// # Checksums
     ///
     /// Nothing here verifies a block crc, and nothing can: under version 4 that
@@ -9118,6 +9151,7 @@ impl BlockRangeFetcher {
         tenant_hash: TenantHash,
         ts_min_ns: i64,
         ts_max_ns: i64,
+        ts_window: (i64, i64),
         prune: &[Predicate],
         columns: &ColumnSelection,
         footer: &footer::LogFooter,
@@ -9298,6 +9332,14 @@ impl BlockRangeFetcher {
         };
 
         let mut candidates = skip.candidate_blocks(ts_min_ns, ts_max_ns, None, &numeric);
+        // Every extent below, the fences, the ordinal path's settled winners
+        // and the wanted pages, leaves out the `ts` pages the decode does not
+        // read, so the coverage crossover weighs the bytes really fetched.
+        let ts_pages = TsPages {
+            columns,
+            window: ts_window,
+            skip,
+        };
         // Deliverable 3 (ADR-2414 decision A1): a partition's ranged plan
         // covers only its own blocks, not every surviving block of the
         // object. `owned_blocks` is ascending (`owned_work` deals whole row
@@ -9349,6 +9391,7 @@ impl BlockRangeFetcher {
                 blocks_desc.offset,
                 &foreign,
                 selected.as_ref(),
+                &ts_pages,
             )?;
             fences = merge_fences(&foreign_extents);
             candidates.retain(|c| owned.binary_search(c).is_ok());
@@ -9375,6 +9418,7 @@ impl BlockRangeFetcher {
                 blocks_desc.offset,
                 &settled,
                 selected.as_ref(),
+                &ts_pages,
             )?;
             let settled_bytes = self.bridged_run_bytes(&seg_ref.level, &settled_wanted, &fences);
             if settled_bytes as f64 / blocks_desc.len.max(1) as f64 >= self.coverage_threshold {
@@ -9429,6 +9473,7 @@ impl BlockRangeFetcher {
             blocks_desc.offset,
             &candidates,
             selected.as_ref(),
+            &ts_pages,
         )?;
 
         // Coverage-based post-pruning crossover (ADR-0107 decision 1), against
@@ -10993,6 +11038,30 @@ fn bound_runs_fenced(
     out
 }
 
+/// The per-block `ts` rule of a version-4 ranged fetch
+/// ([`ColumnSelection::block_reads_ts`]): the decode's selection, and the
+/// window the decode applies, which [`ravel_logseg::scan_ts_window`] computes
+/// from the predicate the decode is given. A block is read with `ts` unless
+/// its SKIP_IDX level-0 bounds lie inside the window under a selection that
+/// reads `ts` on demand, which is the decision the decode takes for it.
+#[derive(Clone, Copy)]
+struct TsPages<'a> {
+    columns: &'a ColumnSelection,
+    window: (i64, i64),
+    skip: &'a SkipIndex,
+}
+
+impl TsPages<'_> {
+    /// Whether whole-object block `block` is read with its `ts` pages. A block
+    /// the skip index does not list reads them, which only widens the read.
+    fn reads_ts(&self, block: usize) -> bool {
+        self.skip.l0.get(block).is_none_or(|e| {
+            self.columns
+                .block_reads_ts(self.window, (e.min_ts, e.max_ts))
+        })
+    }
+}
+
 /// The absolute byte extents of exactly the pages the surviving blocks
 /// `candidates` hold for the columns `selected` keeps, over every row group
 /// holding at least one survivor (ADR-0699 decision 5). `selected` is `None`
@@ -11005,34 +11074,44 @@ fn bound_runs_fenced(
 /// per-block search. A candidate no group claims is corruption (the reader's
 /// own open checks the same invariant from the other side, PAGE_DIR block count
 /// against the skip index's), never a silently dropped block.
+///
+/// `ts` leaves out the `ts` pages of every candidate the decode reads without
+/// them ([`TsPages`]), so a ts on demand scan fetches `ts` only for the blocks
+/// whose bounds its window cuts.
 fn projected_page_extents(
     key: &str,
     page_dir: &PageDir,
     blocks_offset: u64,
     candidates: &[usize],
     selected: Option<&HashSet<u32>>,
+    ts: &TsPages<'_>,
 ) -> Result<Vec<ByteExtent>, LogFetchError> {
     let mut out = Vec::new();
     let mut at = 0usize;
     for (gi, group) in page_dir.groups.iter().enumerate() {
         let group_end = u64::from(group.first_block) + u64::from(group.block_count);
         let mut within: Vec<u32> = Vec::new();
+        let mut omit_ts: Vec<u32> = Vec::new();
         while let Some(&b) = candidates.get(at) {
             if b as u64 >= group_end {
                 break;
             }
+            let reads_ts = ts.reads_ts(b);
             let b = u32::try_from(b).map_err(|_| corrupt_range(key))?;
             let rel = b
                 .checked_sub(group.first_block)
                 .ok_or_else(|| corrupt_range(key))?;
             within.push(rel);
+            if !reads_ts {
+                omit_ts.push(rel);
+            }
             at += 1;
         }
         if within.is_empty() {
             continue;
         }
         let ranges = page_dir
-            .projected_page_ranges(gi, &within, selected)
+            .projected_page_ranges_omitting(gi, &within, selected, COL_TS, &omit_ts)
             .ok_or_else(|| corrupt_range(key))?;
         for (offset, len) in ranges {
             let abs_start = blocks_offset
@@ -18443,6 +18522,7 @@ mod owned_block_plan_tests {
                 TENANT,
                 ts_min_ns,
                 i64::MAX,
+                (ts_min_ns, i64::MAX),
                 &[],
                 &ColumnSelection::fixed_only(),
                 None,
@@ -18697,6 +18777,7 @@ mod owned_block_plan_tests {
                 TENANT,
                 i64::MIN,
                 i64::MAX,
+                (i64::MIN, i64::MAX),
                 &[],
                 &ColumnSelection::fixed_only(),
                 None,
@@ -18778,6 +18859,7 @@ mod owned_block_plan_tests {
                 TENANT,
                 i64::MIN,
                 i64::MAX,
+                (i64::MIN, i64::MAX),
                 &[],
                 &ColumnSelection::fixed_only(),
                 None,
@@ -18967,6 +19049,7 @@ mod owned_block_plan_tests {
                 TENANT,
                 i64::MIN,
                 i64::MAX,
+                (i64::MIN, i64::MAX),
                 &[],
                 columns,
                 None,
@@ -19187,6 +19270,7 @@ mod owned_block_plan_tests {
                 TENANT,
                 i64::MIN,
                 i64::MAX,
+                (i64::MIN, i64::MAX),
                 &[],
                 &ColumnSelection::fixed_only(),
                 None,

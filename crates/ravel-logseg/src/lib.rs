@@ -79,7 +79,7 @@ pub use reader::records_rebuilt_on_this_thread;
 pub use reader::{
     BlockScan, FilterSectionReads, RlogReader, RowBlock, ScanStats, SegmentDirectories,
     decode_section, decode_section_accounted, read_section, read_section_accounted,
-    read_section_accounted_from, read_section_from, stream_attr_pairs,
+    read_section_accounted_from, read_section_from, scan_ts_window, stream_attr_pairs,
 };
 pub use record::{
     FieldSel, FieldType, LogRecord, MAX_ATTR_DEPTH, MAX_ATTR_ENTRIES, Predicate, WordTree,

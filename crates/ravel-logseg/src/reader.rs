@@ -685,14 +685,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let reads = FilterSectionReads::for_scan([content], prune);
 
         // Coarse ts range: intersect every TsRange arm.
-        let mut ts_min = i64::MIN;
-        let mut ts_max = i64::MAX;
-        for a in &arms {
-            if let Predicate::TsRange { min_ns, max_ns } = a {
-                ts_min = ts_min.max(*min_ns);
-                ts_max = ts_max.min(*max_ns);
-            }
-        }
+        let (ts_min, ts_max) = ts_window_of_arms(&arms);
         if ts_min > ts_max {
             return Ok(self.empty_scan(stats, columns));
         }
@@ -1619,11 +1612,11 @@ impl BlockScan {
     /// `ts` on demand ([`ColumnSelection::reads_ts_on_demand`]) or `group` is
     /// past the last group.
     ///
-    /// This is the decision the decode takes per block, exposed so
-    /// a fetcher passes it straight to
-    /// [`PageDir::projected_page_ranges_omitting`] (with `ts` as the omitted
-    /// column) rather than recomputing the scan's ts window. It covers every
-    /// survivor, decoded yet or not.
+    /// This is the decision the decode takes per block, for a caller that
+    /// holds this scan before it fetches. A fetcher that has no scan yet
+    /// takes the same decision from [`scan_ts_window`] of the same predicate
+    /// and [`ColumnSelection::block_reads_ts`] over the skip index bounds.
+    /// It covers every survivor, decoded yet or not.
     pub fn ts_omitted_blocks_in_group(&self, group: usize) -> Vec<u32> {
         let Some(g) = self.page_dir.groups.get(group) else {
             return Vec::new();
@@ -4399,6 +4392,34 @@ pub fn decode_section_accounted(
     let produced = decode_section(stored, desc, cfg)?;
     accounting.add_decompressed_bytes(section_decompressed_len(desc, &produced));
     Ok(produced)
+}
+
+/// The inclusive ts window a scan of `content` applies
+/// ([`RlogReader::scan_blocks`]): every `TsRange` arm of the And-flattened
+/// predicate intersected, `(i64::MIN, i64::MAX)` when it has none. The window
+/// is empty (`min > max`) when two arms are disjoint, and the scan then yields
+/// no block.
+///
+/// Public so that a fetcher planning the pages of a ts on demand scan
+/// ([`ColumnSelection::block_reads_ts`]) computes the window the decode
+/// will apply, by calling this on the same predicate the decode is given.
+pub fn scan_ts_window(content: &Predicate) -> (i64, i64) {
+    let mut arms: Vec<&Predicate> = Vec::new();
+    flatten(content, &mut arms);
+    ts_window_of_arms(&arms)
+}
+
+/// [`scan_ts_window`] over already flattened arms.
+fn ts_window_of_arms(arms: &[&Predicate]) -> (i64, i64) {
+    let mut ts_min = i64::MIN;
+    let mut ts_max = i64::MAX;
+    for a in arms {
+        if let Predicate::TsRange { min_ns, max_ns } = a {
+            ts_min = ts_min.max(*min_ns);
+            ts_max = ts_max.min(*max_ns);
+        }
+    }
+    (ts_min, ts_max)
 }
 
 fn flatten<'p>(pred: &'p Predicate, out: &mut Vec<&'p Predicate>) {
@@ -10243,6 +10264,8 @@ mod tests {
                     Predicate::TsRange { min_ns, max_ns } => (w.0.max(*min_ns), w.1.min(*max_ns)),
                     _ => w,
                 });
+                // The public form a fetcher calls is this same window.
+                prop_assert_eq!(scan_ts_window(&windowed), window);
                 let inside = |block: usize| {
                     let e = &reader.skip.l0[block];
                     e.min_ts <= e.max_ts && window.0 <= e.min_ts && e.max_ts <= window.1

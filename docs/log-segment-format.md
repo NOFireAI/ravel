@@ -607,8 +607,10 @@ scan may read a block without `ts` only under ts on demand
 the selection does not decode every column and names neither `ts`
 (`ColumnSelection::with_ts`) nor `observed_ts`, and the block's SKIP_IDX ts
 bounds have `min_ts <= max_ts` and lie inside the scan's ts window, so no row
-of the block can fail the window. Every other block is read with `ts` and
-re-checked per row.
+of the block can fail the window. Every other block is read with `ts`; a
+`TsRange` arm runs per row in it only when the arm does not contain the
+block's bounds or the decoded `ts` column lacks a value on some row (SKIP_IDX,
+ADR-2773 decision D2).
 
 The block's crc32c is stored in its SKIP_IDX level-0 entry, not inline, and
 covers the concatenation of the block's pages in ascending `column_id` order --
