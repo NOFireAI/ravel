@@ -1,14 +1,17 @@
-//! Stage 0 of issue #5198: what share of a `has_word` scan is the word kernel.
+//! Stage 0 of issue #5198: what a byte pre-check could save of a `has_word`
+//! scan.
 //!
 //! This module builds RLOG objects whose bodies fall in three classes (hit,
 //! byte-only, absent), runs the block scan with and without a `HasWord`
-//! predicate, and turns the three per-row figures (decode, scan, reference)
+//! predicate, builds the candidate pre-check, and turns the per-row figures
 //! into a verdict. The timing loops live in `src/bin/has_word_stage0.rs`; the
-//! fixture, the scan passes and the verdict live here so tests cover them
-//! without timing anything.
+//! fixture, the scan passes, the pre-check and the verdict live here so tests
+//! cover them without timing anything.
 
 use std::fmt::Write as _;
 
+use ravel_logseg::BodyMatch;
+use ravel_logseg::reader::{BodyKernelBench, PhraseMatcher};
 use ravel_logseg::tokenizer::tokens;
 use ravel_logseg::{
     AttrValue, ColumnSelection, FieldSel, LogRecord, ObjectIdentity, Predicate, RlogConfig,
@@ -22,6 +25,8 @@ pub const BLOCK_ROWS: usize = 8_192;
 pub const DICT_BODIES: usize = 2_000;
 /// `reference_ns_per_row` must lie within this factor of `scan - decode`.
 pub const REFERENCE_BAND: f64 = 2.0;
+/// Fewest repetitions a run accepts.
+pub const MIN_REPS: usize = 3;
 
 /// How the body column is laid out in the object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +70,15 @@ pub struct Fixture {
     pub hit_rows: usize,
     /// Rows holding the word's bytes inside a longer token (not hits).
     pub byte_rows: usize,
+    /// Rows holding neither the word's bytes nor its token.
+    pub absent_rows: usize,
     /// Rows holding a byte at or above 0x80.
     pub non_ascii_rows: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Class {
+/// What a row's body holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowClass {
     Hit,
     Byte,
     Absent,
@@ -234,7 +242,7 @@ fn mixed_case(rng: &mut Rng, word: &str) -> String {
         .collect()
 }
 
-fn body(rng: &mut Rng, cfg: &Config, filler: &[&str], class: Class) -> String {
+fn body(rng: &mut Rng, cfg: &Config, filler: &[&str], class: RowClass) -> String {
     let len = cfg.body_bytes * 3 / 4 + rng.below(cfg.body_bytes / 2 + 1);
     let mut words: Vec<String> = Vec::new();
     let mut total = 0;
@@ -245,9 +253,9 @@ fn body(rng: &mut Rng, cfg: &Config, filler: &[&str], class: Class) -> String {
     }
     let at = rng.below(words.len());
     match class {
-        Class::Absent => {}
-        Class::Hit => words[at] = mixed_case(rng, &cfg.word),
-        Class::Byte => {
+        RowClass::Absent => {}
+        RowClass::Hit => words[at] = mixed_case(rng, &cfg.word),
+        RowClass::Byte => {
             let letter = (b'a' + rng.below(26) as u8) as char;
             let w = mixed_case(rng, &cfg.word);
             words[at] = if rng.below(2) == 0 {
@@ -261,20 +269,20 @@ fn body(rng: &mut Rng, cfg: &Config, filler: &[&str], class: Class) -> String {
 }
 
 /// Row classes with exact counts, in a seeded shuffle.
-fn class_sequence(rng: &mut Rng, hit: usize, byte: usize, absent: usize) -> Vec<Class> {
+fn class_sequence(rng: &mut Rng, hit: usize, byte: usize, absent: usize) -> Vec<RowClass> {
     let mut seq = Vec::with_capacity(hit + byte + absent);
-    seq.extend(std::iter::repeat_n(Class::Hit, hit));
-    seq.extend(std::iter::repeat_n(Class::Byte, byte));
-    seq.extend(std::iter::repeat_n(Class::Absent, absent));
+    seq.extend(std::iter::repeat_n(RowClass::Hit, hit));
+    seq.extend(std::iter::repeat_n(RowClass::Byte, byte));
+    seq.extend(std::iter::repeat_n(RowClass::Absent, absent));
     for i in (1..seq.len()).rev() {
         seq.swap(i, rng.below(i + 1));
     }
     seq
 }
 
-/// The bodies of a fixture, one per row, and its exact counts. The same
-/// config always gives the same bodies.
-pub fn build_bodies(cfg: &Config) -> Result<(Vec<String>, Fixture), String> {
+/// The bodies of a fixture, one per row, its exact counts and each row's
+/// class. The same config always gives the same bodies.
+pub fn build_classified(cfg: &Config) -> Result<(Vec<String>, Vec<RowClass>, Fixture), String> {
     cfg.validate()?;
     let filler = cfg.filler()?;
     let (hit, byte, absent) = cfg.class_counts()?;
@@ -295,20 +303,20 @@ pub fn build_bodies(cfg: &Config) -> Result<(Vec<String>, Fixture), String> {
                     (n * DICT_BODIES / cfg.rows).max(1)
                 }
             };
-            let mut pool = |c: Class, n: usize| -> Vec<String> {
+            let mut pool = |c: RowClass, n: usize| -> Vec<String> {
                 (0..size(n))
                     .map(|_| body(&mut rng, cfg, &filler, c))
                     .collect()
             };
-            let hit_pool = pool(Class::Hit, hit);
-            let byte_pool = pool(Class::Byte, byte);
-            let absent_pool = pool(Class::Absent, absent);
+            let hit_pool = pool(RowClass::Hit, hit);
+            let byte_pool = pool(RowClass::Byte, byte);
+            let absent_pool = pool(RowClass::Absent, absent);
             seq.iter()
                 .map(|&c| {
                     let p = match c {
-                        Class::Hit => &hit_pool,
-                        Class::Byte => &byte_pool,
-                        Class::Absent => &absent_pool,
+                        RowClass::Hit => &hit_pool,
+                        RowClass::Byte => &byte_pool,
+                        RowClass::Absent => &absent_pool,
                     };
                     p[rng.below(p.len())].clone()
                 })
@@ -318,13 +326,142 @@ pub fn build_bodies(cfg: &Config) -> Result<(Vec<String>, Fixture), String> {
     let non_ascii_rows = bodies.iter().filter(|b| !b.is_ascii()).count();
     Ok((
         bodies,
+        seq,
         Fixture {
             rows: cfg.rows,
             hit_rows: hit,
             byte_rows: byte,
+            absent_rows: absent,
             non_ascii_rows,
         },
     ))
+}
+
+/// The bodies of a fixture, one per row, and its exact counts.
+pub fn build_bodies(cfg: &Config) -> Result<(Vec<String>, Fixture), String> {
+    build_classified(cfg).map(|(bodies, _, fx)| (bodies, fx))
+}
+
+/// Body bytes of each row class, borrowed from the built bodies.
+#[derive(Clone, Debug, Default)]
+pub struct ClassSlices<'a> {
+    pub all: Vec<&'a [u8]>,
+    pub absent: Vec<&'a [u8]>,
+    pub byte: Vec<&'a [u8]>,
+    pub hit: Vec<&'a [u8]>,
+}
+
+/// Splits `bodies` by the class the builder gave each row.
+pub fn split_by_class<'a>(bodies: &'a [String], classes: &[RowClass]) -> ClassSlices<'a> {
+    let mut s = ClassSlices::default();
+    for (b, c) in bodies.iter().zip(classes) {
+        s.all.push(b.as_bytes());
+        match c {
+            RowClass::Absent => s.absent.push(b.as_bytes()),
+            RowClass::Byte => s.byte.push(b.as_bytes()),
+            RowClass::Hit => s.hit.push(b.as_bytes()),
+        }
+    }
+    s
+}
+
+/// `PhraseMatcher::matches` hits among the absent, byte-only and hit bodies,
+/// in that order.
+pub fn class_match_counts(matcher: &PhraseMatcher, s: &ClassSlices<'_>) -> [usize; 3] {
+    let count = |rows: &[&[u8]]| rows.iter().filter(|b| matcher.matches(b)).count();
+    [count(&s.absent), count(&s.byte), count(&s.hit)]
+}
+
+/// The mean body length in bytes; `None` for no bodies.
+pub fn mean_body_bytes(bodies: &[String]) -> Option<f64> {
+    (!bodies.is_empty())
+        .then(|| bodies.iter().map(String::len).sum::<usize>() as f64 / bodies.len() as f64)
+}
+
+/// A run of body cells as one byte string with each cell's end offset.
+#[derive(Clone, Debug, Default)]
+pub struct PrecheckBlock {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl PrecheckBlock {
+    pub fn from_cells<'a>(cells: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut b = Self::default();
+        for c in cells {
+            b.bytes.extend_from_slice(c);
+            b.ends.push(b.bytes.len());
+        }
+        b
+    }
+
+    pub fn rows(&self) -> usize {
+        self.ends.len()
+    }
+}
+
+/// `bodies` as pre-check blocks of [`BLOCK_ROWS`] cells.
+pub fn precheck_blocks(bodies: &[String]) -> Vec<PrecheckBlock> {
+    bodies
+        .chunks(BLOCK_ROWS)
+        .map(|c| PrecheckBlock::from_cells(c.iter().map(|b| b.as_bytes())))
+        .collect()
+}
+
+/// The candidate reader pre-check: per block, an ASCII-lowercased copy of the
+/// block's bytes is searched for the lowercased word, and one bit is set per
+/// row holding a match that lies wholly inside its cell.
+pub struct Precheck {
+    finder: memchr::memmem::Finder<'static>,
+    needle_len: usize,
+    scratch: Vec<u8>,
+    bits: Vec<u64>,
+}
+
+impl Precheck {
+    pub fn new(word: &str) -> Self {
+        let needle = word.to_ascii_lowercase().into_bytes();
+        Self {
+            needle_len: needle.len(),
+            finder: memchr::memmem::Finder::new(&needle).into_owned(),
+            scratch: Vec::new(),
+            bits: Vec::new(),
+        }
+    }
+
+    /// Runs the pre-check over `block` and returns the number of bits set.
+    pub fn run(&mut self, block: &PrecheckBlock) -> usize {
+        self.scratch.clear();
+        self.scratch
+            .extend(block.bytes.iter().map(u8::to_ascii_lowercase));
+        self.bits.clear();
+        self.bits.resize(block.rows().div_ceil(64), 0);
+        let mut row = 0usize;
+        let mut pos = 0usize;
+        while let Some(rel) = self.finder.find(&self.scratch[pos..]) {
+            let start = pos + rel;
+            while row < block.ends.len() && block.ends[row] <= start {
+                row += 1;
+            }
+            let Some(&end) = block.ends.get(row) else {
+                break;
+            };
+            if start + self.needle_len <= end {
+                self.bits[row / 64] |= 1u64 << (row % 64);
+                pos = end;
+            } else {
+                pos = start + 1;
+            }
+        }
+        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// Whether the last [`Self::run`] set the bit of `row`.
+    pub fn bit(&self, row: usize) -> bool {
+        self.bits
+            .get(row / 64)
+            .is_some_and(|w| w >> (row % 64) & 1 == 1)
+    }
 }
 
 /// The RLOG object holding `bodies`, one record each, in blocks of
@@ -359,6 +496,18 @@ pub fn build_object(bodies: &[String]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("push: {e}"))?;
     }
     w.finish().map_err(|e| format!("finish: {e}"))
+}
+
+/// Whether the first block's body page of `object` is a dictionary page
+/// (`true`) or a plain page. The writer picks a dictionary when distinct
+/// bodies are at most half of the present bodies, so the first block stands
+/// for the object only when the bodies are drawn alike across blocks, as the
+/// builder draws them.
+pub fn body_page_is_dict(object: &[u8]) -> Result<bool, String> {
+    let m = BodyMatch::regex("x", Some("i"), false).map_err(|e| format!("matcher: {e}"))?;
+    let k =
+        BodyKernelBench::new(object, &rlog_config(), m).map_err(|e| format!("first block: {e}"))?;
+    Ok(k.dict_entries().is_some())
 }
 
 /// The config the object is written and read with.
@@ -410,13 +559,23 @@ pub fn scan_pass(
     })
 }
 
-/// The three per-row figures of one case, in nanoseconds. `None` is a figure
-/// that was not measured.
+/// The figures of one case. `None` is a figure that was not measured. Times
+/// are nanoseconds per row, each the median over the repetitions.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Figures {
     pub decode_ns: Option<f64>,
     pub scan_ns: Option<f64>,
+    /// `PhraseMatcher::matches` over every body.
     pub reference_ns: Option<f64>,
+    pub reference_absent_ns: Option<f64>,
+    pub reference_byte_ns: Option<f64>,
+    pub reference_hit_ns: Option<f64>,
+    pub precheck_ns: Option<f64>,
+    /// The largest max over min of any timed figure's repetitions.
+    pub spread_max: Option<f64>,
+    pub mean_body_bytes: Option<f64>,
+    /// Absent rows over rows, as built.
+    pub absent_fraction: Option<f64>,
 }
 
 /// A case's outcome.
@@ -425,6 +584,8 @@ pub enum Verdict {
     Pass,
     Miss,
     Close,
+    WrongFixture,
+    NoVerdict,
 }
 
 impl Verdict {
@@ -433,6 +594,8 @@ impl Verdict {
             Verdict::Pass => "PASS",
             Verdict::Miss => "MISS",
             Verdict::Close => "CLOSE",
+            Verdict::WrongFixture => "WRONG-FIXTURE",
+            Verdict::NoVerdict => "NO-VERDICT",
         }
     }
 
@@ -442,92 +605,359 @@ impl Verdict {
             Verdict::Pass => 0,
             Verdict::Miss => 1,
             Verdict::Close => 3,
+            Verdict::WrongFixture => 4,
+            Verdict::NoVerdict => 5,
         }
     }
 }
 
+/// The bars a verdict applies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bars {
+    pub min_share: f64,
+    pub max_share: f64,
+    pub min_saving: f64,
+    pub max_spread: f64,
+}
+
+impl Bars {
+    /// Every value finite, the three shares within 0 to 1, `min_share` not
+    /// above `max_share`, `max_spread` at least 1.
+    pub fn new(
+        min_share: f64,
+        max_share: f64,
+        min_saving: f64,
+        max_spread: f64,
+    ) -> Result<Self, String> {
+        let share = |name: &str, v: f64| {
+            if v.is_finite() && (0.0..=1.0).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{name} {v} must be finite and within 0 to 1"))
+            }
+        };
+        share("--min-share", min_share)?;
+        share("--max-share", max_share)?;
+        share("--min-saving", min_saving)?;
+        if min_share > max_share {
+            return Err(format!(
+                "--min-share {min_share} is above --max-share {max_share}"
+            ));
+        }
+        if !(max_spread.is_finite() && max_spread >= 1.0) {
+            return Err(format!(
+                "--max-spread {max_spread} must be finite and at least 1"
+            ));
+        }
+        Ok(Self {
+            min_share,
+            max_share,
+            min_saving,
+            max_spread,
+        })
+    }
+}
+
+/// Repetitions: at least [`MIN_REPS`].
+pub fn validate_reps(reps: usize) -> Result<usize, String> {
+    if reps < MIN_REPS {
+        Err(format!("--reps {reps} is below {MIN_REPS}"))
+    } else {
+        Ok(reps)
+    }
+}
+
+/// What the fixture checks found. All true is a fixture as configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checks {
+    /// Decode and scan row counts, the evaluated count and the ASCII-only
+    /// fixture are as configured.
+    pub scan_counts_ok: bool,
+    /// Matches per class are zero, zero and every hit row.
+    pub class_counts_ok: bool,
+    /// The pre-check set one bit per hit row and per byte-only row.
+    pub precheck_bits_ok: bool,
+    /// The body pages are plain for layout plain, dictionary for dict.
+    pub page_shape_ok: bool,
+    /// Every figure appears once on the line and is finite.
+    pub figures_once: bool,
+}
+
+impl Checks {
+    pub fn all_ok() -> Self {
+        Self {
+            scan_counts_ok: true,
+            class_counts_ok: true,
+            precheck_bits_ok: true,
+            page_shape_ok: true,
+            figures_once: true,
+        }
+    }
+
+    pub fn fixture_ok(&self) -> bool {
+        self.scan_counts_ok && self.class_counts_ok && self.precheck_bits_ok && self.page_shape_ok
+    }
+}
+
 /// `(scan - decode) / scan`, when both figures are present and finite.
-pub fn tokenize_share(f: &Figures) -> Option<f64> {
+///
+/// This is the share of the scan that the whole word predicate adds: the
+/// selection vector, the matcher's ASCII pass and lowercasing, tokenizing,
+/// the match step, and the bloom section read and probe. It is an upper bound
+/// on the tokenizer's share and says nothing about what a pre-check would
+/// remove. It is biased slightly low as a predicate figure: the decode loop
+/// checks `stream_ref` and `ts` for every row and the scan loop only for
+/// surviving rows, so scan minus decode understates the predicate.
+pub fn predicate_share(f: &Figures) -> Option<f64> {
     let (d, s) = (f.decode_ns?, f.scan_ns?);
     let share = (s - d) / s;
     (d.is_finite() && s.is_finite() && share.is_finite()).then_some(share)
 }
 
-/// The verdict of one case. `fixture_ok` is false when a fixture count or the
-/// scan's row counts differ from what was configured.
+/// The share of the scan a pre-check would save, in ns per row over scan:
+/// `(a * (reference_absent - precheck) - (1 - a) * precheck) / scan`, where
+/// `a` is absent rows over rows. An absent row skips the matcher and pays
+/// the pre-check; every other row pays the pre-check and still matches.
+pub fn estimated_saving_share(
+    absent_fraction: f64,
+    reference_absent_ns: f64,
+    precheck_ns: f64,
+    scan_ns: f64,
+) -> f64 {
+    let a = absent_fraction;
+    (a * (reference_absent_ns - precheck_ns) - (1.0 - a) * precheck_ns) / scan_ns
+}
+
+/// [`estimated_saving_share`] of a case's figures, when all four are present
+/// and the result is finite.
+pub fn saving_of(f: &Figures) -> Option<f64> {
+    let v = estimated_saving_share(
+        f.absent_fraction?,
+        f.reference_absent_ns?,
+        f.precheck_ns?,
+        f.scan_ns?,
+    );
+    v.is_finite().then_some(v)
+}
+
+/// The verdict of one case.
 ///
-/// MISS: a figure is missing, not finite or not positive, the fixture is
-/// wrong, scan is not above decode, the share is above `max_share`, or the
-/// reference figure is outside half to twice of `scan - decode`. CLOSE: the
-/// share is below `min_share`. Otherwise PASS.
-pub fn verdict(f: &Figures, fixture_ok: bool, min_share: f64, max_share: f64) -> Verdict {
+/// WRONG-FIXTURE: a count, a per-class match count, the pre-check bit count
+/// or the page shape is not as configured. MISS: a figure is missing,
+/// duplicated, not finite or not positive; scan is not above decode;
+/// `reference_ns` is outside half to twice of `scan - decode` (layout plain
+/// only); `reference_absent` is not above `reference_hit`; the pre-check is
+/// above half of `reference_absent`; `predicate_share` is above `max_share`;
+/// or `spread_max` is above `max_spread`. CLOSE: `predicate_share` is below
+/// `min_share`, or (layout plain only) `estimated_saving_share` is below
+/// `min_saving`. NO-VERDICT: layout dict with no other finding; the reader
+/// matches once per distinct dictionary entry, so a per-row reference cannot
+/// agree with the scan and the reference band and the saving bar are skipped.
+/// Otherwise PASS.
+pub fn verdict(f: &Figures, checks: &Checks, bars: &Bars, layout: Layout) -> Verdict {
+    if !checks.fixture_ok() {
+        return Verdict::WrongFixture;
+    }
     let good = |v: Option<f64>| v.filter(|x| x.is_finite() && *x > 0.0);
-    let (Some(_), Some(scan), Some(reference)) =
-        (good(f.decode_ns), good(f.scan_ns), good(f.reference_ns))
+    let (
+        Some(decode),
+        Some(scan),
+        Some(reference),
+        Some(absent),
+        Some(_),
+        Some(hit),
+        Some(precheck),
+        Some(spread),
+        Some(_),
+    ) = (
+        good(f.decode_ns),
+        good(f.scan_ns),
+        good(f.reference_ns),
+        good(f.reference_absent_ns),
+        good(f.reference_byte_ns),
+        good(f.reference_hit_ns),
+        good(f.precheck_ns),
+        good(f.spread_max),
+        good(f.mean_body_bytes),
+    )
     else {
         return Verdict::Miss;
     };
-    let Some(share) = tokenize_share(f) else {
+    let (Some(share), Some(saving)) = (predicate_share(f), saving_of(f)) else {
         return Verdict::Miss;
     };
-    let Some(decode) = f.decode_ns else {
+    if !checks.figures_once || share <= 0.0 {
         return Verdict::Miss;
-    };
+    }
     let kernel = scan - decode;
-    if !fixture_ok || share <= 0.0 || share > max_share {
+    let plain = layout == Layout::Plain;
+    if plain && (reference < kernel / REFERENCE_BAND || reference > kernel * REFERENCE_BAND) {
         return Verdict::Miss;
     }
-    if reference < kernel / REFERENCE_BAND || reference > kernel * REFERENCE_BAND {
+    if absent <= hit
+        || precheck > absent / 2.0
+        || share > bars.max_share
+        || spread > bars.max_spread
+    {
         return Verdict::Miss;
     }
-    if share < min_share {
+    if share < bars.min_share || (plain && saving < bars.min_saving) {
         return Verdict::Close;
     }
-    Verdict::Pass
+    if plain {
+        Verdict::Pass
+    } else {
+        Verdict::NoVerdict
+    }
 }
 
-/// The exit code of a run over several verdicts: 1 when any is a MISS, else 3
-/// when any is a CLOSE, else 0. An empty run is 1.
+/// The exit code of a run over several verdicts. With mixed cases the first
+/// present of WRONG-FIXTURE (4), MISS (1), CLOSE (3), NO-VERDICT (5) wins,
+/// else 0. An empty run is 1.
 pub fn run_exit_code(verdicts: &[Verdict]) -> i32 {
-    if verdicts.is_empty() || verdicts.contains(&Verdict::Miss) {
-        1
-    } else if verdicts.contains(&Verdict::Close) {
-        3
-    } else {
-        0
+    if verdicts.is_empty() {
+        return 1;
     }
+    for v in [
+        Verdict::WrongFixture,
+        Verdict::Miss,
+        Verdict::Close,
+        Verdict::NoVerdict,
+    ] {
+        if verdicts.contains(&v) {
+            return v.exit_code();
+        }
+    }
+    Verdict::Pass.exit_code()
+}
+
+/// The middle value of `samples`, the mean of the two middle ones for an even
+/// count. `None` for no samples or a non-finite sample.
+pub fn median(samples: &[f64]) -> Option<f64> {
+    if samples.is_empty() || samples.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let mut v = samples.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    })
+}
+
+/// The largest max over min across the repetitions of every timed figure.
+/// `None` when a figure has no sample or a sample is not positive and finite.
+pub fn spread_max(loops: &[Vec<f64>]) -> Option<f64> {
+    let mut worst: Option<f64> = None;
+    for samples in loops {
+        let min = samples.iter().copied().min_by(f64::total_cmp)?;
+        let max = samples.iter().copied().max_by(f64::total_cmp)?;
+        if !(min.is_finite() && max.is_finite() && min > 0.0) {
+            return None;
+        }
+        worst = Some(worst.map_or(max / min, |w| w.max(max / min)));
+    }
+    worst
+}
+
+/// The order of `n` loops in repetition `rep`: the base order rotated by one
+/// position per repetition.
+pub fn rotated_order(n: usize, rep: usize) -> Vec<usize> {
+    (0..n).map(|i| (i + rep) % n).collect()
 }
 
 fn figure(v: Option<f64>) -> String {
     v.map_or_else(|| "none".to_string(), |x| format!("{x:.3}"))
 }
 
-/// The one output line of a case. Each figure appears once.
-pub fn format_line(
-    cfg: &Config,
-    fx: &Fixture,
-    f: &Figures,
-    v: Verdict,
-    fixture_ok: bool,
-) -> String {
+/// The keys of the figures that appear exactly once on a case line, in print
+/// order.
+pub const FIGURE_KEYS: [&str; 11] = [
+    "mean_body_bytes",
+    "decode_ns_per_row",
+    "scan_ns_per_row",
+    "reference_ns_per_row",
+    "reference_absent_ns_per_row",
+    "reference_byte_ns_per_row",
+    "reference_hit_ns_per_row",
+    "precheck_ns_per_row",
+    "predicate_share",
+    "estimated_saving_share",
+    "spread_max",
+];
+
+/// The figures of a case on one line, without a verdict. Each figure appears
+/// once.
+pub fn format_figures(cfg: &Config, fx: &Fixture, f: &Figures) -> String {
     let mut s = String::new();
     let _ = write!(
         s,
         "layout={} absent_share={} body_bytes={} rows={} hit_rows={} byte_rows={} \
-decode_ns_per_row={} scan_ns_per_row={} reference_ns_per_row={} tokenize_share={}",
+absent_rows={} mean_body_bytes={} decode_ns_per_row={} scan_ns_per_row={} \
+reference_ns_per_row={} reference_absent_ns_per_row={} reference_byte_ns_per_row={} \
+reference_hit_ns_per_row={} precheck_ns_per_row={} predicate_share={} \
+estimated_saving_share={} spread_max={}",
         cfg.layout.name(),
         cfg.absent_share,
         cfg.body_bytes,
         fx.rows,
         fx.hit_rows,
         fx.byte_rows,
+        fx.absent_rows,
+        figure(f.mean_body_bytes),
         figure(f.decode_ns),
         figure(f.scan_ns),
         figure(f.reference_ns),
-        figure(tokenize_share(f)),
+        figure(f.reference_absent_ns),
+        figure(f.reference_byte_ns),
+        figure(f.reference_hit_ns),
+        figure(f.precheck_ns),
+        figure(predicate_share(f)),
+        figure(saving_of(f)),
+        figure(f.spread_max),
     );
-    if !fixture_ok {
-        s.push_str(" fixture=WRONG");
+    s
+}
+
+/// Whether every key of [`FIGURE_KEYS`] appears exactly once on `line` with a
+/// finite value.
+pub fn figures_present_once(line: &str) -> bool {
+    FIGURE_KEYS.iter().all(|key| {
+        let needle = format!("{key}=");
+        let mut hits = line
+            .match_indices(&needle)
+            .filter(|(i, _)| *i == 0 || line.as_bytes()[*i - 1] == b' ');
+        let (Some((i, _)), None) = (hits.next(), hits.next()) else {
+            return false;
+        };
+        line[i + needle.len()..]
+            .split(' ')
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .is_some_and(f64::is_finite)
+    })
+}
+
+/// The printed line of a case: the figures, a note for each failed fixture
+/// check, then the verdict.
+pub fn format_line(figures: &str, checks: &Checks, v: Verdict) -> String {
+    let mut s = figures.to_string();
+    for (ok, name) in [
+        (checks.scan_counts_ok, "scan_counts"),
+        (checks.class_counts_ok, "class_counts"),
+        (checks.precheck_bits_ok, "precheck_bits"),
+        (checks.page_shape_ok, "page_shape"),
+    ] {
+        if !ok {
+            let _ = write!(s, " fixture=WRONG({name})");
+        }
+    }
+    if v == Verdict::NoVerdict {
+        s.push_str(
+            " reference_band=skipped saving_bar=skipped reason=dict_reader_matches_once_per_entry",
+        );
     }
     let _ = write!(s, " {}", v.name());
     s
@@ -658,98 +1088,412 @@ mod tests {
         assert!(build_bodies(&cfg(100, f64::NAN, 0.1, Layout::Plain)).is_err());
     }
 
-    fn figs(d: f64, s: f64, r: f64) -> Figures {
+    fn good() -> Figures {
         Figures {
-            decode_ns: Some(d),
-            scan_ns: Some(s),
-            reference_ns: Some(r),
+            decode_ns: Some(10.0),
+            scan_ns: Some(40.0),
+            reference_ns: Some(30.0),
+            reference_absent_ns: Some(40.0),
+            reference_byte_ns: Some(20.0),
+            reference_hit_ns: Some(20.0),
+            precheck_ns: Some(10.0),
+            spread_max: Some(1.1),
+            mean_body_bytes: Some(83.0),
+            absent_fraction: Some(0.75),
         }
     }
 
+    fn bars() -> Bars {
+        Bars::new(0.30, 0.95, 0.15, 1.25).expect("bars")
+    }
+
+    fn judge(f: &Figures) -> Verdict {
+        verdict(f, &Checks::all_ok(), &bars(), Layout::Plain)
+    }
+
     #[test]
-    fn verdict_passes_inside_the_band() {
-        // share (10 - 5) / 10 = 0.5; kernel 5, reference 5.
-        let v = verdict(&figs(5.0, 10.0, 5.0), true, 0.3, 0.95);
+    fn saving_formula_has_exact_values() {
+        // (0.75 * (40 - 10) - 0.25 * 10) / 40 = 20 / 40.
+        let s = estimated_saving_share(0.75, 40.0, 10.0, 40.0);
+        assert_eq!(s.to_bits(), 0.5f64.to_bits());
+        assert_eq!(saving_of(&good()).map(f64::to_bits), Some(0.5f64.to_bits()));
+        // (0.5 * (10 - 12) - 0.5 * 12) / 100 = -7 / 100: a pre-check dearer
+        // than the matcher saves a negative share.
+        let n = estimated_saving_share(0.5, 10.0, 12.0, 100.0);
+        assert_eq!(n.to_bits(), (-0.07f64).to_bits());
+        // No absent rows: the pre-check is pure cost.
+        let z = estimated_saving_share(0.0, 99.0, 10.0, 100.0);
+        assert_eq!(z.to_bits(), (-0.1f64).to_bits());
+    }
+
+    #[test]
+    fn verdict_pass() {
+        let v = judge(&good());
         assert_eq!(v, Verdict::Pass);
         assert_eq!(v.exit_code(), 0);
     }
 
     #[test]
-    fn verdict_is_close_below_the_bar() {
-        // share (10 - 8) / 10 = 0.2 < 0.3.
-        let v = verdict(&figs(8.0, 10.0, 2.0), true, 0.3, 0.95);
-        assert_eq!(v, Verdict::Close);
-        assert_eq!(v.exit_code(), 3);
-        assert_eq!(run_exit_code(&[Verdict::Pass, v]), 3);
-        assert_eq!(run_exit_code(&[Verdict::Miss, v]), 1);
-    }
-
-    #[test]
-    fn verdict_is_miss_when_a_figure_is_absent() {
+    fn verdict_miss_cases() {
+        let cases: Vec<(&str, Figures, Checks)> = vec![
+            (
+                "missing figure",
+                Figures {
+                    precheck_ns: None,
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "not finite",
+                Figures {
+                    scan_ns: Some(f64::NAN),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "not positive",
+                Figures {
+                    reference_byte_ns: Some(0.0),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "duplicated figure",
+                good(),
+                Checks {
+                    figures_once: false,
+                    ..Checks::all_ok()
+                },
+            ),
+            (
+                // kernel 30: 14.9 is below half, 60.1 above twice.
+                "reference below half",
+                Figures {
+                    reference_ns: Some(14.9),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "reference above twice",
+                Figures {
+                    reference_ns: Some(60.1),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "absent not above hit",
+                Figures {
+                    reference_hit_ns: Some(40.0),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "precheck above half of absent",
+                Figures {
+                    precheck_ns: Some(20.1),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                // share (40 - 1) / 40 = 0.975; reference 39 is inside the band.
+                "share above max",
+                Figures {
+                    decode_ns: Some(1.0),
+                    reference_ns: Some(39.0),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+            (
+                "spread above max",
+                Figures {
+                    spread_max: Some(1.26),
+                    ..good()
+                },
+                Checks::all_ok(),
+            ),
+        ];
+        for (name, f, c) in cases {
+            let v = verdict(&f, &c, &bars(), Layout::Plain);
+            assert_eq!(v, Verdict::Miss, "{name}");
+            assert_eq!(v.exit_code(), 1, "{name}");
+        }
+        // The edges pass: reference at half and twice, precheck at half of
+        // absent, spread at the bar.
         for f in [
             Figures {
-                decode_ns: None,
-                ..figs(5.0, 10.0, 5.0)
+                reference_ns: Some(15.0),
+                ..good()
             },
             Figures {
-                scan_ns: None,
-                ..figs(5.0, 10.0, 5.0)
+                reference_ns: Some(60.0),
+                ..good()
             },
-            // Reference 1.0 would sit inside the band of kernel 1.0, so only
-            // the missing figure makes this a MISS.
             Figures {
-                reference_ns: None,
-                ..figs(9.0, 10.0, 1.0)
+                precheck_ns: Some(20.0),
+                ..good()
             },
-            figs(5.0, f64::NAN, 5.0),
-            figs(f64::INFINITY, 10.0, 5.0),
-            figs(5.0, 10.0, 0.0),
-            figs(5.0, 10.0, -1.0),
+            Figures {
+                spread_max: Some(1.25),
+                ..good()
+            },
         ] {
-            let v = verdict(&f, true, 0.3, 0.95);
-            assert_eq!(v, Verdict::Miss, "{f:?}");
-            assert_eq!(v.exit_code(), 1);
+            assert_eq!(judge(&f), Verdict::Pass, "{f:?}");
         }
     }
 
     #[test]
-    fn verdict_is_miss_on_fixture_share_and_reference_disagreement() {
+    fn verdict_close_cases() {
+        // share (40 - 35) / 40 = 0.125 < 0.30; reference 5 matches kernel 5.
+        let low_share = Figures {
+            decode_ns: Some(35.0),
+            reference_ns: Some(5.0),
+            ..good()
+        };
+        // saving (0.75 * 12 - 0.25 * 12) / 40 = 0.15 < 0.2.
+        let low_saving = Figures {
+            reference_absent_ns: Some(24.0),
+            precheck_ns: Some(12.0),
+            ..good()
+        };
+        let strict = Bars::new(0.30, 0.95, 0.2, 1.25).expect("bars");
+        for f in [low_share, low_saving] {
+            let v = verdict(&f, &Checks::all_ok(), &strict, Layout::Plain);
+            assert_eq!(v, Verdict::Close, "{f:?}");
+            assert_eq!(v.exit_code(), 3);
+        }
+        // Saving exactly at the bar passes.
+        let at = Bars::new(0.30, 0.95, 0.15, 1.25).expect("bars");
         assert_eq!(
-            verdict(&figs(5.0, 10.0, 5.0), false, 0.3, 0.95),
-            Verdict::Miss
-        );
-        // share 0.99 > 0.95.
-        assert_eq!(
-            verdict(&figs(0.1, 10.0, 9.9), true, 0.3, 0.95),
-            Verdict::Miss
-        );
-        // scan not above decode.
-        assert_eq!(
-            verdict(&figs(10.0, 10.0, 5.0), true, 0.3, 0.95),
-            Verdict::Miss
-        );
-        // kernel 5: reference 2.4 is below half, 10.1 above twice.
-        assert_eq!(
-            verdict(&figs(5.0, 10.0, 2.4), true, 0.3, 0.95),
-            Verdict::Miss
-        );
-        assert_eq!(
-            verdict(&figs(5.0, 10.0, 10.1), true, 0.3, 0.95),
-            Verdict::Miss
-        );
-        assert_eq!(
-            verdict(&figs(5.0, 10.0, 2.5), true, 0.3, 0.95),
+            verdict(&low_saving, &Checks::all_ok(), &at, Layout::Plain),
             Verdict::Pass
         );
+    }
+
+    #[test]
+    fn verdict_wrong_fixture_for_each_check() {
+        for c in [
+            Checks {
+                scan_counts_ok: false,
+                ..Checks::all_ok()
+            },
+            Checks {
+                class_counts_ok: false,
+                ..Checks::all_ok()
+            },
+            Checks {
+                precheck_bits_ok: false,
+                ..Checks::all_ok()
+            },
+            Checks {
+                page_shape_ok: false,
+                ..Checks::all_ok()
+            },
+        ] {
+            // A missing figure would be a MISS; the fixture wins.
+            let f = Figures {
+                scan_ns: None,
+                ..good()
+            };
+            let v = verdict(&f, &c, &bars(), Layout::Plain);
+            assert_eq!(v, Verdict::WrongFixture, "{c:?}");
+            assert_eq!(v.exit_code(), 4);
+        }
+    }
+
+    #[test]
+    fn verdict_dict_is_no_verdict_and_skips_reference_and_saving() {
+        // Reference 5 is outside the band of kernel 30 and the saving is
+        // 0.15 below a 0.2 bar; neither is judged for dict.
+        let f = Figures {
+            reference_ns: Some(5.0),
+            reference_absent_ns: Some(24.0),
+            precheck_ns: Some(12.0),
+            ..good()
+        };
+        let strict = Bars::new(0.30, 0.95, 0.2, 1.25).expect("bars");
+        let v = verdict(&f, &Checks::all_ok(), &strict, Layout::Dict);
+        assert_eq!(v, Verdict::NoVerdict);
+        assert_eq!(v.exit_code(), 5);
+        // The same figures are judged for plain.
         assert_eq!(
-            verdict(&figs(5.0, 10.0, 10.0), true, 0.3, 0.95),
-            Verdict::Pass
-        );
-        // A CLOSE share with a disagreeing reference is a MISS, not a CLOSE.
-        assert_eq!(
-            verdict(&figs(8.0, 10.0, 9.0), true, 0.3, 0.95),
+            verdict(&f, &Checks::all_ok(), &strict, Layout::Plain),
             Verdict::Miss
         );
+        // A dict case still MISSes on a missing figure and CLOSEs on share.
+        let missing = Figures {
+            precheck_ns: None,
+            ..f
+        };
+        assert_eq!(
+            verdict(&missing, &Checks::all_ok(), &strict, Layout::Dict),
+            Verdict::Miss
+        );
+        let low = Figures {
+            decode_ns: Some(35.0),
+            ..f
+        };
+        assert_eq!(
+            verdict(&low, &Checks::all_ok(), &strict, Layout::Dict),
+            Verdict::Close
+        );
+    }
+
+    #[test]
+    fn run_exit_code_priority_is_4_1_3_5_0() {
+        use Verdict::*;
+        assert_eq!(run_exit_code(&[]), 1);
+        assert_eq!(run_exit_code(&[Pass, Pass]), 0);
+        assert_eq!(run_exit_code(&[Pass, NoVerdict]), 5);
+        assert_eq!(run_exit_code(&[NoVerdict, Close, Pass]), 3);
+        assert_eq!(run_exit_code(&[Close, Miss, NoVerdict]), 1);
+        assert_eq!(run_exit_code(&[Miss, WrongFixture, Close]), 4);
+        assert_eq!(run_exit_code(&[WrongFixture]), 4);
+        assert_eq!(run_exit_code(&[Close]), 3);
+        assert_eq!(run_exit_code(&[Miss]), 1);
+    }
+
+    #[test]
+    fn bars_refuse_bad_values() {
+        let ok = (0.30, 0.95, 0.15, 1.25);
+        assert!(Bars::new(ok.0, ok.1, ok.2, ok.3).is_ok());
+        assert!(Bars::new(0.0, 1.0, 0.0, 1.0).is_ok());
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        for (a, b, c, d) in [
+            (nan, ok.1, ok.2, ok.3),
+            (ok.0, nan, ok.2, ok.3),
+            (ok.0, ok.1, nan, ok.3),
+            (ok.0, ok.1, ok.2, nan),
+            (-0.1, ok.1, ok.2, ok.3),
+            (ok.0, 1.1, ok.2, ok.3),
+            (ok.0, inf, ok.2, ok.3),
+            (ok.0, ok.1, 1.5, ok.3),
+            (ok.0, ok.1, -0.5, ok.3),
+            (0.9, 0.5, ok.2, ok.3),
+            (ok.0, ok.1, ok.2, 0.99),
+            (ok.0, ok.1, ok.2, inf),
+        ] {
+            assert!(Bars::new(a, b, c, d).is_err(), "{a} {b} {c} {d}");
+        }
+    }
+
+    #[test]
+    fn reps_below_three_are_refused() {
+        assert!(validate_reps(2).is_err());
+        assert!(validate_reps(0).is_err());
+        assert_eq!(validate_reps(3), Ok(3));
+        assert_eq!(validate_reps(5), Ok(5));
+    }
+
+    #[test]
+    fn median_spread_and_rotation() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), Some(2.5));
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[1.0, f64::NAN, 2.0]), None);
+        // max over min per loop: 4/2 = 2 and 3/1.5 = 2; the larger wins.
+        let loops = vec![vec![2.0, 4.0, 3.0], vec![1.5, 3.0, 2.0]];
+        assert_eq!(spread_max(&loops), Some(2.0));
+        let loops = vec![vec![2.0, 3.0, 2.5], vec![1.0, 5.0, 2.0]];
+        assert_eq!(spread_max(&loops), Some(5.0));
+        assert_eq!(spread_max(&[vec![0.0, 1.0]]), None);
+        assert_eq!(spread_max(&[vec![]]), None);
+        assert_eq!(rotated_order(3, 0), vec![0, 1, 2]);
+        assert_eq!(rotated_order(3, 1), vec![1, 2, 0]);
+        assert_eq!(rotated_order(3, 4), vec![1, 2, 0]);
+        assert_eq!(rotated_order(7, 6), vec![6, 0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn class_counts_and_precheck_bits_are_exact_on_a_small_fixture() {
+        let c = cfg(20_000, 0.756, 0.2411, Layout::Plain);
+        let (bodies, classes, fx) = build_classified(&c).expect("builds");
+        let s = split_by_class(&bodies, &classes);
+        assert_eq!(s.all.len(), 20_000);
+        assert_eq!(s.absent.len(), fx.absent_rows);
+        assert_eq!(s.byte.len(), fx.byte_rows);
+        assert_eq!(s.hit.len(), fx.hit_rows);
+        assert_eq!(fx.absent_rows, 15_120);
+        assert_eq!(fx.hit_rows, 4_822);
+        assert_eq!(fx.byte_rows, 58);
+        let m = PhraseMatcher::new(&c.word);
+        assert_eq!(class_match_counts(&m, &s), [0, 0, fx.hit_rows]);
+        let mut pre = Precheck::new(&c.word);
+        let mut bits = 0;
+        for (b, chunk) in precheck_blocks(&bodies)
+            .iter()
+            .zip(classes.chunks(BLOCK_ROWS))
+        {
+            bits += pre.run(b);
+            for (row, class) in chunk.iter().enumerate() {
+                assert_eq!(pre.bit(row), *class != RowClass::Absent, "row {row}");
+            }
+        }
+        assert_eq!(bits, fx.hit_rows + fx.byte_rows);
+        let mean = mean_body_bytes(&bodies).expect("mean");
+        let total: usize = bodies.iter().map(String::len).sum();
+        assert_eq!(mean.to_bits(), (total as f64 / 20_000.0).to_bits());
+    }
+
+    fn cells(v: &[&str]) -> PrecheckBlock {
+        PrecheckBlock::from_cells(v.iter().map(|c| c.as_bytes()))
+    }
+
+    #[test]
+    fn precheck_sets_no_bit_for_a_match_across_a_cell_boundary() {
+        // "err" ends one cell and "or" begins the next: the concatenation
+        // holds "error" but neither cell does.
+        let mut pre = Precheck::new("error");
+        let split = cells(&["xxerr", "orzz"]);
+        assert_eq!(pre.run(&split), 0);
+        assert!(!pre.bit(0));
+        assert!(!pre.bit(1));
+        // The same bytes in one cell set the bit.
+        let whole = cells(&["xxerror", "zz"]);
+        assert_eq!(pre.run(&whole), 1);
+        assert!(pre.bit(0));
+        assert!(!pre.bit(1));
+    }
+
+    #[test]
+    fn precheck_finds_a_match_overlapping_a_boundary_match() {
+        // "xab" + "aba" concatenates to "xababa": the match at 1 spans the
+        // cells, the overlapping match at 3 lies wholly inside cell 1.
+        let mut pre = Precheck::new("aba");
+        assert_eq!(pre.run(&cells(&["xab", "aba"])), 1);
+        assert!(!pre.bit(0));
+        assert!(pre.bit(1));
+    }
+
+    #[test]
+    fn precheck_is_ascii_case_insensitive_and_handles_empty_cells() {
+        let mut pre = Precheck::new("Error");
+        let block = cells(&["an ERROR here", "", "none", "eRrOr", ""]);
+        assert_eq!(pre.run(&block), 2);
+        assert!(pre.bit(0));
+        assert!(!pre.bit(1));
+        assert!(!pre.bit(2));
+        assert!(pre.bit(3));
+        assert!(!pre.bit(4));
+        assert!(!pre.bit(5));
+    }
+
+    #[test]
+    fn page_shape_follows_the_layout() {
+        for (layout, dict) in [(Layout::Plain, false), (Layout::Dict, true)] {
+            let c = cfg(20_000, 0.756, 0.2411, layout);
+            let (bodies, _) = build_bodies(&c).expect("builds");
+            let object = build_object(&bodies).expect("object");
+            assert_eq!(body_page_is_dict(&object), Ok(dict), "{layout:?}");
+        }
     }
 
     #[test]
@@ -759,22 +1503,66 @@ mod tests {
             rows: 100,
             hit_rows: 10,
             byte_rows: 10,
+            absent_rows: 80,
             non_ascii_rows: 0,
         };
-        let f = figs(5.0, 10.0, 5.0);
-        let line = format_line(&c, &fx, &f, Verdict::Pass, true);
+        let figures = format_figures(&c, &fx, &good());
+        assert!(figures_present_once(&figures), "{figures}");
+        let line = format_line(&figures, &Checks::all_ok(), Verdict::Pass);
         for key in [
             "rows=100 ",
             "hit_rows=10 ",
             "byte_rows=10 ",
-            "decode_ns_per_row=5.000 ",
-            "scan_ns_per_row=10.000 ",
-            "reference_ns_per_row=5.000 ",
-            "tokenize_share=0.500 ",
+            "absent_rows=80 ",
+            "mean_body_bytes=83.000 ",
+            "decode_ns_per_row=10.000 ",
+            "scan_ns_per_row=40.000 ",
+            "reference_ns_per_row=30.000 ",
+            "reference_absent_ns_per_row=40.000 ",
+            "reference_byte_ns_per_row=20.000 ",
+            "reference_hit_ns_per_row=20.000 ",
+            "precheck_ns_per_row=10.000 ",
+            "predicate_share=0.750 ",
+            "estimated_saving_share=0.500 ",
         ] {
             assert_eq!(line.matches(key).count(), 1, "{key} in {line}");
         }
+        assert_eq!(line.matches("spread_max=1.100").count(), 1);
         assert!(line.ends_with(" PASS"));
         assert!(!line.contains('\n'));
+        assert!(!line.contains("tokenize_share"));
+        // A duplicated, missing or non-finite figure is not present once.
+        assert!(!figures_present_once(&format!(
+            "{figures} spread_max=1.100"
+        )));
+        assert!(!figures_present_once(
+            &figures.replace(" spread_max=", " other=")
+        ));
+        let none = Figures {
+            precheck_ns: None,
+            ..good()
+        };
+        assert!(!figures_present_once(&format_figures(&c, &fx, &none)));
+        assert!(!figures_present_once(
+            &figures.replace("scan_ns_per_row=40.000", "scan_ns_per_row=NaN")
+        ));
+        // A figure whose key ends another key's name is not counted for it.
+        assert!(!figures_present_once(
+            &figures.replace(" reference_ns_per_row=", " x_reference_ns_per_row=")
+        ));
+    }
+
+    #[test]
+    fn line_notes_wrong_fixture_and_no_verdict() {
+        let figures = "x=1";
+        let c = Checks {
+            page_shape_ok: false,
+            ..Checks::all_ok()
+        };
+        let line = format_line(figures, &c, Verdict::WrongFixture);
+        assert_eq!(line, "x=1 fixture=WRONG(page_shape) WRONG-FIXTURE");
+        let line = format_line(figures, &Checks::all_ok(), Verdict::NoVerdict);
+        assert!(line.contains("reference_band=skipped saving_bar=skipped reason="));
+        assert!(line.ends_with(" NO-VERDICT"));
     }
 }
