@@ -208,11 +208,12 @@ sum differs from the sum of the rows.
 
 ### Target size and byte budget
 
-Each run reports four figures, in the text table's `target_bytes` line
+Each run reports five figures, in the text table's `target_bytes` line
 and in the JSON, once each: `target_bytes` (the log router's
 `IngestConfig::target_bytes`), `budget_limit_bytes` (the ceiling, `null` when
-unlimited), `budget_peak_bytes` (the shared budget's highest in-flight
-estimate) and `budget_sheds` (requests it shed). Two checks use them:
+unlimited), `backstop_bytes` (the resolved per-buffer memory backstop),
+`budget_peak_bytes` (the shared budget's highest in-flight estimate) and
+`budget_sheds` (requests it shed). Two checks use them:
 `budget_sheds_zero` fails when `budget_sheds` is above 0, and
 `budget_peak_positive` fails when lines were stored and the peak is 0. A shed
 request is a 429, so it also fails `http_failures_zero`.
