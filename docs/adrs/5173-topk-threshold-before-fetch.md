@@ -1285,7 +1285,179 @@ Applied by T5. No band this ADR sets is widened.
 
 ## Task decomposition
 
-PENDING: tasks
+Stage A only, plus its re-measure. Five waves. No wave holds two tasks in
+one crate; the three ravel-sql tasks are sequential, so a file two of
+them name is never edited by two at once. Each task adds its own
+`changelog.d` fragment. **No task carries more than one behaviour change
+that can alter rows**, and each names it. Risk is medium where a defect
+can change an answer: each such change removes a fetch on a test the scan
+already applies after the fetch, or moves a statement between two routes
+that both exist today.
+
+| ID | Wave | Title | Crates | Risk | Deps |
+|---|---|---|---|---|---|
+| T1 | 1 | A unit carries its `ts` pair, and the take tests it | ravel-sql | medium | none |
+| T2 | 2 | On the threshold route an object at or under the plan bound is one unplanned unit | ravel-sql | medium | T1 |
+| T3 | 3 | The fast path refuses a TopK whose catalog spans do not separate its objects | ravel-sql | medium | T1, T2 |
+| T4 | 4 | The route is reachable through the HTTP SQL endpoint under `--cache-admit tail` | ravel-server | low | T3 |
+| T5 | 4 | The kit: new stats keys, the scan-byte leak exemption, the shape rule, row capture, bands | benchmarks/searchbench | low | T3 |
+| T6 | 5 | Re-measure Q68 to Q75, compare their rows, and measure a small ranged GET | operator | low | T1 to T5 |
+
+T3 waits for T2 because a statement moved off the fast path must not
+meet the whole-object plan read of a small object (decision 2).
+
+**The oracle.** T1 creates
+`crates/ravel-sql/tests/logs_topk_threshold_fetch.rs` and its helper
+`assert_matches_oracle`, which T2, T3 and T4 reuse. It runs a statement
+through `ravel_sql::build_session` with TopK filter pushdown on and off,
+as `logs_topk_threshold_skip.rs` does (its lines 7-11), and asserts:
+
+- the tie-aware comparison of decision 3: equal multisets of `ts`, and
+  equal rows for every `ts` that is unique among the matching rows;
+  equal rows outright when the sort keys are total;
+- that every block is decoded at most once and none is lost:
+  `blocksScanned + blocksSkippedByThreshold + blocksSkippedBeforeFetch`
+  plus the blocks of unplanned units skipped at the take equals the
+  surviving blocks the fixture defines, and the scan's `rows_consumed`
+  (mod.rs:483) equals the snapshot's row count;
+- that the recording store saw no GET for a unit counted as skipped.
+
+The fixture is new, because the eight-segment, six-block one cannot hold
+these cases: several row groups per segment, several streams per segment
+so block bounds are not monotone inside one, a late segment, rows that
+tie on `ts` across blocks and segments at the cut, a declared key column
+with a key index, and objects in three size classes (at or under the
+block-range threshold, between it and the plan bound, above the plan
+bound), with the two bounds set through the fetcher so small fixtures
+reach them.
+
+### T1: the unit's pair and the test at the take (ravel-sql)
+
+The one behaviour change that can alter rows: a planned unit whose own
+pair the bound excludes is not fetched.
+
+Predicted files: `crates/ravel-sql/src/logs_scan/plan.rs`, `scan.rs`,
+`mod.rs` and `threshold.rs`; `crates/ravel-sql/src/stats_json.rs` and
+`executor.rs`; new `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`;
+the proptest seed file under `crates/ravel-sql/proptest-regressions/`;
+re-pinned figures in
+`crates/ravel-sql/tests/logs_topk_global_block_order.rs`,
+`topk_threshold_skip_order.rs` and `logs_topk_threshold_skip.rs`;
+`docs/query-engine.md`; the files of ADR-2677 and ADR-0102 under
+`docs/adrs/`; one `changelog.d` fragment.
+
+It also adds, with no effect on rows, the counters and the scan byte
+split of decision 6. The split gives each unit open its own accounting
+handle, merged into the scan entry when the unit finishes, as the plan
+pass does for its probes (plan.rs:907-913). A test whose pinned skip
+count moves is re-pinned with the reason in the commit message; none is
+deleted.
+
+Acceptance tests:
+
+- `a_unit_the_bound_excludes_is_never_fetched`, descending and
+  ascending, in `logs_topk_threshold_fetch.rs`. Hand-driven as
+  `topk_threshold_skip_order.rs` drives its scan (its `drive`, line
+  444): one partition, the test publishes the bound through the sort's
+  own dynamic filter at a fixed point. It asserts the exact list of
+  scan-phase GET ranges issued after the publish (one run per unit whose
+  pair the bound does not exclude, in queue order),
+  `blocksSkippedBeforeFetch` equal to the excluded units' owned blocks,
+  and the oracle. It must fail against (i) a take that still tests the
+  segment's catalog span, which fetches every unit of a segment whose
+  span straddles the bound, and (ii) a pair taken from the first block
+  of the unit, or of an ascending run's first row group, which excludes
+  a unit holding a newer block of an interleaved stream and returns
+  other rows than the oracle. A third variant, a non-strict comparison,
+  must fail the case with ties and a second sort key.
+- `a_unit_with_an_unbounded_block_is_never_excluded`, in `plan.rs` over
+  synthetic level-0 entries, since the writer cannot produce them: a
+  group with an absent entry, a group with an inverted entry, and an
+  unplanned unit with an inverted catalog span. It asserts each carries
+  no pair, or an inverted one, and is fetched under every bound in both
+  directions. It must fail against (i) a pair folded over the bounded
+  blocks only, and (ii) the sort key's `i64::MAX` or `i64::MIN` sentinel
+  handed to the test as the pair's other end.
+- `threshold_fetch_returns_the_oracle_rows`, end to end at 1, 2 and 8
+  partitions, every case through `assert_matches_oracle`: descending and
+  ascending; `ts` alone with ties at the cut; ties with a second sort
+  key; `LIMIT` with `OFFSET`; a late row; a window that cuts a segment;
+  fewer than `k` matches; `k` larger than a unit; a pending erasure; a
+  late-materialized `SELECT *`, whose phase-1 scan carries the filter; a
+  statement with a `FilterExec` above the scan (a `severity_num`
+  comparison); a statement on the KEY_IDX route, over a planned object
+  and a probed one; an object at or under the block-range threshold;
+  `ASC NULLS FIRST`, which must skip nothing. It must fail against (i) a
+  pair read from level 0 by a block's position in the survivor list
+  where the unit's `indices` are whole-object block numbers, which reads
+  another block's bounds once any block is pruned, and (ii) a skipped
+  unit whose rows are not counted as consumed, or which is returned to
+  the queue and fetched by a second take.
+- `every_unit_is_fetched_once_or_excluded_once`, a proptest in `plan.rs`
+  over random block bounds (inverted and absent ones included), random
+  groupings into units, partition counts and sequences of valid bounds
+  in any order, loosening included. It asserts each unit is fetched or
+  excluded exactly once and that no excluded unit holds a row of the
+  model's top `k`. It must fail against (i) a floor tested against the
+  pair's minimum, and (ii) an exclusion decided from the unit's sort key.
+- `the_topk_filter_bounds_nothing_before_k_rows_and_every_bound_is_met`,
+  in `logs_topk_threshold_fetch.rs`. It drives DataFusion's own sort
+  with a fetch over a hand-fed stream and reads `topk_bound` after every
+  batch. It asserts no bound before `k` rows (`k + m` with an offset)
+  have been fed, and for every bound read after that, that at least `k`
+  fed rows lie on the kept side of it. It records whether any bound was
+  looser than the one before, and fails if one was, so a dependency
+  upgrade that breaks the comment at threshold.rs:9-11 is seen. It must
+  fail against (i) a bound read from an unconfirmed filter and (ii) a
+  floor read where the sort is ascending.
+
+What these add over the two existing tests the issue names:
+
+- `crates/ravel-sql/tests/logs_topk_threshold_skip.rs` compares an oracle
+  run with a skipping run and records, per key, the first GET and the
+  GET count (its `Run` struct, lines 364-376). It records no byte range,
+  so it passes today, when every skipped block's bytes were fetched. The
+  new tests pin the ranges.
+- `q73_shape_plans_from_the_tail_sections`
+  (crates/ravel-sql/tests/logs_has_word_plan_bytes.rs:2340-2390) pins the
+  plan's tail bytes and the rows, and says at lines 2387-2389 that it
+  leaves block counts unpinned because they depend on interleaving. The
+  hand-driven test removes the interleaving and pins them.
+
+### T2: small objects stay one unit on the route (ravel-sql)
+
+The one behaviour change that can alter rows: on the threshold route an
+object at or under the plan bound is unplanned whatever the count of such
+objects.
+
+Predicted files: `crates/ravel-sql/src/logs_scan/plan.rs`;
+`crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`;
+`docs/query-engine.md`; the file of ADR-2677; one `changelog.d`
+fragment.
+
+Acceptance tests, in `logs_topk_threshold_fetch.rs`, on a fixture with
+fewer objects at or under the plan bound than partitions:
+
+- `small_objects_are_one_unplanned_unit_under_a_topk`. It asserts the
+  plan entry's `wholeObjectWireBytes` and `plan_full_reads` are 0, that
+  the recording store saw exactly one whole-object GET for each small
+  object the bound did not exclude and none for one it did, and the
+  oracle. It must fail against (i) the partition-count rule left in
+  force on the route, which reads each small object whole in the plan,
+  and (ii) small objects planned and published one row group at a time,
+  which under a tail-scope cache reads an object once per unit.
+- `a_keyed_plan_on_the_route_reads_no_blocks_byte`. A `has_word`
+  statement and one with a key arm: the plan's ranges share no byte with
+  BLOCKS beyond a suffix probe, a small object above the block-range
+  threshold gets its KEY_IDX probe and stays unplanned, and each unit's
+  pair equals the bounds computed from the fixture. It must fail against
+  (i) a small object sent through the whole-object plan read and (ii) a
+  probed object dropped from the queue when its key is present.
+- `without_a_topk_the_count_rule_stands`: the same fixture with no
+  `ORDER BY` plans the small objects as today. It must fail against a
+  rule keyed on the read cache alone.
+
+PENDING: tasks-2
 
 ## What the review could not determine
 
