@@ -32,6 +32,10 @@ pub struct MetricsLoadReport {
     pub skip_rows_requested: u64,
     /// The file's total row count, read from the Parquet footer.
     pub file_total_rows: u64,
+    /// Root columns in the input file, read from the Parquet footer.
+    pub input_columns_total: u64,
+    /// Root columns the load decoded, as [`LoadReport::input_columns_read`].
+    pub input_columns_read: u64,
     /// Points acked durable. This is NOT the row count: a classic-histogram
     /// data point of `n` finite bounds explodes into `n + 2` or `n + 3`
     /// points out of `n` rows, and it is the reachability signal a caller of
@@ -1210,6 +1214,8 @@ pub(super) async fn load_metrics_with(
     // One sequential cursor, not the logs path's K stride cursors: a classic
     // histogram's data point is a CONTIGUOUS run of rows, and interleaving
     // far-apart file regions inside one batch would split every such run.
+    let source_columns = mapping.source_columns();
+    let input_columns = InputColumns::of(&metadata, &source_columns);
     let mut cursors = open_stride_cursors(
         &input,
         &metadata,
@@ -1217,6 +1223,7 @@ pub(super) async fn load_metrics_with(
         1,
         batch_rows,
         batch_rows,
+        &source_columns,
     )?;
     let Some(cursor) = cursors.pop() else {
         return Err(LoadError::Setup(
@@ -1230,6 +1237,8 @@ pub(super) async fn load_metrics_with(
     report.rows_skipped = skip_rows.min(total_rows);
     report.skip_rows_requested = skip_rows;
     report.file_total_rows = total_rows;
+    report.input_columns_total = input_columns.total;
+    report.input_columns_read = input_columns.read;
 
     let is_monotonic_sum = mapping.kind == Some(MetricKindArg::Counter);
     let mut state = MetricsDecodeState {

@@ -1283,6 +1283,17 @@ pub(super) fn string_resource_chunk_order_warnings(
         .collect()
 }
 
+/// The two input-column lines of a load summary (issue #5199): the root
+/// columns in the Parquet file and the ones the load decoded.
+pub(super) fn input_columns_lines(total: u64, read: u64) -> String {
+    if read == 0 {
+        return format!(
+            "  input_columns_total : {total}\n  input_columns_read  : none (no row groups)\n"
+        );
+    }
+    format!("  input_columns_total : {total}\n  input_columns_read  : {read}\n")
+}
+
 /// Print the metrics load's completion summary to stdout.
 fn print_metrics_summary(report: &MetricsLoadReport) {
     let secs = report.elapsed.as_secs_f64();
@@ -1295,6 +1306,10 @@ fn print_metrics_summary(report: &MetricsLoadReport) {
     println!("  signal           : metrics");
     println!("  rows_skipped     : {}", report.rows_skipped);
     println!("  rows_written     : {}", report.rows_processed);
+    print!(
+        "{}",
+        input_columns_lines(report.input_columns_total, report.input_columns_read)
+    );
     println!("  points_written   : {}", report.points_written);
     if report.histogram_points_exploded > 0 {
         println!(
@@ -1322,6 +1337,10 @@ fn print_spans_summary(report: &SpansLoadReport) {
     // One source row is exactly one span on this path, so there is no second
     // record count to print beside it.
     println!("  rows_written     : {}", report.rows_processed);
+    print!(
+        "{}",
+        input_columns_lines(report.input_columns_total, report.input_columns_read)
+    );
     println!("  rows/sec         : {rows_per_sec:.0}");
     println!("  objects written  : {}", report.objects_written());
     print_spans_attrs_dropped(report, AttrsDroppedScope::Complete);
@@ -1415,6 +1434,10 @@ fn print_summary(report: &LoadReport, fold_covered: bool) {
     println!("bulk load complete");
     println!("  rows_skipped     : {}", report.rows_skipped);
     println!("  rows_written     : {}", report.rows_processed);
+    print!(
+        "{}",
+        input_columns_lines(report.input_columns_total, report.input_columns_read)
+    );
     println!("  rows/sec         : {rows_per_sec:.0}");
     println!("  objects written  : {}", report.objects_written());
     println!("  elapsed          : {secs:.3}s");
