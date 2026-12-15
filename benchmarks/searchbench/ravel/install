@@ -24,9 +24,7 @@ done
 
 # Before anything is stopped or cleared, so a refused run leaves the previous
 # run's server and state as they were.
-size="$("$SB_HERE/data-size")" || sb_die "cannot measure the tenant's objects before the load"
-[ "$size" = 0 ] \
-  || sb_die "tenant $RAVEL_SB_TENANT already holds $size bytes in s3://$RAVEL_SB_BUCKET; load into a fresh RAVEL_SB_TENANT"
+sb_refuse_nonempty_tenant
 
 "$SB_HERE/stop"
 find "$RAVEL_SB_STATE_DIR" -mindepth 1 -maxdepth 1 ! -name stamps.log -exec rm -rf {} + \

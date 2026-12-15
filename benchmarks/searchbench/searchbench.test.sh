@@ -559,6 +559,60 @@ RC=0
 check "load: refuses an unset RAVEL_SB_SERVER_BIN before calling ravel-cli" \
   eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_BIN "$TMP/err" && [ ! -e "$TMP/loadcli.calls" ]'
 
+# load and install refuse a tenant that holds objects, before they stop, start
+# or call ravel-cli. A copy of the adapter carries stub data-size, stop, start
+# and parquet_rows.py that log their calls; ravel-cli is a stub that logs and
+# fails.
+RF="$TMP/refuse"
+mkdir -p "$RF/adapter" "$RF/bin"
+cp "$ADAPTER"/* "$RF/adapter/"
+printf '#!/bin/sh\necho "$0" >>"%s/calls"\nexit 0\n' "$RF" >"$RF/adapter/stop"
+printf '#!/bin/sh\necho "$0" >>"%s/calls"\nexit 0\n' "$RF" >"$RF/adapter/start"
+printf 'print(1)\n' >"$RF/adapter/parquet_rows.py"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/cli.calls"\nexit 1\n' "$RF" >"$RF/cli"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/aws"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/curl"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/jq"
+chmod +x "$RF"/adapter/stop "$RF"/adapter/start "$RF/cli" "$RF"/bin/*
+# refuse_run VERB MODE: MODE is a size to print, or "fail" for a data-size that exits 1.
+refuse_run() {
+  rm -f "$RF/calls" "$RF/cli.calls"
+  rm -rf "$RF/state"
+  mkdir -p "$RF/state"
+  printf 'tok\n' >"$RF/state/token"
+  if [ "$2" = fail ]; then
+    printf '#!/bin/sh\necho boom >&2\nexit 1\n' >"$RF/adapter/data-size"
+  else
+    printf '#!/bin/sh\necho %s\n' "$2" >"$RF/adapter/data-size"
+  fi
+  chmod +x "$RF/adapter/data-size"
+  RC=0
+  (PATH="$RF/bin:$PATH" RAVEL_SB_CLI_BIN="$RF/cli" RAVEL_SB_SERVER_BIN="$RF/cli" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=1 RAVEL_SB_HTTP_PORT=1 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r \
+    RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+    RAVEL_SB_STATE_DIR="$RF/state" SEARCHBENCH_DATA_DIR="$TMP/loaddata" "$RF/adapter/$1") \
+    >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+refused_before_work() {
+  [ "$RC" = 1 ] && [ ! -e "$RF/cli.calls" ] && [ ! -e "$RF/calls" ]
+}
+refuse_run load 12345
+check "load: a tenant holding 12345 bytes is refused with install's message" \
+  eval 'grep -qxF "ravel adapter: tenant t already holds 12345 bytes in s3://b; load into a fresh RAVEL_SB_TENANT" "$TMP/err"'
+check "load: a non-empty tenant exits 1 with no ravel-cli call and no stop or start" refused_before_work
+refuse_run load fail
+check "load: a data-size that fails is a refusal, not an empty tenant" \
+  eval 'grep -q "cannot measure the tenant" "$TMP/err"'
+check "load: a failing data-size exits 1 with no ravel-cli call and no stop or start" refused_before_work
+refuse_run load 0
+check "load: a tenant of 0 bytes proceeds to the declaration step" \
+  eval '[ "$(grep -c -- "^--store s3 --tenant-hash-unkeyed typed-attr-column set t " "$RF/cli.calls")" = 1 ] && [ "$(wc -l <"$RF/cli.calls" | tr -d " ")" = 1 ]'
+check "load: a tenant of 0 bytes draws no refusal" eval '! grep -q "already holds" "$TMP/err"'
+refuse_run install 12345
+check "install: a tenant holding 12345 bytes is refused with the same message" \
+  eval 'grep -qxF "ravel adapter: tenant t already holds 12345 bytes in s3://b; load into a fresh RAVEL_SB_TENANT" "$TMP/err"'
+check "install: a non-empty tenant exits 1 before stop, start or ravel-cli" refused_before_work
+
 check "parquet_rows.py: a file with no Parquet trailer is an error, not a count" eval '
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
     && grep -q "no PAR1 trailer" "$TMP/err" && [ ! -s "$TMP/out" ]'
