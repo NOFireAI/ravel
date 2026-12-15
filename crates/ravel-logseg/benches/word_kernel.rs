@@ -276,7 +276,12 @@ fn bench(c: &mut Criterion) {
             let planted = (0..ROWS).filter(|i| i % 100 < percent).count();
             let plain_rows: Vec<&str> = plain.iter().map(String::as_str).collect();
             let dict_rows: Vec<&str> = (0..ROWS).map(|i| pooled[draws[i]].as_str()).collect();
-            assert_eq!(naive_kept(&plain_rows, &q.phrases, 1), planted, "{}: planted", q.name);
+            assert_eq!(
+                naive_kept(&plain_rows, &q.phrases, 1),
+                planted,
+                "{}: planted",
+                q.name
+            );
             for (page, (object, cfg), dict, rows) in [
                 ("plain", block_object(&plain, |i| i, 1), None, &plain_rows),
                 (
@@ -293,8 +298,16 @@ fn bench(c: &mut Criterion) {
                 for (selection, every) in [("dense", 1), ("sparse", 64)] {
                     let name = format!("{}_absent{absent}/{page}/{selection}", q.name);
                     let expected = naive_kept(rows, &q.phrases, every);
-                    assert_eq!(k.reference(every).expect("reference"), expected, "{name}: reference rows kept");
-                    assert_eq!(k.run_default(every).expect("kernel"), expected, "{name}: rows kept");
+                    assert_eq!(
+                        k.reference(every).expect("reference"),
+                        expected,
+                        "{name}: reference rows kept"
+                    );
+                    assert_eq!(
+                        k.run_default(every).expect("kernel"),
+                        expected,
+                        "{name}: rows kept"
+                    );
                     group.bench_function(BenchmarkId::new("reference", &name), |b| {
                         b.iter(|| black_box(&k).reference(every));
                     });
