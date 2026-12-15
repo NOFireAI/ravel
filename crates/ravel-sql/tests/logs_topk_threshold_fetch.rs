@@ -29,19 +29,22 @@
 //! holds no byte of a row group and the store sees every row group read.
 //!
 //! Stream `j`'s record `i` of the object of rank `r` has `ts` offset
-//! `20r + 3i + j`. Within an object the three streams cover the same span, and
-//! the writer lays rows out stream by stream, so block bounds are not monotone
-//! inside an object and the row group that holds one stream's last block and
-//! the next stream's first spans nearly the whole object. Consecutive
-//! ranks start 20 apart and a large object spans 36, so objects overlap and a
-//! `ts` value recurs across objects, never inside one. Index 9, written late, holds rank 0, the oldest data. Two rows are
+//! `20r + 3i + j + s`, where `s` is 9, 0 or 18 for the stream the writer lays
+//! out first, second or third ([`STREAM_SHIFT`]). The writer lays rows out
+//! stream by stream, so inside an object block bounds fall and then rise, a
+//! block's bounds are not those of the block at the same position in another
+//! stream, and the row group that holds one stream's last block and the next
+//! stream's first spans most of the object. Consecutive ranks start 20 apart
+//! and every object spans more, so objects overlap and a `ts` value recurs
+//! across objects, never inside one. Index 9, written late, holds rank 0,
+//! the oldest data. Two rows are
 //! late: the rank-0 large object holds one at offset 300, above every other
 //! row, and the rank-9 large object one at offset -40, below every other.
 //!
 //! Every record carries `uid`, a declared `I64` column the writer indexes in
 //! KEY_IDX: the stream's position in the writer's stream order, plus 10 in the
 //! objects of rank 3, 7 and 11 (one of each class), which therefore hold no
-//! `uid = 1`. A record whose `(i + j) % 4 == 1` has severity 5, the rest 9.
+//! `uid` of 0, 1 or 2. A record whose `(i + j) % 4 == 1` has severity 5, the rest 9.
 //!
 //! [`ObjectModel`] reads each object back: its blocks' stored bounds, the
 //! rows each block holds, its row groups and their byte extents.
@@ -110,6 +113,10 @@ const TOTAL_BLOCKS: usize = TOTAL_ROWS / RECORDS_PER_BLOCK;
 /// columns for the late-materialization rewrite to fire.
 const WIDE_COLUMNS: usize = 12;
 
+/// What a stream adds to its rows' `ts`, by its position in the writer's
+/// stream order. Multiples of 3, so no two rows of an object share a `ts`.
+const STREAM_SHIFT: [i64; STREAMS] = [9, 0, 18];
+
 /// `ts` offsets of the two late rows.
 const LATE_NEW: i64 = 300;
 const LATE_OLD: i64 = -40;
@@ -176,7 +183,7 @@ fn object_rows(object: usize) -> Vec<Row> {
     for stream in 0..STREAMS {
         for i in 0..n {
             let mut row = Row {
-                ts: (20 * rank + 3 * i + stream) as i64,
+                ts: (20 * rank + 3 * i + stream) as i64 + STREAM_SHIFT[stream_position(stream)],
                 body: format!("line r{rank:02} j{stream} i{i:02}"),
                 uid: stream_position(stream) as i64 + if rank % 4 == 3 { 10 } else { 0 },
                 severity: if (i + stream) % 4 == 1 { 5 } else { 9 },
@@ -1168,6 +1175,16 @@ async fn threshold_fetch_returns_the_oracle_rows() {
             ..Statement::new("KEY_IDX, ascending", "ts, body", 10)
         },
         Statement {
+            predicate: "uid = 2".to_string(),
+            blocks: Blocks::Key(2),
+            total_order: true,
+            ..Statement::new(
+                "KEY_IDX on the last stream, descending",
+                "ts DESC, body",
+                10,
+            )
+        },
+        Statement {
             total_order: true,
             skips: Skips::Nothing,
             ..Statement::new("ASC NULLS FIRST", "ts ASC NULLS FIRST, body", 12)
@@ -1196,10 +1213,12 @@ async fn threshold_fetch_returns_the_oracle_rows() {
                     "a FilterExec sits above the scan:\n{}",
                     run.explain
                 ),
-                "KEY_IDX, descending" | "KEY_IDX, ascending" => {
+                "KEY_IDX, descending"
+                | "KEY_IDX, ascending"
+                | "KEY_IDX on the last stream, descending" => {
                     assert!(
                         run.metric("segments_pruned_by_key_index") > 0,
-                        "KEY_IDX drops the objects that hold no uid = 1:\n{}",
+                        "KEY_IDX drops the objects that hold no such uid:\n{}",
                         run.explain
                     );
                     // The oracle decoded exactly the blocks KEY_IDX names
@@ -1563,42 +1582,49 @@ fn discriminating_point(fixture: &Fixture, descending: bool, touching: bool) -> 
 }
 
 /// A run with no bound published reads the units in queue order: a planned
-/// unit as one range inside each of its row groups, an unplanned object
-/// whole. Returns each unit's reads.
+/// unit as one range inside each run of adjacent row groups it owns, an
+/// unplanned object whole. Returns each unit's reads.
 async fn reads_per_unit(descending: bool, second_key: bool) -> Vec<Vec<Read>> {
     let run = drive(descending, second_key, None).await;
     let fixture = &run.fixture;
     let units = queue(fixture, descending);
     let reads = fixture.data_reads(&run.reads);
+    // A planned unit's row groups as `(first, last)` per run of adjacent ones.
+    let runs = |unit: &Unit| -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &g in &unit.groups {
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == g => *last = g,
+                _ => runs.push((g, g)),
+            }
+        }
+        runs
+    };
     assert_eq!(
         reads.len(),
-        units.iter().map(|u| u.groups.len().max(1)).sum::<usize>(),
-        "one data GET per row group of a planned unit and one per unplanned object: \
-         {reads:?}\n{units:?}"
+        units.iter().map(|u| runs(u).len().max(1)).sum::<usize>(),
+        "one data GET per run of adjacent row groups of a planned unit and one per unplanned \
+         object: {reads:?}\n{units:?}"
     );
     let mut next = reads.iter();
     let mut per_unit = Vec::new();
     for unit in &units {
         let object = &fixture.objects[unit.object];
-        let mine: Vec<Read> = next
-            .by_ref()
-            .take(unit.groups.len().max(1))
-            .cloned()
-            .collect();
+        let runs = runs(unit);
+        let mine: Vec<Read> = next.by_ref().take(runs.len().max(1)).cloned().collect();
         for read in &mine {
             assert_eq!(read.key, object.key, "units are read in queue order");
         }
         if unit.planned() {
-            for (read, &g) in mine.iter().zip(&unit.groups) {
-                let group = &object.groups[g];
+            for (read, &(first, last)) in mine.iter().zip(&runs) {
+                let (start, end) = (object.groups[first].start, object.groups[last].end);
                 let ReadRange::Range(from, to) = read.range else {
                     panic!("a planned unit is read by range: {read:?}");
                 };
                 assert!(
-                    group.start <= from && to <= group.end,
-                    "a planned unit's read stays inside its own row group: {read:?} in {}..{}",
-                    group.start,
-                    group.end
+                    start <= from && to <= end,
+                    "a planned unit's read stays inside its own row groups: {read:?} in \
+                     {start}..{end}"
                 );
             }
         } else {
