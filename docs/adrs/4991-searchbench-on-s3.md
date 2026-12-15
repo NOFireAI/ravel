@@ -410,3 +410,24 @@ for it: ADR-5171 decision 5 leaves the band to a pre-registration on the
 tracking issue before the next 1B run. `cold_s3_gets_common` and its band stay
 as they are, in store calls, and the request figures of earlier runs stay as
 recorded.
+
+## Amendment (2026-12-15): every adapter server runs in --mode query
+
+<!-- amendment-applies: none reason="the Decision named no server mode, so this adds a method decision and retires no wording" -->
+
+Until this change the adapter passed no `--mode`, so its servers ran in mode
+all, with the maintenance loop and the scheduled fold. From this change every
+start passes `--mode query` and refuses any other mode in
+`RAVEL_SB_SERVER_EXTRA_FLAGS`, and refuses `--disable-maintenance`. A server
+already running is left alone only when its start record shows query mode.
+
+Mode all with `--disable-maintenance` was rejected because that process still
+runs the scheduled fold, which can write to the tenant.
+
+The check on issue 5194 shows no timing change from the mode. At 32
+partitions, Q01 had a cold median of 6.13 s on the older binary in mode all
+against 6.30 s on main in query mode, and a hot median of 5.66 s against
+5.65 s.
+
+Runs published before this amendment ran in mode all, and their figures stay
+as recorded.

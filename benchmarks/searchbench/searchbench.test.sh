@@ -370,6 +370,114 @@ else
   printf 'skip start hash refusal: running as root, which reads any file\n'
 fi
 
+# --- start: query mode only ---------------------------------------------------
+# mode_argv FILE passes when the argv in FILE (one argument per line) holds
+# the word --mode exactly once and the next word is query, or holds --mode=query
+# once and no other mode word.
+mode_argv() {
+  awk '
+    prev == "--mode" { nval++; val = $0 }
+    $0 == "--mode" { nmode++ }
+    $0 ~ /^--mode=/ { neq++; eqval = $0 }
+    { prev = $0 }
+    END {
+      ok = (nmode == 1 && neq == 0 && nval == 1 && val == "query") \
+        || (nmode == 0 && neq == 1 && eqval == "--mode=query")
+      exit !ok
+    }' "$1"
+}
+printf -- '--store\ns3\n' >"$TMP/argv-nomode"
+printf -- '--mode\nall\n' >"$TMP/argv-modeall"
+printf -- '--mode\nquery\n--mode\nquery\n' >"$TMP/argv-modetwice"
+printf -- '--mode\nquery\n' >"$TMP/argv-modeq"
+check "mode_argv: the check refuses an argv with no --mode" eval '! mode_argv "$TMP/argv-nomode"'
+check "mode_argv: the check refuses --mode all" eval '! mode_argv "$TMP/argv-modeall"'
+check "mode_argv: the check refuses --mode twice" eval '! mode_argv "$TMP/argv-modetwice"'
+check "mode_argv: the check accepts --mode query once" mode_argv "$TMP/argv-modeq"
+
+# start_extra EXTRA: ./start with RAVEL_SB_SERVER_EXTRA_FLAGS=EXTRA and the
+# argv-server fake; exit code in RC, stderr in $TMP/err. A started server's
+# argv is waited for, bounded.
+start_extra() {
+  rm -f "$TMP/argv-start"
+  RC=0
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$1" RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 \
+    RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  if [ "$RC" = 0 ]; then
+    for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
+  fi
+}
+# last_stamp: the last " start " line of stamps.log.
+last_stamp() { grep ' start n=' "$STATE/stamps.log" | tail -n 1; }
+n_starts() { grep -c ' start n=' "$STATE/stamps.log" 2>/dev/null || true; }
+"$ADAPTER/stop"
+
+start_extra ""
+check "start: with no extra flags passes --mode query exactly once" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -cx -- --mode "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start" \
+    && last_stamp | grep -q " mode=query " && grep -q -- "--mode query" "$TMP/err"'
+check "start: the stamp puts mode=query between sha256= and flags=, and extra= last" \
+  eval 'last_stamp | grep -qE " sha256=[0-9a-f]+ mode=query flags=.+ extra=[^ ]*\$"'
+"$ADAPTER/stop"
+
+start_extra "--mode query --store-get-concurrency 8"
+check "start: --mode query in the extra flags is not added twice" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -cx -- --mode "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start"'
+check "start: the stamp's extra= field still reads the flags as given" \
+  eval '[ "$(last_stamp | sed "s/.* extra=//; s/\\\\ / /g")" = "--mode query --store-get-concurrency 8" ]'
+"$ADAPTER/stop"
+
+start_extra "--mode=query"
+check "start: --mode=query in the extra flags starts with no second mode word" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -c -- "^--mode" "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start"'
+"$ADAPTER/stop"
+
+for refused in "--mode all" "--mode=all" "--mode maintain" "--base x --mode" "--disable-maintenance" \
+  "--disable-maintenance=true" "--mode query --mode all"; do
+  count_before="$(cat "$STATE/server.count")"
+  starts_before="$(n_starts)"
+  rm -f "$STATE/server.pid"
+  start_extra "$refused"
+  check "start: refuses extra flags '$refused'" \
+    eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_EXTRA_FLAGS "$TMP/err" && [ ! -e "$STATE/server.pid" ] \
+      && [ ! -e "$TMP/argv-start" ] && [ "$(cat "$STATE/server.count")" = "$count_before" ] \
+      && [ "$(n_starts)" = "$starts_before" ]'
+done
+
+# A running server whose start record shows no query mode is refused.
+start_extra ""
+check "start: starts for the already-running cases" eval '[ "$RC" = 0 ]'
+n="$(cat "$STATE/server.count")"
+starts_before="$(n_starts)"
+stamps_before="$(wc -l <"$STATE/stamps.log")"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server with a mode=query record is left alone and writes no stamp" \
+  eval '[ "$RC" = 0 ] && [ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ]'
+cp "$STATE/stamps.log" "$TMP/stamps.keep"
+sed -i "/ start n=$n /s/ mode=query / /; /\\ start n=$n /s/ extra=.*/ extra=''/" "$STATE/stamps.log"
+pid_before="$(cat "$STATE/server.pid")"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server not in query mode is refused, names ./stop, stays alive" \
+  eval '[ "$RC" = 1 ] && grep -q "\./stop" "$TMP/err" && grep -q "pid $pid_before" "$TMP/err" \
+    && kill -0 "$pid_before" 2>/dev/null'
+rm -f "$STATE/server.count"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server with no server.count is refused" \
+  eval '[ "$RC" = 1 ] && grep -q "\./stop" "$TMP/err"'
+printf '%s\n' "$n" >"$STATE/server.count"
+cp "$TMP/stamps.keep" "$STATE/stamps.log"
+"$ADAPTER/stop"
+
 # load checks what its last steps need before it ingests anything.
 mkdir -p "$TMP/loaddata"
 cp "$HERE/testdata/upstream-tags.txt" "$TMP/loaddata/part_000.parquet"
