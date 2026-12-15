@@ -107,6 +107,7 @@ flowchart LR
      hot bucket. Shard 1's 5,470 s bucket stays one task.
    - It is the right setting once rows are spread, which ADR-5008 does for
      the benchmark, but it does not remove the per-row growth.
+     (Narrowed: see the bucket concurrency amendment below.)
 2. **Parallelize within one bucket** (decode, rebuild and encode on separate
    tasks, or the two-level merge for resident single-stream buckets).
    - It hides the O(k) cost behind more cores rather than removing it. At
@@ -140,7 +141,8 @@ Each band would count as a miss outside it.
 - **1B compaction.** Shard 1's 428.6M-row bucket is predicted at 3 to
   4.5 µs/row, so 1,300 to 1,950 s instead of 5,470 s. With ADR-5008's spread
   and `--bucket-concurrency 8`, the 1B compaction phase is then bounded by
-  the largest bucket rather than by the sum of buckets.
+  the largest bucket rather than by the sum of buckets. (Narrowed: see the
+  bucket concurrency amendment below.)
 - **Memory.** The heap holds one `(i64, usize, usize)` per open head: a few
   tens of kilobytes at 1,604 inputs.
 
@@ -153,3 +155,56 @@ Each band would count as a miss outside it.
 
 T1 is high risk: compaction writes the objects that replace L0 data. It rides
 alone in its wave and dispatches at `effort: high`.
+
+## Amendment (2026-12-15): eight buckets at once do not fit the merge budget on the 1B corpus
+
+<!-- amendment-applies: sections="Consequences|Rejected alternatives" pointer="bucket concurrency amendment" -->
+
+The Consequences section expected that, with ADR-5008's spread and
+`--bucket-concurrency 8`, the 1B compaction phase is bounded by the largest
+bucket and not by the sum of buckets. Issue #5187 measured otherwise. The
+decision itself, the heap of heads, is unchanged.
+
+What was measured, on m8gd.4xlarge with S3 in us-east-1:
+
+- Run searchbench-20261214T165301Z-25049-9034, main 4a7fb7c74, at
+  `--bucket-concurrency 1`. The pass took 2,723 s for eight buckets with 0.93
+  of 16 cores busy. The buckets hold 401 or 801 inputs and 78.9 to 181.7
+  million records. Every bucket merged in resident mode with no hot stream.
+- Run searchbench-20261215T071148Z-34982-18677, the same commit, at
+  `--bucket-concurrency 3`. The three 401-input buckets compacted with the
+  same part counts as before (36, 38 and 35), each 32 to 35% slower than
+  alone. The five 801-input buckets were refused with
+  `MergeCursorBudgetExceeded`. Nothing was published for them and their L0
+  inputs stayed live.
+
+Why 8 does not fit. `compact-tenant` gives each of N concurrent buckets
+20 GiB / N as its cursor budget and as its resident ceiling
+(`per_bucket_config` in services/ravel-cli/src/maintain.rs). A bucket merges
+in resident mode only when its raw row groups, the pass floor and the cursor
+charge of its largest stream left on cursors fit that ceiling (`plan_merge_with`
+in crates/ravel-maintain/src/rlog.rs).
+
+| N | ceiling per bucket, bytes | outcome on this corpus |
+|---|---|---|
+| 1 | 21,474,836,480 | all eight resident, no hot stream (measured) |
+| 3 | 7,158,278,826 | the five 801-input buckets refused (measured) |
+| 8 | 2,684,354,560 | below the 7,158,278,826 that already refused those five |
+
+At 8 no bucket has a resident plan at all. A bucket's raw row groups plus
+the pass floor of 1,572,864,000 bytes came to 2,710,209,414 to 4,042,516,457
+bytes in the run at 1, and every one of those is above 2,684,354,560.
+
+What replaces the expectation. On this corpus the compaction phase is
+bounded by the sum of the bucket walls, divided by the number of buckets the
+memory budget admits at once, times the slowdown of running side by side.
+The slowdown measured at 3 was 1.32 to 1.35 on resident merges, with process
+CPU unchanged and the added time inside part PUTs. A bucket concurrency
+above 1 needs a cursor budget set for the corpus, and the default split does
+not provide one at 3 or more. Issue #5187 carries the measurement that
+chooses the setting and the budget for the benchmark; this ADR does not
+predict it.
+
+Rejected alternative 1 said bucket concurrency "is the right setting once
+rows are spread". That holds only together with a budget sized to the
+corpus.
