@@ -4131,11 +4131,14 @@ struct LogScanStream {
     ///
     /// Ranged opens are prefetched up to the share, so the column-chunk bytes
     /// this partition holds are bounded by the share times one segment's
-    /// projected bytes. A whole-object open is prefetched one at a time and
+    /// projected bytes, or its whole object where the coverage crossover
+    /// reads it whole. A whole-object open is prefetched one at a time and
     /// last in the slot (issue #5191): only once the current open has
     /// resolved, and only while the budget's unreserved bytes are at least
-    /// the object's size times the partition count plus one. A partition
-    /// then holds at most two whole objects, the current one and the next.
+    /// the object's size times the partition count plus one. At most two of
+    /// a partition's opens are then issued on the whole-object route, the
+    /// current one and the next; a ranged open whose coverage crossover
+    /// reads its object whole is not counted in that bound.
     ///
     /// `1`, no prefetch, everywhere else: on the striped route, under a
     /// pushed `fetch`, which may stop the partition before segments it would

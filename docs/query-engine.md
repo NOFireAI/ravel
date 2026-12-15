@@ -679,14 +679,35 @@ hold (the whole-object prefetch amendment to ADR-2414):
    times the statement's partition count plus one.
 
 A whole-object prefetch is the last entry of its slot: nothing, ranged or
-whole, is issued behind it until it is consumed. So a partition holds at most
-two whole objects, its current one and the next, and a statement at most twice
-its partition count. The headroom of rule 4 is read once, when the prefetch
-would be issued, and is not a reservation: the prefetch's own reservation is
-still the only admission, and a refused one is handled like any refused
-prefetch (below). Once the prefetch has reserved its object, the check has
-left at least the partition count times that object's size unreserved, room
-for an object of that size per partition. On a fixture whose objects are near
+whole, is issued behind it until it is consumed, and the next whole-object
+open is issued only once it has been consumed, at its segment's turn
+(`a_resolved_whole_object_prefetch_holds_the_next_until_its_turn`). So at most
+two of a partition's opens are issued on the whole-object route, its current
+one and the next. That is not a bound on the whole objects a partition holds.
+A ranged-route open still reads its object whole, in one GET, when its
+projected pages turn out to cover the object (the coverage crossover above),
+up to `share - 2` ranged prefetches can sit in the slot ahead of the
+whole-object prefetch, and rule 4 applies to none of them. A partition holds
+at most two whole objects, and a statement at most twice its partition count,
+only while every other open in its slot reads ranged; otherwise every one of
+its at most `share` opens can hold its whole object.
+
+The headroom of rule 4 is a reading, not a reservation. It is read once, when
+the prefetch would be issued: after the current open has reserved, and before
+the prefetch, or any ranged prefetch issued ahead of it in the same top-up,
+has reserved anything, since those reserve when they are first polled, after
+the top-up has issued them. Nothing holds the bytes it read: a ranged
+prefetch of the same top-up, a sibling partition or another statement can
+reserve them first. The prefetch's own reservation is still the only
+admission, so the budget is never overshot. When that reservation is
+refused, the typed refusal waits in the slot until the segment's turn and is
+then handled like any refused current open (below): the statement's pipeline
+is turned off for the rest of the statement, every partition's unconsumed
+prefetches are dropped, and the open is retried once, whole
+(`a_refused_whole_object_prefetch_is_retried_at_its_turn`). Only when no
+other reservation lands between the reading and the prefetch's own does the
+check leave at least the partition count times that object's size
+unreserved, room for an object of that size per partition. On a fixture whose objects are near
 one size, at the smallest budget the sequential walk completes in, no
 whole-object prefetch is issued and the pipelined walk is the sequential walk,
 with no refused open (`a_tight_budget_runs_the_sequential_walk`). The scan
@@ -696,7 +717,9 @@ whole-object open that met rules 1 to 3 but not rule 4 in
 shown by `ravel-cli sql explain --analyze`, and are not yet summed into
 `SqlStats::scan_timing`. Pinned by `a_whole_object_open_is_prefetched_one_ahead`,
 `a_whole_object_prefetch_waits_for_the_current_open`,
-`the_whole_object_headroom_boundary_is_exact` and
+`the_whole_object_headroom_boundary_is_exact`,
+`a_resolved_whole_object_prefetch_holds_the_next_until_its_turn`,
+`a_refused_whole_object_prefetch_is_retried_at_its_turn` and
 `a_ranged_open_is_prefetched_behind_a_whole_object_open` (ravel-sql
 `logs_scan::scan`).
 
@@ -713,8 +736,10 @@ it have been emitted.
 Each prefetched open holds the fetched bytes of its segment, reserved against
 the fetcher's memory budget like any open's: a ranged prefetch its projected
 column chunks, a whole-object prefetch the whole object. A partition holds at
-most `share` opens, of which at most two read whole, and a statement at most
-its partition count times that. The budget
+most `share` opens, of which at most two were issued on the whole-object
+route; a ranged-route open whose coverage crossover reads whole holds its
+whole object too. A statement holds at most its partition count times that.
+The budget
 is one process-wide budget shared by every partition of every statement, so it
 can refuse an open the sequential walk would not have held at the same time.
 A statement keeps every partition's unconsumed prefetches in one pool, a slot
@@ -766,7 +791,15 @@ the prefetch's GET had been issued; the pipeline being off, nothing is
 prefetched behind it
 (`a_revoked_whole_object_prefetch_reopens_whole_at_its_turn`). A dropped
 stream releases its slot's prefetches with the plan still alive
-(`a_dropped_stream_releases_a_whole_object_prefetch`). Two opens are never
+(`a_dropped_stream_releases_a_whole_object_prefetch`). A prefetch dropped
+unconsumed, by a revocation, by a dropped stream or by a cancelled statement,
+keeps whatever GET it had issued, and the bytes that GET had returned, in the
+scan-phase request and byte figures, and records no whole-object open, no
+segment opened and no data object touched: those are recorded when a
+prefetch is consumed at its turn. So a `LIMIT` that is not pushed into the
+scan, whose consumer stops polling once it has its rows, can cost up to one
+whole-object GET per partition beyond the sequential walk's, from the
+whole-object prefetch, on top of what its ranged prefetches had read. Two opens are never
 prefetched: every open on the striped route, and the `attrs_raw` fallback
 reopen, which leaves the prefetches behind it in flight and consumes them
 after the reopened scan ends. A refused `attrs_raw` reopen drops the

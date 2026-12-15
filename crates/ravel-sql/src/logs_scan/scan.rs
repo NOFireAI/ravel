@@ -1286,8 +1286,10 @@ impl LogScanStream {
     /// current open has resolved, so its own reservation is taken), when no
     /// whole-object prefetch is already in the slot, and when the fetch
     /// memory budget's unreserved bytes are at least the object's size times
-    /// the partition count plus one; it is then the slot's last entry, so a
-    /// partition holds at most two whole objects, the current and the next.
+    /// the partition count plus one; it is then the slot's last entry, so at
+    /// most two of a partition's opens are issued on the whole-object route,
+    /// the current and the next. The headroom is read before this call's
+    /// prefetches have reserved, which they do when first polled.
     /// A whole-object open refused only by that headroom is counted in
     /// `whole_object_prefetch_headroom_skips` and opens at its turn.
     fn top_up_prefetch(&mut self, cx: &mut Context<'_>, current_resolved: bool) -> DFResult<()> {
@@ -4834,12 +4836,12 @@ mod fast_path_prefetch_tests {
 
     /// Partition 0 of a two-partition whole-object exec, executed alone,
     /// under a fetch budget of `limit`: its rows, `prefetch_memory_reopens`,
-    /// `prefetch_revocations`, and the scan phase's GETs, or the error the
-    /// stream ended with. Every reservation is checked released first.
+    /// `prefetch_revocations`, the scan phase's GETs and
+    /// `whole_object_prefetches`, or the error the stream ended with. Every reservation is checked released first.
     async fn budgeted_whole(
         limit: u64,
         pipelined: bool,
-    ) -> Result<(Vec<i64>, usize, usize, u64), DataFusionError> {
+    ) -> Result<(Vec<i64>, usize, usize, u64, usize), DataFusionError> {
         use ravel_types::accounting::AccountedOp;
 
         let (store, segments) = fixture(None).await;
@@ -4866,14 +4868,15 @@ mod fast_path_prefetch_tests {
             metric_total(plan.as_ref(), "prefetch_memory_reopens"),
             metric_total(plan.as_ref(), "prefetch_revocations"),
             accounting.scan().snapshot().s3_requests(AccountedOp::Get),
+            metric_total(plan.as_ref(), "whole_object_prefetches"),
         ))
     }
 
     /// Issue #5191. At the smallest budget the sequential whole-object walk
-    /// completes in, the pipelined walk never issues a whole-object prefetch
-    /// the headroom rule would let the budget refuse: same rows, no refused
-    /// open, no revocation, exactly one GET per object. One byte below, both
-    /// walks fail with the typed refusal.
+    /// completes in, the pipelined walk issues no whole-object prefetch
+    /// (`whole_object_prefetches` reads 0): same rows, no refused open, no
+    /// revocation, exactly one GET per object. One byte below, both walks
+    /// fail with the typed refusal.
     ///
     /// Fails against no headroom rule: the prefetch is refused, consumed at
     /// its turn, and retried (`prefetch_memory_reopens` reads 1).
@@ -4898,9 +4901,9 @@ mod fast_path_prefetch_tests {
         assert_eq!(sequential.0, rows_of(&[0, 2, 4]));
         assert_eq!(pipelined.0, sequential.0);
         assert_eq!(
-            (pipelined.1, pipelined.2, pipelined.3),
-            (0, 0, 3),
-            "no refused open, no revocation, one GET per object"
+            (pipelined.1, pipelined.2, pipelined.3, pipelined.4),
+            (0, 0, 3, 0),
+            "no refused open, no revocation, one GET per object, no whole-object prefetch"
         );
         for pipelined in [false, true] {
             let err = budgeted_whole(fits - 1, pipelined)
@@ -5076,6 +5079,146 @@ mod fast_path_prefetch_tests {
         );
         assert_eq!(piped, sequential.scan().snapshot());
         assert_eq!(metric_total(&plan, "whole_object_prefetches"), 0);
+    }
+
+    /// Issue #5191. One ahead counts from the current segment, not from the
+    /// pending open: with segment 0 the current segment and one of its
+    /// batches still to emit, segment 2's whole-object GET resolved and the
+    /// stream polled again, no GET for segment 4 has been issued. Once
+    /// segment 0 is drained and segment 2 is consumed, segment 4's GET is
+    /// issued while segment 2 still has batches to emit.
+    ///
+    /// Fails against issuing the next whole-object open as soon as the
+    /// pending one resolves (segment 4 is held while segment 0 is current).
+    #[tokio::test]
+    async fn a_resolved_whole_object_prefetch_holds_the_next_until_its_turn() {
+        let (store, segments) = fixture(None).await;
+        let gate = store.hold(Op::Get, Some(key(4)), Occurrence::Always);
+        let plan = exec_with(
+            whole_fetcher(&store, 8),
+            &segments,
+            2,
+            PhaseAccounting::new(),
+        );
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+
+        let mut rows = next_rows(&mut stream, "segment 0's first batch").await;
+        rows.extend(next_rows(&mut stream, "segment 0's second batch").await);
+        assert!(
+            holds_open_prefetch(&plan, 0),
+            "segment 2's whole-object GET has resolved"
+        );
+        rows.extend(next_rows(&mut stream, "segment 0's third batch").await);
+        assert_eq!(
+            rows,
+            vec![0, 1, 2],
+            "segment 0 is still the current segment"
+        );
+        assert!(
+            !held_on(&gate, 4) && !opened(&plan, 4),
+            "no GET for segment 4 while segment 0 is current"
+        );
+        assert_eq!(metric_total(&plan, "whole_object_prefetches"), 1);
+
+        rows.extend(next_rows(&mut stream, "segment 0's last batch").await);
+        rows.extend(next_rows(&mut stream, "segment 2's first batch").await);
+        assert_eq!(rows, vec![0, 1, 2, 3, 2 * SPAN]);
+        assert!(
+            held_on(&gate, 4),
+            "segment 4's GET is issued once segment 2 is the current segment"
+        );
+        assert_eq!(metric_total(&plan, "whole_object_prefetches"), 2);
+
+        let releaser = release_all(gate);
+        rows.extend(drain(&mut stream).await.expect("the scan completes"));
+        releaser.abort();
+        assert_eq!(rows, rows_of(&[0, 2, 4]));
+    }
+
+    /// Whether partition `p`'s slot holds a prefetch that resolved with the
+    /// fetch memory budget's typed refusal.
+    fn holds_refused_prefetch(exec: &LogsScanExec, p: usize) -> bool {
+        exec.prefetch_pool
+            .slot(p)
+            .expect("slot")
+            .prefetched
+            .iter()
+            .any(|f| matches!(&f.open, PrefetchOpen::Ready { opened, .. } if matches!(&**opened, Err(e) if is_fetch_memory_refusal(e))))
+    }
+
+    /// Issue #5191. A whole-object prefetch the budget refuses (not revoked)
+    /// is retried at its own turn. Partition 0 owns small segments 0 and 4,
+    /// read whole, and a large segment 2 that a `ts`-only projection routes
+    /// ranged, whose coverage crossover (forced at 0) then reads it whole in
+    /// one GET. Segment 0's open resolves in the first poll, so segment 2's
+    /// ranged prefetch and segment 4's whole-object prefetch are pushed in
+    /// the same top-up: segment 4's headroom is read before segment 2 has
+    /// reserved anything, passes, and segment 4's own reservation is then
+    /// refused behind segment 2's. The refusal waits in the slot until
+    /// segment 4's turn, after segments 0 and 2 have emitted every row, and
+    /// is retried once there, whole; the rows are the sequential walk's.
+    ///
+    /// Fails against reporting a refused prefetch at its turn instead of
+    /// retrying it (the stream ends with the typed refusal).
+    #[tokio::test]
+    async fn a_refused_whole_object_prefetch_is_retried_at_its_turn() {
+        const LARGE: usize = 8 * 1024;
+        let fillers = [0, 0, LARGE, 0, 0, 0];
+        let (store, segments) = fixture_sized(&fillers, None, FaultPlan::empty()).await;
+        let (s0, s2, s4) = (
+            segments[0].object_size,
+            segments[2].object_size,
+            segments[4].object_size,
+        );
+        let threshold = s0.max(s4);
+        assert!(s2 > 4 * threshold);
+        // Segment 4's headroom, read with segment 0 held: `limit - s0`, at
+        // least `3 * s4` for two partitions.
+        let limit = s0 + s2 + s4 - 1;
+        assert!(limit - s0 >= 3 * s4, "segment 4's headroom check passes");
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(limit));
+        let backend = Arc::clone(&store) as Arc<dyn ObjectStoreBackend>;
+        let fetcher = LogSegmentFetcher::new(Arc::clone(&backend))
+            .with_block_range(
+                BlockRangeFetcher::new(backend)
+                    .with_suffix_len(256)
+                    .with_coverage_threshold(0.0),
+            )
+            .with_block_range_threshold(threshold)
+            .with_max_concurrent_gets(8)
+            .with_memory_budget(Arc::clone(&budget));
+        let plan = exec_with(fetcher, &segments, 2, PhaseAccounting::new());
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+
+        let mut rows = next_rows(&mut stream, "segment 0's first batch").await;
+        assert!(
+            holds_refused_prefetch(&plan, 0),
+            "segment 4's whole-object prefetch was refused"
+        );
+        assert!(holds_open_prefetch(&plan, 0), "segment 2's open fits");
+        assert_eq!(metric_total(&plan, "whole_object_prefetches"), 1);
+        for _ in 1..(2 * BLOCKS) {
+            rows.extend(next_rows(&mut stream, "segments 0 and 2").await);
+        }
+        assert_eq!(rows, rows_of(&[0, 2]));
+        assert_eq!(
+            metric_total(&plan, "prefetch_memory_reopens"),
+            0,
+            "the refusal waits for segment 4's turn"
+        );
+
+        rows.extend(drain(&mut stream).await.expect("segment 4 is retried"));
+        assert_eq!(rows, rows_of(&[0, 2, 4]));
+        assert_eq!(metric_total(&plan, "prefetch_memory_reopens"), 1);
+        assert_eq!(metric_total(&plan, "prefetch_revocations"), 0);
+        assert_eq!(metric_total(&plan, "fast_path_whole_object_segments"), 2);
+        assert_eq!(metric_total(&plan, "fast_path_ranged_segments"), 1);
+        drop(stream);
+        assert_eq!(budget.reserved(), 0);
     }
 }
 
