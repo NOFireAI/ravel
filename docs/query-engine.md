@@ -604,7 +604,7 @@ The arbiter is the fetch layer's existing request-cost model, not a second
 threshold. A saved request is worth `request_cost_bytes` saved bytes, a
 latency-bandwidth product of the store and instance. Its value depends on the
 resolved `--logs-fetch-policy` (the three values that get called the default
-are told apart in [the cost model guide](guides/cost-model.md#the-derived-value)).
+are told apart in [the cost model guide](guides/cost-model.md#read-side-request-cost)).
 Under `cost-based`, which is the server's unset policy against a remote store,
 it is the store cost profile's rate, 6,300,000 bytes on the reference profile,
 as the next paragraph describes. Under `byte-minimal` and `latency-first` it is

@@ -5018,7 +5018,7 @@ pub const DEFAULT_LOG_COALESCE_GAP: u64 = 64 * 1024;
 /// block/chunk-run GETs -- ~5.46 GETs/object measured on q20, on objects that
 /// held STREAM_DIR and FIELD_DIR at the front), so it cannot save enough bytes
 /// to pay for itself until the object exceeds this many request-costs. 5 x 1.8
-/// MiB ~= 8.9 MiB reproduces q20's measured whole-object break-even.
+/// MiB ~= 9.0 MiB reproduces q20's measured whole-object break-even.
 ///
 /// This is ADR-0904's derived crossover. The cost-based projection break-even
 /// does not use it: [`crate::resolve_logs_fetch`] sets that one at three
