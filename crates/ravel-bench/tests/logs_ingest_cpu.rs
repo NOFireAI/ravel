@@ -267,6 +267,7 @@ fn target_run(target_bytes: usize) -> RunConfig {
         clients: 1,
         max_flush_delay: Some(Duration::from_secs(600)),
         target_bytes: Some(target_bytes),
+        rows_per_object_band_given: true,
         ..small_run(Mode::Buffered, TestHooks::default())
     }
 }
@@ -318,6 +319,7 @@ fn the_json_carries_each_budget_field_once() {
     for field in [
         "target_bytes",
         "budget_limit_bytes",
+        "backstop_bytes",
         "budget_peak_bytes",
         "budget_sheds",
     ] {
@@ -333,6 +335,56 @@ fn the_json_carries_each_budget_field_once() {
     cfg.max_ingest_buffer_bytes = Some(1 << 30);
     let bounded = logs_ingest_cpu::report_json(&run(&fixture, &builds, &cfg).expect("run"));
     assert_eq!(bounded["budget_limit_bytes"], 1u64 << 30);
+}
+
+/// The backstop is `ravel_ingest::buffer_memory_backstop_bytes`: the ceiling
+/// divided by 8 capped at 64 MiB, or the 64 MiB cap when unlimited, floored at
+/// the target bytes (8 MiB here).
+#[test]
+fn the_report_pins_the_resolved_backstop() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(23), &builds).expect("fixture");
+    for (limit, want) in [
+        (None, 64usize << 20),
+        (Some(536_870_912u64), 64 << 20),
+        (Some(67_108_864u64), 8 << 20),
+    ] {
+        let mut cfg = small_run(Mode::Buffered, TestHooks::default());
+        cfg.max_ingest_buffer_bytes = limit;
+        let report = run(&fixture, &builds, &cfg).expect("run");
+        assert_eq!(report.backstop_bytes, want, "limit {limit:?}");
+        let v = logs_ingest_cpu::report_json(&report);
+        assert_eq!(v["backstop_bytes"], want as u64, "limit {limit:?}");
+        assert!(
+            logs_ingest_cpu::report_table(&report).contains(&format!("backstop {want} bytes")),
+            "limit {limit:?}"
+        );
+    }
+}
+
+#[test]
+fn validate_refuses_a_zero_target_bytes() {
+    let cfg = RunConfig {
+        target_bytes: Some(0),
+        rows_per_object_band: (17_000.0, 22_000.0),
+        rows_per_object_band_given: true,
+        ..RunConfig::default()
+    };
+    assert_eq!(
+        cfg.validate(),
+        Err(logs_ingest_cpu::RunConfigError::ZeroTargetBytes)
+    );
+}
+
+#[test]
+fn validate_accepts_a_given_band_equal_to_a_shape_default() {
+    let cfg = RunConfig {
+        target_bytes: Some(16 << 20),
+        rows_per_object_band: RequestShape::Cluster.rows_per_object_band(),
+        rows_per_object_band_given: true,
+        ..RunConfig::default()
+    };
+    assert_eq!(cfg.validate(), Ok(()));
 }
 
 #[test]
@@ -355,6 +407,7 @@ fn validate_refuses_target_bytes_with_the_default_band() {
     let explicit = RunConfig {
         target_bytes: Some(16 << 20),
         rows_per_object_band: (17_000.0, 22_000.0),
+        rows_per_object_band_given: true,
         ..RunConfig::default()
     };
     assert_eq!(explicit.validate(), Ok(()));
@@ -629,6 +682,7 @@ fn fixed_report() -> RunReport {
         max_flush_delay_ms: 2_000,
         target_bytes: DEFAULT_TARGET_BYTES as usize,
         budget_limit_bytes: None,
+        backstop_bytes: 64 << 20,
         budget_peak_bytes: 1,
         budget_sheds: 0,
         clients: 1,
