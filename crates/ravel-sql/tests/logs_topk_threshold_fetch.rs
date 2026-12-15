@@ -367,6 +367,9 @@ struct Fixture {
     /// The per-phase accounting of every statement run on this fixture's
     /// provider.
     phases: PhaseAccounting,
+    /// Whether the read cache admits what it is offered. When it does not,
+    /// no read is served from it and the store sees every one.
+    cache_admits: bool,
     segments: Vec<SegmentRef>,
     objects: Vec<ObjectModel>,
     /// The largest small object's size.
@@ -463,6 +466,7 @@ impl Fixture {
         Fixture {
             store,
             phases: PhaseAccounting::new(),
+            cache_admits: true,
             segments,
             objects,
             block_range_threshold,
@@ -474,7 +478,8 @@ impl Fixture {
     fn fetcher(&self) -> LogSegmentFetcher {
         let cache: Arc<Cache<CacheFetchError>> = {
             let bytes = 64 << 20;
-            Arc::new(Cache::new(CacheLimits::new(bytes, 16_384, bytes)))
+            let entry_bytes = if self.cache_admits { bytes } else { 1 };
+            Arc::new(Cache::new(CacheLimits::new(bytes, 16_384, entry_bytes)))
         };
         let fetcher =
             LogSegmentFetcher::new(Arc::clone(&self.store) as Arc<dyn ObjectStoreBackend>)
@@ -843,6 +848,10 @@ impl Statement {
             .is_none_or(|(lo, hi)| object.min <= hi && lo <= object.max)
     }
 
+    fn descending(&self) -> bool {
+        self.order_by.starts_with("ts DESC")
+    }
+
     /// The blocks of `object` the statement's plan keeps: the surviving
     /// blocks the fixture defines.
     fn survivors(&self, object: &ObjectModel) -> Vec<usize> {
@@ -887,7 +896,21 @@ impl Run {
 }
 
 async fn run(sql: &str, partitions: usize, pushdown: bool, erasure: bool) -> Run {
-    let fixture = Fixture::build().await;
+    run_cached(sql, partitions, pushdown, erasure, true).await
+}
+
+/// Runs `sql` over a fresh fixture. With `cache_admits` false the read cache
+/// admits nothing, so a second read of the same bytes is a second GET the
+/// store records.
+async fn run_cached(
+    sql: &str,
+    partitions: usize,
+    pushdown: bool,
+    erasure: bool,
+    cache_admits: bool,
+) -> Run {
+    let mut fixture = Fixture::build().await;
+    fixture.cache_admits = cache_admits;
     let ctx = session(fixture.provider(erasure), partitions, pushdown);
     let plan = ctx
         .sql(sql)
@@ -909,6 +932,37 @@ async fn run(sql: &str, partitions: usize, pushdown: bool, erasure: bool) -> Run
     }
 }
 
+/// Per object key, how many data GETs of `reads` covered each of its blocks:
+/// a GET covers the blocks of every row group whose byte extent it overlaps,
+/// and a whole-object GET every block.
+fn block_cover(fixture: &Fixture, reads: &[Read]) -> BTreeMap<String, Vec<usize>> {
+    fixture
+        .objects
+        .iter()
+        .map(|object| {
+            let mut cover = vec![0usize; object.blocks.len()];
+            for read in reads
+                .iter()
+                .filter(|r| r.key == object.key && fixture.is_data_read(r))
+            {
+                for group in &object.groups {
+                    let overlaps = match read.range {
+                        ReadRange::Full => true,
+                        ReadRange::Range(start, end) => start < group.end && group.start < end,
+                        ReadRange::Suffix(_) => false,
+                    };
+                    if overlaps {
+                        for &b in &group.blocks {
+                            cover[b] += 1;
+                        }
+                    }
+                }
+            }
+            (object.key.clone(), cover)
+        })
+        .collect()
+}
+
 /// Runs `statement` at `partitions` partitions with the TopK's filter
 /// pushdown off (the oracle, which reads every surviving block) and on, and
 /// asserts:
@@ -925,9 +979,14 @@ async fn run(sql: &str, partitions: usize, pushdown: bool, erasure: bool) -> Run
 ///   snapshot's row count;
 /// - that the store saw no data GET for a unit counted as skipped: among the
 ///   large objects, the surviving blocks of the row groups no data GET
-///   overlapped are exactly `blocks_skipped_before_fetch`.
+///   overlapped are exactly `blocks_skipped_before_fetch`;
+/// - per block, over a second oracle run and a second skipping run whose
+///   read cache admits nothing ([`block_cover`]): no surviving block is
+///   covered by two data GETs, and every surviving block the final bound
+///   does not exclude is covered by one. The sum above cannot tell a block
+///   read twice and another never read from two blocks read once.
 ///
-/// Returns the skipping run.
+/// Returns the first skipping run, whose read cache admits.
 async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run {
     let case = format!("{} at {partitions} partitions", statement.name);
     let sql = statement.sql();
@@ -1082,6 +1141,51 @@ async fn assert_matches_oracle(statement: &Statement, partitions: usize) -> Run 
         );
     }
 
+    // Per block, over a second pair of runs whose read cache admits nothing,
+    // so the store sees every read and a row group read twice is two GETs. A
+    // scan with a confirmed threshold never reads a bound tighter than the
+    // `ts` of the answer's last row, so a block that bound does not exclude
+    // is in a unit no take excluded and must be fetched; a scan with no
+    // bound, the oracle's included, must fetch every surviving block. And no
+    // surviving block is covered by two data GETs, except in a
+    // late-materialized statement, whose row fetch reads row groups again.
+    let cut = (skipping.explain.contains("topk_threshold=ts")
+        && matching.rows.len() >= statement.limit + statement.offset)
+        .then(|| oracle.rows.last().expect("k rows").0);
+    let uncached = [("the oracle", false, None), ("the skipping run", true, cut)];
+    for (label, pushdown, cut) in uncached {
+        let run = run_cached(&sql, partitions, pushdown, statement.erasure, false).await;
+        assert_eq!(
+            run.rows.len(),
+            oracle.rows.len(),
+            "{case}: {label} with a cache that admits nothing"
+        );
+        let cover = block_cover(&run.fixture, &run.reads);
+        for object in &run.fixture.objects {
+            for &b in &survivors[object.key.as_str()] {
+                let block = &object.blocks[b];
+                let gets = cover[object.key.as_str()][b];
+                assert!(
+                    gets <= 1 || statement.refetches,
+                    "{case}: {label} covered block {b} of {} with {gets} data GETs\n{:?}",
+                    object.key,
+                    run.reads
+                );
+                let must_be_read = cut
+                    .is_none_or(|t| !excluded(statement.descending(), t, (block.min, block.max)));
+                assert!(
+                    gets >= 1 || !must_be_read,
+                    "{case}: {label} issued no data GET for block {b} of {} ({}..={}), which \
+                     the bound at {cut:?} does not exclude\n{:?}",
+                    object.key,
+                    block.min,
+                    block.max,
+                    run.reads
+                );
+            }
+        }
+    }
+
     if let Skips::Nothing { .. } = statement.skips {
         assert_eq!(
             (
@@ -1159,7 +1263,10 @@ fn position_would_mislead(fixture: &Fixture, statement: &Statement, cut: i64) ->
 /// the surviving ones).
 ///
 /// Also fails against a take that never excludes (every statement that skips
-/// misses both of its figures at one partition, [`Skips`]).
+/// misses both of its figures at one partition, [`Skips`]) and against every
+/// unit of one planned object published a second time in place of another
+/// planned object's (the counters still add up, and the oracle covers a
+/// block with two data GETs).
 #[tokio::test]
 async fn threshold_fetch_returns_the_oracle_rows() {
     let desc_tie = k_inside_a_tie(true);
