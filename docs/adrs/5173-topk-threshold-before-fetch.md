@@ -188,6 +188,323 @@ say shape the design.
 
 ## Decision
 
+The decisions are numbered as the issue asks them. Decision 5 lists the
+earlier decisions this one changes and points at their texts below;
+decisions 7, 8 and 9 are the last three sections of this ADR.
+
+Throughout, **the threshold route** means a logs scan for which all three
+hold:
+
+- its TopK on `ts` is confirmed (`active_topk`,
+  crates/ravel-sql/src/logs_scan/mod.rs:2505-2507; confirmation at
+  threshold.rs:246-256 and 283-324);
+- a read cache is wired (`stripe_blocks`, mod.rs:2654), the gate the
+  global row-group order already uses (plan.rs:1137);
+- the fetch policy is not `request-minimal`, which saturates ranged
+  routing by design (crates/ravel-query/src/config.rs:688-694).
+
+`P` is the scan's partition count. The server derives its fetch
+concurrency as two per core, 32 on a 16-core host
+(services/ravel-server/src/config.rs:5862-5870, 6712-6713), and the
+adapter sets no partition flag (benchmarks/searchbench/ravel/start:39);
+`P` = 32 on the measured box is predicted from that, and T5 reads it off
+the run before it applies a band.
+
+```mermaid
+flowchart TD
+  R["resolve: catalog snapshot"] --> PL["plan pass: tail sections of every<br/>relevant object above 512 KiB"]
+  PL --> Q["threshold queue: one entry per surviving block,<br/>DESC by block max ts, ASC by block min ts"]
+  Q --> T{"a partition takes:<br/>read the current bound"}
+  T -->|"no bound, narrow start not spent"| B["fetch the head block, block-exact"]
+  T -->|"no bound, narrow start spent"| G["fetch what is left of the head block's<br/>row group, policy coalescing"]
+  T -->|"bound does not exclude the head"| B
+  T -->|"bound excludes the head"| S["stop: every remaining block is excluded,<br/>counted as skipped before fetch"]
+  B --> D["before each decode: read the bound again,<br/>skip or decode"]
+  G --> D
+  D --> H["rows reach the one TopK heap,<br/>which publishes a tighter bound"]
+  H --> T
+```
+
+### 1. The unit of fetch is one block, with a rule that widens it to the row group
+
+On the threshold route a unit is one block: the projected pages of that
+block and the dictionary pages of the chunks they sit in
+(`projected_page_ranges`, crates/ravel-logseg/src/page_dir.rs:717-753).
+It is fetched by a **block-exact read**, which differs from today's ranged
+read in three ways and in nothing else:
+
+- extents are coalesced only when the hole between them is at most
+  `DEFAULT_LOG_COALESCE_GAP`, 64 KiB
+  (crates/ravel-query/src/log_fetcher.rs:5001), not the policy's gap;
+- the size crossover (log_fetcher.rs:8583-8611) is not applied;
+- the coverage crossover (log_fetcher.rs:9452-9464) is computed over the
+  runs that narrow gap produces, so it joins a read only when wanted pages
+  cover 0.75 of the span.
+
+The unit widens to **what is left of the head block's row group**, read
+with today's policy coalescing, in two cases. Both are counted, and a scan
+that widens stays widened.
+
+- **(a) No bound after the narrow start.** The scan has taken `4 x P`
+  single blocks and the filter still bounds nothing. Predicted for `P` =
+  32: 128 blocks, 128 x 63,957 = 8.2 MB and 128 x 3 = 384 ranges, before a
+  statement whose predicate matches few rows goes back to today's reads.
+- **(b) More single-block takes than the plan has surviving row groups.**
+  After that many, every further take is a row group. A scan therefore
+  issues at most one block-exact read per surviving row group on top of
+  today's opens. Predicted worst case on the measured tenant: 4,019 x
+  63,957 = 257 MB over a 7.82 GB projected scan, 3.3% more bytes.
+
+A widened unit is the head block plus every untaken block of its row group
+the current bound does not exclude. The queue stays ordered by block, so
+decision 2's stop is unchanged.
+
+**The unit's shape.** The measured statements project `ts`,
+`service.name`, `severity_text` and `body`. The late-materialization
+rewrite needs more than eight surplus columns
+(crates/ravel-sql/src/config.rs:38-48, applied at
+crates/ravel-sql/src/late_materialization.rs:383-385), so it does not fire
+and the scan reads all of them in one phase. A block has at most two pages
+per column (page_dir.rs:37-40) and a chunk at most one dictionary page
+(page_dir.rs:115-117), so one block of three stored columns is at most 9
+extents. Predicted typical shape, not checked against the tenant's
+directories (open question 5): 3 ranges, namely the `ts` page, the
+`severity_text` dictionary page with the block's id page, and the `body`
+page.
+
+**Request counts and wire bytes, scan phase only, all predicted.** The
+block counts are the measured columns of the Context table; bytes per
+block and per row group are the derived tenant averages (63,957 bytes;
+1.946 MB projected; 3.387 MB whole). "Needed" is the blocks at or above
+the final threshold, "decoded" the blocks the scan decodes today.
+
+| unit and coalescing | Q69 GETs | Q69 wire | Q74 GETs | Q74 wire |
+|---|---|---|---|---|
+| today, measured (whole statement) | 2,126 | 5.16 GB | 772 | 7.26 GB |
+| block, block-exact, needed blocks | 231 x 3 = 693 | 231 x 63,957 = 14.8 MB | 234 x 3 = 702 | 15.0 MB |
+| block, block-exact, decoded blocks | 304 x 3 = 912 | 19.4 MB | 441 x 3 = 1,323 | 28.2 MB |
+| block, policy gap, fenced at its row group | 229 to 231 | 14.8 MB to 231 x 3.387 = 782 MB | 232 to 234 | 15.0 MB to 793 MB |
+| row group, projected chunks | 229 x 2 = 458 | 229 x 1.946 = 446 MB | 232 x 2 = 464 | 451 MB |
+| row group, policy gap | 229 | at most 229 x 3.387 = 776 MB | 232 | at most 786 MB |
+| block, policy gap, no fence | today's reads | today's bytes | today's reads | today's bytes |
+
+The fourth row is one range per block, from its `ts` page to its `body`
+page, across everything between them; its bytes depend on where in its
+group each block sits, which the inputs do not say. The last row is why
+a block list alone changes nothing: candidates sit one per row group,
+about 3.39 MB apart, under the 6.3 MB gap, so the runs fuse across groups
+and the 0.75 crossover then reads the object.
+
+**Why the block, on these figures.** The Context fit prices a GET at zero
+and a gigabyte at 0.67 s on this box, so the design removes bytes first.
+The reference profile's 70 ms per request
+(docs/adrs/2414-fetch-rule-inputs-not-new-fetch-rules.md:110-156) cannot
+be this box's price: Q69's 2,126 GETs at 70 ms are 148.8 permit-seconds,
+and 32 permits over its 3.76 s wall supply at most 120.3. Bytes are also
+memory: every ranged run is reserved against the query's budget before it
+is issued (log_fetcher.rs:9825-9826). What the figures do not settle is
+the new regime. A block-exact read trades each row group's megabytes for
+two more requests, the scan becomes bound by requests instead of bytes,
+and the fit has no data there. Open question 1 measures it, and names the
+constant (the narrow gap) that would move if a small range costs more
+than predicted.
+
+### 2. How the bound reaches the fetch
+
+**Route.** On the threshold route `whole_segment_fast_path` refuses with a
+new `FastPathRejection::TopKThreshold`, tested after the four existing
+reasons (mod.rs:3259-3280) so the counter names exactly the statements
+this ADR moves. Every relevant segment above `block_range_threshold()`
+(512 KiB, log_fetcher.rs:1940-1942) is planned; the sub-bound exemption of
+`skips_sub_bound_plans` (plan.rs:596-616) does not apply on this route.
+The same narrowing of a bound from the plan bound to the block-range
+threshold already exists for the KEY_IDX probe (log_fetcher.rs:1994-2011).
+A statement the fast path would have taken has no block predicate, so its
+plan read is the directory-only one (`plan_segment_fast`,
+log_fetcher.rs:3378-3451); a `BodyMatch` arm is stripped from the plan's
+query (`plan_pass_query`, plan.rs:105-122) and stays a per-row test in the
+reader.
+
+**Where the per-block bounds come from.** From SKIP_IDX level 0, which
+stores `record_count`, `min_ts` and `max_ts` per block
+(crates/ravel-logseg/src/skip_index.rs:36-46) in a tail section, outside
+BLOCKS (docs/log-segment-format.md:127-160). The plan already reads it to
+build its row-group keys (plan.rs:184-193). It copies each surviving
+block's bounds into the plan at that point, as it does the group keys,
+because the directories may be released before the scan runs.
+
+**Order.** One shared threshold queue replaces the row-group queue on this
+route. It holds one entry per surviving block: segment, block index, row
+count, `min_ts`, `max_ts`. Descending, entries are sorted by `max_ts`
+descending; ascending, by `min_ts` ascending; ties by segment then block.
+A block with inverted bounds sorts first in both directions, because
+`TsBound::excludes` never excludes it (threshold.rs:82-88). A take reads
+the current bound (`topk_bound`, threshold.rs:229-231) and then:
+
+- if the bound excludes the head entry, it excludes every entry behind
+  it, since they are sorted by the value the test reads. The queue closes.
+  Every remaining entry is counted once as skipped before fetch and its
+  rows as consumed, as the segment skip does today (scan.rs:2225-2231);
+- otherwise the take owns the head block, or the widened unit of
+  decision 1.
+
+**Depth.** One unit in flight per partition, so at most `P` fetches are
+outstanding, and no prefetch beyond the unit being decoded: the prefetch
+share stays 1 on this route as it is on the fast path under a TopK
+(mod.rs:3958-3968). Each block-exact read is about three GETs, so 32
+partitions ask for about 96 against 32 store permits; the store's permit
+queue is the limit, not the scan (open question 2).
+
+**Tightening across partitions.** There is one heap and one filter
+(Context, point 3). Every partition reads the bound when it takes and
+again before each decode (scan.rs:2432-2436 and 1588-1598, unchanged), so
+a row any partition delivers tightens every partition's next take. No
+per-partition bound exists and none is added.
+
+**What is read before a threshold exists.** The catalog resolve; the plan
+pass (one suffix probe per object, the directory sections the probe did
+not cover, and BLOOM, POSTINGS or KEY_IDX when the predicate reads them);
+then the newest `4 x P` blocks one at a time; then row groups, newest
+first, until the filter bounds `ts`. The bound forms only once `k` rows
+have passed every operator between the scan and the sort; a `FilterExec`
+above the scan holds rows back until it has a batch
+(crates/ravel-sql/tests/logs_topk_threshold_skip.rs:33-40), which open
+question 7 measures.
+
+**What this does not bound.** Fetches issued before a bound tightens are
+not recalled. With `P` partitions the scan can fetch up to `P` blocks the
+final threshold excludes per tightening step; the band table allows two
+such waves. A fetched block the bound has since excluded is skipped
+before decode, as today.
+
+### 3. Exactness
+
+The answer is the rows the same statement returns with the route off, for
+every `k`, direction and partition count.
+
+**Invariant.** A block is left unread only when `TsBound::excludes(min_ts,
+max_ts)` holds for a bound read from the confirmed TopK filter, where
+`min_ts` and `max_ts` are that block's stored bounds. Each clause is
+upheld by code that exists today and that this ADR does not change:
+
+- **Stored bounds cover every row of the block**, a late-arriving row
+  included: pruning soundness, docs/log-segment-format.md:1875-1881. A
+  late row widens its own block's bounds; it does not hide behind the
+  segment's or a neighbour's.
+- **The comparison is strict and inverted bounds prove nothing**
+  (threshold.rs:82-88). A block whose bound equals the threshold is read,
+  so a row that ties on `ts` and wins on a later key is seen. `DESC` reads
+  the block maximum against a floor, `ASC` the minimum against a ceiling.
+- **The bound is never tighter than the filter** (`ts_ceiling`,
+  `ts_floor`, threshold.rs:156-225): a shape they do not recognise bounds
+  nothing.
+- **The filter is a TopK's, in the direction read** (`ConfirmTopKThreshold`
+  and `confirmed_direction`, threshold.rs:246-324). `ASC NULLS FIRST` is
+  not confirmed and `DESC NULLS FIRST` only over a non-nullable `ts`.
+- **An exclusion is final.** The filter is `lit(true)` until the heap
+  holds `k` rows and only tightens after (threshold.rs:9-11), so a block
+  excluded at one take is excluded at every later one. The post-fetch
+  skip already depends on this.
+
+What follows from it:
+
+- **Fewer than `k` matching rows.** The filter never leaves `lit(true)`,
+  `topk_bound` is `None`, nothing is excluded, and the queue drains: every
+  surviving block is read, by decision 1's widened units.
+- **A window that covers part of a segment.** The plan's survivors are
+  the blocks the window and the block predicates admit
+  (log_fetcher.rs:9289); the reader still tests each row against the
+  window. The threshold removes only blocks no row of which can enter the
+  heap.
+- **Order and unit size carry no correctness.** A block not excluded is
+  fetched and decoded by some take, in any order. The queue's order only
+  makes the stop a single comparison.
+- **The stop is the same test applied in order**, not a new rule: it is
+  valid only because the queue is sorted by the field the test reads. The
+  acceptance test of T2 is built to fail a queue sorted by anything else.
+- **A wrong fetch cannot become a wrong row.** A decode of a block whose
+  pages were not placed is a typed error
+  (crates/ravel-logseg/src/reader.rs:1604-1608).
+- **Row refs are unaffected.** A phase-1 scan addresses a block by its
+  position in the survivor list (scan.rs:1186-1220), which the plan's
+  survivors define and the take order does not.
+- **Erasure.** A pending erasure removes rows after decode and never adds
+  one, so it cannot make an excluded block needed.
+
+### 4. What does not change
+
+- A scan with no TopK, and a `LIMIT` with no `ORDER BY`: there is no
+  dynamic filter, only the limit hint
+  (crates/ravel-sql/src/logs_scan/limit_hint.rs:10-30). The 7-GET shape
+  stays as measured.
+- A TopK whose leading key is not the bare `ts` column: no threshold is
+  kept (threshold.rs:97-103).
+- A sort the confirmation drops (`ASC NULLS FIRST`, or a filter from a
+  join or an aggregate): unconfirmed, so no skip, snapshot order, prefetch
+  as without it (threshold.rs:29-34).
+- A scan with no read cache wired: the segment-granular route and the
+  fast path, as today.
+- The `request-minimal` policy: every read stays one whole-object GET.
+- An object at or under 512 KiB: read whole on every route.
+- A scan off the threshold route keeps ADR-2677's plan bound and
+  sub-bound exemption, the three crossovers and the policy's gap.
+- The post-fetch skip (`skip_excluded_blocks`), the segment-span skip for
+  an unplanned unit, ADR-0774's two phases, the L0 chunk-run cap
+  (`chunk_run_cap`, log_fetcher.rs:10840-10845), the etag pin and per-page
+  checksums.
+- `--cache-admit tail` admission: a BLOCKS range is not admitted
+  (ADR-5087 decision 1); block-exact reads are BLOCKS ranges.
+- Every persistent format. SKIP_IDX already carries the bounds.
+
+### 5. Earlier decisions this changes
+
+ADR-2677 (decision 2, its partition-count text, and Plan task T7 that the
+code cites as decision 6), ADR-0102 (#3080 text), ADR-2414 (A1, A2, A3),
+ADR-0904 (decision 3), ADR-0996 (decision 2 and its two later texts on the
+request cost), ADR-5087 (decisions 1 and 4) and ADR-4991 (the LIMIT
+leak-check text). "Changes to other ADRs" below gives each text and the
+task that applies it. Nothing in ADR-0774 changes; open question 8 says
+what was found there.
+
+### 6. Cost reporting
+
+- **Phase.** A plan read of an object this ADR newly plans is charged to
+  `plan`, as every plan read is (`plan_fetcher`, scan.rs:35-39), and lands
+  in the plan entry's tail-section split
+  (crates/ravel-sql/src/stats_json.rs:39-46). A block-exact read is
+  charged to `scan` (`QueryPhase::Scan`,
+  crates/ravel-query/src/phase_accounting.rs:61-80) as
+  `ExtentClass::Data` (log_fetcher.rs:9835). No phase is added.
+- **Which bytes.** Wire bytes as transferred, including the holes of at
+  most 64 KiB a block-exact run bridges, which keep their existing
+  `bridgedWireBytes` report (log_fetcher.rs:9862-9870). Retries and the
+  per-GET split of a whole read are counted as they are today.
+- **The existing counter that shows the threshold applied before the
+  fetch** is `segmentsSkippedByThreshold`: units never opened
+  (mod.rs:1933-1941, stats_json.rs:299). On the measured run the work
+  shows in the other counter, `blocksSkippedByThreshold` (after the fetch,
+  2,851 to 57,153 per statement). After this ADR the first rises and the
+  second falls to the order of `P`.
+- **New counters**, all under `stats.pruning`:
+  `blocksSkippedBeforeFetch` (the blocks of the closed queue; the unit
+  count stays in `segmentsSkippedByThreshold`), `thresholdBlockUnits` and
+  `thresholdGroupUnits` (takes of each kind), and
+  `fast_path_rejected_topk_threshold` beside the existing rejection
+  counters.
+- **Plan-shape rule**, for a scan whose explain line shows
+  `topk_threshold=ts DESC` or `ASC` and whose `thresholdGroupUnits` is 0.
+  The budget is stated against what the statement itself reports:
+  - `blocksSkippedByThreshold <= blocksScanned + 4 x P`: a statement may
+    fetch and then skip no more blocks than it decodes, plus the narrow
+    start;
+  - scan-phase GETs `<= 9 x thresholdBlockUnits`, the extent bound of
+    decision 1;
+  - no scan-phase whole-object read of an object above 512 KiB.
+
+  A statement missing any key the rule reads fails it. A statement with
+  `thresholdGroupUnits > 0` is outside the rule and is listed by name in
+  the report, so a widening is seen and not averaged away.
+
 ## Rejected alternatives
 
 ## Consequences
