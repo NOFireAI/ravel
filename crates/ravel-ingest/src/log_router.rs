@@ -40,7 +40,7 @@ use crate::log_shard::{
 use crate::pending_ack::{PendingAckBudget, PendingAckPermit};
 use crate::router::WriteMode;
 #[cfg(feature = "stage-timing")]
-use crate::stage_timing::{LogStage, LogStageTimings};
+use crate::stage_timing::{LogCpuStage, LogStage, LogStageTimings, PollCpu};
 use crate::write_gate::WriteGateSlot;
 use ravel_cpu_gate::WriteGate;
 
@@ -317,6 +317,8 @@ impl LogIngestRouter {
                     .map(|shard| {
                         let (tx, rx) = mpsc::channel(config.channel_depth);
                         let cap_flag = DeferralCapFlag::new(config.flush_deferral_cap_ns());
+                        #[cfg(feature = "stage-timing")]
+                        let actor_timings = Arc::clone(&stage_timings);
                         let actor = LogShardActor::new(
                             shard,
                             writer_id,
@@ -335,7 +337,14 @@ impl LogIngestRouter {
                             #[cfg(feature = "stage-timing")]
                             Arc::clone(&stage_timings),
                         );
+                        #[cfg(not(feature = "stage-timing"))]
                         tokio::spawn(actor.run());
+                        #[cfg(feature = "stage-timing")]
+                        tokio::spawn(PollCpu::new(
+                            actor_timings,
+                            LogCpuStage::ShardActor,
+                            actor.run(),
+                        ));
                         LogShardHandle {
                             tx,
                             dead: AtomicBool::new(false),

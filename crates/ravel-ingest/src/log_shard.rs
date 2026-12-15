@@ -92,7 +92,10 @@ use crate::log_router::partition_columnar;
 use crate::metrics::FlushTrigger;
 use crate::shard::{InPlaceCause, InPlaceWarnings};
 #[cfg(feature = "stage-timing")]
-use crate::stage_timing::{EncodeSplit, EncodeTimer, LogStage, LogStageTimings};
+use crate::stage_timing::{
+    EncodeCpuSplit, EncodeJobCpu, EncodeSplit, EncodeTimer, LogCpuStage, LogStage,
+    LogStageTimings, PollCpu,
+};
 use crate::storage_layout::{WriterLayout, writer_layout};
 use crate::write_gate::{GATE_DEADLINE_MESSAGE, WriteGateSlot};
 use ravel_cpu_gate::WriteSite;
@@ -466,6 +469,7 @@ fn rows_to_batch(records: Vec<NormalizedLogRecord>) -> Result<ColumnarLogBatch, 
 /// id, so the row writer's directory check runs first, over the records in
 /// arrival order, and its refusal is reported where the row writer reports
 /// it, from `finish`. `order` decides only the order of the batch's rows.
+#[cfg_attr(all(feature = "stage-timing", not(test)), allow(dead_code))]
 fn flush_rows_batch(
     records: Vec<NormalizedLogRecord>,
     order: FlushRowOrder,
@@ -476,6 +480,33 @@ fn flush_rows_batch(
         FlushRowOrder::Writer => ColumnarLogBatch::try_from_rows(&in_writer_order(&records)),
     }
     .map_err(RlogEncodeError::Push)
+}
+
+/// [`flush_rows_batch`] with its thread CPU split into `RowSort` (the
+/// writer-order sort) and `Pivot` (the rest, the drop of the records
+/// included). The flush calls this one under the feature.
+#[cfg(feature = "stage-timing")]
+fn flush_rows_batch_cpu(
+    records: Vec<NormalizedLogRecord>,
+    order: FlushRowOrder,
+    cpu: &EncodeJobCpu,
+) -> Result<ColumnarLogBatch, RlogEncodeError> {
+    cpu.pivot(|| {
+        let batch = check_stream_attrs(&records)
+            .map_err(RlogEncodeError::Finish)
+            .and_then(|()| {
+                match order {
+                    FlushRowOrder::Arrival => ColumnarLogBatch::try_from_rows(&records),
+                    FlushRowOrder::Writer => {
+                        let ordered = cpu.row_sort(|| in_writer_order(&records));
+                        ColumnarLogBatch::try_from_rows(&ordered)
+                    }
+                }
+                .map_err(RlogEncodeError::Push)
+            });
+        drop(records);
+        batch
+    })
 }
 
 /// The order a row flush hands its records to the writer in (#3853).
@@ -880,6 +911,8 @@ struct EncodedLogFlush {
     declared_stats: Option<DeclaredStatAccum>,
     #[cfg(feature = "stage-timing")]
     encode_split: EncodeSplit,
+    #[cfg(feature = "stage-timing")]
+    encode_cpu: EncodeCpuSplit,
 }
 
 /// Which writer step refused the payload: only `finish` reports a stream-id
@@ -1123,6 +1156,8 @@ impl LogFlushCtx {
                 // push, inside this window; its intervals are timed as
                 // `DeclaredStatFold` and cut out of `Encode`.
                 #[cfg(feature = "stage-timing")]
+                let encode_cpu = EncodeJobCpu::start(Arc::clone(&encode_timings));
+                #[cfg(feature = "stage-timing")]
                 let mut encode_timer = EncodeTimer::start(encode_timings);
                 let mut writer = RlogWriter::new(rlog_config, identity)
                     .with_write_version(write_version)
@@ -1137,25 +1172,44 @@ impl LogFlushCtx {
                     }
                     if let Some(fold) = declared_stats.as_mut() {
                         #[cfg(feature = "stage-timing")]
-                        encode_timer.fold(|| fold.observe_batch(&batch));
+                        encode_timer.fold(|| encode_cpu.fold(|| fold.observe_batch(&batch)));
                         #[cfg(not(feature = "stage-timing"))]
                         fold.observe_batch(&batch);
                     }
                     writer.push_columnar(batch)
                 };
                 let push_result = match payload {
+                    #[cfg(not(feature = "stage-timing"))]
                     FlushPayload::Rows(records) => flush_rows_batch(records, row_order)
                         .and_then(|batch| push(batch).map_err(RlogEncodeError::Push)),
+                    #[cfg(feature = "stage-timing")]
+                    FlushPayload::Rows(records) => {
+                        flush_rows_batch_cpu(records, row_order, &encode_cpu)
+                            .and_then(|batch| push(batch).map_err(RlogEncodeError::Push))
+                    }
                     FlushPayload::Columnar(batches) => batches
                         .into_iter()
                         .try_for_each(push)
                         .map_err(RlogEncodeError::Push),
                 };
+                #[cfg(not(feature = "stage-timing"))]
                 let finish_result = push_result.and_then(|()| {
                     match pages {
                         Some(pages) => writer.finish_with_stats_on(pages),
                         None => writer.finish_with_stats(),
                     }
+                    .map_err(RlogEncodeError::Finish)
+                });
+                #[cfg(feature = "stage-timing")]
+                let finish_result = push_result.and_then(|()| {
+                    match pages {
+                        Some(pages) => writer.finish_with_encode_stats_on(pages),
+                        None => writer.finish_with_encode_stats(),
+                    }
+                    .map(|(bytes, stats, encode)| {
+                        encode_cpu.writer(encode);
+                        (bytes, stats)
+                    })
                     .map_err(RlogEncodeError::Finish)
                 });
                 // `Encode` closes here, immediately after `finish_with_stats`
@@ -1166,9 +1220,15 @@ impl LogFlushCtx {
                 // precisely.
                 #[cfg(feature = "stage-timing")]
                 let encode_split = encode_timer.finish();
+                // Fields evaluate in order, so `encode_cpu` closes the job's
+                // CPU window after the content hash.
                 EncodedLogFlush {
                     encoded: finish_result.map(|(bytes, stats)| EncodedRlog {
+                        #[cfg(not(feature = "stage-timing"))]
                         content_hash: *blake3::hash(&bytes).as_bytes(),
+                        #[cfg(feature = "stage-timing")]
+                        content_hash: encode_cpu
+                            .content_hash(|| *blake3::hash(&bytes).as_bytes()),
                         bytes,
                         stats,
                     }),
@@ -1176,6 +1236,8 @@ impl LogFlushCtx {
                     declared_stats,
                     #[cfg(feature = "stage-timing")]
                     encode_split,
+                    #[cfg(feature = "stage-timing")]
+                    encode_cpu: encode_cpu.finish(),
                 }
             });
         let encode_outcome = self.bound_to_deadline(deadline_ns, encode).await;
@@ -1213,6 +1275,8 @@ impl LogFlushCtx {
         let declared_stats = encoded.declared_stats;
         #[cfg(feature = "stage-timing")]
         let encode_split = encoded.encode_split;
+        #[cfg(feature = "stage-timing")]
+        let encode_cpu = encoded.encode_cpu;
         let (bytes, content_hash) = match encoded.encoded {
             Ok(EncodedRlog {
                 bytes,
@@ -1255,6 +1319,8 @@ impl LogFlushCtx {
         );
         #[cfg(feature = "stage-timing")]
         self.stage_timings.record_encode(encode_split);
+        #[cfg(feature = "stage-timing")]
+        self.stage_timings.record_encode_cpu(encode_cpu);
 
         let data = Bytes::from(bytes);
 
@@ -1292,9 +1358,11 @@ impl LogFlushCtx {
         }
 
         let data_put_start_ns = self.clock.now_ns();
-        let data_put = self
-            .put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant)
-            .await;
+        let data_put =
+            self.put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant);
+        #[cfg(feature = "stage-timing")]
+        let data_put = PollCpu::new(Arc::clone(&self.stage_timings), LogCpuStage::Put, data_put);
+        let data_put = data_put.await;
         self.metrics.record_flush_phase(
             FlushPhase::DataPut,
             elapsed_ns(data_put_start_ns, self.clock.now_ns()),
@@ -1319,6 +1387,8 @@ impl LogFlushCtx {
         }
 
         let commit_build_start_ns = self.clock.now_ns();
+        #[cfg(feature = "stage-timing")]
+        let commit_build_cpu = self.stage_timings.cpu_now();
         #[cfg(test)]
         self.on_phase(FlushPhase::CommitBuild);
         let built = record::build(NewCommitRecord {
@@ -1363,6 +1433,13 @@ impl LogFlushCtx {
             }
             record
         });
+        #[cfg(feature = "stage-timing")]
+        self.stage_timings.record_cpu(
+            LogCpuStage::CommitBuild,
+            self.stage_timings
+                .cpu_now()
+                .wrapping_sub(commit_build_cpu),
+        );
         self.metrics.record_flush_phase(
             FlushPhase::CommitBuild,
             elapsed_ns(commit_build_start_ns, self.clock.now_ns()),
@@ -1377,7 +1454,14 @@ impl LogFlushCtx {
         };
 
         let publish_start_ns = self.clock.now_ns();
-        let published = self.publish_with_retry(&record, deadline_ns, &grant).await;
+        let published = self.publish_with_retry(&record, deadline_ns, &grant);
+        #[cfg(feature = "stage-timing")]
+        let published = PollCpu::new(
+            Arc::clone(&self.stage_timings),
+            LogCpuStage::CommitPublish,
+            published,
+        );
+        let published = published.await;
         self.metrics.record_flush_phase(
             FlushPhase::CommitPublish,
             elapsed_ns(publish_start_ns, self.clock.now_ns()),
@@ -1986,6 +2070,8 @@ impl LogShardActor {
         let buf = self.tenants.entry(tenant.clone()).or_default();
         #[cfg(feature = "stage-timing")]
         let merge_start = std::time::Instant::now();
+        #[cfg(feature = "stage-timing")]
+        let merge_cpu = merge_timings.cpu_now();
         let bytes_added = match buf.merge_rows(records, arrival_ns) {
             Ok(bytes_added) => bytes_added,
             Err(err) => {
@@ -2002,6 +2088,11 @@ impl LogShardActor {
         };
         #[cfg(feature = "stage-timing")]
         merge_timings.record(LogStage::Merge, merge_start.elapsed());
+        #[cfg(feature = "stage-timing")]
+        merge_timings.record_cpu(
+            LogCpuStage::Merge,
+            merge_timings.cpu_now().wrapping_sub(merge_cpu),
+        );
         // The records are now buffered: hold their budget charge with the buffer
         // until it flushes (ADR-0069).
         if let Some(charge) = charge {
@@ -2370,6 +2461,8 @@ impl LogShardActor {
         let buf = self.tenants.entry(tenant.clone()).or_default();
         #[cfg(feature = "stage-timing")]
         let merge_start = std::time::Instant::now();
+        #[cfg(feature = "stage-timing")]
+        let merge_cpu = merge_timings.cpu_now();
         let bytes_added = match buf.merge_columnar(batch, arrival_ns) {
             Ok(bytes_added) => bytes_added,
             Err(err) => {
@@ -2385,6 +2478,11 @@ impl LogShardActor {
         };
         #[cfg(feature = "stage-timing")]
         merge_timings.record(LogStage::Merge, merge_start.elapsed());
+        #[cfg(feature = "stage-timing")]
+        merge_timings.record_cpu(
+            LogCpuStage::Merge,
+            merge_timings.cpu_now().wrapping_sub(merge_cpu),
+        );
         if let Some(charge) = charge {
             buf.charges.push(charge);
         }
@@ -3345,7 +3443,9 @@ impl LogShardActor {
                 elapsed_ns(registered_ns, spawn_ns),
             );
         }
-        self.flushes.spawn(async move {
+        #[cfg(feature = "stage-timing")]
+        let flush_timings = Arc::clone(&self.ctx.stage_timings);
+        let flush_task = async move {
             let _guard = guard;
             let flush = async {
                 let slot = slot;
@@ -3466,7 +3566,10 @@ impl LogShardActor {
             };
             flush.await;
             metrics.record_flush_phase(FlushPhase::Total, elapsed_ns(spawn_ns, clock.now_ns()));
-        });
+        };
+        #[cfg(feature = "stage-timing")]
+        let flush_task = PollCpu::new(flush_timings, LogCpuStage::FlushTask, flush_task);
+        self.flushes.spawn(flush_task);
         self.record_queued_flushes();
     }
 }

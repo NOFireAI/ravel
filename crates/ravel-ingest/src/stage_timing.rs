@@ -27,10 +27,16 @@
 
 #[cfg(feature = "stage-timing")]
 mod imp {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
+
+    use ravel_logseg::writer::EncodeStats;
 
     /// A wired stage of the logs ingest pipeline (ADR-0104 decision 2, logs
     /// row, and its declared-statistics fold amendment for
@@ -214,6 +220,299 @@ mod imp {
         pub(crate) fold_samples: u64,
     }
 
+    /// A thread-CPU stage of the logs ingest pipeline (ADR-0104, thread-CPU
+    /// stages amendment). Each figure is the calling thread's CPU time
+    /// (`ClockId::ThreadCPUTime`), never wall time.
+    ///
+    /// The four task stages, [`LogCpuStage::ShardActor`],
+    /// [`LogCpuStage::FlushTask`], [`LogCpuStage::EncodeJob`] and
+    /// [`LogCpuStage::PageTasks`], do not overlap: an encode job that runs
+    /// inside a flush task's poll is carved out of that poll. Every other
+    /// stage is nested inside one of them. Ordering fixes the order of
+    /// [`LogCpuSnapshot`]'s `BTreeMap`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum LogCpuStage {
+        /// Every poll of a log shard actor's `run` future, one sample per poll.
+        ShardActor,
+        /// Every poll of a spawned log flush task, one sample per poll, minus
+        /// the CPU of an encode job that ran inside that poll.
+        FlushTask,
+        /// A flush's encode job, from the top of the job closure to after the
+        /// content hash, on whichever thread ran it. One sample per flush
+        /// whose encode completed.
+        EncodeJob,
+        /// The CPU of the page encode jobs a gated flush handed to threads
+        /// other than its encode job's, one sample per such job.
+        PageTasks,
+        /// Nested in `ShardActor`: `merge_rows` or `merge_columnar` in the
+        /// actor's write handlers.
+        Merge,
+        /// Nested in `EncodeJob`: the writer-order sort of a row payload.
+        RowSort,
+        /// Nested in `EncodeJob`: a row payload's stream-attribute check, its
+        /// conversion to one columnar batch and the drop of the records,
+        /// excluding `RowSort`.
+        Pivot,
+        /// Nested in `EncodeJob`: each declared-statistics fold, one sample
+        /// per batch folded.
+        DeclaredStatFold,
+        /// Nested in `EncodeJob`: the blake3 content hash.
+        ContentHash,
+        /// Nested in `FlushTask`: every poll of the data object PUT retry
+        /// future.
+        Put,
+        /// Nested in `FlushTask`: the commit record build.
+        CommitBuild,
+        /// Nested in `FlushTask`: every poll of the commit publish retry
+        /// future.
+        CommitPublish,
+        /// Nested in `EncodeJob`: the writer's `sort_group_ns` section.
+        EncSortGroup,
+        /// Nested in `EncodeJob`: the writer's `column_build_ns` section.
+        EncColumnBuild,
+        /// Nested in `EncodeJob`: the writer's `page_encode_ns` section.
+        EncPageEncode,
+        /// Nested in `EncodeJob`: the writer's `group_layout_ns` section.
+        EncGroupLayout,
+        /// Nested in `EncodeJob`: the writer's `section_zstd_ns` section.
+        EncSectionZstd,
+        /// Nested in `EncodeJob`: the writer's `bloom_ns` section.
+        EncBloom,
+        /// Nested in `EncodeJob`: the writer's `postings_ns` section.
+        EncPostings,
+        /// Nested in `EncodeJob`: the writer's `skip_key_idx_ns` section.
+        EncSkipKeyIdx,
+        /// Nested in `EncodeJob`: the writer's `framing_ns` section.
+        EncFraming,
+    }
+
+    impl LogCpuStage {
+        /// Every stage, in declaration order.
+        pub const ALL: [LogCpuStage; 21] = [
+            LogCpuStage::ShardActor,
+            LogCpuStage::FlushTask,
+            LogCpuStage::EncodeJob,
+            LogCpuStage::PageTasks,
+            LogCpuStage::Merge,
+            LogCpuStage::RowSort,
+            LogCpuStage::Pivot,
+            LogCpuStage::DeclaredStatFold,
+            LogCpuStage::ContentHash,
+            LogCpuStage::Put,
+            LogCpuStage::CommitBuild,
+            LogCpuStage::CommitPublish,
+            LogCpuStage::EncSortGroup,
+            LogCpuStage::EncColumnBuild,
+            LogCpuStage::EncPageEncode,
+            LogCpuStage::EncGroupLayout,
+            LogCpuStage::EncSectionZstd,
+            LogCpuStage::EncBloom,
+            LogCpuStage::EncPostings,
+            LogCpuStage::EncSkipKeyIdx,
+            LogCpuStage::EncFraming,
+        ];
+
+        /// Stable lowercase name for reporting.
+        pub fn name(self) -> &'static str {
+            match self {
+                LogCpuStage::ShardActor => "shard_actor",
+                LogCpuStage::FlushTask => "flush_task",
+                LogCpuStage::EncodeJob => "encode_job",
+                LogCpuStage::PageTasks => "page_tasks",
+                LogCpuStage::Merge => "buffer_merge",
+                LogCpuStage::RowSort => "encode_row_sort",
+                LogCpuStage::Pivot => "encode_pivot",
+                LogCpuStage::DeclaredStatFold => "declared_stats_fold",
+                LogCpuStage::ContentHash => "content_hash",
+                LogCpuStage::Put => "put",
+                LogCpuStage::CommitBuild => "commit_build",
+                LogCpuStage::CommitPublish => "commit_publish",
+                LogCpuStage::EncSortGroup => "enc_sort_group",
+                LogCpuStage::EncColumnBuild => "enc_column_build",
+                LogCpuStage::EncPageEncode => "enc_page_encode",
+                LogCpuStage::EncGroupLayout => "enc_group_layout",
+                LogCpuStage::EncSectionZstd => "enc_section_zstd",
+                LogCpuStage::EncBloom => "enc_bloom",
+                LogCpuStage::EncPostings => "enc_postings",
+                LogCpuStage::EncSkipKeyIdx => "enc_skip_key_idx",
+                LogCpuStage::EncFraming => "enc_framing",
+            }
+        }
+
+        fn index(self) -> usize {
+            self as usize
+        }
+    }
+
+    /// A test's replacement for the thread CPU clock behind
+    /// [`LogStageTimings::cpu_now`].
+    #[cfg(test)]
+    struct TestCpuClock(Arc<dyn Fn() -> u64 + Send + Sync>);
+
+    #[cfg(test)]
+    impl std::fmt::Debug for TestCpuClock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TestCpuClock")
+        }
+    }
+
+    thread_local! {
+        /// CPU nanoseconds [`carve`] has taken out of this thread, summed.
+        /// [`PollCpu`] subtracts what was carved during a poll from that poll.
+        static CARVED_NS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Marks `ns` of this thread's CPU as already recorded under another
+    /// stage, so a [`PollCpu`] poll in progress on this thread leaves it out.
+    pub(crate) fn carve(ns: u64) {
+        CARVED_NS.with(|c| c.set(c.get().wrapping_add(ns)));
+    }
+
+    fn carved() -> u64 {
+        CARVED_NS.with(Cell::get)
+    }
+
+    /// Records the thread CPU of every poll of its inner future under one
+    /// stage, one sample per poll, minus whatever was [`carve`]d during the
+    /// poll. Recording per poll means a future that never completes still
+    /// reports.
+    pub(crate) struct PollCpu<F> {
+        timings: Arc<LogStageTimings>,
+        stage: LogCpuStage,
+        inner: Pin<Box<F>>,
+    }
+
+    impl<F: Future> PollCpu<F> {
+        pub(crate) fn new(timings: Arc<LogStageTimings>, stage: LogCpuStage, inner: F) -> Self {
+            Self {
+                timings,
+                stage,
+                inner: Box::pin(inner),
+            }
+        }
+    }
+
+    impl<F: Future> Future for PollCpu<F> {
+        type Output = F::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            let this = self.get_mut();
+            let carved_before = carved();
+            let cpu_before = this.timings.cpu_now();
+            let out = this.inner.as_mut().poll(cx);
+            let cpu = this.timings.cpu_now().wrapping_sub(cpu_before);
+            let carved_during = carved().wrapping_sub(carved_before);
+            this.timings
+                .record_cpu(this.stage, cpu.saturating_sub(carved_during));
+            out
+        }
+    }
+
+    /// The thread-CPU split of one flush's encode job, taken on the thread
+    /// that ran the job. Every part is a `Cell` so the push closure, the row
+    /// pivot and the hash can each time their part through a shared borrow.
+    pub(crate) struct EncodeJobCpu {
+        timings: Arc<LogStageTimings>,
+        start: u64,
+        row_sort: Cell<Option<u64>>,
+        pivot: Cell<Option<u64>>,
+        fold_samples: Cell<u64>,
+        fold_ns: Cell<u64>,
+        content_hash: Cell<Option<u64>>,
+        writer: Cell<Option<EncodeStats>>,
+    }
+
+    impl EncodeJobCpu {
+        /// Reads the job's starting CPU clock now.
+        pub(crate) fn start(timings: Arc<LogStageTimings>) -> Self {
+            let start = timings.cpu_now();
+            Self {
+                timings,
+                start,
+                row_sort: Cell::new(None),
+                pivot: Cell::new(None),
+                fold_samples: Cell::new(0),
+                fold_ns: Cell::new(0),
+                content_hash: Cell::new(None),
+                writer: Cell::new(None),
+            }
+        }
+
+        fn time<R>(&self, f: impl FnOnce() -> R) -> (R, u64) {
+            let before = self.timings.cpu_now();
+            let out = f();
+            (out, self.timings.cpu_now().wrapping_sub(before))
+        }
+
+        /// Runs the row payload's writer-order sort as `RowSort`.
+        pub(crate) fn row_sort<R>(&self, f: impl FnOnce() -> R) -> R {
+            let (out, ns) = self.time(f);
+            self.row_sort
+                .set(Some(self.row_sort.get().unwrap_or(0).saturating_add(ns)));
+            out
+        }
+
+        /// Runs the whole row pivot, `RowSort` included, and keeps the part
+        /// outside `RowSort` as `Pivot`.
+        pub(crate) fn pivot<R>(&self, f: impl FnOnce() -> R) -> R {
+            let sorted_before = self.row_sort.get().unwrap_or(0);
+            let (out, ns) = self.time(f);
+            let sorted = self.row_sort.get().unwrap_or(0).saturating_sub(sorted_before);
+            self.pivot
+                .set(Some(self.pivot.get().unwrap_or(0).saturating_add(ns.saturating_sub(sorted))));
+            out
+        }
+
+        /// Runs one declared-statistics fold as one `DeclaredStatFold` sample.
+        pub(crate) fn fold<R>(&self, f: impl FnOnce() -> R) -> R {
+            let (out, ns) = self.time(f);
+            self.fold_samples.set(self.fold_samples.get().saturating_add(1));
+            self.fold_ns.set(self.fold_ns.get().saturating_add(ns));
+            out
+        }
+
+        /// Runs the content hash as `ContentHash`.
+        pub(crate) fn content_hash<R>(&self, f: impl FnOnce() -> R) -> R {
+            let (out, ns) = self.time(f);
+            self.content_hash.set(Some(ns));
+            out
+        }
+
+        /// Keeps the writer's own CPU split of the encode.
+        pub(crate) fn writer(&self, stats: EncodeStats) {
+            self.writer.set(Some(stats));
+        }
+
+        /// Closes the job now: its CPU so far is the `EncodeJob` figure, and it
+        /// is carved out of whatever [`PollCpu`] poll this thread is inside.
+        pub(crate) fn finish(self) -> EncodeCpuSplit {
+            let job = self.timings.cpu_now().wrapping_sub(self.start);
+            carve(job);
+            EncodeCpuSplit {
+                job,
+                row_sort: self.row_sort.get(),
+                pivot: self.pivot.get(),
+                fold_samples: self.fold_samples.get(),
+                fold_ns: self.fold_ns.get(),
+                content_hash: self.content_hash.get(),
+                writer: self.writer.get(),
+            }
+        }
+    }
+
+    /// One flush's encode job CPU, carried back to the flush task so it is
+    /// recorded only for an encode that completed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct EncodeCpuSplit {
+        job: u64,
+        row_sort: Option<u64>,
+        pivot: Option<u64>,
+        fold_samples: u64,
+        fold_ns: u64,
+        content_hash: Option<u64>,
+        writer: Option<EncodeStats>,
+    }
+
     /// Per-stage nanosecond accumulator for the logs pipeline, shared by `Arc`
     /// from [`crate::LogIngestRouter`] to every log shard actor and flush task.
     /// Every method is lock-free; the atomics use `Relaxed` because the only
@@ -227,10 +526,15 @@ mod imp {
         declared_stat_fold: StageCell,
         encode: StageCell,
         bloom: StageCell,
+        /// One cell per [`LogCpuStage`], indexed by its declaration order.
+        cpu: [StageCell; 21],
         /// Replaces `Instant::now()` at the [`EncodeTimer`] boundaries, so a
         /// test can pin the encode and fold figures exactly.
         #[cfg(test)]
         test_clock: std::sync::OnceLock<TestStageClock>,
+        /// Replaces the thread CPU clock behind [`Self::cpu_now`].
+        #[cfg(test)]
+        test_cpu_clock: std::sync::OnceLock<TestCpuClock>,
     }
 
     impl LogStageTimings {
@@ -325,6 +629,140 @@ mod imp {
                 }
             }
             LogStageSnapshot { entries }
+        }
+
+        /// Adds one sample of `ns` thread-CPU nanoseconds to `stage`.
+        pub fn record_cpu(&self, stage: LogCpuStage, ns: u64) {
+            self.record_cpu_n(stage, 1, ns);
+        }
+
+        /// Adds `samples` samples summing to `ns` to `stage`. A no-op when
+        /// `samples` is 0.
+        pub fn record_cpu_n(&self, stage: LogCpuStage, samples: u64, ns: u64) {
+            if samples == 0 {
+                return;
+            }
+            let Some(cell) = self.cpu.get(stage.index()) else {
+                return;
+            };
+            cell.samples.fetch_add(samples, Ordering::Relaxed);
+            cell.total_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+
+        /// Records one flush's [`EncodeCpuSplit`]: one `EncodeJob` sample, one
+        /// sample for each nested part the job ran, one per writer section,
+        /// and the off-thread page jobs under `PageTasks`.
+        pub(crate) fn record_encode_cpu(&self, split: EncodeCpuSplit) {
+            self.record_cpu(LogCpuStage::EncodeJob, split.job);
+            if let Some(ns) = split.row_sort {
+                self.record_cpu(LogCpuStage::RowSort, ns);
+            }
+            if let Some(ns) = split.pivot {
+                self.record_cpu(LogCpuStage::Pivot, ns);
+            }
+            self.record_cpu_n(
+                LogCpuStage::DeclaredStatFold,
+                split.fold_samples,
+                split.fold_ns,
+            );
+            if let Some(ns) = split.content_hash {
+                self.record_cpu(LogCpuStage::ContentHash, ns);
+            }
+            if let Some(writer) = split.writer {
+                let s = writer.sections_cpu;
+                for (stage, ns) in [
+                    (LogCpuStage::EncSortGroup, s.sort_group_ns),
+                    (LogCpuStage::EncColumnBuild, s.column_build_ns),
+                    (LogCpuStage::EncPageEncode, s.page_encode_ns),
+                    (LogCpuStage::EncGroupLayout, s.group_layout_ns),
+                    (LogCpuStage::EncSectionZstd, s.section_zstd_ns),
+                    (LogCpuStage::EncBloom, s.bloom_ns),
+                    (LogCpuStage::EncPostings, s.postings_ns),
+                    (LogCpuStage::EncSkipKeyIdx, s.skip_key_idx_ns),
+                    (LogCpuStage::EncFraming, s.framing_ns),
+                ] {
+                    self.record_cpu(stage, ns);
+                }
+                self.record_cpu_n(
+                    LogCpuStage::PageTasks,
+                    writer.page_jobs_off_thread,
+                    writer.page_jobs_off_thread_cpu_ns,
+                );
+            }
+        }
+
+        /// The calling thread's CPU clock in nanoseconds, or the test CPU
+        /// clock when a test installed one. Only differences between two
+        /// reads on one thread mean anything.
+        pub(crate) fn cpu_now(&self) -> u64 {
+            #[cfg(test)]
+            if let Some(clock) = self.test_cpu_clock.get() {
+                return (clock.0)();
+            }
+            ravel_logseg::stage_cpu::thread_cpu_ns()
+        }
+
+        /// Installs `clock` in place of the thread CPU clock behind
+        /// [`Self::cpu_now`]. The first installation wins.
+        #[cfg(test)]
+        pub(crate) fn set_test_cpu_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+            let _ = self.test_cpu_clock.set(TestCpuClock(clock));
+        }
+
+        /// A point-in-time view holding one entry per [`LogCpuStage`] that
+        /// recorded at least one sample; a stage that recorded none is absent.
+        pub fn cpu_snapshot(&self) -> LogCpuSnapshot {
+            let mut entries = BTreeMap::new();
+            for stage in LogCpuStage::ALL {
+                let Some(cell) = self.cpu.get(stage.index()) else {
+                    continue;
+                };
+                let samples = cell.samples.load(Ordering::Relaxed);
+                if samples > 0 {
+                    entries.insert(
+                        stage,
+                        StageTotals {
+                            samples,
+                            total_ns: cell.total_ns.load(Ordering::Relaxed),
+                        },
+                    );
+                }
+            }
+            LogCpuSnapshot { entries }
+        }
+    }
+
+    /// An immutable snapshot of the thread-CPU stage totals, for the bench
+    /// reporter.
+    #[derive(Debug, Clone, Default)]
+    pub struct LogCpuSnapshot {
+        entries: BTreeMap<LogCpuStage, StageTotals>,
+    }
+
+    impl LogCpuSnapshot {
+        /// Every stage that recorded at least one sample, in declaration
+        /// order.
+        pub fn stages(&self) -> impl Iterator<Item = LogCpuStage> + '_ {
+            self.entries.keys().copied()
+        }
+
+        /// Totals for `stage`, or `None` if it recorded nothing.
+        pub fn get(&self, stage: LogCpuStage) -> Option<StageTotals> {
+            self.entries.get(&stage).copied()
+        }
+
+        /// Accumulated nanoseconds for `stage`, or `None` if it recorded
+        /// nothing.
+        pub fn total_ns(&self, stage: LogCpuStage) -> Option<u64> {
+            self.entries.get(&stage).map(|t| t.total_ns)
+        }
+
+        pub fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.entries.is_empty()
         }
     }
 
@@ -515,11 +953,11 @@ mod imp {
 }
 
 #[cfg(feature = "stage-timing")]
-pub(crate) use imp::{EncodeSplit, EncodeTimer};
+pub(crate) use imp::{EncodeCpuSplit, EncodeJobCpu, EncodeSplit, EncodeTimer, PollCpu};
 #[cfg(feature = "stage-timing")]
 pub use imp::{
-    LogStage, LogStageSnapshot, LogStageTimings, MetricStage, MetricStageSnapshot,
-    MetricStageTimings, StageTotals,
+    LogCpuSnapshot, LogCpuStage, LogStage, LogStageSnapshot, LogStageTimings, MetricStage,
+    MetricStageSnapshot, MetricStageTimings, StageTotals,
 };
 
 #[cfg(test)]
