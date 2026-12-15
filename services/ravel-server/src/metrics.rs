@@ -3527,6 +3527,20 @@ fn render_catalog_family(out: &mut String, mode: Mode, snapshot: &CatalogCounter
             );
         }
     }
+    write_header(
+        out,
+        "ravel_catalog_record_cache_declined_total",
+        "Admissions the commit-record (cache=\"commit\") or L1 compaction-record (cache=\"compaction\") cache declined because the shared memory budget (ravel_memory_budget_bytes) refused the bytes they would hold: the resolve used the record uncached and failed nothing. A commit entry's derivation declined this way counts too.",
+        "counter",
+    );
+    for (kind, counters) in record_cache_counters {
+        write_sample(
+            out,
+            "ravel_catalog_record_cache_declined_total",
+            &[Label::Mode(mode), Label::RecordCache(kind)],
+            counters.declined,
+        );
+    }
 
     write_header(
         out,
@@ -4198,7 +4212,7 @@ fn render_memory_budget_family(out: &mut String, mode: Mode, budget: MemoryBudge
     write_header(
         out,
         "ravel_memory_budget_bytes",
-        "Ceiling of the ADR-1170 shared SQL/fetch memory budget: the startup log's memory_remainder_bytes, which is memory_budget_bytes minus memory_hard_caps_bytes (the three resolved cache ceilings and the record-cache budget), NOT the pre-carve memory_budget_bytes that log line names; u64::MAX means unlimited.",
+        "Ceiling of the ADR-1170 shared SQL/fetch memory budget: the startup log's memory_remainder_bytes, which is memory_budget_bytes minus memory_hard_caps_bytes (the three resolved cache ceilings; the record caches charge this budget for what they hold instead of carving their own), NOT the pre-carve memory_budget_bytes that log line names; u64::MAX means unlimited.",
         "gauge",
     );
     write_sample(
@@ -16458,6 +16472,68 @@ mod tests {
                     "exactly one `{header}` line"
                 );
             }
+        }
+    }
+
+    /// ADR-3513, record-cache charge amendment: the declined counter renders
+    /// from the live catalog, one sample per cache. The catalog's memory
+    /// budget has no room left, so each of tenant A's 3 commit records is
+    /// declined; no compaction record is resolved, so that cache reads 0.
+    ///
+    /// RED: leave the `ravel_catalog_record_cache_declined_total` family out
+    /// of `render_catalog_family` and no sample renders; read the commit
+    /// counter for both caches and the compaction sample reads 3.
+    #[tokio::test]
+    async fn record_cache_declined_counter_renders_from_the_live_catalog() {
+        let a = ravel_types::TenantHash([0x74; 16]);
+        let last = DECODED_CACHE_SEALED_HOUR;
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let budget = std::sync::Arc::new(ravel_memory::MemoryBudget::new(1_000));
+        let _holder = budget.reserve(1_000).expect("fills the budget");
+        let catalog = ravel_catalog::Catalog::new(
+            std::sync::Arc::clone(&store) as _,
+            ravel_catalog::CatalogConfig {
+                shard_count: 1,
+                max_ingest_lag_ns: 0,
+                ..ravel_catalog::CatalogConfig::default()
+            },
+        )
+        .expect("catalog")
+        .with_memory_budget(std::sync::Arc::clone(&budget));
+        publish_record_cache_bucket(&store, a, last, 3, 0).await;
+        let resolved = catalog
+            .resolve(
+                &a,
+                Signal::Metrics,
+                record_cache_hour_range(last),
+                &[],
+                decoded_cache_now_ns(),
+            )
+            .await
+            .expect("a declined admission fails nothing");
+        assert_eq!(resolved.segments.len(), 3);
+
+        let lines = rendered_catalog_lines(&catalog);
+        let family = "ravel_catalog_record_cache_declined_total";
+        assert_eq!(
+            samples_of(&lines, family),
+            vec![
+                format!("{family}{{mode=\"query\",cache=\"commit\"}} 3"),
+                format!("{family}{{mode=\"query\",cache=\"compaction\"}} 0"),
+            ]
+        );
+        for header in [
+            format!("# TYPE {family} counter"),
+            format!("# HELP {family} "),
+        ] {
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(header.as_str()))
+                    .count(),
+                1,
+                "exactly one `{header}` line"
+            );
         }
     }
 

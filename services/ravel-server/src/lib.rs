@@ -105,6 +105,8 @@ pub mod tenancy;
 pub mod tenant;
 pub mod tenant_discovery;
 pub mod tenant_kms;
+#[cfg(test)]
+mod record_cache_pressure_tests;
 #[cfg(all(test, feature = "sql"))]
 mod tests;
 #[cfg(feature = "sql")]
