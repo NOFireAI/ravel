@@ -14,9 +14,10 @@
 //! block of four sharing a row group dictionary). `dense` selects every row
 //! and `sparse` one row in 64.
 //!
-//! `reference` is the word arm as it was before the pre-check: the matcher on
-//! each selected present cell, or once per dictionary entry a selected row
-//! uses. `kernel` is the arm as it is. Throughput is in block rows. Before
+//! `reference` is the word arm as it was before the pre-check, the kernel run
+//! with none: the matcher on each selected present cell, or once per
+//! dictionary entry a selected row uses, through the same selection bitmap
+//! and memo. `kernel` is the arm as it is. Throughput is in block rows. Before
 //! timing, the rows each keeps are checked against a naive count.
 //!
 //! The `word_kernel_density` group times the plain `error` case at absent
@@ -292,7 +293,7 @@ fn bench(c: &mut Criterion) {
                 for (selection, every) in [("dense", 1), ("sparse", 64)] {
                     let name = format!("{}_absent{absent}/{page}/{selection}", q.name);
                     let expected = naive_kept(rows, &q.phrases, every);
-                    assert_eq!(k.reference(every), expected, "{name}: reference rows kept");
+                    assert_eq!(k.reference(every).expect("reference"), expected, "{name}: reference rows kept");
                     assert_eq!(k.run_default(every).expect("kernel"), expected, "{name}: rows kept");
                     group.bench_function(BenchmarkId::new("reference", &name), |b| {
                         b.iter(|| black_box(&k).reference(every));
@@ -315,9 +316,9 @@ fn bench_density(c: &mut Criterion) {
     let k = WordKernelBench::new(&object, &cfg, &q.pred).expect("open");
     let mut group = c.benchmark_group("word_kernel_density");
     group.throughput(Throughput::Elements(ROWS as u64));
-    for every in [1, 2, 4, 8, 16, 32, 64] {
+    for every in [1, 2, 4, 8, 10, 12, 16, 32, 64] {
         let expected = naive_kept(&rows, &q.phrases, every);
-        assert_eq!(k.reference(every), expected);
+        assert_eq!(k.reference(every).expect("reference"), expected);
         assert_eq!(k.run(every, usize::MAX).expect("kernel"), expected);
         group.bench_function(BenchmarkId::new("reference", every), |b| {
             b.iter(|| black_box(&k).reference(every));

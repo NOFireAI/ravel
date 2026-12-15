@@ -2981,9 +2981,13 @@ const BODY_PAGE_DENSITY: usize = 7;
 /// A word arm's page is pre-checked whole for the query tokens' bytes when at
 /// least one row in this many is selected (for a dictionary, when the selected
 /// rows are at least this fraction of its entries), and every selected cell
-/// goes to the matcher otherwise. Placed by the `word_kernel_density` group of
-/// the `word_kernel` bench (benches/word_kernel.rs) on x86_64 on 2026-12-15.
-const WORD_PAGE_DENSITY: usize = 7;
+/// goes to the matcher otherwise. The value 10 comes from one measurement, not
+/// from a property of the code: on x86_64 on 2026-12-15, the
+/// `word_kernel_density` group of the `word_kernel` bench
+/// (benches/word_kernel.rs, the plain one-token case at absent share 0.80)
+/// timed the page pre-check faster than the matcher alone at one row in 10
+/// and slower at one row in 12. No test asserts that crossover.
+const WORD_PAGE_DENSITY: usize = 10;
 
 /// A `Word` arm's fields, borrowed for [`word_kernel`].
 struct WordArm<'a> {
@@ -3880,6 +3884,28 @@ impl WordKernelBench {
     /// dictionary memo and the page buffers kept from the previous call: the
     /// rows kept.
     pub fn run(&self, every: usize, density: usize) -> Result<usize, LogSegError> {
+        self.run_with(every, density, self.precheck.as_ref())
+    }
+
+    /// [`Self::run`] at the kernel's own density threshold.
+    pub fn run_default(&self, every: usize) -> Result<usize, LogSegError> {
+        self.run(every, WORD_PAGE_DENSITY)
+    }
+
+    /// The arm as it was before the page pre-check, over every `every`th
+    /// row: the kernel with no pre-check, which runs the matcher on each
+    /// selected present plain cell, or once per dictionary entry a selected
+    /// row uses. The rows kept.
+    pub fn reference(&self, every: usize) -> Result<usize, LogSegError> {
+        self.run_with(every, WORD_PAGE_DENSITY, None)
+    }
+
+    fn run_with(
+        &self,
+        every: usize,
+        density: usize,
+        precheck: Option<&WordPrecheck>,
+    ) -> Result<usize, LogSegError> {
         let mut sel = RowSelection::every(self.rows(), every);
         let mut memo = DictArmMemo {
             body_page: self.scratch.take(),
@@ -3889,51 +3915,12 @@ impl WordKernelBench {
             index: 0,
             col: self.col,
             matcher: &self.matcher,
-            precheck: self.precheck.as_ref(),
+            precheck,
         };
         let out = word_kernel(arm, &self.block, &mut memo, &mut sel, density);
         self.scratch.replace(memo.body_page);
         out?;
         Ok(sel.count())
-    }
-
-    /// [`Self::run`] at the kernel's own density threshold.
-    pub fn run_default(&self, every: usize) -> Result<usize, LogSegError> {
-        self.run(every, WORD_PAGE_DENSITY)
-    }
-
-    /// The loop before the page pre-check, over every `every`th row: the
-    /// matcher on each selected present plain cell, or once per dictionary
-    /// entry a selected row uses. The rows kept.
-    pub fn reference(&self, every: usize) -> usize {
-        let rows = (0..self.rows()).step_by(every.max(1));
-        match self.block.str_column(self.col) {
-            Some(StrColumn::Plain(cells)) => rows
-                .filter(|&row| cells.cell(row).is_some_and(|c| self.matcher.matches(c)))
-                .count(),
-            Some(StrColumn::Dict(d)) => {
-                let values = d.values();
-                let mut memo: Vec<Option<bool>> = vec![None; values.len()];
-                rows.filter(|&row| {
-                    let Some(k) = d.key(row) else {
-                        return false;
-                    };
-                    let k = k as usize;
-                    match memo.get(k).copied().flatten() {
-                        Some(hit) => hit,
-                        None => {
-                            let hit = values.entry(k).is_some_and(|c| self.matcher.matches(c));
-                            if let Some(slot) = memo.get_mut(k) {
-                                *slot = Some(hit);
-                            }
-                            hit
-                        }
-                    }
-                })
-                .count()
-            }
-            None => 0,
-        }
     }
 }
 
