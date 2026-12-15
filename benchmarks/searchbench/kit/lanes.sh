@@ -200,11 +200,11 @@ for ((r = 1; r <= tries; r++)); do
       if [ -n "$al0" ] && [ -n "$al1" ]; then delta=$((al1 - al0)); fi
 
       jq -nc --argjson s "$stat_line" --arg cell "$cell" --argjson g "$g" --argjson p "$p" \
-        --arg tag "$tag" --argjson try "$r" --argjson order "$order" --argjson qrc "$qrc" \
+        --arg tag "$tag" --argjson tryn "$r" --argjson order "$order" --argjson qrc "$qrc" \
         --arg rx0 "$rx0" --arg rx1 "$rx1" --arg peak "$peak" --arg busy "$busy" \
         --arg delta "$delta" --arg hwm "$hwm" --arg settings "$(basename "$settings")" \
         '($s.tag // null) as $st
-         | {cell: $cell, get_permits: $g, sql_partitions: $p, tag: $tag, try: $try, order: $order,
+         | {cell: $cell, get_permits: $g, sql_partitions: $p, tag: $tag, "try": $tryn, order: $order,
             ok: (($qrc == 0) and ($s.ok == true) and ($st == $tag)),
             hits: ($s.hits // null), elapsed: ($s.elapsed // null),
             s3GetWireBytes: ($s.s3GetWireBytes // null), s3GetRequests: ($s.s3GetRequests // null)}
