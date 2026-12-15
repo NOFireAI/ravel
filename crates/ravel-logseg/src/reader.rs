@@ -5660,6 +5660,534 @@ mod tests {
         }
     }
 
+    // --- the word arm's page pre-check (issue #5198) ------------------------
+
+    fn word_counters() -> (u64, u64, u64) {
+        (
+            WORD_PAGE_PRECHECKS.with(std::cell::Cell::get),
+            WORD_PRECHECK_REJECTS.with(std::cell::Cell::get),
+            WORD_MATCHER_RUNS.with(std::cell::Cell::get),
+        )
+    }
+
+    fn reset_word_counters() {
+        WORD_PAGE_PRECHECKS.with(|c| c.set(0));
+        WORD_PRECHECK_REJECTS.with(|c| c.set(0));
+        WORD_MATCHER_RUNS.with(|c| c.set(0));
+    }
+
+    /// A word query's arm on `body`, built as [`word_arm`] builds it.
+    fn body_word_arm(matcher: WordQuery) -> Arm {
+        Arm::Word {
+            col: COL_BODY,
+            precheck: word_precheck(&matcher),
+            matcher,
+        }
+    }
+
+    /// The rows [`word_kernel`] keeps for `arm` over `sel` at `density`, with
+    /// a fresh memo.
+    fn word_rows(arm: &Arm, block: &DecodedBlock, mut sel: RowSelection, density: usize) -> Vec<usize> {
+        let Arm::Word {
+            col,
+            matcher,
+            precheck,
+        } = arm
+        else {
+            panic!("a word arm");
+        };
+        let arm = WordArm {
+            index: 0,
+            col: *col,
+            matcher,
+            precheck: precheck.as_ref(),
+        };
+        word_kernel(arm, block, &mut DictArmMemo::default(), &mut sel, density).expect("kernel");
+        let mut rows = Vec::new();
+        sel.extend_rows(&mut rows);
+        rows
+    }
+
+    /// `cells` as a plain `body` page and as a dictionary `body` page.
+    fn plain_and_dict(cells: &[Option<Vec<u8>>]) -> [(&'static str, DecodedBlock); 2] {
+        let n = cells.len();
+        let plain = DecodedBlock::with_str_column(
+            n,
+            COL_BODY,
+            StrColumn::Plain(Arc::new(
+                crate::block::PlainColumn::from_cells(cells).expect("plain"),
+            )),
+        );
+        let mut entries: Vec<Vec<u8>> = cells.iter().flatten().cloned().collect();
+        entries.sort();
+        entries.dedup();
+        let ids: Vec<Option<u32>> = cells
+            .iter()
+            .map(|c| c.as_ref().map(|c| entries.binary_search(c).expect("entry") as u32))
+            .collect();
+        let dict = DecodedBlock::with_str_column(
+            n,
+            COL_BODY,
+            StrColumn::dict_with_absent_for_test(&entries, &ids).expect("dict"),
+        );
+        [("plain", plain), ("dict", dict)]
+    }
+
+    /// A `~` in a written `msg` cell is stored as the byte 0xff.
+    fn word_tilde_to_ff(b: &[u8]) -> Option<Vec<u8>> {
+        b.contains(&b'~')
+            .then(|| b.iter().map(|&c| if c == b'~' { 0xff } else { c }).collect())
+    }
+
+    /// The acceptance fixture's `msg` cells, labelled, `None` absent, as
+    /// written (a `~` is stored as 0xff).
+    fn word_fixture() -> Vec<(&'static str, Option<String>)> {
+        vec![
+            ("ERROR", Some("ERROR".into())),
+            ("Error here", Some("Error here".into())),
+            ("an eRRoR.", Some("an eRRoR.".into())),
+            ("errors", Some("errors".into())),
+            ("terror", Some("terror".into())),
+            ("ends in err", Some("x err".into())),
+            ("starts with or", Some("or y".into())),
+            ("error then é", Some("error é".into())),
+            ("é then error", Some("é error".into())),
+            ("é glued to error", Some("éerror".into())),
+            ("empty", Some(String::new())),
+            ("absent", None),
+            ("invalid UTF-8", Some("error ~".into())),
+            ("U+0130 mixed", Some("\u{130}stanbul Calling".into())),
+            ("U+0130 upper", Some("\u{130}STANBUL".into())),
+            ("U+212A", Some("\u{212A}ey rotated".into())),
+            ("A x100", Some("A".repeat(100))),
+            ("A x66", Some("A".repeat(66))),
+            ("Place  ORDER", Some("Place  ORDER".into())),
+            ("order place", Some("order place".into())),
+            ("neither", Some("nothing to see".into())),
+        ]
+    }
+
+    /// The acceptance test of the word pre-check (issue #5198). One
+    /// writer-built block holding the fixture, written alone (a plain page)
+    /// and as the first of four such blocks in a row group (a dictionary
+    /// page), all rows selected, so the pre-check runs.
+    /// Each row's verdict equals the listed one and `reference_phrase_match`:
+    /// a re-cased ASCII word is kept, a byte hit that is not the token is not,
+    /// a hit split over two cells is not, a body holding the token through
+    /// Unicode case folding (U+0130, U+212A) without its ASCII bytes is kept,
+    /// and a word past the 64-byte token cap is kept on a body holding its
+    /// first 64 bytes. The rejects counted are exactly the ASCII cells
+    /// without the needles' bytes.
+    #[test]
+    fn word_precheck_keeps_recased_and_non_ascii_bodies() {
+        let fixture = word_fixture();
+        let stored: Vec<Option<Vec<u8>>> = fixture
+            .iter()
+            .map(|(_, c)| {
+                c.as_ref()
+                    .map(|c| word_tilde_to_ff(c.as_bytes()).unwrap_or_else(|| c.as_bytes().to_vec()))
+            })
+            .collect();
+        let error = &["ERROR", "Error here", "an eRRoR.", "error then é", "é then error"];
+        let long = "a".repeat(70);
+        // (query, words when an AnyHasWord, rows kept, rows rejected unread)
+        type Query<'a> = (Predicate, Vec<String>, Vec<&'a str>, u64);
+        let any_error_key: Vec<&str> = error.iter().copied().chain(["U+212A"]).collect();
+        let has = |word: &str| Predicate::HasWord {
+            field: FieldSel::Attr("msg".into()),
+            word: word.into(),
+        };
+        let queries: Vec<Query<'_>> = vec![
+            (has("error"), vec!["error".into()], error.to_vec(), 8),
+            (
+                has("istanbul"),
+                vec!["istanbul".into()],
+                vec!["U+0130 mixed", "U+0130 upper"],
+                13,
+            ),
+            (has("key"), vec!["key".into()], vec!["U+212A"], 13),
+            (has(&long), vec![long.clone()], vec!["A x100", "A x66"], 11),
+            (
+                has("place order"),
+                vec!["place order".into()],
+                vec!["Place  ORDER"],
+                11,
+            ),
+            (
+                Predicate::AnyHasWord {
+                    field: FieldSel::Attr("msg".into()),
+                    words: vec!["error".into(), "key".into()],
+                },
+                vec!["error".into(), "key".into()],
+                any_error_key,
+                8,
+            ),
+        ];
+        let ascii_rows = stored.iter().flatten().filter(|c| c.is_ascii()).count();
+        assert_eq!(ascii_rows, 13, "the fixture's all-ASCII present cells");
+
+        // One copy of the fixture in one block is a plain page; four copies,
+        // one to a block, share a row group dictionary.
+        for copies in [1usize, 4] {
+            let recs: Vec<LogRecord> = (0..copies)
+                .flat_map(|_| fixture.iter().map(|(_, c)| c.clone()))
+                .enumerate()
+                .map(|(i, c)| {
+                    let attrs = c.map(|c| attr("msg", AttrValue::Str(c))).into_iter().collect();
+                    rec_attrs(0, i as i64, "b", attrs)
+                })
+                .collect();
+            let cfg = RlogConfig {
+                block_target_records: fixture.len(),
+                ..RlogConfig::default()
+            };
+            let mut w = RlogWriter::new(cfg, identity()).with_str_cell_rewrite(word_tilde_to_ff);
+            for r in recs {
+                w.push(r).expect("push");
+            }
+            let obj = w.finish().expect("finish");
+            let reader = RlogReader::new(&obj, &cfg).expect("open");
+            let mut scan = reader
+                .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+                .expect("scan");
+            scan.next_block_columnar(&obj).expect("decode");
+            let block = scan.current.take().expect("a first block");
+            let n = block.record_count();
+            assert_eq!(n, fixture.len(), "the first block holds one copy");
+            let msg = reader.field_dir.column("msg", FieldType::Str).expect("msg").column_id;
+            let page = match (copies, block.str_column(msg)) {
+                (1, Some(StrColumn::Plain(_))) => "plain",
+                (4, Some(StrColumn::Dict(d))) => {
+                    assert_eq!(d.values().len(), 20, "one entry per distinct present cell");
+                    "dict"
+                }
+                (_, other) => panic!("{copies} copies: unexpected page {}", other.is_some()),
+            };
+            let row_cell = |row: usize| &stored[row];
+            for (pred, words, kept, rejects) in &queries {
+                let arms = compile_arms(&reader.stream_dir, &reader.field_dir, &[pred]);
+                assert!(
+                    matches!(&arms[..], [Arm::Word { col, precheck: Some(_), .. }] if *col == msg),
+                    "{pred:?}: one word arm on msg with a pre-check"
+                );
+                reset_word_counters();
+                let mut sel = RowSelection::all(n);
+                apply_arm(
+                    &arms[0],
+                    0,
+                    &reader.stream_dir,
+                    &block,
+                    &mut DictArmMemo::default(),
+                    &mut ScanStats::default(),
+                    &mut sel,
+                )
+                .expect("kernel");
+                let (prechecks, rejected, _) = word_counters();
+                let mut got = Vec::new();
+                sel.extend_rows(&mut got);
+                for row in 0..n {
+                    let label = fixture[row].0;
+                    let verdict = got.contains(&row);
+                    assert_eq!(verdict, kept.contains(&label), "{page} {pred:?}: row {row} ({label})");
+                    let reference = row_cell(row)
+                        .as_deref()
+                        .is_some_and(|c| words.iter().any(|w| crate::phrase::reference_phrase_match(c, w)));
+                    assert_eq!(verdict, reference, "{page} {pred:?}: row {row} ({label}) against the oracle");
+                }
+                assert_eq!(prechecks, 1, "{page} {pred:?}: one page pre-check");
+                assert_eq!(rejected, *rejects, "{page} {pred:?}: ASCII cells without the bytes");
+            }
+        }
+    }
+
+    /// The bodies and queries [`word_precheck_agrees_with_the_tokenizer`]
+    /// draws from: query words, and bytes that hold them only partly or only
+    /// through Unicode case folding.
+    fn word_vocab() -> Vec<String> {
+        vec![
+            "error".into(),
+            "key".into(),
+            "istanbul".into(),
+            "place order".into(),
+            "err".into(),
+            "or".into(),
+            "a".repeat(70),
+            "é".into(),
+            "straße".into(),
+            "x9".into(),
+            "to connect".into(),
+        ]
+    }
+
+    /// Bytes a body is built from beside the query words.
+    const WORD_NOISE: &[&[u8]] = &[
+        b" ", b"  ", b"-", b"", b".", b"terror", b"errors", b"keys", b"order", b"place",
+        b"AAAAAAAA", b"\xff", "é".as_bytes(), "\u{3000}".as_bytes(), "\u{212A}".as_bytes(),
+        "\u{130}".as_bytes(),
+    ];
+
+    /// One body piece: a vocabulary word with ASCII letters re-cased by
+    /// `mask`, and with `k` and `i` spelled U+212A and U+0130 when `fold`; or
+    /// a noise piece.
+    fn word_piece(vocab: &[String], pick: usize, mask: u64, fold: bool) -> Vec<u8> {
+        let total = vocab.len() + WORD_NOISE.len();
+        let pick = pick % total;
+        let Some(word) = vocab.get(pick) else {
+            return WORD_NOISE[pick - vocab.len()].to_vec();
+        };
+        let mut out = String::new();
+        for (i, ch) in word.chars().enumerate() {
+            match ch {
+                'k' if fold => out.push('\u{212A}'),
+                'i' if fold => out.push('\u{130}'),
+                c if c.is_ascii_alphabetic() && mask >> (i % 64) & 1 == 1 => {
+                    out.push(c.to_ascii_uppercase())
+                }
+                c => out.push(c),
+            }
+        }
+        out.into_bytes()
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// The word kernel keeps exactly the rows `reference_phrase_match`
+        /// keeps, for single words, phrases and word lists (some with no
+        /// tokens, some past eight words), on plain and dictionary pages,
+        /// at selections from every row to one in 64, at the production
+        /// density and with the page pre-check forced. Bodies mix ASCII,
+        /// non-ASCII, invalid UTF-8 and re-cased or case-folded copies of
+        /// the query's words, with empty and absent cells.
+        #[test]
+        fn word_precheck_agrees_with_the_tokenizer(
+            cells in proptest::collection::vec(
+                proptest::option::weighted(
+                    0.9,
+                    proptest::collection::vec(
+                        (0usize..64, proptest::prelude::any::<u64>(), proptest::prelude::any::<bool>()),
+                        0..6,
+                    ),
+                ),
+                0..150,
+            ),
+            query in proptest::collection::vec((0usize..64, 0usize..3), 1..11),
+            any in proptest::prelude::any::<bool>(),
+            every in 1usize..=64,
+        ) {
+            let vocab = word_vocab();
+            let cells: Vec<Option<Vec<u8>>> = cells
+                .into_iter()
+                .map(|c| c.map(|parts| parts.into_iter().flat_map(|(p, m, f)| word_piece(&vocab, p, m, f)).collect()))
+                .collect();
+            // A query word is one to three vocabulary words, or a word with
+            // no tokens.
+            let words: Vec<String> = query
+                .iter()
+                .map(|&(p, len)| {
+                    if p >= vocab.len() * 5 {
+                        return " - ".to_string();
+                    }
+                    (0..=len).map(|j| vocab[(p + j) % vocab.len()].as_str()).collect::<Vec<_>>().join(" ")
+                })
+                .collect();
+            let (matcher, words) = if any {
+                (WordQuery::Any(AnyPhraseMatcher::new(&words)), words)
+            } else {
+                let w = words[0].clone();
+                (WordQuery::One(PhraseMatcher::new(&w)), vec![w])
+            };
+            let arm = body_word_arm(matcher);
+            let n = cells.len();
+            let want: Vec<usize> = (0..n)
+                .step_by(every)
+                .filter(|&r| {
+                    cells[r].as_deref().is_some_and(|c| {
+                        words.iter().any(|w| crate::phrase::reference_phrase_match(c, w))
+                    })
+                })
+                .collect();
+            for (page, block) in plain_and_dict(&cells) {
+                for density in [WORD_PAGE_DENSITY, usize::MAX] {
+                    let got = word_rows(&arm, &block, RowSelection::every(n, every), density);
+                    proptest::prop_assert_eq!(&got, &want, "{} density {} every {} words {:?} cells {:?}", page, density, every, words, cells);
+                }
+            }
+        }
+    }
+
+    /// On a fixed fixture the matcher runs on exactly the cells with a byte
+    /// hit plus the non-ASCII cells without one, and the pre-check rejects
+    /// the rest: on an all-ASCII page (where the page's ASCII test decides)
+    /// and on a mixed one (where each cell's does), plain and dictionary.
+    #[test]
+    fn the_tokenizer_decides_every_hit() {
+        let ascii: Vec<Option<Vec<u8>>> = [
+            Some("ERROR one"),
+            Some("errors"),
+            Some("x err"),
+            Some("or y"),
+            None,
+            Some("nothing"),
+            Some(""),
+            Some("an error"),
+        ]
+        .iter()
+        .map(|c| c.map(|c| c.as_bytes().to_vec()))
+        .collect();
+        let mut mixed = ascii.clone();
+        mixed.extend(
+            [
+                "é error".as_bytes(),
+                "é nothing".as_bytes(),
+                b"\xff error",
+                b"\xff nothing",
+                "\u{130}stanbul".as_bytes(),
+            ]
+            .iter()
+            .map(|c| Some(c.to_vec())),
+        );
+        let arm = body_word_arm(WordQuery::One(PhraseMatcher::new("error")));
+        // (cells, cells with a hit, non-ASCII cells without one, rows kept)
+        let cases: [(&str, &[Option<Vec<u8>>], u64, u64, Vec<usize>); 2] = [
+            ("all ASCII", &ascii, 3, 0, vec![0, 7]),
+            ("mixed", &mixed, 5, 3, vec![0, 7, 8]),
+        ];
+        for (label, cells, hits, non_ascii, kept) in cases {
+            let present = cells.iter().flatten().count() as u64;
+            for (page, block) in plain_and_dict(cells) {
+                reset_word_counters();
+                let got = word_rows(&arm, &block, RowSelection::all(cells.len()), WORD_PAGE_DENSITY);
+                assert_eq!(got, kept, "{label} {page}: rows kept");
+                let (prechecks, rejects, runs) = word_counters();
+                assert_eq!(prechecks, 1, "{label} {page}");
+                assert_eq!(runs, hits + non_ascii, "{label} {page}: matcher runs");
+                assert_eq!(rejects, present - hits - non_ascii, "{label} {page}: rejects");
+            }
+        }
+    }
+
+    /// A selection under one row in `WORD_PAGE_DENSITY` of the page's rows (a
+    /// dictionary's entries) takes no page pre-check: every selected present
+    /// cell goes to the matcher, and the rows kept are the matcher's. The
+    /// same selection forced onto the page path keeps the same rows.
+    #[test]
+    fn a_sparse_selection_takes_no_word_page_precheck() {
+        let n = 200;
+        let cells: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|r| match r % 3 {
+                0 => Some(format!("an Error {r}").into_bytes()),
+                1 => None,
+                _ => Some(format!("terror {r}").into_bytes()),
+            })
+            .collect();
+        let entries = cells.iter().flatten().count();
+        assert_eq!(entries, 133, "every present cell its own entry");
+        let arm = body_word_arm(WordQuery::One(PhraseMatcher::new("error")));
+        let sparse = || RowSelection::every(n, 64);
+        assert!(sparse().count() * WORD_PAGE_DENSITY < entries, "sparse is sparse");
+        for (page, block) in plain_and_dict(&cells) {
+            reset_word_counters();
+            let got = word_rows(&arm, &block, sparse(), WORD_PAGE_DENSITY);
+            // Rows 0, 64, 128 and 192 are selected; 64 is absent and 128
+            // holds the bytes but not the word.
+            assert_eq!(got, [0, 192], "{page}");
+            assert_eq!(
+                word_counters(),
+                (0, 0, 3),
+                "{page}: no pre-check; the matcher on each present cell"
+            );
+            reset_word_counters();
+            let forced = word_rows(&arm, &block, sparse(), usize::MAX);
+            assert_eq!(forced, [0, 192], "{page} forced");
+            assert_eq!(word_counters().0, 1, "{page}: forced onto the page path");
+        }
+    }
+
+    /// The blocks of a row group share its dictionary, and a dense word arm
+    /// pre-checks its entries once for all of them, beside its one memo.
+    #[test]
+    fn a_dictionary_is_prechecked_once_for_its_blocks() {
+        const LO: [&str; 3] = ["x", "x y", "Z"];
+        let recs: Vec<LogRecord> = (0..24)
+            .map(|i| {
+                rec_attrs(
+                    0,
+                    i,
+                    "b",
+                    vec![attr("lo", AttrValue::Str(LO[(i % 3) as usize].into()))],
+                )
+            })
+            .collect();
+        let cfg = RlogConfig {
+            block_target_records: 6,
+            ..RlogConfig::default()
+        };
+        let obj = build(cfg, recs);
+        let reader = RlogReader::new(&obj, &cfg).expect("open object");
+        let pred = Predicate::HasWord {
+            field: FieldSel::Attr("lo".into()),
+            word: "x".into(),
+        };
+        reset_word_counters();
+        let memos = DICT_WORD_MEMOS.with(std::cell::Cell::get);
+        let mut scan = reader.scan_blocks(&pred, &[], &ColumnSelection::all()).expect("scan");
+        let (mut rows, mut dict_blocks) = (0, 0);
+        let lo = reader.field_dir.column("lo", FieldType::Str).expect("lo").column_id;
+        while let Some(view) = scan.next_block_columnar(&obj).expect("decode") {
+            rows += view.surviving_count();
+            let block = scan.current.as_ref().expect("decoded");
+            dict_blocks += usize::from(matches!(block.str_column(lo), Some(StrColumn::Dict(_))));
+        }
+        assert_eq!(scan.stats().blocks_scanned, 4);
+        assert_eq!(dict_blocks, 4, "every block reads the dictionary");
+        assert_eq!(rows, 16, "the rows whose lo is \"x\" or \"x y\"");
+        assert_eq!(DICT_WORD_MEMOS.with(std::cell::Cell::get) - memos, 1);
+        let (prechecks, rejects, runs) = word_counters();
+        assert_eq!(prechecks, 1, "one pre-check for the dictionary");
+        assert_eq!((rejects, runs), (1, 2), "\"Z\" rejected, two entries matched");
+    }
+
+    /// A query with no tokens gets no pre-check and keeps every present row;
+    /// a `HasWordTree` arm never runs the pre-check.
+    #[test]
+    fn no_precheck_for_an_empty_query_or_a_tree() {
+        let cells: Vec<Option<Vec<u8>>> = vec![
+            Some(b"error".to_vec()),
+            None,
+            Some(b"key".to_vec()),
+            Some(Vec::new()),
+            Some(b"\xff".to_vec()),
+            Some(b"other".to_vec()),
+        ];
+        let n = cells.len();
+        let empty = body_word_arm(WordQuery::One(PhraseMatcher::new(" - ")));
+        assert!(matches!(empty, Arm::Word { precheck: None, .. }));
+        let none_words = body_word_arm(WordQuery::Any(AnyPhraseMatcher::new(&["error", "--"])));
+        assert!(matches!(none_words, Arm::Word { precheck: None, .. }));
+        let tree = WordTree::Or(vec![
+            WordTree::Leaf("error".into()),
+            WordTree::Not(Box::new(WordTree::Leaf("key".into()))),
+        ]);
+        let tree_arm = body_word_arm(WordQuery::Tree(WordTreeMatcher::new(&tree)));
+        assert!(matches!(tree_arm, Arm::Word { precheck: None, .. }));
+        for (page, block) in plain_and_dict(&cells) {
+            for (label, arm, want) in [
+                ("no tokens", &empty, vec![0, 2, 3, 4, 5]),
+                ("a word with no tokens", &none_words, vec![0, 2, 3, 4, 5]),
+                // `NOT key` holds for the empty, invalid and `other` cells.
+                ("tree", &tree_arm, vec![0, 3, 4, 5]),
+            ] {
+                reset_word_counters();
+                for density in [WORD_PAGE_DENSITY, usize::MAX] {
+                    let got = word_rows(arm, &block, RowSelection::all(n), density);
+                    assert_eq!(got, want, "{page} {label}");
+                }
+                assert_eq!(word_counters().0, 0, "{page} {label}: no page pre-check");
+            }
+        }
+    }
+
     /// The on-object stored bytes of a section (`[offset, offset+len)`).
     fn section_stored<'a>(obj: &'a [u8], desc: &SectionDesc) -> &'a [u8] {
         let start = desc.offset as usize;

@@ -1302,6 +1302,32 @@ mod tests {
         assert_eq!(pass, [0b101]);
     }
 
+    /// A phrase's needles are its distinct tokens, longest first, at most
+    /// three; a word list's are each word's longest token, for up to eight
+    /// words with tokens; nothing to check gives no pre-check.
+    #[test]
+    fn word_precheck_needles() {
+        let t = |s: &[&str]| -> Vec<Vec<u8>> { s.iter().map(|w| w.as_bytes().to_vec()).collect() };
+        let all = WordPrecheck::all(&t(&["a", "connect", "to", "a", "failed"])).expect("tokens");
+        assert_eq!(all.needle_bytes(), t(&["connect", "failed", "to"]));
+        assert_eq!(all.combine, Combine::All);
+        assert!(WordPrecheck::all(&[]).is_none());
+
+        let words = [t(&["place", "order"]), t(&["key"]), t(&["a", "bb"])];
+        let any = WordPrecheck::any_of(words.iter().map(Vec::as_slice), false).expect("words");
+        assert_eq!(any.needle_bytes(), t(&["bb", "key", "place"]));
+        assert_eq!(any.combine, Combine::Any);
+        assert!(WordPrecheck::any_of(words.iter().map(Vec::as_slice), true).is_none());
+        let empty = [t(&["key"]), Vec::new()];
+        assert!(WordPrecheck::any_of(empty.iter().map(Vec::as_slice), false).is_none());
+        let eight = vec![t(&["x"]); 8];
+        assert!(WordPrecheck::any_of(eight.iter().map(Vec::as_slice), false).is_some());
+        let nine = vec![t(&["x"]); 9];
+        assert!(WordPrecheck::any_of(nine.iter().map(Vec::as_slice), false).is_none());
+        let none: [Vec<Vec<u8>>; 0] = [];
+        assert!(WordPrecheck::any_of(none.iter().map(Vec::as_slice), false).is_none());
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(4096))]
 
@@ -1328,6 +1354,45 @@ mod tests {
             let pass = pc.passes_page(dict.page(), &mut scratch);
             for (k, entry) in entries.iter().enumerate() {
                 prop_assert_eq!(bit(pass, k), pc.passes(entry), "entry {} of {:?}, needles {:?}", k, entries, needles);
+            }
+        }
+
+        /// A word pre-check's page bitmap is, for every row, the OR over its
+        /// needles of an ASCII case-insensitive search of the row's cell in
+        /// any-of mode and the AND in all mode, an absent row's bit clear,
+        /// over a plain page and a dictionary's entries. The needles are
+        /// the page's own, so hits are common and split over cells.
+        #[test]
+        fn word_page_pass_is_the_per_cell_or_and_and((needles, cells) in arb_page()) {
+            let raw: Vec<Vec<u8>> = needles.into_iter().map(|(n, _)| n).collect();
+            for combine in [Combine::Any, Combine::All] {
+                let wp = WordPrecheck::with_needles(raw.clone(), combine).expect("needles");
+                prop_assert_eq!(wp.needle_bytes(), raw.clone());
+                let per_cell = |cell: &[u8]| {
+                    let mut hits = raw.iter().map(|n| contains_ascii_ci(cell, n));
+                    match combine {
+                        Combine::Any => hits.any(|h| h),
+                        Combine::All => hits.all(|h| h),
+                    }
+                };
+                let mut scratch = PageScratch::default();
+                let col = PlainColumn::from_cells(&cells).expect("column");
+                let pass = wp.page_pass(col.page(), &mut scratch).to_vec();
+                prop_assert_eq!(pass.len(), cells.len().div_ceil(64));
+                for (row, cell) in cells.iter().enumerate() {
+                    let want = cell.as_deref().is_some_and(per_cell);
+                    prop_assert_eq!(bit(&pass, row), want, "{:?} row {} of {:?}, needles {:?}", combine, row, cells, raw);
+                    if let Some(c) = cell {
+                        prop_assert_eq!(wp.cell_passes(c), want);
+                    }
+                }
+                prop_assert!(pass.last().is_none_or(|w| cells.len() % 64 == 0 || w >> (cells.len() % 64) == 0));
+                let entries: Vec<Vec<u8>> = cells.iter().flatten().cloned().collect();
+                let dict = DictValues::from_entries(&entries).expect("dictionary");
+                let pass = wp.page_pass(dict.page(), &mut scratch);
+                for (k, entry) in entries.iter().enumerate() {
+                    prop_assert_eq!(bit(pass, k), per_cell(entry), "{:?} entry {} of {:?}", combine, k, entries);
+                }
             }
         }
 
