@@ -1220,7 +1220,8 @@ them and they are not counted in `plan_full_reads`, `PlanCounts::units`
 publishes each as one unit, the one partition that takes it opens it with one whole-object GET
 and prunes blocks from the directory it already holds
 (`RlogReader::scan_pruned`), taking the survivor list for row refs from that
-open. `LogsScanExec` publishes `segments_unplanned` with the count. The TopK
+open. `LogsScanExec` publishes `segments_unplanned` with the count, which
+`/api/v1/sql` renders as `stats.pruning.unplannedSegmentsOpened`. The TopK
 threshold skip applies to such a segment before the open, so a skipped one is
 not read. With a read cache wired, these segments are not striped across
 partitions. When the scan holds fewer such segments than target partitions,
@@ -4889,6 +4890,74 @@ not in the `probe` entry's own. `cache_admit_tail_splits_probe_tail_sections_out
 against the probe GETs the store saw and the hot figures at 0 under
 `--cache-admit tail`.
 
+The `scan` entry of `stats.phases` and of each table's `phases` carries four
+more fields, the logs scans' GETs split by the kind of open that issued them
+(`ravel_sql::ScanWireSplit`, ADR-5173 decision 6). They are accounting only:
+nothing about what is fetched changes, and the entry's other figures are
+charged as they were before the four existed, a GET's request when the open
+issues it and its bytes when the response arrives, whichever kind of open
+issued it. The PromQL rendering does not carry them.
+
+- `thresholdUnitWireBytes` and `thresholdUnitGetRequests`: the scan-phase
+  GETs of the opens of planned units under a confirmed `ts` TopK, the units
+  `stats.pruning.thresholdUnitsFetched` counts. A unit's row-path reopen is
+  an open of that unit and is counted here.
+- `unplannedWireBytes` and `unplannedGetRequests`: the scan-phase GETs of
+  the opens of unplanned units, the units
+  `stats.pruning.unplannedSegmentsOpened` counts, under a TopK or not. A
+  reopen is counted here as well.
+
+Each byte figure is wire bytes as those GETs transferred them: the bytes a
+coalesced range read between two wanted extents are in it, and bytes served
+from a cache are not. Each GET figure counts store GET calls. Both pairs
+count a GET, a retried one included, as the entry's `s3GetWireBytes` and
+`s3GetRequests` count it, because an open of either kind charges a child of
+the entry's accounting handle (`QueryAccounting::child`), one child per kind
+per partition: each charge made on a child is applied to the child's
+counters and to the entry's in the same call. A pair is its children's GET
+bytes and GET calls. The entry therefore holds an open's reads while the
+open is still in flight, and so does the statement total, which is what a
+scan checks `max_bytes_scanned` and `max_store_requests` against and what
+`LiveAccounting::snapshot` returns to a caller whose statement failed.
+Both pairs are inside those two figures, not added to them. The entry's GET
+bytes in neither pair, `s3GetWireBytes - thresholdUnitWireBytes -
+unplannedWireBytes`, are those of its other reads, among them the opens of a
+whole-segment fast-path scan, the opens of planned units in a scan with no
+confirmed TopK, and the scan-phase reads of the other signal tables. A unit
+that is skipped under the threshold is not opened and adds to neither pair.
+The `logs` table's entry in `stats.signals` carries the statement's four
+figures and every other table's entry reports 0. `LogsScanExec` publishes
+them per partition as `threshold_unit_wire_bytes`,
+`threshold_unit_get_requests`, `unplanned_wire_bytes` and
+`unplanned_get_requests`, read from the children each time the plan's
+metrics are asked for.
+
+`logs_topk_threshold_fetch::the_scan_entry_splits_unit_and_unplanned_bytes`
+pins both pairs against the GETs a recording store saw, on a real
+`SqlExecutor` with one partition: a `ts` TopK in each direction, each
+opening four planned units and two unplanned objects, where the pairs sum to
+the entry's GET bytes; a fast-path statement, where both pairs are 0; and a
+planned statement with no TopK, where the eight unplanned opens are in their
+pair and the planned opens are in neither. It pins the entry's
+`s3GetRequests` per statement, and its `s3GetWireBytes` at the bytes the
+store returned for those GETs.
+
+`logs_scan_live_accounting` pins when the entry is charged, on a real
+`SqlExecutor` at two partitions on a current-thread runtime, with one
+partition's open held at one of its GETs while the other partition ends the
+statement. `a_failed_statement_total_holds_the_reads_of_a_ranged_open_in_flight`
+holds a fast-path ranged open between two GETs, and
+`a_failed_statement_total_holds_the_get_of_an_unplanned_open_in_flight` an
+unplanned open at its one GET; each fails a GET of the other partition and
+asserts that the statement total read as the statement returns equals the
+GET calls and response bytes the store saw. Before either failure, an
+unfaulted run of the unplanned statement pins `unplannedGetRequests` and
+`unplannedWireBytes` at the two partitions' GETs.
+`the_bytes_budget_counts_the_arrived_reads_of_an_open_in_flight` sets
+`max_bytes_scanned` one byte under what has arrived when the first open
+returns and asserts the refusal at that return, its `scanned` figure
+counting the held open's first response.
+
 **Re-fetched bytes.** On `/api/v1/sql`, every entry of
 `stats.phases` and of each table's `phases` carries two more fields, and
 `stats` carries a `refetch` object. They count the RLOG bytes a statement
@@ -5187,6 +5256,11 @@ and block-level reported independently:
   block. The difference is the units opened that decoded nothing, which
   happens when the threshold tightens between a unit's take and its first
   decode and then excludes every block the unit owns.
+- `unplannedSegmentsOpened`: unplanned logs segments a scan opened, the
+  scan's `segments_unplanned` counter. An unplanned segment the TopK
+  threshold skipped was not opened and is not counted. The `scan` entry's
+  `unplannedWireBytes` and `unplannedGetRequests` are the GETs of these
+  opens.
 - `blocksPredicateDropped`: scanned blocks whose rows the exact content
   predicate kept without evaluating any: every arm was a `ts` window or stream
   set the block's skip-index bounds proved true for all of its rows, or there
