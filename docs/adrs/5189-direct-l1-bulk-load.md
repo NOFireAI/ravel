@@ -52,7 +52,8 @@ Two sentences stand in the way of skipping the first encode:
 
 The plan for issue #5189 takes those two issues as landing first. In its
 derivation they remove the seal wait from the load's wall time and divide
-compaction's wall time by 8 (derived, issue #5189 plan):
+compaction's wall time by 8 (derived, issue #5189 plan; the division by 8
+does not hold, see the next section):
 
     879 + 2,735 / 8 + 345 = 1,566 s
 
@@ -62,6 +63,20 @@ those two issues it can win at most 1,566 - 1,224 = 342 s, 22% of the
 1,566 s wall, and up to the 2,531 compaction core-seconds (derived, from
 the measured table above). Whether that is worth a second write path is
 what decision 12 decides.
+
+### What issue #5187 found after the plan
+
+The result comment of 2026-12-15 on issue #5187 postdates the plan. Run
+three buckets at once with the default 20 GiB cursor budget, compaction
+failed closed on the five 801-input buckets of the 1B searchbench tenant,
+and the three buckets that did compact took 32 to 35 percent longer each
+than each took alone (measured 2026-12-15, issue #5187 result comment).
+Compaction wall time therefore does not divide by the bucket count, so the
+2,735 / 8 = 342 s for compaction at eight buckets at once does not hold.
+The 1,566 s wall built on it is not reachable with the bucket concurrency
+flag alone, and the 342 s gain ceiling and its 22% above rest on the same
+division and fall with it. This ADR recomputes none of them; tenant run 3
+of D12 measures the figure they stood in for.
 
 ### The building block
 
@@ -131,9 +146,16 @@ whose superseded-input sweep has run is in it. Token resolution is ADR-0018 deci
 GET returns NotFound is satisfied by the compaction record whose input list
 names it.
 
-The proof is test S0-3 of the plan for issue #5189. Its outcome table was
-not in this executor's dispatch; the owner copies it here, with its source,
-before acceptance. Until then this decision is a claim, not a result.
+The proof is task S0-3 of the task decomposition below, acceptance test
+`elided_input_bucket::bucket_whose_inputs_never_existed_reads_and_sweeps_as_swept`
+(crates/ravel-maintain/tests/elided_input_bucket.rs, not yet written).
+S0-3 has not run, so there is no outcome table: this decision is a claim,
+not a result, until S0-3 produces one. The result that changes it is any
+pass that reads, resolves or sweeps a bucket whose inputs never existed
+differently from a compacted, swept bucket, for example a reader that
+drops or doubles its rows, a token that does not resolve, or a sweep that
+deletes its parts. Then a version 1 record with elided inputs does not
+stand, and open decision 1 is reopened.
 
 ### D4. The hour
 
@@ -164,9 +186,15 @@ once by the shared `RlogWriter` through the scatter build. The chunk ordinal
 stands where the scatter route has the canonical input ordinal (ADR-3853 S1,
 docs/adrs/3853-two-level-rlog-merge.md:1525-1533). For fixed input
 identities the parts equal what compaction publishes from the same rows in
-arrival order. The evidence is result S0-2 of the plan for issue #5189. It
-was not in this executor's dispatch; the owner copies it here, with its
-source, before acceptance.
+arrival order. That is a claim until task S0-2 of the task decomposition
+below produces its result, through acceptance test
+`ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes`.
+S0-2 has not run. The result that changes this decision is any byte
+difference between the parts built from directly written extents and the
+parts compaction publishes from the same rows and identities. Then the
+order or the encode path above is wrong, and the hits check and query
+figures of today's load do not carry over to a direct load (issue #5189,
+stage 0 item 3).
 
 Byte equality with a past load is not promised: writer ids are random
 (crates/ravel-ingest/src/router.rs:275), so the input set hash, the record
@@ -216,32 +244,65 @@ a phase of their own.
 
 ### D12. Go or no-go
 
-Stage 0 of the plan for issue #5189 sets the bands below. The result column
+Stage 0 of the plan for issue #5189 (section 4) sets the bands below; they
+are pre-registered on issue #5189 before the first run. The result column
 is empty until stage 0 runs.
 
-| Band | Source | Result |
-|---|---|---|
-| Decision ratio at most 0.8 | predicted, issue #5189 plan section 4 | |
-| Tenant load after issues #5187 and #3243 above 1,400 s | predicted, issue #5189 plan section 4; the 1,566 s it is set against is derived in Context | |
+Executor runs use `rlog_compaction_profile`. Run E1 is the existing scatter
+arm: `--scatter --scratch-dir DIR --inputs 128 --streams 16
+--min-streams-per-object 16 --max-streams-per-object 16 --median-records
+250000 --min-records 200000 --max-records 300000 --seed 5189`, reading
+`spill_cpu_us_per_record`, `build_cpu_us_per_record` and `scratch_per_row`.
+Run E2 is the same binary with the `--direct-spill` flag of task S0-1.
+Tenant runs use run `searchbench-20261214T165301Z-25049-9034`: T1 reads
+`decode_wait` and `write_wait` from its `load-ingest-1.out` with no new
+run; T2 runs `rlog_compaction_profile --l0-dir` with `--scatter
+--scratch-dir` over the L0 objects of its largest shard-hour (182 million
+rows); T3 is one load with `--bucket-concurrency 8` after issues #5187 and
+#3243.
 
-The other stage 0 rows of section 4 were not in this executor's dispatch;
-the owner copies them into the table, each with its source, before
-acceptance.
+The decision ratio is (direct spill + build) / (L0 encode + scatter spill
++ build), CPU per row, from runs E1 and E2.
+
+| Run | Band | Source | Result |
+|---|---|---|---|
+| E1 | `run.route` is scatter, else the run is void | the scatter route check, crates/ravel-bench/src/bin/rlog_compaction_profile.rs:4666 | |
+| E2 | rows spilled equal the bucket's rows, exactly | the ADR-0048 conservation gate, docs/consistency-model.md:724; issue #5189 plan section 4 | |
+| E2 | spill CPU per row at most 0.5 times L0 encode CPU per row | predicted; ADR-3853 budgets 2.0 us for ordering and scratch against 13.5 us for the final encode, docs/adrs/3853-two-level-rlog-merge.md:1508 | |
+| E2 | scratch at most 3.0 times the L0 stored bytes | the 300 percent scratch need, docs/adrs/3853-two-level-rlog-merge.md:3802 | |
+| E2 | peak RSS at most 12 GiB | predicted; ADR-3853 S5 RSS target, docs/adrs/3853-two-level-rlog-merge.md:1655 | |
+| E1, E2 | decision ratio at most 0.6 is go; above 0.8 is do not build; between is the owner's call | predicted, issue #5189 plan section 4; no measurement stands behind the cut points | |
+| T1 | miss: decode above 60% of the 879 s ingest, since the direct path keeps that part | 879 s measured 2026-12-14 (issue #5189 phase table); the 60% is predicted, issue #5189 plan section 4 | |
+| T2 | miss: route not scatter | crates/ravel-bench/src/bin/rlog_compaction_profile.rs:4666 | |
+| T2 | miss: scratch above 3.0 times the stored bytes | docs/adrs/3853-two-level-rlog-merge.md:3802 | |
+| T2 | miss: build CPU scaled to 1 B rows above 2,531 core-seconds | compaction CPU measured 2026-12-14 (issue #5189 phase table) | |
+| T3 | miss: ingest + compaction + fold at or under 1,400 s, under 13% left above the 1,224 s floor | predicted, issue #5189 plan section 4; the 1,224 s floor measured 2026-12-14; the 1,566 s it was set against is not reachable with the flag alone (Context, issue #5187 result comment of 2026-12-15) | |
+
+Tasks S0-2 and S0-3 are the other stage 0 items: each passes or fails, and
+D6 and D3 state what a failure changes.
 
 The ADR is not accepted while the decision ratio is above 0.8, or while the
-tenant run after issues #5187 and #3243 is at or under 1,400 s.
+tenant run after issues #5187 and #3243 is at or under 1,400 s. Between 0.6
+and 0.8 the owner decides.
 
 ### Tests that fail on a wrong implementation
 
-| Decision | Test | What it catches |
+The task rows are those of the task decomposition below.
+
+| Decision | Task | What it catches |
 |---|---|---|
 | D2 | S0-3 | a record whose inputs a reader or token resolve cannot handle |
 | D3 | S0-3 | a reader or sweep that treats an elided input differently from a swept one |
-| D4 | T-row acceptance test for the pin | a record PUT after pin plus `max_flush_lifetime` that is not aborted, under an injected clock |
-| D5 | T-row acceptance test for the listing | a commit key seeded before the pin or between the pin and the record PUT that is not refused |
+| D4 | T3, `crash_before_record_serves_and_acks_nothing` | a record PUT after pin plus `max_flush_lifetime` that is not aborted, under an injected clock |
+| D5 | T2, `direct_load_serves_each_row_once_and_resolves_its_token` | a commit key seeded before the pin or between the pin and the record PUT that is not refused |
 | D6 | S0-2 | parts that differ from compaction's over the same rows and identities |
-| D7 | T-row acceptance test for conservation | a dropped or duplicated row that publishes, asserted with `FaultStore` counters showing zero record PUTs |
-| D8 | T-row acceptance test for the crash | a token printed before the record PUT, a rerun that reuses an identity, or a recovery that reads scratch |
+| D7 | T1, `direct_build_conserves_and_matches_compaction_bytes` | a dropped or duplicated row that publishes, asserted with `FaultStore` counters showing zero record PUTs |
+| D8 | T3, `crash_before_record_serves_and_acks_nothing` | a token printed before the record PUT, a rerun that reuses an identity, or a recovery that reads scratch |
+
+The acceptance test names of T2 and T3 pin the served-once and the
+crash-before-record cases. The late-record abort of D4 and the non-empty
+bucket refusal of D5 are cases their task rows must add; their names do
+not cover them, and no T row has a spec yet.
 
 ## Rejected alternatives
 
@@ -316,16 +377,50 @@ docs/adrs/2637-raw-key-s3-listing.md:378 (a write path that bypasses
 
 ## Task decomposition
 
-The T rows of the plan's task table (issue #5189, plan section 5) were not
-in this executor's dispatch. The owner copies them here before acceptance.
+From the plan's task table (issue #5189, plan section 5). The S0 rows may
+start now. The T rows wait for this ADR to be accepted and have no spec
+yet.
 
-## Open questions for the owner
+| ID | Title | Crates | Predicted files | Depends on | Acceptance test | Risk | Implementer | gate_tier | disk_floor_gb |
+|---|---|---|---|---|---|---|---|---|---|
+| S0-1 | `--direct-spill` bench arm | ravel-bench | crates/ravel-bench/src/bin/rlog_compaction_profile.rs; benchmarks/rlog-compaction/README.md | none | `rlog_compaction_profile::tests::direct_spill_arm_spills_every_row_once` | low | sonnet | executor | 60 |
+| S0-2 | Direct-extent byte differential (test only) | ravel-maintain | crates/ravel-maintain/src/rlog/tests/read_plan/direct_extent_differential.rs; rlog.rs (one mod line) | none | `ravel_maintain::rlog::tests::read_plan::direct_extent_differential::direct_extents_publish_the_bytes_compaction_publishes` | medium | opus | executor | 60 |
+| S0-3 | Elided-input bucket probe (test only) | ravel-maintain | crates/ravel-maintain/tests/elided_input_bucket.rs | none | `elided_input_bucket::bucket_whose_inputs_never_existed_reads_and_sweeps_as_swept` | medium | opus | executor | 60 |
+| S0-4 | ADR-5189 draft, Proposed | docs | docs/adrs/5189-direct-l1-bulk-load.md; docs/adrs/README.md | none | `bin/agent-cli docs-check` exits 0 | low | opus | script-only | 10 |
+| T1 | Public direct build and publish | ravel-maintain | crates/ravel-maintain/src/rlog/direct.rs, rlog.rs, publish.rs; docs/catalog-and-mvcc.md | this ADR, S0-2, S0-3 | `ravel_maintain::rlog::direct::tests::direct_build_conserves_and_matches_compaction_bytes` | high | opus | executor | 60 |
+| T2 | `load --direct-l1` | ravel-cli | services/ravel-cli/src/load/direct.rs, logs.rs, cli.rs; docs/guides/ingest.md | T1 | `ravel_cli::load::direct::tests::direct_load_serves_each_row_once_and_resolves_its_token` | high | opus | executor | 60 |
+| T3 | Crash and fault matrix | ravel-cli | services/ravel-cli/src/load/direct_fault_tests.rs | T2 | `ravel_cli::load::direct_fault_tests::crash_before_record_serves_and_acks_nothing` | high | opus | executor | 60 |
+| T4 | searchbench adapter switch | scripts | benchmarks/searchbench/ravel/load, lib.sh; searchbench.test.sh | T2 | searchbench.test.sh case `direct_l1_load_skips_compaction` | low | sonnet | script-only | 10 |
 
-The plan's open decisions were not in this executor's dispatch; the owner
-copies them here. Two came up while writing this ADR:
+The dry-run `-p` lists are `-p ravel-bench` (S0-1), `-p ravel-maintain`
+(S0-2, S0-3, T1) and `-p ravel-cli` (T2, T3). Each lists feature-lane runs,
+hence the 60 GB disk floor.
 
-- The decision ratio of D12 is named but not defined here; its definition
-  is in section 4 of the plan.
+## Open decisions (open until the owner accepts this ADR)
+
+The plan's open decisions, each with its recommendation (issue #5189, plan
+section 7). None is decided until the owner accepts this ADR.
+
+1. Record shape: version 1 with elided inputs, or version 3 with a marker.
+   Recommended: version 1 (D2), unless S0-3 finds a pass that misreads it.
+2. Order of work. Recommended: issues #5187 and #3243 first; tenant run T3
+   of D12 then decides whether to accept this ADR.
+3. Bucket exclusivity. Recommended: refuse a non-empty bucket (D5).
+4. Orphan parts after a crashed direct load. Recommended: leave them to
+   retention and print their keys.
+5. Stream order. Recommended: a pre-pass over the mapped resource attribute
+   columns (D9).
+6. Elided identities per record. Recommended: one (D2).
+7. Scope. Recommended: logs only (D1).
+
+Two more came up while writing this ADR:
+
+- Run T3 of D12 loads with `--bucket-concurrency 8`. With the default
+  20 GiB cursor budget, issue #5187 saw three buckets at once fail closed
+  on the 801-input buckets of this tenant (Context). Whether T3 can
+  complete at eight with that budget is not known, and the run has to
+  state the cursor budget it used.
 - The derivation in Context reads issues #5187 and #3243 as removing the
-  seal wait and dividing compaction wall time by 8. If either lands with a
-  different effect, the 1,566 s and the 22% ceiling are recomputed.
+  seal wait and dividing compaction wall time by 8. The second half no
+  longer holds; the 1,566 s, the 342 s and the 22% are recomputed from
+  run T3, not from a division.
