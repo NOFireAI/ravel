@@ -49,7 +49,7 @@ use ravel_catalog::{
     KeyIndexLeafRequest, KeyIndexSetAnswer, KeyIndexSetDecline, KeyIndexSetDecoder,
     KeyIndexSetPlan, KeyIndexSetPolicy, KeyIndexSetRunError, LEAF_READ_CONCURRENCY, Snapshot,
     SnapshotPartHandle, SnapshotParts, key_index_leaf_prefix_range, plan_key_index_leaf_set,
-    select_key_index_slice,
+    select_key_index_slice, tallied_get,
 };
 use ravel_codec::key_idx::{Key8, KeyType};
 use ravel_object_store::{GetRange, ObjectStoreBackend};
@@ -265,11 +265,13 @@ impl LeafRangeReader for StoreLeafReader {
     ) -> BoxFuture<'a, Result<Bytes, LeafReadError>> {
         Box::pin(async move {
             accounting.record_s3_request(AccountedOp::Get);
-            let got = self
-                .store
-                .get(&leaf.key, GetRange::Range(range.start, range.end))
-                .await
-                .map_err(|e| LeafReadError::Failed(e.to_string()))?;
+            let got = tallied_get(
+                accounting,
+                self.store
+                    .get(&leaf.key, GetRange::Range(range.start, range.end)),
+            )
+            .await
+            .map_err(|e| LeafReadError::Failed(e.to_string()))?;
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             Ok(got.data)
         })

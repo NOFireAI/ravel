@@ -5,7 +5,7 @@
 use bytes::Bytes;
 use futures::future::join_all;
 use ravel_cache::{Cache, CacheKey, ReadOutcome, SingleFlightError, TieredCache};
-use ravel_catalog::{SegmentLevel, SegmentRef};
+use ravel_catalog::{SegmentLevel, SegmentRef, tallied_get};
 use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{Etag, GetOutcome, GetRange, ObjectStoreBackend, StoreError, Version};
 use ravel_promql::{LabelMatcher, MatchOp, matches_series};
@@ -1807,6 +1807,11 @@ impl SegmentFetcher {
     /// length is known. Counting on issue rather than completion means a failed
     /// GET is now counted too (one issued request), which is the honest figure
     /// for a query that spent a round trip only to error.
+    ///
+    /// The HTTP requests the GET issued beyond its first are added to
+    /// `accounting`'s extra GET requests when the backend `get` returns, on
+    /// success and on error (ADR-5171 decision 2); a `get` dropped while
+    /// pending adds none.
     async fn store_get(
         &self,
         key: &str,
@@ -1829,7 +1834,7 @@ impl SegmentFetcher {
         if let Some(scope) = &scope {
             scope.timings.record_phase_get(scope.phase);
         }
-        let got = self.store.get(key, range).await?;
+        let got = tallied_get(accounting, self.store.get(key, range)).await?;
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         if let Some(scope) = &scope {
             scope

@@ -1570,6 +1570,13 @@ pub fn encode_accounting(snap: &QueryAccountingSnapshot) -> pb::QueryAccountingS
 
 /// Inverse of [`encode_accounting`]. Total and infallible: every field is a
 /// plain `u64`.
+///
+/// The wire message has no field for `s3_get_extra_requests` (ADR-5171
+/// decision 2), so a snapshot decoded from a worker carries 0 there whatever
+/// the worker counted. A coordinator that folds worker summaries therefore
+/// reports a lower bound for the query's extra GET requests: its own, without
+/// its workers'. That holds until task T1d of ADR-5171 adds the field
+/// (decision 3).
 pub fn decode_accounting(snap: pb::QueryAccountingSnapshot) -> QueryAccountingSnapshot {
     let mut s3_requests = [0u64; ravel_types::accounting::ACCOUNTED_OP_COUNT];
     let mut s3_bytes = [0u64; ravel_types::accounting::ACCOUNTED_OP_COUNT];
@@ -1582,6 +1589,9 @@ pub fn decode_accounting(snap: pb::QueryAccountingSnapshot) -> QueryAccountingSn
     QueryAccountingSnapshot {
         s3_requests,
         s3_bytes,
+        // Not on the wire yet (ADR-5171 decision 3, task T1d): see this
+        // function's doc comment.
+        s3_get_extra_requests: 0,
         cache_hits: snap.cache_hits,
         cache_misses: snap.cache_misses,
         cache_bytes: snap.cache_bytes,
@@ -3268,6 +3278,9 @@ mod tests {
         let snap = QueryAccountingSnapshot {
             s3_requests: [3, 5, 7],
             s3_bytes: [11, 13, 17],
+            // Non-zero on purpose: the wire message has no field for it until
+            // ADR-5171 task T1d, so it must decode back as zero.
+            s3_get_extra_requests: 29,
             cache_hits: 2,
             cache_misses: 4,
             cache_bytes: 8,
@@ -3322,8 +3335,14 @@ mod tests {
             "late-served bytes are process-local and not on the wire proto"
         );
         assert_eq!(
+            round.s3_get_extra_requests(),
+            0,
+            "extra GET requests are not on the wire proto until ADR-5171 task T1d"
+        );
+        assert_eq!(
             round,
             QueryAccountingSnapshot {
+                s3_get_extra_requests: 0,
                 late_served_bytes: 0,
                 page_bytes_fetched: 0,
                 page_bytes_decoded: 0,
