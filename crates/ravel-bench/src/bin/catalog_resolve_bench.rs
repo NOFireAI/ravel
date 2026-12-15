@@ -3,6 +3,19 @@
 //! gate measurement (segment-fetch share of a selective query's total request
 //! cost). Report-only: never changes ravel-catalog/ravel-query behavior, only
 //! measures it.
+//!
+//! Flags for the resolve scenario's fold:
+//! - `--record-get-delay-ms N` (default 0): the fold's own `Catalog` runs on a
+//!   store that waits N ms on every GET of a commit, compaction or rewrite
+//!   record key, and tracks how many such GETs are in flight and the peak.
+//!   The before/after resolves are not delayed.
+//! - `--assert-bands`: exit non-zero unless each printed fold figure
+//!   (`fold_wall_ms`, `commit_record_gets`, `peak_record_gets_in_flight`)
+//!   appears exactly once and sits in its band (`check_fold_bands`):
+//!   - `commit_record_gets` equals the commits written (one GET per record);
+//!   - with N > 0, `peak_record_gets_in_flight` equals the default
+//!     `fold_bucket_concurrency` (8), and `fold_wall_ms` is under half of
+//!     commits x N (a serial read takes commits x N).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
@@ -83,6 +96,13 @@ struct Args {
     /// selectivity is `1 / gate_segments`.
     #[arg(long, default_value_t = 200)]
     gate_segments: u32,
+    /// Milliseconds the fold's store waits on every GET of a commit,
+    /// compaction or rewrite record key. 0 adds no wait.
+    #[arg(long, default_value_t = 0)]
+    record_get_delay_ms: u64,
+    /// Exit non-zero unless the fold's printed figures sit in their bands.
+    #[arg(long)]
+    assert_bands: bool,
 }
 
 /// Store requests are the metric that matters for this benchmark (wall time
@@ -201,6 +221,184 @@ impl ObjectStoreBackend for CountingStore {
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.inner.observed_store_time_ns()
     }
+}
+
+/// Waits `delay` on every GET of a commit, compaction or rewrite record key
+/// and tracks how many of those GETs are in flight and the peak.
+struct RecordDelayStore {
+    inner: Arc<dyn ObjectStoreBackend>,
+    delay: Duration,
+    in_flight: AtomicU64,
+    peak: AtomicU64,
+}
+
+/// Decrements the in-flight count on drop, so a cancelled GET is released.
+struct InFlight<'a>(&'a RecordDelayStore);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl RecordDelayStore {
+    fn wrap(
+        inner: Arc<dyn ObjectStoreBackend>,
+        delay: Duration,
+    ) -> (Arc<dyn ObjectStoreBackend>, Arc<RecordDelayStore>) {
+        let store = Arc::new(RecordDelayStore {
+            inner,
+            delay,
+            in_flight: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+        });
+        (Arc::clone(&store) as Arc<dyn ObjectStoreBackend>, store)
+    }
+
+    fn peak(&self) -> u64 {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    async fn wait_if_record(&self, key: &str) {
+        let is_record = matches!(
+            keys::partition_bucket_entry(key),
+            Ok(keys::BucketEntry::CommitRecord(_)
+                | keys::BucketEntry::CompactionRecord(_)
+                | keys::BucketEntry::RewriteRecord(_))
+        );
+        if !is_record {
+            return;
+        }
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let _guard = InFlight(self);
+        tokio::time::sleep(self.delay).await;
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for RecordDelayStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.wait_if_record(key).await;
+        self.inner.get(key, range).await
+    }
+
+    async fn get_pinned(
+        &self,
+        key: &str,
+        range: GetRange,
+        pin: &Pin,
+    ) -> Result<PinnedRead, StoreError> {
+        self.wait_if_record(key).await;
+        self.inner.get_pinned(key, range, pin).await
+    }
+
+    async fn get_with_pin(&self, key: &str, range: GetRange) -> Result<PinnedRead, StoreError> {
+        self.wait_if_record(key).await;
+        self.inner.get_with_pin(key, range).await
+    }
+
+    async fn pin_of(&self, key: &str) -> Result<(ObjectMeta, Pin), StoreError> {
+        self.inner.pin_of(key).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        page: Option<PageToken>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_after(prefix, start_after, page).await
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            multipart: false,
+            ..self.inner.capabilities()
+        }
+    }
+
+    fn observed_store_time_ns(&self) -> Option<i64> {
+        self.inner.observed_store_time_ns()
+    }
+}
+
+const FIG_WALL: &str = "fold_wall_ms";
+const FIG_GETS: &str = "commit_record_gets";
+const FIG_PEAK: &str = "peak_record_gets_in_flight";
+
+/// Parses `name: value` lines into `(name, value)` pairs, in order. Lines
+/// that are not a `name: <u64>` pair are skipped.
+fn parse_figures(text: &str) -> Vec<(String, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            Some((name.trim().to_string(), value.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+fn figure_once(figures: &[(String, u64)], name: &str) -> Result<u64, String> {
+    let mut found = figures.iter().filter(|(n, _)| n == name).map(|(_, v)| *v);
+    match (found.next(), found.next()) {
+        (Some(v), None) => Ok(v),
+        (None, _) => Err(format!("figure {name} missing")),
+        (Some(_), Some(_)) => Err(format!("figure {name} reported more than once")),
+    }
+}
+
+/// Checks the fold's figures: each present exactly once;
+/// `commit_record_gets == commits`; with `delay_ms > 0`, the peak equals
+/// `bound` and the wall is under half of `commits * delay_ms`.
+fn check_fold_bands(
+    figures: &[(String, u64)],
+    commits: u64,
+    delay_ms: u64,
+    bound: u64,
+) -> Result<(), String> {
+    let wall = figure_once(figures, FIG_WALL)?;
+    let gets = figure_once(figures, FIG_GETS)?;
+    let peak = figure_once(figures, FIG_PEAK)?;
+    if gets != commits {
+        return Err(format!("{FIG_GETS} {gets} != commits written {commits}"));
+    }
+    if delay_ms > 0 {
+        if peak != bound {
+            return Err(format!("{FIG_PEAK} {peak} != bound {bound}"));
+        }
+        let serial_ms = commits.saturating_mul(delay_ms);
+        if wall.saturating_mul(2) >= serial_ms {
+            return Err(format!(
+                "{FIG_WALL} {wall} not under half of serial {serial_ms} ms"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Publishes one commit record with a small dummy payload, bypassing
@@ -387,7 +585,12 @@ async fn run_resolve_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Arg
     let before_wall = before_start.elapsed();
     let (before_gets, before_lists, _) = before_counters.snapshot();
 
-    let fold_catalog = build_catalog(Arc::clone(&raw_store), shards);
+    let (fold_store, delay_store) = RecordDelayStore::wrap(
+        Arc::clone(&raw_store),
+        Duration::from_millis(args.record_get_delay_ms),
+    );
+    let fold_catalog = build_catalog(fold_store, shards);
+    let fold_start = Instant::now();
     let fold_report = fold_catalog
         .fold(
             &tenant_hash,
@@ -399,6 +602,7 @@ async fn run_resolve_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Arg
         )
         .await
         .expect("fold");
+    let fold_wall = fold_start.elapsed();
 
     let (after_store, after_counters) = CountingStore::wrap(Arc::clone(&raw_store));
     let after_catalog = build_catalog(after_store, shards);
@@ -419,6 +623,14 @@ async fn run_resolve_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Arg
         "fold requests: list={} get={} put={}",
         fold_report.list_requests, fold_report.get_requests, fold_report.put_requests
     );
+
+    let fold_figures = format!(
+        "{FIG_WALL}: {}\n{FIG_GETS}: {}\n{FIG_PEAK}: {}\n",
+        fold_wall.as_millis(),
+        fold_report.commit_record_gets,
+        delay_store.peak()
+    );
+    print!("{fold_figures}");
 
     println!("--- resolve before fold ---");
     println!("segments returned: {}", before_snapshot.segments.len());
@@ -447,6 +659,21 @@ async fn run_resolve_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Arg
         "fold must never change which commits resolve sees (docs/consistency-model.md \
          'Catalog snapshot staleness')"
     );
+    if args.assert_bands {
+        let bound = build_catalog(Arc::clone(&raw_store), shards)
+            .config()
+            .fold_bucket_concurrency as u64;
+        if let Err(e) = check_fold_bands(
+            &parse_figures(&fold_figures),
+            total_commits,
+            args.record_get_delay_ms,
+            bound,
+        ) {
+            eprintln!("band check failed: {e}");
+            std::process::exit(1);
+        }
+        println!("fold bands ok");
+    }
 }
 
 async fn run_gate_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Args) {
@@ -594,5 +821,48 @@ async fn main() {
         }
         Scenario::Resolve => run_resolve_scenario(raw_store, &args).await,
         Scenario::Gate => run_gate_scenario(raw_store, &args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn figs(wall: u64, gets: u64, peak: u64) -> Vec<(String, u64)> {
+        parse_figures(&format!(
+            "{FIG_WALL}: {wall}\n{FIG_GETS}: {gets}\n{FIG_PEAK}: {peak}\n"
+        ))
+    }
+
+    #[test]
+    fn fold_bands_reject_a_serial_record_read() {
+        // 2000 commits x 10 ms: serial is 20000 ms, half is 10000 ms.
+        let (commits, delay, bound) = (2000, 10, 8);
+        assert!(check_fold_bands(&figs(2600, 2000, 8), commits, delay, bound).is_ok());
+        // Serial read: peak 1, wall equals commits x delay.
+        assert!(check_fold_bands(&figs(20_000, 2000, 1), commits, delay, bound).is_err());
+        // Peak right, wall exactly half and above half of serial.
+        assert!(check_fold_bands(&figs(10_000, 2000, 8), commits, delay, bound).is_err());
+        assert!(check_fold_bands(&figs(9_999, 2000, 8), commits, delay, bound).is_ok());
+        assert!(check_fold_bands(&figs(2600, 1999, 8), commits, delay, bound).is_err());
+        // Missing figures.
+        for skip in 0..3 {
+            let mut f = figs(2600, 2000, 8);
+            f.remove(skip);
+            assert!(
+                check_fold_bands(&f, commits, delay, bound).is_err(),
+                "{skip}"
+            );
+        }
+        // A figure given twice, even with the same value.
+        let mut f = figs(2600, 2000, 8);
+        f.push((FIG_PEAK.to_string(), 8));
+        assert!(check_fold_bands(&f, commits, delay, bound).is_err());
+    }
+
+    #[test]
+    fn zero_delay_bands_only_the_get_count() {
+        assert!(check_fold_bands(&figs(5000, 2000, 1), 2000, 0, 8).is_ok());
+        assert!(check_fold_bands(&figs(5000, 1999, 1), 2000, 0, 8).is_err());
     }
 }
