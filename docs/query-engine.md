@@ -4113,6 +4113,14 @@ It is recorded at existing funnels only, never at scattered call sites:
   with the same handle the query attempt reports, so these counters are
   live in the snapshot today, not zero.
 
+`s3_requests` counts store calls: one per `get`, `list` page or `head`.
+The catalog's resolve funnel and the `ravel-query` fetchers also add the HTTP
+requests a GET issued beyond its first to a separate counter,
+`s3_get_extra_requests` (ADR-5171 decision 2), which no budget reads and
+`total_s3_requests()` leaves out. "Store calls and HTTP requests" under "JSON
+response shape" below says where the two are rendered and when the second is
+a bound, not a count.
+
 A `QueryAccountingSnapshot` (point-in-time copy via `.snapshot()`) is
 attached to `QueryStats` alongside the existing `segments_fetched`/
 `segments_pruned`/per-run `FetchStats` (`raw_f64_pages`/`raw_f64_bytes`,
@@ -4449,7 +4457,10 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   `s3ListBytes`, `s3HeadRequests`/`s3HeadBytes`), plus `cacheHits`/
   `cacheMisses`/`cacheBytes`, `lateServedBytes`, `decompressedBytes`,
   `segmentsOpened`, `seriesMatched`, `bytesReused`, `peakIntermediateBytes`, and the
-  pre-existing per-run `rawF64Pages`/`rawF64Bytes`. `segmentsOpened` is the
+  pre-existing per-run `rawF64Pages`/`rawF64Bytes`. `s3GetRequests` counts
+  store calls, not HTTP requests, and this rendering carries no
+  `s3GetHttpRequests` (see "Store calls and HTTP requests" below).
+  `segmentsOpened` is the
   number of data objects whose footer this query decoded, counted once per
   object per selector fetch: an object pruned before its footer was opened
   does not count, and one object read by several ranged GETs still counts
@@ -4495,7 +4506,9 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   `s3GetRequests`, `s3GetWireBytes`, `s3ListRequests`, `cacheHits`,
   `cacheMisses`, `cacheServedBytes`, `lateServedBytes`,
   `decompressedOutputBytes`, `reusedRegionBytes`, `segmentsOpened`,
-  `seriesMatched`. `segmentsOpened` here is the same per-object open count as
+  `seriesMatched`. `s3GetRequests` counts the phase's store calls; the SQL
+  and ES|QL renderings add `s3GetHttpRequests` beside it (see "Store calls
+  and HTTP requests" below). `segmentsOpened` here is the same per-object open count as
   `stats.accounting.segmentsOpened`, split by one rule: an object counts
   once, under the phase its footer read is charged to, and a later phase
   that reuses the open footer does not count it again. On `/api/v1/query`
@@ -4652,6 +4665,96 @@ Each entry has exactly four fields, rendered by `stats_json::signals_json`:
 On `/api/v1/sql` and the ES|QL endpoint, every entry of `stats.phases` and of
 each table's `phases` also carries `s3HeadRequests`, the HEAD requests the
 phase issued. The PromQL rendering does not carry it.
+
+**Store calls and HTTP requests (ADR-5171 decision 4).** Two fields count a
+statement's GETs, and they count different things:
+
+- `s3GetRequests` counts store calls: one per `get` the statement's
+  accounting handles charged, whatever the adapter sent for it.
+- `s3GetHttpRequests` is those store calls plus the HTTP requests the store's
+  HTTP connector counted beyond one per call
+  (`QueryAccountingSnapshot::s3_get_extra_requests`, "Request tally" in
+  docs/object-store-contract.md). A whole-object read the S3 adapter splits
+  into three ranged requests is 1 in `s3GetRequests` and 3 here, and a call
+  retried once is 1 and 2.
+
+`s3GetHttpRequests` is rendered beside `s3GetRequests` in three places: every
+entry of `stats.phases` on `/api/v1/sql` and on the ES|QL catalog path; every
+entry of each table's `phases` under `stats.signals` on `/api/v1/sql`; and
+`stats.accounting` on `/api/v1/sql`, on both ES|QL paths and on the analytics
+endpoint, which share one renderer
+(`ravel_server::query::accounting_stats_json`). An entry's figure is that
+entry's `s3GetRequests` plus that entry's extra requests, and where a
+response carries `stats.phases`, `stats.accounting`'s figure is the sum over
+its entries. `s3GetRequests` keeps its value: a statement reports the same
+`s3GetRequests` in every entry whether its calls sent one request each or
+several. `services/ravel-server/tests/sql_get_http_requests.rs` pins all
+three places through `POST /api/v1/sql`: a plan phase of 3 calls at 4 requests
+each reads 3 and 12, a scan phase of 3 calls at 3 requests each reads 3 and 9,
+a resolve phase of 4 calls at one request each reads 4 and 4, the `logs`
+table's `phases` read the same, and `stats.accounting` reads 10 and 25. The
+ES|QL and analytics responses are checked for the field in
+`services/ravel-server/tests/esql_endpoint.rs` and
+`services/ravel-server/tests/analytics_endpoint.rs`.
+
+In these cases a call's requests beyond the first are not counted, so the
+figure reads below the HTTP GET requests sent whenever such a call sent more
+than one:
+
+- A GET charged at a site that installs no request tally: the Parquet reads
+  of `ravel-sql` and `ravel-parquet`. The sites that install one are the
+  catalog's resolve funnel, the metrics, logs and spans fetchers, the
+  key-index leaf reader and the distributed record resolver.
+- A backend whose client is built without the counting connector (the GCS
+  and Azure profiles of `ExternalStore`), and a request the connector does
+  not record as an attempt: on GCS and Azure it counts only requests to the
+  store's own authority.
+- A slice a worker ran. A worker's accounting message comes back to the
+  coordinator on the metrics fragment path, on the logs and spans paths and
+  on the federated fetch, and the coordinator adds the extra requests it
+  carries; a worker that sends no count contributes 0. SQL slices run over
+  Flight return rows and no accounting message, so the extra requests of the
+  workers that ran them are not counted at all.
+- An attempt the statement discarded. `stats.phases` and `stats.accounting`
+  report the attempt that succeeded.
+
+A read dropped before it returned, by a LIMIT, a TopK early stop or a
+deadline, can read either side of what it sent. The call is charged one store
+call when it is issued, and its extra requests are added only when it
+returns, so a dropped call adds none whatever it had sent
+(`a_call_dropped_before_it_returns_charges_nothing` in
+`crates/ravel-catalog/src/get_tally.rs`). A read dropped after it sent
+several requests reads below them, one dropped after it sent one reads
+exactly, and one dropped before it sent any reads above, as 1 for 0.
+
+It is above the HTTP GET requests sent when a store call sent none, because a
+call counts as one whether or not it sent a request: every call on
+`MemoryStore`, which has no HTTP client
+(`a_store_that_issues_no_http_request_reports_one_per_store_call` in the test
+file above), and a call that fails before it sends one: a call whose tally
+reads 0 adds no extra request and takes none away
+(`a_call_charges_its_requests_less_one_and_never_below_zero` in
+`crates/ravel-catalog/src/get_tally.rs`). On a client built without the
+counting connector every call counts as exactly one, whatever it sent, so the
+direction depends on the call: a call that sends one request reads exactly, a
+split or retried read reads below, and only a call that sends nothing reads
+above.
+
+A credential refresh during a GET is not counted on the S3 adapter. Static
+keys, a session token and a credentials file issue no HTTP request for
+credentials, and an instance-role refresh goes to IMDS through the credential
+provider's own HTTP client, not the counting connector. Two tests in
+`crates/ravel-object-store/tests/s3_http_faults.rs` pin it:
+`a_get_under_static_or_file_credentials_tallies_only_its_own_requests` and
+`a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_requests`.
+
+These stay counts of store calls and carry no HTTP figure: the PromQL
+response's `stats.accounting` and `stats.phases` (`/api/v1/query` and
+`/query_range`), the exemplars endpoint's `stats.accounting`,
+`stats.ioShape`'s `getRequests` and `requests`, the worker slice report's
+`record_get_requests` and per-phase `get_requests`, and the
+`ravel_query_s3_requests_total` metric. `max_s3_requests` bounds store calls
+too.
 
 On `/api/v1/sql`, the `plan` entry of `stats.phases` and of each table's
 `phases` carries six more fields, the plan's RLOG wire bytes split by what
@@ -5920,7 +6023,9 @@ The figures, per phase and in `totals`:
 
 - `getRequests`, `listRequests`, `headRequests`: requests by kind, as the
   statement's accounting handles counted them. Each LIST page is one
-  request. `requests` is their sum. A GET that failed is counted as one
+  request. `requests` is their sum. `getRequests` and `requests` count store
+  calls: `stats.ioShape` carries no count of HTTP requests (see "Store calls
+  and HTTP requests" above). A GET that failed is counted as one
   request and no wire bytes in the phase that issued it, on every path:
   catalog, metrics, spans, KEY_IDX and the logs fetcher's RLOG reads. The
   same request counts toward `max_s3_requests`, and appears in that phase's

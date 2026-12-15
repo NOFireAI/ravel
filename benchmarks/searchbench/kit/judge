@@ -33,6 +33,20 @@ to four decimals only where it is printed. Figures:
   hot_over_cold        hot_geomean_s / cold_geomean_s
   cold_s3_gets_common  sum over the common set of each statement's median
                        across rounds of its cold try's S3 GET requests
+  cold_s3_http_gets_common  the same sum, over the same stats lines, of the
+                       cold try's HTTP GET requests (http_gets_key, ADR-5171
+                       decision 5): the store calls cold_s3_gets_common
+                       counts plus the HTTP requests the server counted
+                       beyond one per call. Reported beside
+                       cold_s3_gets_common; prereg.toml sets no band for it.
+                       A stats line from a server that does not report the
+                       figure carries no such key. When any line the sum
+                       reads lacks it, or the sum reads no line, the figure
+                       is printed as missing, not as 0 and not as the sum of
+                       the lines that carry it. Missing fails the run only
+                       on a dataset that bands the figure. A line whose key
+                       is present must hold an integer no smaller than its
+                       gets_key figure
   cold_s3_gets_missing common-set statements that did not time out yet have
                        no cold stats line in some round (left out of the sum
                        above). A statement killed at the driver's cap writes
@@ -112,7 +126,8 @@ import sbkit  # noqa: E402
 COUNTS = ("answered", "unsupported", "timeouts", "errored")
 FIGURES = ("rows_loaded", "data_size_bytes", "load_time_s", "load_cpu_s",
            "cold_geomean_s", "hot_geomean_s", "hot_over_cold",
-           "cold_s3_gets_common", "cold_s3_gets_missing", "cold_s3_gets_timed_out",
+           "cold_s3_gets_common", "cold_s3_http_gets_common", "cold_s3_gets_missing",
+           "cold_s3_gets_timed_out",
            "hot_cache_leaks", "leak_unchecked", "hot_tail_section_ratio",
            "hot_tail_section_ratio_plan", "hot_tail_section_ratio_probe",
            "hot_tail_section_ratio_keyindex")
@@ -123,6 +138,9 @@ TAIL_PHASES = ("plan", "probe", "keyindex")
 PHASE_RATIOS = tuple("hot_tail_section_ratio_%s" % p for p in TAIL_PHASES)
 # A figure that cannot apply to this run: printed, never judged, never missing.
 NOT_APPLICABLE = object()
+# A figure the run's stats lines do not carry: printed as missing, not as a
+# number, and a failure only where a band judges it.
+KEY_MISSING = object()
 HEADER = re.compile(r"^===== Q(\d+) \(rows: (.*)\) =====$")
 LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
@@ -169,7 +187,7 @@ def load_prereg(path, dataset):
         if key not in meta:
             raise sbkit.Refusal("%s: [meta] lacks %s" % (path, key))
     for key in ("query_key", "gets_key", "bytes_key", "resolve_bytes_key", "tail_bytes_key",
-                "probe_tail_bytes_key", "keyindex_bytes_key"):
+                "probe_tail_bytes_key", "keyindex_bytes_key", "http_gets_key"):
         if key not in stats:
             raise sbkit.Refusal("%s: [stats] lacks %s" % (path, key))
     common = expand(meta["common_set"])
@@ -243,7 +261,7 @@ def read_round(j, out, n, meta, stats_keys):
     for tag, s in sorted(stmts.items()):
         if s["seen"] > 1:
             j.error("round %d: %s appears %d times" % (n, tag, s["seen"]))
-    qk, gk, bk, rk, tk, ptk, kk = stats_keys
+    qk, gk, bk, rk, tk, ptk, kk, hk = stats_keys
     by_query = {}
     for tag, s in stmts.items():
         if s["cls"] == "unsupported":
@@ -271,6 +289,9 @@ def read_round(j, out, n, meta, stats_keys):
             tail = rec.get(tk, 0)
             probe_tail = rec.get(ptk, 0)
             key_index = rec.get(kk, 0)
+            # A server that does not report HTTP GET requests writes no such
+            # key. It stays absent: no default stands in for the figure.
+            http_gets = rec.get(hk)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             j.error("round %d stats line %d: unreadable (%s)" % (n, ln, e))
             continue
@@ -283,12 +304,21 @@ def read_round(j, out, n, meta, stats_keys):
             j.error("round %d stats line %d: %s plus %s plus %s plus %s exceeds %s"
                     % (n, ln, rk, tk, ptk, kk, bk))
             continue
+        if hk in rec and not (isinstance(http_gets, int) and not isinstance(http_gets, bool)
+                              and http_gets >= 0):
+            j.error("round %d stats line %d: %s must be a non-negative integer when present"
+                    % (n, ln, hk))
+            continue
+        if hk in rec and http_gets < gets:
+            j.error("round %d stats line %d: %s (%d) is below %s (%d)"
+                    % (n, ln, hk, http_gets, gk, gets))
+            continue
         tag = by_query.get(q)
         if tag is None:
             j.error("round %d stats line %d: its %s matches no statement" % (n, ln, qk))
             continue
         exempt = (tail, probe_tail, key_index)
-        stmts[tag]["stats"].append((gets, nbytes - resolve - sum(exempt), exempt))
+        stmts[tag]["stats"].append((gets, nbytes - resolve - sum(exempt), exempt, http_gets))
     for tag, s in sorted(stmts.items()):
         if len(s["stats"]) > len(s["tries"]):
             j.error("round %d: %s has %d stats lines for %d tries"
@@ -338,23 +368,41 @@ def geomeans(j, rounds, common, timeout_s):
     j.emit("hot_over_cold", hg / cg)
 
 
-def s3_figures(j, rounds, common, leak_ratio):
+def s3_figures(j, rounds, common, leak_ratio, http_key):
     total, missing, timed_out = 0, 0, 0
+    # The HTTP GET total reads the cold lines the GET total reads. One line
+    # without the key leaves the whole figure missing: no partial sum.
+    http_total, http_lines, http_absent = 0, 0, 0
     for tag in common:
         if any((stmts.get(tag) or {}).get("cls") == "timeouts" for stmts in rounds):
             timed_out += 1
             continue
-        gets = []
+        gets, http = [], []
         for stmts in rounds:
             s = stmts.get(tag)
             if s is None or not s["stats"]:
                 break
             gets.append(s["stats"][0][0])
+            http.append(s["stats"][0][3])
         else:
             total += statistics.median(gets)
+            http_lines += len(http)
+            http_absent += sum(1 for v in http if v is None)
+            if http_absent == 0:
+                http_total += statistics.median(http)
             continue
         missing += 1
     j.emit("cold_s3_gets_common", int(total) if total == int(total) else total)
+    name = "cold_s3_http_gets_common"
+    if http_lines == 0:
+        j.emit(name, KEY_MISSING)
+        j.notes[name] = "no cold stats line to read %s from" % http_key
+    elif http_absent:
+        j.emit(name, KEY_MISSING)
+        j.notes[name] = ("%d of the %d cold stats lines the sum reads carry no %s"
+                         % (http_absent, http_lines, http_key))
+    else:
+        j.emit(name, int(http_total) if http_total == int(http_total) else http_total)
     j.emit("cold_s3_gets_missing", missing)
     j.emit("cold_s3_gets_timed_out", timed_out)
     leaks, unchecked = 0, 0
@@ -366,7 +414,7 @@ def s3_figures(j, rounds, common, leak_ratio):
                 unchecked += 1
                 continue
             cold_bytes = s["stats"][0][1]
-            for k, (_, hot_bytes, _) in enumerate(s["stats"][1:], 2):
+            for k, (_, hot_bytes, _, _) in enumerate(s["stats"][1:], 2):
                 if hot_bytes < leak_ratio * cold_bytes:
                     leaks += 1
                     print("LEAK    round %d %s try %d: %d data bytes (S3 wire bytes less resolve, plan "
@@ -386,9 +434,9 @@ def s3_figures(j, rounds, common, leak_ratio):
                 continue
             for i in range(len(TAIL_PHASES)):
                 cold[i] += s["stats"][0][2][i]
-                hot[i] += max(t[i] for _, _, t in s["stats"][1:])
+                hot[i] += max(line[2][i] for line in s["stats"][1:])
             cold_pooled += sum(s["stats"][0][2])
-            hot_pooled += max(sum(t) for _, _, t in s["stats"][1:])
+            hot_pooled += max(sum(line[2]) for line in s["stats"][1:])
     if cold_pooled == 0:
         j.error("hot_tail_section_ratio not computable: the cold tries' plan tail, probe tail and "
                 "keyIndex bytes over the common set sum to 0 in every phase (hot tries: %d)" % hot_pooled)
@@ -453,7 +501,8 @@ def main(argv):
     for n in range(1, nrounds + 1):
         stmts = read_round(j, args.out, n, meta, (stats["query_key"], stats["gets_key"], stats["bytes_key"],
                                                  stats["resolve_bytes_key"], stats["tail_bytes_key"],
-                                                 stats["probe_tail_bytes_key"], stats["keyindex_bytes_key"]))
+                                                 stats["probe_tail_bytes_key"], stats["keyindex_bytes_key"],
+                                                 stats["http_gets_key"]))
         if stmts is None:
             continue
         rounds.append(stmts)
@@ -462,7 +511,7 @@ def main(argv):
     load_figures(j, args.out)
     if len(rounds) == nrounds:
         geomeans(j, rounds, common, meta["timeout_s"])
-        s3_figures(j, rounds, common, meta["leak_ratio"])
+        s3_figures(j, rounds, common, meta["leak_ratio"], stats["http_gets_key"])
 
     expected = [f for f in FIGURES] + ["%s.round%d" % (c, n) for n in range(1, nrounds + 1) for c in COUNTS]
     bad = 0
@@ -487,6 +536,14 @@ def main(argv):
         v = got[0]
         if v is NOT_APPLICABLE:
             print("N/A     %-24s not applicable: %s" % (name, j.notes.get(name, "")))
+            continue
+        if v is KEY_MISSING:
+            if band is None:
+                print("REPORT  %-24s %-16s (%s; no band for %s)"
+                      % (name, "missing", j.notes.get(name, ""), dataset))
+                continue
+            print("MISSING %-24s banded, and %s" % (name, j.notes.get(name, "")))
+            bad += 1
             continue
         if band is None:
             print("REPORT  %-24s %-16s (no band for %s)" % (name, fmt(v), dataset))

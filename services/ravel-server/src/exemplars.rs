@@ -1304,7 +1304,9 @@ impl Envelope {
 /// counters (this endpoint reads whole objects and decodes one `EXEMPLARS`
 /// section, never a value page) and `lateServedBytes` (only the
 /// `ravel-query` fetchers' cache single flight serves a read late, and this
-/// endpoint reads the store directly).
+/// endpoint reads the store directly). It also leaves out `s3GetHttpRequests`,
+/// which the SQL endpoints' accounting carries and `/api/v1/query`'s does not
+/// (ADR-5171 decision 4): `s3GetRequests` here is a count of store calls.
 #[derive(Debug, Default, Serialize)]
 pub struct QueryStatsJson {
     #[serde(rename = "segmentsFetched")]
@@ -3564,8 +3566,10 @@ mod tests {
     /// `QueryAccountingJson` carries every field of the server's own
     /// accounting shape (`crate::query::accounting_stats_json`, which the SQL
     /// endpoints render) except `lateServedBytes`, which this path never
-    /// moves. A field added there fails this test until it is added here or
-    /// listed as an exclusion on [`QueryStatsJson`].
+    /// moves, and `s3GetHttpRequests`, which `/api/v1/query`'s accounting
+    /// does not carry (ADR-5171 decision 4). A field added there fails this
+    /// test until it is added here or listed as an exclusion on
+    /// [`QueryStatsJson`].
     #[test]
     fn accounting_json_names_the_server_accounting_fields_but_late_served() {
         let snapshot = QueryAccountingSnapshot::default();
@@ -3581,8 +3585,18 @@ mod tests {
             k.sort();
             k
         };
-        let mut expected = keys(&theirs["accounting"]);
-        expected.retain(|k| k != "lateServedBytes");
+        let theirs = keys(&theirs["accounting"]);
+        let excluded = ["lateServedBytes", "s3GetHttpRequests"];
+        for name in excluded {
+            assert!(
+                theirs.iter().any(|k| k == name),
+                "{name} is in the server accounting shape"
+            );
+        }
+        let expected: Vec<String> = theirs
+            .into_iter()
+            .filter(|k| !excluded.contains(&k.as_str()))
+            .collect();
         assert_eq!(keys(&ours), expected);
     }
 }

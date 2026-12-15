@@ -3734,14 +3734,14 @@ async fn stats_signals_is_rendered_in_the_json_response() {
 
     for (index, total) in phases.iter().enumerate() {
         let fields = total.as_object().expect("a phase entry");
-        // The phase name and fourteen figures, the two re-fetch figures and
-        // the HEAD count among them; the plan entry also carries the six
-        // PlanWireSplit figures, and the probe entry the six ProbeWireSplit
-        // figures.
+        // The phase name and fifteen figures, the two re-fetch figures, the
+        // HEAD count and `s3GetHttpRequests` among them; the plan entry also
+        // carries the six PlanWireSplit figures, and the probe entry the six
+        // ProbeWireSplit figures.
         let expected = if total["phase"] == "plan" || total["phase"] == "probe" {
-            21
+            22
         } else {
-            15
+            16
         };
         assert_eq!(
             fields.len(),

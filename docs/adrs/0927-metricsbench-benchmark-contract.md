@@ -265,7 +265,8 @@ amendment sends the report half to the `--diagnostics` sidecar.
 One `get()` that retried nine times records one request while S3 bills ten.
 
 Every request figure in this repository is therefore a logical-call count, not
-a billed-request count. Under throttling the real bill exceeds every counted
+a billed-request count (one per-query figure added since is not: see the HTTP
+GET count amendment below). Under throttling the real bill exceeds every counted
 number. Issue #928 closed the measurement gap this decision named: a
 per-operation `attempts` counter (`StoreMetrics::record_attempt`, surfaced as
 `ravel_store_attempts_total` at `/metrics`) is filled in by the S3 adapter's
@@ -1402,3 +1403,22 @@ and says how to compare ingest volume across runs.
 Consequences. A pre-registration bands `accepted_samples` against the scalar
 share of the total and `accepted_histograms` against the native-histogram
 share, per row.
+
+## Amendment (2026-12-15): a per-query count of HTTP GET requests exists beside the logical count
+
+<!-- amendment-applies: sections="8. Request counts are logical-call counts, and the report says so" pointer="HTTP GET count amendment" -->
+
+Decision 8 says every request figure in this repository is a logical-call
+count. ADR-5171 adds one that is not. The statement stats of the SQL, ES|QL
+and analytics endpoints report `s3GetHttpRequests` beside `s3GetRequests`:
+the statement's store GET calls plus the HTTP requests the store's counting
+connector recorded beyond one per call. It is taken per query, from a request
+tally set around each store call, and not from the process-wide
+`ravel_store_attempts_total`, so decision 9 stands as written.
+
+Decision 8's rule for a figure that is a logical count stays. `s3GetRequests`
+is still a count of store calls on every surface that renders it. The PromQL
+response's accounting (decision 7) does not carry the new field, so a request
+figure taken from it stays a logical-call count and keeps its caveat.
+`docs/query-engine.md`, "Store calls and HTTP requests", says which figures
+count which, and when the new one is a bound and not a count.
