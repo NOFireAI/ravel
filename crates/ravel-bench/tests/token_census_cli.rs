@@ -458,3 +458,20 @@ fn row_sets_off_leaves_out_their_figures_and_still_decides() {
     assert_eq!(report["complete"], serde_json::Value::Bool(true));
     let _ = std::fs::remove_file(&out_path);
 }
+
+/// Each single token names its count index figures, so two `--term` values
+/// with one token are refused before any pass.
+#[test]
+fn two_terms_with_one_token_are_refused() {
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--term", "error", "--term", "ERROR"])
+        .output()
+        .expect("run token_census");
+    let stderr = String::from_utf8(out.stderr).expect("utf-8 stderr");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("--term \"ERROR\" is the same token as an earlier --term"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+}

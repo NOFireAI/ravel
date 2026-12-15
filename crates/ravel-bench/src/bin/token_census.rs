@@ -599,7 +599,9 @@ async fn census_output(
     // The bounded count index build, alone: every other builder of this
     // output is dropped, and the high-water is reset, so its peak is its own.
     let reset = reset_hwm();
+    let t0 = process_cpu_s();
     let mut b = BoundedCiBuilder::new(CiRule::APPROVED, args.ci_sketch_width);
+    *ci_spent += process_cpu_s() - t0;
     for exact_pass in [false, true] {
         if exact_pass {
             let t0 = process_cpu_s();

@@ -15,8 +15,8 @@
 //! what an earlier `--keep` run left, so the caller can drop the page cache
 //! between the two. The prefix is deleted on exit unless `--keep`.
 //!
-//! Exit codes: 0 when every read matched the counts written and every figure
-//! was printed once, 1 otherwise or on any error.
+//! Exit codes: 0 when every read matched the counts written and the cleanup
+//! succeeded, 1 otherwise or on any error.
 
 use std::process::ExitCode;
 use std::sync::Arc;

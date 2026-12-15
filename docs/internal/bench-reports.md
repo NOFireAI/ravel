@@ -1093,8 +1093,9 @@ present exactly once (`token_census_cli`):
   block numbering, at `D` 16.
 - `ci_bounded_candidates_total`: terms the bounded builder tracked exactly;
   above `ci_terms_passing_total.d16` by the sketch's false positives.
-- `ci_bounded_cpu_s_median`: process CPU of the bounded build per repeat,
-  both passes and the encode, median over `--repeat`; and
+- `ci_bounded_cpu_s_median`: process CPU of the bounded build per repeat (the
+  sketch's allocation, both passes and the encode, never a GET), median over
+  `--repeat`; and
   `ci_bounded_cpu_us_per_row`, that median minus `tokenize_cpu_s_median`, per
   row, marked `noisy` like the other CPU differences. It holds the second
   pass's decode and tokenize.

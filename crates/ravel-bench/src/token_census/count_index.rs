@@ -1140,12 +1140,10 @@ impl BoundedCiBuilder {
             rows,
             ..
         } = self;
-        let mut in_block = 0usize;
-        for body in bodies {
+        for (in_block, body) in bodies.into_iter().enumerate() {
             if in_block == MAX_BLOCK_ROWS {
                 return Err(format!("a block holds more than {MAX_BLOCK_ROWS} rows"));
             }
-            in_block += 1;
             *rows += 1;
             let Some(body) = body else { continue };
             for_each_token_bytes(body, |tok| {
@@ -1198,7 +1196,6 @@ impl BoundedCiBuilder {
         }
         let block = self.block;
         let blocks = self.sketch_blocks;
-        let mut in_block = 0usize;
         let mut fault = None;
         let mut grown = 0u64;
         let BoundedCiBuilder {
@@ -1212,11 +1209,10 @@ impl BoundedCiBuilder {
             states,
             ..
         } = self;
-        for body in bodies {
+        for (in_block, body) in bodies.into_iter().enumerate() {
             if in_block == MAX_BLOCK_ROWS {
                 return Err(format!("a block holds more than {MAX_BLOCK_ROWS} rows"));
             }
-            in_block += 1;
             *rows += 1;
             let row_marker = *rows;
             let Some(body) = body else { continue };
