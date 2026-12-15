@@ -851,6 +851,8 @@ impl Catalog {
         let decoded = DecodedCaches::default();
         decoded.set_max_bytes(config.decoded_cache_max_bytes);
         let (cache, compaction_cache) = RecordCaches::split(config.record_cache_budget);
+        let memory_budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        cache.set_memory_budget(Arc::clone(&memory_budget));
         Ok(Catalog {
             store,
             config,
@@ -887,7 +889,7 @@ impl Catalog {
             #[cfg(test)]
             column_stats_decode_job_fault: None,
             column_stats_part_ceiling_override: None,
-            memory_budget: Arc::new(ravel_memory::MemoryBudget::unlimited()),
+            memory_budget,
             decode_reserve_retries: Arc::new(AtomicU64::new(0)),
             read_gate: None,
             monotonic_clock: Arc::new(ravel_cpu_gate::InstantClock::new()),
@@ -913,8 +915,14 @@ impl Catalog {
     /// ([`Catalog::column_stats_budget_skips`]). Call it before the catalog
     /// serves a read: parts already cached stay charged to the budget they were
     /// decoded under.
+    ///
+    /// The commit-record and compaction-record caches charge the same budget
+    /// for the bytes each entry holds, and decline an entry the budget has no
+    /// room for (ADR-3513, record-cache charge amendment;
+    /// [`RecordCacheCounters::declined`](crate::RecordCacheCounters::declined)).
     #[must_use]
     pub fn with_memory_budget(mut self, budget: Arc<ravel_memory::MemoryBudget>) -> Self {
+        self.cache.set_memory_budget(Arc::clone(&budget));
         self.memory_budget = budget;
         self
     }
