@@ -7383,17 +7383,20 @@ fn render_maintain_safety_family(
         "ravel_maintain_compaction_backlog_buckets",
         "Shard-hour buckets this process's most recent completed maintenance cycle left waiting \
          for compaction, by signal: a count of buckets, summed over the units this process \
-         scanned. Counted: a bucket past the instant a pass may plan it whose compaction \
-         admission deferred, whose run abandoned at max_compaction_lifetime or on a changed \
-         record set, or whose claim another attempt holds or took; and an hour not read because \
-         admission deferred an earlier hour of its shard, unless this process holds it as done \
-         or refused. \
+         scanned. Counted: a bucket a pass evaluated, past the instant a pass may plan it, whose \
+         compaction admission deferred, whose run abandoned at max_compaction_lifetime or on a \
+         changed record set, or whose claim another attempt holds or took. \
          Not counted: a bucket not sealed yet, compacted in that cycle, already compacted, below \
          min_compaction_inputs, with every input late, held for an input outside the reader \
          window or an unknown section kind, refused for its geometry or a reader bound, or \
-         expired under retention. A gauge taken from each pass's own outcomes, with no store \
-         request of its own; a unit whose scan failed contributes nothing. Per process: sum \
-         across maintain replicas for the fleet.",
+         expired under retention; and an hour a pass did not read because admission deferred an \
+         earlier hour of its shard. The count leaves out the waiting hours behind a deferred \
+         one, so while a deferral stops a shard's pass early it is a lower bound on what that \
+         pass would have counted had it gone on to those hours. Alert on \
+         ravel_maintain_compaction_backlog_oldest_age_seconds, which those hours do not change. \
+         A gauge taken from each pass's own outcomes, with no store request of its own; a unit \
+         whose scan failed contributes nothing. Per process: sum across maintain replicas for \
+         the fleet.",
         "gauge",
     );
     for signal in &snapshot.signals {

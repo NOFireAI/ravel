@@ -5265,43 +5265,13 @@ mod pacing_tests {
         )
     }
 
-    /// Issue #3853: a pass admission stopped reports what it left waiting.
-    /// With the only slot taken, the first of 6 pending hours is deferred and
-    /// the 5 behind it are not read. One nanosecond before the last hour's
-    /// plannable instant the backlog is 5 buckets, the oldest plannable for
-    /// 5 h less that nanosecond; at the instant it is 6 and exactly 5 h. Once
-    /// the oldest hour is published, a pass that prices its deferral again
-    /// before reading it still counts it, and a process that reads it reports
-    /// 5 buckets and the next-oldest age, 4 h.
-    #[tokio::test]
-    async fn a_deferred_shard_reports_its_waiting_hours_as_backlog() {
-        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
-        let store = MemoryStore::new();
-        seed_pending_hours(&store).await;
-        let clock = FixedClock::new(pending_plannable_ns(PENDING_HOURS - 1) - 1);
-        let pacing = Arc::new(
-            UnitPacing::new(Arc::new(clock.clone()))
-                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
-        );
-        let config = one_slot_config(&pacing);
-        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
-        let _slot = take_the_slot(&pacing, &config);
-
-        let before_last = maintain_pass(&store, &clock, &config, &mut memo).await;
-        assert_eq!(
-            backlog_of(&before_last),
-            (5, 5 * NS_PER_HOUR - 1),
-            "the last hour is not plannable yet"
-        );
-
-        clock.set(pending_plannable_ns(PENDING_HOURS - 1));
-        let all_six = maintain_pass(&store, &clock, &config, &mut memo).await;
-        assert_eq!(backlog_of(&all_six), (6, 5 * NS_PER_HOUR));
-
-        let oldest = Bucket::new(tenant_hash(), Signal::Logs, SHARD, HOUR);
-        let published = compact_bucket(&store, &clock, &CompactorConfig::default(), &oldest)
+    /// Compact pending hour `h` as another process would, with no claim and
+    /// no admission, and require that it published.
+    async fn publish_pending_hour(store: &dyn ObjectStoreBackend, clock: &FixedClock, h: u32) {
+        let bucket = Bucket::new(tenant_hash(), Signal::Logs, SHARD, HOUR + h);
+        let published = compact_bucket(store, clock, &CompactorConfig::default(), &bucket)
             .await
-            .expect("compact the oldest hour");
+            .expect("compact the hour");
         assert!(
             matches!(
                 published,
@@ -5310,13 +5280,45 @@ mod pacing_tests {
                     ..
                 }
             ),
-            "{published:?}"
+            "hour {h}: {published:?}"
         );
+    }
+
+    /// Issue #3853: a pass admission stopped counts the hour it deferred and
+    /// none of the hours it did not read. With the only slot taken, the first
+    /// of 6 pending hours is deferred and the 5 behind it, all plannable and
+    /// uncompacted, are not read: the backlog is 1 bucket, plannable for 5 h.
+    /// Once the oldest hour is published, a pass that prices its deferral
+    /// again before reading it still counts it, and a process that reads it
+    /// defers the next hour and reports that one, plannable for 4 h.
+    #[tokio::test]
+    async fn a_deferred_shard_reports_only_its_deferred_hour_as_backlog() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        seed_pending_hours(&store).await;
+        // The instant the last pending hour becomes plannable, so every one
+        // of the 6 is plannable and the oldest has been for
+        // plannable(5) - plannable(0) = 5 h.
+        let clock = FixedClock::new(pending_plannable_ns(PENDING_HOURS - 1));
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+        let _slot = take_the_slot(&pacing, &config);
+
+        // Hour 0 is read and deferred: 1 bucket. Hours 1 to 5 are not read:
+        // 0 buckets, where counting them gave 1 + 5 = 6.
+        let deferred = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&deferred), (1, 5 * NS_PER_HOUR));
+
+        publish_pending_hour(&store, &clock, 0).await;
 
         let unread = maintain_pass(&store, &clock, &config, &mut memo).await;
         assert_eq!(
             backlog_of(&unread),
-            (6, 5 * NS_PER_HOUR),
+            (1, 5 * NS_PER_HOUR),
             "deferred again before its reads, the published hour is still counted"
         );
 
@@ -5326,21 +5328,82 @@ mod pacing_tests {
         );
         let restarted_config = one_slot_config(&restarted);
         let _restarted_slot = take_the_slot(&restarted, &restarted_config);
+        // Hour 0 is read as done: 0 buckets. Hour 1 is read and deferred: 1
+        // bucket, plannable for plannable(5) - plannable(1) = 4 h. Hours 2 to
+        // 5 are not read: 0 buckets, where counting them gave 1 + 4 = 5.
         let read = maintain_pass(&store, &clock, &restarted_config, &mut memo).await;
         assert_eq!(read.already_done, 1, "the published hour is read");
         assert_eq!(
             backlog_of(&read),
-            (5, 4 * NS_PER_HOUR),
-            "one bucket fewer, and the next-oldest hour's age"
+            (1, 4 * NS_PER_HOUR),
+            "the next hour is the deferred one, and the age is its own"
         );
     }
 
-    /// An hour the pass does not read behind a deferred one is left out of
-    /// the backlog when the memo holds it as done. Hour 3 is compacted and
-    /// memoized while it is the shard's only hour; hour 0 then arrives and is
-    /// deferred, so the backlog is that one bucket, plannable for 3 h 30 min.
+    /// Issue #3853, a process that knows nothing of the shard: with a new
+    /// memo, a deferred oldest hour and 5 later hours in the listing, 3 of
+    /// them already compacted and 2 not, the backlog is the deferred hour
+    /// alone, and the age is that hour's. A second pass, which defers the
+    /// hour before reading it, reports the same.
     #[tokio::test]
-    async fn an_unread_hour_the_memo_holds_as_done_is_not_backlog() {
+    async fn a_cold_memo_counts_the_deferred_hour_and_no_hour_behind_it() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        seed_pending_hours(&store).await;
+        // 7 min after the last pending hour became plannable.
+        let seven_minutes_ns = 7 * 60 * 1_000_000_000;
+        let clock = FixedClock::new(pending_plannable_ns(PENDING_HOURS - 1) + seven_minutes_ns);
+        // N = 3 later hours compacted by another process, M = 2 left
+        // uncompacted (hours 4 and 5).
+        for h in 1..=3 {
+            publish_pending_hour(&store, &clock, h).await;
+        }
+        for (h, compacted) in [false, true, true, true, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                compacted_at(&store, HOUR + h as u32).await,
+                compacted,
+                "hour {h}"
+            );
+        }
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+        assert!(memo.is_empty());
+        let _slot = take_the_slot(&pacing, &config);
+
+        // Hour 0 is read and deferred: 1 bucket, plannable for
+        // plannable(5) + 7 min - plannable(0) = 5 h 7 min. Hours 1 to 5 are
+        // not read: 0 buckets, where counting every unread hour the memo
+        // held no terminal state for gave 1 + 3 + 2 = 6.
+        let expected = (1, 5 * NS_PER_HOUR + seven_minutes_ns);
+        let cold = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&cold), expected, "read, then deferred");
+        for h in 1..PENDING_HOURS {
+            assert_eq!(
+                memo.terminal_state(tenant_hash(), Signal::Logs, SHARD, HOUR + h),
+                None,
+                "hour {h} was not read"
+            );
+        }
+
+        let again = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&again), expected, "deferred before its reads");
+    }
+
+    /// An hour the pass does not read behind a deferred one is left out of
+    /// the backlog whatever the memo holds for it. Hour 3 is compacted and
+    /// memoized while it is the shard's only hour; hours 0 and 2 then arrive.
+    /// Hour 0 is deferred, hour 2 (plannable, uncompacted, not in the memo)
+    /// and hour 3 (held as compacted) are not read, so the backlog is the one
+    /// deferred bucket, plannable for 3 h 30 min.
+    #[tokio::test]
+    async fn an_unread_hour_is_not_backlog_whatever_the_memo_holds() {
         let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = MemoryStore::new();
         let seed_hour = |h: u32| {
@@ -5388,9 +5451,20 @@ mod pacing_tests {
         );
 
         seed_hour(0).await;
+        seed_hour(2).await;
         let _slot = take_the_slot(&pacing, &config);
         let deferred = maintain_pass(&store, &clock, &config, &mut memo).await;
         assert!(!compacted_at(&store, HOUR).await);
+        assert!(!compacted_at(&store, HOUR + 2).await);
+        assert_eq!(
+            memo.terminal_state(tenant_hash(), Signal::Logs, SHARD, HOUR + 2),
+            None,
+            "hour 2 was not read"
+        );
+        // Hour 0 is read and deferred: 1 bucket, plannable for
+        // plannable(3) + 30 min - plannable(0) = 3 h 30 min. Hours 2 and 3
+        // are not read: 0 buckets, where counting the unread hour the memo
+        // held no terminal state for (hour 2) gave 1 + 1 = 2.
         assert_eq!(
             backlog_of(&deferred),
             (1, 3 * NS_PER_HOUR + NS_PER_HOUR / 2)

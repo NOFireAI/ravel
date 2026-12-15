@@ -2252,7 +2252,8 @@ Two gauges on `/metrics` say how far compaction is behind. Each process that
 runs maintenance sets them, by signal, when a maintenance cycle completes:
 
 - `ravel_maintain_compaction_backlog_buckets{signal}` is the number of
-  shard-hour buckets the cycle left waiting for compaction.
+  shard-hour buckets the cycle's passes evaluated and left waiting for
+  compaction.
 - `ravel_maintain_compaction_backlog_oldest_age_seconds{signal}` is how many
   seconds the oldest of those buckets had been plannable when its shard's
   pass ended. It is 0 when the backlog is empty.
@@ -2264,20 +2265,20 @@ which is on by default, that instant is truncated to a whole second and the
 1 h 6 m after the hour ends, or 1 h 5 m with `--late-commit-fence off`. The
 age is the pass's clock minus that instant.
 
-Read them like this: a backlog above the signal's shard count for longer than
-an hour, or an oldest age above 3,600 s, means compaction is not keeping up.
-A shard that takes writes gains one bucket an hour, so more waiting buckets
-than shards, or a bucket still waiting an hour after it became plannable,
-means hours arrive faster than they are merged.
+Read them like this: an oldest age above 3,600 s, or a count that rises from
+one cycle to the next, means compaction is not keeping up. A shard that takes
+writes gains one bucket an hour, so a bucket still waiting an hour after it
+became plannable means hours arrive faster than they are merged. Alert on the
+oldest age. The count can be lower than the number of buckets that are
+waiting (see the limits below), so do not compare it with a fixed threshold
+such as the shard count.
 
 The count comes from what each pass already found. A pass issues no store
-request for it. A bucket past its plannable instant is counted when:
+request for it. A bucket the pass evaluated, past its plannable instant, is
+counted when:
 
 - admission deferred its unit
-  (`ravel_maintain_compaction_admission_deferred_total`). The later hours of
-  that shard, which the pass does not read behind a deferred one, count too,
-  each once it is plannable, unless the process already holds the hour as
-  done or refused;
+  (`ravel_maintain_compaction_admission_deferred_total`);
 - its run was abandoned without publishing, at a deadline check
   (`ravel_maintain_compaction_deadline_abandoned_total`) or because its
   record set changed under the run;
@@ -2300,11 +2301,18 @@ Limits:
   shows the previous cycle's values, so read them beside
   `ravel_maintain_last_cycle_completed_timestamp_seconds`.
 - The age is taken when the shard's pass ends, not at scrape time.
-- A bucket the pass did not read is counted on what the process last knew. A
-  unit deferred again before its reads, and a bucket on a claim hold, stay
-  counted until a pass reads them, even if another process has published
-  the bucket. An hour behind a deferred one is counted without its state
-  being read.
+- The count covers only the buckets a pass evaluated. Once a pass defers an
+  hour it reads no later hour of that shard, and an hour it did not read is
+  not counted, whether it is compacted or waiting. While a deferral stops a
+  shard's pass early, the count is therefore a lower bound on what that pass
+  would have counted had it gone on to the later hours: a shard stuck on one
+  deferred hour reports that hour and nothing for the hours behind it,
+  however many are waiting. The oldest age does not have this limit: the
+  deferred hour is counted and is older than every hour behind it.
+- Two kinds of bucket stay counted on what the process last knew: a unit
+  deferred again before its reads, and a bucket on a claim hold. Each is
+  counted until a pass reads it, even if another process has published the
+  bucket.
 - A unit whose scan failed adds nothing; see
   `ravel_maintain_units_scan_failed`.
 - Both are per process. Across maintain replicas, sum the bucket counts and

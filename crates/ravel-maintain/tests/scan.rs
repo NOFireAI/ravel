@@ -1619,9 +1619,6 @@ async fn a_held_bucket_is_retried_on_the_next_pass() {
     assert_eq!(compaction_record_count(&store, format, HOUR).await, 0);
 }
 
-/// Seed one intact input and one altered as `alteration` says at [`HOUR`],
-/// scan, and return the error the scan fails with, after checking nothing
-/// was held or published.
 /// A [`ClaimSleeper`] that returns at once, so no acquisition waits on a timer.
 struct NoWait;
 
@@ -1854,6 +1851,9 @@ async fn a_pass_that_leaves_nothing_waiting_reports_no_backlog() {
     );
 }
 
+/// Seed one intact input and one altered as `alteration` says at [`HOUR`],
+/// scan, and return the error the scan fails with, after checking nothing
+/// was held or published.
 async fn scan_error_with_one_altered(format: Format, alteration: Alteration) -> MaintainError {
     let _counter = HELD_COUNTER_LOCK.lock().await;
     let store = MemoryStore::new();

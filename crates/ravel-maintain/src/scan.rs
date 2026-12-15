@@ -389,11 +389,11 @@ pub struct MaintainReport {
     /// tombstones, one per delete the store accepted. [`Self::retired`] counts
     /// buckets, not objects.
     pub retention_objects_deleted: usize,
-    /// Buckets this pass left waiting for a compaction this build can run:
-    /// live under retention, past the instant a pass may plan them
-    /// ([`crate::late_commit::plannable_from_ns`]) and without a compaction
-    /// record of this pass. Counted from the pass's own outcomes, with no store
-    /// request of its own. It is the figure
+    /// Buckets this pass evaluated and left waiting for a compaction this
+    /// build can run: live under retention, past the instant a pass may plan
+    /// them ([`crate::late_commit::plannable_from_ns`]) and without a
+    /// compaction record of this pass. Counted from the pass's own outcomes,
+    /// with no store request of its own. It is the figure
     /// `ravel_maintain_compaction_backlog_buckets` sums (issue #3853).
     ///
     /// Counted, each bucket once:
@@ -404,12 +404,7 @@ pub struct MaintainReport {
     ///   another attempt holds its claim, or the claim object is unreadable,
     ///   and this process has seen no compaction record for it. One skipped
     ///   on a claim hold is not read, so it stays counted until the hold ends
-    ///   even if the holder published;
-    /// - an hour the pass did not read because admission deferred an earlier
-    ///   hour of the shard, when the pass's clock at its end is at or past the
-    ///   hour's plannable instant and the [`MaintainMemo`] holds no terminal
-    ///   state for it. Its state was not read, so this can count a bucket a
-    ///   read would have classified otherwise.
+    ///   even if the holder published.
     ///
     /// Not counted: a bucket under [`Self::not_sealed`], one compacted this
     /// pass (published or converged), one under [`Self::already_done`],
@@ -417,6 +412,14 @@ pub struct MaintainReport {
     /// [`Self::geometry_unsupported`], [`Self::held_reader_bound`],
     /// [`Self::skipped_terminal`] or [`Self::retired`], and one a format-floor
     /// or `sys/compat` refusal left alone.
+    ///
+    /// Not counted either: an hour the pass did not evaluate because
+    /// admission deferred an earlier hour of the shard. The pass neither
+    /// lists nor reads those hours, so the count leaves out however many of
+    /// them are waiting: it is then a lower bound on what this pass would
+    /// have counted had it gone on to evaluate them. The deferred hour is
+    /// counted, and it is older than each hour behind it, so
+    /// [`Self::compaction_backlog_oldest_age_ns`] does not depend on them.
     pub compaction_backlog_buckets: usize,
     /// How long the oldest bucket under [`Self::compaction_backlog_buckets`]
     /// has been plannable, in nanoseconds: the pass's clock, read once when
@@ -427,30 +430,24 @@ pub struct MaintainReport {
     pub compaction_backlog_oldest_age_ns: i64,
 }
 
-/// The buckets one maintain pass left waiting for compaction, as the instants
-/// they became plannable ([`crate::late_commit::plannable_from_ns`]).
+/// The buckets one maintain pass evaluated and left waiting for compaction,
+/// as the instants they became plannable
+/// ([`crate::late_commit::plannable_from_ns`]).
 #[derive(Debug, Default)]
 struct CompactionBacklog {
-    /// Buckets the pass evaluated and left waiting.
-    evaluated: Vec<i64>,
-    /// Hours the pass did not read behind a deferred one; each waits only if
-    /// the pass's closing clock has reached its instant.
-    unread: Vec<i64>,
+    waiting: Vec<i64>,
 }
 
 impl CompactionBacklog {
     /// The backlog's bucket count and the age of its oldest bucket at
     /// `end_ns`, `(0, 0)` when nothing waits.
     fn close(self, end_ns: i64) -> (usize, i64) {
-        let unread = self.unread.into_iter().filter(|at| *at <= end_ns);
-        let (count, oldest) = self
-            .evaluated
+        let count = self.waiting.len();
+        let age_ns = self
+            .waiting
             .into_iter()
-            .chain(unread)
-            .fold((0usize, None::<i64>), |(count, oldest), at| {
-                (count + 1, Some(oldest.map_or(at, |o| o.min(at))))
-            });
-        let age_ns = oldest.map_or(0, |at| end_ns.saturating_sub(at).max(0));
+            .min()
+            .map_or(0, |at| end_ns.saturating_sub(at).max(0));
         (count, age_ns)
     }
 }
@@ -2328,17 +2325,12 @@ pub async fn scan_and_maintain_with_memo(
         }
         // Admission deferred an earlier hour's unit in this pass (issue
         // #4927): this hour is neither listed nor read, for retention or
-        // compaction, and a later pass tries the deferred hour first.
-        let bucket = Bucket::new(tenant_hash, signal, shard, hour);
+        // compaction, and a later pass tries the deferred hour first. Its
+        // state is unknown here, so it is not counted as backlog either.
         if shard_deferred {
-            if memo
-                .terminal_state(tenant_hash, signal, shard, hour)
-                .is_none()
-            {
-                backlog.unread.push(plannable_from_ns(&bucket, config));
-            }
             continue;
         }
+        let bucket = Bucket::new(tenant_hash, signal, shard, hour);
 
         // A memoised exact expiry supersedes any tombstone bound, so the
         // rewrite-record GETs that sharpen that bound are skipped, and so are
@@ -2517,7 +2509,7 @@ pub async fn scan_and_maintain_with_memo(
             RetentionOutcome::NoPolicy | RetentionOutcome::NotSealed | RetentionOutcome::NotExpired
         );
         if retention_left_live && awaits_compaction(&compaction, claim_deferred, geometry_refused) {
-            backlog.evaluated.push(plannable_from_ns(&bucket, config));
+            backlog.waiting.push(plannable_from_ns(&bucket, config));
         }
 
         // Update the memo from this fresh, authoritative evaluation: remember a
