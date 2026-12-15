@@ -476,21 +476,25 @@ what was found there.
   crates/ravel-query/src/phase_accounting.rs:61-80) as
   `ExtentClass::Data` (log_fetcher.rs:9835). No phase is added.
 - **Which bytes.** Wire bytes as transferred, including the holes of at
-  most 64 KiB a block-exact run bridges, which keep their existing
-  `bridgedWireBytes` report (log_fetcher.rs:9862-9870). Retries and the
-  per-GET split of a whole read are counted as they are today.
+  most 64 KiB a block-exact run bridges. The fetcher already counts a
+  ranged run's bridged bytes and the GETs that bridged any
+  (log_fetcher.rs:9862-9870), but the statement's stats carry that split
+  on the `plan` entry only (stats_json.rs:40-46, 87-100). This ADR adds
+  `bridgedWireBytes` and `bridgedGetRequests` to the `scan` entry, with
+  the plan entry's meaning. Retries and the per-GET split of a whole read
+  are counted as they are today.
 - **The existing counter that shows the threshold applied before the
   fetch** is `segmentsSkippedByThreshold`: units never opened
   (mod.rs:1933-1941, stats_json.rs:299). On the measured run the work
   shows in the other counter, `blocksSkippedByThreshold` (after the fetch,
   2,851 to 57,153 per statement). After this ADR the first rises and the
   second falls to the order of `P`.
-- **New counters**, all under `stats.pruning`:
-  `blocksSkippedBeforeFetch` (the blocks of the closed queue; the unit
-  count stays in `segmentsSkippedByThreshold`), `thresholdBlockUnits` and
-  `thresholdGroupUnits` (takes of each kind), and
-  `fast_path_rejected_topk_threshold` beside the existing rejection
-  counters.
+- **New counters.** Under `stats.pruning`: `blocksSkippedBeforeFetch`
+  (the blocks of the closed queue; the unit count stays in
+  `segmentsSkippedByThreshold`), and `thresholdBlockUnits` and
+  `thresholdGroupUnits` (takes of each kind). As a scan metric beside the
+  four existing rejection names (mod.rs:1744-1753):
+  `fast_path_rejected_topk_threshold`.
 - **Plan-shape rule**, for a scan whose explain line shows
   `topk_threshold=ts DESC` or `ASC` and whose `thresholdGroupUnits` is 0.
   The budget is stated against what the statement itself reports:
@@ -498,14 +502,103 @@ what was found there.
     fetch and then skip no more blocks than it decodes, plus the narrow
     start;
   - scan-phase GETs `<= 9 x thresholdBlockUnits`, the extent bound of
-    decision 1;
-  - no scan-phase whole-object read of an object above 512 KiB.
+    decision 1, plus the probe-labelled GETs the scan entry also counts
+    (stats_json.rs:48-56);
+  - scan-phase `bridgedWireBytes <= 8 x 65,536 x thresholdBlockUnits`:
+    a unit of at most 9 extents has at most 8 holes, each at most 64 KiB.
+    A read that bridged at the policy's gap spans megabytes per unit and
+    fails this.
 
   A statement missing any key the rule reads fails it. A statement with
   `thresholdGroupUnits > 0` is outside the rule and is listed by name in
   the report, so a widening is seen and not averaged away.
 
 ## Rejected alternatives
+
+Figures are predicted from the Context table and its derived averages
+unless they say measured.
+
+**Unit of fetch (decision 1).**
+
+- **The row group, as today, with a bound on the unit.** It needs only
+  the bound at take time and no change to the fetch. Q69 would read 229 x
+  1.946 = 446 MB of projected chunks, and Q74 451 MB, to decode blocks
+  whose pages total 14.8 MB and 15.0 MB. Rejected: about 30 times the
+  bytes that are needed, and at the fitted 0.67 s per GB still 0.3 s of
+  wall per statement for bytes no row comes from. It stays as the widened
+  unit, where a loose threshold makes its request count the better trade.
+- **One block, coalesced at the policy's gap, fenced at its row group.**
+  One GET per block, which is the fewest requests of any narrow design
+  (229 to 231 for Q69). Rejected as the default because its bytes are not
+  bounded by what is wanted: one range from a block's `ts` page to its
+  `body` page carries the rest of the `ts` chunk, columns 1 to 3 whole,
+  and every earlier block's `body` page, up to 3.387 MB per block and 782
+  MB for Q69. Whether its request saving pays on the box is open
+  question 1, which is why the gap of a block-exact read is one named
+  constant.
+- **One block at the policy's gap with no fence.** Rejected because it is
+  today's behaviour: the runs fuse across row groups and the coverage
+  crossover reads the object (decision 1, last table row).
+- **One block always, with no widening rule.** Rejected on the worst case.
+  A statement whose threshold forms and stays loose would take every
+  surviving block one at a time: up to 122,269 x 3 = 366,807 GETs on the
+  measured tenant, against 4,019 row-group opens today.
+- **Row-group units narrowed to their non-excluded blocks at take time,
+  in row-group order.** It reuses the existing queue. Rejected: before a
+  bound exists nothing is excluded, so the first `P` takes read `P` whole
+  row groups (32 x 1.946 = 62 MB and about 32 x 30.4 = 973 blocks decoded
+  against the 82 to 580 the final threshold needs), and a row group's key
+  is its best block, so a group is opened for one block and the bound
+  then keeps the other 29 only if they tie.
+- **Under a bound, take the head block together with its row group's
+  other non-excluded blocks.** Rejected as the rule while a bound exists:
+  a loose early bound excludes little, so the first units carry most of a
+  row group, and once the bound is tight the candidates sit one per group
+  and there is nothing to combine. It is the widened unit, where it
+  belongs.
+
+**How the bound reaches the fetch (decision 2).**
+
+- **A second directory pass for the fast path, separate from the plan
+  pass.** Rejected: the plan pass already reads SKIP_IDX, orders units,
+  shares one queue across partitions and charges its reads to `plan`. A
+  second pass would be a second owner of unit order, with its own
+  accounting to keep equal.
+- **A static floor computed from the directories before the scan starts**
+  (sum row counts newest first until `k` are covered, then drop every
+  block below that block's minimum). No fetch is needed to form it.
+  Rejected as the mechanism: it is sound only with no row predicate, so
+  it helps none of the eight measured statements. It can be added later
+  as a second source of the same bound without touching the queue.
+- **Leave objects at or under the plan bound unplanned.** Rejected: an
+  unplanned object is one unit read whole (scan.rs:279-299). The measured
+  tenant has 107 such objects of at most 18,900,000 bytes each, up to
+  2.02 GB that a threshold tighter than the segment's span cannot avoid.
+  ADR-2677 decision 2 skips their plans because the planned read moved
+  the same bytes as the whole read; under a bound that no longer holds.
+- **A prefetch of the next units while the bound is loose.** Rejected:
+  a prefetched unit is fetched before the bound that would skip it is
+  read, which is the defect this ADR removes. The store's permits are
+  already oversubscribed about three times at depth one (decision 2).
+- **Recalling an in-flight fetch when the bound tightens.** Rejected for
+  now: it needs cancellation through the fetch reservation and the
+  store's permit queue, and the bytes at stake are at most `P` blocks per
+  tightening step. Open question 3 measures the overshoot first.
+- **A per-partition TopK under the scan to tighten sooner.** Rejected:
+  the scan already feeds one heap (Context, point 3) and
+  `partition_topk.rs:96-101` leaves a thresholded scan alone on purpose.
+
+**Configuration.**
+
+- **A server flag for the narrow gap or the narrow start.** Rejected: an
+  operator has no observation to set either from, and ADR-0904 decision 3
+  already records that derived fetch decisions move together. Both are
+  compiled constants until open questions 1 and 4 give a reason to move
+  them.
+- **Turn the route on with no read cache wired.** Rejected for this ADR:
+  without a cache every plan read is paid on every statement, the
+  existing global order has the same gate (plan.rs:1137), and no
+  measurement of that configuration is in hand.
 
 ## Consequences
 
