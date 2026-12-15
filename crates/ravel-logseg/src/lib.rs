@@ -38,6 +38,8 @@ pub mod run_batch;
 pub mod run_batch_builder;
 pub mod skip_index;
 pub mod source;
+#[cfg(feature = "stage-timing")]
+pub mod stage_cpu;
 pub mod stream_dir;
 pub mod varint;
 pub mod writer;

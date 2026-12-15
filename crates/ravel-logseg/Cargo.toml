@@ -17,7 +17,17 @@ rust-version.workspace = true
 # through `WriteStats::bloom_total_ns` and `WriteStats::bloom_blocks` for
 # `ravel-ingest` to fold into its `LogStage::Bloom` accumulator. Enabled
 # transitively by `ravel-ingest/stage-timing`.
-stage-timing = []
+#
+# With it on, a columnar build's section clock also laps the writer thread's
+# CPU clock (`ClockId::ThreadCPUTime` through rustix,
+# `stage_cpu::thread_cpu_ns`) at the same boundaries as its wall `Instant`:
+# `EncodeStats::sections` stays wall time and `EncodeStats::sections_cpu` is
+# the writer thread's CPU time. Each `PageEncodeJob` measures its own thread
+# CPU; a job that ran on a thread other than the writer's is counted in
+# `EncodeStats::page_jobs_off_thread` and `page_jobs_off_thread_cpu_ns`,
+# which lie outside every section. `RlogWriter::finish_with_encode_stats` and
+# `finish_with_encode_stats_on` return these figures for an L0 object.
+stage-timing = ["dep:rustix"]
 # Test-only (issue #2548): adds `RlogWriter::with_unchecked_stream_attrs`, which
 # lets a test store a `stream_attrs` blob the reader cannot decode so the
 # reader's refusal can be exercised. Off by default; only dev-dependencies may
@@ -50,6 +60,9 @@ foldhash = { workspace = true }
 # same pattern with it to find the literals every match must contain.
 regex = { workspace = true }
 regex-syntax = { workspace = true }
+# Thread CPU clock for the `stage-timing` encode sections; compiled only with
+# that feature.
+rustix = { workspace = true, optional = true, features = ["time"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
