@@ -996,7 +996,160 @@ arithmetic.
 
 ## Expected figures for the re-measure
 
-PENDING: figures
+This is the pre-registration for T6: the eight statements on the same
+tenant, box type and adapter flags as the measured run, with the binary
+that carries T1 to T5. T6 copies it to issue #5173 before the first
+statement runs. Every "today" figure is the Context table's (issue
+#5173, comment 7718192079), which is the second cold try. Every band is
+predicted, for stage A only, by this arithmetic.
+
+- **Units fetched** (`thresholdUnitsFetched`). Today's scan takes the
+  same units in the same order under the same filter delays and tests
+  each block before its decode. A unit stage A decodes from holds a
+  block that passes that test, a block sits in one unit, so the units
+  decoded from are at most the blocks decoded today. Added to that are
+  the units fetched and then wholly excluded, allowed at `2 x P` = 64.
+  Upper = blocks decoded today + 64. No lower band is given: the only
+  one the inputs support is 1, which cannot fail.
+- **Unit wire** (`thresholdUnitWireBytes`). Upper = units upper x 3.387
+  MB, the tenant's mean whole row group: a unit's one run is columns 0
+  to 5 of its group and never more than the group. For Q68, Q72 and Q73
+  a unit holds only the key's blocks and reads less than that, by an
+  amount the inputs do not give, so their figure is also capped at
+  today's whole wire.
+- **Unplanned wire** (`unplannedWireBytes`). The 107 objects at or under
+  the plan bound, each read whole at most once: at most 107 x 18,900,000
+  bytes = 2.02 GB a statement. Stage A does not change which of them a
+  statement reads. T6 replaces 2.02 GB with the catalog's sum of their
+  sizes before it measures.
+- **Plan wire and GETs.** Unchanged for the seven statements that are
+  planned today: 288 GETs and 0.37 GB measured for Q69, Q70, Q71 and
+  Q75. Q74 gains the directory-only plan of 288 objects: one probe of
+  131,072 to 262,144 bytes each and the directory sections a probe
+  missed (SKIP_IDX and PAGE_DIR, 10.9 MB over the tenant, 5087 lines
+  44-46), so 288 x 131,072 = 0.04 GB to 288 x 262,144 + 10.9 MB = 0.09
+  GB, in 288 to 576 GETs.
+- **Wire less unplanned bytes.** Plan + unit wire + 0.01 GB for the
+  resolve read and rounding. This is the figure stage A controls.
+- **Wire.** That, plus the unplanned term, and never more than today's.
+  Lower = the plan read: a cold try under it did not start from an
+  empty cache.
+- **HTTP GETs.** 1 resolve + plan + 2 per unit (its run and one spare,
+  the budget of decision 6) + 3 per unplanned object (`ceil(18,900,000 /
+  8 MiB)`, s3.rs:2505-2530), 321 for 107 objects. Lower = 1 + plan.
+- **Q68, Q72 and Q73.** Their per-phase lines are not among this ADR's
+  inputs. Stage A issues a subset of the reads they issue today, so
+  their wire and GETs are banded at today's figures from above and have
+  no lower band, and T6 replaces these three rows from the baseline
+  run's per-phase lines, on the issue, before it measures.
+- **Wall, one-sided.** For the seven planned statements stage A issues a
+  subset of today's requests in today's order, so the band is today's
+  wall plus 0.23 s, the largest residual of the Context fit, standing in
+  for a round-to-round spread the inputs do not give. Q74 changes its
+  requests, so its band is built from the fit: 0.25 + 0.666 x 3.83 GB +
+  0.23 = 3.03 s, plus its 576 plan probes at the reference profile's 70
+  ms with 32 in flight, 576 x 0.07 / 32 = 1.26 s. No lower wall band is
+  given: nothing here bounds how fast a statement may get.
+- **GET cost.** At S3's list price, 0.0004 USD per 1,000 GETs, the
+  change at the upper band against today. S3 does not price the bytes
+  of a GET read inside its region, so the byte saving is time, 0.666 s
+  per GB by the fit, and is shown in GB beside it.
+
+Cold try (the kit's first try after a restart; the Context table's
+second cold try is the baseline):
+
+| statement | today: wire GB, GETs, decoded, wall | units fetched, band | unit wire, band | wire less unplanned, band | wire GB, band | HTTP GETs, band | wall, band | GET cost change, bytes saved at the upper band | source |
+|---|---|---|---|---|---|---|---|---|---|
+| Q68 | 1.11, 218, 486, 1.02 s | at most 486 + 64 = 550 | at most 1.11 GB (550 x 3.387 = 1.86, capped) | at most 1.11 GB | at most 1.11 | at most 218 | at most 1.25 s | 0 USD, 0 GB | today: comment 7718192079; bands predicted |
+| Q69 | 5.16, 2,126, 304, 3.76 s | at most 304 + 64 = 368 | at most 368 x 3.387 = 1.25 GB | at most 0.37 + 1.25 + 0.01 = 1.63 GB | 0.37 to 1.63 + 2.02 = 3.65 | 289 to 1 + 288 + 736 + 321 = 1,346 | at most 3.99 s | -780 GETs = -0.00031 USD, 1.51 GB | today: comment 7718192079; bands predicted |
+| Q70 | 3.52, 1,568, 135, 2.35 s | at most 135 + 64 = 199 | at most 199 x 3.387 = 0.67 GB | at most 0.37 + 0.67 + 0.01 = 1.05 GB | 0.37 to 1.05 + 2.02 = 3.07 | 289 to 1 + 288 + 398 + 321 = 1,008 | at most 2.58 s | -560 GETs = -0.00022 USD, 0.45 GB | today: comment 7718192079; bands predicted |
+| Q71 | 2.13, 1,110, 97, 1.61 s | at most 97 + 64 = 161 | at most 161 x 3.387 = 0.55 GB | at most 0.37 + 0.55 + 0.01 = 0.93 GB | 0.37 to 2.13 (0.93 + 2.02 = 2.95, capped at today's) | 289 to 1 + 288 + 322 + 321 = 932 | at most 1.84 s | -178 GETs = -0.00007 USD, 0 GB | today: comment 7718192079; bands predicted |
+| Q72 | 0.91, 222, 96, 0.71 s | at most 96 + 64 = 160 | at most 160 x 3.387 = 0.54 GB | at most 0.91 GB | at most 0.91 | at most 222 | at most 0.94 s | 0 USD, 0 GB | today: comment 7718192079; bands predicted |
+| Q73 | 0.56, 267, 88, 0.80 s | at most 88 + 64 = 152 | at most 152 x 3.387 = 0.51 GB | at most 0.56 GB | at most 0.56 | at most 267 | at most 1.03 s | 0 USD, 0 GB | today: comment 7718192079; bands predicted |
+| Q74 | 7.26, 772, 441, 5.08 s | at most 441 + 64 = 505 | at most 505 x 3.387 = 1.71 GB | at most 0.09 + 1.71 + 0.01 = 1.81 GB | 0.04 to 1.81 + 2.02 = 3.83 | 289 to 1 + 576 + 1,010 + 321 = 1,908 | at most 3.03 + 1.26 = 4.29 s | +1,136 GETs = +0.00045 USD, 3.43 GB | today: comment 7718192079; bands predicted |
+| Q75 | 3.36, 1,703, 131, 2.56 s | at most 131 + 64 = 195 | at most 195 x 3.387 = 0.66 GB | at most 0.37 + 0.66 + 0.01 = 1.04 GB | 0.37 to 1.04 + 2.02 = 3.06 | 289 to 1 + 288 + 390 + 321 = 1,000 | at most 2.79 s | -703 GETs = -0.00028 USD, 0.30 GB | today: comment 7718192079; bands predicted |
+| all eight | 24.01, 7,986, 1,778, 17.89 s | at most 2,290 | at most 7.00 GB | at most 9.04 GB | at most 18.32 | at most 6,901 | at most 18.71 s | -1,085 GETs = -0.00043 USD of today's 0.0032 USD, 5.69 GB | today: comment 7718192079, summed; bands predicted, summed |
+
+The "wire GB" column is wide because of the 2.02 GB term, and for Q71
+that term alone exceeds what stage A can be shown to save. The columns
+that can miss are the three to its left. A run in which "wire less
+unplanned" is in band and "wire" is near its upper bound has measured
+the unplanned objects, not stage A.
+
+**The hot try**, which is the figure the kit judges on
+(`hot_geomean_s`, benchmarks/searchbench/kit/judge:335-338). A hot try
+differs from a cold one in its plan: the tails are in the read cache. No
+BLOCKS byte is admitted, so the unit and unplanned terms are the cold
+ones.
+
+- **Plan wire, hot.** At most 5% of the cold plan read, the kit's own
+  bound on `hot_tail_section_ratio_plan`
+  (benchmarks/searchbench/kit/prereg.toml:161-164), plus the probes the
+  admission rule refuses, at most 56 x 131,072 = 7.3 MB (5087 lines
+  242-251): 0.05 x 0.37 + 0.007 = 0.03 GB, and 0.02 GB for Q74.
+- **Plan GETs, hot.** At most those 56 probes.
+- **Wall, hot, one-sided.** No hot figure of today's run is among the
+  inputs, so the band is the Context fit on the hot wire band: 0.25 +
+  0.666 x wire + 0.23. The fit was made on cold tries; T6 replaces this
+  column with the baseline's hot walls plus its round spread before it
+  measures.
+
+| statement | units fetched, band | wire less unplanned, hot band | wire GB, hot band | HTTP GETs, hot band | wall, hot band | source |
+|---|---|---|---|---|---|---|
+| Q68 | at most 550 | at most 1.11 GB | at most 1.11 | at most 218 | at most 0.48 + 0.666 x 1.11 = 1.22 s | predicted from comment 7718192079 |
+| Q69 | at most 368 | at most 0.03 + 1.25 + 0.01 = 1.29 GB | at most 1.29 + 2.02 = 3.31 | at most 1 + 56 + 736 + 321 = 1,114 | at most 0.48 + 0.666 x 3.31 = 2.68 s | predicted from comment 7718192079 |
+| Q70 | at most 199 | at most 0.03 + 0.67 + 0.01 = 0.71 GB | at most 0.71 + 2.02 = 2.73 | at most 1 + 56 + 398 + 321 = 776 | at most 0.48 + 0.666 x 2.73 = 2.30 s | predicted from comment 7718192079 |
+| Q71 | at most 161 | at most 0.03 + 0.55 + 0.01 = 0.59 GB | at most 2.13 (0.59 + 2.02 = 2.61, capped at today's cold wire) | at most 1 + 56 + 322 + 321 = 700 | at most 0.48 + 0.666 x 2.13 = 1.90 s | predicted from comment 7718192079 |
+| Q72 | at most 160 | at most 0.91 GB | at most 0.91 | at most 222 | at most 0.48 + 0.666 x 0.91 = 1.09 s | predicted from comment 7718192079 |
+| Q73 | at most 152 | at most 0.56 GB | at most 0.56 | at most 267 | at most 0.48 + 0.666 x 0.56 = 0.85 s | predicted from comment 7718192079 |
+| Q74 | at most 505 | at most 0.02 + 1.71 + 0.01 = 1.74 GB | at most 1.74 + 2.02 = 3.76 | at most 1 + 56 + 1,010 + 321 = 1,388 | at most 0.48 + 0.666 x 3.76 = 2.98 s | predicted from comment 7718192079 |
+| Q75 | at most 195 | at most 0.03 + 0.66 + 0.01 = 0.70 GB | at most 0.70 + 2.02 = 2.72 | at most 1 + 56 + 390 + 321 = 768 | at most 0.48 + 0.666 x 2.72 = 2.29 s | predicted from comment 7718192079 |
+| all eight | at most 2,290 | at most 7.61 GB | at most 17.23 | at most 5,453 | at most 15.31 s | predicted from comment 7718192079, summed |
+
+For Q68, Q72 and Q73 the hot bands are the cold ones: their plan is not
+among the inputs, so nothing can be taken off for it.
+
+More figures are asserted on each of the eight, on every try, present
+exactly once:
+
+| figure | band | source |
+|---|---|---|
+| `thresholdUnitsFetched - thresholdUnitsDecoded` | 0 to 64 | predicted: `2 x P`, decision 2, "What this does not bound" |
+| `thresholdUnitGetRequests` | at most 2 x `thresholdUnitsFetched` | predicted: one fenced run per row-group unit and one spare, log_fetcher.rs:9296-9343 |
+| plan entry `wholeObjectWireBytes` | 0 to 0 | predicted: none of the eight takes the whole-object fallback, decision 2 |
+| `unplannedSegmentsOpened` | 0 to 107 | predicted: the objects at or under the plan bound, comment 7718192079 |
+| `fast_path_rejected_topk_threshold` | above 0 for Q74, 0 for the other seven | predicted: Q74 is the one statement on the fast path in comment 7718192079; the seven are refused earlier, at mod.rs:3262-3264 |
+| overlap depth `D` on Q74's explain line | above 32 | predicted: Q74's fast path opened 227 objects in comment 7718192079, which a depth of 32 or less would have held near 64; T6 computes `D` from the catalog first |
+| rows returned | 100 to 100, and tie-aware equal to the baseline's rows | predicted: every statement is `LIMIT 100`; T6 compares the rows as decision 3 defines, against rows captured from the baseline binary |
+
+What the tables predict and what they do not:
+
+- Stage A's own bytes, planned units plus plan, fall to at most 9.04 GB
+  cold and 7.61 GB hot over the eight, from a share of today's 24.01 GB
+  that the inputs do not split. The measurement's estimate for the unit
+  bytes is 3.46 GB; the 7.00 GB band is that estimate's ceiling, taken
+  at whole row groups and today's decode counts.
+- HTTP GETs fall for seven statements and rise for Q74, by at most
+  1,136, which is 0.00045 USD an execution at list price.
+- Wall has an upper band and no lower one. A wall above its band with
+  bytes in band says requests cost more than the fit priced them, and
+  the first check is Q74's plan probes.
+- A statement whose `thresholdUnitsFetched - thresholdUnitsDecoded` is
+  above 64 missed even when its bytes are in band: partitions are
+  fetching further ahead of the bound than predicted, and that figure is
+  an input to the stage B decision.
+
+Preconditions T6 verifies and stamps into its report, before the first
+statement and again after any step that can change state: the binary's
+SHA at a path that names it, and the baseline binary's at its own; the
+tenant's object count, bytes and block count against 395, 13,614,109,271
+and 122,269; the count and summed size of the objects at or under
+18,900,000 bytes, against 107 and at most 2.02 GB; the largest row group
+and the stored bytes of columns 2 and 3 from `ravel-cli rlog footprint`;
+the overlap depth `D` of the statements' window; the on-object format
+version; the catalog folded to the last write; the adapter flags of the
+measured run; `P`; and that each cold try starts with an empty read
+cache.
 
 ## Changes to other ADRs
 
