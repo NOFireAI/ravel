@@ -2855,8 +2855,11 @@ mod fast_path_prefetch_tests {
     /// Segment `seq`'s object: `BLOCKS` one-record blocks. With
     /// `overflow_last`, the last block carries a second attribute past a
     /// one-column dynamic budget, so it alone has an `attrs_raw` page and the
-    /// columnar drain falls back to one row-path reopen on it.
-    fn object(seq: usize, overflow_last: bool) -> Vec<u8> {
+    /// columnar drain falls back to one row-path reopen on it. Each record's
+    /// body ends with `filler` pseudo-random hex digits, which compress
+    /// poorly, so a test can size one segment apart from the others; `0`
+    /// leaves the body as every other test reads it.
+    fn object(seq: usize, overflow_last: bool, filler: usize) -> Vec<u8> {
         let cfg = RlogConfig {
             block_target_records: 1,
             max_dynamic_columns: 1,
@@ -2885,7 +2888,7 @@ mod fast_path_prefetch_tests {
                     observed_ts_ns: ts,
                     severity_num: 9,
                     severity_text: "INFO".into(),
-                    body: format!("row {ts} {}", "payload ".repeat(16)),
+                    body: format!("row {ts} {}{}", "payload ".repeat(16), hex_filler(ts, filler)),
                     trace_id: None,
                     span_id: None,
                     flags: 0,
@@ -2894,6 +2897,19 @@ mod fast_path_prefetch_tests {
                 .expect("push");
         }
         writer.finish().expect("finish")
+    }
+
+    /// `len` hex digits from an xorshift sequence seeded by `ts`.
+    fn hex_filler(ts: i64, len: usize) -> String {
+        let mut x = (ts as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                char::from(b"0123456789abcdef"[(x & 0xf) as usize])
+            })
+            .collect()
     }
 
     fn key(seq: usize) -> String {
@@ -2920,10 +2936,20 @@ mod fast_path_prefetch_tests {
         overflow: Option<usize>,
         faults: FaultPlan,
     ) -> (Arc<FaultStore<MemoryStore>>, Vec<SegmentRef>) {
+        fixture_sized(&vec![0; count], overflow, faults).await
+    }
+
+    /// [`fixture_of`] with one segment per entry of `fillers`, segment `i`
+    /// built by [`object`] with `fillers[i]` bytes of filler per body.
+    async fn fixture_sized(
+        fillers: &[usize],
+        overflow: Option<usize>,
+        faults: FaultPlan,
+    ) -> (Arc<FaultStore<MemoryStore>>, Vec<SegmentRef>) {
         let store = Arc::new(FaultStore::new(MemoryStore::new(), faults));
         let mut segments = Vec::new();
-        for seq in 0..count {
-            let obj = object(seq, overflow == Some(seq));
+        for (seq, &filler) in fillers.iter().enumerate() {
+            let obj = object(seq, overflow == Some(seq), filler);
             store
                 .put(
                     &key(seq),
@@ -4507,6 +4533,538 @@ mod fast_path_prefetch_tests {
         assert_eq!(partition_metric(plan.as_ref(), "segments_opened", 1), 4);
         drop(s1);
         assert_eq!(budget.reserved(), 0);
+    }
+
+    /// The fetcher of a whole-object scan (issue #5191): `permits` GET
+    /// permits and the default routing, whose block-range threshold every
+    /// fixture object is under, so every fast-path open is one whole-object
+    /// GET.
+    fn whole_fetcher(store: &Arc<FaultStore<MemoryStore>>, permits: usize) -> LogSegmentFetcher {
+        LogSegmentFetcher::new(Arc::clone(store) as Arc<dyn ObjectStoreBackend>)
+            .with_max_concurrent_gets(permits)
+    }
+
+    /// [`sequential`] over [`whole_fetcher`]: partition 0's rows,
+    /// `segments_opened` and scan-phase accounting with the pipeline off.
+    async fn sequential_whole(permits: usize) -> (Vec<i64>, usize, QueryAccountingSnapshot) {
+        let (store, segments) = fixture(None).await;
+        let accounting = PhaseAccounting::new();
+        let plan = exec_with(
+            whole_fetcher(&store, permits),
+            &segments,
+            2,
+            accounting.clone(),
+        )
+        .with_fetch(Some(usize::MAX))
+        .expect("fetch pushdown");
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute")
+            .map(|b| b.expect("batch"))
+            .collect()
+            .await;
+        (
+            timestamps(&batches),
+            metric_total(plan.as_ref(), "segments_opened"),
+            accounting.scan().snapshot(),
+        )
+    }
+
+    /// `stream`'s next batch's timestamps, inside a timeout.
+    async fn next_rows(stream: &mut SendableRecordBatchStream, what: &str) -> Vec<i64> {
+        let batch = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: timed out"))
+            .unwrap_or_else(|| panic!("{what}: the stream ended"))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        timestamps(&[batch])
+    }
+
+    /// Yields until partition `p`'s slot holds a resolved open prefetch.
+    async fn wait_open_prefetch(exec: &LogsScanExec, p: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !holds_open_prefetch(exec, p) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("partition {p} never held an open prefetch"));
+    }
+
+    /// Issue #5191, acceptance. Partition 0 of two, 8 permits, share 4,
+    /// every open whole. With segments 2 and 4's GETs held, segment 2's GET
+    /// is issued by the time segment 0's first batch is out, while segment 0
+    /// still has three batches to emit, and segment 4 is neither issued nor
+    /// opened: one whole-object prefetch per slot, not the share. Released,
+    /// rows and scan-phase accounting equal the sequential walk's, on the
+    /// whole-object route throughout.
+    ///
+    /// Fails against no whole-object prefetch (segment 2 is not held at the
+    /// first batch), against a share-deep whole-object prefetch (segment 4
+    /// is held at the first batch), and against recording a consumed
+    /// prefetch as a ranged open (`logs_whole_object_opens` reads 1,
+    /// `logs_ranged_opens` 2).
+    #[tokio::test]
+    async fn a_whole_object_open_is_prefetched_one_ahead() {
+        assert_eq!(fast_path_prefetch_share(8, 2), 4);
+        let (store, segments) = fixture(None).await;
+        let gate = store.hold(Op::Get, Some(key(2)), Occurrence::Always);
+        store.hold(Op::Get, Some(key(4)), Occurrence::Always);
+        let accounting = PhaseAccounting::new();
+        let plan = exec_with(whole_fetcher(&store, 8), &segments, 2, accounting.clone());
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+
+        let mut rows = next_rows(&mut stream, "segment 0's first batch").await;
+        assert_eq!(rows, vec![0], "one block per batch");
+        assert!(
+            held_on(&gate, 2),
+            "segment 2's GET is issued while segment 0 has three batches to emit"
+        );
+        assert!(
+            !held_on(&gate, 4) && !opened(&plan, 4),
+            "segment 4 is not issued behind a whole-object prefetch"
+        );
+        for _ in 1..BLOCKS {
+            rows.extend(next_rows(&mut stream, "segment 0 drains under the hold").await);
+        }
+        assert_eq!(rows, rows_of(&[0]));
+        assert!(held_on(&gate, 2) && !held_on(&gate, 4));
+
+        let releaser = release_all(gate);
+        let rest: Vec<RecordBatch> = stream.map(|b| b.expect("batch")).collect().await;
+        releaser.abort();
+        rows.extend(timestamps(&rest));
+
+        let (sequential_rows, sequential_opened, scan) = sequential_whole(8).await;
+        assert_eq!(sequential_rows, rows_of(&[0, 2, 4]));
+        assert_eq!(rows, sequential_rows, "the sequential walk's rows, in order");
+        assert_eq!(metric_total(&plan, "segments_opened"), 3);
+        assert_eq!(sequential_opened, 3);
+        let piped = accounting.scan().snapshot();
+        assert_eq!(
+            (
+                piped.logs_whole_object_opens,
+                piped.logs_ranged_opens,
+                piped.data_objects_touched
+            ),
+            (3, 0, 3),
+            "every open, prefetched or not, is recorded on its own route"
+        );
+        assert_eq!(
+            piped, scan,
+            "scan-phase accounting equals the sequential walk's"
+        );
+        assert_eq!(metric_total(&plan, "fast_path_ranged_segments"), 0);
+        assert_eq!(metric_total(&plan, "fast_path_whole_object_segments"), 3);
+        assert_eq!(
+            metric_total(&plan, "whole_object_prefetches"),
+            2,
+            "segments 2 and 4"
+        );
+        assert_eq!(metric_total(&plan, "prefetch_revocations"), 0);
+    }
+
+    /// Issue #5191. A whole-object prefetch is issued only once the current
+    /// open has resolved: with segment 0's GET held, segment 2's is not
+    /// issued, however long the stream is polled; released, it is.
+    ///
+    /// Fails against topping up whole-object opens while the current open is
+    /// pending (segment 2 is held beside segment 0).
+    #[tokio::test]
+    async fn a_whole_object_prefetch_waits_for_the_current_open() {
+        let (store, segments) = fixture(None).await;
+        let gate = store.hold(Op::Get, Some(key(0)), Occurrence::Always);
+        store.hold(Op::Get, Some(key(2)), Occurrence::Always);
+        let plan = Arc::new(exec_with(
+            whole_fetcher(&store, 8),
+            &segments,
+            2,
+            PhaseAccounting::new(),
+        ));
+        let stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let task =
+            tokio::spawn(
+                async move { stream.map(|b| b.expect("batch")).collect::<Vec<_>>().await },
+            );
+
+        gate.wait_until_held(1).await;
+        assert!(held_on(&gate, 0), "segment 0's GET is held");
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !held_on(&gate, 2),
+            "no whole-object prefetch while segment 0's open is in flight"
+        );
+        assert_eq!(gate.held_count(), 1);
+        for id in gate.held() {
+            gate.release(id);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !held_on(&gate, 2) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("segment 2's GET is issued once segment 0's open resolves");
+
+        let releaser = release_all(gate);
+        let batches = task.await.expect("partition task");
+        releaser.abort();
+        assert_eq!(timestamps(&batches), rows_of(&[0, 2, 4]));
+        assert_eq!(metric_total(plan.as_ref(), "whole_object_prefetches"), 2);
+    }
+
+    /// What [`headroom_run`] observed.
+    struct HeadroomRun {
+        /// Whether segment 2's GET was held when segment 0's first batch was
+        /// out.
+        held_at_first_batch: bool,
+        rows: Vec<i64>,
+        prefetches: usize,
+        skips: usize,
+        reopens: usize,
+        /// The budget's reserved bytes once the stream is dropped, the plan
+        /// still alive.
+        reserved_after_drop: u64,
+    }
+
+    /// The fetch budget's reserved bytes when partition 0 of a two-partition
+    /// whole-object exec, pipeline off, has emitted its first batch.
+    async fn reserved_at_first_batch() -> u64 {
+        let (store, segments) = fixture(None).await;
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(CEILING));
+        let fetcher = whole_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
+        let plan = exec_with(fetcher, &segments, 2, PhaseAccounting::new())
+            .with_fetch(Some(usize::MAX))
+            .expect("fetch pushdown");
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        next_rows(&mut stream, "the first batch").await;
+        budget.reserved()
+    }
+
+    /// Partition 0 of a two-partition whole-object exec, pipeline on, under
+    /// a fetch budget of `limit`, with segment 2's GETs held until segment
+    /// 0's first batch is out.
+    async fn headroom_run(limit: u64) -> HeadroomRun {
+        let (store, segments) = fixture(None).await;
+        let gate = store.hold(Op::Get, Some(key(2)), Occurrence::Always);
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(limit));
+        let fetcher = whole_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
+        let plan = exec_with(fetcher, &segments, 2, PhaseAccounting::new());
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let mut rows = next_rows(&mut stream, "the first batch").await;
+        let held_at_first_batch = held_on(&gate, 2);
+        let releaser = release_all(gate);
+        let rest = tokio::time::timeout(Duration::from_secs(10), drain(&mut stream))
+            .await
+            .expect("the scan ends")
+            .expect("the scan completes");
+        releaser.abort();
+        rows.extend(rest);
+        drop(stream);
+        HeadroomRun {
+            held_at_first_batch,
+            rows,
+            prefetches: metric_total(&plan, "whole_object_prefetches"),
+            skips: metric_total(&plan, "whole_object_prefetch_headroom_skips"),
+            reopens: metric_total(&plan, "prefetch_memory_reopens"),
+            reserved_after_drop: budget.reserved(),
+        }
+    }
+
+    /// Issue #5191. With `R` the bytes the pipeline-off walk holds at its
+    /// first batch and `s` segment 2's size (segments 2 and 4 are the same
+    /// size), the next whole-object open is prefetched when the budget's
+    /// unreserved bytes are at least `s` times the partition count plus one,
+    /// `3s`, and not one byte below: at a limit of `R + 3s - 1` segment 2's
+    /// GET is not issued at the first batch and both whole-object successors
+    /// are counted as headroom skips; at `R + 3s` it is issued. Segment 4 is
+    /// skipped in both runs: at segment 2's turn the partition holds `s`,
+    /// more than `R`. Both runs return the sequential walk's rows, with no
+    /// refused open, and release every reservation.
+    ///
+    /// Fails against no headroom rule (segment 2 is held at `R + 3s - 1`),
+    /// against a headroom of `s` times the partition count, or any other
+    /// factor (the boundary moves), and against a strict comparison (no
+    /// prefetch at `R + 3s`).
+    #[tokio::test]
+    async fn the_whole_object_headroom_boundary_is_exact() {
+        let (_, segments) = fixture(None).await;
+        let s = segments[2].object_size;
+        assert_eq!(segments[4].object_size, s, "segments 2 and 4 match");
+        let r = reserved_at_first_batch().await;
+        assert_eq!(
+            r, segments[0].object_size,
+            "the pipeline-off walk holds segment 0's object at its first batch"
+        );
+        assert!(r < s, "segment 0's timestamps are shorter: {r} < {s}");
+        let below = headroom_run(r + 3 * s - 1).await;
+        assert!(!below.held_at_first_batch, "one byte short: no prefetch");
+        assert_eq!(
+            (below.prefetches, below.skips),
+            (0, 2),
+            "segments 2 and 4 are each skipped once, at the open before them"
+        );
+        let at = headroom_run(r + 3 * s).await;
+        assert!(at.held_at_first_batch, "at the boundary: prefetched");
+        // At segment 2's turn the partition holds `s`, not `R`, and `R < s`,
+        // so segment 4 is short of its headroom by `s - R`.
+        assert_eq!(
+            (at.prefetches, at.skips),
+            (1, 1),
+            "segment 2 prefetched, segment 4 skipped"
+        );
+        for run in [&below, &at] {
+            assert_eq!(run.rows, rows_of(&[0, 2, 4]));
+            assert_eq!(run.reopens, 0);
+            assert_eq!(run.reserved_after_drop, 0);
+        }
+    }
+
+    /// Partition 0 of a two-partition whole-object exec, executed alone,
+    /// under a fetch budget of `limit`: its rows, `prefetch_memory_reopens`,
+    /// `prefetch_revocations`, and the scan phase's GETs, or the error the
+    /// stream ended with. Every reservation is checked released first.
+    async fn budgeted_whole(
+        limit: u64,
+        pipelined: bool,
+    ) -> Result<(Vec<i64>, usize, usize, u64), DataFusionError> {
+        use ravel_types::accounting::AccountedOp;
+
+        let (store, segments) = fixture(None).await;
+        let accounting = PhaseAccounting::new();
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(limit));
+        let fetcher = whole_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
+        let exec = Arc::new(exec_with(fetcher, &segments, 2, accounting.clone()));
+        let plan: Arc<dyn ExecutionPlan> = if pipelined {
+            exec
+        } else {
+            exec.with_fetch(Some(usize::MAX)).expect("fetch pushdown")
+        };
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let drained = tokio::time::timeout(Duration::from_secs(10), drain(&mut stream))
+            .await
+            .expect("the scan ends");
+        drop(stream);
+        assert_eq!(budget.reserved(), 0, "every reservation is released");
+        let rows = drained?;
+        Ok((
+            rows,
+            metric_total(plan.as_ref(), "prefetch_memory_reopens"),
+            metric_total(plan.as_ref(), "prefetch_revocations"),
+            accounting.scan().snapshot().s3_requests(AccountedOp::Get),
+        ))
+    }
+
+    /// Issue #5191. At the smallest budget the sequential whole-object walk
+    /// completes in, the pipelined walk never issues a whole-object prefetch
+    /// the headroom rule would let the budget refuse: same rows, no refused
+    /// open, no revocation, exactly one GET per object. One byte below, both
+    /// walks fail with the typed refusal.
+    ///
+    /// Fails against no headroom rule: the prefetch is refused, consumed at
+    /// its turn, and retried (`prefetch_memory_reopens` reads 1).
+    #[tokio::test]
+    async fn a_tight_budget_runs_the_sequential_walk() {
+        assert!(
+            budgeted_whole(CEILING, false).await.is_ok(),
+            "the ceiling fits"
+        );
+        let (mut lo, mut hi) = (0u64, CEILING);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if budgeted_whole(mid, false).await.is_ok() {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let fits = hi;
+        let sequential = budgeted_whole(fits, false).await.expect("sequential fits");
+        let pipelined = budgeted_whole(fits, true).await.expect("pipelined fits");
+        assert_eq!(sequential.0, rows_of(&[0, 2, 4]));
+        assert_eq!(pipelined.0, sequential.0);
+        assert_eq!(
+            (pipelined.1, pipelined.2, pipelined.3),
+            (0, 0, 3),
+            "no refused open, no revocation, one GET per object"
+        );
+        for pipelined in [false, true] {
+            let err = budgeted_whole(fits - 1, pipelined)
+                .await
+                .expect_err("one byte short refuses the sequential open");
+            assert!(
+                is_fetch_memory_refusal(&err),
+                "the typed refusal surfaces (pipelined {pipelined}): {err}"
+            );
+        }
+    }
+
+    /// Issue #5191. Partition 0 holds segment 0's open and segment 2's
+    /// resolved whole-object prefetch when an outside reservation leaves one
+    /// byte too few for partition 1's first open. That open is refused, the
+    /// statement's pool is revoked, which drops segment 2's prefetch, and the
+    /// retry fits. Segment 2 is opened again, whole, at partition 0's turn.
+    /// Rows per partition are the sequential walk's; the one re-fetch is the
+    /// seventh GET; no prefetch is issued once the pipeline is off.
+    ///
+    /// Fails against a revocation that skips whole-object prefetches (the
+    /// retry is refused again and the stream fails), and against reopening
+    /// a handed-back segment on the wrong route (`logs_ranged_opens` moves).
+    #[tokio::test]
+    async fn a_revoked_whole_object_prefetch_reopens_whole_at_its_turn() {
+        use ravel_types::accounting::AccountedOp;
+
+        let (store, segments) = fixture(None).await;
+        let accounting = PhaseAccounting::new();
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(CEILING));
+        let fetcher = whole_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
+        let exec = exec_with(fetcher, &segments, 2, accounting.clone());
+        exec.prefetch_pool.set_admission_wait(SERIAL_DRIVER_WAIT);
+        let mut s0 = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute 0");
+        let mut s1 = exec
+            .execute(1, Arc::new(TaskContext::default()))
+            .expect("execute 1");
+        let mut rows = [Vec::new(), Vec::new()];
+        rows[0].extend(next_rows(&mut s0, "partition 0's first batch").await);
+        wait_open_prefetch(&exec, 0).await;
+
+        let (s1_size, s2_size) = (segments[1].object_size, segments[2].object_size);
+        let outside = budget
+            .reserve(budget.unreserved() - (s1_size - 1))
+            .expect("outside reservation");
+        assert_eq!(budget.unreserved(), s1_size - 1, "segment 1 does not fit");
+        assert!(
+            budget.unreserved() + s2_size >= s1_size,
+            "segment 1 fits once segment 2's prefetch is dropped"
+        );
+        rows[1].extend(next_rows(&mut s1, "partition 1's first batch").await);
+        assert_eq!(partition_metric(&exec, "prefetch_memory_reopens", 1), 1);
+        assert_eq!(partition_metric(&exec, "prefetch_revocations", 1), 1);
+        assert!(!holds_open_prefetch(&exec, 0), "segment 2's prefetch is dropped");
+        drop(outside);
+
+        rows[0].extend(drain(&mut s0).await.expect("partition 0 completes"));
+        rows[1].extend(drain(&mut s1).await.expect("partition 1 completes"));
+        assert_eq!(rows, [rows_of(&[0, 2, 4]), rows_of(&[1, 3, 5])]);
+        assert_eq!(metric_total(&exec, "prefetch_revocations"), 1);
+        assert_eq!(metric_total(&exec, "prefetch_memory_reopens"), 1);
+        assert_eq!(
+            metric_total(&exec, "whole_object_prefetches"),
+            1,
+            "the pipeline is off after the revocation"
+        );
+        let scan = accounting.scan().snapshot();
+        assert_eq!((scan.logs_whole_object_opens, scan.logs_ranged_opens), (6, 0));
+        assert_eq!(
+            scan.s3_requests(AccountedOp::Get),
+            7,
+            "six objects and the one re-fetch of segment 2"
+        );
+        drop(s0);
+        drop(s1);
+        assert_eq!(budget.reserved(), 0);
+    }
+
+    /// Issue #5191. Dropping a stream whose slot holds a resolved
+    /// whole-object prefetch releases both objects' reservations, the plan
+    /// still alive.
+    ///
+    /// Fails against a stream `Drop` that leaves its slot's prefetches in the
+    /// pool (segment 2's bytes stay reserved).
+    #[tokio::test]
+    async fn a_dropped_stream_releases_a_whole_object_prefetch() {
+        let (store, segments) = fixture(None).await;
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(CEILING));
+        let fetcher = whole_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
+        let exec = exec_with(fetcher, &segments, 2, PhaseAccounting::new());
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        next_rows(&mut stream, "the first batch").await;
+        wait_open_prefetch(&exec, 0).await;
+        assert_eq!(
+            budget.reserved(),
+            segments[0].object_size + segments[2].object_size,
+            "segment 0's open and segment 2's prefetch"
+        );
+        drop(stream);
+        assert_eq!(budget.reserved(), 0);
+        assert_eq!(metric_total(&exec, "whole_object_prefetches"), 1);
+    }
+
+    /// Issue #5191. Partition 0 owns a small segment 0, read whole, then
+    /// larger segments 2 and 4, which a `ts`-only projection reads ranged
+    /// above a threshold between the two sizes. Segment 2's ranged open is
+    /// issued behind segment 0's whole-object open: its first GET is held
+    /// while segment 0 still has batches to emit. Rows and scan-phase
+    /// accounting equal the sequential walk's, with the route split one
+    /// whole-object open and two ranged.
+    ///
+    /// Fails against prefetching only behind a ranged current open
+    /// (segment 2 is not held at the first batch).
+    #[tokio::test]
+    async fn a_ranged_open_is_prefetched_behind_a_whole_object_open() {
+        const LARGE: usize = 8 * 1024;
+        let fillers = [0, 0, LARGE, 0, LARGE, 0];
+        let (store, segments) = fixture_sized(&fillers, None, FaultPlan::empty()).await;
+        let threshold = segments[0].object_size;
+        assert!(segments[2].object_size > 4 * threshold);
+        let fetcher = || {
+            let backend = Arc::clone(&store) as Arc<dyn ObjectStoreBackend>;
+            LogSegmentFetcher::new(Arc::clone(&backend))
+                .with_block_range(BlockRangeFetcher::new(backend).with_suffix_len(256))
+                .with_block_range_threshold(threshold)
+                .with_max_concurrent_gets(4)
+        };
+        let gate = store.hold(Op::Get, Some(key(2)), Occurrence::Always);
+        let accounting = PhaseAccounting::new();
+        let plan = exec_with(fetcher(), &segments, 2, accounting.clone());
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let mut rows = next_rows(&mut stream, "segment 0's first batch").await;
+        assert_eq!(rows, vec![0]);
+        assert!(
+            held_on(&gate, 2),
+            "segment 2's first ranged GET is issued while segment 0 has batches to emit"
+        );
+        let releaser = release_all(gate.clone());
+        rows.extend(drain(&mut stream).await.expect("the scan completes"));
+        releaser.abort();
+
+        let sequential = PhaseAccounting::new();
+        let off = exec_with(fetcher(), &segments, 2, sequential.clone())
+            .with_fetch(Some(usize::MAX))
+            .expect("fetch pushdown");
+        let mut off_stream = off
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        let releaser = release_all(gate);
+        let off_rows = drain(&mut off_stream).await.expect("the sequential walk");
+        releaser.abort();
+
+        assert_eq!(off_rows, rows_of(&[0, 2, 4]));
+        assert_eq!(rows, off_rows);
+        assert_eq!(metric_total(&plan, "fast_path_whole_object_segments"), 1);
+        assert_eq!(metric_total(&plan, "fast_path_ranged_segments"), 2);
+        let piped = accounting.scan().snapshot();
+        assert_eq!((piped.logs_whole_object_opens, piped.logs_ranged_opens), (1, 2));
+        assert_eq!(piped, sequential.scan().snapshot());
+        assert_eq!(metric_total(&plan, "whole_object_prefetches"), 0);
     }
 }
 
