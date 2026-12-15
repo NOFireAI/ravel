@@ -69,6 +69,8 @@ use crate::span_fetcher::{SpanFetchError, SpanRow, SpanSegmentFetcher};
 use crate::timings::TestClock;
 use ravel_cpu_gate::MonotonicClock;
 
+mod extra_get_requests;
+
 const NS: i64 = 1_000_000;
 pub(super) const TENANT: TenantHash = TenantHash([7u8; 16]);
 /// The deadline a test fan-out carries: never reached on either clock, and a
