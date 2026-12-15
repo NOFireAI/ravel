@@ -579,6 +579,43 @@ segment at or below the block-range threshold is read whole by the whole-segment
 entry and by the striped path alike, on the same `(0, object_size)` cache key,
 so it joins the assignment rather than vetoing it (ADR-0102 amendment).
 
+One more test sends a statement that meets every condition above to the
+plan-then-stripe path (ADR-5173 decision 2). On the fast path a segment is
+opened with no plan, so a `ts` TopK's bound can skip it only on its catalog
+span; on the planned route the plan reads a planned segment's tail, and the
+bound is then tested against each run of its row groups before any GET for
+the run (the "Ordered block skip" section below).
+The scan records `fast_path_rejected_topk_threshold` and runs the planned
+route when all three of these hold:
+
+1. the scan has a confirmed `ts` TopK and a read cache;
+2. at least one relevant segment is one the plan phase plans
+   (`LogSegmentFetcher::plans_segment`: its object is above
+   `plan_whole_object_bound()`);
+3. the scan's overlap depth is greater than `target_partitions`. The
+   overlap depth is the largest number of relevant segments whose catalog
+   spans, both ends included, hold one `ts` value in common. A segment
+   outside the statement's `ts` window is not counted, and neither is one
+   whose span is inverted.
+
+The test runs after the four conditions above, so a statement one of them
+sends to the planned route reports that condition's counter and not this
+one. A TopK statement keeps the fast path, its visit order and its
+segment-span skip when its overlap depth is at most `target_partitions`,
+when no relevant segment is planned (under the `request-minimal` fetch
+policy none is), and without a read cache. A scan with a confirmed `ts`
+TopK and a read cache shows its depth as `overlap_depth=N`, after
+`topk_threshold=ts ASC` or `topk_threshold=ts DESC`, in a `ravel-cli sql
+explain` plan, on either route.
+
+A statement moved this way gets the planned route's serve-if-fits verdict
+(ADR-3326) in place of the fast path's. The fast path's verdict covers
+every relevant segment. The planned route's covers the segments the plan
+phase plans, and it is not to serve the decoded set when the scan holds a
+relevant segment the plan leaves unplanned, as for any planned scan with
+such a segment. For a statement moved this way the plan leaves every
+relevant segment at or under `plan_whole_object_bound()` unplanned.
+
 ### Which read shape each assigned segment takes
 
 The conjuncts above decide the ASSIGNMENT: no plan phase, one owner per
@@ -7945,7 +7982,9 @@ The scan keeps only the first such filter, so when another operator's
 filter reaches it ahead
 of the TopK's, nothing is confirmed and nothing is skipped. A confirmed scan
 shows `topk_threshold=ts ASC` or `topk_threshold=ts DESC` in a `ravel-cli
-sql explain` plan. The scan only reads `t` off the confirmed filter's
+sql explain` plan, followed with a read cache by `overlap_depth=N`, the
+figure the fast path's refusal reads (see "Predicate-free full-window logs
+scan: request count" above). The scan only reads `t` off the confirmed filter's
 current expression and uses it twice:
 
 - Without a read cache wired, segments are visited in ascending
@@ -8032,7 +8071,8 @@ reopens.
 counters. What a skipped segment still costs depends on the path. On the
 whole-segment fast path it is never fetched, and its blocks are not in
 `blocksTotal`. On the planned path (a block predicate, a `ts` bound that
-cuts a segment, a pending erasure, or fewer segments than partitions) the
+cuts a segment, a pending erasure, fewer segments than partitions, or the
+overlap-depth refusal of ADR-5173 decision 2) the
 plan phase runs before any threshold exists: it reads the footer and
 directories of every segment, and partition 0 records every planned
 segment's blocks in `blocksTotal`. A skipped segment there still costs its
