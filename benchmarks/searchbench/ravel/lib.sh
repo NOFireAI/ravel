@@ -97,7 +97,8 @@ sb_compact_counter() {
 sb_compact_until_sealed() {
   local state="$1" out t k v ns already
   local args=(maintain compact-tenant --tenant "$RAVEL_SB_TENANT" --signal logs
-    --shards "$RAVEL_SB_SHARDS" --max-flush-lifetime 0s --late-commit-fence off)
+    --shards "$RAVEL_SB_SHARDS" --max-flush-lifetime 0s --late-commit-fence off
+    --bucket-concurrency 3)
   if [ -n "${RAVEL_SB_SCRATCH_DIR:-}" ]; then
     mkdir -p "$RAVEL_SB_SCRATCH_DIR" || sb_die "cannot create RAVEL_SB_SCRATCH_DIR $RAVEL_SB_SCRATCH_DIR"
     args+=(--scratch-dir "$RAVEL_SB_SCRATCH_DIR")
