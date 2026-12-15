@@ -8010,7 +8010,8 @@ against the same statements with the skip off.
 with its byte range: `a_unit_the_bound_excludes_is_never_fetched` pins the
 exact GETs that follow a published bound, in both directions,
 `threshold_fetch_returns_the_oracle_rows` the answers and the block
-accounting at 1, 2 and 8 partitions, and
+accounting at 1, 2 and 8 partitions, with each statement's exact
+`blocks_skipped_before_fetch` and scan-phase GET count at one partition, and
 `the_stats_surface_reports_the_three_threshold_counters` the three
 figures on the stats a `SqlExecutor` returns. For the descending
 direction, `crates/ravel-sql/src/logs_scan/threshold.rs` pins a fixture
