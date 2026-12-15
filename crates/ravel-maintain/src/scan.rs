@@ -425,9 +425,16 @@ pub struct MaintainReport {
     /// has been plannable, in nanoseconds: the pass's clock, read once when
     /// its bucket loop ends, minus that bucket's
     /// [`crate::late_commit::plannable_from_ns`], floored at 0. `0` when the
-    /// backlog is empty. It is the figure
-    /// `ravel_maintain_compaction_backlog_oldest_age_seconds` renders.
+    /// backlog is empty.
     pub compaction_backlog_oldest_age_ns: i64,
+    /// The instant the oldest bucket under
+    /// [`Self::compaction_backlog_buckets`] became plannable
+    /// ([`crate::late_commit::plannable_from_ns`]), in unix nanoseconds:
+    /// the instant [`Self::compaction_backlog_oldest_age_ns`] is measured
+    /// from. `None` when the backlog is empty.
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds` renders the
+    /// scrape's clock minus this instant.
+    pub compaction_backlog_oldest_plannable_from_ns: Option<i64>,
 }
 
 /// The buckets one maintain pass evaluated and left waiting for compaction,
@@ -439,16 +446,14 @@ struct CompactionBacklog {
 }
 
 impl CompactionBacklog {
-    /// The backlog's bucket count and the age of its oldest bucket at
-    /// `end_ns`, `(0, 0)` when nothing waits.
-    fn close(self, end_ns: i64) -> (usize, i64) {
+    /// The backlog's bucket count, the age of its oldest bucket at `end_ns`
+    /// and the instant that bucket became plannable: `(0, 0, None)` when
+    /// nothing waits.
+    fn close(self, end_ns: i64) -> (usize, i64, Option<i64>) {
         let count = self.waiting.len();
-        let age_ns = self
-            .waiting
-            .into_iter()
-            .min()
-            .map_or(0, |at| end_ns.saturating_sub(at).max(0));
-        (count, age_ns)
+        let oldest = self.waiting.into_iter().min();
+        let age_ns = oldest.map_or(0, |at| end_ns.saturating_sub(at).max(0));
+        (count, age_ns, oldest)
     }
 }
 
@@ -2562,6 +2567,7 @@ pub async fn scan_and_maintain_with_memo(
     (
         report.compaction_backlog_buckets,
         report.compaction_backlog_oldest_age_ns,
+        report.compaction_backlog_oldest_plannable_from_ns,
     ) = backlog.close(clock.now_ns());
 
     // The orphan-marker rule (ADR-1133 decision 6) runs on a pass that gated a
