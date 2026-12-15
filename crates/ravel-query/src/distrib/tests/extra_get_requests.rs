@@ -3,13 +3,14 @@
 //! `QueryAccountingSnapshot`, and the coordinator's fold of that summary adds
 //! them to its own.
 //!
-//! Each test drives one real exchange on one signal. The worker is a
+//! Each test drives one real exchange on one path. The worker is a
 //! `SeriesFetchService` served over loopback gRPC that reads through a
 //! [`TallyingStore`] simulating `WORKER_K` HTTP requests per GET call. The
 //! coordinator first reads one segment itself through a second
-//! [`TallyingStore`] at `OWN_K` requests per call, then fans the other two
-//! segments out with `Distributed`. The same exchange at one request per call
-//! is the reference for every figure the extra requests must leave alone.
+//! [`TallyingStore`] at `OWN_K` requests per call, then sends the other two
+//! segments to the worker, through `Distributed` or `Federation`. The same
+//! exchange at one request per call is the reference for every figure the
+//! extra requests must leave alone.
 
 use super::*;
 use crate::tally_test_support::TallyingStore;
@@ -21,9 +22,33 @@ const WORKER_K: u64 = 5;
 
 #[derive(Debug, Clone, Copy)]
 enum Path {
+    /// `Distributed::fetch`, two metrics slices.
     Metrics,
+    /// `Distributed::fetch_logs`, two log slices.
     Logs,
+    /// `Distributed::fetch_spans`, two span slices.
     Spans,
+    /// `Federation::fetch`, one remote cluster answering one metrics request.
+    Federated,
+}
+
+/// A federation remote that answers with a real worker's slice over
+/// `segments`. `Federation` sends a resolve-scope request, which this crate's
+/// worker serves only with a catalog behind it, so the remote swaps in a
+/// request that pins the segments. The response still crosses the wire and
+/// the production decoder.
+struct PinnedRemote {
+    worker: LoopbackSliceFetcher,
+    segments: Vec<SegmentRef>,
+}
+
+#[async_trait::async_trait]
+impl SliceFetcher for PinnedRemote {
+    async fn fetch(&self, _request: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
+        self.worker
+            .fetch(signal_request(&self.segments, Signal::Metrics))
+            .await
+    }
 }
 
 /// What one exchange cost.
@@ -57,14 +82,14 @@ async fn spawn_worker_over(
 }
 
 /// Three segments of `path`'s signal in shards 0, 1 and 2: the first for the
-/// coordinator's own read, the other two for two worker slices.
+/// coordinator's own read, the other two for the worker.
 async fn write_corpus(store: &MemoryStore, path: Path) -> Vec<SegmentRef> {
     let mut segments = Vec::new();
     for shard in 0..3u32 {
         let key = u64::from(shard) + 1;
         let ts = i64::from(shard) * 10 + 1;
         segments.push(match path {
-            Path::Metrics => {
+            Path::Metrics | Path::Federated => {
                 let descs = [SeriesDesc {
                     metric: format!("extra_requests_{shard}"),
                     samples: vec![
@@ -132,7 +157,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
     let accounting = QueryAccounting::new();
     let own_segment = &segments[0];
     match path {
-        Path::Metrics => {
+        Path::Metrics | Path::Federated => {
             SegmentFetcher::new(own_backend)
                 .fetch_soa_and_histograms_accounted(TENANT, own_segment, &[], &accounting)
                 .await
@@ -175,12 +200,11 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
         2,
         "two shards, two worker slices"
     );
-    let (fetcher, server) = spawn_worker_over(worker_backend, remote).await;
-    let distributed = Distributed::new(Arc::new(fetcher), fan_out(4));
+    let (fetcher, server) = spawn_worker_over(worker_backend, remote.clone()).await;
     let config = EngineConfig::default();
     match path {
         Path::Metrics => {
-            distributed
+            Distributed::new(Arc::new(fetcher), fan_out(4))
                 .fetch(
                     TENANT,
                     Signal::Metrics,
@@ -197,7 +221,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
                 .expect("served by the worker, not a local fallback");
         }
         Path::Logs => {
-            let records = distributed
+            let records = Distributed::new(Arc::new(fetcher), fan_out(4))
                 .fetch_logs(
                     TENANT,
                     Signal::Logs,
@@ -214,7 +238,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
             assert_eq!(records.len(), 4, "two records from each worker slice");
         }
         Path::Spans => {
-            let spans = distributed
+            let spans = Distributed::new(Arc::new(fetcher), fan_out(4))
                 .fetch_spans(
                     TENANT,
                     Signal::Spans,
@@ -229,6 +253,35 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
                 .expect("distributed span fetch")
                 .expect("served by the worker, not a local fallback");
             assert_eq!(spans.len(), 4, "two spans from each worker slice");
+        }
+        Path::Federated => {
+            let federation = Federation::new(vec![RemoteCluster {
+                name: "eu-west".to_string(),
+                fetcher: Arc::new(PinnedRemote {
+                    worker: fetcher,
+                    segments: remote,
+                }),
+                tenant: None,
+                skip_unavailable: false,
+                soft_timeout: Duration::from_secs(5),
+            }]);
+            let outcome = federation
+                .fetch(
+                    TENANT,
+                    Signal::Metrics,
+                    Vec::new(),
+                    Vec::new(),
+                    i64::MIN,
+                    i64::MAX,
+                    Vec::new(),
+                    accounting.clone(),
+                    config,
+                    test_deadline(),
+                )
+                .await
+                .expect("federated fetch");
+            assert!(outcome.spend_folded, "the remote answered and was folded");
+            assert_eq!(outcome.series.len(), 1, "one healthy remote");
         }
     }
     server.abort();
@@ -246,7 +299,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
 struct Expected {
     /// GET calls the coordinator's own read makes.
     own_calls: u64,
-    /// GET calls the two worker slices make between them.
+    /// GET calls the worker makes for the two segments it serves.
     worker_calls: u64,
     /// `(OWN_K - 1) * own_calls`.
     own_extra: u64,
@@ -352,6 +405,25 @@ async fn a_log_fan_out_adds_its_workers_extra_get_requests() {
 async fn a_span_fan_out_adds_its_workers_extra_get_requests() {
     assert_the_workers_extra_requests_are_folded(
         Path::Spans,
+        Expected {
+            own_calls: 1,
+            worker_calls: 2,
+            own_extra: 2,
+            worker_extra: 8,
+        },
+    )
+    .await;
+}
+
+/// The federation path: `Federation::fetch` folds a remote cluster's summary
+/// through `fold_remote`.
+///
+/// FLIP: zero the counter in `fold_remote` before `merge_snapshot` and the
+/// folded figure is the coordinator's own 2.
+#[tokio::test]
+async fn a_federated_fetch_adds_the_remote_clusters_extra_get_requests() {
+    assert_the_workers_extra_requests_are_folded(
+        Path::Federated,
         Expected {
             own_calls: 1,
             worker_calls: 2,
