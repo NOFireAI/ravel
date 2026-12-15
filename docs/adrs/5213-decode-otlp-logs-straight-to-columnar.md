@@ -203,7 +203,8 @@ flowchart TB
 
    **Stream-attribute conflicts.** `check_stream_attrs`
    (log_shard.rs:563-577) compares only the incoming records, so it cannot
-   see a conflict against the side already buffered. The conversion adds a
+   see a conflict against the side already buffered. (See the row-side
+   check clarification below.) The conversion adds a
    check of the incoming side's stream blobs against the buffered side's,
    for the same stream ids, before the merge. A conflict refuses that write
    with `StreamIdCollision`.
@@ -377,3 +378,21 @@ High-risk tasks ride alone in their wave. T5's test is the reachability
 test: it drives the HTTP router with identity, gzip and bailing requests,
 buffered and strict, flag off and on, and compares status, body, object
 keys, object bytes and budget counters.
+
+## Amendment (2026-12-15): the row-side check clarification (#5219)
+
+<!-- amendment-applies: sections="Decision" pointer="row-side check clarification" -->
+
+Decision 6 says what the conversion adds, but not that it keeps today's
+row-side check. On main, `check_stream_attrs` runs only when a row buffer
+is flushed (log_shard.rs:473). The conversions `merge_hand_back` uses do
+not call it, and `try_from_rows` keeps the first blob per stream id. So a
+conversion that skipped it would merge a conflict within the rows without
+an error.
+
+The conversion therefore runs `check_stream_attrs` over the row side
+before converting it, as the row flush does today. It then runs the
+cross-side check decision 6 names. Either conflict refuses the write with
+`StreamIdCollision`, and a buffered write's refused lines are counted and
+logged. ADR-0109's direct OTLP log decode amendment says the same. T3
+(#5221) implements both checks.
