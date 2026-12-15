@@ -1025,9 +1025,280 @@ else
   fail "box delete" "$(grep -nE 'aws s3 (rm|rb)|s3api delete' "$KIT_SRC/box/run.sh")"
 fi
 
+# --- lanes.sh and lanes-judge --------------------------------------------------
+
+# The stand-in adapter: each verb appends its name (and a start's extra flags)
+# to $LANES_CALLS. start writes settings-N.txt with the two resolved lines (a
+# start with LANES_BAD_G set reports that value for the GET permits), and query
+# appends a canned stats.jsonl line chosen by cell and tag: line k of
+# $LANES_CANNED/G-P-TAG (else $LANES_CANNED/default) for the k-th query of that
+# key, as "elapsed wire hits [ok]".
+LA="$TMP/lanes-adapter"
+mkdir -p "$LA"
+printf -- '-- Q74 task=recent\n/* Q74 */ SELECT 74;\n-- Q01 task=count\n/* Q01 */ SELECT 1;\n-- Q05 task=count\n/* Q05 */ SELECT 5;\n' >"$LA/queries.sql"
+cat >"$LA/stop" <<'STUB'
+#!/usr/bin/env bash
+echo stop >>"$LANES_CALLS"
+rm -f "$RAVEL_SB_STATE_DIR/server.pid"
+STUB
+cat >"$LA/start" <<'STUB'
+#!/usr/bin/env bash
+echo "start ${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" >>"$LANES_CALLS"
+state="$RAVEL_SB_STATE_DIR"
+n=$(($(cat "$state/server.count" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$state/server.count"
+g="$(echo "$RAVEL_SB_SERVER_EXTRA_FLAGS" | sed -n 's/.*--store-get-concurrency \([0-9]*\).*/\1/p')"
+p="$(echo "$RAVEL_SB_SERVER_EXTRA_FLAGS" | sed -n 's/.*--sql-partition-count \([0-9]*\).*/\1/p')"
+echo "$g-$p" >"$state/cell"
+{
+  printf 'INFO performance default resolved setting="store_get_concurrency" value=%s source=flag\n' "${LANES_BAD_G:-$g}"
+  printf 'INFO performance default resolved setting="sql_partition_count" value=%s source=flag\n' "$p"
+} >"$state/settings-$n.txt"
+echo "$PPID" >"$state/server.pid"
+echo "ts start n=$n pid=$PPID bin=/x sha256=abc123 flags=f extra=e" >>"$state/stamps.log"
+STUB
+cat >"$LA/query" <<'STUB'
+#!/usr/bin/env bash
+echo query >>"$LANES_CALLS"
+state="$RAVEL_SB_STATE_DIR"
+stmt="$(cat)"
+tag="$(echo "$stmt" | sed -n 's|^/\* \(Q[0-9]*\) \*/.*|\1|p')"
+key="$(cat "$state/cell")-$tag"
+k=$(($(cat "$state/canned.$key" 2>/dev/null || echo 0) + 1))
+echo "$k" >"$state/canned.$key"
+f="$LANES_CANNED/$key"
+[ -f "$f" ] || f="$LANES_CANNED/default"
+line="$(sed -n "${k}p" "$f")"
+[ -n "$line" ] || line="$(tail -n 1 "$f")"
+set -- $line
+ok="${4:-true}"
+printf '{"tag":"%s","ok":%s,"hits":%s,"elapsed":%s,"s3GetWireBytes":%s,"s3GetRequests":7}\n' \
+  "$tag" "$ok" "$3" "$1" "$2" >>"$state/stats.jsonl"
+[ "$ok" = true ]
+STUB
+chmod +x "$LA/stop" "$LA/start" "$LA/query"
+
+# A prereg over two cells, two statements and two tries for the lanes.sh cases.
+LANES_PREREG_2="$TMP/lanes-prereg-2.toml"
+cat >"$LANES_PREREG_2" <<'EOF'
+cells = ["32/32", "64/64"]
+statements = ["Q74", "Q01"]
+tries = 2
+baseline_cell = "32/32"
+both_cell = "64/64"
+permits_cell = "64/32"
+partitions_cell = "32/64"
+topk_tag = "Q74"
+count_tag = "Q01"
+rise_ratio = 1.15
+flat_low = 0.93
+flat_high = 1.07
+bytes_tolerance = 0.05
+wall_tolerance = 0.20
+rate_tolerance = 0.20
+max_rss_fraction = 0.50
+[statements.Q74]
+wire_bytes = 1.0e9
+cold_s = 10
+[statements.Q01]
+wire_bytes = 1.0e9
+cold_s = 10
+EOF
+
+# lanes_reset: a fresh state directory, call log and canned answers.
+lanes_reset() {
+  LS="$TMP/lanes-session"
+  rm -rf "$LS"
+  mkdir -p "$LS/state" "$LS/canned"
+  printf '{"start":"a","end":"b"}\n' >"$LS/state/window.json"
+  : >"$LS/calls.log"
+  echo "10 1000000000 5" >"$LS/canned/default"
+}
+# run_lanes ARGS...: lanes.sh from $KIT_SRC against the stand-in; code in lrc.
+run_lanes() {
+  lrc=0
+  RAVEL_SB_STATE_DIR="$LS/state" LANES_CALLS="$LS/calls.log" LANES_CANNED="$LS/canned" \
+    LANES_PREREG="${LANES_PREREG_USE:-$LANES_PREREG_2}" "$KIT_SRC/lanes.sh" --adapter "$LA" --iface lo "$@" \
+    >"$LS/stdout" 2>"$LS/stderr" || lrc=$?
+}
+
+# Catches: a runner that restarts once per cell and not once per try (later
+# tries run warm); a rotation that is not left by r-1; start flags that drop
+# the base flags or a knob; a judge that classes by the ratio of mean walls
+# and not the ratio of median rates (the second cell moves twice the bytes in
+# the same wall, so walls are flat and rates double); a lost VERDICT line.
+lanes_reset
+echo "10 2000000000 5" >"$LS/canned/64-64-Q74"
+echo "10 2000000000 5" >"$LS/canned/64-64-Q01"
+run_lanes --out "$LS/out" --cells "32/32 64/64" --statements "Q74 Q01" --tries 2 --base-extra-flags "--base 1"
+f32="--base 1 --store-get-concurrency 32 --sql-partition-count 32"
+f64="--base 1 --store-get-concurrency 64 --sql-partition-count 64"
+exp=""
+for fl in "$f32" "$f32" "$f64" "$f64" "$f64" "$f64" "$f32" "$f32"; do
+  exp="${exp}stop
+start $fl
+query
+"
+done
+exp="${exp}stop
+"
+if [ "$lrc" = 0 ] && [ "$(cat "$LS/calls.log")" = "${exp%$'\n'}" ] \
+  && [ "$(wc -l <"$LS/out/tries.jsonl")" = 8 ] && grep -qx 'VERDICT LANES BOTH' "$LS/stdout" \
+  && [ "$(jq -sr 'map(.cell + "/" + .tag + "/" + (.try | tostring)) | join(" ")' "$LS/out/tries.jsonl")" = \
+    "32/32/Q74/1 32/32/Q01/1 64/64/Q74/1 64/64/Q01/1 64/64/Q74/2 64/64/Q01/2 32/32/Q74/2 32/32/Q01/2" ] \
+  && [ "$(jq -sr 'map(.order) | join(",")' "$LS/out/tries.jsonl")" = "1,2,3,4,5,6,7,8" ] \
+  && [ -s "$LS/out/environment.json" ] && [ -s "$LS/out/stamps.log" ]; then
+  pass "lanes: one restart before every try and a verdict from the medians"
+else
+  fail "lanes: one restart before every try and a verdict from the medians" \
+    "exit $lrc; calls: $(tr '\n' '|' <"$LS/calls.log"); $(cat "$LS/stdout" "$LS/stderr")"
+fi
+
+# Catches: a settings file that is not compared with the cell, so a server
+# that resolved another value runs the statement anyway.
+lanes_reset
+LANES_BAD_G=1 run_lanes --out "$LS/out" --cells "32/32" --statements "Q74" --tries 1
+if [ "$lrc" = 69 ] && grep -q 'store_get_concurrency' "$LS/stderr" && ! grep -q '^query' "$LS/calls.log"; then
+  pass "lanes: a settings file showing another value exits 69 and sends no query"
+else
+  fail "lanes settings mismatch" "exit $lrc; $(cat "$LS/stderr"); calls: $(tr '\n' '|' <"$LS/calls.log")"
+fi
+
+# Catches: reading the first stats.jsonl line, or the last one without
+# checking that the call appended exactly one.
+lanes_reset
+printf '{"tag":"Q74","ok":true,"hits":999,"elapsed":1,"s3GetWireBytes":1,"s3GetRequests":1}\n' >"$LS/state/stats.jsonl"
+run_lanes --out "$LS/out" --cells "32/32" --statements "Q74" --tries 1
+if [ "$lrc" = 1 ] && [ "$(jq -r .hits "$LS/out/tries.jsonl")" = 5 ] && [ "$(jq -r .s3GetWireBytes "$LS/out/tries.jsonl")" = 1000000000 ]; then
+  pass "lanes: the recorded stats line is the one the call appended"
+else
+  fail "lanes stats line" "exit $lrc; $(cat "$LS/out/tries.jsonl" 2>&1)"
+fi
+
+# Catches: a failed query that stops the run, or one recorded as ok.
+lanes_reset
+echo "10 1000000000 5 false" >"$LS/canned/32-32-Q74"
+run_lanes --out "$LS/out" --cells "32/32" --statements "Q74 Q01" --tries 1
+if [ "$lrc" = 1 ] && [ "$(wc -l <"$LS/out/tries.jsonl")" = 2 ] && [ "$(jq -sr '.[0].ok' "$LS/out/tries.jsonl")" = false ] \
+  && grep -q '^FAIL ok ' "$LS/stdout"; then
+  pass "lanes: a failed query is recorded ok false, the run continues and the judge fails it"
+else
+  fail "lanes failed query" "exit $lrc; $(cat "$LS/stdout" "$LS/stderr")"
+fi
+
+# Catches: a refusal that starts a server first, accepts a dirty --out, an
+# unknown tag, a state directory with no window, or a malformed cell.
+lanes_refused() { # NAME ARGS...
+  local name="$1"
+  shift
+  run_lanes "$@"
+  if [ "$lrc" = 64 ] && [ ! -s "$LS/calls.log" ]; then
+    pass "lanes: refuses $name with exit 64 and starts nothing"
+  else
+    fail "lanes refuses $name" "exit $lrc; calls: $(tr '\n' '|' <"$LS/calls.log"); $(cat "$LS/stderr")"
+  fi
+}
+lanes_reset
+mkdir -p "$LS/out" && echo x >"$LS/out/old"
+lanes_refused "a non-empty --out" --out "$LS/out"
+lanes_reset
+lanes_refused "an unknown tag" --out "$LS/out" --statements "Q74 Q99"
+lanes_reset
+rm "$LS/state/window.json"
+lanes_refused "a state directory with no window.json" --out "$LS/out"
+lanes_reset
+lanes_refused "a malformed cell" --out "$LS/out" --cells "32/32 64"
+lanes_reset
+lanes_refused "a zero in a cell" --out "$LS/out" --cells "32/0"
+
+# gen_tries OUT SPEC_JSON: a full tries.jsonl for the 4 cells and statements
+# Q74 and Q01 with 3 tries each (every try 10 s, 1e9 wire bytes, 5 hits, VmHWM
+# 1000 kB), and an environment.json with MemTotal 1e8 kB. SPEC_JSON: "set"
+# maps "cell|tag|try" to field overrides, "drop" and "dup" list those keys.
+gen_tries() {
+  mkdir -p "$1"
+  python3 -I -c '
+import json, sys
+out, spec = sys.argv[1], json.loads(sys.argv[2])
+rows, order = [], 0
+for c in ("32/32", "64/64", "64/32", "32/64"):
+    for tag in ("Q74", "Q01"):
+        for t in (1, 2, 3):
+            order += 1
+            key = "%s|%s|%d" % (c, tag, t)
+            g, p = c.split("/")
+            r = {"cell": c, "get_permits": int(g), "sql_partitions": int(p), "tag": tag, "try": t,
+                 "order": order, "ok": True, "hits": 5, "elapsed": 10.0, "s3GetWireBytes": 1000000000,
+                 "s3GetRequests": 7, "rx_bytes": 1000000000, "rx_peak_bytes_per_s": 200000000,
+                 "cpu_busy_fraction": 0.5, "bw_in_allowance_exceeded_delta": 0, "vm_hwm_kb": 1000,
+                 "settings_file": "settings-1.txt"}
+            r.update(spec.get("set", {}).get(key, {}))
+            if key in spec.get("drop", []):
+                continue
+            rows.append(r)
+            if key in spec.get("dup", []):
+                rows.append(r)
+open(out + "/tries.jsonl", "w").write("".join(json.dumps(r) + "\n" for r in rows))
+open(out + "/environment.json", "w").write(json.dumps({"mem_total_kb": 100000000}))
+' "$1" "$2"
+}
+LANES_PREREG_4="$TMP/lanes-prereg-4.toml"
+sed 's/^tries = 2/tries = 3/; s/^cells = .*/cells = ["32\/32", "64\/64", "64\/32", "32\/64"]/' "$LANES_PREREG_2" >"$LANES_PREREG_4"
+
+# judge_case NAME SPEC WANT_EXIT WANT_REGEX: lanes-judge on gen_tries output.
+judge_case() {
+  local name="$1" d="$TMP/judge-case" jrc=0
+  rm -rf "$d"
+  gen_tries "$d" "$2"
+  python3 -I "$KIT_SRC/lanes-judge" "$d" "$LANES_PREREG_4" >"$d/out.txt" 2>&1 || jrc=$?
+  if [ "$jrc" = "$3" ] && grep -Eq "$4" "$d/out.txt"; then
+    pass "lanes-judge: $name"
+  else
+    fail "lanes-judge $name" "exit $jrc (want $3); $(cat "$d/out.txt")"
+  fi
+}
+slow='"elapsed": 10.0'
+# rate x2 for every try of a cell and tag: wall 5 s with the same bytes.
+dbl() { # CELL TAG: the "set" entries doubling its rate
+  printf '"%s|%s|1": {"elapsed": 5.0}, "%s|%s|2": {"elapsed": 5.0}, "%s|%s|3": {"elapsed": 5.0}' "$1" "$2" "$1" "$2" "$1" "$2"
+}
+
+# Catches: a judge that does not fail a missing, repeated, failed or
+# disagreeing try.
+judge_case "a missing try is FAIL" '{"drop": ["64/64|Q01|2"]}' 1 '^FAIL try 64/64 Q01 try 2 present 0 times'
+judge_case "a duplicated try is FAIL" '{"dup": ["64/64|Q01|2"]}' 1 '^FAIL try 64/64 Q01 try 2 present 2 times'
+judge_case "hits differing between cells is FAIL" '{"set": {"64/32|Q74|1": {"hits": 6}}}' 1 '^FAIL hits Q74 differ'
+judge_case "a failed query is FAIL" '{"set": {"64/32|Q74|1": {"ok": false}}}' 1 '^FAIL ok 64/32 Q74 try 1'
+judge_case "an RSS above the fraction is FAIL" '{"set": {"64/32|Q74|1": {"vm_hwm_kb": 60000000}}}' 1 '^FAIL rss 64/32 Q74 try 1'
+judge_case "a baseline outside its wire band is FAIL" \
+  '{"set": {"32/32|Q74|1": {"s3GetWireBytes": 2000000000}, "32/32|Q74|2": {"s3GetWireBytes": 2000000000}, "32/32|Q74|3": {"s3GetWireBytes": 2000000000}}}' \
+  1 '^FAIL baseline-wire-bytes Q74'
+
+# Catches: a verdict rule that reads the wrong statement or the wrong class.
+judge_case "flat rates on both statements give NEITHER" '{}' 0 '^VERDICT NEITHER$'
+judge_case "flat top-k and doubled count give NETWORK_CAPS_TOPK" "{\"set\": {$(dbl 64/64 Q01)}}" 0 '^VERDICT NETWORK_CAPS_TOPK$'
+judge_case "doubled top-k at both cells gives LANES BOTH" "{\"set\": {$(dbl 64/64 Q74)}}" 0 '^VERDICT LANES BOTH$'
+judge_case "doubled top-k at both and permits cells gives LANES PERMITS" \
+  "{\"set\": {$(dbl 64/64 Q74), $(dbl 64/32 Q74)}}" 0 '^VERDICT LANES PERMITS$'
+judge_case "doubled top-k at both and partitions cells gives LANES PARTITIONS" \
+  "{\"set\": {$(dbl 64/64 Q74), $(dbl 32/64 Q74)}}" 0 '^VERDICT LANES PARTITIONS$'
+r110='"64/64|Q74|1": {"elapsed": 9.0909}, "64/64|Q74|2": {"elapsed": 9.0909}, "64/64|Q74|3": {"elapsed": 9.0909}'
+judge_case "a ratio of 1.10 gives INCONCLUSIVE" "{\"set\": {$r110}}" 0 '^VERDICT INCONCLUSIVE$'
+r120='"64/64|Q74|1": {"elapsed": 8.3333}, "64/64|Q74|2": {"elapsed": 8.3333}, "64/64|Q74|3": {"elapsed": 8.3333}, "32/32|Q74|3": {"elapsed": 5.0}'
+judge_case "a ratio of 1.20 under the highest baseline try gives INCONCLUSIVE" "{\"set\": {$r120}}" 0 '^VERDICT INCONCLUSIVE$'
+r120ok='"64/64|Q74|1": {"elapsed": 8.3333}, "64/64|Q74|2": {"elapsed": 8.3333}, "64/64|Q74|3": {"elapsed": 8.3333}'
+judge_case "a ratio of 1.20 over every baseline try gives LANES" "{\"set\": {$r120ok}}" 0 '^VERDICT LANES BOTH$'
+judge_case "bytes moved differently are reported and still classed by rate" \
+  '{"set": {"64/64|Q74|1": {"s3GetWireBytes": 2000000000}, "64/64|Q74|2": {"s3GetWireBytes": 2000000000}, "64/64|Q74|3": {"s3GetWireBytes": 2000000000}}}' \
+  0 '^REPORT bytes-moved 64/64 Q74'
+
+# Catches: a missing allowance counter printed or summed as 0, or failed.
+nul='"32/32|Q74|1": {"bw_in_allowance_exceeded_delta": null}, "32/32|Q74|2": {"bw_in_allowance_exceeded_delta": null}, "32/32|Q74|3": {"bw_in_allowance_exceeded_delta": null}'
+judge_case "a null allowance counter prints N/A and is not a FAIL" "{\"set\": {$nul}}" 0 '^REPORT allowance-delta 32/32 Q74 median bw_in_allowance_exceeded delta N/A$'
+
 # --- shell syntax ------------------------------------------------------------
 
-for f in launch.sh fetch.sh teardown.sh box/run.sh kit.test.sh; do
+for f in launch.sh fetch.sh teardown.sh box/run.sh lanes.sh kit.test.sh; do
   if bash -n "$KIT_SRC/$f"; then pass "bash -n $f"; else fail "bash -n $f" "syntax"; fi
 done
 
