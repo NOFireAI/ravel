@@ -21,6 +21,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
 import sbkit  # noqa: E402
 
+# Figures every try carries: a missing or null one is a FAIL. The peak receive
+# rate (needs a statement of at least half a second) and the allowance counter
+# (needs ethtool and the counter) may be null and print N/A.
+REQUIRED = ("elapsed", "hits", "s3GetWireBytes", "s3GetRequests", "rx_bytes",
+            "cpu_busy_fraction", "vm_hwm_kb")
+
 NEEDED = ("cells", "statements", "tries", "baseline_cell", "both_cell", "permits_cell",
           "partitions_cell", "topk_tag", "count_tag", "rise_ratio", "flat_low", "flat_high",
           "bytes_tolerance", "wall_tolerance", "rate_tolerance", "max_rss_fraction")
@@ -117,6 +123,15 @@ def main():
         if key not in wanted:
             emit("FAIL", "try %s %s try %s is not in the prereg" % key)
 
+    for name in ("baseline_cell", "both_cell", "permits_cell", "partitions_cell"):
+        if prereg[name] not in cells:
+            emit("FAIL", "prereg %s %s is not one of its cells %s" % (name, prereg[name], cells))
+    for fig in REQUIRED:
+        bad = [r for r in rows if not num(r.get(fig))]
+        if bad:
+            emit("FAIL", "figure %s is missing or null on %d of %d tries (first: %s %s try %s)"
+                 % (fig, len(bad), len(rows), bad[0].get("cell"), bad[0].get("tag"), bad[0].get("try")))
+
     # Tries the figures below can read: exactly-once keys with usable numbers.
     good = {}
     for key in wanted:
@@ -139,12 +154,10 @@ def main():
         for r in by_key[key]:
             hwm = r.get("vm_hwm_kb")
             label = "%s %s try %s" % key
-            if not num(hwm):
-                emit("FAIL", "rss %s: vm_hwm_kb is missing" % label)
-            elif hwm >= prereg["max_rss_fraction"] * mem:
+            if num(hwm) and hwm >= prereg["max_rss_fraction"] * mem:
                 emit("FAIL", "rss %s: vm_hwm_kb %s is not under %s of MemTotal %s kB"
                      % (label, hwm, prereg["max_rss_fraction"], mem))
-    if fails == rss_start:
+    if fails == rss_start and all(num(r.get("vm_hwm_kb")) for v in by_key.values() for r in v):
         emit("PASS", "rss vm_hwm_kb under %s of MemTotal %s kB on all %d tries"
              % (prereg["max_rss_fraction"], mem, sum(len(v) for v in by_key.values())))
 
@@ -177,6 +190,9 @@ def main():
         wire = median([r["s3GetWireBytes"] for r in b])
         wall = median([r["elapsed"] for r in b])
         rate = median(rates(b))
+        if wire <= 0 or wall <= 0:
+            emit("FAIL", "baseline %s median wire bytes %s and wall %s must both be positive" % (s, fmt(wire), fmt(wall)))
+            continue
         exp_rate = exp["wire_bytes"] / exp["cold_s"]
         for name, got, want, tol in (("wire-bytes", wire, exp["wire_bytes"], prereg["bytes_tolerance"]),
                                      ("wall-s", wall, exp["cold_s"], prereg["wall_tolerance"]),
@@ -192,9 +208,9 @@ def main():
             if c == base_cell:
                 continue
             t = cell_tries(c, s)
-            if not b or not t:
+            if not b or not t or median(rates(b)) <= 0:
                 classes[(c, s)] = "INCONCLUSIVE"
-                emit("REPORT", "class %s %s INCONCLUSIVE (no usable tries)" % (c, s))
+                emit("REPORT", "class %s %s INCONCLUSIVE (no usable tries or a zero baseline rate)" % (c, s))
                 continue
             cls, ratio = classify(prereg, rates(b), rates(t))
             classes[(c, s)] = cls

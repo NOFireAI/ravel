@@ -171,8 +171,15 @@ Operator steps, on the box:
    flags. `LANES_PREREG` names another prereg file.
 4. Attach `OUT` to the issue.
 
-Each try stops and starts the server with the cell's flags appended to
-`--base-extra-flags`, requires that the start's `settings-N.txt` resolved the
+Each try stops and starts the server with `--mode query` and the cell's flags
+appended to `--base-extra-flags` (which must not carry `--mode`). Query mode
+runs no maintenance loop; `--mode all`, the adapter's default, runs the loop
+that compacts, sweeps and applies retention (`Mode` and the `--mode maintain`
+and `--mode all` flag docs in `services/ravel-server/src/config.rs`). `lanes.sh`
+reads the `extra=` field of the start's line in `stamps.log` (`ravel/start`
+writes it) and exits 69, before any query of the try, when it does not show
+`--mode query`.
+It then requires that the start's `settings-N.txt` resolved the
 same two values, runs one statement and appends a line to `OUT/tries.jsonl`.
 The rounds rotate the cell order left by one per try round. `OUT` also holds
 `environment.json`, `stamps.log`, every `settings-N.txt`, `judge.txt` and, per
@@ -190,12 +197,24 @@ comes from `ethtool -S` and is null, printed N/A, where the counter or
 Exit codes of `lanes.sh`: 0 or 1 is `lanes-judge`'s code; 64 is a usage error
 or a refusal before anything started (`--out` exists and is not empty, a tag
 is not in `queries.sql`, `window.json` is missing, a cell is not two positive
-integers); 69 is a session that cannot be trusted (a start whose settings file
-does not show the cell's values, a call that did not add exactly one
-`stats.jsonl` line, a verb that failed). `lanes-judge` exits 0 with no FAIL
-line, 1 with any, 64 on usage and 69 when a file it needs is unreadable. A
-failed query is recorded `ok` false and the run continues, so the judge fails
-it.
+integers); 69 is a session that cannot be trusted (a start record without
+`--mode query`, a start whose settings file does not show the cell's values, a
+call that added more than one `stats.jsonl` line or no line while it
+succeeded, a verb that failed). A query that failed and appended no
+`stats.jsonl` line is recorded `ok` false with null figures and the run
+continues, so the judge fails it. `lanes-judge` exits 0 with no FAIL line, 1
+with any, 64 on usage and 69 when a file it needs is unreadable. It FAILs a
+figure every try carries (`elapsed`, `hits`, `s3GetWireBytes`, `s3GetRequests`,
+`rx_bytes`, `cpu_busy_fraction`, `vm_hwm_kb`) that is missing or null; only the
+peak receive rate and the allowance delta print N/A. It also FAILs a baseline
+cell with zero wire bytes or zero elapsed time, and a prereg whose
+`baseline_cell`, `both_cell`, `permits_cell` or `partitions_cell` is not one of
+its `cells`.
+
+`LANES_PROC_ROOT` (default `/proc`) is a test hook: the directory `lanes.sh`
+reads `net/dev`, `stat`, `meminfo` and `PID/status` from. `kit.test.sh` points
+it at a temporary directory. A missing `ethtool` gives a null allowance
+counter.
 
 The judge classes each statement in each other cell by the ratio of the
 cell's median rate (wire bytes over elapsed) to the baseline cell's: RISE at

@@ -8,8 +8,11 @@
 # Cells are "GETPERMITS/SQLPARTITIONS". Every try restarts the server with the
 # cell's flags, so every try is cold. Needs the adapter environment
 # (RAVEL_SB_*, at least RAVEL_SB_STATE_DIR) and a state directory that holds
-# the load's window.json. Exit 0 or 1: lanes-judge's code. 64: usage or a
+# the load's window.json. Every start passes --mode query, so the server serves
+# queries and runs no maintenance loop. Exit 0 or 1: lanes-judge's code. 64: usage or a
 # refusal before anything started. 69: the session cannot be trusted.
+# LANES_PROC_ROOT (default /proc) is a test hook: the directory read for
+# net/dev, stat and PID/status.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -32,10 +35,14 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+proc_root="${LANES_PROC_ROOT:-/proc}"
 cells="${cells//,/ }"
 statements="${statements//,/ }"
 
 [ -n "$adapter" ] || refuse "--adapter is required"
+case " $base_extra " in
+  *" --mode"*) refuse "--base-extra-flags must not carry --mode: lanes.sh sets --mode query" ;;
+esac
 [ -n "$out" ] || refuse "--out is required"
 for v in start stop query; do
   [ -x "$adapter/$v" ] || refuse "$adapter/$v is not an executable verb"
@@ -67,17 +74,20 @@ if [ -z "$iface" ]; then
   iface="$(ip route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')"
   [ -n "$iface" ] || refuse "no default-route interface; pass --iface"
 fi
-grep -q "^ *${iface}:" /proc/net/dev || refuse "interface $iface is not in /proc/net/dev"
+grep -q "^ *${iface}:" "$proc_root/net/dev" || refuse "interface $iface is not in $proc_root/net/dev"
 
 mkdir -p "$out" || refuse "cannot create $out"
 out="$(cd "$out" && pwd)"
 : >"$out/tries.jsonl"
 
-rx_bytes() { sed 's/:/ /' /proc/net/dev | awk -v i="$iface" '$1 == i { print $2; exit }'; }
-cpu_line() { awk '/^cpu / { print $2, $3, $4, $5, $6, $7, $8, $9; exit }' /proc/stat; }
+rx_bytes() { sed 's/:/ /' "$proc_root/net/dev" | awk -v i="$iface" '$1 == i { print $2; exit }'; }
+cpu_line() { awk '/^cpu / { print $2, $3, $4, $5, $6, $7, $8, $9; exit }' "$proc_root/stat"; }
 allowance() {
   local v
-  v="$(ethtool -S "$iface" 2>/dev/null | awk '/bw_in_allowance_exceeded:/ { print $2; exit }')" || v=""
+  v=""
+  if command -v ethtool >/dev/null 2>&1; then
+    v="$(ethtool -S "$iface" 2>/dev/null | awk '/bw_in_allowance_exceeded:/ { print $2; exit }')" || v=""
+  fi
   printf '%s' "$v"
 }
 now() { date +%s.%N; }
@@ -124,7 +134,7 @@ for ((r = 1; r <= tries; r++)); do
       rc=0
       "$adapter/stop" >/dev/null 2>"$out/stop-$order.err" || rc=$?
       [ "$rc" = 0 ] || abort "stop verb exited $rc before try $order; see $out/stop-$order.err"
-      flags="${base_extra:+$base_extra }--store-get-concurrency $g --sql-partition-count $p"
+      flags="${base_extra:+$base_extra }--mode query --store-get-concurrency $g --sql-partition-count $p"
       rc=0
       RAVEL_SB_SERVER_EXTRA_FLAGS="$flags" "$adapter/start" >/dev/null 2>"$out/start-$order.err" || rc=$?
       [ "$rc" = 0 ] || abort "start verb exited $rc for cell $cell; see $out/start-$order.err"
@@ -132,6 +142,12 @@ for ((r = 1; r <= tries; r++)); do
       n="$(cat "$state/server.count" 2>/dev/null)" || n=""
       [[ "$n" =~ ^[0-9]+$ ]] || abort "no server.count after start for cell $cell"
       settings="$state/settings-$n.txt"
+      stamp="$(grep " start n=$n " "$state/stamps.log" 2>/dev/null | tail -n 1)" || stamp=""
+      recorded="$(printf '%s' "${stamp#* extra=}" | sed 's/\\ / /g')"
+      case " $recorded " in
+        *" --mode query "*) ;;
+        *) "$adapter/stop" >/dev/null 2>&1; abort "the start record for n=$n in $state/stamps.log does not show --mode query (extra: '${recorded:-missing}'); the server would run its maintenance loop on the tenant" ;;
+      esac
       got_g="$(setting_value "$settings" store_get_concurrency)"
       [ "$got_g" = "$g" ] || { "$adapter/stop" >/dev/null 2>&1; abort "setting store_get_concurrency is '${got_g:-missing}' in $settings, cell $cell asked for $g"; }
       got_p="$(setting_value "$settings" sql_partition_count)"
@@ -156,8 +172,8 @@ for ((r = 1; r <= tries; r++)); do
       al1="$(allowance)"
       lines1="$(stats_lines)"
       hwm=""
-      if [ -n "$pid" ] && [ -r "/proc/$pid/status" ]; then
-        hwm="$(awk '/^VmHWM:/ { print $2; exit }' "/proc/$pid/status")"
+      if [ -n "$pid" ] && [ -r "$proc_root/$pid/status" ]; then
+        hwm="$(awk '/^VmHWM:/ { print $2; exit }' "$proc_root/$pid/status")"
       fi
 
       added=$((lines1 - lines0))
@@ -211,7 +227,7 @@ for f in "$state"/settings-*.txt; do
 done
 end_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 sha="$(grep ' start n=' "$state/stamps.log" 2>/dev/null | tail -n 1 | grep -oE 'sha256=[0-9a-f]+' | cut -d= -f2)" || sha=""
-memkb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+memkb="$(awk '/^MemTotal:/ { print $2; exit }' "$proc_root/meminfo")"
 jq -nc --arg nproc "$(nproc)" --arg mem "$memkb" --arg kernel "$(uname -r)" --arg iface "$iface" \
   --arg sha "$sha" --arg s "$start_utc" --arg e "$end_utc" \
   '{nproc: ($nproc | tonumber), mem_total_kb: ($mem | tonumber), kernel: $kernel, interface: $iface,

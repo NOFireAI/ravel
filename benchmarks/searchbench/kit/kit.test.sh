@@ -1032,7 +1032,11 @@ fi
 # start with LANES_BAD_G set reports that value for the GET permits), and query
 # appends a canned stats.jsonl line chosen by cell and tag: line k of
 # $LANES_CANNED/G-P-TAG (else $LANES_CANNED/default) for the k-th query of that
-# key, as "elapsed wire hits [ok]".
+# key, as "elapsed wire hits [ok]". The stand-in also provides the files lanes.sh
+# reads from LANES_PROC_ROOT (net/dev, stat, meminfo, PID/status), so no case
+# reads the host's /proc. A start records its extra flags in stamps.log the way
+# ravel/start does (extra=%q), except with LANES_NO_MODE_RECORD set; the query
+# verb appends LANES_QUERY_LINES stats lines (default 1).
 LA="$TMP/lanes-adapter"
 mkdir -p "$LA"
 printf -- '-- Q74 task=recent\n/* Q74 */ SELECT 74;\n-- Q01 task=count\n/* Q01 */ SELECT 1;\n-- Q05 task=count\n/* Q05 */ SELECT 5;\n' >"$LA/queries.sql"
@@ -1055,7 +1059,10 @@ echo "$g-$p" >"$state/cell"
   printf 'INFO performance default resolved setting="sql_partition_count" value=%s source=flag\n' "$p"
 } >"$state/settings-$n.txt"
 echo "$PPID" >"$state/server.pid"
-echo "ts start n=$n pid=$PPID bin=/x sha256=abc123 flags=f extra=e" >>"$state/stamps.log"
+mkdir -p "$LANES_PROC_ROOT/$PPID"
+printf 'Name:\tfake\nVmHWM:\t    1000 kB\n' >"$LANES_PROC_ROOT/$PPID/status"
+if [ -n "${LANES_NO_MODE_RECORD:-}" ]; then rec=e; else rec="$(printf '%q' "$RAVEL_SB_SERVER_EXTRA_FLAGS")"; fi
+echo "ts start n=$n pid=$PPID bin=/x sha256=abc123 flags=f extra=$rec" >>"$state/stamps.log"
 STUB
 cat >"$LA/query" <<'STUB'
 #!/usr/bin/env bash
@@ -1072,8 +1079,14 @@ line="$(sed -n "${k}p" "$f")"
 [ -n "$line" ] || line="$(tail -n 1 "$f")"
 set -- $line
 ok="${4:-true}"
-printf '{"tag":"%s","ok":%s,"hits":%s,"elapsed":%s,"s3GetWireBytes":%s,"s3GetRequests":7}\n' \
-  "$tag" "$ok" "$3" "$1" "$2" >>"$state/stats.jsonl"
+for _ in $(seq "${LANES_QUERY_LINES:-1}"); do
+  printf '{"tag":"%s","ok":%s,"hits":%s,"elapsed":%s,"s3GetWireBytes":%s,"s3GetRequests":7}\n' \
+    "$tag" "$ok" "$3" "$1" "$2" >>"$state/stats.jsonl"
+done
+q=$(($(cat "$LANES_PROC_ROOT/q" 2>/dev/null || echo 0) + 1))
+echo "$q" >"$LANES_PROC_ROOT/q"
+echo "cpu $((q * 100)) 0 0 $((q * 100)) 0 0 0 0" >"$LANES_PROC_ROOT/stat"
+echo "  lo: $((q * 1000)) 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0" >"$LANES_PROC_ROOT/net/dev"
 [ "$ok" = true ]
 STUB
 chmod +x "$LA/stop" "$LA/start" "$LA/query"
@@ -1104,6 +1117,8 @@ cold_s = 10
 wire_bytes = 1.0e9
 cold_s = 10
 EOF
+# The two-cell session has no single-knob cells: name the both cell for them.
+sed -i 's|^permits_cell = .*|permits_cell = "64/64"|; s|^partitions_cell = .*|partitions_cell = "64/64"|' "$LANES_PREREG_2"
 
 # lanes_reset: a fresh state directory, call log and canned answers.
 lanes_reset() {
@@ -1113,11 +1128,15 @@ lanes_reset() {
   printf '{"start":"a","end":"b"}\n' >"$LS/state/window.json"
   : >"$LS/calls.log"
   echo "10 1000000000 5" >"$LS/canned/default"
+  mkdir -p "$LS/proc/net"
+  printf 'Inter-|   Receive\n  lo: 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n' >"$LS/proc/net/dev"
+  echo "cpu 0 0 0 0 0 0 0 0" >"$LS/proc/stat"
+  echo "MemTotal:       100000000 kB" >"$LS/proc/meminfo"
 }
 # run_lanes ARGS...: lanes.sh from $KIT_SRC against the stand-in; code in lrc.
 run_lanes() {
   lrc=0
-  RAVEL_SB_STATE_DIR="$LS/state" LANES_CALLS="$LS/calls.log" LANES_CANNED="$LS/canned" \
+  RAVEL_SB_STATE_DIR="$LS/state" LANES_PROC_ROOT="$LS/proc" LANES_CALLS="$LS/calls.log" LANES_CANNED="$LS/canned" \
     LANES_PREREG="${LANES_PREREG_USE:-$LANES_PREREG_2}" "$KIT_SRC/lanes.sh" --adapter "$LA" --iface lo "$@" \
     >"$LS/stdout" 2>"$LS/stderr" || lrc=$?
 }
@@ -1131,8 +1150,8 @@ lanes_reset
 echo "10 2000000000 5" >"$LS/canned/64-64-Q74"
 echo "10 2000000000 5" >"$LS/canned/64-64-Q01"
 run_lanes --out "$LS/out" --cells "32/32 64/64" --statements "Q74 Q01" --tries 2 --base-extra-flags "--base 1"
-f32="--base 1 --store-get-concurrency 32 --sql-partition-count 32"
-f64="--base 1 --store-get-concurrency 64 --sql-partition-count 64"
+f32="--base 1 --mode query --store-get-concurrency 32 --sql-partition-count 32"
+f64="--base 1 --mode query --store-get-concurrency 64 --sql-partition-count 64"
 exp=""
 for fl in "$f32" "$f32" "$f64" "$f64" "$f64" "$f64" "$f32" "$f32"; do
   exp="${exp}stop
@@ -1152,6 +1171,26 @@ if [ "$lrc" = 0 ] && [ "$(cat "$LS/calls.log")" = "${exp%$'\n'}" ] \
 else
   fail "lanes: one restart before every try and a verdict from the medians" \
     "exit $lrc; calls: $(tr '\n' '|' <"$LS/calls.log"); $(cat "$LS/stdout" "$LS/stderr")"
+fi
+
+# Catches: a start whose record does not show --mode query (the default mode
+# runs the maintenance loop on the tenant). Dropping --mode query from the
+# flags in lanes.sh fails the acceptance case above (its call log) and this one.
+lanes_reset
+LANES_NO_MODE_RECORD=1 run_lanes --out "$LS/out" --cells "32/32" --statements "Q74" --tries 1
+if [ "$lrc" = 69 ] && grep -q -- '--mode query' "$LS/stderr" && ! grep -q '^query' "$LS/calls.log"; then
+  pass "lanes: a start record without --mode query exits 69 and sends no query"
+else
+  fail "lanes mode record" "exit $lrc; $(cat "$LS/stderr"); calls: $(tr '\n' '|' <"$LS/calls.log")"
+fi
+
+# Catches: a runner that accepts a call that appended two stats lines.
+lanes_reset
+LANES_QUERY_LINES=2 run_lanes --out "$LS/out" --cells "32/32" --statements "Q74" --tries 1
+if [ "$lrc" = 69 ] && grep -q 'grew by 2 lines' "$LS/stderr"; then
+  pass "lanes: a call that appended two stats lines exits 69"
+else
+  fail "lanes two stats lines" "exit $lrc; $(cat "$LS/stderr")"
 fi
 
 # Catches: a settings file that is not compared with the cell, so a server
@@ -1210,6 +1249,8 @@ lanes_reset
 lanes_refused "a malformed cell" --out "$LS/out" --cells "32/32 64"
 lanes_reset
 lanes_refused "a zero in a cell" --out "$LS/out" --cells "32/0"
+lanes_reset
+lanes_refused "a --mode in the base flags" --out "$LS/out" --base-extra-flags "--mode all"
 
 # gen_tries OUT SPEC_JSON: a full tries.jsonl for the 4 cells and statements
 # Q74 and Q01 with 3 tries each (every try 10 s, 1e9 wire bytes, 5 hits, VmHWM
@@ -1243,7 +1284,7 @@ open(out + "/environment.json", "w").write(json.dumps({"mem_total_kb": 100000000
 ' "$1" "$2"
 }
 LANES_PREREG_4="$TMP/lanes-prereg-4.toml"
-sed 's/^tries = 2/tries = 3/; s/^cells = .*/cells = ["32\/32", "64\/64", "64\/32", "32\/64"]/' "$LANES_PREREG_2" >"$LANES_PREREG_4"
+sed 's/^tries = 2/tries = 3/; s/^cells = .*/cells = ["32\/32", "64\/64", "64\/32", "32\/64"]/; s|^permits_cell = .*|permits_cell = "64/32"|; s|^partitions_cell = .*|partitions_cell = "32/64"|' "$LANES_PREREG_2" >"$LANES_PREREG_4"
 
 # judge_case NAME SPEC WANT_EXIT WANT_REGEX: lanes-judge on gen_tries output.
 judge_case() {
@@ -1295,6 +1336,53 @@ judge_case "bytes moved differently are reported and still classed by rate" \
 # Catches: a missing allowance counter printed or summed as 0, or failed.
 nul='"32/32|Q74|1": {"bw_in_allowance_exceeded_delta": null}, "32/32|Q74|2": {"bw_in_allowance_exceeded_delta": null}, "32/32|Q74|3": {"bw_in_allowance_exceeded_delta": null}'
 judge_case "a null allowance counter prints N/A and is not a FAIL" "{\"set\": {$nul}}" 0 '^REPORT allowance-delta 32/32 Q74 median bw_in_allowance_exceeded delta N/A$'
+
+# Catches: required figures missing from every try printed as N/A with a verdict.
+d="$TMP/judge-case"
+rm -rf "$d"
+gen_tries "$d" '{}'
+python3 -I -c '
+import json, sys
+p = sys.argv[1] + "/tries.jsonl"
+rows = [json.loads(l) for l in open(p)]
+for r in rows:
+    r.pop("s3GetRequests", None)
+    r.pop("cpu_busy_fraction", None)
+open(p, "w").write("".join(json.dumps(r) + "\n" for r in rows))
+' "$d"
+jrc=0
+python3 -I "$KIT_SRC/lanes-judge" "$d" "$LANES_PREREG_4" >"$d/out.txt" 2>&1 || jrc=$?
+if [ "$jrc" = 1 ] && [ "$(grep -c '^FAIL figure s3GetRequests ' "$d/out.txt")" = 1 ] \
+  && [ "$(grep -c '^FAIL figure cpu_busy_fraction ' "$d/out.txt")" = 1 ] \
+  && [ "$(grep -c '^FAIL' "$d/out.txt")" = 2 ] && grep -qx 'VERDICT INCONCLUSIVE' "$d/out.txt"; then
+  pass "lanes-judge: a figure missing from every try is one FAIL per figure"
+else
+  fail "lanes-judge missing figures" "exit $jrc; $(cat "$d/out.txt")"
+fi
+
+# Catches: a zero baseline cell raising a Python exception and printing no VERDICT.
+z='"32/32|Q74|1": {"s3GetWireBytes": 0}, "32/32|Q74|2": {"s3GetWireBytes": 0}, "32/32|Q74|3": {"s3GetWireBytes": 0}'
+judge_case "a zero-wire-byte baseline is FAIL" "{\"set\": {$z}}" 1 '^FAIL baseline Q74 median wire bytes 0 '
+judge_case "a zero-wire-byte baseline ends in VERDICT INCONCLUSIVE" "{\"set\": {$z}}" 1 '^VERDICT INCONCLUSIVE$'
+ze='"32/32|Q74|1": {"elapsed": 0}, "32/32|Q74|2": {"elapsed": 0}, "32/32|Q74|3": {"elapsed": 0}'
+judge_case "a zero-elapsed baseline is FAIL" "{\"set\": {$ze}}" 1 '^FAIL baseline Q74 has no usable try'
+judge_case "a zero-elapsed baseline ends in VERDICT INCONCLUSIVE" "{\"set\": {$ze}}" 1 '^VERDICT INCONCLUSIVE$'
+
+# Catches: a prereg naming a cell that is not one of its cells.
+for k in both_cell permits_cell partitions_cell; do
+  sed "s|^$k = .*|$k = \"99/99\"|" "$LANES_PREREG_4" >"$TMP/lanes-prereg-bad.toml"
+  d="$TMP/judge-case"
+  rm -rf "$d"
+  gen_tries "$d" '{}'
+  jrc=0
+  python3 -I "$KIT_SRC/lanes-judge" "$d" "$TMP/lanes-prereg-bad.toml" >"$d/out.txt" 2>&1 || jrc=$?
+  if [ "$jrc" = 1 ] && grep -q "^FAIL prereg $k 99/99 is not one of its cells" "$d/out.txt" \
+    && grep -qx 'VERDICT INCONCLUSIVE' "$d/out.txt"; then
+    pass "lanes-judge: $k outside the cells is FAIL"
+  else
+    fail "lanes-judge $k outside cells" "exit $jrc; $(cat "$d/out.txt")"
+  fi
+done
 
 # --- shell syntax ------------------------------------------------------------
 
