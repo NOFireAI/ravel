@@ -9,13 +9,18 @@
 //!   store that waits N ms on every GET of a commit, compaction or rewrite
 //!   record key, and tracks how many such GETs are in flight and the peak.
 //!   The before/after resolves are not delayed.
-//! - `--assert-bands`: exit non-zero unless each printed fold figure
+//! - `--assert-bands`: exit non-zero unless each fold figure
 //!   (`fold_wall_ms`, `commit_record_gets`, `peak_record_gets_in_flight`)
-//!   appears exactly once and sits in its band (`check_fold_bands`):
+//!   appears exactly once and sits in its band (`check_fold_bands`). The
+//!   check runs over the same list the program prints, so it covers the
+//!   printed figure set:
 //!   - `commit_record_gets` equals the commits written (one GET per record);
-//!   - with N > 0, `peak_record_gets_in_flight` equals the default
-//!     `fold_bucket_concurrency` (8), and `fold_wall_ms` is under half of
-//!     commits x N (a serial read takes commits x N).
+//!   - with N > 0, `peak_record_gets_in_flight` equals
+//!     `min(fold_bucket_concurrency, largest bucket's records)`; when reads
+//!     can overlap, `fold_wall_ms` is under the midpoint of the serial time
+//!     (sum over buckets of records x N) and the concurrent bound (sum over
+//!     buckets of ceil(records / min(bound, records)) x N).
+//! - Both flags are refused (exit 2) with any scenario but `resolve`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
@@ -352,15 +357,33 @@ const FIG_WALL: &str = "fold_wall_ms";
 const FIG_GETS: &str = "commit_record_gets";
 const FIG_PEAK: &str = "peak_record_gets_in_flight";
 
-/// Parses `name: value` lines into `(name, value)` pairs, in order. Lines
-/// that are not a `name: <u64>` pair are skipped.
-fn parse_figures(text: &str) -> Vec<(String, u64)> {
-    text.lines()
-        .filter_map(|line| {
-            let (name, value) = line.split_once(": ")?;
-            Some((name.trim().to_string(), value.trim().parse().ok()?))
-        })
-        .collect()
+/// Records per (shard, hour) bucket of a resolve run: `shards x hours`
+/// buckets of `commits_per_bucket` records each.
+fn bucket_layout(shards: u32, hours: u32, commits_per_bucket: u64) -> Vec<u64> {
+    vec![commits_per_bucket; shards as usize * hours as usize]
+}
+
+/// The peak the fold can reach: it holds at most `bound` record reads in
+/// flight per bucket and never more than the bucket has records, so the
+/// expected peak is `min(bound, largest bucket)`.
+fn expected_peak(layout: &[u64], bound: u64) -> u64 {
+    layout.iter().copied().max().unwrap_or(0).min(bound)
+}
+
+/// Serial fold time: `sum over buckets of records x delay_ms`.
+fn serial_ms(layout: &[u64], delay_ms: u64) -> u64 {
+    layout.iter().sum::<u64>().saturating_mul(delay_ms)
+}
+
+/// Concurrent fold time bound: `sum over buckets of
+/// ceil(records / min(bound, records)) x delay_ms`.
+fn concurrent_ms(layout: &[u64], delay_ms: u64, bound: u64) -> u64 {
+    layout
+        .iter()
+        .filter(|&&r| r > 0)
+        .map(|&r| r.div_ceil(r.min(bound).max(1)))
+        .sum::<u64>()
+        .saturating_mul(delay_ms)
 }
 
 fn figure_once(figures: &[(String, u64)], name: &str) -> Result<u64, String> {
@@ -372,31 +395,50 @@ fn figure_once(figures: &[(String, u64)], name: &str) -> Result<u64, String> {
     }
 }
 
-/// Checks the fold's figures: each present exactly once;
-/// `commit_record_gets == commits`; with `delay_ms > 0`, the peak equals
-/// `bound` and the wall is under half of `commits * delay_ms`.
+/// Checks the fold's figure list (the same list the program prints): each of
+/// the three present exactly once; `commit_record_gets` equals the records in
+/// `layout`; with `delay_ms > 0`, the peak equals `expected_peak`, and when
+/// the layout lets reads overlap (`concurrent_ms < serial_ms`) the wall is
+/// under the midpoint of `concurrent_ms` and `serial_ms`.
 fn check_fold_bands(
     figures: &[(String, u64)],
-    commits: u64,
+    layout: &[u64],
     delay_ms: u64,
     bound: u64,
 ) -> Result<(), String> {
     let wall = figure_once(figures, FIG_WALL)?;
     let gets = figure_once(figures, FIG_GETS)?;
     let peak = figure_once(figures, FIG_PEAK)?;
+    let commits: u64 = layout.iter().sum();
     if gets != commits {
         return Err(format!("{FIG_GETS} {gets} != commits written {commits}"));
     }
     if delay_ms > 0 {
-        if peak != bound {
-            return Err(format!("{FIG_PEAK} {peak} != bound {bound}"));
+        let want_peak = expected_peak(layout, bound);
+        if peak != want_peak {
+            return Err(format!("{FIG_PEAK} {peak} != expected {want_peak}"));
         }
-        let serial_ms = commits.saturating_mul(delay_ms);
-        if wall.saturating_mul(2) >= serial_ms {
+        let serial = serial_ms(layout, delay_ms);
+        let concurrent = concurrent_ms(layout, delay_ms, bound);
+        if concurrent < serial && wall.saturating_mul(2) >= serial.saturating_add(concurrent) {
             return Err(format!(
-                "{FIG_WALL} {wall} not under half of serial {serial_ms} ms"
+                "{FIG_WALL} {wall} not under midpoint of concurrent {concurrent} ms and serial {serial} ms"
             ));
         }
+    }
+    Ok(())
+}
+
+/// The flags only the resolve scenario reads.
+fn refuse_resolve_only_flags(args: &Args) -> Result<(), String> {
+    if matches!(args.scenario, Scenario::Resolve) {
+        return Ok(());
+    }
+    if args.assert_bands {
+        return Err("--assert-bands is read only by --scenario resolve".to_string());
+    }
+    if args.record_get_delay_ms != 0 {
+        return Err("--record-get-delay-ms is read only by --scenario resolve".to_string());
     }
     Ok(())
 }
@@ -624,13 +666,14 @@ async fn run_resolve_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Arg
         fold_report.list_requests, fold_report.get_requests, fold_report.put_requests
     );
 
-    let fold_figures = format!(
-        "{FIG_WALL}: {}\n{FIG_GETS}: {}\n{FIG_PEAK}: {}\n",
-        fold_wall.as_millis(),
-        fold_report.commit_record_gets,
-        delay_store.peak()
-    );
-    print!("{fold_figures}");
+    let fold_figures: Vec<(String, u64)> = vec![
+        (FIG_WALL.to_string(), fold_wall.as_millis() as u64),
+        (FIG_GETS.to_string(), fold_report.commit_record_gets),
+        (FIG_PEAK.to_string(), delay_store.peak()),
+    ];
+    for (name, value) in &fold_figures {
+        println!("{name}: {value}");
+    }
 
     println!("--- resolve before fold ---");
     println!("segments returned: {}", before_snapshot.segments.len());
@@ -660,12 +703,10 @@ async fn run_resolve_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Arg
          'Catalog snapshot staleness')"
     );
     if args.assert_bands {
-        let bound = build_catalog(Arc::clone(&raw_store), shards)
-            .config()
-            .fold_bucket_concurrency as u64;
+        let bound = fold_catalog.config().fold_bucket_concurrency as u64;
         if let Err(e) = check_fold_bands(
-            &parse_figures(&fold_figures),
-            total_commits,
+            &fold_figures,
+            &bucket_layout(shards, hours, commits_per_bucket),
             args.record_get_delay_ms,
             bound,
         ) {
@@ -805,6 +846,10 @@ async fn run_gate_scenario(raw_store: Arc<dyn ObjectStoreBackend>, args: &Args) 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    if let Err(e) = refuse_resolve_only_flags(&args) {
+        eprintln!("{e}");
+        std::process::exit(2);
+    }
     let raw_store: Arc<dyn ObjectStoreBackend> = match args.store {
         StoreKind::Memory => Arc::new(MemoryStore::new()),
         StoreKind::S3 => Arc::new(
@@ -829,40 +874,115 @@ mod tests {
     use super::*;
 
     fn figs(wall: u64, gets: u64, peak: u64) -> Vec<(String, u64)> {
-        parse_figures(&format!(
-            "{FIG_WALL}: {wall}\n{FIG_GETS}: {gets}\n{FIG_PEAK}: {peak}\n"
-        ))
+        vec![
+            (FIG_WALL.to_string(), wall),
+            (FIG_GETS.to_string(), gets),
+            (FIG_PEAK.to_string(), peak),
+        ]
     }
 
     #[test]
     fn fold_bands_reject_a_serial_record_read() {
-        // 2000 commits x 10 ms: serial is 20000 ms, half is 10000 ms.
-        let (commits, delay, bound) = (2000, 10, 8);
-        assert!(check_fold_bands(&figs(2600, 2000, 8), commits, delay, bound).is_ok());
-        // Serial read: peak 1, wall equals commits x delay.
-        assert!(check_fold_bands(&figs(20_000, 2000, 1), commits, delay, bound).is_err());
-        // Peak right, wall exactly half and above half of serial.
-        assert!(check_fold_bands(&figs(10_000, 2000, 8), commits, delay, bound).is_err());
-        assert!(check_fold_bands(&figs(9_999, 2000, 8), commits, delay, bound).is_ok());
-        assert!(check_fold_bands(&figs(2600, 1999, 8), commits, delay, bound).is_err());
-        // Missing figures.
+        // 2 buckets of 1000, bound 8: serial 20000 ms, concurrent 2500 ms.
+        let layout = [1000u64, 1000];
+        let (delay, bound) = (10, 8);
+        assert_eq!(serial_ms(&layout, delay), 20_000);
+        assert_eq!(concurrent_ms(&layout, delay, bound), 2_500);
+        assert!(check_fold_bands(&figs(2600, 2000, 8), &layout, delay, bound).is_ok());
+        // Serial read: peak 1, wall equals serial.
+        assert!(check_fold_bands(&figs(20_000, 2000, 1), &layout, delay, bound).is_err());
+        // Peak right; wall at the midpoint (11250) is out, one under is in.
+        assert!(check_fold_bands(&figs(11_250, 2000, 8), &layout, delay, bound).is_err());
+        assert!(check_fold_bands(&figs(11_249, 2000, 8), &layout, delay, bound).is_ok());
+        assert!(check_fold_bands(&figs(2600, 1999, 8), &layout, delay, bound).is_err());
         for skip in 0..3 {
             let mut f = figs(2600, 2000, 8);
             f.remove(skip);
             assert!(
-                check_fold_bands(&f, commits, delay, bound).is_err(),
+                check_fold_bands(&f, &layout, delay, bound).is_err(),
                 "{skip}"
             );
         }
-        // A figure given twice, even with the same value.
         let mut f = figs(2600, 2000, 8);
         f.push((FIG_PEAK.to_string(), 8));
-        assert!(check_fold_bands(&f, commits, delay, bound).is_err());
+        assert!(check_fold_bands(&f, &layout, delay, bound).is_err());
     }
 
     #[test]
     fn zero_delay_bands_only_the_get_count() {
-        assert!(check_fold_bands(&figs(5000, 2000, 1), 2000, 0, 8).is_ok());
-        assert!(check_fold_bands(&figs(5000, 1999, 1), 2000, 0, 8).is_err());
+        assert!(check_fold_bands(&figs(5000, 2000, 1), &[2000], 0, 8).is_ok());
+        assert!(check_fold_bands(&figs(5000, 1999, 1), &[2000], 0, 8).is_err());
+    }
+
+    #[test]
+    fn one_bucket_of_100_records() {
+        let layout = [100u64];
+        assert_eq!(expected_peak(&layout, 8), 8);
+        assert_eq!(serial_ms(&layout, 10), 1_000);
+        // ceil(100 / 8) = 13 rounds.
+        assert_eq!(concurrent_ms(&layout, 10, 8), 130);
+        assert!(check_fold_bands(&figs(200, 100, 8), &layout, 10, 8).is_ok());
+        assert!(check_fold_bands(&figs(200, 100, 7), &layout, 10, 8).is_err());
+        // Midpoint is 565 ms.
+        assert!(check_fold_bands(&figs(565, 100, 8), &layout, 10, 8).is_err());
+    }
+
+    #[test]
+    fn hundred_buckets_of_one_record() {
+        let layout = bucket_layout(4, 25, 1);
+        assert_eq!(layout.len(), 100);
+        assert_eq!(expected_peak(&layout, 8), 1);
+        assert_eq!(serial_ms(&layout, 10), 1_000);
+        assert_eq!(concurrent_ms(&layout, 10, 8), 1_000);
+        // Peak 1 is the right answer; no overlap is possible so wall is free.
+        assert!(check_fold_bands(&figs(1_050, 100, 1), &layout, 10, 8).is_ok());
+        assert!(check_fold_bands(&figs(1_050, 100, 8), &layout, 10, 8).is_err());
+    }
+
+    #[test]
+    fn uneven_layout_uses_largest_bucket_and_per_bucket_rounds() {
+        let layout = [20u64, 3, 1];
+        assert_eq!(expected_peak(&layout, 8), 8);
+        assert_eq!(expected_peak(&[3, 1], 8), 3);
+        assert_eq!(serial_ms(&layout, 10), 240);
+        // ceil(20/8) + ceil(3/3) + ceil(1/1) = 3 + 1 + 1 = 5 rounds.
+        assert_eq!(concurrent_ms(&layout, 10, 8), 50);
+        assert!(check_fold_bands(&figs(80, 24, 8), &layout, 10, 8).is_ok());
+        // Midpoint is 145 ms.
+        assert!(check_fold_bands(&figs(145, 24, 8), &layout, 10, 8).is_err());
+        assert!(check_fold_bands(&figs(80, 24, 3), &layout, 10, 8).is_err());
+    }
+
+    #[test]
+    fn resolve_only_flags_are_refused_elsewhere() {
+        let parse = |a: &[&str]| {
+            let mut v = vec!["bench"];
+            v.extend_from_slice(a);
+            Args::try_parse_from(v).expect("parse")
+        };
+        let gate_bands =
+            refuse_resolve_only_flags(&parse(&["--scenario", "gate", "--assert-bands"]));
+        assert!(gate_bands.expect_err("refused").contains("--assert-bands"));
+        let gate_delay = refuse_resolve_only_flags(&parse(&[
+            "--scenario",
+            "gate",
+            "--record-get-delay-ms",
+            "5",
+        ]));
+        assert!(
+            gate_delay
+                .expect_err("refused")
+                .contains("--record-get-delay-ms")
+        );
+        assert!(refuse_resolve_only_flags(&parse(&["--assert-bands"])).is_err());
+        assert!(refuse_resolve_only_flags(&parse(&["--scenario", "gate"])).is_ok());
+        let ok = [
+            "--scenario",
+            "resolve",
+            "--assert-bands",
+            "--record-get-delay-ms",
+            "5",
+        ];
+        assert!(refuse_resolve_only_flags(&parse(&ok)).is_ok());
     }
 }
