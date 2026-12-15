@@ -192,15 +192,24 @@ cursor budget by the bucket concurrency only when the base budget equals the
 default (`DEFAULT_MERGE_CURSOR_BUDGET_BYTES`, 20 GiB, crates/ravel-maintain/
 src/config.rs:1730; the test is at maintain.rs:1651) and then sets the bucket's
 resident ceiling to its own budget (maintain.rs:1655). With the default
-budget each of N buckets gets 20 GiB / N as budget and ceiling. A budget the
-operator set away from the default is given to each bucket undivided, so N
-buckets then hold N times it together (`merge_cursor_budget_total_bytes`,
-maintain.rs:1666). The table is for the default budget.
+budget each of N buckets gets 20 GiB / N as budget and ceiling. No
+`compact-tenant` flag sets the cursor budget today: `build_compactor_config`
+builds its config from `CompactorConfig::default()` (maintain.rs:503 to 519),
+`ScratchArgs::options` passes `merge_resident_ceiling_bytes: None`
+(services/ravel-cli/src/main.rs:2401), and the only non-test caller of
+`per_bucket_config` is the bucket walk (maintain.rs:1993). So the default
+branch is the only one an operator can reach, and the divided figures in the
+table are the only states `compact-tenant --bucket-concurrency N` can be in.
+The other branch, a budget away from the default given to each bucket
+undivided so that N buckets hold N times it together
+(`merge_cursor_budget_total_bytes`, maintain.rs:1666), is reached only by
+tests. The table is for the default budget.
 
 A bucket merges in resident mode only when its raw row groups, the pass floor
 and the cursor charge of the streams left on cursors fit the ceiling
-(`plan_merge_with`, crates/ravel-maintain/src/rlog.rs:5064; the resident test
-is at rlog.rs:5222). The pass floor is `rlog_memory_target_bytes`
+(`plan_merge_with`, crates/ravel-maintain/src/rlog.rs:5064; the resident
+sum is computed at rlog.rs:5222, and the test is that sum within the ceiling
+and the budget left for hot streams above zero, rlog.rs:5224). The pass floor is `rlog_memory_target_bytes`
 (config.rs:2948, passed as `floor` at rlog.rs:2095), the derived L1 part
 memory target. A bucket that cannot merge resident is tried fetch-per-pass
 next (rlog.rs:5230 to 5238), and only when that fails too does it take cursor
@@ -210,7 +219,7 @@ mode (rlog.rs:5240).
 |---|---|---|
 | 1 | 21,474,836,480 | all eight resident, no hot stream (measured, run at 1) |
 | 3 | 7,158,278,826 | the five 801-input buckets refused (measured, run at 3) |
-| 8 | 2,684,354,560 | 20 GiB / 8; not measured. The 801-input buckets cannot run under it: their one stream's cursors needed 7,161,308,010 to 7,167,732,927 bytes at 3 |
+| 8 | 2,684,354,560 | 20 GiB / 8; not measured. At 3 the 801-input buckets were refused, and a smaller ceiling is not expected to admit what a larger one refused (an expectation, not shown: a bucket's charge for a hot stream is capped by the budget, rlog.rs:5181 and 5182, so it can fall as the budget does). Cursor mode alone would be refused at 8, because those cursors needed 7,161,308,010 to 7,167,732,927 bytes at 3 against a budget of 2,684,354,560 (rlog.rs:8190); whether resident or fetch-per-pass is tried first and fails at 8 for these buckets is not established |
 
 The pass floor is not fixed. `derive_l1_part_memory_target`
 (config.rs:1334) takes the smallest of `memory_budget / 8 / concurrent_merges`
@@ -238,12 +247,13 @@ memory budget admits at once, times the slowdown of running side by side.
 The slowdown measured at 3 was 1.32 to 1.35 on resident merges (walls of
 286.9, 287.6 and 285.2 s at 3 against 212.2, 217.1 and 216.2 s at 1). Process
 CPU was 597.9 core-seconds for the pass at 3, and the added time sits inside
-part PUTs (93.7 s against 16.9 s summed over shard 1). A bucket concurrency
-above 1 needs a cursor budget set for the corpus, and the default split does
-not provide one at 3, where five buckets were refused. Issue #5187 carries
-the measurement that chooses the setting and the budget for the benchmark;
-this ADR does not predict it.
+part PUTs (93.7 s against 16.9 s summed over shard 1). The default split
+does not leave the 801-input buckets a budget at 3, where five buckets were
+refused, and an operator cannot change that today because no flag sets the
+cursor budget. Issue #5187 plans a `compact-tenant` flag for it (task T1 of
+the plan posted there) and the measurement that chooses the setting and the
+budget for the benchmark; this ADR does not predict it.
 
 Rejected alternative 1 said bucket concurrency "is the right setting once
-rows are spread". That holds only together with a budget sized to the
-corpus.
+rows are spread". That holds only together with a cursor budget sized to the
+corpus, which needs the flag above first.
