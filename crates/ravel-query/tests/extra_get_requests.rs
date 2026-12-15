@@ -744,6 +744,95 @@ async fn a_single_flight_follower_adds_no_extra_request() {
     assert_eq!(follower.late_served_bytes, LEAF_LEN);
 }
 
+/// The single-flight case of `LogSegmentFetcher::whole_object_bytes_unchecked`,
+/// the read-through cache closure: two tenant-aware whole-object fetches of
+/// one object overlap on a shared cache. The leader's handle takes the one
+/// whole-object call's 4 extra requests and the follower's takes none.
+#[tokio::test]
+async fn a_single_flight_follower_of_a_whole_object_log_fetch_adds_no_extra_request() {
+    let (inner, seg) = rlog_fixture().await;
+    let store = by_range_kind(&inner);
+    let fetcher = LogSegmentFetcher::new(store.clone()).with_cache(ram_cache());
+    let (leader, follower) = (QueryAccounting::new(), QueryAccounting::new());
+    tokio::join!(
+        logs_whole_tenant(&fetcher, &seg, &leader),
+        logs_whole_tenant(&fetcher, &seg, &follower)
+    );
+
+    assert_eq!(
+        store.calls_by_kind(),
+        (1, 0, 0),
+        "one store call served both"
+    );
+    let (leader, follower) = (leader.snapshot(), follower.snapshot());
+    assert_eq!(gets(&leader), 1);
+    assert_eq!(leader.s3_get_extra_requests(), 4);
+    assert_charged_for_every_call(&leader, &store);
+    assert_eq!(gets(&follower), 0);
+    assert_eq!(follower.s3_get_extra_requests(), 0);
+    assert_eq!(follower.late_served_bytes, seg.object_size);
+}
+
+/// The single-flight case of `SpanSegmentFetcher::read_object_extent`, the
+/// read-through cache closure: two span fetches of one object overlap on a
+/// shared cache. The leader's handle takes the one whole-object call's 4
+/// extra requests and the follower's takes none.
+#[tokio::test]
+async fn a_single_flight_follower_of_a_span_fetch_adds_no_extra_request() {
+    let (inner, seg) = rspan_fixture().await;
+    let store = by_range_kind(&inner);
+    let fetcher = SpanSegmentFetcher::new(store.clone()).with_cache(ram_cache());
+    let (leader, follower) = (QueryAccounting::new(), QueryAccounting::new());
+    tokio::join!(
+        spans_whole(&fetcher, &seg, &leader),
+        spans_whole(&fetcher, &seg, &follower)
+    );
+
+    assert_eq!(
+        store.calls_by_kind(),
+        (1, 0, 0),
+        "one store call served both"
+    );
+    let (leader, follower) = (leader.snapshot(), follower.snapshot());
+    assert_eq!(gets(&leader), 1);
+    assert_eq!(leader.s3_get_extra_requests(), 4);
+    assert_charged_for_every_call(&leader, &store);
+    assert_eq!(gets(&follower), 0);
+    assert_eq!(follower.s3_get_extra_requests(), 0);
+    assert_eq!(follower.late_served_bytes, seg.object_size);
+}
+
+/// The single-flight case of `SegmentFetcher::store_get` under the metrics
+/// cached read: two whole-object metrics fetches of one object overlap on a
+/// shared cache. The leader's handle takes the one whole-object call's 4
+/// extra requests and the follower's takes none.
+#[tokio::test]
+async fn a_single_flight_follower_of_a_metrics_fetch_adds_no_extra_request() {
+    let (inner, seg) = rseg_fixture().await;
+    let store = by_range_kind(&inner);
+    let fetcher = SegmentFetcher::new(store.clone()).with_cache(ram_cache());
+    let (leader, follower) = (QueryAccounting::new(), QueryAccounting::new());
+    let (led, followed) = tokio::join!(
+        fetcher.fetch_soa_accounted(TENANT, &seg, &[], &leader),
+        fetcher.fetch_soa_accounted(TENANT, &seg, &[], &follower)
+    );
+    led.expect("leader fetch");
+    followed.expect("follower fetch");
+
+    assert_eq!(
+        store.calls_by_kind(),
+        (1, 0, 0),
+        "one store call served both"
+    );
+    let (leader, follower) = (leader.snapshot(), follower.snapshot());
+    assert_eq!(gets(&leader), 1);
+    assert_eq!(leader.s3_get_extra_requests(), 4);
+    assert_charged_for_every_call(&leader, &store);
+    assert_eq!(gets(&follower), 0);
+    assert_eq!(follower.s3_get_extra_requests(), 0);
+    assert_eq!(follower.late_served_bytes, seg.object_size);
+}
+
 /// Site: `SpanSegmentFetcher::read_object_extent`, the branch with no cache.
 #[tokio::test]
 async fn a_span_fetch_with_no_cache_charges_its_read() {
