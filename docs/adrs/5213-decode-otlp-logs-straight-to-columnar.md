@@ -312,7 +312,8 @@ flowchart TB
 - **Uncharged piece overhead.** A piece's column headers and validity
   bitmaps are not in the buffered charge, which equals the row path's
   estimate by contract (ADR-0109 decision 6). The distinct-column cap bounds
-  them. ADR-2467's sparse-shape gate applies to pieces.
+  them. ADR-2467's sparse-shape gate applies to pieces, measured against
+  today's row flush (see the sparse-shape baseline amendment below).
 - **UTF-8.** The walker's check is the one check of body and severity text,
   as prost's is today. The writer's content check of `Str` cells stays.
   Stage 0 measured it at 0.24 µs/line, below the pre-registered threshold of
@@ -348,7 +349,7 @@ Settled in review:
 | ADR-0069 | The 2026-09-07 amendment's Decision, lines 173-176. | The inflate charge is held through protobuf decode or the direct walk, whichever consumes the chunks, and released before the projection and router charges. A direct-path fallback after a shard-count mismatch inflates again. Lines 165-169 and 180-187 stand. |
 | ADR-0109 | Decision 5, lines 169-187, restated at lines 448-449 and 468-470. | A buffer that holds one shape and receives the other converts its row side instead of refusing the write, and OTLP/HTTP logs can arrive as columnar pieces. All three places get the pointer. |
 | ADR-0109 | Decision 7, lines 213-251. | A fourth differential leg: walker pieces against `try_from_rows` of the normalized prost request, per shard, over contiguous and chunked input. |
-| ADR-2467 | The 2026-10-05 amendment: "Decisions 1 to 4 are parked" and "What would reopen decision 1", lines 333-349. | Decisions 1 to 4 stay parked for row input. The sparse-shape gate also applies to direct pieces: at the sparse shapes in that ADR's table, their peak is no higher than the row builder's. |
+| ADR-2467 | The 2026-10-05 amendment: "Decisions 1 to 4 are parked" and "What would reopen decision 1", lines 333-349. | Decisions 1 to 4 stay parked for row input. The sparse-shape gate also applies to direct pieces: at the sparse shapes in that ADR's table, their peak is no higher than the row builder's. The baseline is now the row flush (sparse-shape baseline amendment below). |
 | docs/ingest.md | Lines 1273-1274, 1800-1802 and 1821-1825. | Each gains the direct path: pieces reach the writer with no row buffer, the walker reads the chunk list, and the inflate charge is held through the walk. T5 lands this with the code. |
 
 T1 lands each ADR change as a dated section in its own file, with a marker
@@ -396,3 +397,25 @@ cross-side check decision 6 names. Either conflict refuses the write with
 `StreamIdCollision`, and a buffered write's refused lines are counted and
 logged. ADR-0109's direct OTLP log decode amendment says the same. T3
 (#5221) implements both checks.
+
+## Amendment (2026-12-15): the sparse-shape baseline amendment (#5221)
+
+<!-- amendment-applies: sections="Consequences|Other ADRs this changes" pointer="sparse-shape baseline amendment" -->
+
+ADR-2467's sparse-shape gate for pieces is measured against today's row
+flush, not the row builder: production rows reach the writer as one
+`try_from_rows` batch pushed with `push_columnar`, and that is the path
+pieces replace. ADR-2467's row flush baseline amendment of the same date
+records the change and the figures. Both arms go through a one-shard
+`LogIngestRouter`: the rows buffered with `write` and flushed, against
+1,024-row pieces with no distinct-column cap, each handed to
+`submit_pieces`, then flushed (ravel-ingest `tests/mixed_shape_memory.rs`).
+
+The gate holds at 20,000 rows with K = 100 (21.0 MB against 26.5 MB) and
+K = 10,000 (51.0 MB against 73.2 MB), and at 200,000 rows with K = 1,000
+(201.0 MB against 270.9 MB). It misses at 20,000 rows with K = 1,000
+(33.1 MB against 29.4 MB, 12.7% above), which the test pins as a band.
+
+T4 (#5222) must re-run the pieces arm at the piece size and the
+distinct-column cap its walker picks, and bring the K = 1,000 shape under
+the row flush or record why it cannot.

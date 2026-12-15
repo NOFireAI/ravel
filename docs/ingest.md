@@ -538,9 +538,19 @@ write, so it, not the WARN, is the signal to alert on.
 
 A hand-back a target accepted is written unless the target's actor panics
 before writing it, which loses its buffer as any shard death does, or the rows
-cannot merge into the target's buffer (a metrics series id already buffered
-under another label set, or log records in the other buffer layout, row-major
-against columnar), which drops them with an ERROR. Each shard actor closes its
+cannot merge into the target's buffer, which drops them with an ERROR. For
+metrics that is a series id already buffered under another label set. Log
+records in the other buffer layout (row-major against columnar) are converted
+and merged (ADR-5213 decision 6), and are refused only on a stream conflict
+(two `stream_attrs` blobs for one stream id within the row side or across the
+two layouts) or when the row side cannot be converted (a record past one
+batch's `u32` value offsets, or any `try_from_rows` failure; `rows_to_batches`
+in crates/ravel-ingest/src/log_shard.rs). The refused lines are counted by
+reason in the log metrics snapshot's `lines_refused_without_waiter`
+(`stream_collision_within_rows`, `stream_collision_across_shapes`,
+`conversion_limit`; test `a_refused_hand_back_is_counted`) and logged at
+ERROR (`absorb_records` in the same file). `ravel-server` does not export that
+field on `/metrics` yet; ADR-5213's task T5 (server wiring) does. Each shard actor closes its
 mailbox when it takes `Shutdown`, before its teardown flush, and absorbs every
 hand-back still queued, so its teardown flush writes those rows; a send after
 the close fails as closed, which for a generation-mismatch hand-back makes the

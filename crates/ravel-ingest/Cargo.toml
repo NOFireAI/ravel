@@ -96,6 +96,17 @@ proptest = { workspace = true }
 # Captures the once-per-refresh unresolved-layout warning in
 # tests/clustering_key_warning.rs.
 tracing-subscriber = { workspace = true }
+# The heap peak of tests/mixed_shape_memory.rs (ADR-5213 T3, ADR-2467's
+# sparse-shape gate): `HeapStats::max_bytes` is a running maximum kept inside
+# the allocator, without `unsafe` in this crate. The pin ravel-maintain uses.
+dhat = "0.3.3"
 
 [lints]
 workspace = true
+
+# Installs dhat's global allocator and reads one process-wide heap maximum,
+# so it runs on its own main thread: libtest's main thread allocates while a
+# test thread runs.
+[[test]]
+name = "mixed_shape_memory"
+harness = false
