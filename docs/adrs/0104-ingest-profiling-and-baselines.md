@@ -74,7 +74,9 @@ to, and measuring *how long* a stage took.
 Not the injected `Clock`. A `stage-timing` cargo feature on
 `crates/ravel-ingest`, off by default, compiles in an instrumentation seam
 that reads `Instant::now()` at stage boundaries and accumulates per-stage
-nanoseconds into a handle the bench harness owns.
+nanoseconds into a handle the bench harness owns. On the logs pipeline the
+seam also reads the calling thread's CPU clock; see the thread-CPU stages
+amendment below.
 
 Three properties make this acceptable rather than a hole in the invariant:
 
@@ -477,20 +479,28 @@ there because the figure includes it. Summing all six stages double-counts
 
 ## Amendment (2026-12-15, issue #5195): thread-CPU stages on the logs pipeline
 
-<!-- amendment-applies: none reason="adds a second, CPU-time table beside decision 2's wall-time stages; decision 1's Instant seam, decision 2's stage table and the earlier amendment stand as written" -->
+<!-- amendment-applies: sections="1. Stage timing uses a separate, feature-gated monotonic seam" pointer="thread-CPU stages amendment" -->
 
 The `stage-timing` seam also reads the calling thread's CPU clock
 (`ravel_logseg::stage_cpu::thread_cpu_ns`, `ClockId::ThreadCPUTime`) on the
 logs pipeline, and accumulates the readings per `LogCpuStage` in the same
 `LogStageTimings` handle. `LogStageTimings::cpu_snapshot` returns one entry
 per CPU stage that recorded a sample. The wall-time `LogStage` table,
-`snapshot`, and every figure decision 2 and the declared-statistics fold
-amendment define are unchanged. The metrics pipeline (`shard.rs`,
+`snapshot`, and the definition of every figure decision 2 and the
+declared-statistics fold amendment define are unchanged. Their values are
+not: each CPU clock read is a system call on Linux, and some of them sit
+inside existing wall-time windows. The read that opens each buffer merge's
+CPU window is inside `merge`, both reads around each declared-statistics
+fold are inside `declared_stat_fold`, and the reads around the row pivot
+and the row sort are inside `encode`. A wall-time baseline taken with the
+feature on includes those reads. Decision 1's `Instant` seam stands for the
+wall-time stages; the CPU clock is a second reading beside it, behind the
+same feature. The metrics pipeline (`shard.rs`,
 `router.rs`) gets no CPU stage in this change.
 
-**The task stages.** Four CPU stages partition the CPU the logs pipeline's
-spawned work spends by task, and no nanosecond is counted under two of
-them:
+**The task stages.** Four CPU stages divide the CPU the logs pipeline's
+spawned work spends by task. No nanosecond is counted under two of them,
+but they do not cover all of it (see "CPU in no stage" below):
 
 | Stage | What it reads |
 |---|---|
@@ -506,10 +516,22 @@ inline floor, the encode job runs inside the flush task's poll; the job
 then subtracts its own CPU from that poll through a thread-local counter
 (`carve`), so it is counted under `encode_job` and not again under
 `flush_task`. On the write gate the job runs on a blocking-pool thread,
-whose CPU no flush-task poll reads. A refused encode (a stream-id
-collision, a rejected batch) records no `encode_job` sample, like `encode`,
-but its CPU is still carved out of the flush task's poll, so with no gate
-that CPU is in no stage.
+whose CPU no flush-task poll reads.
+
+**CPU in no stage.** The task stages leave out:
+
+- A refused encode (a stream-id collision, a rejected batch). It records no
+  `encode_job` sample, like `encode`, and with no gate its CPU is still
+  carved out of the flush task's poll.
+- A gated encode job whose result the flush task never records: one that is
+  refused, one still running when the flush's deadline abandons it, or one
+  whose gate call faults. Its CPU is on a blocking-pool thread that no
+  poll reads.
+- On the write gate, the blocking-pool thread's CPU outside the encode
+  job's two clock reads: the gate's own code around the job.
+- The page tasks' own code around each page job. `page_tasks` holds only
+  the CPU each job measured inside its run (`PageEncodeJob::run`), not the
+  task's permit wait, handoff or return.
 
 **The nested stages.** Every other CPU stage is counted inside one task
 stage as well, and is a breakdown of it, never a term in a sum with it:
@@ -534,4 +556,6 @@ of them. Sample counts of the per-poll stages count polls, not flushes.
 figures exactly as for the wall-time ones: no control flow, flush trigger,
 flush identity or backpressure choice reads a CPU stage, and only the bench
 reporter reads `cpu_snapshot`. Unit tests may replace the CPU clock
-(`LogStageTimings::set_test_cpu_clock`, compiled only under `cfg(test)`).
+(`LogStageTimings::set_test_cpu_clock`) and install a hook called inside
+the nested stage windows (`LogStageTimings::set_test_cpu_hook`), both
+compiled only under `cfg(test)`.

@@ -492,13 +492,19 @@ fn flush_rows_batch_cpu(
     cpu: &EncodeJobCpu,
 ) -> Result<ColumnarLogBatch, RlogEncodeError> {
     cpu.pivot(|| {
+        #[cfg(test)]
+        cpu.on_stage(LogCpuStage::Pivot);
         let batch = check_stream_attrs(&records)
             .map_err(RlogEncodeError::Finish)
             .and_then(|()| {
                 match order {
                     FlushRowOrder::Arrival => ColumnarLogBatch::try_from_rows(&records),
                     FlushRowOrder::Writer => {
-                        let ordered = cpu.row_sort(|| in_writer_order(&records));
+                        let ordered = cpu.row_sort(|| {
+                            #[cfg(test)]
+                            cpu.on_stage(LogCpuStage::RowSort);
+                            in_writer_order(&records)
+                        });
                         ColumnarLogBatch::try_from_rows(&ordered)
                     }
                 }
@@ -1172,7 +1178,13 @@ impl LogFlushCtx {
                     }
                     if let Some(fold) = declared_stats.as_mut() {
                         #[cfg(feature = "stage-timing")]
-                        encode_timer.fold(|| encode_cpu.fold(|| fold.observe_batch(&batch)));
+                        encode_timer.fold(|| {
+                            encode_cpu.fold(|| {
+                                #[cfg(test)]
+                                encode_cpu.on_stage(LogCpuStage::DeclaredStatFold);
+                                fold.observe_batch(&batch)
+                            })
+                        });
                         #[cfg(not(feature = "stage-timing"))]
                         fold.observe_batch(&batch);
                     }
@@ -1227,7 +1239,11 @@ impl LogFlushCtx {
                         #[cfg(not(feature = "stage-timing"))]
                         content_hash: *blake3::hash(&bytes).as_bytes(),
                         #[cfg(feature = "stage-timing")]
-                        content_hash: encode_cpu.content_hash(|| *blake3::hash(&bytes).as_bytes()),
+                        content_hash: encode_cpu.content_hash(|| {
+                            #[cfg(test)]
+                            encode_cpu.on_stage(LogCpuStage::ContentHash);
+                            *blake3::hash(&bytes).as_bytes()
+                        }),
                         bytes,
                         stats,
                     }),
@@ -1435,7 +1451,9 @@ impl LogFlushCtx {
         #[cfg(feature = "stage-timing")]
         self.stage_timings.record_cpu(
             LogCpuStage::CommitBuild,
-            self.stage_timings.cpu_now().wrapping_sub(commit_build_cpu),
+            self.stage_timings
+                .cpu_now()
+                .saturating_sub(commit_build_cpu),
         );
         self.metrics.record_flush_phase(
             FlushPhase::CommitBuild,
@@ -2069,6 +2087,8 @@ impl LogShardActor {
         let merge_start = std::time::Instant::now();
         #[cfg(feature = "stage-timing")]
         let merge_cpu = merge_timings.cpu_now();
+        #[cfg(all(test, feature = "stage-timing"))]
+        merge_timings.on_cpu_stage(LogCpuStage::Merge);
         let bytes_added = match buf.merge_rows(records, arrival_ns) {
             Ok(bytes_added) => bytes_added,
             Err(err) => {
@@ -2088,7 +2108,7 @@ impl LogShardActor {
         #[cfg(feature = "stage-timing")]
         merge_timings.record_cpu(
             LogCpuStage::Merge,
-            merge_timings.cpu_now().wrapping_sub(merge_cpu),
+            merge_timings.cpu_now().saturating_sub(merge_cpu),
         );
         // The records are now buffered: hold their budget charge with the buffer
         // until it flushes (ADR-0069).
@@ -2460,6 +2480,8 @@ impl LogShardActor {
         let merge_start = std::time::Instant::now();
         #[cfg(feature = "stage-timing")]
         let merge_cpu = merge_timings.cpu_now();
+        #[cfg(all(test, feature = "stage-timing"))]
+        merge_timings.on_cpu_stage(LogCpuStage::Merge);
         let bytes_added = match buf.merge_columnar(batch, arrival_ns) {
             Ok(bytes_added) => bytes_added,
             Err(err) => {
@@ -2478,7 +2500,7 @@ impl LogShardActor {
         #[cfg(feature = "stage-timing")]
         merge_timings.record_cpu(
             LogCpuStage::Merge,
-            merge_timings.cpu_now().wrapping_sub(merge_cpu),
+            merge_timings.cpu_now().saturating_sub(merge_cpu),
         );
         if let Some(charge) = charge {
             buf.charges.push(charge);
@@ -7827,12 +7849,12 @@ mod tests {
         assert_eq!(batches, &vec![expected]);
     }
 
-    /// Advances the test clock by a fixed amount inside every GET or PUT whose
-    /// key contains a given substring, so a store-bound flush phase takes an
-    /// exact injected-clock duration.
+    /// Calls `advance` with a fixed amount inside every GET or PUT whose key
+    /// contains a given substring, so a store-bound flush phase takes an exact
+    /// duration on the clock `advance` moves.
     struct AdvancingStore {
         inner: MemoryStore,
-        clock: Arc<TestClock>,
+        advance: Arc<dyn Fn(i64) + Send + Sync>,
         get_advances: Vec<(&'static str, i64)>,
         put_advances: Vec<(&'static str, i64)>,
     }
@@ -7841,7 +7863,7 @@ mod tests {
         fn advance_for(&self, rules: &[(&'static str, i64)], key: &str) {
             for (pattern, delta_ns) in rules {
                 if key.contains(pattern) {
-                    self.clock.advance_ns(*delta_ns);
+                    (self.advance)(*delta_ns);
                 }
             }
         }
@@ -7939,9 +7961,10 @@ mod tests {
         const COMMIT_PUBLISH: i64 = 11_000_000;
 
         let clock = TestClock::new(BASE_NS);
+        let store_clock = Arc::clone(&clock);
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(AdvancingStore {
             inner: MemoryStore::new(),
-            clock: Arc::clone(&clock),
+            advance: Arc::new(move |ns| store_clock.advance_ns(ns)),
             get_advances: vec![("/config", RESOLVE)],
             put_advances: vec![("/l/l0/", DATA_PUT), ("/l/c/", COMMIT_PUBLISH)],
         });
@@ -8309,11 +8332,23 @@ mod tests {
     #[cfg(feature = "stage-timing")]
     mod cpu_stages {
         use std::cell::Cell;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
 
         use super::*;
 
         const ENCODE_NS: u64 = 1_000_000;
         const COMMIT_BUILD_NS: u64 = 7;
+        const MERGE_NS: u64 = 11;
+        const ROW_SORT_NS: u64 = 13;
+        const PIVOT_NS: u64 = 17;
+        const FOLD_NS: u64 = 19;
+        const CONTENT_HASH_NS: u64 = 23;
+        const PUT_NS: u64 = 29;
+        const PUBLISH_NS: u64 = 31;
+        /// One row flush's encode job with no declared column: the pushed
+        /// batch, the row sort, the rest of the pivot and the content hash.
+        const JOB_NS: u64 = ENCODE_NS + ROW_SORT_NS + PIVOT_NS + CONTENT_HASH_NS;
 
         thread_local! {
             /// The fake CPU clock of this thread: what the hooks on this
@@ -8325,25 +8360,66 @@ mod tests {
             CPU.with(|c| c.set(c.get() + ns));
         }
 
-        /// A harness whose CPU clock is the calling thread's [`CPU`], with
-        /// `pushed_batch_hook` advancing it by [`ENCODE_NS`] inside the
-        /// encode job and the commit-build phase hook advancing it by
-        /// [`COMMIT_BUILD_NS`], and with `gate` attached when given.
+        /// The thread each hooked flush phase ran on, in hook order.
+        type PhaseThreads = Arc<Mutex<Vec<(FlushPhase, ThreadId)>>>;
+
+        struct CpuHarness {
+            h: Harness,
+            timings: Arc<LogStageTimings>,
+            threads: PhaseThreads,
+        }
+
+        impl CpuHarness {
+            fn threads_of(&self, phase: FlushPhase) -> Vec<ThreadId> {
+                self.threads
+                    .lock()
+                    .expect("thread log lock")
+                    .iter()
+                    .filter(|(p, _)| *p == phase)
+                    .map(|(_, t)| *t)
+                    .collect()
+            }
+        }
+
+        /// A harness whose CPU clock is the calling thread's [`CPU`]. Inside
+        /// the encode job `pushed_batch_hook` advances it by [`ENCODE_NS`];
+        /// the CPU stage hook advances it inside the merge, row sort, pivot,
+        /// declared-statistics fold and content hash windows by that stage's
+        /// constant; the commit-build phase hook advances it by
+        /// [`COMMIT_BUILD_NS`]. The encode and commit-build phase hooks log
+        /// their thread. `gate` is attached when given.
         fn cpu_harness(
             config: IngestConfig,
             store: Arc<dyn ObjectStoreBackend>,
             gate: Option<Arc<ravel_cpu_gate::WriteGate>>,
-        ) -> (Harness, Arc<LogStageTimings>) {
+        ) -> CpuHarness {
             let timings = Arc::new(std::sync::OnceLock::<Arc<LogStageTimings>>::new());
             let seen = Arc::clone(&timings);
+            let threads: PhaseThreads = Arc::default();
+            let log = Arc::clone(&threads);
             let h = Harness::spawn_seeded(config, store, move |ctx| {
                 ctx.stage_timings
                     .set_test_cpu_clock(Arc::new(|| CPU.with(Cell::get)));
+                ctx.stage_timings.set_test_cpu_hook(Arc::new(|stage| {
+                    advance(match stage {
+                        LogCpuStage::Merge => MERGE_NS,
+                        LogCpuStage::RowSort => ROW_SORT_NS,
+                        LogCpuStage::Pivot => PIVOT_NS,
+                        LogCpuStage::DeclaredStatFold => FOLD_NS,
+                        LogCpuStage::ContentHash => CONTENT_HASH_NS,
+                        _ => 0,
+                    });
+                }));
                 let _ = seen.set(Arc::clone(&ctx.stage_timings));
                 let _ = ctx
                     .pushed_batch_hook
                     .set(Arc::new(|_: &ColumnarLogBatch| advance(ENCODE_NS)));
-                let _ = ctx.phase_hook.set(Arc::new(|phase| {
+                let _ = ctx.phase_hook.set(Arc::new(move |phase| {
+                    if matches!(phase, FlushPhase::Encode | FlushPhase::CommitBuild) {
+                        log.lock()
+                            .expect("thread log lock")
+                            .push((phase, std::thread::current().id()));
+                    }
                     if phase == FlushPhase::CommitBuild {
                         advance(COMMIT_BUILD_NS);
                     }
@@ -8353,7 +8429,45 @@ mod tests {
                 }
             });
             let timings = Arc::clone(timings.get().expect("configure ran"));
-            (h, timings)
+            CpuHarness {
+                h,
+                timings,
+                threads,
+            }
+        }
+
+        /// A store that advances the calling thread's [`CPU`] by [`PUT_NS`]
+        /// inside the data object PUT and by [`PUBLISH_NS`] inside the commit
+        /// record PUT.
+        fn cpu_advancing_store() -> Arc<dyn ObjectStoreBackend> {
+            Arc::new(AdvancingStore {
+                inner: MemoryStore::new(),
+                advance: Arc::new(|ns| advance(u64::try_from(ns).expect("non-negative"))),
+                get_advances: Vec::new(),
+                put_advances: vec![
+                    ("/l/l0/", i64::try_from(PUT_NS).expect("fits")),
+                    ("/l/c/", i64::try_from(PUBLISH_NS).expect("fits")),
+                ],
+            })
+        }
+
+        /// Sends one strict single-record write for `tenant` and returns its
+        /// ack.
+        async fn strict_write_one_for(
+            h: &Harness,
+            tenant: TenantId,
+        ) -> Result<CommitToken, LogWriteError> {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            h.tx.send(LogShardMsg::Write {
+                arrival: false,
+                tenant,
+                records: vec![norm_record(&[("service.name", "api")], "scope", 1_000, "x")].into(),
+                ack: Some(ack_tx),
+                charge: None,
+            })
+            .await
+            .expect("send write");
+            ack_rx.await.expect("ack sender not dropped")
         }
 
         fn totals(snap: &crate::stage_timing::LogCpuSnapshot, stage: LogCpuStage) -> (u64, u64) {
@@ -8364,21 +8478,38 @@ mod tests {
         }
 
         /// With no write gate the encode job runs inside the flush task's
-        /// poll. The job's CPU is recorded as `encode_job` and carved out of
-        /// that poll, so `flush_task` holds only the commit build's 7 ns, not
-        /// 1,000,007 ns. `put` and `commit_publish` poll without the clock
-        /// moving and record 0.
+        /// poll, on the flush task's thread. Every stage the fake clock moves
+        /// in records exactly its own distinct figure: `buffer_merge` 11 ns,
+        /// `encode_row_sort` 13 ns, `encode_pivot` 17 ns (the pivot window
+        /// less the row sort inside it), `declared_stats_fold` 19 ns,
+        /// `content_hash` 23 ns, `put` 29 ns, `commit_build` 7 ns and
+        /// `commit_publish` 31 ns. The job's CPU is recorded as `encode_job`
+        /// and carved out of that poll, so `flush_task` holds 7 + 29 + 31 ns
+        /// and not the 1,000,072 ns of the job besides.
         #[tokio::test]
         async fn cpu_stages_carve_the_inline_encode_out_of_the_flush_task() {
-            let (h, timings) = cpu_harness(flush_on_first(), Arc::new(MemoryStore::new()), None);
-            strict_write_one(&h).await.expect("strict write commits");
-            h.shutdown().await;
+            let store = cpu_advancing_store();
+            // Declares `n` and `flag`, so the flush folds declared statistics,
+            // and no clustering key, so the rows are sorted into writer order.
+            put_order_layout(store.as_ref(), false).await;
+            let c = cpu_harness(flush_on_first(), store, None);
+            strict_write_one_for(&c.h, order_tenant())
+                .await
+                .expect("strict write commits");
+            let encode_threads = c.threads_of(FlushPhase::Encode);
+            let flush_threads = c.threads_of(FlushPhase::CommitBuild);
+            c.h.shutdown().await;
 
-            let snap = timings.cpu_snapshot();
-            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, ENCODE_NS));
+            assert_eq!(
+                encode_threads, flush_threads,
+                "the ungated encode job runs on the flush task's thread"
+            );
+            assert_eq!(encode_threads.len(), 1);
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, JOB_NS + FOLD_NS));
             assert_eq!(
                 totals(&snap, LogCpuStage::FlushTask).1,
-                COMMIT_BUILD_NS,
+                COMMIT_BUILD_NS + PUT_NS + PUBLISH_NS,
                 "the inline encode is carved out of the flush task's poll"
             );
             assert_eq!(
@@ -8386,24 +8517,27 @@ mod tests {
                 (1, COMMIT_BUILD_NS)
             );
             let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
-            assert_eq!(put_ns, 0);
+            assert_eq!(put_ns, PUT_NS);
             assert!(
                 (1..=2).contains(&put_samples),
                 "one PUT attempt polls once, or twice if it parks: {put_samples}"
             );
             let (publish_samples, publish_ns) = totals(&snap, LogCpuStage::CommitPublish);
-            assert_eq!(publish_ns, 0);
+            assert_eq!(publish_ns, PUBLISH_NS);
             assert!(
                 (1..=3).contains(&publish_samples),
                 "one publish attempt and its evidence read: {publish_samples}"
             );
             // The harness spawns its actor without the router's wrapper.
             assert_eq!(snap.get(LogCpuStage::ShardActor), None);
-            assert_eq!(totals(&snap, LogCpuStage::Merge), (1, 0));
-            assert_eq!(totals(&snap, LogCpuStage::Pivot), (1, 0));
-            assert_eq!(totals(&snap, LogCpuStage::RowSort), (1, 0));
-            assert_eq!(totals(&snap, LogCpuStage::ContentHash), (1, 0));
-            assert_eq!(snap.get(LogCpuStage::DeclaredStatFold), None);
+            assert_eq!(totals(&snap, LogCpuStage::Merge), (1, MERGE_NS));
+            assert_eq!(totals(&snap, LogCpuStage::RowSort), (1, ROW_SORT_NS));
+            assert_eq!(totals(&snap, LogCpuStage::Pivot), (1, PIVOT_NS));
+            assert_eq!(totals(&snap, LogCpuStage::DeclaredStatFold), (1, FOLD_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::ContentHash),
+                (1, CONTENT_HASH_NS)
+            );
             assert_eq!(snap.get(LogCpuStage::PageTasks), None);
             for stage in [
                 LogCpuStage::EncSortGroup,
@@ -8426,10 +8560,11 @@ mod tests {
         }
 
         /// With a write gate above its floor the encode job runs on the
-        /// blocking pool, on another thread: `encode_job` records the job
-        /// once, and the flush task's figure is not reduced by it, because
-        /// the carve lands on the thread that ran the job. One permit leaves
-        /// no page task a permit, so `page_tasks` records nothing.
+        /// blocking pool, on a thread other than the flush task's:
+        /// `encode_job` records the job once per flush, and the flush task's
+        /// figure is not reduced by it, because the carve lands on the thread
+        /// that ran the job. One permit leaves no page task a permit, so
+        /// `page_tasks` records nothing.
         #[tokio::test]
         async fn a_gated_encode_job_is_its_own_sample_and_leaves_the_flush_task_alone() {
             let gate = Arc::new(ravel_cpu_gate::WriteGate::new(
@@ -8439,17 +8574,28 @@ mod tests {
                 },
                 Arc::new(ravel_cpu_gate::InstantClock::new()),
             ));
-            let (h, timings) = cpu_harness(
+            let c = cpu_harness(
                 flush_on_first(),
                 Arc::new(MemoryStore::new()),
                 Some(Arc::clone(&gate)),
             );
-            strict_write_one(&h).await.expect("first flush commits");
-            strict_write_one(&h).await.expect("second flush commits");
-            h.shutdown().await;
+            strict_write_one(&c.h).await.expect("first flush commits");
+            strict_write_one(&c.h).await.expect("second flush commits");
+            let encode_threads = c.threads_of(FlushPhase::Encode);
+            let flush_threads = c.threads_of(FlushPhase::CommitBuild);
+            c.h.shutdown().await;
 
-            let snap = timings.cpu_snapshot();
-            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (2, 2 * ENCODE_NS));
+            assert_eq!(encode_threads.len(), 2);
+            assert_eq!(flush_threads.len(), 2);
+            for job in &encode_threads {
+                assert!(
+                    !flush_threads.contains(job),
+                    "the gated encode job ran on a flush task's thread: {encode_threads:?} \
+                     {flush_threads:?}"
+                );
+            }
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (2, 2 * JOB_NS));
             assert_eq!(
                 totals(&snap, LogCpuStage::FlushTask).1,
                 2 * COMMIT_BUILD_NS,
@@ -8469,19 +8615,19 @@ mod tests {
                     .with_key_contains("/l0/"),
             );
             let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
-            let (h, timings) = cpu_harness(exhaustion_config(max_attempts), fault.clone(), None);
-            let err = strict_write_one(&h)
+            let c = cpu_harness(exhaustion_config(max_attempts), fault.clone(), None);
+            let err = strict_write_one(&c.h)
                 .await
                 .expect_err("a data PUT that always fails abandons the flush");
             assert!(matches!(err, LogWriteError::Abandoned(_)));
-            h.shutdown().await;
+            c.h.shutdown().await;
             assert_eq!(
                 fault.fault_count(Op::Put, FaultKind::Transient),
                 u64::from(max_attempts) + 1
             );
 
-            let snap = timings.cpu_snapshot();
-            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, ENCODE_NS));
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, JOB_NS));
             assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
             let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
             assert_eq!(put_ns, 0);
@@ -8498,37 +8644,40 @@ mod tests {
 
         /// A stream-id collision refuses the object at `finish`: like
         /// `encode`, no `encode_job` sample and none of its nested stages.
+        /// The refused job's CPU is still carved out of the flush task.
         #[tokio::test]
         async fn a_stream_id_collision_records_no_encode_job() {
-            let (h, timings) = cpu_harness(flush_on_first(), Arc::new(MemoryStore::new()), None);
+            let c = cpu_harness(flush_on_first(), Arc::new(MemoryStore::new()), None);
             let good = norm_record(&[("service.name", "api")], "scope", 1_000, "x");
             let mut collider = good.clone();
             collider.stream_attrs = b"deliberately-different-attrs".as_slice().into();
             let (ack_tx, ack_rx) = oneshot::channel();
-            h.tx.send(LogShardMsg::Write {
-                arrival: false,
-                tenant: TenantId::new("acme"),
-                records: vec![good, collider].into(),
-                ack: Some(ack_tx),
-                charge: None,
-            })
-            .await
-            .expect("send write");
+            c.h.tx
+                .send(LogShardMsg::Write {
+                    arrival: false,
+                    tenant: TenantId::new("acme"),
+                    records: vec![good, collider].into(),
+                    ack: Some(ack_tx),
+                    charge: None,
+                })
+                .await
+                .expect("send write");
             let err = ack_rx
                 .await
                 .expect("ack sender not dropped")
                 .expect_err("a stream-id collision fails the flush");
             assert!(matches!(err, LogWriteError::StreamIdCollision(_)));
-            assert_eq!(h.metrics.snapshot().stream_id_collisions, 1);
-            h.shutdown().await;
+            assert_eq!(c.h.metrics.snapshot().stream_id_collisions, 1);
+            c.h.shutdown().await;
 
-            let snap = timings.cpu_snapshot();
+            let snap = c.timings.cpu_snapshot();
             assert_eq!(
                 snap.stages().collect::<Vec<_>>(),
                 vec![LogCpuStage::FlushTask, LogCpuStage::Merge],
                 "a refused encode records none of its stages"
             );
             assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
+            assert_eq!(totals(&snap, LogCpuStage::Merge), (1, MERGE_NS));
         }
     }
 }
