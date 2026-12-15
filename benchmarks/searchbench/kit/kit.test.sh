@@ -1384,6 +1384,22 @@ for k in both_cell permits_cell partitions_cell; do
   fi
 done
 
+# --- jq variable names -------------------------------------------------------
+
+# Catches: a jq variable named after a jq keyword. jq 1.7 accepts one, jq 1.6
+# and older do not compile the program, so the check reads the source text and
+# does not depend on the host's jq version. The pattern is assembled so this
+# file does not match itself.
+jq_kw='and|or|not|if|then|elif|else|end|as|def|reduce|foreach|try|catch|label|import|include|__loc__'
+jq_flag='--arg'
+kw_hits="$(grep -nE -- "${jq_flag}(json)?[[:space:]]+(${jq_kw})([[:space:]]|\$)" \
+  "$KIT_SRC/lanes.sh" "$KIT_SRC/lanes-judge" "$KIT_SRC/kit.test.sh" || true)"
+if [ -z "$kw_hits" ]; then
+  pass "lanes files: no jq variable is named after a jq keyword"
+else
+  fail "jq keyword as variable name" "$kw_hits"
+fi
+
 # --- shell syntax ------------------------------------------------------------
 
 for f in launch.sh fetch.sh teardown.sh box/run.sh lanes.sh kit.test.sh; do
