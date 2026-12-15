@@ -65,7 +65,7 @@ impl fmt::Display for TopKDirection {
 /// The bound a confirmed TopK's current filter places on the `ts` of every
 /// row that can still enter its heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TsBound {
+pub enum TsBound {
     /// No row with `ts > t` can enter (an ascending TopK).
     Ceiling(i64),
     /// No row with `ts < t` can enter (a descending TopK).
@@ -228,6 +228,23 @@ fn ts_floor(expr: &dyn PhysicalExpr) -> Option<i64> {
 /// [`TopKThreshold::ceiling`] and [`TopKThreshold::floor`].
 pub(super) fn topk_bound(topk: Option<&TopKThreshold>) -> Option<TsBound> {
     topk.and_then(TopKThreshold::bound)
+}
+
+/// The bound a logs scan reads from `filter` ([`topk_bound`]) when the sort
+/// that publishes it leads with `ts` under `leading` and the scan's `ts`
+/// column is `ts_nullable`: the filter is kept as [`TopKThreshold::from_filter`]
+/// keeps it and confirmed as [`confirmed_direction`] confirms it. `leading`
+/// is `None` for a filter no TopK was matched to, which stays unconfirmed.
+/// For tests that drive DataFusion's own sort.
+#[doc(hidden)]
+pub fn topk_filter_bound(
+    filter: &Arc<DynamicFilterPhysicalExpr>,
+    leading: Option<SortOptions>,
+    ts_nullable: bool,
+) -> Option<TsBound> {
+    let mut threshold = TopKThreshold::from_filter(filter)?;
+    threshold.confirmed = leading.and_then(|options| confirmed_direction(options, ts_nullable));
+    topk_bound(Some(&threshold))
 }
 
 /// The direction a kept filter is confirmed in when the TopK that publishes
