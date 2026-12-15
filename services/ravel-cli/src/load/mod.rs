@@ -32,6 +32,7 @@ use arrow::array::{
 use arrow::array::{BinaryArray, FixedSizeBinaryArray, MapArray, new_null_array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
@@ -382,6 +383,11 @@ pub struct LoadReport {
     pub skip_rows_requested: u64,
     /// The file's total row count, read from the Parquet footer.
     pub file_total_rows: u64,
+    /// Root columns in the input file, read from the Parquet footer.
+    pub input_columns_total: u64,
+    /// Root columns the load decoded: the mapping's source columns, or every
+    /// column when one of them is missing from the file (issue #5199).
+    pub input_columns_read: u64,
     /// One token per shard acked, across every batch, in submission order. At
     /// `--target-bytes 1` that is one token per object written; at a larger
     /// or derived target one flush answers several batches' acks with the same

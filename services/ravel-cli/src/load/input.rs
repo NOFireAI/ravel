@@ -275,6 +275,41 @@ pub fn reader_schema_for_path(path: &Path) -> Result<Option<SchemaRef>, LoadErro
     Ok(load_reader_schema(&metadata))
 }
 
+/// The root field index of each of `columns` in the file's Arrow schema, or
+/// `None` when any of them is absent. `None` makes the reader decode every
+/// column, so the missing name is reported by the batch-schema lookup that
+/// resolves the mapping, with its usual error.
+pub(super) fn projection_roots(
+    metadata: &ArrowReaderMetadata,
+    columns: &[String],
+) -> Option<Vec<usize>> {
+    let schema = metadata.schema();
+    columns
+        .iter()
+        .map(|name| schema.index_of(name).ok())
+        .collect()
+}
+
+/// How many root columns the input file holds and how many of them a load
+/// decodes for `columns` (issue #5199): the projected count, or every column
+/// when [`projection_roots`] gives `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputColumns {
+    pub total: u64,
+    pub read: u64,
+}
+
+impl InputColumns {
+    pub(super) fn of(metadata: &ArrowReaderMetadata, columns: &[String]) -> InputColumns {
+        let total = metadata.schema().fields().len();
+        let read = projection_roots(metadata, columns).map_or(total, |roots| roots.len());
+        InputColumns {
+            total: total as u64,
+            read: read as u64,
+        }
+    }
+}
+
 /// The Arrow batch size each of `k` stride cursors decodes at (issue #2613).
 /// A round deals about `batch_rows / k` rows from each live cursor, so this
 /// is the most a cursor needs decoded ahead of a round; decoding `batch_rows`
@@ -298,6 +333,11 @@ pub(super) fn reader_batch_rows(batch_rows: usize, k: usize) -> usize {
 /// cursor deals rows in `batch_rows`-row blocks (the boundary
 /// [`cursor_take_spans`](super::logs::cursor_take_spans) never crosses). Passing `batch_rows` for both
 /// reproduces one Arrow batch per block exactly.
+///
+/// Each reader decodes only `columns` (the mapping's `source_columns`), in
+/// file order, when every one of them is in the file (issue #5199). When one
+/// is missing the reader decodes every column, so the mapping lookup on the
+/// batch raises its usual missing-column error.
 pub(super) fn open_stride_cursors<S: InputReaders>(
     source: &S,
     metadata: &ArrowReaderMetadata,
@@ -305,7 +345,11 @@ pub(super) fn open_stride_cursors<S: InputReaders>(
     k: usize,
     batch_rows: usize,
     reader_batch_rows: usize,
+    columns: &[String],
 ) -> Result<Vec<CursorState>, LoadError> {
+    let projection = projection_roots(metadata, columns).map(|roots| {
+        ProjectionMask::roots(metadata.metadata().file_metadata().schema_descr(), roots)
+    });
     let mut group_file_base = Vec::with_capacity(row_group_lens.len());
     let mut running = 0u64;
     for &len in row_group_lens {
@@ -347,8 +391,11 @@ pub(super) fn open_stride_cursors<S: InputReaders>(
         let partition_base = group_file_base[range.start];
         let partition_rows = row_group_lens[range.clone()].iter().sum();
         let file = source.open()?;
-        let builder =
+        let mut builder =
             ParquetRecordBatchReaderBuilder::new_with_metadata(file, cursor_metadata.clone());
+        if let Some(mask) = &projection {
+            builder = builder.with_projection(mask.clone());
+        }
         let reader = builder
             .with_row_groups(range.collect())
             .with_batch_size(reader_batch_rows)

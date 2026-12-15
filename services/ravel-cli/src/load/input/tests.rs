@@ -137,7 +137,7 @@ fn footer_batch_bytes_caps_the_batch_at_the_files_rows() {
 #[test]
 fn load_setup_parses_the_footer_once() {
     const GROUPS: usize = 8;
-    let (_dir, pq, _m) = multi_row_group_fixture(GROUPS);
+    let (_dir, pq, m) = multi_row_group_fixture(GROUPS);
     let source = CountingInput::new(&pq);
 
     // The exact setup sequence `run_load` runs, driven through the counting
@@ -161,6 +161,7 @@ fn load_setup_parses_the_footer_once() {
         cursor_count,
         1024,
         1024,
+        &m.source_columns(),
     )
     .expect("cursors");
     assert_eq!(cursors.len(), GROUPS, "one cursor per row group");

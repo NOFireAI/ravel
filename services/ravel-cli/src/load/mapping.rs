@@ -148,7 +148,31 @@ pub struct Mapping {
     pub attrs_map_column: Option<String>,
 }
 
+/// Sort and deduplicate a list of source column names.
+fn sorted_columns<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut columns: Vec<String> = names.cloned().collect();
+    columns.sort();
+    columns.dedup();
+    columns
+}
+
 impl Mapping {
+    /// The Parquet columns `ravel-cli load` reads for this mapping, sorted and
+    /// deduplicated. `attrs_map_column` is not among them: only export writes
+    /// it.
+    pub fn source_columns(&self) -> Vec<String> {
+        sorted_columns(
+            std::iter::once(&self.ts_column)
+                .chain(self.body_column.iter())
+                .chain(self.severity_number_column.iter())
+                .chain(self.severity_text_column.iter())
+                .chain(self.trace_id_column.iter())
+                .chain(self.span_id_column.iter())
+                .chain(self.resource_attributes.iter().map(|a| &a.column))
+                .chain(self.attributes.iter().map(|a| &a.column)),
+        )
+    }
+
     /// The checks a logs mapping fails before any Parquet byte is read: an
     /// entry with `map_key` must declare `type = "str"`, since a map entry's
     /// value is a string.
@@ -550,6 +574,22 @@ pub struct MetricsMapping {
 }
 
 impl MetricsMapping {
+    /// The Parquet columns `ravel-cli load` reads for this mapping, sorted and
+    /// deduplicated.
+    pub fn source_columns(&self) -> Vec<String> {
+        sorted_columns(
+            self.name_column
+                .iter()
+                .chain([&self.value_column, &self.ts_column])
+                .chain(self.labels.iter().map(|l| &l.column))
+                .chain(
+                    self.histogram
+                        .iter()
+                        .flat_map(|h| [&h.le_column, &h.sum_column, &h.count_column]),
+                ),
+        )
+    }
+
     /// `true` when this mapping describes a classic histogram.
     pub fn is_histogram(&self) -> bool {
         self.histogram.is_some()
@@ -840,6 +880,27 @@ pub struct SpansMapping {
 }
 
 impl SpansMapping {
+    /// The Parquet columns `ravel-cli load` reads for this mapping, sorted and
+    /// deduplicated, `attrs_map_column` included.
+    pub fn source_columns(&self) -> Vec<String> {
+        sorted_columns(
+            [
+                &self.trace_id_column,
+                &self.span_id_column,
+                &self.name_column,
+                &self.start_ts_column,
+                &self.end_ts_column,
+            ]
+            .into_iter()
+            .chain(self.parent_span_id_column.iter())
+            .chain(self.status_code_column.iter())
+            .chain(self.status_message_column.iter())
+            .chain(self.resource_attributes.iter().map(|a| &a.column))
+            .chain(self.attributes.iter().map(|a| &a.column))
+            .chain(self.attrs_map_column.iter()),
+        )
+    }
+
     /// Every mapped attribute column, resource ones first, paired with the
     /// precedence set it belongs to.
     fn mapped_attributes(&self) -> impl Iterator<Item = (&AttrMap, AttrScope)> {
