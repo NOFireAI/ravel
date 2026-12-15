@@ -3276,8 +3276,9 @@ mod tests {
         let snap = QueryAccountingSnapshot {
             s3_requests: [3, 5, 7],
             s3_bytes: [11, 13, 17],
-            // Non-zero on purpose: the wire message has no field for it until
-            // ADR-5171 task T1d, so it must decode back as zero.
+            // Carried (field 17, ADR-5171 decision 3), and a value no other
+            // field of this snapshot holds, so a decoder that reads it from
+            // another field or into another counter fails the equality below.
             s3_get_extra_requests: 29,
             cache_hits: 2,
             cache_misses: 4,
@@ -3334,13 +3335,18 @@ mod tests {
         );
         assert_eq!(
             round.s3_get_extra_requests(),
-            0,
-            "extra GET requests are not on the wire proto until ADR-5171 task T1d"
+            29,
+            "extra GET requests round-trip on the wire (field 17, ADR-5171 decision 3)"
         );
+        assert_eq!(
+            round.s3_requests(AccountedOp::Get),
+            3,
+            "the count of GET calls does not take the extra requests"
+        );
+        assert_eq!(round.total_s3_requests(), 3 + 5 + 7, "nor does the total");
         assert_eq!(
             round,
             QueryAccountingSnapshot {
-                s3_get_extra_requests: 0,
                 late_served_bytes: 0,
                 page_bytes_fetched: 0,
                 page_bytes_decoded: 0,
@@ -3352,6 +3358,341 @@ mod tests {
             },
             "every other field round-trips unchanged"
         );
+    }
+
+    /// `QueryAccountingSnapshot` as a build before field 17 declares it:
+    /// fields 1 to 16 and nothing else. It stands in for an older worker's
+    /// encoder and an older coordinator's decoder.
+    #[derive(Clone, Copy, PartialEq, prost::Message)]
+    struct AccountingBeforeField17 {
+        #[prost(uint64, tag = "1")]
+        s3_get_requests: u64,
+        #[prost(uint64, tag = "2")]
+        s3_list_requests: u64,
+        #[prost(uint64, tag = "3")]
+        s3_head_requests: u64,
+        #[prost(uint64, tag = "4")]
+        s3_get_bytes: u64,
+        #[prost(uint64, tag = "5")]
+        s3_list_bytes: u64,
+        #[prost(uint64, tag = "6")]
+        s3_head_bytes: u64,
+        #[prost(uint64, tag = "7")]
+        cache_hits: u64,
+        #[prost(uint64, tag = "8")]
+        cache_misses: u64,
+        #[prost(uint64, tag = "9")]
+        cache_bytes: u64,
+        #[prost(uint64, tag = "10")]
+        decompressed_bytes: u64,
+        #[prost(uint64, tag = "11")]
+        segments_opened: u64,
+        #[prost(uint64, tag = "12")]
+        segments_pruned: u64,
+        #[prost(uint64, tag = "13")]
+        series_matched: u64,
+        #[prost(uint64, tag = "14")]
+        bytes_reused: u64,
+        #[prost(uint64, tag = "15")]
+        peak_intermediate_bytes: u64,
+        #[prost(uint64, tag = "16")]
+        data_objects_touched: u64,
+    }
+
+    /// The wire message whose field `n` holds `c[n - 1]`, for fields 1 to 17.
+    fn wire_accounting(c: [u64; 17]) -> pb::QueryAccountingSnapshot {
+        pb::QueryAccountingSnapshot {
+            s3_get_requests: c[0],
+            s3_list_requests: c[1],
+            s3_head_requests: c[2],
+            s3_get_bytes: c[3],
+            s3_list_bytes: c[4],
+            s3_head_bytes: c[5],
+            cache_hits: c[6],
+            cache_misses: c[7],
+            cache_bytes: c[8],
+            decompressed_bytes: c[9],
+            segments_opened: c[10],
+            segments_pruned: c[11],
+            series_matched: c[12],
+            bytes_reused: c[13],
+            peak_intermediate_bytes: c[14],
+            data_objects_touched: c[15],
+            s3_get_extra_requests: c[16],
+        }
+    }
+
+    /// Fields 1 to 16 of [`wire_accounting`], as the older build declares them.
+    fn before_field_17(c: [u64; 17]) -> AccountingBeforeField17 {
+        AccountingBeforeField17 {
+            s3_get_requests: c[0],
+            s3_list_requests: c[1],
+            s3_head_requests: c[2],
+            s3_get_bytes: c[3],
+            s3_list_bytes: c[4],
+            s3_head_bytes: c[5],
+            cache_hits: c[6],
+            cache_misses: c[7],
+            cache_bytes: c[8],
+            decompressed_bytes: c[9],
+            segments_opened: c[10],
+            segments_pruned: c[11],
+            series_matched: c[12],
+            bytes_reused: c[13],
+            peak_intermediate_bytes: c[14],
+            data_objects_touched: c[15],
+        }
+    }
+
+    /// The in-memory snapshot [`wire_accounting`] of the same counters decodes
+    /// to, written out field by field rather than through `decode_accounting`.
+    fn snapshot_of_wire(c: [u64; 17]) -> QueryAccountingSnapshot {
+        QueryAccountingSnapshot {
+            s3_requests: [c[0], c[1], c[2]],
+            s3_bytes: [c[3], c[4], c[5]],
+            cache_hits: c[6],
+            cache_misses: c[7],
+            cache_bytes: c[8],
+            decompressed_bytes: c[9],
+            segments_opened: c[10],
+            segments_pruned: c[11],
+            series_matched: c[12],
+            bytes_reused: c[13],
+            peak_intermediate_bytes: c[14],
+            data_objects_touched: c[15],
+            s3_get_extra_requests: c[16],
+            ..QueryAccountingSnapshot::default()
+        }
+    }
+
+    /// Field `n` holds the value `n` for fields 1 to 16, and field 17 holds
+    /// `extra`.
+    fn numbered(extra: u64) -> [u64; 17] {
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, extra]
+    }
+
+    /// Fields 1 to 16 of `numbered` as protobuf bytes, written out by hand:
+    /// one varint tag (`field << 3`, wire type 0) and one varint value per
+    /// field. Field 16's tag is 128, which takes the two bytes `0x80 0x01`.
+    const FIELDS_1_TO_16: [u8; 33] = [
+        0x08, 1, 0x10, 2, 0x18, 3, 0x20, 4, 0x28, 5, 0x30, 6, 0x38, 7, 0x40, 8, 0x48, 9, 0x50, 10,
+        0x58, 11, 0x60, 12, 0x68, 13, 0x70, 14, 0x78, 15, 0x80, 0x01, 16,
+    ];
+
+    /// `FIELDS_1_TO_16` followed by field 17 holding `u64::MAX`: tag 136
+    /// (`17 << 3`) as `0x88 0x01`, then the ten-byte varint of `u64::MAX`.
+    fn fields_1_to_17_at_u64_max() -> Vec<u8> {
+        let mut bytes = FIELDS_1_TO_16.to_vec();
+        bytes.extend_from_slice(&[0x88, 0x01]);
+        bytes.extend_from_slice(&[0xff; 9]);
+        bytes.push(0x01);
+        bytes
+    }
+
+    /// The extra GET requests survive encode, the wire bytes and decode, at
+    /// `u64::MAX` too, and sit on the wire as field 17 (ADR-5171 decision 3).
+    ///
+    /// FLIP: drop `s3_get_extra_requests` from `encode_accounting` and every
+    /// non-zero case decodes to 0; read it in `decode_accounting` into
+    /// `s3_requests[Get]` or any other counter and the equality fails on both
+    /// counters.
+    #[test]
+    fn extra_get_requests_round_trip_through_the_wire_bytes() {
+        use prost::Message;
+        for extra in [0, 1, 29, u64::from(u32::MAX) + 1, u64::MAX - 1, u64::MAX] {
+            let snap = snapshot_of_wire(numbered(extra));
+            let bytes = encode_accounting(&snap).encode_to_vec();
+            let decoded = pb::QueryAccountingSnapshot::decode(bytes.as_slice()).expect("decodes");
+            let round = decode_accounting(decoded);
+            assert_eq!(round.s3_get_extra_requests(), extra);
+            assert_eq!(round, snap, "extra = {extra}");
+        }
+
+        let mut with_29 = FIELDS_1_TO_16.to_vec();
+        with_29.extend_from_slice(&[0x88, 0x01, 29]);
+        assert_eq!(
+            encode_accounting(&snapshot_of_wire(numbered(29))).encode_to_vec(),
+            with_29,
+            "field 17, one varint"
+        );
+        assert_eq!(
+            encode_accounting(&snapshot_of_wire(numbered(u64::MAX))).encode_to_vec(),
+            fields_1_to_17_at_u64_max()
+        );
+    }
+
+    /// A message with no field 17 decodes to 0 extra requests and every other
+    /// counter unchanged, whichever way the message was built: the generated
+    /// type with the field at its default, raw bytes that hold fields 1 to 16
+    /// only, and the bytes a build before the field encodes.
+    #[test]
+    fn a_snapshot_without_field_17_decodes_to_zero_extra_requests() {
+        use prost::Message;
+        let want = QueryAccountingSnapshot {
+            s3_requests: [1, 2, 3],
+            s3_bytes: [4, 5, 6],
+            s3_get_extra_requests: 0,
+            cache_hits: 7,
+            cache_misses: 8,
+            cache_bytes: 9,
+            decompressed_bytes: 10,
+            segments_opened: 11,
+            segments_pruned: 12,
+            series_matched: 13,
+            bytes_reused: 14,
+            peak_intermediate_bytes: 15,
+            data_objects_touched: 16,
+            ..QueryAccountingSnapshot::default()
+        };
+
+        let defaulted = pb::QueryAccountingSnapshot {
+            s3_get_requests: 1,
+            s3_list_requests: 2,
+            s3_head_requests: 3,
+            s3_get_bytes: 4,
+            s3_list_bytes: 5,
+            s3_head_bytes: 6,
+            cache_hits: 7,
+            cache_misses: 8,
+            cache_bytes: 9,
+            decompressed_bytes: 10,
+            segments_opened: 11,
+            segments_pruned: 12,
+            series_matched: 13,
+            bytes_reused: 14,
+            peak_intermediate_bytes: 15,
+            data_objects_touched: 16,
+            ..pb::QueryAccountingSnapshot::default()
+        };
+        assert_eq!(decode_accounting(defaulted), want);
+
+        let raw = pb::QueryAccountingSnapshot::decode(FIELDS_1_TO_16.as_slice())
+            .expect("fields 1 to 16 decode");
+        assert_eq!(raw, defaulted);
+        assert_eq!(decode_accounting(raw), want);
+
+        let older_bytes = before_field_17(numbered(0)).encode_to_vec();
+        assert_eq!(
+            older_bytes, FIELDS_1_TO_16,
+            "an older encoder writes exactly the hand-written bytes"
+        );
+        let from_older =
+            pb::QueryAccountingSnapshot::decode(older_bytes.as_slice()).expect("decodes");
+        assert_eq!(decode_accounting(from_older), want);
+    }
+
+    /// A decoder that does not know field 17 reads this build's message
+    /// without error and with fields 1 to 16 unchanged, so no protocol version
+    /// bump is needed for it (ADR-5171 decision 3).
+    #[test]
+    fn a_decoder_without_field_17_reads_this_builds_message() {
+        use prost::Message;
+        for extra in [29, u64::MAX] {
+            let bytes = encode_accounting(&snapshot_of_wire(numbered(extra))).encode_to_vec();
+            assert!(
+                bytes.len() > FIELDS_1_TO_16.len(),
+                "field 17 is on the wire"
+            );
+            assert_eq!(bytes[..FIELDS_1_TO_16.len()], FIELDS_1_TO_16);
+            let older = AccountingBeforeField17::decode(bytes.as_slice())
+                .expect("an older decoder skips field 17");
+            assert_eq!(older, before_field_17(numbered(0)), "extra = {extra}");
+        }
+    }
+
+    /// A message cut inside field 17 is a decode error, not a smaller count:
+    /// each cut that leaves part of the field's tag or value fails, and the cut
+    /// that removes the field whole decodes to 0 extra requests.
+    #[test]
+    fn a_message_truncated_inside_field_17_is_a_decode_error() {
+        use prost::Message;
+        let bytes = fields_1_to_17_at_u64_max();
+        assert_eq!(bytes.len(), FIELDS_1_TO_16.len() + 12);
+        for kept in FIELDS_1_TO_16.len() + 1..bytes.len() {
+            assert!(
+                pb::QueryAccountingSnapshot::decode(&bytes[..kept]).is_err(),
+                "{kept} bytes kept"
+            );
+        }
+        let whole = pb::QueryAccountingSnapshot::decode(bytes.as_slice()).expect("decodes");
+        assert_eq!(decode_accounting(whole).s3_get_extra_requests(), u64::MAX);
+        let without = pb::QueryAccountingSnapshot::decode(&bytes[..FIELDS_1_TO_16.len()])
+            .expect("fields 1 to 16 decode");
+        assert_eq!(
+            decode_accounting(without),
+            snapshot_of_wire(numbered(0)),
+            "the field removed whole reads as 0 extra requests"
+        );
+    }
+
+    /// Counters biased to the values a varint codec gets wrong.
+    fn arb_counter() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            Just(0u64),
+            Just(1u64),
+            Just(u64::MAX),
+            any::<u64>(),
+            0u64..=300,
+        ]
+    }
+
+    proptest! {
+        /// For arbitrary counters in fields 1 to 17: each wire field decodes
+        /// into its own counter, encode after decode gives back the same
+        /// message through bytes, a decoder without field 17 reads fields 1 to
+        /// 16 of those bytes, and what an encoder without field 17 writes
+        /// decodes here to the same counters with 0 extra requests.
+        #[test]
+        fn accounting_round_trips_with_and_without_field_17(
+            c in prop::array::uniform17(arb_counter()),
+        ) {
+            use prost::Message;
+            let wire = wire_accounting(c);
+            let snap = decode_accounting(wire);
+            prop_assert_eq!(snap, snapshot_of_wire(c));
+            prop_assert_eq!(snap.s3_get_extra_requests(), c[16]);
+            prop_assert_eq!(snap.s3_requests(AccountedOp::Get), c[0]);
+
+            let bytes = encode_accounting(&snap).encode_to_vec();
+            let back = pb::QueryAccountingSnapshot::decode(bytes.as_slice());
+            prop_assert_eq!(back, Ok(wire));
+
+            let older = AccountingBeforeField17::decode(bytes.as_slice());
+            prop_assert_eq!(older, Ok(before_field_17(c)));
+
+            let older_bytes = before_field_17(c).encode_to_vec();
+            let from_older = pb::QueryAccountingSnapshot::decode(older_bytes.as_slice());
+            prop_assert_eq!(
+                from_older.map(decode_accounting),
+                Ok(QueryAccountingSnapshot {
+                    s3_get_extra_requests: 0,
+                    ..snap
+                })
+            );
+        }
+
+        /// Truncated and bit-flipped accounting bytes either fail to decode or
+        /// decode to a message that `decode_accounting` and `encode_accounting`
+        /// carry unchanged. Neither panics.
+        #[test]
+        fn truncated_or_corrupt_accounting_bytes_decode_or_fail_typed(
+            c in prop::array::uniform17(arb_counter()),
+            cut in any::<prop::sample::Index>(),
+            flip in prop::option::of((any::<prop::sample::Index>(), 1u8..=255)),
+        ) {
+            use prost::Message;
+            let mut bytes = wire_accounting(c).encode_to_vec();
+            if let Some((at, mask)) = flip
+                && !bytes.is_empty()
+            {
+                let at = at.index(bytes.len());
+                bytes[at] ^= mask;
+            }
+            bytes.truncate(cut.index(bytes.len() + 1));
+            if let Ok(decoded) = pb::QueryAccountingSnapshot::decode(bytes.as_slice()) {
+                prop_assert_eq!(encode_accounting(&decode_accounting(decoded)), decoded);
+            }
+        }
     }
 
     #[test]
