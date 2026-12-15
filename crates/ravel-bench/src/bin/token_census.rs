@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use ravel_bench::token_census::count_index::{
-    self, BoundedCiBuilder, BoundedRun, CiRule, count_mismatches,
+    self, BoundedCiBuilder, BoundedRun, CiRule, bounded_mismatches,
 };
 use ravel_bench::token_census::{
     self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
@@ -623,10 +623,7 @@ async fn census_output(
             built.rows, built.blocks, census.rows, census.blocks
         ));
     }
-    let mut mismatches = count_mismatches(&built.passing, &census.count_index.passing);
-    if built.encoded.digest() != census.count_index.approved_digest {
-        mismatches += 1;
-    }
+    let mismatches = bounded_mismatches(&built, &census.count_index);
     let group = CiGroup {
         output,
         terms_passing: built.terms_passing,

@@ -1363,6 +1363,53 @@ pub fn bounded_output(
     b.finish()
 }
 
+/// How far a bounded build of one output is from the full census's count
+/// index of the same output: the terms passing the rule whose block counts or
+/// counts differ or that one side lacks, plus 1 when the encoded indexes
+/// differ in any byte.
+pub fn bounded_mismatches(built: &BoundedCi, census: &CountIndexCensus) -> u64 {
+    let mut n = count_mismatches(&built.passing, &census.passing);
+    if built.encoded.digest() != census.approved_digest {
+        n += 1;
+    }
+    n
+}
+
+/// Resolves `tenant`'s served logs objects through `data` and builds each
+/// compaction output's approved count index with the bounded builder, one
+/// output at a time, each object read whole once per pass.
+pub async fn probe_build(
+    data: Arc<dyn ObjectStoreBackend>,
+    tenant: ravel_types::TenantHash,
+    now_ns: i64,
+    shard_count: Option<u32>,
+    width: usize,
+) -> Result<Vec<(OutputKey, CiEncoded)>, String> {
+    let served =
+        crate::token_census_tenant::resolve_served(Arc::clone(&data), tenant, now_ns, shard_count)
+            .await?;
+    let cfg = RlogConfig::default();
+    let mut built = Vec::new();
+    for (key, segs) in served.outputs() {
+        let mut b = BoundedCiBuilder::new(CiRule::APPROVED, width);
+        for exact in [false, true] {
+            if exact {
+                b.start_exact()?;
+            }
+            for seg in &segs {
+                let k = &seg.data_object_key;
+                let got = data
+                    .get(k, GetRange::Full)
+                    .await
+                    .map_err(|e| format!("get {k}: {e}"))?;
+                bounded_object(&mut b, k, &got.data, &cfg)?;
+            }
+        }
+        built.push((key, b.finish()?.encoded));
+    }
+    Ok(built)
+}
+
 /// Count index share at or under which a cell may go (ADR-5165).
 pub const CI_GO_SHARE: f64 = 0.02;
 /// Count index share above which a cell stops.
@@ -1570,10 +1617,17 @@ pub fn decision_lines(
     let band = |cell: &str, name: &str, go: f64, stop: f64| -> String {
         match figures.iter().find(|f| f.name == name) {
             Some(f) if f.noisy => format!("ci_decide {cell} refused: {name} is noisy; no decision"),
-            Some(Figure { value: Some(v), .. }) => format!(
-                "ci_decide {cell} {} {name}={v:.6} (GO <= {go}, STOP > {stop})",
-                decision_name(decide_band(*v, go, stop))
-            ),
+            Some(Figure { value: Some(v), .. }) => {
+                let shown = if v.fract() == 0.0 && v.abs() < 1e15 {
+                    format!("{}", *v as i64)
+                } else {
+                    format!("{v:.6}")
+                };
+                format!(
+                    "ci_decide {cell} {} {name}={shown} (GO <= {go}, STOP > {stop})",
+                    decision_name(decide_band(*v, go, stop))
+                )
+            }
             _ => format!("ci_decide {cell} missing: {name} absent"),
         }
     };
@@ -2028,4 +2082,844 @@ pub async fn probe_delete_prefix(
             .map_err(|e| format!("delete {key}: {e}"))?;
     }
     Ok(keys.len() as u64)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::token_census::{Census, CensusBuilder, CensusConfig, census, rlog_object};
+    use ravel_object_store::memory::MemoryStore;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn cfg(terms: &[&str]) -> CensusConfig {
+        CensusConfig {
+            indexing: true,
+            tokenize: false,
+            row_sets: false,
+            keep_encoded: true,
+            splits: false,
+            count_index: true,
+            query_terms: terms.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// Bodies of each block of a unit of `blocks` blocks, `rows(b)` for block
+    /// `b`.
+    fn bodies(blocks: u64, rows: impl Fn(u64) -> Vec<String>) -> Vec<Vec<String>> {
+        (0..blocks).map(rows).collect()
+    }
+
+    /// One unit over `blocks` (block `b`'s body page at `b * 1000`, `100 + b`
+    /// bytes long), as the census builds it.
+    fn unit_census(blocks: &[Vec<String>], config: CensusConfig) -> Census {
+        let mut b = CensusBuilder::new(config);
+        let o = b.begin_object("k", b"object").unwrap();
+        for (i, rows) in blocks.iter().enumerate() {
+            let i = i as u64;
+            b.add_block(
+                o,
+                (i * 1000, 100 + i),
+                rows.iter().map(|r| Some(r.as_bytes())),
+            )
+            .unwrap();
+        }
+        b.finish().unwrap()
+    }
+
+    /// The bounded builder over the same blocks.
+    fn unit_bounded(blocks: &[Vec<String>], rule: CiRule, width: usize) -> BoundedCi {
+        let mut b = BoundedCiBuilder::new(rule, width).keep_counts();
+        for exact in [false, true] {
+            if exact {
+                b.start_exact().unwrap();
+            }
+            for rows in blocks {
+                b.add_block(rows.iter().map(|r| Some(r.as_bytes())))
+                    .unwrap();
+            }
+        }
+        b.finish().unwrap()
+    }
+
+    /// Every term's counts straight from the bodies: per block, the distinct
+    /// rows whose tokens hold it.
+    fn oracle(blocks: &[Vec<String>]) -> BTreeMap<Vec<u8>, BlockCounts> {
+        let mut per: BTreeMap<Vec<u8>, BTreeMap<u64, BTreeSet<usize>>> = BTreeMap::new();
+        for (b, rows) in blocks.iter().enumerate() {
+            for (r, body) in rows.iter().enumerate() {
+                for_each_token_bytes(body.as_bytes(), |t| {
+                    per.entry(t.to_vec())
+                        .or_default()
+                        .entry(b as u64)
+                        .or_default()
+                        .insert(r);
+                });
+            }
+        }
+        per.into_iter()
+            .map(|(t, m)| (t, m.into_iter().map(|(b, s)| (b, s.len() as u64)).collect()))
+            .collect()
+    }
+
+    /// 32 blocks. Per block, row 1 holds `all`, `half` in even blocks,
+    /// `three` in 0, 10 and 20, `two` in 5 and 6 and `one` in 7; row 2 holds
+    /// `all`, and `half` in block 0; odd blocks add a row 3 of `all`.
+    ///
+    /// | term | blocks | counts | passes 1/16 of 32 |
+    /// |---|---|---|---|
+    /// | all | 32 | 2 even, 3 odd | yes |
+    /// | half | 16 | 2 in block 0, else 1 | yes |
+    /// | three | 3 | 1 | yes (48 > 32) |
+    /// | two | 2 | 1 | no (32 = 32) |
+    /// | one | 1 | 1 | no |
+    fn ci_fixture() -> Vec<Vec<String>> {
+        bodies(32, |b| {
+            let mut r1 = vec!["all"];
+            if b % 2 == 0 {
+                r1.push("half");
+            }
+            if [0, 10, 20].contains(&b) {
+                r1.push("three");
+            }
+            if b == 5 || b == 6 {
+                r1.push("two");
+            }
+            if b == 7 {
+                r1.push("one");
+            }
+            let mut rows = vec![
+                r1.join(" "),
+                if b == 0 { "all half" } else { "all" }.to_string(),
+            ];
+            if b % 2 == 1 {
+                rows.push("all".to_string());
+            }
+            rows
+        })
+    }
+
+    /// `all`: a dense vector, width byte 2 then 2, 3, 2, 3, .. at 2 bits.
+    const ALL_DENSE: [u8; 9] = [2, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE];
+    /// `half`: the even-block bitset, then counts minus one (1, then zeros) at
+    /// width 1.
+    const HALF_BITSET: [u8; 7] = [0x55, 0x55, 0x55, 0x55, 1, 0x01, 0x00];
+    /// `three`: blocks 0, 10 and 20, then three zeros at width 0.
+    const THREE_BITSET: [u8; 5] = [0x01, 0x04, 0x10, 0x00, 0];
+    /// The zstd-encoded dictionaries (blocks and sparse index), as zstd level
+    /// 3 encodes them.
+    const DICT_3_TERMS: u64 = 53;
+    const DICT_2_TERMS: u64 = 43;
+
+    #[test]
+    fn exact_ci_bytes_above_and_below_one_sixteenth_and_under_a_cap_that_bites() {
+        let blocks = ci_fixture();
+        let c = unit_census(&blocks, cfg(&[]));
+        assert_eq!((c.blocks, c.rows), (32, 32 * 2 + 16));
+        let ci = &c.count_index;
+        let a = ci.approved();
+        assert_eq!(
+            (a.terms_passing, a.terms_passing_max, a.terms_indexed),
+            (3, 3, 3)
+        );
+        assert_eq!((a.dense_terms, a.bitset_terms, a.left_out), (1, 2, None));
+        // Metadata: tokenizer id 1 + 19, rule id 1 + 26, divisor 1, cap 4096
+        // 2, blocks 1, terms 1, three 1-byte layer lengths.
+        assert_eq!(
+            a.bytes,
+            CiLayerBytes {
+                dictionary: DICT_3_TERMS,
+                payload: 9 + 7 + 5,
+                metadata: 20 + 27 + 1 + 2 + 1 + 1 + 3,
+            }
+        );
+
+        // The same index from the encoder, every layer byte for byte.
+        let counts = oracle(&blocks);
+        let rule = CiRule::APPROVED;
+        let terms: Vec<&Vec<u8>> = counts.keys().collect();
+        let dfs: Vec<u64> = counts.values().map(|c| c.len() as u64).collect();
+        let (enc, sel) =
+            encode_selection(&terms, &dfs, 32, rule, |i| Ok(counts[terms[i]].clone())).unwrap();
+        assert_eq!(enc.digest(), ci.approved_digest);
+        let want_payload: Vec<u8> = [&ALL_DENSE[..], &HALF_BITSET, &THREE_BITSET].concat();
+        assert_eq!(enc.payload, want_payload);
+        assert_eq!(sel.passing, 3);
+        for t in ["all", "half", "three"] {
+            assert_eq!(
+                enc.lookup(t.as_bytes()).unwrap().as_ref(),
+                Some(&counts[t.as_bytes()]),
+                "{t}"
+            );
+        }
+        for t in ["two", "one", "absent", "a", "zz"] {
+            assert_eq!(enc.lookup(t.as_bytes()).unwrap(), None, "{t}");
+        }
+        let meta = CiMeta::parse(&enc.metadata).unwrap();
+        assert_eq!(
+            (
+                meta.divisor,
+                meta.cap,
+                meta.blocks,
+                meta.terms,
+                meta.payload_len
+            ),
+            (16, 4096, 32, 3, 21)
+        );
+
+        // A cap of 2 keeps the two terms in the most blocks and leaves out
+        // `three`, in 3 of 32.
+        let (capped, sel) = encode_selection(&terms, &dfs, 32, CiRule::new(16, 2), |i| {
+            Ok(counts[terms[i]].clone())
+        })
+        .unwrap();
+        assert_eq!((sel.passing, sel.left_out), (3, Some((3, 32))));
+        assert_eq!(capped.payload, [&ALL_DENSE[..], &HALF_BITSET].concat());
+        assert_eq!(
+            capped.bytes(),
+            CiLayerBytes {
+                dictionary: DICT_2_TERMS,
+                payload: 16,
+                metadata: 20 + 27 + 1 + 1 + 1 + 1 + 3,
+            }
+        );
+        assert_eq!(capped.lookup(b"three").unwrap(), None);
+
+        // At 1/64 and 1/256 of 32 blocks every term passes; their metadata
+        // carries divisor 64 in 1 byte and 256 in 2.
+        assert_eq!(ci.rules[1].terms_passing, 5);
+        assert_eq!(ci.rules[2].terms_passing, 5);
+        assert_eq!(ci.rules[2].bytes.metadata, ci.rules[1].bytes.metadata + 1);
+        // One object: the per-object variant is the output's index.
+        assert_eq!(ci.per_object[0].bytes, a.bytes);
+        assert_eq!(ci.per_object[1].bytes, a.bytes);
+    }
+
+    #[test]
+    fn the_count_index_leaves_the_base_layers_and_the_peak_byte_identical() {
+        let blocks = ci_fixture();
+        let with = unit_census(&blocks, cfg(&["all"]));
+        let without = unit_census(
+            &blocks,
+            CensusConfig {
+                count_index: false,
+                ..cfg(&["all"])
+            },
+        );
+        assert_eq!(without.count_index, CountIndexCensus::default());
+        assert_ne!(with.count_index, CountIndexCensus::default());
+        assert_eq!(with.layers, without.layers);
+        assert_eq!(with.encoded, without.encoded);
+        assert_eq!(with.queries, without.queries);
+        assert_eq!(with.peak_tracked_bytes, without.peak_tracked_bytes);
+        assert_eq!(with.distinct_term_blocks, without.distinct_term_blocks);
+    }
+
+    #[test]
+    fn the_dense_or_bitset_choice_is_the_smaller_per_term() {
+        let mut out = Vec::new();
+        // Sparse: 5 bytes either way, the bitset on a tie.
+        let sparse = [(0, 1), (10, 1), (20, 1)];
+        assert_eq!(encode_counts(&sparse, 32, &mut out), Ok(CiForm::Bitset));
+        assert_eq!(out, THREE_BITSET);
+        // Every block, counts 2 and 3: dense 9 bytes, the bitset 4 + 9.
+        let every: Vec<(u64, u64)> = (0..32).map(|b| (b, 2 + b % 2)).collect();
+        out.clear();
+        assert_eq!(encode_counts(&every, 32, &mut out), Ok(CiForm::Dense));
+        assert_eq!(out, ALL_DENSE);
+        // Every block at count 2: dense 1 + 8, the bitset 4 + 1 + 4: a tie.
+        let twos: Vec<(u64, u64)> = (0..32).map(|b| (b, 2)).collect();
+        out.clear();
+        assert_eq!(encode_counts(&twos, 32, &mut out), Ok(CiForm::Bitset));
+        assert_eq!(out.len(), 9);
+        // Half the blocks with large counts: the bitset carries 16 counts,
+        // dense 32 at the same width, so the bitset wins.
+        let half_big: Vec<(u64, u64)> = (0..32).step_by(2).map(|b| (b, 200)).collect();
+        out.clear();
+        assert_eq!(encode_counts(&half_big, 32, &mut out), Ok(CiForm::Bitset));
+        assert_eq!(out.len(), 4 + 1 + 16);
+        for (counts, form) in [
+            (&sparse[..], CiForm::Bitset),
+            (&every[..], CiForm::Dense),
+            (&twos[..], CiForm::Bitset),
+            (&half_big[..], CiForm::Bitset),
+        ] {
+            let mut buf = Vec::new();
+            assert_eq!(encode_counts(counts, 32, &mut buf), Ok(form));
+            assert_eq!(
+                decode_counts(&buf, form, counts.len() as u64, 32).unwrap(),
+                counts
+            );
+        }
+        // Out of order, a zero count and a block past the unit are refused.
+        assert!(encode_counts(&[(3, 1), (2, 1)], 32, &mut out).is_err());
+        assert!(encode_counts(&[(3, 0)], 32, &mut out).is_err());
+        assert!(encode_counts(&[(32, 1)], 32, &mut out).is_err());
+    }
+
+    #[test]
+    fn the_cap_chooses_by_block_frequency_then_term_bytes() {
+        // c in 9 blocks, a and b in 5 (a first by bytes), d in 1.
+        let sel = select_terms(&["b", "a", "c", "d"], &[5, 5, 9, 1], 10, CiRule::new(16, 2));
+        assert_eq!(sel.chosen, [1, 2]);
+        assert_eq!((sel.passing, sel.left_out), (4, Some((5, 10))));
+        // Below the threshold nothing passes, and nothing is left out.
+        let sel = select_terms(&["a"], &[1], 16, CiRule::new(16, 2));
+        assert_eq!((sel.chosen.len(), sel.passing, sel.left_out), (0, 0, None));
+    }
+
+    /// Two blocks. Block 0 holds three rows of `a0000` .. `a4096` (4,097
+    /// terms in one block, 3 rows each) and `zz0` .. `zz2`; block 1 holds
+    /// `zz0` .. `zz2`. 4,100 terms pass (16 > 2); the cap keeps the three
+    /// `zz` terms, in 2 blocks with 2 rows, over `a` terms with 3 rows in 1
+    /// block, then `a0000` .. `a4092` by bytes.
+    fn cap_fixture() -> Vec<Vec<String>> {
+        let a: Vec<String> = (0..4_097).map(|i| format!("a{i:04}")).collect();
+        let row = a.join(" ");
+        vec![
+            vec![row.clone(), row.clone(), row, "zz0 zz1 zz2".to_string()],
+            vec!["zz0 zz1 zz2".to_string()],
+        ]
+    }
+
+    #[test]
+    fn a_cap_that_bites_keeps_the_terms_in_the_most_blocks_not_the_most_rows() {
+        let blocks = cap_fixture();
+        for (path, enc, sel_passing, left_out) in [
+            {
+                let c = unit_census(&blocks, cfg(&[]));
+                let a = *c.count_index.approved();
+                ("census", None, a.terms_passing, a.left_out_share())
+            },
+            {
+                let b = unit_bounded(&blocks, CiRule::APPROVED, 1 << 12);
+                ("bounded", Some(b.encoded), b.terms_passing, f64::NAN)
+            },
+        ] {
+            assert_eq!(sel_passing, 4_100, "{path}");
+            if let Some(enc) = enc {
+                assert_eq!(enc.terms, 4_096, "{path}");
+                for kept in ["zz0", "zz1", "zz2", "a0000", "a4092"] {
+                    assert!(
+                        enc.lookup(kept.as_bytes()).unwrap().is_some(),
+                        "{path} {kept}"
+                    );
+                }
+                for dropped in ["a4093", "a4096"] {
+                    assert_eq!(
+                        enc.lookup(dropped.as_bytes()).unwrap(),
+                        None,
+                        "{path} {dropped}"
+                    );
+                }
+                assert_eq!(enc.lookup(b"zz1").unwrap(), Some(vec![(0, 1), (1, 1)]));
+            } else {
+                // The most frequent term left out is in 1 of 2 blocks.
+                assert_eq!(left_out.to_bits(), 0.5f64.to_bits(), "{path}");
+            }
+        }
+        let c = unit_census(&blocks, cfg(&[]));
+        let b = unit_bounded(&blocks, CiRule::APPROVED, 1 << 12);
+        assert_eq!(bounded_mismatches(&b, &c.count_index), 0);
+    }
+
+    /// 64 blocks: `every` in each; `early` in blocks 0 to 8; `late` in block
+    /// 0 and then 56 to 63, crossing 1/16 only in the last eighth; `rare` in
+    /// 3 and 40 (2 * 16 = 32, not past 64); ten terms unique to each block; and in
+    /// block 0 a second row with `late` and `every`.
+    fn late_fixture() -> Vec<Vec<String>> {
+        bodies(64, |b| {
+            let mut r = vec!["every".to_string()];
+            r.extend((0..10).map(|k| format!("u{b}x{k}")));
+            if b <= 8 {
+                r.push("early".into());
+            }
+            if b == 0 || b >= 56 {
+                r.push("late".into());
+            }
+            if b == 3 || b == 40 {
+                r.push("rare".into());
+            }
+            let mut rows = vec![r.join(" ")];
+            if b == 0 {
+                rows.push("late every".into());
+            }
+            rows
+        })
+    }
+
+    #[test]
+    fn bounded_counts_equal_the_full_census_per_output_for_late_crossing_terms() {
+        let blocks = late_fixture();
+        let truth = oracle(&blocks);
+        // A 64-cell sketch: collisions make candidates of terms that do not
+        // pass, which must not change a count.
+        for width in [64, 1 << 16] {
+            let b = unit_bounded(&blocks, CiRule::APPROVED, width);
+            let got = b.passing_counts.clone().unwrap();
+            let want: Vec<(Box<[u8]>, BlockCounts)> = truth
+                .iter()
+                .filter(|(_, c)| CiRule::APPROVED.passes(c.len() as u64, 64))
+                .map(|(t, c)| (t.clone().into_boxed_slice(), c.clone()))
+                .collect();
+            assert_eq!(got, want, "width {width}");
+            let names: Vec<&[u8]> = got.iter().map(|(t, _)| &t[..]).collect();
+            assert_eq!(names, [&b"early"[..], b"every", b"late"]);
+            // `late`: two rows in block 0, then one in each of 56 to 63.
+            let late: BlockCounts = std::iter::once((0, 2))
+                .chain((56..64).map(|b| (b, 1)))
+                .collect();
+            assert_eq!(got[2].1, late);
+            assert_eq!(b.encoded.lookup(b"late").unwrap(), Some(late));
+            assert_eq!(b.encoded.lookup(b"rare").unwrap(), None);
+            let c = unit_census(&blocks, cfg(&[]));
+            assert_eq!(bounded_mismatches(&b, &c.count_index), 0, "width {width}");
+            if width == 64 {
+                assert!(
+                    b.candidates > b.terms_passing,
+                    "{} candidates",
+                    b.candidates
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_counts_equal_the_census_over_rlog_outputs() {
+        let x = rlog_object(
+            &[
+                "alpha shared",
+                "beta",
+                "alpha",
+                "shared gamma",
+                "alpha alpha",
+            ],
+            1_000,
+            1,
+        )
+        .unwrap();
+        let y = rlog_object(&["shared", "delta shared", "epsilon", "zeta"], 9_000, 2).unwrap();
+        for group in [
+            vec![("x", &x[..])],
+            vec![("y", &y[..])],
+            vec![("x", &x[..]), ("y", &y[..])],
+        ] {
+            let c = census(&group, cfg(&[])).unwrap();
+            let b = bounded_output(&group, CiRule::APPROVED, 1 << 10, true).unwrap();
+            assert_eq!((b.rows, b.blocks), (c.rows, c.blocks));
+            assert_eq!(bounded_mismatches(&b, &c.count_index), 0);
+            assert_eq!(b.encoded.digest(), c.count_index.approved_digest);
+        }
+    }
+
+    #[test]
+    fn a_count_that_differs_is_a_mismatch() {
+        let blocks = late_fixture();
+        let c = unit_census(&blocks, cfg(&[]));
+        let b = unit_bounded(&blocks, CiRule::APPROVED, 1 << 12);
+        let mut off = b.clone();
+        off.passing[1].digest[0] ^= 1;
+        assert_eq!(bounded_mismatches(&off, &c.count_index), 1);
+        let mut short = b.clone();
+        short.passing.pop();
+        assert_eq!(bounded_mismatches(&short, &c.count_index), 1);
+        let mut bytes = b;
+        bytes.encoded.payload[0] ^= 1;
+        assert_eq!(bounded_mismatches(&bytes, &c.count_index), 1);
+    }
+
+    #[test]
+    fn the_bounded_peak_counts_the_sketch_and_resets_per_output() {
+        let big = late_fixture();
+        let small = bodies(2, |_| vec!["every one".to_string()]);
+        let width = 1 << 12;
+        let sketch = (width * CI_SKETCH_DEPTH) as u64 * 4;
+        let b_big = unit_bounded(&big, CiRule::APPROVED, width);
+        let b_small = unit_bounded(&small, CiRule::APPROVED, width);
+        assert!(
+            b_big.peak_tracked_bytes > sketch,
+            "{}",
+            b_big.peak_tracked_bytes
+        );
+        assert!(b_small.peak_tracked_bytes > sketch);
+        assert!(b_small.peak_tracked_bytes < b_big.peak_tracked_bytes);
+        let wider = unit_bounded(&small, CiRule::APPROVED, width * 2);
+        assert!(wider.peak_tracked_bytes > b_small.peak_tracked_bytes + sketch / 2);
+    }
+
+    fn key(shard: u32, hour: u32) -> OutputKey {
+        OutputKey {
+            shard,
+            ingest_hour_bucket: hour,
+        }
+    }
+
+    /// Output A: 4 blocks, `foo bar` in each, so `foo` is indexed there.
+    /// Output B: 32 blocks of `bar`, with two `foo` rows in block 3, so `foo`
+    /// is in 1 of 32 blocks and not indexed; block 3's body is 103 bytes.
+    #[test]
+    fn figure_six_sums_index_rows_and_census_rows_over_a_partly_indexed_term() {
+        let a = bodies(4, |_| vec!["foo bar".to_string()]);
+        let b = bodies(32, |b| {
+            if b == 3 {
+                vec!["foo".to_string(), "bar foo".to_string()]
+            } else {
+                vec!["bar".to_string()]
+            }
+        });
+        let tenant = Census::combine(vec![
+            (key(0, 0), unit_census(&a, cfg(&["FOO", "bar"]))),
+            (key(0, 1), unit_census(&b, cfg(&["FOO", "bar"]))),
+        ]);
+        let foo = &tenant.count_index.terms[0];
+        assert_eq!((foo.term.as_str(), foo.token.as_str()), ("FOO", "foo"));
+        assert_eq!(
+            (foo.rows_indexed, foo.rows_unindexed, foo.rows_total),
+            (4, 2, 6)
+        );
+        assert_eq!(
+            (
+                foo.outputs_indexed,
+                foo.outputs_unindexed,
+                foo.outputs_unequal
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!((foo.fallback_body_bytes, foo.fallback_blocks), (103, 1));
+        // The index alone does not hold the total; with the census rows of
+        // the unindexed output it does.
+        assert_ne!(foo.rows_indexed, foo.rows_total);
+        assert_eq!(foo.rows_sum(), foo.rows_total);
+        assert!(foo.holds());
+        // `bar` is indexed in both outputs: no fallback.
+        let bar = &tenant.count_index.terms[1];
+        assert_eq!(
+            (
+                bar.rows_indexed,
+                bar.rows_unindexed,
+                bar.rows_total,
+                bar.outputs_indexed
+            ),
+            (4 + 32, 0, 4 + 32, 2)
+        );
+        assert!(bar.holds());
+        // The census figures carry the same numbers, once each.
+        let figs = ci_figures(&tenant.count_index, &BoundedRun::default(), 1, 1, &[]);
+        let value = |n: &str| {
+            let hits: Vec<_> = figs.iter().filter(|(name, _)| name == n).collect();
+            assert_eq!(hits.len(), 1, "{n}");
+            hits[0].1
+        };
+        assert_eq!(value("ci_term_rows_indexed.foo"), Some(4.0));
+        assert_eq!(value("ci_term_rows_unindexed.foo"), Some(2.0));
+        assert_eq!(value("ci_term_rows_sum.foo"), Some(6.0));
+        assert_eq!(value("ci_term_rows_total.foo"), Some(6.0));
+        assert_eq!(value("ci_term_fallback_body_bytes.foo"), Some(103.0));
+        assert!(exact(&tenant.count_index, &BoundedRun::default()));
+
+        // An index short of the census in an indexed output breaks it.
+        let mut broken = foo.clone();
+        broken.outputs_unequal = 1;
+        assert!(!broken.holds());
+        let mut short = foo.clone();
+        short.rows_unindexed -= 1;
+        assert!(!short.holds());
+    }
+
+    #[test]
+    fn decision_lines_apply_each_band() {
+        let fig = |name: &str, v: f64| Figure {
+            name: name.into(),
+            value: Some(v),
+            noisy: false,
+        };
+        let figs = vec![
+            fig("ci_share.d16", 0.02),
+            fig("ci_share.d64", 0.0201),
+            fig("ci_share.d256", 0.0401),
+            fig("ci_bounded_cpu_us_per_row", 2.5),
+            fig("ci_bounded_peak_tracked_bytes", CI_STOP_PEAK_BYTES + 1.0),
+            Figure {
+                name: "ci_bounded_process_hwm_bytes".into(),
+                value: None,
+                noisy: false,
+            },
+        ];
+        let ci = CountIndexCensus::default();
+        let lines = decision_lines(&figs, &ci, &BoundedRun::default());
+        assert_eq!(
+            lines,
+            [
+                "ci_decide size.d16 GO ci_share.d16=0.020000 (GO <= 0.02, STOP > 0.04)",
+                "ci_decide size.d64 EXPERIMENTAL ci_share.d64=0.020100 (GO <= 0.02, STOP > 0.04)",
+                "ci_decide size.d256 STOP ci_share.d256=0.040100 (GO <= 0.02, STOP > 0.04)",
+                "ci_decide cpu GO ci_bounded_cpu_us_per_row=2.500000 (GO <= 2.5, STOP > 4)",
+                "ci_decide peak.tracked STOP ci_bounded_peak_tracked_bytes=1073741825 \
+                 (GO <= 268435456, STOP > 1073741824)",
+                "ci_decide peak.process_hwm missing: ci_bounded_process_hwm_bytes absent",
+                "ci_decide exactness GO ci_count_mismatches=0 figure6=equal (GO: equal; STOP: any \
+                 difference)",
+            ]
+        );
+        let bad = BoundedRun {
+            mismatches: 2,
+            ..BoundedRun::default()
+        };
+        let lines = decision_lines(&figs, &ci, &bad);
+        assert!(
+            lines[6].starts_with("ci_decide exactness STOP ci_count_mismatches=2"),
+            "{}",
+            lines[6]
+        );
+        let noisy = vec![Figure {
+            name: "ci_bounded_cpu_us_per_row".into(),
+            value: Some(-1.0),
+            noisy: true,
+        }];
+        let lines = decision_lines(&noisy, &ci, &BoundedRun::default());
+        assert_eq!(
+            lines[3],
+            "ci_decide cpu refused: ci_bounded_cpu_us_per_row is noisy; no decision"
+        );
+    }
+
+    #[test]
+    fn the_probe_refuses_a_scratch_bucket_that_is_the_data_bucket() {
+        let err = refuse_same_bucket("tenant-data", "tenant-data").unwrap_err();
+        assert!(
+            err.starts_with("refused: RAVEL_PROBE_BUCKET \"tenant-data\" is the data bucket"),
+            "{err}"
+        );
+        assert!(refuse_same_bucket("tenant-data", " tenant-data ").is_err());
+        assert!(refuse_same_bucket("tenant-data", "").is_err());
+        assert_eq!(refuse_same_bucket("tenant-data", "probe-scratch"), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn the_data_store_refuses_every_write() {
+        let inner = Arc::new(MemoryStore::new());
+        inner
+            .put("a/key", Bytes::from_static(b"x"), PutOptions::default())
+            .await
+            .unwrap();
+        let ro = ReadOnlyStore(inner.clone());
+        let err = ro
+            .put("a/other", Bytes::from_static(b"y"), PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ReadOnly { .. }), "{err}");
+        assert!(matches!(
+            ro.delete("a/key").await,
+            Err(StoreError::ReadOnly { .. })
+        ));
+        assert!(matches!(
+            ro.put_multipart("a/m").await,
+            Err(StoreError::ReadOnly { .. })
+        ));
+        assert_eq!(
+            &ro.get("a/key", GetRange::Full).await.unwrap().data[..],
+            b"x"
+        );
+        let keys: Vec<String> = inner
+            .list("a/", None)
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(keys, ["a/key"]);
+    }
+
+    /// 400 terms over 512 blocks, each in every block with counts up to 4:
+    /// four dictionary blocks and a payload past the probe's tail read.
+    fn big_index() -> CiEncoded {
+        let mut enc = CiEncoder::new(CiRule::APPROVED, 512, 400);
+        for i in 0..400u64 {
+            let counts: BlockCounts = (0..512).map(|b| (b, 1 + (b + i) % 4)).collect();
+            enc.add(format!("term{i:04}").as_bytes(), &counts).unwrap();
+        }
+        enc.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_probe_reads_back_exactly_the_counts_it_wrote() {
+        let scratch: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::with_page_size(2));
+        let big = big_index();
+        let small = {
+            let blocks = ci_fixture();
+            let counts = oracle(&blocks);
+            let terms: Vec<&Vec<u8>> = counts.keys().collect();
+            let dfs: Vec<u64> = counts.values().map(|c| c.len() as u64).collect();
+            encode_selection(&terms, &dfs, 32, CiRule::APPROVED, |i| {
+                Ok(counts[terms[i]].clone())
+            })
+            .unwrap()
+            .0
+        };
+        let built = vec![(key(0, 0), big.clone()), (key(1, 0), small.clone())];
+        let terms = ["term0000", "term0399", "termzzzz", "all", "nope"].map(String::from);
+        let manifest = probe_write(scratch.as_ref(), "p/run", "t", &built, &terms)
+            .await
+            .unwrap();
+        assert_eq!(
+            manifest,
+            probe_manifest(scratch.as_ref(), "p/run").await.unwrap()
+        );
+        assert_eq!(manifest.outputs[0].key, "p/run/s00000-h0000000000.ci");
+        let big_size = manifest.outputs[0].size;
+        assert_eq!(big_size, big.to_object().unwrap().len() as u64);
+        assert!(big_size > 2 * CI_TAIL_READ, "{big_size}");
+        let small_size = manifest.outputs[1].size;
+        assert!(small_size < CI_TAIL_READ);
+
+        let clock = || 0.0;
+        let meta = CiMeta::parse(&big.metadata).unwrap();
+        let sparse = parse_sparse(&big.dictionary_index).unwrap();
+        let tail_start = big_size - CI_TAIL_READ;
+        // `all` and `nope` sort before every `term`, so no dictionary block
+        // of the big index can hold them; `termzzzz` sorts after them all and
+        // falls in the last block, which does not hold it.
+        for (token, rows_small) in [
+            ("term0000", None),
+            ("term0399", None),
+            ("termzzzz", None),
+            ("all", Some(80u64)),
+            ("nope", None),
+        ] {
+            let read = probe_read(Arc::clone(&scratch), &manifest, token, &clock)
+                .await
+                .unwrap();
+            let want_big = big.lookup(token.as_bytes()).unwrap();
+            // Per object the tail, then the dictionary block and the payload
+            // unless the tail already holds them; the small object is all
+            // tail.
+            let mut gets = 1 + 1;
+            let mut bytes = CI_TAIL_READ + small_size;
+            if let Some((start, end)) =
+                dict_block_range(&sparse, token.as_bytes(), meta.dictionary_blocks_len)
+            {
+                if start < tail_start {
+                    gets += 1;
+                    bytes += end - start;
+                }
+                let block = &big.dictionary_blocks[start as usize..end as usize];
+                if let Some(hit) = find_entry(block, token.as_bytes()).unwrap() {
+                    let p0 = meta.dictionary_blocks_len + hit.offset;
+                    if p0 < tail_start {
+                        gets += 1;
+                        bytes += hit.len;
+                    }
+                }
+            }
+            assert_eq!((read.cost.gets, read.cost.bytes), (gets, bytes), "{token}");
+            let big_rows: u64 = want_big.iter().flatten().map(|c| c.1).sum();
+            assert_eq!(read.rows, big_rows + rows_small.unwrap_or(0), "{token}");
+            assert_eq!(
+                read.outputs_hit,
+                u64::from(want_big.is_some()) + u64::from(rows_small.is_some()),
+                "{token}"
+            );
+        }
+        // term0000's dictionary block and payload lie before the tail: three
+        // GETs on the big object, one on the small. term0399's payload is
+        // the last before the sparse index, inside the tail: two GETs there.
+        // termzzzz reads the last dictionary block and stops; `all` and
+        // `nope` stop at the sparse index.
+        for (token, gets) in [
+            ("term0000", 4),
+            ("term0399", 3),
+            ("termzzzz", 3),
+            ("all", 2),
+            ("nope", 2),
+        ] {
+            let r = probe_read(Arc::clone(&scratch), &manifest, token, &clock)
+                .await
+                .unwrap();
+            assert_eq!(r.cost.gets, gets, "{token}");
+        }
+        // A token the manifest holds no counts for is refused.
+        assert!(
+            probe_read(Arc::clone(&scratch), &manifest, "other", &clock)
+                .await
+                .is_err()
+        );
+
+        // Counts that differ from the manifest's fail the read.
+        let mut lying = manifest.clone();
+        lying.expected[0].per_output[0] = Some(vec![(0, 1)]);
+        let err = probe_read(Arc::clone(&scratch), &lying, "term0000", &clock)
+            .await
+            .unwrap_err();
+        assert!(err.contains("read back"), "{err}");
+
+        // Cleanup removes both indexes and the manifest, over listing pages
+        // of two.
+        assert_eq!(
+            probe_delete_prefix(scratch.as_ref(), "p/run")
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(scratch.list("p/", None).await.unwrap().objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_fixture_probe_writes_nothing_to_the_data_store() {
+        let inner: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let tenant = ravel_types::TenantId::new("token-census-fixture").hash();
+        crate::token_census_tenant::publish_fixture(Arc::clone(&inner), tenant)
+            .await
+            .unwrap();
+        let all_keys = |s: Arc<dyn ObjectStoreBackend>| async move {
+            let mut keys = Vec::new();
+            let mut page = None;
+            loop {
+                let got = s.list("", page).await.unwrap();
+                keys.extend(got.objects.into_iter().map(|o| (o.key, o.size)));
+                match got.next {
+                    Some(n) => page = Some(n),
+                    None => break keys,
+                }
+            }
+        };
+        let before = all_keys(Arc::clone(&inner)).await;
+        let data: Arc<dyn ObjectStoreBackend> = Arc::new(ReadOnlyStore(Arc::clone(&inner)));
+        let scratch: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let built = probe_build(
+            data,
+            tenant,
+            crate::token_census_tenant::FIXTURE_NOW_NS,
+            None,
+            1 << 10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(built.len(), 3);
+        let manifest = probe_write(
+            scratch.as_ref(),
+            "probe",
+            "t",
+            &built,
+            &["ERROR".to_string()],
+        )
+        .await
+        .unwrap();
+        let read = probe_read(Arc::clone(&scratch), &manifest, "error", &|| 0.0)
+            .await
+            .unwrap();
+        // Three outputs, each index under the tail read: one GET each, 446
+        // bytes in all; `error` is indexed in two, 4 rows.
+        assert_eq!(
+            (read.cost.gets, read.cost.bytes, read.outputs_hit, read.rows),
+            (3, 446, 2, 4)
+        );
+        assert_eq!(
+            probe_delete_prefix(scratch.as_ref(), "probe")
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(all_keys(Arc::clone(&inner)).await, before);
+    }
 }

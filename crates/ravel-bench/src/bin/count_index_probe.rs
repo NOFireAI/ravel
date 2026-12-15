@@ -22,16 +22,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
+use ravel_bench::token_census;
 use ravel_bench::token_census::count_index::{
-    self, CiEncoded, CiRule, ProbeManifest, ProbeRead, ReadOnlyStore, bounded_object,
-    probe_delete_prefix, probe_manifest, probe_read, probe_write, refuse_same_bucket, single_token,
+    self, CiRule, ProbeManifest, ProbeRead, ReadOnlyStore, probe_build, probe_delete_prefix,
+    probe_manifest, probe_read, probe_write, refuse_same_bucket, single_token,
 };
-use ravel_bench::token_census::{self, OutputKey};
-use ravel_bench::token_census_tenant::{FIXTURE_NOW_NS, publish_fixture, resolve_served};
-use ravel_logseg::RlogConfig;
+use ravel_bench::token_census_tenant::{FIXTURE_NOW_NS, publish_fixture};
+use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::S3Store;
-use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_types::{TenantHash, TenantId};
 use serde::Serialize;
 
@@ -175,37 +174,6 @@ async fn stores(args: &Args) -> Result<Stores, String> {
     Ok((data, scratch, tenant, now_ns))
 }
 
-/// Builds every output's approved count index with the bounded builder, one
-/// output at a time, each object read whole once per pass.
-async fn build(
-    data: Arc<dyn ObjectStoreBackend>,
-    tenant: TenantHash,
-    now_ns: i64,
-    args: &Args,
-) -> Result<Vec<(OutputKey, CiEncoded)>, String> {
-    let served = resolve_served(Arc::clone(&data), tenant, now_ns, args.shard_count).await?;
-    let cfg = RlogConfig::default();
-    let mut built = Vec::new();
-    for (key, segs) in served.outputs() {
-        let mut b = count_index::BoundedCiBuilder::new(CiRule::APPROVED, args.ci_sketch_width);
-        for exact in [false, true] {
-            if exact {
-                b.start_exact()?;
-            }
-            for seg in &segs {
-                let k = &seg.data_object_key;
-                let got = data
-                    .get(k, GetRange::Full)
-                    .await
-                    .map_err(|e| format!("get {k}: {e}"))?;
-                bounded_object(&mut b, k, &got.data, &cfg)?;
-            }
-        }
-        built.push((key, b.finish()?.encoded));
-    }
-    Ok(built)
-}
-
 async fn run(args: &Args) -> Result<bool, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
@@ -283,7 +251,8 @@ async fn probe(
     let manifest: ProbeManifest = if args.read_only {
         probe_manifest(scratch.as_ref(), prefix).await?
     } else {
-        let built = build(data, tenant, now_ns, args).await?;
+        let built =
+            probe_build(data, tenant, now_ns, args.shard_count, args.ci_sketch_width).await?;
         probe_write(
             scratch.as_ref(),
             prefix,
