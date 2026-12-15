@@ -21733,3 +21733,57 @@ mod failed_get_accounting_tests {
         }
     }
 }
+
+/// The ts window a version-4 ranged fetch plans its `ts` pages with is the one
+/// the decode of the same query applies.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod fetch_ts_window_tests {
+    use super::*;
+
+    fn ts(min_ns: i64, max_ns: i64) -> Predicate {
+        Predicate::TsRange { min_ns, max_ns }
+    }
+
+    /// The window is what `combined_predicate_with_streams` puts in its own
+    /// `TsRange` arm, intersected with every `TsRange` arm the content holds,
+    /// nested `And`s included, and a stream set does not move it.
+    #[test]
+    fn query_ts_window_is_the_window_of_the_predicate_the_decode_is_given() {
+        let id = ravel_types::logstream::log_stream_id(&[], "scope", "1.0", &[]);
+        let cases = [
+            (LogQuery::new(10, 90), (10, 90)),
+            (LogQuery::new(i64::MIN, i64::MAX), (i64::MIN, i64::MAX)),
+            (LogQuery::new(10, 90).with_content(ts(20, 95)), (20, 90)),
+            (
+                LogQuery::new(10, 90)
+                    .with_content(Predicate::And(vec![ts(5, 70), ts(30, 100)]))
+                    .with_content(Predicate::HasWord {
+                        field: FieldSel::Body,
+                        word: "w".into(),
+                    }),
+                (30, 70),
+            ),
+            (LogQuery::new(10, 90).with_content(ts(95, 99)), (95, 90)),
+        ];
+        for (query, want) in cases {
+            let Predicate::And(arms) = combined_predicate_with_streams(&query, None) else {
+                panic!("the combined predicate is a conjunction");
+            };
+            assert_eq!(
+                arms.first(),
+                Some(&ts(query.ts_min_ns, query.ts_max_ns)),
+                "the query's own TsRange arm leads"
+            );
+            assert_eq!(query_ts_window(&query), want, "{query:?}");
+            assert_eq!(
+                ravel_logseg::scan_ts_window(&combined_predicate_with_streams(
+                    &query,
+                    Some(vec![id])
+                )),
+                want,
+                "a StreamIn arm leaves the window alone: {query:?}"
+            );
+        }
+    }
+}

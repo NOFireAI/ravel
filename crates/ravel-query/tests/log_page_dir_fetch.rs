@@ -26,6 +26,8 @@
 //! 8. What a chunk read decodes is what a whole-object read decodes.
 //! 9. A tail-section probe miss is counted exactly once per object per read
 //!    path, by whichever layer issued the probe (#883, issue #885 review).
+//! 10. Under ts on demand the fetch reads `ts` pages for exactly the candidate
+//!     blocks the decode reads `ts` for, on every version-4 ranged path.
 //!
 //! The oracle for 1-3 is PAGE_DIR itself, walked here independently of the
 //! fetcher's own walk, plus an exact literal so a silent change in either shows
@@ -44,7 +46,8 @@ use ravel_logseg::encoding::Enc;
 use ravel_logseg::field_dir::FieldDir;
 use ravel_logseg::footer::{self, LogFooter, kind};
 use ravel_logseg::page_dir::PageDir;
-use ravel_logseg::record::{COL_FLAGS, COL_STREAM_REF, COL_TS};
+use ravel_logseg::record::{COL_BODY, COL_FLAGS, COL_STREAM_REF, COL_TS};
+use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, FieldSel, FieldType, LogRecord, LogSegError, Predicate, RlogConfig,
@@ -57,8 +60,9 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError,
 };
 use ravel_query::{
-    BlockRangeFetcher, CacheFetchError, CarriedFooter, LogFetchError, LogQuery, LogSegmentFetcher,
-    MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, PhaseWireByteCounts, QueryPhase, ReadPhases,
+    BlockRangeFetcher, CacheFetchError, CarriedFooter, ColumnarBlockOutcome, LogFetchError,
+    LogQuery, LogSegmentFetcher, LogSegmentScan, MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT,
+    PhaseWireByteCounts, ProbePhase, QueryPhase, ReadPhases,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
@@ -3260,5 +3264,641 @@ async fn version_4_cached_ranged_read_marks_its_placements_handed_off() {
         budget.fetch_reserved(),
         0,
         "the reservations release with it"
+    );
+}
+
+// ---- 10. ts on demand: the fetch reads ts only where the decode does -------
+//
+// Every fetcher here is uncached with a coalescing gap of zero and the probe
+// sized to the object tail, over an L1 segment (no run cap to bridge), so every
+// scan-phase byte is a page some candidate block holds and each figure is a sum
+// of PAGE_DIR page lengths.
+
+/// `fixed_only` plus `body`, reading `ts` on demand.
+fn ts_on_demand_selection() -> ColumnSelection {
+    ColumnSelection::fixed_only()
+        .with_body()
+        .with_ts_on_demand()
+}
+
+/// [`ts_on_demand_selection`] without the flag.
+fn ts_eager_selection() -> ColumnSelection {
+    ColumnSelection::fixed_only().with_body()
+}
+
+/// Each block's SKIP_IDX level-0 `(min_ts, max_ts)`, read from the object.
+fn skip_bounds(bytes: &[u8]) -> Vec<(i64, i64)> {
+    SkipIndex::decode(&section_raw(bytes, kind::SKIP_IDX), 1 << 24)
+        .expect("SKIP_IDX")
+        .l0
+        .iter()
+        .map(|e| (e.min_ts, e.max_ts))
+        .collect()
+}
+
+/// Whether a block's bounds lie inside an inclusive window.
+fn inside(window: (i64, i64), bounds: (i64, i64)) -> bool {
+    bounds.0 <= bounds.1 && window.0 <= bounds.0 && bounds.1 <= window.1
+}
+
+/// The absolute `(offset, length)` of every page PAGE_DIR lists for `column`
+/// in the whole-object blocks `blocks`, with the chunk's dictionary page
+/// whenever one of its id pages is listed. An independent walk of PAGE_DIR.
+fn column_pages(bytes: &[u8], column: u32, blocks: &[usize]) -> Vec<(u64, u64)> {
+    let dir = page_dir_of(bytes);
+    let (blocks_offset, _) = blocks_extent(bytes);
+    let mut out = Vec::new();
+    for group in &dir.groups {
+        for chunk in group.chunks.iter().filter(|c| c.column_id == column) {
+            let mut dict = None;
+            let mut pages = Vec::new();
+            let mut at = chunk.offset;
+            for p in &chunk.pages {
+                let start = blocks_offset + at;
+                at += p.len;
+                if p.enc == Enc::DictPage {
+                    dict = Some((start, p.len));
+                } else if blocks.contains(&(group.first_block as usize + p.block as usize)) {
+                    pages.push((start, p.len));
+                }
+            }
+            if !pages.is_empty() {
+                out.extend(dict);
+            }
+            out.extend(pages);
+        }
+    }
+    out
+}
+
+fn extent_bytes(extents: &[(u64, u64)]) -> u64 {
+    extents.iter().map(|e| e.1).sum()
+}
+
+/// The `stream_ref` and `body` pages of `blocks` plus the `ts` pages of
+/// `ts_blocks`: what [`ts_on_demand_selection`] fetches when the decode reads
+/// `ts` in exactly `ts_blocks`.
+fn on_demand_pages(bytes: &[u8], blocks: &[usize], ts_blocks: &[usize]) -> Vec<(u64, u64)> {
+    [
+        column_pages(bytes, COL_TS, ts_blocks),
+        column_pages(bytes, COL_STREAM_REF, blocks),
+        column_pages(bytes, COL_BODY, blocks),
+    ]
+    .concat()
+}
+
+/// Whether any recorded `[start, end)` GET range overlaps the page extent.
+fn any_range_touches(ranges: &[(u64, u64)], page: (u64, u64)) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| start < page.0 + page.1 && page.0 < end)
+}
+
+/// One surviving row as the columnar exit hands it out: its whole-object
+/// block, `stream_ref`, `body` (`None` when unselected), and `ts` (`None` in
+/// a block read without it).
+type TsRow = (usize, Option<u32>, Option<Vec<u8>>, Option<i64>);
+
+/// The rows without their `ts` cell, for comparing a ts on demand drain with
+/// an eager one.
+fn without_ts(rows: &[TsRow]) -> Vec<(usize, Option<u32>, Option<Vec<u8>>)> {
+    rows.iter().map(|r| (r.0, r.1, r.2.clone())).collect()
+}
+
+/// The blocks whose rows came back with (`true`) or without (`false`) `ts`.
+fn blocks_with_ts(rows: &[TsRow], with: bool) -> Vec<usize> {
+    let mut out: Vec<usize> = rows
+        .iter()
+        .filter(|r| r.3.is_some() == with)
+        .map(|r| r.0)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// The body of record `i` as stored, the identity a drained row is checked by.
+fn body_of(i: usize) -> Vec<u8> {
+    filler(i as u64, BODY_BYTES).into_bytes()
+}
+
+fn drain_columnar(scan: &mut LogSegmentScan) -> Result<Vec<TsRow>, LogFetchError> {
+    let mut out = Vec::new();
+    loop {
+        let block = scan.next_block_index();
+        match scan.next_block_columnar()? {
+            ColumnarBlockOutcome::Block(view) => {
+                let block = block.expect("a block was next");
+                for i in 0..view.surviving_count() {
+                    out.push((
+                        block,
+                        view.stream_ref(i),
+                        view.body(i).map(<[u8]>::to_vec),
+                        view.ts(i),
+                    ));
+                }
+            }
+            ColumnarBlockOutcome::Exhausted => return Ok(out),
+            ColumnarBlockOutcome::ErasurePending => panic!("no erasure predicate here"),
+        }
+    }
+}
+
+/// What one ts on demand read moved and returned.
+struct TsRun {
+    wire: PhaseWireByteCounts,
+    /// Every `[start, end)` range GET, in issue order.
+    ranges: Vec<(u64, u64)>,
+    full_gets: u64,
+    survivors: Vec<usize>,
+    rows: Vec<TsRow>,
+}
+
+/// The harness of this section over `recording`: ranged, uncached, gap zero,
+/// probe exactly the tail, coverage crossover at `coverage` when `Some`.
+fn ts_fetcher(
+    recording: &Arc<RecordingStore>,
+    bytes: &[u8],
+    coverage: Option<f64>,
+) -> LogSegmentFetcher {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(recording) as Arc<dyn ObjectStoreBackend>;
+    let mut block_range = ranged(Arc::clone(&store), bytes);
+    if let Some(f) = coverage {
+        block_range = block_range.with_coverage_threshold(f);
+    }
+    LogSegmentFetcher::new(store)
+        .with_block_range(block_range)
+        .with_block_range_threshold(0)
+}
+
+/// A whole-segment scan of `query` under `sel`, drained through the columnar
+/// exit.
+async fn ts_scan(
+    bytes: &[u8],
+    recs: &[LogRecord],
+    query: &LogQuery,
+    sel: &ColumnSelection,
+    coverage: Option<f64>,
+) -> TsRun {
+    let recording = RecordingStore::new(store_with(bytes).await);
+    let fetcher = ts_fetcher(&recording, bytes, coverage);
+    let wire = fetcher.phase_wire_byte_counter();
+    let seg = l1_seg_ref(bytes.len() as u64, recs);
+    let mut scan = fetcher
+        .scan_accounted_with_tenant(&seg, TENANT, query, sel, &QueryAccounting::new())
+        .await
+        .expect("open the scan")
+        .expect("the segment overlaps the query");
+    let survivors = scan.survivor_block_indices();
+    let rows = drain_columnar(&mut scan).expect("decode every block");
+    drop(scan);
+    TsRun {
+        wire: wire.snapshot(),
+        ranges: recording.ranges(),
+        full_gets: recording.full_gets(),
+        survivors,
+        rows,
+    }
+}
+
+/// A window that cuts block 1 and wholly contains blocks 2 to 4, from the
+/// object's own skip index, and the fixture geometry the tests rely on.
+fn cut_window(bytes: &[u8]) -> (i64, i64) {
+    let bounds = skip_bounds(bytes);
+    assert_eq!(bounds.len(), BLOCKS, "one level-0 entry per block");
+    let window = (bounds[1].1, bounds[4].1);
+    let overlaps = |b: &(i64, i64)| b.1 >= window.0 && b.0 <= window.1;
+    let candidates: Vec<usize> = (0..BLOCKS).filter(|&b| overlaps(&bounds[b])).collect();
+    let contained: Vec<usize> = (0..BLOCKS).filter(|&b| inside(window, bounds[b])).collect();
+    assert_eq!(candidates, vec![1, 2, 3, 4], "the window's candidates");
+    assert_eq!(contained, vec![2, 3, 4], "block 1 is cut, 2 to 4 contained");
+    let dir = page_dir_of(bytes);
+    let groups: HashSet<u32> = candidates
+        .iter()
+        .map(|&b| dir.locate_block(b as u32).expect("block").0.first_block)
+        .collect();
+    assert_eq!(groups.len(), 3, "the candidates span three row groups");
+    window
+}
+
+/// The acceptance test of issue #5190 T2. Under ts on demand the scan-phase
+/// wire bytes are exactly the `stream_ref` and `body` pages of every candidate
+/// block plus the `ts` pages of the one partly covered candidate, the probe
+/// is exactly the object tail, no GET touches a `ts` page of a wholly
+/// contained block, and the columnar exit returns the rows of the same query
+/// without the flag.
+///
+/// Non-vacuity: a fetch that omits `ts` for every candidate under the flag
+/// fails the decode of block 1 with `Unplaced`; a fetch that ignores the flag
+/// fails the scan-phase equality by the three omitted `ts` pages.
+#[tokio::test]
+async fn ts_on_demand_fetches_ts_pages_only_for_partly_covered_blocks() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let window = cut_window(&bytes);
+    let query = LogQuery::new(window.0, window.1);
+    let flagged = ts_on_demand_selection();
+    assert_eq!(
+        resolved(&bytes, &flagged),
+        Some(HashSet::from([COL_TS, COL_STREAM_REF, COL_BODY])),
+        "the flag leaves the resolved set alone"
+    );
+
+    let on = ts_scan(&bytes, &recs, &query, &flagged, None).await;
+    let candidates = [1, 2, 3, 4];
+    let fetched = on_demand_pages(&bytes, &candidates, &[1]);
+    assert_eq!(on.full_gets, 0, "the read stays ranged");
+    assert_eq!(on.survivors, candidates, "the decode keeps every candidate");
+    assert_eq!(
+        on.wire.phase(QueryPhase::Probe),
+        tail_len(&bytes),
+        "the one probe reads exactly the tail"
+    );
+    assert_eq!(
+        on.wire.phase(QueryPhase::Scan),
+        extent_bytes(&fetched),
+        "scan-phase bytes are the stream_ref and body pages of every candidate \
+         plus the ts pages of block 1"
+    );
+    assert_eq!(on.wire.phase(QueryPhase::Plan), 0, "no plan read here");
+    for page in column_pages(&bytes, COL_TS, &[2, 3, 4]) {
+        assert!(
+            !any_range_touches(&on.ranges, page),
+            "a GET touched the ts page {page:?} of a contained block: {:?}",
+            on.ranges
+        );
+    }
+    for page in column_pages(&bytes, COL_TS, &[1]) {
+        assert!(any_range_touches(&on.ranges, page), "block 1's ts page");
+    }
+
+    let off = ts_scan(&bytes, &recs, &query, &ts_eager_selection(), None).await;
+    assert_eq!(without_ts(&on.rows), without_ts(&off.rows));
+    let bodies: Vec<Option<Vec<u8>>> = on.rows.iter().map(|r| r.2.clone()).collect();
+    let want: Vec<Option<Vec<u8>>> = (window.0 as usize..=window.1 as usize)
+        .map(|i| Some(body_of(i)))
+        .collect();
+    assert_eq!(bodies, want, "the rows whose ts the window holds");
+    assert_eq!(blocks_with_ts(&on.rows, true), vec![1], "ts decoded");
+    assert_eq!(blocks_with_ts(&on.rows, false), vec![2, 3, 4], "ts omitted");
+    assert_eq!(blocks_with_ts(&off.rows, false), Vec::<usize>::new());
+}
+
+/// The same planned scan with and without the flag (the striped route:
+/// `plan_segment`, then a subset open on the carried footer and directories)
+/// differs on the wire by exactly the omitted `ts` page bytes, all in the scan
+/// phase; the plan phase moves the same bytes in both.
+///
+/// Non-vacuity: with the fetch ignoring the flag, the scan-phase difference is
+/// zero.
+#[tokio::test]
+async fn ts_on_demand_saves_exactly_the_omitted_ts_pages_in_the_scan_phase() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let window = cut_window(&bytes);
+    // A prune arm that keeps every block makes the plan skip-decidable, so it
+    // carries the footer and directories to the subset open.
+    let query = LogQuery::new(window.0, window.1).with_prune(code_between(0, (BLOCKS - 1) as i64));
+    let run = |sel: ColumnSelection| {
+        let (bytes, recs, query) = (bytes.clone(), recs.clone(), query.clone());
+        async move {
+            let recording = RecordingStore::new(store_with(&bytes).await);
+            let fetcher = ts_fetcher(&recording, &bytes, None);
+            let wire = fetcher.phase_wire_byte_counter();
+            let seg = l1_seg_ref(bytes.len() as u64, &recs);
+            let (survivors, dirs, _, footer, whole) = fetcher
+                .plan_segment(&seg, TENANT, &query, &QueryAccounting::new())
+                .await
+                .expect("plan")
+                .expect("relevant segment");
+            assert!(
+                footer.is_some() && whole.is_none(),
+                "the directory plan: footer {} whole {}",
+                footer.is_some(),
+                whole.is_some()
+            );
+            let mut scan = fetcher
+                .scan_accounted_with_tenant_subset_raw(
+                    &seg,
+                    TENANT,
+                    &query,
+                    &sel,
+                    &survivors,
+                    &survivors,
+                    footer.as_ref(),
+                    None,
+                    Some(&dirs),
+                    &QueryAccounting::new(),
+                )
+                .await
+                .expect("subset open")
+                .expect("relevant segment");
+            let rows = drain_columnar(&mut scan).expect("decode");
+            drop(scan);
+            (wire.snapshot(), survivors, rows)
+        }
+    };
+    let (on_wire, on_survivors, on_rows) = run(ts_on_demand_selection()).await;
+    let (off_wire, off_survivors, off_rows) = run(ts_eager_selection()).await;
+    assert_eq!(on_survivors, vec![1, 2, 3, 4]);
+    assert_eq!(on_survivors, off_survivors);
+    assert_eq!(without_ts(&on_rows), without_ts(&off_rows));
+    assert_eq!(
+        on_wire.phase(QueryPhase::Plan),
+        off_wire.phase(QueryPhase::Plan),
+        "the plan phase is unchanged"
+    );
+    assert_eq!(
+        on_wire.phase(QueryPhase::Plan),
+        tail_len(&bytes),
+        "the plan reads the tail"
+    );
+    assert_eq!(
+        on_wire.phase(QueryPhase::Probe),
+        off_wire.phase(QueryPhase::Probe)
+    );
+    let omitted = extent_bytes(&column_pages(&bytes, COL_TS, &[2, 3, 4]));
+    assert_eq!(
+        off_wire.phase(QueryPhase::Scan) - on_wire.phase(QueryPhase::Scan),
+        omitted,
+        "the flag saves exactly the ts pages of the contained blocks"
+    );
+    assert_eq!(
+        on_wire.phase(QueryPhase::Scan),
+        extent_bytes(&on_demand_pages(&bytes, &[1, 2, 3, 4], &[1]))
+    );
+}
+
+/// Two partitions owning different row groups of one object, both under the
+/// flag: their page GETs are disjoint, each moves exactly its own blocks'
+/// pages (`ts` only for the cut block 1, which partition A owns), and each
+/// decodes exactly its own blocks' rows.
+#[tokio::test]
+async fn ts_on_demand_partitions_fetch_disjoint_extents_and_decode_their_own_blocks() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let window = cut_window(&bytes);
+    // A prune arm that keeps every block makes the plan skip-decidable, so it
+    // carries the footer and directories to the subset open.
+    let query = LogQuery::new(window.0, window.1).with_prune(code_between(0, (BLOCKS - 1) as i64));
+    let sel = ts_on_demand_selection();
+    let recording = RecordingStore::new(store_with(&bytes).await);
+    // Crossover off: a share whose own span its pages nearly fill joins the
+    // gaps between them, which would read unselected columns between its runs.
+    let fetcher = ts_fetcher(&recording, &bytes, Some(2.0));
+    let wire = fetcher.phase_wire_byte_counter();
+    let seg = l1_seg_ref(bytes.len() as u64, &recs);
+    let (survivors, dirs, _, footer, _) = fetcher
+        .plan_segment(&seg, TENANT, &query, &QueryAccounting::new())
+        .await
+        .expect("plan")
+        .expect("relevant segment");
+    assert_eq!(survivors, vec![1, 2, 3, 4]);
+    assert!(footer.is_some(), "the directory plan carries the footer");
+
+    // A owns row groups 0 and 2 (blocks 1 and 4), B owns row group 1.
+    let mut shares = Vec::new();
+    for (owned, ts_blocks) in [(vec![1usize, 4], vec![1usize]), (vec![2, 3], vec![])] {
+        let ranges_before = recording.ranges().len();
+        let before = wire.snapshot();
+        let mut scan = fetcher
+            .scan_accounted_with_tenant_subset_raw(
+                &seg,
+                TENANT,
+                &query,
+                &sel,
+                &owned,
+                &survivors,
+                footer.as_ref(),
+                None,
+                Some(&dirs),
+                &QueryAccounting::new(),
+            )
+            .await
+            .expect("subset open")
+            .expect("relevant segment");
+        let rows = drain_columnar(&mut scan).expect("decode");
+        drop(scan);
+        let moved = wire.snapshot().saturating_sub(&before);
+        let ranges: Vec<(u64, u64)> = recording.ranges()[ranges_before..].to_vec();
+        assert_eq!(
+            moved.phase(QueryPhase::Scan),
+            extent_bytes(&on_demand_pages(&bytes, &owned, &ts_blocks)),
+            "share {owned:?} moves exactly its own pages"
+        );
+        let mut decoded: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        decoded.dedup();
+        assert_eq!(decoded, owned, "share {owned:?} decodes its own blocks");
+        assert_eq!(blocks_with_ts(&rows, true), ts_blocks);
+        shares.push((ranges, rows));
+    }
+    let (blocks_offset, blocks_len) = blocks_extent(&bytes);
+    let in_blocks = |r: &&(u64, u64)| r.0 >= blocks_offset && r.1 <= blocks_offset + blocks_len;
+    for a in shares[0].0.iter().filter(in_blocks) {
+        for b in shares[1].0.iter().filter(in_blocks) {
+            assert!(a.1 <= b.0 || b.1 <= a.0, "{a:?} overlaps {b:?}");
+        }
+    }
+    let rows: Vec<Option<Vec<u8>>> = shares
+        .iter()
+        .flat_map(|s| s.1.iter().map(|r| r.2.clone()))
+        .collect();
+    assert_eq!(rows.len(), (window.1 - window.0 + 1) as usize);
+}
+
+/// The ordinal row-ref path resolves the same blocks and rows with and without
+/// the flag, both where it settles the winners from the candidate list
+/// (positions ending at the last candidate) and where it opens a scan to
+/// resolve them, and fetches `ts` only for the cut block 1.
+#[tokio::test]
+async fn ts_on_demand_ordinal_path_resolves_the_same_blocks_and_rows() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let window = cut_window(&bytes);
+    let query = LogQuery::new(window.0, window.1);
+    // Positions into the survivor list [1, 2, 3, 4].
+    for (positions, blocks, ts_blocks) in [
+        (vec![0usize, 2], vec![1usize, 3], vec![1usize]),
+        (vec![1, 3], vec![2, 4], vec![]),
+    ] {
+        let mut runs = Vec::new();
+        for sel in [ts_on_demand_selection(), ts_eager_selection()] {
+            let recording = RecordingStore::new(store_with(&bytes).await);
+            let fetcher = ts_fetcher(&recording, &bytes, None);
+            let wire = fetcher.phase_wire_byte_counter();
+            let seg = l1_seg_ref(bytes.len() as u64, &recs);
+            let mut scan = fetcher
+                .scan_accounted_with_tenant_subset(
+                    &seg,
+                    TENANT,
+                    &query,
+                    &sel,
+                    &positions,
+                    None,
+                    None,
+                    ProbePhase::Scan,
+                    &QueryAccounting::new(),
+                )
+                .await
+                .expect("ordinal open")
+                .expect("relevant segment");
+            let survivors = scan.survivor_block_indices();
+            let rows = drain_columnar(&mut scan).expect("decode");
+            drop(scan);
+            runs.push((wire.snapshot().phase(QueryPhase::Scan), survivors, rows));
+        }
+        let (on, off) = (&runs[0], &runs[1]);
+        assert_eq!(on.1, blocks, "positions {positions:?}");
+        assert_eq!(on.1, off.1, "positions {positions:?}");
+        assert_eq!(without_ts(&on.2), without_ts(&off.2));
+        assert_eq!(blocks_with_ts(&on.2, true), ts_blocks);
+        assert_eq!(
+            on.0,
+            extent_bytes(&on_demand_pages(&bytes, &blocks, &ts_blocks)),
+            "positions {positions:?}"
+        );
+        assert_eq!(
+            off.0,
+            extent_bytes(&on_demand_pages(&bytes, &blocks, &blocks)),
+            "positions {positions:?}"
+        );
+    }
+}
+
+/// A narrow read of every block under the flag stays ranged and reads no `ts`
+/// page, since an unbounded window contains every block. The coverage
+/// crossover weighs those bytes: at a threshold between the flagged and the
+/// eager footprint, the eager read crosses over to one whole-object GET and
+/// the flagged one does not.
+///
+/// Non-vacuity: weighing the crossover on extents that ignore the flag sends
+/// the flagged read to the whole-object GET at that threshold.
+#[tokio::test]
+async fn ts_on_demand_all_blocks_narrow_read_stays_ranged() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let query = LogQuery::new(i64::MIN, i64::MAX);
+    let all: Vec<usize> = (0..BLOCKS).collect();
+    let flagged = ColumnSelection::fixed_only().with_ts_on_demand();
+    let on = ts_scan(&bytes, &recs, &query, &flagged, None).await;
+    let stream_refs = column_pages(&bytes, COL_STREAM_REF, &all);
+    assert_eq!(on.full_gets, 0, "no whole-object GET");
+    assert_eq!(on.wire.phase(QueryPhase::Scan), extent_bytes(&stream_refs));
+    assert_eq!(on.rows.len(), RECORDS);
+    assert_eq!(blocks_with_ts(&on.rows, true), Vec::<usize>::new());
+
+    let eager_bytes =
+        extent_bytes(&stream_refs) + extent_bytes(&column_pages(&bytes, COL_TS, &all));
+    let (_, blocks_len) = blocks_extent(&bytes);
+    let threshold = (extent_bytes(&stream_refs) + eager_bytes) as f64 / 2.0 / blocks_len as f64;
+    let eager = ts_scan(
+        &bytes,
+        &recs,
+        &query,
+        &ColumnSelection::fixed_only(),
+        Some(threshold),
+    )
+    .await;
+    assert_eq!(eager.full_gets, 1, "the eager footprint crosses over");
+    let on = ts_scan(&bytes, &recs, &query, &flagged, Some(threshold)).await;
+    assert_eq!(on.full_gets, 0, "the flagged footprint does not");
+    assert_eq!(on.wire.phase(QueryPhase::Scan), extent_bytes(&stream_refs));
+}
+
+/// A content `TsRange` arm narrower than the query's own range narrows the
+/// decode's window, so the fetch must keep the `ts` pages of a block the query
+/// range contains and the arm cuts (block 2 here), and the rows match the read
+/// without the flag.
+///
+/// Non-vacuity: a fetch that takes its window from the query range alone
+/// omits block 2's `ts` pages and the decode fails with `Unplaced`.
+#[tokio::test]
+async fn ts_on_demand_fetch_window_follows_a_narrower_content_arm() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let bounds = skip_bounds(&bytes);
+    let range = (bounds[1].0, bounds[4].1);
+    let arm = (bounds[2].1, bounds[4].1);
+    assert!(
+        (1..=4).all(|b| inside(range, bounds[b])),
+        "the query range contains blocks 1 to 4"
+    );
+    assert!(
+        !inside(arm, bounds[2]) && bounds[2].1 >= arm.0,
+        "the arm cuts block 2"
+    );
+    assert!(inside(arm, bounds[3]) && inside(arm, bounds[4]));
+    assert!(bounds[1].1 < arm.0, "the arm excludes block 1");
+    let query = LogQuery::new(range.0, range.1).with_content(Predicate::TsRange {
+        min_ns: arm.0,
+        max_ns: arm.1,
+    });
+
+    let on = ts_scan(&bytes, &recs, &query, &ts_on_demand_selection(), None).await;
+    let off = ts_scan(&bytes, &recs, &query, &ts_eager_selection(), None).await;
+    // The fetch's candidates follow the query range, so block 1 is fetched
+    // too, with `ts` because the arm's window does not contain it.
+    assert_eq!(
+        on.wire.phase(QueryPhase::Scan),
+        extent_bytes(&on_demand_pages(&bytes, &[1, 2, 3, 4], &[1, 2]))
+    );
+    for page in column_pages(&bytes, COL_TS, &[2]) {
+        assert!(any_range_touches(&on.ranges, page), "block 2's ts page");
+    }
+    assert_eq!(without_ts(&on.rows), without_ts(&off.rows));
+    let bodies: Vec<Option<Vec<u8>>> = on.rows.iter().map(|r| r.2.clone()).collect();
+    let want: Vec<Option<Vec<u8>>> = (arm.0 as usize..=arm.1 as usize)
+        .map(|i| Some(body_of(i)))
+        .collect();
+    assert_eq!(bodies, want);
+    assert_eq!(blocks_with_ts(&on.rows, true), vec![2]);
+}
+
+/// The failure path: a fetch planned for a wider window than the decode's
+/// predicate leaves out a `ts` page the decode needs, and the decode returns
+/// the typed `Unplaced` error rather than a row. The same bytes decode under
+/// the window they were fetched for.
+#[tokio::test]
+async fn ts_on_demand_fetch_wider_than_the_decode_window_is_unplaced() {
+    let recs = records();
+    let bytes = build_object(&recs);
+    let window = cut_window(&bytes);
+    let sel = ColumnSelection::fixed_only().with_ts_on_demand();
+    let recording = RecordingStore::new(store_with(&bytes).await);
+    let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&recording) as Arc<dyn ObjectStoreBackend>;
+    let seg = l1_seg_ref(bytes.len() as u64, &recs);
+    let (got, stats) = ranged(store, &bytes)
+        .fetch_object_projected(
+            &seg,
+            TENANT,
+            i64::MIN,
+            i64::MAX,
+            &sel,
+            &QueryAccounting::new(),
+        )
+        .await
+        .expect("projected fetch");
+    assert!(!stats.whole_object);
+
+    let decode = |pred: Predicate| -> Result<usize, LogSegError> {
+        let reader = RlogReader::from_source(&got, &RlogConfig::default()).expect("open");
+        let mut scan = reader.scan_blocks(&pred, &[], &sel)?;
+        let mut rows = 0;
+        while let Some(view) = scan.next_block_columnar(&got)? {
+            rows += view.surviving_count();
+        }
+        Ok(rows)
+    };
+    let wide = decode(Predicate::TsRange {
+        min_ns: i64::MIN,
+        max_ns: i64::MAX,
+    });
+    assert!(matches!(wide, Ok(RECORDS)), "{wide:?}");
+    let narrow = decode(Predicate::TsRange {
+        min_ns: window.0,
+        max_ns: window.1,
+    });
+    assert!(
+        matches!(narrow, Err(LogSegError::Unplaced { .. })),
+        "{narrow:?}"
     );
 }
