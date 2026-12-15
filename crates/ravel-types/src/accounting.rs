@@ -545,8 +545,14 @@ pub struct QueryAccountingSnapshot {
     pub s3_bytes: [u64; ACCOUNTED_OP_COUNT],
     /// HTTP requests issued for GET calls beyond one per call (ADR-5171
     /// decision 2), as the charge sites that install a request tally around
-    /// a store GET report them. `s3_requests(AccountedOp::Get)` plus this is
-    /// the count of HTTP GET requests where every GET was tallied. It is not
+    /// a store GET report them. Each tallied call adds its tally less one,
+    /// saturating at zero, so `s3_requests(AccountedOp::Get)` plus this is
+    /// never below the count of store GET calls. Where every GET was tallied
+    /// and every tallied call issued at least one HTTP request, the sum is the
+    /// count of HTTP GET requests. A tallied call that issued none (a
+    /// `MemoryStore` read, a backend whose client carries no counting
+    /// connector, an S3 call that fails before it sends anything) still counts
+    /// as one store call, so the sum is then above the HTTP count. It is not
     /// part of [`Self::total_s3_requests`].
     ///
     /// A lower bound otherwise: a GET charged at a site that installs no
