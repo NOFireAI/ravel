@@ -2680,22 +2680,6 @@ async fn small_objects_are_one_unplanned_unit_under_a_topk() {
         .filter(|s| s.name != "ASC NULLS FIRST")
     {
         let case = statement.name;
-        let run = assert_matches_oracle(statement, ROUTE_PARTITIONS).await;
-        assert!(
-            run.explain.contains("topk_threshold=ts"),
-            "{case}: the threshold is confirmed:\n{}",
-            run.explain
-        );
-        assert_eq!(
-            plan_whole_reads(&run.fixture, &run.plan),
-            (0, 0, 0),
-            "{case}: the plan pass reads no object whole"
-        );
-        if statement.refetches {
-            // The row fetch reads data objects again after the scan.
-            continue;
-        }
-
         let uncached = run_cached(
             &statement.sql(),
             ROUTE_PARTITIONS,
@@ -2715,7 +2699,12 @@ async fn small_objects_are_one_unplanned_unit_under_a_topk() {
         let cut = (uncached.rows.len() == statement.limit)
             .then(|| uncached.rows.last().expect("k rows").0);
         let mut read_whole = 0;
-        for object in sub_bound(fixture) {
+        // The row fetch of a late-materialized statement reads data objects
+        // again after the scan, so the store cannot tell the scan's reads.
+        for object in sub_bound(fixture)
+            .into_iter()
+            .filter(|_| !statement.refetches)
+        {
             let gets = whole_object_gets(fixture, &uncached.reads, object);
             let probed_away = match statement.blocks {
                 Blocks::Key(uid) => {
@@ -2744,11 +2733,13 @@ async fn small_objects_are_one_unplanned_unit_under_a_topk() {
             );
             read_whole += gets;
         }
-        assert_eq!(
-            uncached.metric("segments_unplanned"),
-            read_whole,
-            "{case}: each unplanned unit opened is one whole-object GET"
-        );
+        if !statement.refetches {
+            assert_eq!(
+                uncached.metric("segments_unplanned"),
+                read_whole,
+                "{case}: each unplanned unit opened is one whole-object GET"
+            );
+        }
         if statement.name == "fewer than k matches" {
             assert_eq!(
                 (cut, read_whole),
@@ -2756,6 +2747,18 @@ async fn small_objects_are_one_unplanned_unit_under_a_topk() {
                 "{case}: no bound, so every object at or under the plan bound is read"
             );
         }
+
+        let run = assert_matches_oracle(statement, ROUTE_PARTITIONS).await;
+        assert!(
+            run.explain.contains("topk_threshold=ts"),
+            "{case}: the threshold is confirmed:\n{}",
+            run.explain
+        );
+        assert_eq!(
+            plan_whole_reads(&run.fixture, &run.plan),
+            (0, 0, 0),
+            "{case}: the plan pass reads no object whole"
+        );
     }
 
     // By hand, under a bound every take reads.
@@ -2892,44 +2895,28 @@ async fn a_keyed_plan_on_the_route_reads_no_blocks_byte() {
         ),
     ] {
         let keyed = matches!(kept, Blocks::Key(_));
-        for statement in oracle_statements()
-            .iter()
-            .filter(|s| names.contains(&s.name))
-        {
-            assert_eq!(statement.predicate, predicate);
-            let run = assert_matches_oracle(statement, ROUTE_PARTITIONS).await;
-            assert_eq!(
-                plan_whole_reads(&run.fixture, &run.plan),
-                (0, 0, 0),
-                "{}: the plan pass reads no object whole",
-                statement.name
-            );
-        }
-
         for descending in [true, false] {
             let case = format!("{predicate}, descending {descending}");
             // The plan pass alone: a bound beyond every row excludes every
-            // unit, so the store sees no unit's read.
+            // unit, so every GET the store sees is the plan pass's.
             let beyond = if descending {
                 LATE_NEW + 1
             } else {
                 LATE_OLD - 1
             };
-            let run = assert_units_fetched_by_pair(predicate, kept, descending, Some(beyond)).await;
+            let run = drain_under_bound(
+                Fixture::build().await,
+                &ordered_sql(predicate, descending),
+                ROUTE_PARTITIONS,
+                descending,
+                Some(beyond),
+            )
+            .await;
             let fixture = &run.fixture;
-            assert!(fixture.data_reads(&run.reads).is_empty(), "{case}");
             let phase_gets = |phase: QueryPhase| {
                 fixture.phases.snapshot().phase(phase).s3_requests[AccountedOp::Get.index()]
                     as usize
             };
-            assert_eq!(
-                (
-                    phase_gets(QueryPhase::Plan) + phase_gets(QueryPhase::KeyIndex),
-                    phase_gets(QueryPhase::Scan),
-                ),
-                (run.reads.len(), 0),
-                "{case}: every GET the store saw is charged to the plan pass"
-            );
             let mut plan_gets: BTreeMap<Class, Vec<usize>> = BTreeMap::new();
             for object in &fixture.objects {
                 let reads: Vec<&Read> = run.reads.iter().filter(|r| r.key == object.key).collect();
@@ -2950,6 +2937,21 @@ async fn a_keyed_plan_on_the_route_reads_no_blocks_byte() {
                 }
                 plan_gets.entry(object.class).or_default().push(reads.len());
             }
+            assert_eq!(
+                (
+                    phase_gets(QueryPhase::Plan) + phase_gets(QueryPhase::KeyIndex),
+                    phase_gets(QueryPhase::Scan),
+                    metric(&run.scan, "segments_unplanned"),
+                ),
+                (run.reads.len(), 0, 0),
+                "{case}: every GET the store saw is charged to the plan pass, and no unit is \
+                 opened"
+            );
+            assert_eq!(
+                plan_whole_reads(fixture, &run.scan),
+                (0, 0, 0),
+                "{case}: the plan pass reads no object whole"
+            );
             // Four objects of each class, in snapshot order.
             let probes = |class: Class| plan_gets[&class].clone();
             assert_eq!(
@@ -3013,9 +3015,25 @@ async fn a_keyed_plan_on_the_route_reads_no_blocks_byte() {
 
             // Every unit's pair, an end at a time.
             let units = queue_at(&run.fixture, descending, ROUTE_PARTITIONS, kept);
-            for t in deciding_bounds(&units, descending) {
+            let mut bounds = deciding_bounds(&units, descending);
+            bounds.insert(beyond);
+            for t in bounds {
                 assert_units_fetched_by_pair(predicate, kept, descending, Some(t)).await;
             }
+        }
+
+        for statement in oracle_statements()
+            .iter()
+            .filter(|s| names.contains(&s.name))
+        {
+            assert_eq!(statement.predicate, predicate);
+            let run = assert_matches_oracle(statement, ROUTE_PARTITIONS).await;
+            assert_eq!(
+                plan_whole_reads(&run.fixture, &run.plan),
+                (0, 0, 0),
+                "{}: the plan pass reads no object whole",
+                statement.name
+            );
         }
     }
 }
