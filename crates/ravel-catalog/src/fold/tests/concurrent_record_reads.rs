@@ -551,22 +551,39 @@ async fn commit_record_gets_counts_compaction_and_rewrite_records() {
 }
 
 /// A store that logs the key of every GET when the call reaches it, before
-/// forwarding it, so a GET that fails below it is logged too.
+/// forwarding it, so a GET that fails below it is logged too. The GET of
+/// `held` waits by `yield_now` until a GET of every key in `until` has
+/// reached the store, as a slow read lets later reads start.
 struct GetLogStore<S> {
     inner: S,
+    held: String,
+    until: Vec<String>,
     gets: parking_lot::Mutex<Vec<String>>,
+    budget_exhausted: parking_lot::Mutex<u64>,
 }
 
 impl<S> GetLogStore<S> {
-    fn new(inner: S) -> Self {
+    fn new(inner: S, held: String, until: Vec<String>) -> Self {
         GetLogStore {
             inner,
+            held,
+            until,
             gets: parking_lot::Mutex::new(Vec::new()),
+            budget_exhausted: parking_lot::Mutex::new(0),
         }
     }
 
     fn gets(&self) -> Vec<String> {
         self.gets.lock().clone()
+    }
+
+    fn budget_exhausted(&self) -> u64 {
+        *self.budget_exhausted.lock()
+    }
+
+    fn released(&self) -> bool {
+        let gets = self.gets.lock();
+        self.until.iter().all(|key| gets.contains(key))
     }
 }
 
@@ -587,6 +604,16 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for GetLogStore<S> {
         range: GetRange,
     ) -> Result<ravel_object_store::GetOutcome, StoreError> {
         self.gets.lock().push(key.to_string());
+        if key == self.held {
+            let mut yielded = 0;
+            while !self.released() && yielded < YIELD_BUDGET {
+                tokio::task::yield_now().await;
+                yielded += 1;
+            }
+            if yielded == YIELD_BUDGET {
+                *self.budget_exhausted.lock() += 1;
+            }
+        }
         self.inner.get(key, range).await
     }
 
@@ -639,10 +666,12 @@ const FAILING_POSITION: usize = 6;
 /// lists a retention tombstone and a rewrite record, so the fold classifies
 /// its records in `bucket_records_folded`, and a failure there re-encodes
 /// the part instead of failing the fold. The GET of the sixth listed of 20
-/// L0 records fails under a bound of 4. The fold still returns its report,
-/// and `commit_record_gets` equals the record GETs the store saw, the
-/// failing one and those issued past it included. At most the bound less
-/// one reads past the failing record are issued.
+/// L0 records fails under a bound of 4, and is held until the next three
+/// reads have reached the store. The fold still returns its report, and
+/// `commit_record_gets` equals the record GETs the store saw, the failing
+/// one and the three issued past it included. No read past those three
+/// starts: the hour's L0 GETs are the failing record's position plus the
+/// bound less one.
 #[tokio::test]
 async fn record_reads_issued_before_a_swallowed_error_are_counted() {
     let hour = DAY_D + 20;
@@ -706,7 +735,13 @@ async fn record_reads_issued_before_a_swallowed_error_are_counted() {
         )
         .with_key_contains(failing.clone()),
     );
-    let store = Arc::new(GetLogStore::new(FaultStore::new(MemoryStore::new(), plan)));
+    let past_failing: Vec<String> =
+        l0[FAILING_POSITION..FAILING_POSITION + SWALLOWED_BOUND - 1].to_vec();
+    let store = Arc::new(GetLogStore::new(
+        FaultStore::new(MemoryStore::new(), plan),
+        failing.clone(),
+        past_failing.clone(),
+    ));
     for (key, data) in object_contents(seed.as_ref()).await {
         store
             .inner
@@ -730,6 +765,12 @@ async fn record_reads_issued_before_a_swallowed_error_are_counted() {
         1,
         "the sixth listed record's GET failed"
     );
+    assert_eq!(
+        store.budget_exhausted(),
+        0,
+        "the next {} reads started while the failing GET was held",
+        SWALLOWED_BOUND - 1
+    );
     let gets = store.gets();
     let observed = gets.iter().filter(|key| is_record_key(key)).count() as u64;
     assert_eq!(
@@ -737,10 +778,10 @@ async fn record_reads_issued_before_a_swallowed_error_are_counted() {
         "counted against observed record GETs: {report:?}"
     );
     let bucket_gets: Vec<&String> = gets.iter().filter(|key| l0.contains(key)).collect();
-    assert!(
-        (FAILING_POSITION..=FAILING_POSITION + SWALLOWED_BOUND - 1).contains(&bucket_gets.len()),
-        "hour 20 L0 GETs {}",
-        bucket_gets.len()
+    assert_eq!(
+        bucket_gets.len(),
+        FAILING_POSITION + SWALLOWED_BOUND - 1,
+        "hour 20 L0 GETs: the failing record's position plus the bound less one"
     );
     assert_eq!(
         bucket_gets,
