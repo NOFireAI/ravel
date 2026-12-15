@@ -5148,9 +5148,14 @@ mod carried_directory_reservation_tests {
     /// overflow a one-column dynamic budget: every block carries an `attrs_raw`
     /// page, so the columnar drain falls back to a row-path reopen.
     fn overflow_object(seq: u64) -> Vec<u8> {
+        overflow_object_grouped(seq, 4)
+    }
+
+    /// [`overflow_object`] in row groups of `group_blocks` blocks.
+    fn overflow_object_grouped(seq: u64, group_blocks: usize) -> Vec<u8> {
         let cfg = RlogConfig {
             block_target_records: 1,
-            group_target_blocks: 4,
+            group_target_blocks: group_blocks,
             max_dynamic_columns: 1,
             ..RlogConfig::default()
         };
@@ -5613,6 +5618,58 @@ mod carried_directory_reservation_tests {
             metric_total(&exec, "segments_opened"),
             6,
             "each segment opened once per row group"
+        );
+    }
+
+    /// A unit whose only decode is the row-path fallback block counts as
+    /// decoded (ADR-5173 decision 6). Two identical segments of one-block row
+    /// groups whose every block carries an `attrs_raw` page, one partition
+    /// under a confirmed ascending `ts` TopK whose filter never publishes:
+    /// the segments' row groups alternate in the global order, so each of
+    /// the 22 surviving blocks is a unit of its own. Its columnar attempt
+    /// falls back, the reopened scan takes the block on the row path
+    /// (`LogScanState::RowFallbackBlock`) and the unit ends there, so no
+    /// unit has a block decoded on the columnar path or by the `Rows` state.
+    ///
+    /// Fails against counting a unit as decoded on the columnar and `Rows`
+    /// states only (22 units fetched, none decoded).
+    #[tokio::test]
+    async fn a_unit_decoded_only_by_the_row_fallback_block_counts_as_decoded() {
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for seq in 1..=2u64 {
+            let key = format!("t/fallback{seq}.rlog");
+            let obj = overflow_object_grouped(seq, 1);
+            segments.push(put_segment(&store, &key, &obj, seq, 0).await);
+        }
+        // The window starts after each segment's first block, so no segment is
+        // contained in it and the planned route runs.
+        let (exec, read) = sole_partition_topk_scan(&store, &segments, 1, BLOCKS as i64).await;
+        let units = 2 * (BLOCKS - 1);
+        assert_eq!(read, units);
+        let counts = exec.counts.get().expect("planned");
+        assert_eq!(
+            counts.units(&[], true, 1),
+            (1..BLOCKS)
+                .flat_map(|block| {
+                    (0..2).map(move |seg| (seg, UnitBlocks::Groups(vec![block - 1])))
+                })
+                .collect::<Vec<_>>(),
+            "every surviving block is a unit of its own"
+        );
+        assert_eq!(metric_total(&exec, "segments_opened"), units);
+        assert_eq!(
+            metric_total(&exec, "reopens"),
+            units,
+            "every unit's one block fell back to the row path"
+        );
+        assert_eq!(
+            (
+                metric_total(&exec, "threshold_units_fetched"),
+                metric_total(&exec, "threshold_units_decoded"),
+            ),
+            (units, units),
+            "each unit is fetched once and its fallback block counts it as decoded"
         );
     }
 
