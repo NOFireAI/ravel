@@ -1893,6 +1893,15 @@ struct BlockMetrics {
     /// dropped prefetch's segment goes back to its owner's work, to be opened
     /// again at its turn.
     prefetch_revocations: Count,
+    /// Whole-object fast-path opens this partition issued ahead of their
+    /// turn, at most one held at a time behind its current open (issue #5191,
+    /// [`LogScanStream::top_up_prefetch`]).
+    whole_object_prefetches: Count,
+    /// Times this partition's next owned whole-object open met every other
+    /// condition for a prefetch but not the fetch memory headroom (unreserved
+    /// bytes at least the object's size times the partition count plus one),
+    /// so it opened at its turn instead (issue #5191).
+    whole_object_prefetch_headroom_skips: Count,
     /// Retried fast-path opens the fetch memory budget refused again while
     /// sibling partitions held opens, each of which narrowed the statement's
     /// fan-out and parked this partition for a turn
@@ -1943,7 +1952,7 @@ struct BlockMetrics {
     /// ([`PlanCounts::unplanned`], ADR-2677 decision 2): one whole-object GET
     /// each, pruned in the scan.
     unplanned_segments: Count,
-    /// The fast path's ranged-open prefetch depth this partition ran with
+    /// The fast path's prefetch depth this partition ran with
     /// (`1` is no prefetch), added once at execute, so the plan-wide sum is
     /// the partitions' depths summed.
     prefetch_share: Count,
@@ -1994,6 +2003,10 @@ impl BlockMetrics {
                 .counter("prefetch_memory_reopens", partition),
             prefetch_revocations: MetricBuilder::new(metrics)
                 .counter("prefetch_revocations", partition),
+            whole_object_prefetches: MetricBuilder::new(metrics)
+                .counter("whole_object_prefetches", partition),
+            whole_object_prefetch_headroom_skips: MetricBuilder::new(metrics)
+                .counter("whole_object_prefetch_headroom_skips", partition),
             fan_out_narrowings: MetricBuilder::new(metrics)
                 .counter("fan_out_narrowings", partition),
             decode_build_elapsed: MetricBuilder::new(metrics)
@@ -3955,7 +3968,7 @@ impl ExecutionPlan for LogsScanExec {
                     )
                 }
             };
-        // ADR-2414 decision A2: the fast path pipelines its ranged opens at
+        // ADR-2414 decision A2: the fast path pipelines its opens at
         // its share of the GET permits, which `get_limiter_permits` reads off
         // the process-shared limiter the server wires into the fetcher. Not
         // under a confirmed TopK threshold: a prefetch opens a segment before
@@ -4105,27 +4118,34 @@ struct LogScanStream {
     /// totals are recorded per segment at exhaustion (each segment has one owner,
     /// so no double count) instead of by partition 0 during planning.
     fast_whole_segment: bool,
-    /// The pipeline depth of the ranged fast path (ADR-2414 decision A2,
-    /// [`fast_path_prefetch_share`]): how many of this partition's owned
+    /// The pipeline depth of the whole-segment fast path (ADR-2414 decision
+    /// A2, [`fast_path_prefetch_share`]): how many of this partition's owned
     /// segments may be open at once, counting the one being opened or drained.
-    /// While that segment is a ranged open, [`Self::top_up_prefetch`] issues the
-    /// next owned segments' ranged opens up to this bound, and they are consumed
-    /// in owned order, so rows and per-segment counters are those of the
-    /// sequential walk, and so is per-query accounting unless a refused open
-    /// drops prefetches, whose requests and bytes are then counted on top. A
-    /// prefetched open holds the fetched
-    /// column-chunk bytes of its segment, reserved against the fetcher's memory
-    /// budget like any open's, so the bytes this partition holds for opened
-    /// segments are bounded by this share times one segment's projected bytes,
-    /// and a statement's by its partition count times that.
+    /// [`Self::top_up_prefetch`] issues the next owned segments' opens, each
+    /// on its own route, up to this bound, and they are consumed in owned
+    /// order, so rows and per-segment counters are those of the sequential
+    /// walk, and so is per-query accounting unless a refused open drops
+    /// prefetches, whose requests and bytes are then counted on top. A
+    /// prefetched open holds its fetched bytes, reserved against the
+    /// fetcher's memory budget like any open's.
     ///
-    /// `1`, no prefetch, everywhere else: on the striped route, and under a
+    /// Ranged opens are prefetched up to the share, so the column-chunk bytes
+    /// this partition holds are bounded by the share times one segment's
+    /// projected bytes, or its whole object where the coverage crossover
+    /// reads it whole. A whole-object open is prefetched one at a time and
+    /// last in the slot (issue #5191): only once the current open has
+    /// resolved, and only while the budget's unreserved bytes are at least
+    /// the object's size times the partition count plus one. At most two of
+    /// a partition's opens are then issued on the whole-object route, the
+    /// current one and the next; a ranged open whose coverage crossover
+    /// reads its object whole is not counted in that bound.
+    ///
+    /// `1`, no prefetch, everywhere else: on the striped route, under a
     /// pushed `fetch`, which may stop the partition before segments it would
-    /// have prefetched. A whole-object fast-path open is never prefetched and
-    /// stops the pipeline at its turn, because an in-flight whole-object open
-    /// holds a full object per slot; the `attrs_raw` fallback reopen also stays
-    /// sequential, with the prefetches behind it left in flight unless the
-    /// budget refuses it ([`Self::on_open_refused`]).
+    /// have prefetched, and under a confirmed TopK threshold. The `attrs_raw`
+    /// fallback reopen is never prefetched; it stays sequential, with the
+    /// prefetches behind it left in flight unless the budget refuses it
+    /// ([`Self::on_open_refused`]).
     prefetch_share: usize,
     /// [`LogsScanExec::active_topk`]: the confirmed TopK threshold this
     /// partition reads before opening each owned segment and before decoding
@@ -4138,8 +4158,8 @@ struct LogScanStream {
     /// partition's stream. This partition's issued opens of the owned
     /// segments after the current one live in its slot, [`Self::partition`].
     prefetch_pool: Arc<PrefetchPool>,
-    /// Whether the current fast-path segment was opened ranged, the
-    /// precondition for prefetching behind it.
+    /// Whether the current fast-path segment was opened ranged, the route
+    /// [`Self::on_open_refused`]'s retry reissues it on.
     current_by_chunk: bool,
     /// Whether the open in flight is [`Self::on_open_refused`]'s one retry of
     /// a refused open. Cleared when an open resolves and at the next segment.

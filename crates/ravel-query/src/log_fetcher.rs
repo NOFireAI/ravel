@@ -1768,6 +1768,15 @@ impl LogSegmentFetcher {
             })
     }
 
+    /// Bytes this fetcher's memory budget could still admit
+    /// ([`ravel_memory::MemoryBudget::unreserved`]). A racy reading, for a
+    /// caller deciding whether to start optional work: another reservation
+    /// can land between this read and the work's own, and a reservation is
+    /// still the only admission.
+    pub fn fetch_memory_unreserved(&self) -> u64 {
+        self.memory_budget.unreserved()
+    }
+
     /// Reserves [`SegmentDirectories::decoded_bytes`] of `dirs` against this
     /// fetcher's memory budget, the budget a [`CarriedWholeObject`]'s bytes
     /// are reserved against, for a caller that keeps `dirs` resident across a
@@ -21647,5 +21656,45 @@ mod failed_get_accounting_tests {
                 "cached {cached}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod fetch_memory_unreserved_tests {
+    //! Issue #5191: `fetch_memory_unreserved` reads the fetcher's own budget.
+
+    use super::*;
+    use ravel_object_store::memory::MemoryStore;
+
+    fn store() -> Arc<dyn ObjectStoreBackend> {
+        Arc::new(MemoryStore::new())
+    }
+
+    /// A budget of limit `L` with a live reservation of `n` reads `L - n`,
+    /// and `L` again once the reservation drops; a fetcher built with plain
+    /// `new`, whose budget is unlimited, reads that budget's limit while
+    /// nothing is reserved.
+    ///
+    /// Fails against reading the limit (the first assertion reads `L`) and
+    /// against reading the reserved bytes (it reads `n`).
+    #[test]
+    fn reads_the_budgets_unreserved_bytes() {
+        const LIMIT: u64 = 1000;
+        const N: u64 = 300;
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(LIMIT));
+        let fetcher = LogSegmentFetcher::new(store()).with_memory_budget(Arc::clone(&budget));
+        let reservation = budget.reserve(N).expect("reserve");
+        assert_eq!(fetcher.fetch_memory_unreserved(), LIMIT - N);
+        drop(reservation);
+        assert_eq!(fetcher.fetch_memory_unreserved(), LIMIT);
+
+        let plain = LogSegmentFetcher::new(store());
+        assert_eq!(plain.memory_budget_for_test().reserved(), 0);
+        assert_eq!(
+            plain.fetch_memory_unreserved(),
+            plain.memory_budget_for_test().limit()
+        );
+        assert_eq!(plain.fetch_memory_unreserved(), u64::MAX);
     }
 }
