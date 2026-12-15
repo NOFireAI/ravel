@@ -4717,19 +4717,13 @@ const TWO_LEVEL_FIGURES: [&str; 7] = [
 /// event.
 const LEVELS_SHARE_BAND: (f64, f64) = (0.80, 1.0);
 
-/// The route the run report says built the bucket, against the flags. With
-/// `--scatter`, the scatter route must have published every record of the
-/// bucket (`scatter_rows` equal to `records_in`, `fallback_rows` zero) and the
-/// resolved config must carry the route switch and the need percent given.
-/// Without it, a scratch directory and a resident ceiling must have sent the
-/// bucket through level 1 (`level1_groups` above zero). The figures are the
-/// request ledger's, so a run whose route fell back fails whatever the flags
-/// asked for.
 /// The largest share of `encode_ns` the nine encode sections may leave
-/// unattributed. What lies outside them is the finish call's entry and
-/// return around the columnar build (writer construction, `push_columnar`'s
-/// validation and the routing in `build`); the same band
-/// `rlog_writer_path_ab` holds its `MAX_UNATTRIBUTED_PCT` to for that window.
+/// unattributed. `encode_ns` times only the finish call, so what lies outside
+/// the sections is that call's entry before the section clock starts (the
+/// layout, the dynamic-column cap check, `cluster_order` and the routing in
+/// `build`) and its return after the last lap (building the stats and
+/// dropping the writer's batches); the same band `rlog_writer_path_ab` holds
+/// its `MAX_UNATTRIBUTED_PCT` to for that window.
 const MAX_ENCODE_UNATTRIBUTED_PCT: f64 = 5.0;
 
 /// The scatter route's build timers: each is reported once, non-null, the
@@ -4791,6 +4785,14 @@ fn check_scatter_stages(doc: &Value, max_unattributed_pct: f64) -> Vec<String> {
     failures
 }
 
+/// The route the run report says built the bucket, against the flags. With
+/// `--scatter`, the scatter route must have published every record of the
+/// bucket (`scatter_rows` equal to `records_in`, `fallback_rows` zero) and the
+/// resolved config must carry the route switch and the need percent given.
+/// Without it, a scratch directory and a resident ceiling must have sent the
+/// bucket through level 1 (`level1_groups` above zero). The figures are the
+/// request ledger's, so a run whose route fell back fails whatever the flags
+/// asked for.
 fn check_route(doc: &Value, args: &Args) -> Vec<String> {
     let mut failures = Vec::new();
     let run = &doc["run"];
@@ -5956,6 +5958,7 @@ mod tests {
         let pct = stages[UNATTRIBUTED_KEY].as_f64().expect("pct is a number");
         // hygiene-allow: wall-clock -- the sections and encode_ns are two windows of one monotonic clock, one inside the other
         assert!(pct >= 0.0, "{pct}");
+        // 50, not 5: a debug build on a loaded host can stall between the two clock reads.
         assert_eq!(check_scatter_stages(&doc, 50.0), Vec::<String>::new());
 
         let table = render_table(&doc);
@@ -6021,6 +6024,37 @@ mod tests {
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(
             failures[0].starts_with(&format!("scatter stage {key}: reported 2 times")),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn check_scatter_stages_names_a_missing_build_timer_key() {
+        let key = "build_cut_wall_us_per_record";
+        let mut doc = complete_scatter_doc();
+        doc["run"]["scatter"]["stages"]
+            .as_object_mut()
+            .expect("stages")
+            .remove(key);
+        let failures = check_scatter_stages(&doc, 5.0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with(&format!("scatter stage {key}: reported 0 times")),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn check_scatter_stages_names_a_null_section_value() {
+        let key = section_key("framing_ns");
+        let mut doc = complete_scatter_doc();
+        doc["run"]["scatter"]["stages"][key.as_str()] = Value::Null;
+        let failures = check_scatter_stages(&doc, 5.0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].starts_with(&format!(
+                "scatter stage {key}: reported 1 times, value null"
+            )),
             "{failures:?}"
         );
     }
