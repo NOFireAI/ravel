@@ -7356,6 +7356,185 @@ mod tests {
         assert_eq!(reads(row, Finish::EncodeStats), (10, 0));
     }
 
+    /// Fake CPU the writer thread's executor charges on each call.
+    #[cfg(feature = "stage-timing")]
+    const WRITER_CPU_PER_CALL: u64 = 7_000_003;
+    /// Fake CPU each page job charges to the thread that runs it.
+    #[cfg(feature = "stage-timing")]
+    const JOB_CPU: u64 = 1_009;
+
+    /// 30 records at `block_target_records: 3`: ten blocks, each below
+    /// `PAGE_JOB_FLOOR` pages, so one page job per block.
+    #[cfg(feature = "stage-timing")]
+    fn cpu_fixture() -> RlogWriter {
+        let recs: Vec<LogRecord> = (0..30).map(|i| base_record(0, i)).collect();
+        let cfg = RlogConfig {
+            block_target_records: 3,
+            ..RlogConfig::default()
+        };
+        let mut w = RlogWriter::new(cfg, identity());
+        w.push_columnar(ColumnarLogBatch::from_records(&recs))
+            .expect("push_columnar");
+        w
+    }
+
+    /// Runs `w` through [`RlogWriter::finish_with_encode_stats_on`] with an
+    /// executor that charges [`WRITER_CPU_PER_CALL`] fake CPU to the writer
+    /// thread on each call and runs every job on a spawned thread whose jobs
+    /// charge [`JOB_CPU`] each. Returns the result and the (calls, jobs) the
+    /// executor saw.
+    #[cfg(feature = "stage-timing")]
+    fn finish_spawned(w: RlogWriter) -> ((Vec<u8>, WriteStats, EncodeStats), (u64, u64)) {
+        use crate::block::PageEncodeDone;
+        let (mut calls, mut jobs_seen) = (0u64, 0u64);
+        let mut spawned = |jobs: Vec<PageEncodeJob>| -> Result<Vec<PageEncodeDone>, LogSegError> {
+            calls += 1;
+            jobs_seen += jobs.len() as u64;
+            crate::stage_cpu::advance_test_cpu_ns(WRITER_CPU_PER_CALL);
+            std::thread::spawn(|| {
+                crate::stage_cpu::set_test_job_cpu_ns(JOB_CPU);
+                jobs.into_iter().map(PageEncodeJob::run).collect()
+            })
+            .join()
+            .map_err(|_| LogSegError::PageEncode("job thread panicked".into()))
+        };
+        let out = w
+            .finish_with_encode_stats_on(&mut spawned)
+            .expect("finish_with_encode_stats_on");
+        (out, (calls, jobs_seen))
+    }
+
+    /// With `stage-timing`, `sections_cpu` is read from the writer thread's
+    /// CPU clock, not the wall clock, a page job another thread ran is counted
+    /// off-thread with that thread's CPU, one the writer thread ran is not,
+    /// and none of it changes a byte.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn cpu_sections_follow_the_cpu_clock_and_leave_bytes_identical() {
+        use crate::block::PageEncodeDone;
+        use crate::stage_cpu::{set_test_cpu_ns, set_test_job_cpu_ns};
+
+        set_test_cpu_ns(0);
+        let plain = cpu_fixture().finish().expect("finish");
+
+        let (inline, _, inline_encode) = cpu_fixture()
+            .finish_with_encode_stats()
+            .expect("finish_with_encode_stats");
+        assert_eq!(inline, plain);
+        assert_eq!(inline_encode.sections_cpu, EncodeSections::default());
+        assert_ne!(inline_encode.sections.total_ns(), 0);
+        assert_eq!(inline_encode.page_jobs_off_thread, 0);
+        assert_eq!(inline_encode.page_jobs_off_thread_cpu_ns, 0);
+
+        let ((spawned, _, encode), (calls, jobs)) = finish_spawned(cpu_fixture());
+        assert_eq!(spawned, plain);
+        assert_eq!((calls, jobs), (10, 10), "one job per block, ten blocks");
+        let advance = WRITER_CPU_PER_CALL * calls;
+        assert_eq!(encode.sections_cpu.total_ns(), advance);
+        assert_eq!(
+            encode.sections_cpu,
+            EncodeSections {
+                page_encode_ns: advance,
+                ..EncodeSections::default()
+            },
+            "the executor call is inside the page encode section"
+        );
+        assert_ne!(encode.sections.total_ns(), advance);
+        assert_eq!(encode.page_jobs_off_thread, jobs);
+        assert_eq!(encode.page_jobs_off_thread_cpu_ns, JOB_CPU * jobs);
+
+        // Jobs run on the writer thread: their CPU is inside page_encode_ns
+        // and none of it is counted again off-thread.
+        set_test_job_cpu_ns(JOB_CPU);
+        let (mut calls, mut jobs) = (0u64, 0u64);
+        let mut here = |js: Vec<PageEncodeJob>| -> Result<Vec<PageEncodeDone>, LogSegError> {
+            calls += 1;
+            jobs += js.len() as u64;
+            crate::stage_cpu::advance_test_cpu_ns(WRITER_CPU_PER_CALL);
+            Ok(js.into_iter().map(PageEncodeJob::run).collect())
+        };
+        let (same, _, encode) = cpu_fixture()
+            .finish_with_encode_stats_on(&mut here)
+            .expect("finish_with_encode_stats_on");
+        set_test_job_cpu_ns(0);
+        assert_eq!(same, plain);
+        assert_eq!((calls, jobs), (10, 10));
+        assert_eq!(
+            encode.sections_cpu,
+            EncodeSections {
+                page_encode_ns: WRITER_CPU_PER_CALL * calls + JOB_CPU * jobs,
+                ..EncodeSections::default()
+            }
+        );
+        assert_eq!(encode.page_jobs_off_thread, 0);
+        assert_eq!(encode.page_jobs_off_thread_cpu_ns, 0);
+    }
+
+    /// A row-major writer times no section, by either clock.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn a_row_major_writer_reports_no_cpu_sections() {
+        crate::stage_cpu::set_test_cpu_ns(0);
+        let row = || {
+            let cfg = RlogConfig {
+                block_target_records: 3,
+                ..RlogConfig::default()
+            };
+            let mut w = RlogWriter::new(cfg, identity());
+            for i in 0..30 {
+                w.push(base_record(0, i)).expect("push");
+            }
+            w
+        };
+        let (_, _, inline) = row().finish_with_encode_stats().expect("finish");
+        assert_eq!(inline.sections, EncodeSections::default());
+        assert_eq!(inline.sections_cpu, EncodeSections::default());
+        let ((_, _, spawned), (_, jobs)) = finish_spawned(row());
+        assert_eq!(jobs, 10);
+        assert_eq!(spawned.sections, EncodeSections::default());
+        assert_eq!(spawned.sections_cpu, EncodeSections::default());
+        assert_eq!(spawned.page_jobs_off_thread, jobs);
+        assert_eq!(spawned.page_jobs_off_thread_cpu_ns, JOB_CPU * jobs);
+    }
+
+    /// The CPU-counting entry point refuses a short result set with the same
+    /// typed error as [`RlogWriter::finish_on`].
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn encode_stats_on_refuses_an_executor_that_drops_a_result() {
+        use crate::block::PageEncodeDone;
+        let mut short = |jobs: Vec<PageEncodeJob>| -> Result<Vec<PageEncodeDone>, LogSegError> {
+            Ok(jobs.into_iter().skip(1).map(PageEncodeJob::run).collect())
+        };
+        let err = cpu_fixture()
+            .finish_with_encode_stats_on(&mut short)
+            .expect_err("a missing result must fail");
+        assert!(
+            matches!(&err, LogSegError::PageEncode(m) if m == "0 results for 1 jobs"),
+            "{err:?}"
+        );
+    }
+
+    /// [`EncodeStats::add`] sums the CPU fields as it sums the wall ones.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn encode_stats_add_sums_the_cpu_fields() {
+        let one = EncodeStats {
+            sections_cpu: EncodeSections {
+                bloom_ns: 3,
+                ..EncodeSections::default()
+            },
+            page_jobs_off_thread: 2,
+            page_jobs_off_thread_cpu_ns: 5,
+            ..EncodeStats::default()
+        };
+        let mut sum = one;
+        sum.add(&one);
+        assert_eq!(sum.sections_cpu.bloom_ns, 6);
+        assert_eq!(sum.page_jobs_off_thread, 4);
+        assert_eq!(sum.page_jobs_off_thread_cpu_ns, 10);
+    }
+
     /// `bloom_blocks` counts one block per bloom sample, no more, no fewer
     /// (issue #1516). `block_target_records: 3` chunks 30 pushed records into
     /// exactly 10 blocks (`chunk_blocks` splits by record count alone here;
