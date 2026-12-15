@@ -171,7 +171,9 @@ amendment covers OTLP HTTP gzip only; the Remote Write snappy inflate is
 charged by the 2026-09-10 amendment below, and OTLP gRPC gzip decompression
 stays uncharged (that amendment records why), so no gRPC status is described
 here. The charge
-is held as an RAII guard through protobuf decode and released once decode has
+is held as an RAII guard through protobuf decode
+(or through the direct walk, see the direct OTLP log decode amendment below)
+and released once decode has
 consumed and freed the inflate chunks -- prost copies them into owned structs --
 before the router takes its own decision-1 buffered charge. A single request's
 inflate charge and buffered charge therefore never coexist: the peak that one
@@ -198,7 +200,8 @@ chunk is allocated once at its final size is also the number of bytes those
 allocations occupy -- not an estimate and not a length that a spare-capacity or
 mid-reallocation buffer would exceed. A single request does not hold both charges
 at once -- it releases the decode charge once decode has consumed and freed those
-chunks, before the router takes its buffered charge -- so that one request's
+chunks (or the direct walk has, see the direct OTLP log decode amendment below),
+before the router takes its buffered charge -- so that one request's
 contribution is the larger of the two, never their sum. This is deliberate: the ceiling bounds peak
 resident ingest memory, and the concurrent inflate buffers are part of that
 peak. The identity (uncompressed) path allocates no inflate buffer and takes no
@@ -487,3 +490,42 @@ follow-up.
 
 Unaffected. This amendment records a decision and adds a test; it changes no
 ingest path and no durability or visibility state.
+
+## Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)
+
+<!-- amendment-supersedes: phrase="held as an RAII guard through protobuf decode" pointer="direct OTLP log decode amendment" -->
+<!-- amendment-supersedes: phrase="once decode has consumed and freed" pointer="direct OTLP log decode amendment" -->
+
+ADR-5213 (epic #5213) adds a direct path for clean OTLP/HTTP log requests:
+a walker reads the protobuf wire bytes once, in place of prost decode, and
+builds columnar pieces. For a gzip body it walks the inflate chunks. This
+amends the 2026-09-07 amendment's Decision for that path.
+
+- **The inflate charge is held through whichever step consumes the
+  chunks.** That is protobuf decode or the direct walk. The charge is
+  released once that step is done with the chunks, and before the
+  projection charge (ADR-2708 decision 2) and the router's charge are
+  taken, in today's order. So one request's inflate charge still does not
+  coexist with those charges, and the budget a request holds is the same
+  with the direct path on and off (ADR-5213 decision 5).
+- **A bail keeps the charge.** A walk that bails has charged, admitted and
+  written nothing. The inflate charge is still held when the handler runs
+  prost over the same chunks (ADR-5213 decision 2).
+- **A fallback after a shard-count mismatch inflates again.** The router
+  entry for pieces checks the shard count at submit. On a mismatch it
+  returns the pieces, and the handler falls back to the row path (ADR-5213
+  decision 4). The inflate charge was released before the projection
+  charge, so that fallback inflates the body again, charged per chunk as
+  any inflate is. ADR-5213 decision 5 expects the mismatch to be rare.
+- **What stands.** The per-chunk charge and the mid-inflate shed (the
+  2026-09-07 amendment's Decision, first paragraph) are unchanged, and so
+  is the body kept as a list of exactly-sized chunks (its second
+  paragraph). The walker reads that chunk list; there is no contiguous
+  inflate (ADR-5213, Rejected alternatives). An identity body still
+  allocates no inflate buffer and takes no inflate charge.
+
+### Model (RUST_ONLY)
+
+Unaffected. This amendment changes when a charge is released relative to a
+new decode step in the Rust ingest path, not the durability or visibility
+state machine.

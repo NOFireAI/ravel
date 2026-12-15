@@ -335,6 +335,9 @@ What changes:
   front of it. ADR-0109 decisions 5 and 7 stand as ADR-0109 wrote them, and
   ADR-0109 carries an amendment saying so. The width gate's result stands as
   a measurement; it gates nothing while decision 1 is parked.
+  ADR-5213 later amends ADR-0109 decisions 5 and 7, and decisions 1 to 4
+  of this ADR stay parked for row input; direct OTLP/HTTP log pieces are a
+  separate input (see the direct OTLP log decode amendment below).
 - **What would reopen decision 1.** A fold with no dense value slots: the
   intermediate inside `from_records` holds one 32-byte slot per record per
   distinct key, where the batch it returns holds a value only for the
@@ -347,6 +350,8 @@ What changes:
   the row builder's. That is a new decision and needs its own ADR or a
   further amendment here. The implementation branch of #2564 is kept as
   reference for it.
+  The sparse-shape gate also applies to direct OTLP/HTTP log pieces (see
+  the direct OTLP log decode amendment below).
 - **Decision 5 applies to both builders.** Each builder is to encode the stream
   directory through an encode-side entry point over borrowed entries, into a
   buffer sized for its content.
@@ -391,3 +396,30 @@ What changes:
   peak falls before the point where they are dropped, and those drops do
   not lower it on this corpus; where in the builder it now falls was not
   located. At 1 and 1,000 streams none of them is live at the peak.
+
+## Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)
+
+<!-- amendment-applies: sections="Amendment (2026-10-05): routing is parked; decisions 5 and 6 apply to both builders" pointer="direct OTLP log decode amendment" -->
+
+ADR-5213 (epic #5213) adds a direct path for clean OTLP/HTTP log requests.
+A walker reads the protobuf wire bytes once and appends each cell to one
+`ColumnarLogBatch` piece per shard. The shard buffers the pieces on its
+columnar path, and the flush pushes them to the columnar builder. That is a
+new input to the columnar builder. It is not the routing of row-shaped
+input that decisions 1 to 4 describe.
+
+- **Decisions 1 to 4 stay parked for row input.** Rows, including gRPC logs
+  and every OTLP/HTTP request that bails to prost, keep today's path: the
+  shard converts them to a `ColumnarLogBatch` with `try_from_rows` at flush
+  and pushes that batch (ADR-3492 D2; `flush_rows_batch` in
+  crates/ravel-ingest/src/log_shard.rs). Decisions 1 to 4 would change how
+  that conversion is built, and they stay parked.
+- **The sparse-shape gate also applies to direct pieces.** At the sparse
+  shapes in the table of the amendment of 2026-10-05 (20,000 rows at
+  K = 100, 1,000 and 10,000; 200,000 rows at K = 1,000), the peak of the
+  direct pieces is to be no higher than the row builder's. ADR-5213's task
+  T3 owns this gate for pieces (ADR-5213, Consequences).
+- **The bound on a piece.** ADR-5213 states it: a request's pieces hold at
+  most its wire bytes, plus 4 bytes per cell, plus the per-column overhead
+  that the walker's distinct-column cap bounds. A request over that cap
+  bails to the row path (ADR-5213 decision 2).
