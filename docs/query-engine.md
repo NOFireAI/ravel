@@ -4697,14 +4697,10 @@ ES|QL and analytics responses are checked for the field in
 `services/ravel-server/tests/esql_endpoint.rs` and
 `services/ravel-server/tests/analytics_endpoint.rs`.
 
-`s3GetHttpRequests` is a lower bound on the HTTP GET requests sent in these
-cases:
+In these cases a call's requests beyond the first are not counted, so the
+figure reads below the HTTP GET requests sent whenever such a call sent more
+than one:
 
-- A read dropped before it returned, by a LIMIT, a TopK early stop or a
-  deadline. The extra requests of a call are added when the call returns, so
-  a dropped call adds none, whatever it had sent
-  (`a_call_dropped_before_it_returns_charges_nothing` in
-  `crates/ravel-catalog/src/get_tally.rs`).
 - A GET charged at a site that installs no request tally: the Parquet reads
   of `ravel-sql` and `ravel-parquet`. The sites that install one are the
   catalog's resolve funnel, the metrics, logs and spans fetchers, the
@@ -4713,11 +4709,23 @@ cases:
   and Azure profiles of `ExternalStore`), and a request the connector does
   not record as an attempt: on GCS and Azure it counts only requests to the
   store's own authority.
-- A slice a worker ran. The coordinator adds the extra requests the worker's
-  accounting message carries, and a worker that does not send the counter
-  contributes 0.
+- A slice a worker ran. A worker's accounting message comes back to the
+  coordinator on the metrics fragment path, on the logs and spans paths and
+  on the federated fetch, and the coordinator adds the extra requests it
+  carries; a worker that sends no count contributes 0. SQL slices run over
+  Flight return rows and no accounting message, so the extra requests of the
+  workers that ran them are not counted at all.
 - An attempt the statement discarded. `stats.phases` and `stats.accounting`
   report the attempt that succeeded.
+
+A read dropped before it returned, by a LIMIT, a TopK early stop or a
+deadline, can read either side of what it sent. The call is charged one store
+call when it is issued, and its extra requests are added only when it
+returns, so a dropped call adds none whatever it had sent
+(`a_call_dropped_before_it_returns_charges_nothing` in
+`crates/ravel-catalog/src/get_tally.rs`). A read dropped after it sent
+several requests reads below them, one dropped after it sent one reads
+exactly, and one dropped before it sent any reads above, as 1 for 0.
 
 It is above the HTTP GET requests sent when a store call sent none, because a
 call counts as one whether or not it sent a request: every call on
@@ -4726,9 +4734,11 @@ call counts as one whether or not it sent a request: every call on
 file above), and a call that fails before it sends one: a call whose tally
 reads 0 adds no extra request and takes none away
 (`a_call_charges_its_requests_less_one_and_never_below_zero` in
-`crates/ravel-catalog/src/get_tally.rs`). A client built without the counting
-connector reads the same way for a different reason: each of its calls counts
-as exactly one, whatever it sent.
+`crates/ravel-catalog/src/get_tally.rs`). On a client built without the
+counting connector every call counts as exactly one, whatever it sent, so the
+direction depends on the call: a call that sends one request reads exactly, a
+split or retried read reads below, and only a call that sends nothing reads
+above.
 
 A credential refresh during a GET is not counted on the S3 adapter. Static
 keys, a session token and a credentials file issue no HTTP request for
