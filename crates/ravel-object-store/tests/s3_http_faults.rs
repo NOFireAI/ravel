@@ -60,13 +60,14 @@ use parking_lot::Mutex;
 use ravel_object_store::conformance::{
     ForeignKeySeeder, Property, run_conformance_suite_with_seeder,
 };
+use ravel_object_store::fault::{FaultPlan, FaultStore};
 use ravel_object_store::s3::{
     MULTIPART_PART_SIZE, MULTIPART_THRESHOLD, S3Config, S3HttpConfig, S3Store, UploadIntegrity,
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
-    GetRange, InstrumentedStore, ListPage, ObjectStoreBackend, Pin, PutOptions, StoreError,
-    StoreMetrics, is_addressable_key, list_all_reporting,
+    GetRange, InstrumentedStore, KmsRoutingStore, ListPage, ObjectStoreBackend, Pin, PutOptions,
+    RequestTally, StoreError, StoreMetrics, StoreOp, is_addressable_key, list_all_reporting,
 };
 use tokio::sync::Notify;
 
@@ -217,6 +218,14 @@ enum Fault {
     /// the owner overwriting the key between a split read's first request and
     /// its continuations, placed deterministically.
     OverwriteAfterServing,
+    /// `get` only: the status, headers and `Content-Length` of a normal
+    /// response, then the first half of the body, then the connection dies.
+    /// Unlike [`Fault::DropMidResponse`] the response carries the stored
+    /// object's own ETag and a true prefix of the bytes asked for, so
+    /// `object_store` can re-request the rest by range and splice it on.
+    CutGetBody,
+    /// Record the request and never answer it.
+    Stall,
 }
 
 /// How a GET is served once faults have been resolved: the two ADR-1696 read
@@ -231,6 +240,8 @@ enum GetBehavior {
     CorruptBody,
     /// Correct body, no checksum header at all.
     NoChecksum,
+    /// Correct headers, then half of the body and a dead connection.
+    CutBody,
 }
 
 /// One request as the server saw it: which operation, which key, when, which
@@ -817,6 +828,22 @@ fn drop_mid_response(headers: &HeaderMap) -> Response {
     build(status, response_headers, Body::from_stream(stream))
 }
 
+/// A body that delivers `sent` and then fails, which makes hyper abort the
+/// connection short of the declared `Content-Length`. The pause before the
+/// failure returns `Pending` once, so hyper flushes `sent` to the socket first
+/// and the client receives exactly those bytes.
+fn cut_after(sent: Bytes) -> Body {
+    Body::from_stream(futures::stream::unfold(Some(sent), |sent| async move {
+        match sent {
+            Some(sent) => Some((Ok::<Bytes, std::io::Error>(sent), None)),
+            None => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some((Err(std::io::Error::other("injected mid-body cut")), None))
+            }
+        }
+    }))
+}
+
 /// The inclusive `[start, end]` a `Range: bytes=start-end` header asks for.
 /// `None` for an absent header or any form this fake does not need to parse
 /// (an open-ended or suffix range), which the adapter's bounded reads never
@@ -1058,6 +1085,16 @@ async fn handle(
             }
             response
         }
+        Some(Fault::CutGetBody) => serve(
+            &state,
+            op,
+            &key,
+            &query,
+            &headers,
+            data,
+            GetBehavior::CutBody,
+        ),
+        Some(Fault::Stall) => std::future::pending().await,
         Some(Fault::Pass) | None => serve(
             &state,
             op,
@@ -1150,7 +1187,7 @@ fn serve(
                     *first ^= 0x01;
                     Bytes::from(flipped)
                 }
-                GetBehavior::Normal | GetBehavior::NoChecksum => body,
+                GetBehavior::Normal | GetBehavior::NoChecksum | GetBehavior::CutBody => body,
             };
             let status = match &content_range {
                 Some(value) => {
@@ -1159,7 +1196,14 @@ fn serve(
                 }
                 None => StatusCode::OK,
             };
-            build(status, response_headers, Body::from(body))
+            let body = match get_behavior {
+                GetBehavior::CutBody => {
+                    response_headers.push((header::CONTENT_LENGTH, body.len().to_string()));
+                    cut_after(body.slice(..body.len() / 2))
+                }
+                _ => Body::from(body),
+            };
+            build(status, response_headers, body)
         }
         Op::Head => {
             let Some(object) = state.objects.lock().get(key).cloned() else {
@@ -4719,5 +4763,547 @@ async fn listing_attempts_are_billed_per_request_and_per_operation() {
     assert_eq!(
         after_delimited.list.attempts, 2,
         "a delimited listing is not billed to list"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Request tally (ADR-5171 decision 1, issue #5171)
+// ---------------------------------------------------------------------------
+//
+// `attempts` above is one counter for the whole process. A `RequestTally` is
+// the same count for one call: the caller wraps the call's future and reads
+// how many HTTP requests it issued. Every figure below is checked against the
+// requests the endpoint logged for that key.
+
+/// GET requests the endpoint logged for `key`.
+fn gets_of(fake: &FakeS3, key: &str) -> Vec<Seen> {
+    fake.requests(Op::Get)
+        .into_iter()
+        .filter(|seen| seen.key == key)
+        .collect()
+}
+
+/// `get` attempts recorded on `metrics` so far.
+fn get_attempts(metrics: &StoreMetrics) -> u64 {
+    metrics.snapshot().get.attempts
+}
+
+/// A store with a 1 MiB read chunk reporting into a fresh metrics handle, and
+/// that chunk.
+fn tallied_store(fake: &FakeS3) -> (S3Store, Arc<StoreMetrics>, usize) {
+    let http = small_chunk_http();
+    let bound = http.max_request_body_bytes();
+    assert_eq!(
+        bound,
+        1024 * 1024,
+        "the tally tests' object sizes are written against a 1 MiB chunk"
+    );
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_http_and_metrics(http, Arc::clone(&metrics));
+    (store, metrics, bound)
+}
+
+/// A whole-object read tallies `ceil(size / chunk)`: one request per chunk
+/// above the chunk, one request at or under it. Each read is also the only
+/// call on its metrics handle while it runs, so its tally equals the growth of
+/// `get` attempts.
+#[tokio::test]
+async fn a_whole_object_read_tallies_one_request_per_chunk() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+
+    for (key, size, requests) in [
+        ("tally/not-a-multiple", 5 * bound + 123, 6u64),
+        ("tally/exact-multiple", 3 * bound, 3),
+        ("tally/at-the-chunk", bound, 1),
+        ("tally/under-the-chunk", 77, 1),
+    ] {
+        assert_eq!(size.div_ceil(bound) as u64, requests, "{key}");
+        let object = patterned(size);
+        fake.seed(key, &object);
+        let attempts_before = get_attempts(&metrics);
+
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("a whole-object read must succeed");
+
+        assert_eq!(&outcome.data[..], &object[..], "{key}");
+        assert_eq!(tally.requests(), requests, "{key}");
+        assert_eq!(gets_of(&fake, key).len() as u64, requests, "{key}");
+        assert_eq!(
+            get_attempts(&metrics) - attempts_before,
+            requests,
+            "{key}: the tally is the growth of the get attempts counter"
+        );
+    }
+}
+
+/// A caller-supplied range is never split, so a bounded or suffix read larger
+/// than the chunk tallies 1.
+#[tokio::test]
+async fn a_ranged_read_larger_than_the_chunk_tallies_one_request() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    fake.seed("tally/ranged", &patterned(5 * bound));
+    let chunk = bound as u64;
+
+    for (range, len) in [
+        (GetRange::Range(0, 3 * chunk), 3 * bound),
+        (GetRange::Suffix(2 * chunk), 2 * bound),
+    ] {
+        let seen_before = gets_of(&fake, "tally/ranged").len();
+        let attempts_before = get_attempts(&metrics);
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get("tally/ranged", range))
+            .await
+            .expect("a ranged read must succeed");
+        assert_eq!(outcome.data.len(), len, "{range:?}");
+        assert_eq!(tally.requests(), 1, "{range:?}");
+        assert_eq!(
+            gets_of(&fake, "tally/ranged").len() - seen_before,
+            1,
+            "{range:?}"
+        );
+        assert_eq!(get_attempts(&metrics) - attempts_before, 1, "{range:?}");
+    }
+}
+
+/// A first attempt answered 503 before any response headers the client keeps
+/// is retried inside `object_store`: the read tallies one more request than
+/// the same read with no fault, for a one-request read and for a split one.
+#[tokio::test]
+async fn a_retried_first_attempt_tallies_one_more_request() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+
+    for (key, size, clean_requests) in [
+        ("tally/retry-single", 77, 1u64),
+        ("tally/retry-split", 2 * bound + 5, 3),
+    ] {
+        let object = patterned(size);
+        fake.seed(key, &object);
+
+        let clean = RequestTally::new();
+        clean
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("an unfaulted read must succeed");
+        assert_eq!(clean.requests(), clean_requests, "{key}");
+
+        fake.script(Op::Get, [Fault::ServiceUnavailable]);
+        let attempts_before = get_attempts(&metrics);
+        let retried = RequestTally::new();
+        let outcome = retried
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("one 503 is retried");
+
+        assert_eq!(&outcome.data[..], &object[..], "{key}");
+        assert_eq!(retried.requests(), clean_requests + 1, "{key}");
+        let seen = gets_of(&fake, key);
+        assert_eq!(seen.len() as u64, 2 * clean_requests + 1, "{key}");
+        assert_eq!(
+            seen.iter().filter(|seen| seen.fault.is_some()).count(),
+            1,
+            "{key}: the scripted 503 fired"
+        );
+        assert_eq!(
+            get_attempts(&metrics) - attempts_before,
+            clean_requests + 1,
+            "{key}"
+        );
+    }
+}
+
+/// A body cut mid-stream is not an error to the caller: `object_store`
+/// re-requests the bytes it has not received, by range, and that request is
+/// tallied with the one it replaces. The endpoint sends the first half of the
+/// body before it cuts, so the re-request starts at the middle.
+#[tokio::test]
+async fn a_body_cut_mid_stream_tallies_the_re_request_for_the_rest() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+    let object = patterned(64);
+    fake.seed("tally/cut", &object);
+
+    // (the read, the bytes it returns, the range of the request that is cut,
+    // the range of the re-request)
+    for (range, expected, cut, rest) in [
+        (GetRange::Full, &object[..], None, (32, 63)),
+        (
+            GetRange::Range(10, 50),
+            &object[10..50],
+            Some((10, 49)),
+            (30, 49),
+        ),
+    ] {
+        let seen_before = gets_of(&fake, "tally/cut").len();
+        let attempts_before = get_attempts(&metrics);
+        fake.script(Op::Get, [Fault::CutGetBody]);
+
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get("tally/cut", range))
+            .await
+            .expect("a cut body is re-requested, not surfaced");
+
+        assert_eq!(&outcome.data[..], expected, "{range:?}");
+        assert_eq!(tally.requests(), 2, "{range:?}");
+        let seen = &gets_of(&fake, "tally/cut")[seen_before..];
+        assert_eq!(seen.len(), 2, "{range:?}: saw {seen:?}");
+        assert_eq!(seen[0].fault, Some(Fault::CutGetBody), "{range:?}");
+        assert_eq!(seen[0].range, cut, "{range:?}");
+        assert_eq!(seen[1].fault, None, "{range:?}");
+        assert_eq!(seen[1].range, Some(rest), "{range:?}");
+        assert_eq!(get_attempts(&metrics) - attempts_before, 2, "{range:?}");
+    }
+}
+
+/// Two reads overlapping in time, on two spawned tasks, against one store with
+/// one metrics handle: each tally reads its own read's requests. The endpoint
+/// holds each read's first request until both are in flight, so the second
+/// read's first request lands inside the first read whatever the scheduling.
+///
+/// The shared `attempts` counter grows by both reads' requests while either
+/// runs, which is why a tally cannot be taken as its growth around a call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_reads_on_two_tasks_each_tally_their_own_requests() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    let store = Arc::new(store);
+    let six_chunks = patterned(5 * bound + 123);
+    let three_chunks = patterned(2 * bound + 7);
+    fake.seed("tally/six", &six_chunks);
+    fake.seed("tally/three", &three_chunks);
+    fake.hold(&[Op::Get], 2, Duration::from_secs(5));
+
+    let six = RequestTally::new();
+    let three = RequestTally::new();
+    let first = tokio::spawn(six.scope({
+        let store = Arc::clone(&store);
+        async move { store.get("tally/six", GetRange::Full).await }
+    }));
+    tokio::time::timeout(Duration::from_secs(30), fake.wait_in_flight(1))
+        .await
+        .expect("the first read's first request reaches the endpoint");
+    let second = tokio::spawn(three.scope({
+        let store = Arc::clone(&store);
+        async move { store.get("tally/three", GetRange::Full).await }
+    }));
+
+    let first = first
+        .await
+        .expect("the first read's task finishes")
+        .expect("the first read succeeds");
+    let second = second
+        .await
+        .expect("the second read's task finishes")
+        .expect("the second read succeeds");
+    assert_eq!(&first.data[..], &six_chunks[..]);
+    assert_eq!(&second.data[..], &three_chunks[..]);
+
+    // The reads overlapped: the second read's first request arrived while the
+    // first read's first request was still held, before any other request.
+    let order: Vec<String> = fake
+        .requests(Op::Get)
+        .into_iter()
+        .take(2)
+        .map(|seen| seen.key)
+        .collect();
+    assert_eq!(order, ["tally/six", "tally/three"]);
+
+    assert_eq!(six.requests(), 6);
+    assert_eq!(three.requests(), 3);
+    assert_eq!(gets_of(&fake, "tally/six").len(), 6);
+    assert_eq!(gets_of(&fake, "tally/three").len(), 3);
+    assert_eq!(
+        get_attempts(&metrics),
+        9,
+        "the shared counter holds both reads' requests"
+    );
+}
+
+/// `get`, `get_with_pin` and `get_pinned` share one read path and each fills
+/// the tally, for a split read and for a one-request read.
+#[tokio::test]
+async fn get_get_with_pin_and_get_pinned_each_fill_the_tally() {
+    let fake = FakeS3::start().await;
+    let (store, _, bound) = tallied_store(&fake);
+
+    for (key, size, requests) in [
+        ("tally/paths-split", 5 * bound + 123, 6u64),
+        ("tally/paths-single", 77, 1),
+    ] {
+        let object = patterned(size);
+        fake.seed(key, &object);
+        let (_, pin) = store.pin_of(key).await.expect("pin_of");
+
+        let plain = RequestTally::new();
+        let outcome = plain
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("get");
+        assert_eq!(&outcome.data[..], &object[..], "{key}");
+        assert_eq!(plain.requests(), requests, "{key}: get");
+
+        let with_pin = RequestTally::new();
+        let read = with_pin
+            .scope(store.get_with_pin(key, GetRange::Full))
+            .await
+            .expect("get_with_pin");
+        assert_eq!(&read.outcome.data[..], &object[..], "{key}");
+        assert_eq!(with_pin.requests(), requests, "{key}: get_with_pin");
+
+        let pinned = RequestTally::new();
+        let read = pinned
+            .scope(store.get_pinned(key, GetRange::Full, &pin))
+            .await
+            .expect("get_pinned");
+        assert_eq!(&read.outcome.data[..], &object[..], "{key}");
+        assert_eq!(pinned.requests(), requests, "{key}: get_pinned");
+
+        assert_eq!(gets_of(&fake, key).len() as u64, 3 * requests, "{key}");
+    }
+}
+
+/// A tally installed outside a decorator sees the requests of a read issued
+/// through it: each decorator awaits the inner call in place, on the caller's
+/// task. Checked for each decorator alone and for the chain `ravel-server`
+/// builds (the S3 store, KMS routing, instrumentation, a scheduled handle).
+#[tokio::test]
+async fn a_tally_outside_the_decorators_sees_the_requests_of_a_read_through_them() {
+    let fake = FakeS3::start().await;
+    let http = small_chunk_http();
+    let bound = http.max_request_body_bytes();
+    let metrics = Arc::new(StoreMetrics::default());
+    let object = patterned(5 * bound + 123);
+    fake.seed("tally/decorated", &object);
+    let (_, pin) = fake.store().pin_of("tally/decorated").await.expect("pin");
+
+    let base = || -> Arc<dyn ObjectStoreBackend> {
+        Arc::new(fake.store_with_http_and_metrics(http.clone(), Arc::clone(&metrics)))
+    };
+    let kms = |inner: Arc<dyn ObjectStoreBackend>| -> Arc<dyn ObjectStoreBackend> {
+        Arc::new(KmsRoutingStore::new(
+            inner,
+            fake.config(),
+            http.clone(),
+            Arc::clone(&metrics),
+        ))
+    };
+    let instrumented = |inner: Arc<dyn ObjectStoreBackend>| -> Arc<dyn ObjectStoreBackend> {
+        Arc::new(InstrumentedStore::with_metrics(inner, Arc::clone(&metrics)))
+    };
+    let scheduler = SchedulerConfig::new(8, 2, 1);
+    let decorated: Vec<(&str, Arc<dyn ObjectStoreBackend>)> = vec![
+        ("InstrumentedStore", instrumented(base())),
+        (
+            "scheduled foreground handle",
+            ClassedStore::scheduled(base(), scheduler).foreground(),
+        ),
+        (
+            "scheduled background handle",
+            ClassedStore::scheduled(base(), scheduler).background(),
+        ),
+        (
+            "passthrough handle",
+            ClassedStore::passthrough(base()).foreground(),
+        ),
+        ("KmsRoutingStore", kms(base())),
+        (
+            "FaultStore",
+            Arc::new(FaultStore::new(base(), FaultPlan::empty())),
+        ),
+        (
+            "the server's chain",
+            ClassedStore::scheduled(instrumented(kms(base())), scheduler).foreground(),
+        ),
+    ];
+
+    for (name, store) in decorated {
+        let seen_before = gets_of(&fake, "tally/decorated").len();
+
+        let plain = RequestTally::new();
+        let outcome = plain
+            .scope(store.get("tally/decorated", GetRange::Full))
+            .await
+            .expect("get");
+        assert_eq!(&outcome.data[..], &object[..], "{name}");
+        assert_eq!(plain.requests(), 6, "{name}: get");
+
+        let with_pin = RequestTally::new();
+        with_pin
+            .scope(store.get_with_pin("tally/decorated", GetRange::Full))
+            .await
+            .expect("get_with_pin");
+        assert_eq!(with_pin.requests(), 6, "{name}: get_with_pin");
+
+        let pinned = RequestTally::new();
+        pinned
+            .scope(store.get_pinned("tally/decorated", GetRange::Full, &pin))
+            .await
+            .expect("get_pinned");
+        assert_eq!(pinned.requests(), 6, "{name}: get_pinned");
+
+        assert_eq!(
+            gets_of(&fake, "tally/decorated").len() - seen_before,
+            18,
+            "{name}"
+        );
+    }
+}
+
+/// A read with no tally installed issues its requests as before and adds to
+/// no tally: not to one that exists and is installed nowhere, and not to one
+/// installed around another future polled on the same task at the same time.
+#[tokio::test]
+async fn a_read_with_no_tally_installed_adds_to_no_tally() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    let object = patterned(2 * bound + 5);
+    fake.seed("tally/untallied", &object);
+
+    let installed_nowhere = RequestTally::new();
+    let around_a_sibling = RequestTally::new();
+    let (outcome, ()) = tokio::join!(
+        store.get("tally/untallied", GetRange::Full),
+        around_a_sibling.scope(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }),
+    );
+
+    let outcome = outcome.expect("an untallied read must succeed");
+    assert_eq!(&outcome.data[..], &object[..]);
+    assert_eq!(gets_of(&fake, "tally/untallied").len(), 3);
+    assert_eq!(get_attempts(&metrics), 3);
+    assert_eq!(installed_nowhere.requests(), 0);
+    assert_eq!(around_a_sibling.requests(), 0);
+}
+
+/// The tally is read on an error as on a success: a refused read tallies the
+/// request that was refused.
+#[tokio::test]
+async fn a_failed_read_tallies_the_requests_it_issued() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+
+    let tally = RequestTally::new();
+    let missing = tally
+        .scope(store.get("tally/missing", GetRange::Full))
+        .await;
+
+    assert!(
+        matches!(missing, Err(StoreError::NotFound)),
+        "got {missing:?}"
+    );
+    assert_eq!(tally.requests(), 1);
+    assert_eq!(gets_of(&fake, "tally/missing").len(), 1);
+    assert_eq!(get_attempts(&metrics), 1);
+}
+
+/// A read dropped before it completes leaves the requests it had issued
+/// readable on the caller's handle. The first request is answered 503 and the
+/// retry is never answered, so when the read is dropped it has issued exactly
+/// two requests and cannot issue a third.
+#[tokio::test]
+async fn a_read_dropped_part_way_keeps_the_requests_issued_so_far() {
+    let fake = FakeS3::start().await;
+    let store = Arc::new(fake.store());
+    fake.seed("tally/dropped", b"never fully served");
+    fake.script(Op::Get, [Fault::ServiceUnavailable, Fault::Stall]);
+
+    let tally = RequestTally::new();
+    let read = tokio::spawn(tally.scope({
+        let store = Arc::clone(&store);
+        async move { store.get("tally/dropped", GetRange::Full).await }
+    }));
+    let both_sent = async {
+        while fake.count(Op::Get) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), both_sent)
+        .await
+        .expect("the retry reaches the endpoint");
+    read.abort();
+    let joined = read.await;
+
+    assert!(
+        joined.is_err_and(|e| e.is_cancelled()),
+        "the read was dropped, not finished"
+    );
+    assert_eq!(tally.requests(), 2);
+    assert_eq!(fake.count(Op::Get), 2);
+}
+
+/// The connector adds to the tally for exactly the requests it records as
+/// attempts, on every operation: each call here runs under a fresh tally on an
+/// otherwise idle metrics handle, and its tally equals the growth of its own
+/// operation's `attempts`.
+#[tokio::test]
+async fn each_operations_tally_equals_the_growth_of_its_attempts() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, _) = tallied_store(&fake);
+    let attempts = |op: StoreOp| metrics.snapshot().op(op).attempts;
+
+    fake.script(Op::Put, [Fault::ServiceUnavailable]);
+    let tally = RequestTally::new();
+    tally
+        .scope(store.put(
+            "tally/ops/k",
+            Bytes::from_static(b"value"),
+            PutOptions::default(),
+        ))
+        .await
+        .expect("one 503 is retried");
+    assert_eq!(tally.requests(), 2, "put: the 503 and the retry");
+    assert_eq!(attempts(StoreOp::Put), 2);
+
+    let tally = RequestTally::new();
+    tally
+        .scope(store.get("tally/ops/k", GetRange::Full))
+        .await
+        .expect("get");
+    assert_eq!(tally.requests(), 1, "get");
+    assert_eq!(attempts(StoreOp::Get), 1);
+
+    let tally = RequestTally::new();
+    tally.scope(store.head("tally/ops/k")).await.expect("head");
+    assert_eq!(tally.requests(), 1, "head");
+    assert_eq!(attempts(StoreOp::Head), 1);
+
+    let tally = RequestTally::new();
+    tally
+        .scope(store.list("tally/ops/", None))
+        .await
+        .expect("list");
+    assert_eq!(tally.requests(), 1, "list");
+    assert_eq!(attempts(StoreOp::List), 1);
+
+    let tally = RequestTally::new();
+    tally
+        .scope(store.list_delimited("tally/ops/"))
+        .await
+        .expect("list_delimited");
+    assert_eq!(tally.requests(), 1, "list_delimited");
+    assert_eq!(attempts(StoreOp::ListDelimited), 1);
+
+    let tally = RequestTally::new();
+    tally
+        .scope(store.delete("tally/ops/k"))
+        .await
+        .expect("delete");
+    assert_eq!(tally.requests(), 1, "delete");
+    assert_eq!(attempts(StoreOp::Delete), 1);
+
+    assert_eq!(
+        fake.total_requests(),
+        7,
+        "every request tallied, and no other"
     );
 }

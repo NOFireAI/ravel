@@ -1628,6 +1628,24 @@ mod tests {
         }
     }
 
+    /// A GCS or Azure profile's client is built without this crate's HTTP
+    /// connector, so nothing fills a request tally (ADR-5171 decision 1): a
+    /// read that reached the endpoint leaves it at 0.
+    #[tokio::test]
+    async fn a_gcs_or_azure_profile_leaves_the_request_tally_at_zero() {
+        for (kind, body) in [("azure", AZURE_NO_BLOB), ("gcs", GCS_NO_OBJECT)] {
+            let (endpoint, seen) = fake_404(body).await;
+            let store = match kind {
+                "azure" => azure_at(endpoint),
+                _ => gcs_at(endpoint),
+            };
+            let tally = crate::RequestTally::new();
+            assert_not_found(tally.scope(store.get("k", GetRange::Full)).await, kind);
+            assert_eq!(*seen.lock(), ["GET"], "{kind}");
+            assert_eq!(tally.requests(), 0, "{kind}");
+        }
+    }
+
     /// A GCS store against `endpoint` that retries once after 1 ms and times a
     /// request out after `timeout`, so a throttle or a stall surfaces in
     /// milliseconds instead of after `object_store`'s default retry budget.
