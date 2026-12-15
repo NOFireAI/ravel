@@ -1,5 +1,7 @@
-//! Issue #1036: a write refused with `MixedBufferRepresentation` must leave the
-//! buffer's declared-column accumulator untouched, in both directions.
+//! Issue #1036: a write a buffer of the other representation refuses must
+//! leave the declared-column statistics untouched, in both directions; and,
+//! since ADR-5213 decision 6, a write of the other representation that the
+//! buffer converts and accepts must widen them exactly.
 //!
 //! `LogTenantBuf::merge_rows`/`merge_columnar` used to fold the write's extrema
 //! into `declared_stats` before the `BufContent` match that refuses the other
@@ -8,9 +10,14 @@
 //! those records. ADR-0873 wave 4 answers `MIN`/`MAX` from a stamp as exact, so
 //! that stamp makes a query return a value absent from the data.
 //!
-//! Each test below seeds one representation, attempts the other carrying an
-//! eligible I64 attribute that would widen the stamp on both ends, and asserts
-//! the exact post-flush extrema, not merely that a count did not move.
+//! Until ADR-5213 every write of the other representation was refused with
+//! `MixedBufferRepresentation`. That variant is gone: the buffer converts its
+//! row side instead, and refuses only a write whose stream blob conflicts with
+//! the buffered side's (`StreamIdCollision`). The refusal tests below seed one
+//! representation and attempt the other carrying an eligible I64 attribute that
+//! would widen the stamp on both ends under that conflict; the conversion tests
+//! attempt the same values without it. Each asserts the exact post-flush
+//! extrema, not merely that a count did not move.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -22,7 +29,9 @@ use ravel_catalog::{
 };
 use ravel_commit::declared_stats::read_commit_record;
 use ravel_commit::record;
-use ravel_ingest::{IngestConfig, LogIngestRouter, LogWriteError, PendingAckBudget, WriteMode};
+use ravel_ingest::{
+    IngestConfig, LogIngestRouter, LogSubmitted, LogWriteError, PendingAckBudget, WriteMode,
+};
 use ravel_logseg::{ColumnarLogBatch, LogRecord};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
@@ -128,13 +137,26 @@ fn seed_records() -> Vec<NormalizedLogRecord> {
     ]
 }
 
-/// The refused write: two records whose values sit strictly outside the seed
+/// The other write: two records whose values sit strictly outside the seed
 /// range on both ends.
 fn refused_records() -> Vec<NormalizedLogRecord> {
     vec![
         record(BASE_NS + 4, Some(REFUSED_LOW)),
         record(BASE_NS + 5, Some(REFUSED_HIGH)),
     ]
+}
+
+/// [`refused_records`] under the seed's stream id with another
+/// `stream_attrs` blob, which the buffered side's blob for that id conflicts
+/// with, so the write is refused.
+fn colliding_records() -> Vec<NormalizedLogRecord> {
+    refused_records()
+        .into_iter()
+        .map(|mut r| {
+            r.stream_attrs = b"another blob".to_vec().into();
+            r
+        })
+        .collect()
 }
 
 fn columnar(records: &[NormalizedLogRecord]) -> ColumnarLogBatch {
@@ -214,95 +236,112 @@ fn assert_seed_only_stamp(commit: &CommitRecord) {
     );
 }
 
-/// A columnar write refused by a row-major buffer leaves no trace in the
-/// declared-stat accumulator: the flush stamps the row write's extrema exactly.
-#[tokio::test]
-async fn refused_columnar_write_leaves_the_row_buffers_stamp_exact() {
+/// Which representation a write takes.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Rows,
+    Columns,
+}
+
+/// Submits `records` as `shape`: enqueued on its shard when this returns.
+async fn submit<'r>(
+    router: &'r LogIngestRouter,
+    shape: Shape,
+    records: &[NormalizedLogRecord],
+    mode: WriteMode,
+) -> Result<LogSubmitted<'r>, LogWriteError> {
+    let deadline = Duration::from_secs(5);
+    match shape {
+        Shape::Rows => {
+            router
+                .submit(tenant(), records.to_vec(), mode, deadline)
+                .await
+        }
+        Shape::Columns => {
+            router
+                .submit_columnar(tenant(), columnar(records), mode, deadline)
+                .await
+        }
+    }
+}
+
+/// A seed of `seed` buffered, then `other` submitted strict in the other
+/// shape against it, then one flush: `other`'s answer (a shard's refusal
+/// surfaces there) and the flush's one commit record.
+async fn seed_then_other(
+    seed: Shape,
+    other: Shape,
+    other_records: Vec<NormalizedLogRecord>,
+) -> (Result<(), LogWriteError>, CommitRecord) {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let clock = TestClock::new(BASE_NS);
     declare_i64_column(store.as_ref()).await;
-
     let router = LogIngestRouter::new(
         never_flush(),
         Arc::clone(&store),
         clock.clone(),
         Arc::new(PendingAckBudget::new(0)),
     );
-
-    // Seed: row-major, buffered (no flush trigger fires under `never_flush`).
-    router
-        .write(
-            tenant(),
-            seed_records(),
-            WriteMode::Buffered,
-            Duration::from_secs(5),
-        )
+    // Buffered: no flush trigger fires under `never_flush`.
+    submit(&router, seed, &seed_records(), WriteMode::Buffered)
         .await
-        .expect("buffered row write is accepted");
-
-    // The refused write, Strict so the shard's typed error surfaces here.
-    let err = router
-        .write_columnar(
-            tenant(),
-            columnar(&refused_records()),
-            WriteMode::Strict,
-            Duration::from_secs(5),
-        )
+        .expect("the buffered seed is accepted")
+        .acks()
         .await
-        .expect_err("a columnar write into a row-major buffer is refused");
-    assert!(
-        matches!(err, LogWriteError::MixedBufferRepresentation(_)),
-        "expected the typed mixed-representation error, got {err:?}"
-    );
-
+        .expect("a buffered write is answered at enqueue");
+    let submitted = submit(&router, other, &other_records, WriteMode::Strict).await;
     router.flush_all().await;
+    let outcome = match submitted {
+        Ok(submitted) => submitted.acks().await.map(drop),
+        Err(e) => Err(e),
+    };
     router.shutdown().await;
+    (outcome, only_commit_record(store.as_ref()).await)
+}
 
-    assert_seed_only_stamp(&only_commit_record(store.as_ref()).await);
+/// A columnar write refused by a row-major buffer leaves no trace in the
+/// declared-stat accumulator: the flush stamps the row write's extrema exactly.
+/// The refusal is the cross-shape stream conflict (ADR-5213 decision 6); it
+/// was `MixedBufferRepresentation` before that decision removed it.
+#[tokio::test]
+async fn refused_columnar_write_leaves_the_row_buffers_stamp_exact() {
+    let (outcome, commit) = seed_then_other(Shape::Rows, Shape::Columns, colliding_records()).await;
+    let err = outcome.expect_err("a conflicting columnar write is refused");
+    assert!(
+        matches!(err, LogWriteError::StreamIdCollision(_)),
+        "expected the typed stream collision, got {err:?}"
+    );
+    assert_seed_only_stamp(&commit);
 }
 
 /// The mirror direction: a row-major write refused by a columnar buffer leaves
 /// no trace either.
 #[tokio::test]
 async fn refused_row_write_leaves_the_columnar_buffers_stamp_exact() {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-    let clock = TestClock::new(BASE_NS);
-    declare_i64_column(store.as_ref()).await;
-
-    let router = LogIngestRouter::new(
-        never_flush(),
-        Arc::clone(&store),
-        clock.clone(),
-        Arc::new(PendingAckBudget::new(0)),
-    );
-
-    // Seed: columnar, buffered.
-    router
-        .write_columnar(
-            tenant(),
-            columnar(&seed_records()),
-            WriteMode::Buffered,
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("buffered columnar write is accepted");
-
-    let err = router
-        .write(
-            tenant(),
-            refused_records(),
-            WriteMode::Strict,
-            Duration::from_secs(5),
-        )
-        .await
-        .expect_err("a row-major write into a columnar buffer is refused");
+    let (outcome, commit) = seed_then_other(Shape::Columns, Shape::Rows, colliding_records()).await;
+    let err = outcome.expect_err("a conflicting row write is refused");
     assert!(
-        matches!(err, LogWriteError::MixedBufferRepresentation(_)),
-        "expected the typed mixed-representation error, got {err:?}"
+        matches!(err, LogWriteError::StreamIdCollision(_)),
+        "expected the typed stream collision, got {err:?}"
     );
+    assert_seed_only_stamp(&commit);
+}
 
-    router.flush_all().await;
-    router.shutdown().await;
-
-    assert_seed_only_stamp(&only_commit_record(store.as_ref()).await);
+/// ADR-5213 decision 6, in both directions: a write of the other shape that
+/// does not conflict is converted and stored with the seed, and the one flush
+/// stamps the extrema of all six records exactly, the other write's on both
+/// ends, over both writes' non-null rows.
+#[tokio::test]
+async fn a_converted_write_widens_the_stamp_exactly() {
+    for (seed, other) in [(Shape::Rows, Shape::Columns), (Shape::Columns, Shape::Rows)] {
+        let (outcome, commit) = seed_then_other(seed, other, refused_records()).await;
+        outcome.unwrap_or_else(|e| panic!("{seed:?} then {other:?}: accepted, got {e:?}"));
+        assert_eq!(commit.sample_count, 6, "{seed:?} then {other:?}");
+        let read = read_commit_record(&commit);
+        assert!(read.dropped().is_empty(), "{:?}", read.dropped());
+        let stat = read.column(COL).expect("EventDate stamped");
+        assert_eq!(stat.min(), Some(DeclaredStatValue::I64(REFUSED_LOW)));
+        assert_eq!(stat.max(), Some(DeclaredStatValue::I64(REFUSED_HIGH)));
+        assert_eq!(stat.null_count(), 2, "only the seed's two rows omit it");
+    }
 }

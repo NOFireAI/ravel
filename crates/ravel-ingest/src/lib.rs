@@ -85,9 +85,13 @@ pub use lifecycle::{
 };
 pub use log_error::LogWriteError;
 pub use log_latency::{FlushPhase, LatencyHistogramSnapshot, LogLatencySnapshot, StrictAckPhase};
-pub use log_metrics::{FlushTriggerMix, LogIngestMetrics, LogIngestMetricsSnapshot};
+pub use log_metrics::{
+    FlushTriggerMix, LinesRefusedReason, LinesRefusedSnapshot, LogIngestMetrics,
+    LogIngestMetricsSnapshot,
+};
 pub use log_router::{
     LogIndexedFields, LogIngestRouter, LogSubmitted, LogWriteReceipt, NoIndexedFields,
+    PiecesReturned, SubmitPiecesError,
 };
 pub use log_shard::{est_columnar_log_batch_object_bytes, est_log_records_object_bytes};
 pub use metrics::{FlushTrigger, IngestMetrics, IngestMetricsSnapshot, ShardSkewStats};

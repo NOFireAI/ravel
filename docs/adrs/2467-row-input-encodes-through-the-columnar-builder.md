@@ -418,7 +418,47 @@ input that decisions 1 to 4 describe.
   shapes in the table of the amendment of 2026-10-05 (20,000 rows at
   K = 100, 1,000 and 10,000; 200,000 rows at K = 1,000), the peak of the
   direct pieces is to be no higher than the row builder's. ADR-5213's task
-  T3 owns this gate for pieces (ADR-5213, Consequences).
+  T3 owns this gate for pieces (ADR-5213, Consequences). The baseline is
+  now today's row flush, not the row builder (see the row flush baseline
+  amendment below).
 - **The bound on a piece** is the one ADR-5213's Consequences state. A
   request over the walker's distinct-column cap bails to the row path
   (ADR-5213 decision 2).
+
+## Amendment (2026-12-15): the row flush baseline amendment (#5221)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)" pointer="row flush baseline amendment" -->
+
+The direct OTLP log decode amendment names the row builder as the baseline
+of the sparse-shape gate for pieces. Production rows no longer go through
+the row builder. A row buffer's flush builds one batch with
+`ColumnarLogBatch::try_from_rows` and pushes it with `push_columnar`
+(`flush_rows_batch` in crates/ravel-ingest/src/log_shard.rs). That flush is
+the path pieces replace, so it is the baseline.
+
+The gate is measured like for like, through a one-shard
+`LogIngestRouter`. The row arm buffers the records with `write` and
+flushes. The pieces arm hands 1,024-row pieces, appended cell by cell with
+no distinct-column cap, to `submit_pieces` one at a time, and flushes.
+Each arm builds its input inside the measurement. Heap at its global
+maximum (`tests/mixed_shape_memory.rs` in ravel-ingest):
+
+| Shape | Row flush | Pieces | Gate |
+|---|---|---|---|
+| 20,000 rows, K = 100 | 26.5 MB | 21.0 MB | holds |
+| 20,000 rows, K = 1,000 | 29.4 MB | 33.1 MB | misses, 12.7% above |
+| 20,000 rows, K = 10,000 | 73.2 MB | 51.0 MB | holds |
+| 200,000 rows, K = 1,000 | 270.9 MB | 201.0 MB | holds |
+
+The test pins each figure within 10%. Where the gate holds it asserts the
+pieces peak is at or under the row flush's. At 20,000 rows and K = 1,000
+it asserts the miss, so it fails once the pieces come under, to be turned
+into the gate. The excess is not yet attributed by allocation site. Each
+of the 20 pieces draws 10,240 cells from the 1,000 keys, so each carries
+columns for most of them, where the row flush builds one batch. The
+200,000-row shape runs only with `RAVEL_SLOW_MEMORY_TESTS=1`.
+
+These figures hold for 1,024-row pieces with no column cap only. ADR-5213's
+task T4 (#5222) must re-run the pieces arm at the piece size and the
+distinct-column cap its walker picks, and bring the K = 1,000 shape under
+the row flush or record why it cannot.

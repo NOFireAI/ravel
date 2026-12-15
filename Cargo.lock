@@ -4940,6 +4940,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "datafusion",
+ "dhat",
  "futures",
  "hex",
  "proptest",

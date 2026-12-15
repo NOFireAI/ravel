@@ -1599,6 +1599,20 @@ impl<H> GenerationSwitch<H> {
         Routed::Fresh(self.ensure_set(&mut inner, count))
     }
 
+    /// The shard count [`Self::route_cached`] would route `tenant` at `now_ns`
+    /// to, or `None` where it would return [`Routed::Stale`], read without
+    /// side effects: the view's last-touch stamp is not moved and no
+    /// shard-actor set is built (test
+    /// `peek_count_neither_stamps_nor_builds_a_set`). A caller that splits a
+    /// write by shard before submitting it reads the count here; the router
+    /// checks it again at submit.
+    pub fn peek_count(&self, tenant: TenantHash, now_ns: i64) -> Option<u32> {
+        let inner = self.lock();
+        let view = inner.views.get(&tenant)?;
+        (now_ns.saturating_sub(view.refreshed_at_ns) <= self.refresh_interval_ns)
+            .then(|| active_shard_count(&view.generations, hour_of(now_ns)))
+    }
+
     /// Bounded degraded-safe fallback (ADR-0052 sections 2-3):
     /// called by a router whose provisioning re-read could not complete after
     /// [`GenerationSwitch::route_cached`] returned [`Routed::Stale`], so it can
@@ -2271,6 +2285,66 @@ mod tests {
             4,
             "the old generation's set survives the switch"
         );
+    }
+
+    /// ADR-5213 decision 4: `peek_count` reads the count `route_cached` would
+    /// route at, and nothing else. Over a view whose activated generation has
+    /// no shard-actor set yet, the peek reports its count but the factory is
+    /// never called for it, and after the peek the view is still idle enough
+    /// for the sweep to evict. `route_cached` at the same instant does both,
+    /// which is what the two assertions would see from a peek that stamped or
+    /// built.
+    #[test]
+    fn peek_count_neither_stamps_nor_builds_a_set() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let built = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&built);
+        let big_c = 1_000_000 * NS_PER_HOUR;
+        let sw: GenerationSwitch<u32> = GenerationSwitch::new(4, big_c, move |count| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (0..count).collect()
+        });
+        assert_eq!(built.load(Ordering::SeqCst), 1, "the default set");
+        let t = tenant(9);
+        let t0 = 50 * NS_PER_HOUR;
+        // Installed before the generation activates, so no count-8 set yet.
+        sw.refresh(t, vec![gen0(4), gen1(8, 100)], t0);
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+        assert_eq!(sw.all_sets().len(), 1);
+
+        assert_eq!(sw.peek_count(tenant(10), t0), None, "no view, no count");
+        let ttl_ns = 10 * NS_PER_HOUR;
+        let later = 100 * NS_PER_HOUR;
+        assert_eq!(sw.peek_count(t, later), Some(8));
+        assert_eq!(sw.peek_count(t, t0), Some(4));
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            1,
+            "the peek built no set for count 8"
+        );
+        assert_eq!(sw.all_sets().len(), 1);
+        assert_eq!(
+            sw.evict_idle(later, ttl_ns),
+            1,
+            "the peek did not stamp the view, so it is idle since t0"
+        );
+
+        // The contrast: route_cached at the same instant builds and stamps.
+        sw.refresh(t, vec![gen0(4), gen1(8, 100)], t0);
+        assert!(matches!(sw.route_cached(t, later), Routed::Fresh(set) if set.len() == 8));
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            2,
+            "route_cached built the set"
+        );
+        assert_eq!(sw.evict_idle(later, ttl_ns), 0, "route_cached stamped it");
+
+        // A view older than `C` reads as no count, as route_cached is Stale.
+        let small = index_switch(4, NS_PER_HOUR);
+        small.refresh(t, vec![gen0(4)], t0);
+        assert_eq!(small.peek_count(t, t0 + NS_PER_HOUR), Some(4));
+        assert_eq!(small.peek_count(t, t0 + NS_PER_HOUR + 1), None);
     }
 
     /// A cached view younger than `C` routes from cache; once it ages past `C`

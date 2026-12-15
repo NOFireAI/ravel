@@ -106,6 +106,13 @@ pub struct LogIngestMetrics {
     /// which `ravel-server` renders on `/metrics` as
     /// `ravel_compat_publish_refused_total` (#4301).
     compat_publish_refused: CompatRefusalCounters,
+    /// Lines of a write with no waiter to answer that a shard buffer refused at
+    /// merge, by [`LinesRefusedReason`] (ADR-5213 decision 6): a buffered-mode
+    /// write, or records another shard handed back. A strict write refused at
+    /// merge is answered with the error and not counted here. Read through
+    /// the snapshot's `lines_refused_without_waiter` field, which
+    /// `ravel-server` does not export yet.
+    lines_refused_without_waiter: [AtomicU64; LinesRefusedReason::ALL.len()],
     /// Flushes abandoned because the input could not be turned into a durable
     /// object at all: the RLOG build, data-key derivation, or commit-record
     /// build failed ([`crate::LogWriteError::SegmentBuild`]). A client
@@ -391,6 +398,9 @@ pub struct LogIngestMetricsSnapshot {
     pub abandoned_stale_provisioning: u64,
     /// Publishes the `sys/compat` activation policy refused, by reason.
     pub compat_publish_refused: CompatRefusalSnapshot,
+    /// Lines a shard buffer refused at merge from a write with no waiter, by
+    /// reason (ADR-5213 decision 6).
+    pub lines_refused_without_waiter: LinesRefusedSnapshot,
     pub abandoned_input_rejected: u64,
     /// Flushes whose write gate encode returned no result (the job panicked
     /// or was cancelled). Not an `abandoned_*` cause.
@@ -524,6 +534,76 @@ pub struct LogIngestMetricsSnapshot {
     /// [`crate::FlushPhase`] and [`crate::StrictAckPhase`] for what each phase
     /// spans.
     pub latency: LogLatencySnapshot,
+}
+
+/// Why a shard buffer refused a write at merge, when a buffer holding one
+/// shape received the other and its row side had to be converted (ADR-5213
+/// decision 6 and its row-side check clarification). The label a refused
+/// line of a write with no waiter is counted under. A strict write refused
+/// the same way is answered with the error and counted under no label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinesRefusedReason {
+    /// Two records of the row side carry different `stream_attrs` for one
+    /// stream id: the row flush's own check, run before the conversion.
+    StreamCollisionWithinRows,
+    /// The incoming side's `stream_attrs` for a stream id differs from the
+    /// buffered side's.
+    StreamCollisionAcrossShapes,
+    /// The row side's conversion failed: one record holds more value bytes
+    /// than one converted batch's `u32` offsets address, or
+    /// `ColumnarLogBatch::try_from_rows` refused any batch of the conversion.
+    /// Every such failure is labelled here.
+    ConversionLimit,
+}
+
+impl LinesRefusedReason {
+    pub const ALL: [LinesRefusedReason; 3] = [
+        LinesRefusedReason::StreamCollisionWithinRows,
+        LinesRefusedReason::StreamCollisionAcrossShapes,
+        LinesRefusedReason::ConversionLimit,
+    ];
+
+    /// The `reason` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinesRefusedReason::StreamCollisionWithinRows => "stream_collision_within_rows",
+            LinesRefusedReason::StreamCollisionAcrossShapes => "stream_collision_across_shapes",
+            LinesRefusedReason::ConversionLimit => "conversion_limit",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            LinesRefusedReason::StreamCollisionWithinRows => 0,
+            LinesRefusedReason::StreamCollisionAcrossShapes => 1,
+            LinesRefusedReason::ConversionLimit => 2,
+        }
+    }
+}
+
+/// Point-in-time copy of the lines refused without a waiter, one field per
+/// [`LinesRefusedReason`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinesRefusedSnapshot {
+    pub stream_collision_within_rows: u64,
+    pub stream_collision_across_shapes: u64,
+    pub conversion_limit: u64,
+}
+
+impl LinesRefusedSnapshot {
+    /// The count under `reason`.
+    pub fn get(&self, reason: LinesRefusedReason) -> u64 {
+        match reason {
+            LinesRefusedReason::StreamCollisionWithinRows => self.stream_collision_within_rows,
+            LinesRefusedReason::StreamCollisionAcrossShapes => self.stream_collision_across_shapes,
+            LinesRefusedReason::ConversionLimit => self.conversion_limit,
+        }
+    }
+
+    /// Every reason's count summed.
+    pub fn total(&self) -> u64 {
+        LinesRefusedReason::ALL.iter().map(|&r| self.get(r)).sum()
+    }
 }
 
 /// One shard's flush count split by the trigger that opened each flush (issue
@@ -732,6 +812,26 @@ impl LogIngestMetrics {
     pub(crate) fn record_abandoned_queue_deadline(&self) {
         self.abandoned_queue_deadline
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `lines` of a write with no waiter refused at merge for `reason`.
+    pub(crate) fn record_lines_refused_without_waiter(
+        &self,
+        reason: LinesRefusedReason,
+        lines: u64,
+    ) {
+        self.lines_refused_without_waiter[reason.index()].fetch_add(lines, Ordering::Relaxed);
+    }
+
+    fn lines_refused_without_waiter_snapshot(&self) -> LinesRefusedSnapshot {
+        let read = |reason: LinesRefusedReason| {
+            self.lines_refused_without_waiter[reason.index()].load(Ordering::Relaxed)
+        };
+        LinesRefusedSnapshot {
+            stream_collision_within_rows: read(LinesRefusedReason::StreamCollisionWithinRows),
+            stream_collision_across_shapes: read(LinesRefusedReason::StreamCollisionAcrossShapes),
+            conversion_limit: read(LinesRefusedReason::ConversionLimit),
+        }
     }
 
     /// A write refused at admission, or a flush refused at permit grant,
@@ -1047,6 +1147,7 @@ impl LogIngestMetrics {
             abandoned_hour_bound: self.abandoned_hour_bound.load(Ordering::Relaxed),
             abandoned_stale_provisioning: self.abandoned_stale_provisioning.load(Ordering::Relaxed),
             compat_publish_refused: self.compat_publish_refused.snapshot(),
+            lines_refused_without_waiter: self.lines_refused_without_waiter_snapshot(),
             abandoned_input_rejected: self.abandoned_input_rejected.load(Ordering::Relaxed),
             flush_gate_faults: self.flush_gate_faults.load(Ordering::Relaxed),
             buffered_bytes_total: self.buffered_bytes_total.load(Ordering::Relaxed),
