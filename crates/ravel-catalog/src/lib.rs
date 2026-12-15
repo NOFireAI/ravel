@@ -16,6 +16,7 @@ mod covering_postings;
 mod declared_stats;
 mod error;
 mod fold;
+mod get_tally;
 mod key_epoch;
 mod key_index_rebuild;
 mod metrics_meta;
@@ -90,6 +91,7 @@ pub use fold::{
     Transaction, fetch_segment_names, fold_key_index_totals, fold_read_versions,
     fold_write_version,
 };
+pub use get_tally::tallied_get;
 pub use key_epoch::{
     EpochDefect, KEY_EPOCH_FORMAT_VERSION, KEY_EPOCH_MAX_READ_VERSION, KEY_EPOCH_MIN_READ_VERSION,
     KeyEpoch, KeyEpochError, KeyEpochOutcome, enc_key, epoch_for_write, read_epochs,

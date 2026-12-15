@@ -50,7 +50,7 @@ use crate::reserved_bytes::attach_reservation;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use ravel_cache::{CacheKey, ReadOutcome, SingleFlightError};
-use ravel_catalog::{KEY_INDEX_SET_PROBE_MAX_RUNS, SegmentRef};
+use ravel_catalog::{KEY_INDEX_SET_PROBE_MAX_RUNS, SegmentRef, tallied_get};
 use ravel_codec::key_idx::{
     KEY_IDX_ENTRY_LEN, KeyIdxBucket, KeyIdxPrefix, KeyType, key_idx_prefix_range, key8_id16,
 };
@@ -1712,9 +1712,7 @@ impl SpanSegmentFetcher {
             // The request is counted once issued, so a GET whose future is
             // dropped mid-flight is still charged; bytes count on arrival.
             accounting.record_s3_request(AccountedOp::Get);
-            let got = self
-                .store
-                .get(key, range)
+            let got = tallied_get(accounting, self.store.get(key, range))
                 .await
                 .map_err(|source| SpanFetchError::Store {
                     key: key.to_string(),
@@ -1743,7 +1741,7 @@ impl SpanSegmentFetcher {
                     StoreError::Transient("GetLimiter semaphore closed unexpectedly".to_string())
                 })?;
                 accounting.record_s3_request(AccountedOp::Get);
-                let got = self.store.get(key, range).await?;
+                let got = tallied_get(accounting, self.store.get(key, range)).await?;
                 accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                 if let Some(want) = want
                     && got.data.len() as u64 != want
