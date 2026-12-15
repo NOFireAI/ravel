@@ -601,19 +601,28 @@ So the read shape is a per-segment decision taken at open time, arbitrated by
   uses (ADR-0699 decision 5).
 
 The arbiter is the fetch layer's existing request-cost model, not a second
-threshold. A saved request is worth `request_cost_bytes` saved bytes
-(`DEFAULT_LOG_REQUEST_COST_BYTES`, ~1.8 MiB, a latency-bandwidth product of the
-store and instance); the ranged protocol adds `WHOLE_OBJECT_REQUEST_MULTIPLE`
-round trips over one whole-object GET; so it pays exactly when it saves more
-than their product. That product is the size crossover the fetch layer already
+threshold. A saved request is worth `request_cost_bytes` saved bytes, a
+latency-bandwidth product of the store and instance. Its value depends on the
+resolved `--logs-fetch-policy` (the three values that get called the default
+are told apart in [the cost model guide](guides/cost-model.md#the-derived-value)).
+Under `cost-based`, which is the server's unset policy against a remote store,
+it is the store cost profile's rate, 6,300,000 bytes on the reference profile,
+as the next paragraph describes. Under `byte-minimal` and `latency-first` it is
+the fallback constant `DEFAULT_LOG_REQUEST_COST_BYTES`, 1,887,437 bytes, about
+1.8 MiB. `request-minimal` saturates it, so every object is read whole. An
+explicit `--logs-request-cost-bytes` replaces the derived or fallback value
+under every policy, `request-minimal` included, where the routing threshold
+still saturates. The ranged protocol adds `WHOLE_OBJECT_REQUEST_MULTIPLE` round
+trips over one whole-object GET; so it pays exactly when it saves more than
+their product. That product is the size crossover the fetch layer already
 compares whole object sizes against, and this is the same comparison with the
 projection moved into the saving: at a projected fraction of 0 the two are the
 same test. Note that `--logs-block-range-threshold` pins BOTH the funnel's
 routing threshold and that crossover, so under `byte-minimal` and
 `latency-first` at its 512 KiB default the effective break-even is 512 KiB of
-saving, not the request-cost-derived 8.9 MiB. The server's unset
-`--logs-fetch-policy` is `cost-based`, except against a loopback S3 endpoint,
-where it is `latency-first` (ADR-2677 decision 7).
+saving, not the request-cost-derived 9.0 MiB (five times 1,887,437 bytes). The
+server's unset `--logs-fetch-policy` is `cost-based`, except against a loopback
+S3 endpoint, where it is `latency-first` (ADR-2677 decision 7).
 
 Under `cost-based`, and only there, a finite rate derived from the store cost
 profile (not one an explicit `--logs-request-cost-bytes` set) also resolves a
