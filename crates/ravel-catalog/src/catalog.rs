@@ -14715,8 +14715,8 @@ mod tests {
     }
 
     /// ADR-3513, record-cache charge amendment: the record caches charge the
-    /// budget installed by `with_memory_budget`, whatever the order of the
-    /// builder calls, for exactly what they hold.
+    /// budget installed by `with_memory_budget` for exactly what they hold,
+    /// whether it is installed before or after the other builder calls.
     ///
     /// RED: drop the `self.cache.set_memory_budget(...)` line from
     /// `with_memory_budget` and `reserved()` reads 0.
@@ -14725,21 +14725,36 @@ mod tests {
         const RECORDS: u64 = 10;
         let store = Arc::new(MemoryStore::new());
         let (range, now_ns) = publish_record_grid(&store, 1, 1, RECORDS, 500_000).await;
-        let budget = Arc::new(ravel_memory::MemoryBudget::new(1 << 30));
-        let catalog = Catalog::new(store.clone(), config(1))
-            .expect("catalog")
-            .with_memory_budget(Arc::clone(&budget))
-            .with_monotonic_clock(Arc::new(FrozenMono));
-        let snapshot = catalog
-            .resolve(&tenant(), Signal::Metrics, range, &[], now_ns)
-            .await
-            .expect("resolve");
-        assert_eq!(snapshot.segments.len(), RECORDS as usize);
-        assert_eq!(
-            catalog.commit_record_cache_totals().charged_bytes,
-            896 * RECORDS
-        );
-        assert_eq!(budget.reserved(), 896 * RECORDS);
+        for budget_first in [true, false] {
+            let budget = Arc::new(ravel_memory::MemoryBudget::new(1 << 30));
+            let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+            let catalog = if budget_first {
+                catalog
+                    .with_memory_budget(Arc::clone(&budget))
+                    .with_monotonic_clock(Arc::new(FrozenMono))
+                    .with_decoded_cache_max_bytes(1 << 20)
+            } else {
+                catalog
+                    .with_monotonic_clock(Arc::new(FrozenMono))
+                    .with_decoded_cache_max_bytes(1 << 20)
+                    .with_memory_budget(Arc::clone(&budget))
+            };
+            let snapshot = catalog
+                .resolve(&tenant(), Signal::Metrics, range, &[], now_ns)
+                .await
+                .expect("resolve");
+            assert_eq!(snapshot.segments.len(), RECORDS as usize);
+            assert_eq!(
+                catalog.commit_record_cache_totals().charged_bytes,
+                896 * RECORDS,
+                "budget first: {budget_first}"
+            );
+            assert_eq!(
+                budget.reserved(),
+                896 * RECORDS,
+                "budget first: {budget_first}"
+            );
+        }
     }
 
     /// ADR-3513, record-cache charge amendment: on a memory budget with no
