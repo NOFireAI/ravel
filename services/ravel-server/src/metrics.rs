@@ -6254,14 +6254,15 @@ pub struct MaintenanceSafetySignalSnapshot {
     /// and a per-cycle maximum over this process's units, rendered in seconds as
     /// `ravel_maintain_retention_lag_seconds`.
     pub retention_lag_ns: i64,
-    /// Buckets of this signal the most recent completed maintenance cycle
-    /// left waiting for compaction (issue #3853), summed over the units this
-    /// process scanned. A gauge, rendered as
-    /// `ravel_maintain_compaction_backlog_buckets`.
+    /// Buckets of this signal waiting for compaction (issue #3853), summed
+    /// over this process's units, each at the figure its most recent pass
+    /// reported
+    /// ([`crate::maintain::MaintenanceSafetyMetrics::compaction_backlog`]).
+    /// A gauge, rendered as `ravel_maintain_compaction_backlog_buckets`.
     pub compaction_backlog_buckets: u64,
-    /// How long the oldest of those buckets had been plannable when its
-    /// unit's pass ended, in nanoseconds: a per-cycle maximum over the units,
-    /// `0` with no backlog. Rendered in seconds as
+    /// How long the oldest of those buckets has been plannable at the
+    /// instant [`MaintenanceSafetySnapshot::from_metrics`] was given, in
+    /// nanoseconds; `0` with no backlog. Rendered in seconds as
     /// `ravel_maintain_compaction_backlog_oldest_age_seconds`.
     pub compaction_backlog_oldest_age_ns: i64,
     /// Units of this signal whose retention/compaction scan failed, or that a
@@ -6441,7 +6442,12 @@ impl MaintenanceSafetySnapshot {
     /// A constructor rather than a literal at the `/metrics` handler so a
     /// field added to the metrics struct and left out of the exposition is a
     /// failing render test rather than a series nobody notices is missing.
-    pub fn from_metrics(metrics: &crate::maintain::MaintenanceSafetyMetrics) -> Self {
+    ///
+    /// `now_ns` is the scrape instant on the clock the maintenance passes
+    /// read. Only the compaction backlog's oldest age uses it: that age is
+    /// `now_ns` minus the instant the oldest waiting bucket became plannable,
+    /// so it is computed here and not stored by a pass.
+    pub fn from_metrics(metrics: &crate::maintain::MaintenanceSafetyMetrics, now_ns: i64) -> Self {
         MaintenanceSafetySnapshot {
             legal_hold_refresh_failures: metrics.legal_hold_refresh_failures(),
             objects_deleted_quarantine_reaped: metrics.objects_deleted_quarantine_reaped(),
@@ -6528,7 +6534,8 @@ impl MaintenanceSafetySnapshot {
             ),
             signals: crate::maintain::MAINTAINED_SIGNALS
                 .iter()
-                .map(|&signal| MaintenanceSafetySignalSnapshot {
+                .map(|&signal| (signal, metrics.compaction_backlog(signal)))
+                .map(|(signal, backlog)| MaintenanceSafetySignalSnapshot {
                     signal,
                     conservation_aborts: metrics.conservation_aborts(signal),
                     orphan_breaker_trips: metrics.orphan_breaker_trips(signal),
@@ -6556,9 +6563,8 @@ impl MaintenanceSafetySnapshot {
                     l0_records_pending: metrics.l0_records_pending(signal),
                     bytes_reclaimed: metrics.bytes_reclaimed(signal),
                     retention_lag_ns: metrics.retention_lag_ns(signal),
-                    compaction_backlog_buckets: metrics.compaction_backlog_buckets(signal),
-                    compaction_backlog_oldest_age_ns: metrics
-                        .compaction_backlog_oldest_age_ns(signal),
+                    compaction_backlog_buckets: backlog.buckets,
+                    compaction_backlog_oldest_age_ns: backlog.oldest_age_ns(now_ns),
                     units_scan_failed: metrics.units_scan_failed(signal),
                     erasure_oldest_pending_age_ns: metrics.erasure_oldest_pending_age_ns(signal),
                     erasure_requests_past_deadline: metrics.erasure_requests_past_deadline(signal),
@@ -7381,12 +7387,13 @@ fn render_maintain_safety_family(
     write_header(
         out,
         "ravel_maintain_compaction_backlog_buckets",
-        "Shard-hour buckets this process's most recent completed maintenance cycle left waiting \
-         for compaction, by signal: a count of buckets, summed over the units this process \
-         scanned. Counted: a bucket a pass evaluated, past the instant a pass may plan it, whose \
+        "Shard-hour buckets this process's maintenance passes left waiting for compaction, by \
+         signal: a count of buckets, summed over the units this process scans, each unit at the \
+         figure its most recent pass reported. Counted: a bucket a pass evaluated, past the \
+         instant a pass may plan it, whose \
          compaction admission deferred, whose run abandoned at max_compaction_lifetime or on a \
          changed record set, or whose claim another attempt holds or took. \
-         Not counted: a bucket not sealed yet, compacted in that cycle, already compacted, below \
+         Not counted: a bucket not sealed yet, compacted in that pass, already compacted, below \
          min_compaction_inputs, with every input late, held for an input outside the reader \
          window or an unknown section kind, refused for its geometry or a reader bound, or \
          expired under retention; and an hour a pass did not read because admission deferred an \
@@ -7394,9 +7401,14 @@ fn render_maintain_safety_family(
          one, so while a deferral stops a shard's pass early it is a lower bound on what that \
          pass would have counted had it gone on to those hours. Alert on \
          ravel_maintain_compaction_backlog_oldest_age_seconds, which those hours do not change. \
-         A gauge taken from each pass's own outcomes, with no store request of its own; a unit \
-         whose scan failed contributes nothing. Per process: sum across maintain replicas for \
-         the fleet.",
+         A gauge taken from each pass's own outcomes, with no store request of its own. It \
+         updates when a unit's pass returns, not when the maintenance cycle ends: a bucket a \
+         pass compacted stays counted until that pass returns, and a unit the cycle in progress \
+         has not reached keeps the count its pass in the previous cycle reported, so no unit's \
+         count is older than that. A unit \
+         whose scan failed, or that this process stopped owning, keeps its last count until the \
+         cycle ends and contributes nothing after. Per process: sum across maintain replicas \
+         for the fleet.",
         "gauge",
     );
     for signal in &snapshot.signals {
@@ -7411,13 +7423,16 @@ fn render_maintain_safety_family(
     write_header(
         out,
         "ravel_maintain_compaction_backlog_oldest_age_seconds",
-        "Seconds the oldest bucket counted by ravel_maintain_compaction_backlog_buckets had been \
-         plannable when its unit's pass ended, by signal: that pass's clock minus the instant a \
+        "Seconds the oldest bucket counted by ravel_maintain_compaction_backlog_buckets has been \
+         plannable, by signal: the clock at the scrape minus the instant a \
          pass may first plan the bucket, which is the end of its ingest hour plus \
          max_flush_lifetime plus clock_skew_allowance, and under the late-commit fence that sum \
-         truncated to a whole second plus 60 seconds. 0 when the backlog is empty. A gauge and a \
-         per-cycle maximum over this process's units: it names the single oldest bucket, not a \
-         sum.",
+         truncated to a whole second plus 60 seconds. 0 when the backlog is empty. A gauge over \
+         this process's units: it names the single oldest bucket, not a sum. The age is computed \
+         at each scrape, so it advances between maintenance passes. Which bucket is the oldest \
+         updates when a unit's pass returns, as the count does: after a pass compacts the oldest \
+         bucket the gauge goes on ageing that bucket until the pass returns, at most the length \
+         of one unit's pass, and an hour no pass has evaluated yet does not set the age.",
         "gauge",
     );
     for signal in &snapshot.signals {
@@ -11402,10 +11417,13 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
                 tenant_discovery_failures: metrics.discovery_failures(),
             });
 
-    let maintain_safety_snapshot = state
-        .maintenance_safety
-        .as_ref()
-        .map(|metrics| MaintenanceSafetySnapshot::from_metrics(metrics));
+    let maintain_safety_snapshot = state.maintenance_safety.as_ref().map(|metrics| {
+        // The wall clock the running service's maintenance loop reads.
+        MaintenanceSafetySnapshot::from_metrics(
+            metrics,
+            ravel_maintain::Clock::now_ns(&crate::maintain::WallClock),
+        )
+    });
 
     let maintain_ownership_snapshot = state
         .maintenance_ownership
@@ -18955,7 +18973,7 @@ mod tests {
                 },
             );
         }
-        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let body = render(
             Mode::Maintain,
             &StoreMetricsSnapshot::default(),
@@ -19034,7 +19052,7 @@ mod tests {
             );
         }
         safety.publish_scan_cycle();
-        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let mut body = String::new();
         render_maintain_safety_family(&mut body, Mode::Maintain, &snapshot);
 
@@ -19111,7 +19129,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let body = render(
             Mode::Maintain,
             &StoreMetricsSnapshot::default(),
@@ -19459,7 +19477,7 @@ mod tests {
     #[test]
     fn erasure_deadline_gauges_render_zero_from_process_start() {
         let safety = crate::maintain::MaintenanceSafetyMetrics::default();
-        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let body = render(
             Mode::Maintain,
             &StoreMetricsSnapshot::default(),
@@ -19555,7 +19573,7 @@ mod tests {
                 metrics.record_alert_retention_skipped(reason);
             }
         }
-        let snapshot = MaintenanceSafetySnapshot::from_metrics(&metrics);
+        let snapshot = MaintenanceSafetySnapshot::from_metrics(&metrics, 0);
         let mut body = String::new();
         render_maintain_safety_family(&mut body, Mode::Maintain, &snapshot);
 
@@ -19608,6 +19626,7 @@ mod tests {
         use ravel_maintain::CompactionInputSkipReason as Reason;
         let from_process = MaintenanceSafetySnapshot::from_metrics(
             &crate::maintain::MaintenanceSafetyMetrics::default(),
+            0,
         );
         assert_eq!(
             from_process.compaction_inputs_skipped,
@@ -19663,6 +19682,7 @@ mod tests {
         use ravel_maintain::CompactionInputSkipReason as Reason;
         let from_process = MaintenanceSafetySnapshot::from_metrics(
             &crate::maintain::MaintenanceSafetyMetrics::default(),
+            0,
         );
         let shape: Vec<(Signal, Reason)> = from_process
             .erasure_unwritable_objects
@@ -19715,6 +19735,7 @@ mod tests {
     fn late_commit_fence_families_render_each_maintained_signal() {
         let from_process = MaintenanceSafetySnapshot::from_metrics(
             &crate::maintain::MaintenanceSafetyMetrics::default(),
+            0,
         );
         let signals = |pairs: &[(Signal, u64)]| pairs.iter().map(|&(s, _)| s).collect::<Vec<_>>();
         assert_eq!(
@@ -19790,6 +19811,7 @@ mod tests {
     ) -> MaintenanceSafetySnapshot {
         let mut snapshot = MaintenanceSafetySnapshot::from_metrics(
             &crate::maintain::MaintenanceSafetyMetrics::default(),
+            0,
         );
         for signal in &mut snapshot.signals {
             set(signal);

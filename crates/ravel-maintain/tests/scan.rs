@@ -1770,6 +1770,12 @@ async fn the_oldest_backlog_age_runs_from_the_plannable_instant() {
         report.compaction_backlog_oldest_age_ns,
         3 * NS_PER_HOUR + SEVEN_MINUTES_NS
     );
+    // The pass hands out the instant itself too, which is what lets a reader
+    // age the bucket on its own clock after the pass ended.
+    assert_eq!(
+        report.compaction_backlog_oldest_plannable_from_ns,
+        Some(clock.now_ns() - (3 * NS_PER_HOUR + SEVEN_MINUTES_NS))
+    );
 }
 
 /// After the oldest waiting bucket is published, a pass that reads it reports
@@ -1830,9 +1836,10 @@ async fn a_pass_that_leaves_nothing_waiting_reports_no_backlog() {
     assert_eq!(
         (
             idle.compaction_backlog_buckets,
-            idle.compaction_backlog_oldest_age_ns
+            idle.compaction_backlog_oldest_age_ns,
+            idle.compaction_backlog_oldest_plannable_from_ns
         ),
-        (0, 0)
+        (0, 0, None)
     );
 
     seed_two(&store, Format::Rseg, HOUR + 2, 40).await;
