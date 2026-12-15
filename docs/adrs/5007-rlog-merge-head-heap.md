@@ -165,45 +165,84 @@ The Consequences section expected that, with ADR-5008's spread and
 bucket and not by the sum of buckets. Issue #5187 measured otherwise. The
 decision itself, the heap of heads, is unchanged.
 
-What was measured, on m8gd.4xlarge with S3 in us-east-1:
+What was measured, on m8gd.4xlarge with S3 in us-east-1. Every figure below
+is from the result comment of 2026-12-15 on issue #5187.
 
 - Run searchbench-20261214T165301Z-25049-9034, main 4a7fb7c74, at
   `--bucket-concurrency 1`. The pass took 2,723 s for eight buckets with 0.93
-  of 16 cores busy. The buckets hold 401 or 801 inputs and 78.9 to 181.7
-  million records. Every bucket merged in resident mode with no hot stream.
+  of 16 cores busy. The buckets hold 401 or 801 inputs and 78,913,082 to
+  181,653,437 records each. The compared bytes ran from 2,710,209,414 to
+  4,042,516,457 with `hot_streams` 0 on all eight buckets, so every bucket
+  merged in resident mode. The walls of shards 1, 3 and 6 were 212.2, 217.1
+  and 216.2 s, and part PUT latency summed over shard 1 was 16.9 s.
 - Run searchbench-20261215T071148Z-34982-18677, the same commit, at
-  `--bucket-concurrency 3`. The three 401-input buckets compacted with the
-  same part counts as before (36, 38 and 35), each 32 to 35% slower than
-  alone. The five 801-input buckets were refused with
+  `--bucket-concurrency 3`. The three 401-input buckets compacted with
+  36, 38 and 35 parts for shards 1, 3 and 6, the same counts as at 1. Shard 3
+  was resident with no hot stream, and shards 1 and 6 were resident with two
+  hot streams each. Their walls were 286.9, 287.6 and 285.2 s. Process CPU
+  was 597.9 core-seconds for the pass, and part PUT latency summed over shard
+  1 was 93.7 s. The five 801-input buckets were refused with
   `MergeCursorBudgetExceeded`. Nothing was published for them and their L0
-  inputs stayed live.
+  inputs stayed live. Each of those buckets holds one stream whose cursors
+  needed 7,161,308,010 to 7,167,732,927 bytes.
 
-Why 8 does not fit. `compact-tenant` gives each of N concurrent buckets
-20 GiB / N as its cursor budget and as its resident ceiling
-(`per_bucket_config` in services/ravel-cli/src/maintain.rs). A bucket merges
-in resident mode only when its raw row groups, the pass floor and the cursor
-charge of its largest stream left on cursors fit that ceiling (`plan_merge_with`
-in crates/ravel-maintain/src/rlog.rs).
+Why 8 does not fit. `compact-tenant` calls `per_bucket_config`
+(services/ravel-cli/src/maintain.rs:1647) for each bucket. It divides the
+cursor budget by the bucket concurrency only when the base budget equals the
+default (`DEFAULT_MERGE_CURSOR_BUDGET_BYTES`, 20 GiB, crates/ravel-maintain/
+src/config.rs:1730; the test is at maintain.rs:1651) and then sets the bucket's
+resident ceiling to its own budget (maintain.rs:1655). With the default
+budget each of N buckets gets 20 GiB / N as budget and ceiling. A budget the
+operator set away from the default is given to each bucket undivided, so N
+buckets then hold N times it together (`merge_cursor_budget_total_bytes`,
+maintain.rs:1666). The table is for the default budget.
+
+A bucket merges in resident mode only when its raw row groups, the pass floor
+and the cursor charge of the streams left on cursors fit the ceiling
+(`plan_merge_with`, crates/ravel-maintain/src/rlog.rs:5064; the resident test
+is at rlog.rs:5222). The pass floor is `rlog_memory_target_bytes`
+(config.rs:2948, passed as `floor` at rlog.rs:2095), the derived L1 part
+memory target. A bucket that cannot merge resident is tried fetch-per-pass
+next (rlog.rs:5230 to 5238), and only when that fails too does it take cursor
+mode (rlog.rs:5240).
 
 | N | ceiling per bucket, bytes | outcome on this corpus |
 |---|---|---|
-| 1 | 21,474,836,480 | all eight resident, no hot stream (measured) |
-| 3 | 7,158,278,826 | the five 801-input buckets refused (measured) |
-| 8 | 2,684,354,560 | below the 7,158,278,826 that already refused those five |
+| 1 | 21,474,836,480 | all eight resident, no hot stream (measured, run at 1) |
+| 3 | 7,158,278,826 | the five 801-input buckets refused (measured, run at 3) |
+| 8 | 2,684,354,560 | 20 GiB / 8; not measured. The 801-input buckets cannot run under it: their one stream's cursors needed 7,161,308,010 to 7,167,732,927 bytes at 3 |
 
-At 8 no bucket has a resident plan at all. A bucket's raw row groups plus
-the pass floor of 1,572,864,000 bytes came to 2,710,209,414 to 4,042,516,457
-bytes in the run at 1, and every one of those is above 2,684,354,560.
+The pass floor is not fixed. `derive_l1_part_memory_target`
+(config.rs:1334) takes the smallest of `memory_budget / 8 / concurrent_merges`
+(config.rs:1340), the claim-lease cap of 1,572,864,000 bytes
+(`claim_lease_max_part_bytes`, config.rs:1271, at the 300 s lease)
+and 8 GiB, then lifts it to 256 MiB. `build_compactor_config`
+(maintain.rs:536 to 547) passes it the host budget less the cursor budget
+total, and `compact-tenant` passes the bucket concurrency as
+`concurrent_merges` (maintain.rs:1431 to 1440). The runs printed a memory
+budget of 42,575,925,248 bytes on the 64 GiB box. At 1 and 3 the share is
+above the lease cap, so the cap of 1,572,864,000 bound. At 8 the share is
+42,575,925,248 / 8 / 8 = 665,248,832 bytes, under the cap, so the floor is
+665,248,832 and not 1,572,864,000. The pass floor of 1,572,864,000 seen at 1
+and 3 therefore does not carry over to 8, and no claim is made here about
+whether any bucket has a resident plan at 8. For the smallest bucket, whose
+raw row groups are 2,710,209,414 less 1,572,864,000 = 1,137,345,414 bytes, the
+resident sum with no hot stream is 1,137,345,414 + 665,248,832 =
+1,802,594,246 bytes against the ceiling of 2,684,354,560. Whether the three
+401-input buckets run resident at 8 was not measured. The part target falls
+to about 0.67 GB at 8, so the parts differ from a run at 1.
 
 What replaces the expectation. On this corpus the compaction phase is
 bounded by the sum of the bucket walls, divided by the number of buckets the
 memory budget admits at once, times the slowdown of running side by side.
-The slowdown measured at 3 was 1.32 to 1.35 on resident merges, with process
-CPU unchanged and the added time inside part PUTs. A bucket concurrency
+The slowdown measured at 3 was 1.32 to 1.35 on resident merges (walls of
+286.9, 287.6 and 285.2 s at 3 against 212.2, 217.1 and 216.2 s at 1). Process
+CPU was 597.9 core-seconds for the pass at 3, and the added time sits inside
+part PUTs (93.7 s against 16.9 s summed over shard 1). A bucket concurrency
 above 1 needs a cursor budget set for the corpus, and the default split does
-not provide one at 3 or more. Issue #5187 carries the measurement that
-chooses the setting and the budget for the benchmark; this ADR does not
-predict it.
+not provide one at 3, where five buckets were refused. Issue #5187 carries
+the measurement that chooses the setting and the budget for the benchmark;
+this ADR does not predict it.
 
 Rejected alternative 1 said bucket concurrency "is the right setting once
 rows are spread". That holds only together with a budget sized to the
