@@ -68,7 +68,7 @@ use crate::span_fetcher::{KeyIndexPruning, key_idx_frame_decompressed_len};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use ravel_cache::{CacheKey, ReadOutcome, SingleFlightError};
-use ravel_catalog::{KEY_INDEX_SET_PROBE_MAX_RUNS, SegmentLevel, SegmentRef};
+use ravel_catalog::{KEY_INDEX_SET_PROBE_MAX_RUNS, SegmentLevel, SegmentRef, tallied_get};
 use ravel_cpu_gate::{CpuGateError, JobSize, ReadGate, ReadSite};
 use ravel_logseg::block::NumStat;
 use ravel_logseg::decoded_cache::{DecodedCacheAttach, DecodedColumnCache};
@@ -1724,11 +1724,14 @@ impl LogSegmentFetcher {
                         ))
                     })?;
                     accounting.record_s3_request(AccountedOp::Get);
-                    self.store
-                        .get(key, GetRange::Range(start, end))
-                        .in_get_phase(phase.into())
-                        .await
-                        .map_err(store_error)?
+                    tallied_get(
+                        accounting,
+                        self.store
+                            .get(key, GetRange::Range(start, end))
+                            .in_get_phase(phase.into()),
+                    )
+                    .await
+                    .map_err(store_error)?
                 };
                 let len = got.data.len() as u64;
                 accounting.add_s3_bytes(AccountedOp::Get, len);
@@ -2220,14 +2223,17 @@ impl LogSegmentFetcher {
                             ),
                         })?;
                 accounting.record_s3_request(AccountedOp::Get);
-                self.store
-                    .get(key, GetRange::Full)
-                    .in_get_phase(ReadPhases::SCAN.blocks.into())
-                    .await
-                    .map_err(|source| LogFetchError::Store {
-                        key: key.to_string(),
-                        source,
-                    })
+                tallied_get(
+                    accounting,
+                    self.store
+                        .get(key, GetRange::Full)
+                        .in_get_phase(ReadPhases::SCAN.blocks.into()),
+                )
+                .await
+                .map_err(|source| LogFetchError::Store {
+                    key: key.to_string(),
+                    source,
+                })
             }
             .instrument(fetch_span.clone())
             .await?;
@@ -4227,14 +4233,17 @@ impl LogSegmentFetcher {
                             ),
                         })?;
                 accounting.record_s3_request(AccountedOp::Get);
-                self.store
-                    .get(key, GetRange::Full)
-                    .in_get_phase(phase.into())
-                    .await
-                    .map_err(|source| LogFetchError::Store {
-                        key: key.to_string(),
-                        source,
-                    })
+                tallied_get(
+                    accounting,
+                    self.store
+                        .get(key, GetRange::Full)
+                        .in_get_phase(phase.into()),
+                )
+                .await
+                .map_err(|source| LogFetchError::Store {
+                    key: key.to_string(),
+                    source,
+                })
             }
             .instrument(fetch_span.clone())
             .await?;
@@ -4268,11 +4277,13 @@ impl LogSegmentFetcher {
                         )
                     })?;
                     accounting.record_s3_request(AccountedOp::Get);
-                    let got = self
-                        .store
-                        .get(key, GetRange::Full)
-                        .in_get_phase(phase.into())
-                        .await?;
+                    let got = tallied_get(
+                        accounting,
+                        self.store
+                            .get(key, GetRange::Full)
+                            .in_get_phase(phase.into()),
+                    )
+                    .await?;
                     accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                     self.wire_bytes.record(phase, got.data.len() as u64);
                     note_get(
@@ -5651,15 +5662,15 @@ impl LogSegmentFetcher {
                     ),
                 })?;
             accounting.record_s3_request(AccountedOp::Get);
-            let got = self
-                .store
-                .get(key, range)
-                .in_get_phase(phase.into())
-                .await
-                .map_err(|source| LogFetchError::Store {
-                    key: key.to_string(),
-                    source,
-                })?;
+            let got = tallied_get(
+                accounting,
+                self.store.get(key, range).in_get_phase(phase.into()),
+            )
+            .await
+            .map_err(|source| LogFetchError::Store {
+                key: key.to_string(),
+                source,
+            })?;
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
             note_get(
@@ -5681,11 +5692,11 @@ impl LogSegmentFetcher {
                     StoreError::Transient("GetLimiter semaphore closed unexpectedly".to_string())
                 })?;
                 accounting.record_s3_request(AccountedOp::Get);
-                let got = self
-                    .store
-                    .get(key, range)
-                    .in_get_phase(phase.into())
-                    .await?;
+                let got = tallied_get(
+                    accounting,
+                    self.store.get(key, range).in_get_phase(phase.into()),
+                )
+                .await?;
                 accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                 self.wire_bytes.record(phase, got.data.len() as u64);
                 note_get(
@@ -6955,15 +6966,15 @@ impl BlockRangeFetcher {
                 ),
             })?;
         accounting.record_s3_request(AccountedOp::Get);
-        let got = self
-            .store
-            .get(key, range)
-            .in_get_phase(phase.into())
-            .await
-            .map_err(|source| LogFetchError::Store {
-                key: key.to_string(),
-                source,
-            })?;
+        let got = tallied_get(
+            accounting,
+            self.store.get(key, range).in_get_phase(phase.into()),
+        )
+        .await
+        .map_err(|source| LogFetchError::Store {
+            key: key.to_string(),
+            source,
+        })?;
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         self.wire_bytes.record(phase, got.data.len() as u64);
         note_get(

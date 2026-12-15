@@ -41,6 +41,7 @@ use crate::column_stats_resolve::{
 use crate::config::CatalogConfig;
 use crate::declared_stats::DeclaredColumnStats;
 use crate::error::CatalogError;
+use crate::get_tally::tallied_get;
 use crate::provisioning::ShardGeneration;
 use crate::resolve_timings::{ResolveTimings, between};
 use crate::snapshot::{
@@ -1396,6 +1397,10 @@ impl Catalog {
     /// unconditionally, and its bytes only on success (`got.data.len()`,
     /// mirroring `InstrumentedStore`'s convention that a failed GET moves no
     /// bytes). Call sites never account for themselves.
+    ///
+    /// The HTTP requests the GET issued beyond its first are added to
+    /// `accounting`'s extra GET requests on success and on error (ADR-5171
+    /// decision 2).
     pub(crate) async fn guarded_get(
         &self,
         key: &str,
@@ -1403,7 +1408,7 @@ impl Catalog {
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, StoreError> {
         let _permits = self.acquire_request_permits(key).await?;
-        let result = self.store.get(key, range).await;
+        let result = tallied_get(accounting, self.store.get(key, range)).await;
         accounting.record_s3_request(AccountedOp::Get);
         if let Ok(got) = &result {
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);

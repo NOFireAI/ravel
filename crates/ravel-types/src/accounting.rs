@@ -154,6 +154,9 @@ struct OpCounters {
 #[derive(Debug, Default)]
 struct Inner {
     ops: [OpCounters; ACCOUNTED_OP_COUNT],
+    /// HTTP requests issued for GET calls beyond one per call. See the
+    /// snapshot field of the same name.
+    s3_get_extra_requests: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_bytes: AtomicU64,
@@ -244,21 +247,24 @@ impl QueryAccounting {
     /// The billed count is measured process-globally as `attempts` on
     /// `ravel_object_store::instrument::StoreMetrics` (surfaced as
     /// `ravel_store_attempts_total`), filled in by the S3 adapter's counting HTTP
-    /// connector. It is deliberately *not* mirrored per query here: the connector
-    /// runs below this crate and holds no [`QueryAccounting`] handle (this type
-    /// is passed explicitly, never via a task-local; see the [module docs](self)),
-    /// so a per-query billed count is not reachable from the layer that sees the
-    /// retries.
+    /// connector. The connector runs below this crate and holds no
+    /// [`QueryAccounting`] handle (this type is passed explicitly, never via a
+    /// task-local; see the [module docs](self)), so it cannot charge a query
+    /// itself.
     ///
-    /// The process-global figure is therefore for observability, not for
-    /// enforcement: it answers what the deployment was billed, and it cannot
-    /// answer what one query was billed. A budget that must bound billed rather
-    /// than logical requests, such as ADR-0075's `max_s3_requests`, cannot be
-    /// served by it at all, because a per-query ceiling needs a per-query count.
-    /// Enforcing on billed requests needs the attempt count threaded up through
-    /// the fetch return path first; until then that budget bounds logical calls
-    /// and a throttled query can spend several times its ceiling at the
-    /// provider while passing the check.
+    /// For GET calls a per-query count of the requests beyond one per call
+    /// exists beside this one (ADR-5171 decision 2):
+    /// [`Self::add_s3_get_extra_requests`], charged by the sites that install a
+    /// request tally around the store call. It is a lower bound (see
+    /// [`QueryAccountingSnapshot::s3_get_extra_requests`]), LIST and HEAD have
+    /// no such counter, and it is not added to this count.
+    ///
+    /// The process-global figure is for observability, not for enforcement: it
+    /// answers what the deployment was billed, and it cannot answer what one
+    /// query was billed. A budget such as ADR-0075's `max_s3_requests` bounds
+    /// logical calls (ADR-5171 decision 6 leaves what it bounds alone), so a
+    /// throttled query can spend several times its ceiling at the provider
+    /// while passing the check.
     pub fn record_s3_request(&self, op: AccountedOp) {
         self.0.ops[op.index()]
             .requests
@@ -270,6 +276,18 @@ impl QueryAccounting {
         self.0.ops[op.index()]
             .bytes
             .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Add HTTP requests a store GET call issued beyond its first (ADR-5171
+    /// decision 2): the chunks of a split whole-object read after the first,
+    /// and retries. The caller reads the count from the request tally it
+    /// installed around that one call and passes the count less one,
+    /// saturating at zero. [`Self::record_s3_request`] still counts the call
+    /// itself, so this is not part of
+    /// [`QueryAccountingSnapshot::total_s3_requests`]. Saturating at
+    /// `u64::MAX`.
+    pub fn add_s3_get_extra_requests(&self, extra: u64) {
+        saturating_fetch_add(&self.0.s3_get_extra_requests, extra);
     }
 
     /// Record one in-process cache hit.
@@ -454,6 +472,7 @@ impl QueryAccounting {
             saturating_fetch_add(&self.0.ops[op.index()].requests, other.s3_requests(op));
             saturating_fetch_add(&self.0.ops[op.index()].bytes, other.s3_bytes(op));
         }
+        saturating_fetch_add(&self.0.s3_get_extra_requests, other.s3_get_extra_requests);
         saturating_fetch_add(&self.0.cache_hits, other.cache_hits);
         saturating_fetch_add(&self.0.cache_misses, other.cache_misses);
         saturating_fetch_add(&self.0.cache_bytes, other.cache_bytes);
@@ -492,6 +511,7 @@ impl QueryAccounting {
         QueryAccountingSnapshot {
             s3_requests,
             s3_bytes,
+            s3_get_extra_requests: self.0.s3_get_extra_requests.load(Ordering::Relaxed),
             cache_hits: self.0.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.0.cache_misses.load(Ordering::Relaxed),
             cache_bytes: self.0.cache_bytes.load(Ordering::Relaxed),
@@ -523,6 +543,17 @@ pub struct QueryAccountingSnapshot {
     pub s3_requests: [u64; ACCOUNTED_OP_COUNT],
     /// Bytes transferred, by [`AccountedOp::index`].
     pub s3_bytes: [u64; ACCOUNTED_OP_COUNT],
+    /// HTTP requests issued for GET calls beyond one per call (ADR-5171
+    /// decision 2), as the charge sites that install a request tally around
+    /// a store GET report them. The count of HTTP GET requests is
+    /// `s3_requests(AccountedOp::Get)` plus this. It is not part of
+    /// [`Self::total_s3_requests`].
+    ///
+    /// A lower bound: a GET charged at a site that installs no tally, a read
+    /// dropped before it returned, a backend whose requests the tally does
+    /// not see, and a worker's slice (the wire message does not carry the
+    /// field) each add nothing here.
+    pub s3_get_extra_requests: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub cache_bytes: u64,
@@ -662,6 +693,12 @@ impl QueryAccountingSnapshot {
         self.s3_bytes[op.index()]
     }
 
+    /// HTTP requests issued for GET calls beyond one per call. See the field
+    /// [`Self::s3_get_extra_requests`].
+    pub fn s3_get_extra_requests(&self) -> u64 {
+        self.s3_get_extra_requests
+    }
+
     /// Requests issued across every operation kind. Saturating: a coordinator
     /// folds several workers' saturated snapshots (ADR-0071), so a plain sum
     /// could overflow and panic under `overflow-checks`; the total pins at
@@ -707,6 +744,9 @@ impl QueryAccountingSnapshot {
         QueryAccountingSnapshot {
             s3_requests,
             s3_bytes,
+            s3_get_extra_requests: self
+                .s3_get_extra_requests
+                .saturating_add(other.s3_get_extra_requests),
             cache_hits: self.cache_hits.saturating_add(other.cache_hits),
             cache_misses: self.cache_misses.saturating_add(other.cache_misses),
             cache_bytes: self.cache_bytes.saturating_add(other.cache_bytes),
@@ -1444,6 +1484,105 @@ mod tests {
             plain.saturating_merge(&plain).access_intent,
             AccessIntent::Interactive
         );
+    }
+
+    #[test]
+    fn extra_get_requests_accumulate_apart_from_the_logical_request_count() {
+        assert_eq!(QueryAccounting::new().snapshot().s3_get_extra_requests(), 0);
+
+        let acc = QueryAccounting::new();
+        acc.record_s3_request(AccountedOp::Get);
+        acc.add_s3_bytes(AccountedOp::Get, 40);
+        acc.add_s3_get_extra_requests(2);
+        acc.add_s3_get_extra_requests(0);
+        acc.add_s3_get_extra_requests(5);
+        let snap = acc.snapshot();
+        assert_eq!(snap.s3_get_extra_requests(), 7);
+        assert_eq!(snap.s3_get_extra_requests, 7, "the getter reads the field");
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 1);
+        assert_eq!(snap.s3_bytes(AccountedOp::Get), 40);
+        assert_eq!(
+            snap.total_s3_requests(),
+            1,
+            "the request total a budget is checked against leaves the extra requests out"
+        );
+        assert_eq!(
+            acc.clone().snapshot().s3_get_extra_requests(),
+            7,
+            "clones share the counter"
+        );
+    }
+
+    /// A worker's summary folded into a coordinator handle keeps the counter,
+    /// as do both snapshot combiners.
+    #[test]
+    fn extra_get_requests_survive_merge_snapshot_and_both_combiners() {
+        let worker_a = QueryAccounting::new();
+        worker_a.record_s3_request(AccountedOp::Get);
+        worker_a.add_s3_get_extra_requests(4);
+        let worker_b = QueryAccounting::new();
+        worker_b.record_s3_request(AccountedOp::Get);
+        worker_b.record_s3_request(AccountedOp::Get);
+        worker_b.add_s3_get_extra_requests(9);
+
+        let coordinator = QueryAccounting::new();
+        coordinator.add_s3_get_extra_requests(1);
+        coordinator.merge_snapshot(&worker_a.snapshot());
+        coordinator.merge_snapshot(&worker_b.snapshot());
+        let merged = coordinator.snapshot();
+        assert_eq!(merged.s3_get_extra_requests(), 14);
+        assert_eq!(merged.s3_requests(AccountedOp::Get), 3);
+        assert_eq!(merged.total_s3_requests(), 3);
+
+        let (a, b) = (worker_a.snapshot(), worker_b.snapshot());
+        assert_eq!(a.saturating_add(&b).s3_get_extra_requests(), 13);
+        assert_eq!(a.saturating_merge(&b).s3_get_extra_requests(), 13);
+        assert_eq!(a.saturating_add(&b).total_s3_requests(), 3);
+    }
+
+    #[test]
+    fn extra_get_requests_saturate_instead_of_wrapping() {
+        let near_max = QueryAccountingSnapshot {
+            s3_get_extra_requests: u64::MAX - 1,
+            ..QueryAccountingSnapshot::default()
+        };
+        let more = QueryAccountingSnapshot {
+            s3_get_extra_requests: 10,
+            ..QueryAccountingSnapshot::default()
+        };
+        assert_eq!(
+            near_max.saturating_add(&more).s3_get_extra_requests(),
+            u64::MAX
+        );
+        assert_eq!(
+            near_max.saturating_merge(&more).s3_get_extra_requests(),
+            u64::MAX
+        );
+        // One short of the edge lands exactly on it; nothing wraps past it.
+        let one = QueryAccountingSnapshot {
+            s3_get_extra_requests: 1,
+            ..QueryAccountingSnapshot::default()
+        };
+        assert_eq!(
+            near_max.saturating_add(&one).s3_get_extra_requests(),
+            u64::MAX
+        );
+
+        let agg = QueryAccounting::new();
+        agg.merge_snapshot(&near_max);
+        assert_eq!(agg.snapshot().s3_get_extra_requests(), u64::MAX - 1);
+        agg.merge_snapshot(&more);
+        assert_eq!(agg.snapshot().s3_get_extra_requests(), u64::MAX);
+        assert_eq!(
+            agg.snapshot().total_s3_requests(),
+            0,
+            "a saturated extra count adds nothing to the request total"
+        );
+
+        let live = QueryAccounting::new();
+        live.add_s3_get_extra_requests(u64::MAX - 1);
+        live.add_s3_get_extra_requests(10);
+        assert_eq!(live.snapshot().s3_get_extra_requests(), u64::MAX);
     }
 
     #[test]

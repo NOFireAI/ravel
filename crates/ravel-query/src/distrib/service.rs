@@ -89,7 +89,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::Stream;
-use ravel_catalog::{DeclaredColumnStats, SegmentLevel, SegmentRef};
+use ravel_catalog::{DeclaredColumnStats, SegmentLevel, SegmentRef, tallied_get};
 use ravel_commit::keys;
 use ravel_cpu_gate::{InstantClock, MonotonicClock};
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
@@ -298,7 +298,7 @@ impl ReconstructingSegmentResolver {
         let got = match self.get_limiter.acquire().await {
             Ok(_permit) => {
                 accounting.record_s3_request(AccountedOp::Get);
-                self.store.get(key, GetRange::Full).await
+                tallied_get(accounting, self.store.get(key, GetRange::Full)).await
             }
             Err(closed) => {
                 return Err(ResolveIdentityError::RecordRead {
