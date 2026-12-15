@@ -847,7 +847,99 @@ for scan bytes predicted to fall from stage A's level to about 0.26 GB.
 
 ## Rejected alternatives
 
-PENDING: rejected
+Figures are predicted from the Context table and its derived averages
+unless they say measured.
+
+**Unit of fetch (decision 1).**
+
+- **One block per unit now, with its queue and read (stage B in one
+  step).** This was the first draft. Rejected as the first step, not as
+  a direction. It carried both answer-changing findings and the request
+  rise, for bytes that are mostly not there to remove on a cold try: the
+  draft banded its own scan phases at 0.26 GB of 3.06 GB. Its argument
+  against the row group, "about 30 times the bytes that are needed",
+  compares scan bytes alone. That holds on a hot try, where the plan is
+  served from the cache, and for Q74, which has no BLOOM read. On a cold
+  `has_word` statement the plan's 0.37 GB is paid under either unit.
+- **Row-group units narrowed, at the take, to the blocks the bound does
+  not exclude.** It needs no queue change. Rejected for stage A: before
+  a bound exists nothing is excluded, and under a tight bound the
+  candidates sit one per group, so the narrowed read is still one run
+  from that block's `ts` page to its `body` page, anywhere from the
+  block's own bytes to the group's columns 0 to 5. What it saves depends
+  on the block-exact gap, which is stage B's question, and it would add a
+  second place where a block is dropped before its fetch.
+- **Plan the objects at or under the plan bound for their block
+  bounds.** The first draft did, at 512 KiB. Rejected: each row-group
+  unit of such an object reads the object whole and uncached
+  (log_fetcher.rs:8583-8611), and where every block survives the blocks'
+  bounds add nothing to the catalog span. It also moves ADR-5009's
+  bound. One unplanned unit per object reads it at most once.
+- **Keep the partition-count rule for those objects on the route.**
+  Rejected: with fewer of them than partitions each is read whole in the
+  plan phase, before any threshold, up to 586 MB at `P` = 32
+  (decision 2).
+- **Make an ascending unit one row group, as a descending one is.**
+  Rejected for stage A: it changes the unit shape and the number of
+  opens per segment for every ascending TopK, a second behaviour change
+  with its own tests, and no ascending statement is measured. Open
+  question 5 measures what the merged run costs.
+- **Test both the segment's span and the unit's pair at the take.**
+  Rejected: one pair per kind of unit keeps the definition a table. For
+  a planned unit with bounds the pair lies inside the span, so the span
+  test adds nothing; for one without, it would exclude on evidence the
+  unit's own blocks do not give.
+
+**How the bound reaches the fetch (decision 2).**
+
+- **Refuse the fast path for every confirmed TopK with a cache.** The
+  first draft did. Rejected: a statement with no block predicate, a body
+  `LIKE` or a regex would plan every object in its window before its
+  first row. On a tenant whose objects are disjoint in time the span
+  skip opens about one object per partition today; the draft's route
+  costs one probe per object, and it is worst where objects are many.
+- **Plan lazily in visit order, and stop planning once the bound
+  excludes the next object's span.** It would bound the plan reads on
+  any tenant. Rejected for stage A. The plan pass is one shared pass
+  every partition awaits (plan.rs:788-790) and the global order sorts
+  the row groups of all segments together (plan.rs:1541-1586), so a lazy
+  pass is a new shared structure, and its stop is an ordering argument
+  of the kind stage A avoids. Where spans overlap deeply it cannot stop
+  early; where they do not, the fast path already does what it would.
+- **A static floor computed from the directories before the scan
+  starts.** Sound only with no row predicate, so it helps none of the
+  eight statements. It can be added later as a second source of the
+  same bound.
+- **A prefetch of the next units while the bound is loose.** Rejected: a
+  prefetched unit is fetched before the bound that would skip it is
+  read, which is the defect this ADR removes.
+- **Recalling an in-flight fetch when the bound tightens.** Rejected for
+  now: it needs cancellation through the fetch reservation and the
+  store's permit queue. Decision 6 counts the units it would have saved.
+- **A per-partition TopK under the scan to tighten sooner.** Rejected:
+  the scan already feeds one heap (Context, point 3) and
+  `partition_topk.rs:96-101` leaves a thresholded scan alone on purpose.
+
+**The kit's leak check (the ADR-5087 text below).**
+
+- **Leave a statement on the route out of the leak check.** The first
+  draft did. Rejected: ADR-5087 decision 4 says the plan phase is not
+  exempted wholesale, and a statement's plan whole-object bytes, its
+  probe and its fetch phase do not vary with the threshold.
+- **Leave the check as it is.** Rejected on arithmetic: a try fetches
+  between `n` and `n + 2 x P` units, so two tries of Q73 (`n` = 88) can
+  stand at 88 / 152 = 0.58, under the check's 0.9, with no cache
+  involved.
+
+**Configuration.**
+
+- **A server flag for the overlap depth at which the fast path is
+  refused.** Rejected: an operator has no observation to set it from.
+  It is a comparison against `P`, and open question 4 measures whether
+  `P` is the right side of it.
+- **Turn the route on with no read cache wired.** Rejected for this ADR:
+  the existing global order has the same gate (plan.rs:1137) and no
+  measurement of that configuration is in hand.
 
 ## Consequences
 
