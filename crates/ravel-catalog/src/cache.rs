@@ -25,6 +25,13 @@
 //! neither record cache admits anything, with or without a process-wide
 //! budget, so every read falls through to a store GET.
 //!
+//! Each record-cache entry also holds a memory
+//! [`Reservation`](ravel_memory::Reservation) for its charge on the process
+//! memory budget, and an entry that budget refuses is declined
+//! ([`RecordCaches`]). The memory budget only admits or declines an entry;
+//! eviction holds the caches to the byte budgets above, and nothing evicts a
+//! record-cache entry for memory pressure.
+//!
 //! The decoded-output caches ([`DecodedCache`], holding snapshot parts and
 //! name postings) are bounded differently, because each of their entries
 //! carries the memory [`Reservation`](ravel_memory::Reservation) for its own
