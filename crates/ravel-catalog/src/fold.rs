@@ -10071,10 +10071,15 @@ pub(crate) mod tests {
             metrics_head_bytes(&control).await,
             "the retried fold writes the HEAD an unrefused fold writes"
         );
+        // What stays reserved is the one commit record the record cache holds
+        // (ADR-3513, record-cache charge amendment), charged 896 bytes.
+        let record_caches = catalog.commit_record_cache_totals().charged_bytes
+            + catalog.compaction_record_cache_totals().charged_bytes;
+        assert_eq!(record_caches, 896);
         assert_eq!(
             budget.reserved(),
-            0,
-            "the fold returns every byte it charged"
+            record_caches,
+            "the fold returns every byte it charged beyond the record caches' entries"
         );
     }
 
