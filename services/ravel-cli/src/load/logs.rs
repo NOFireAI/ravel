@@ -532,6 +532,8 @@ pub(super) async fn load_with_drain_reflush_period(
     let metadata = read_input_metadata(&input)?;
     let row_group_lens = row_group_row_counts(&metadata);
     let cursor_count = resolve_read_cursors(read_cursors, shards, row_group_lens.len());
+    let source_columns = mapping.source_columns();
+    let input_columns = InputColumns::of(&metadata, &source_columns);
     let cursors = open_stride_cursors(
         &input,
         &metadata,
@@ -539,6 +541,7 @@ pub(super) async fn load_with_drain_reflush_period(
         cursor_count,
         batch_rows,
         reader_batch_rows(batch_rows, cursor_count),
+        &source_columns,
     )?;
 
     // The memory budget (issue #2626) charges every built columnar batch from
@@ -597,6 +600,8 @@ pub(super) async fn load_with_drain_reflush_period(
     report.rows_skipped = skip_rows.min(total_rows);
     report.skip_rows_requested = skip_rows;
     report.file_total_rows = total_rows;
+    report.input_columns_total = input_columns.total;
+    report.input_columns_read = input_columns.read;
     let mut shards_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut data_batches_flushed: u64 = 0;
 

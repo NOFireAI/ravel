@@ -88,7 +88,12 @@ fn emitted(out: Prefetched, budgeted: bool) -> Emitted {
 }
 
 /// The stride cursors `load` opens over `pq` at `read_cursors` cursors.
-fn open_state(pq: &Path, read_cursors: usize, batch_rows: usize) -> StrideCursors {
+fn open_state(
+    pq: &Path,
+    read_cursors: usize,
+    batch_rows: usize,
+    mapping: &Mapping,
+) -> StrideCursors {
     let input = FileInput { path: pq };
     let metadata = read_input_metadata(&input).expect("read metadata");
     let row_group_lens = row_group_row_counts(&metadata);
@@ -100,6 +105,7 @@ fn open_state(pq: &Path, read_cursors: usize, batch_rows: usize) -> StrideCursor
         cursor_count,
         batch_rows,
         reader_batch_rows(batch_rows, cursor_count),
+        &mapping.source_columns(),
     )
     .expect("cursors");
     StrideCursors {
@@ -128,7 +134,7 @@ impl Decode<'_> {
         tokio::task::JoinHandle<()>,
     ) {
         spawn_decode_pipeline(
-            open_state(self.pq, self.read_cursors, self.batch_rows),
+            open_state(self.pq, self.read_cursors, self.batch_rows, self.mapping),
             Arc::new(self.mapping.clone()),
             self.limits.clone(),
             Arc::new(TenantRules::none()),
