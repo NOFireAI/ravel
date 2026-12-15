@@ -374,7 +374,9 @@ The builder-peak lines were registered as a proposal that the compaction
 owner (#3853) had not confirmed. For scale, the compactor's derived part
 memory target for one merge has a 256 MiB floor
 (`crates/ravel-maintain/src/config.rs:1165`). The lines stay as registered. A
-confirmation or an objection goes on #5165 before S1b proper runs.
+confirmation or an objection goes on #5165 before S1b proper runs. Which of
+the two peaks figure 4 reports is gated was settled after the run (see the
+memory reading amendment below).
 
 **Figures.** Each is present once per cell. A missing or repeated figure
 fails the run.
@@ -485,7 +487,9 @@ gated figure that applies to it: size, build CPU and builder peak in every
 cell, exactness in cells A and A2, and the cold read in cell A. Figure 3's
 prediction is read against step 2's build CPU for the cell (comment
 7722863220), which already sat up to 9 % above S1's with the encoding
-unchanged; the gated 2.5 and 4 µs/row band is unaffected.
+unchanged; the gated 2.5 and 4 µs/row band is unaffected. The builder peak
+in this rule is read as tracked bytes (see the memory reading amendment
+below).
 
 A result between the two is neither, and no format ADR is written on it. The
 registered procedure on a miss applies, and its one change is registered on
@@ -619,3 +623,52 @@ format-change procedure.
   objective and the two open candidates are recorded on epic #5060.
 - Rollback is a revert of the census change. Nothing written under this ADR
   is read by a production process.
+
+## Amendment (2026-12-16): the memory reading of the builder-peak gate
+
+<!-- amendment-applies: sections="5. The registered bands stand|6. Kill rule" pointer="memory reading amendment" -->
+
+S1b proper ran on all six cells (#5165 comments 7748510702 and 7753545746).
+Decision 5 gates one figure, the builder peak per output, and figure 4
+reports two: tracked bytes and process high-water. The ADR did not say which
+one the gate reads. The owner decided after the figures were in: the gate
+reads tracked bytes, and process high-water is reported, not gated. This is a
+post-run reading and is recorded as one. Both readings follow.
+
+| Cell | Tracked peak | Process high-water | Tracked reading | Process reading | Source |
+|---|---|---|---|---|---|
+| A | 133,091,137 B | census 11,304,349,696 B; probe-only build 373,690,368 B | GO | experimental (probe-only build) | #5165 comment 7748510702 |
+| A2 | 29,405,963 B | census 4,865,572,864 B; no isolated build | GO | STOP as printed | #5165 comment 7753545746 |
+| C1 | 20,601,830 B | 290,410,496 B | GO | experimental | #5165 comment 7748510702 |
+| C2 | 20,626,377 B | 222,232,576 B | GO | GO | #5165 comment 7748510702 |
+| D1 | 22,870,596 B | 410,570,752 B | GO | experimental | #5165 comment 7748510702 |
+| D2 | 22,872,176 B | 368,807,936 B | GO | experimental | #5165 comment 7748510702 |
+
+The census process also builds the full-index census state, which is why it
+held 11.3 GB on cell A. The probe-only build on cell A builds only the count
+index, and still holds the binary, the snapshot resolve and each object's
+bytes while it reads them. No run separates those parts from the builder,
+so how much of the 373,690,368 B belongs to the builder is inferred, not
+measured.
+
+Under the tracked reading, every cell is in GO on every gated figure that
+applies to it. Size, build CPU and builder peak are GO in all six. Exactness
+is GO in A and A2: `error` counts 93,638,388 in both, and 0 terms mismatch.
+The cold read is GO in A: 0.104 s, 21 GETs and 108,784 bytes (comment
+7748510702). Decision 6's condition for a format ADR holds under this
+reading. Under the process reading, A, A2, C1, D1 and D2 are not in GO, and
+no format ADR would be written.
+
+Conditions this reading puts on the format ADR:
+
+- It sets a memory budget for the builder inside compaction, stated as the
+  process memory the builder adds to a compaction, and names a test that
+  fails when the builder exceeds it.
+- Figure 9 measured the index read only. On cell A that read returned
+  93,630,920 rows from 5 of 8 outputs. The other 7,468 rows come from a scan
+  of 825 blocks and 9,987,779 body bytes in the 3 outputs the cap left
+  uncovered, and the 0.104 s does not include that scan. The figure is not
+  evidence that an exact Q01 count runs under 1 s. On cell A2, `error` is
+  indexed in all 8 outputs, and no cold read was run there.
+
+Decisions 5 and 6 otherwise stand as written, the kill rule included.
