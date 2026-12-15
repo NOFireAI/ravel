@@ -14,9 +14,16 @@
 //!   column selected;
 //! - `scan`: the same scan with `HasWord` on body;
 //! - `reference`, `reference_absent`, `reference_byte`, `reference_hit`:
-//!   `PhraseMatcher::matches` over all bodies, and over the absent, the
-//!   byte-only and the hit bodies alone (slices built outside the timed
-//!   region);
+//!   `PhraseMatcher::matches` over all body cells, and over the absent, the
+//!   byte-only and the hit cells alone. Every cell is a slice into the
+//!   contiguous bytes of its 8,192-row block (the bytes the pre-check holds),
+//!   as the reader matches cells of one decoded page, not separately
+//!   allocated strings. A class loop walks that class's cells in row order:
+//!   per class one list of cell ranges is built outside the timed region and
+//!   the loop iterates the list, so the loop holds no class test, which the
+//!   real matcher does not do. Every reference loop, the all-rows one too,
+//!   iterates such a list and slices the block bytes the same way. A class's
+//!   ns per row is its time over its own row count;
 //! - `precheck`: per block of 8,192 bodies, an ASCII-lowercased copy of the
 //!   block's concatenated bytes goes into a reused scratch buffer, is searched
 //!   for the lowercased word with `memchr::memmem::Finder`, and one bit is set
@@ -39,8 +46,17 @@
 //! One line per case, each figure once: `mean_body_bytes` (measured),
 //! `decode_ns_per_row`, `scan_ns_per_row`, `reference_ns_per_row`,
 //! `reference_absent_ns_per_row`, `reference_byte_ns_per_row`,
-//! `reference_hit_ns_per_row`, `precheck_ns_per_row`, `predicate_share`,
-//! `estimated_saving_share`, `spread_max`, then the verdict.
+//! `reference_hit_ns_per_row`, `reference_mix_ns_per_row`, `precheck_ns_per_row`,
+//! `predicate_share`, `estimated_saving_share`, `spread_max`, then the
+//! verdict.
+//!
+//! `reference_mix_ns_per_row` is the share-weighted mix of the three class
+//! figures: `(absent_rows * absent + byte_rows * byte + hit_rows * hit) / rows`.
+//! It is computed, not timed. `reference_ns_per_row` and it measure the same
+//! rows two ways, so for layout plain they must agree: a gap above
+//! `--max-mix-gap` of `reference_ns_per_row` is a MISS. For layout dict the
+//! figure is printed and must be present, finite and positive, and the gap is
+//! not judged (dict is capped at NO-VERDICT, below).
 //!
 //! `predicate_share` is `(scan - decode) / scan`: the share of the scan that
 //! the whole word predicate adds (the selection vector, the matcher's ASCII
@@ -54,7 +70,11 @@
 //! `(a * (reference_absent - precheck) - (1 - a) * precheck) / scan`, with
 //! `a` the absent rows over rows as built and every term in ns per row: an
 //! absent row skips the matcher and pays the pre-check, every other row pays
-//! the pre-check and still matches.
+//! the pre-check and still matches. For layout dict it is withheld: the line
+//! prints `estimated_saving_share=skipped` and no number, because the
+//! per-row reference terms do not describe a scan that matches once per
+//! dictionary entry (the formula gave 10.6 there, a share above 1). The
+//! each-figure-once check accepts `skipped` for that key on a dict line only.
 //!
 //! Flags (`--flag value`):
 //!
@@ -81,39 +101,56 @@
 //! - `--min-saving F`: an `estimated_saving_share` below it is CLOSE (default
 //!   0.15).
 //! - `--max-spread F`: a `spread_max` above it is a MISS (default 1.25).
+//! - `--max-mix-gap F`: layout plain, `reference_ns_per_row` and
+//!   `reference_mix_ns_per_row` differing by more than this fraction of
+//!   `reference_ns_per_row` is a MISS (default 0.05, finite, within 0 to 1).
 //! - `--sweep`: runs absent shares 0.50, 0.80 and 0.95 times body sizes 40,
 //!   120 and 300, ignoring `--absent-share` and `--body-bytes`, layout plain
 //!   only. Each case keeps the ratio of `--hit-share` to `1 - --absent-share`
 //!   from the flags.
 //!
-//! The three shares must be finite and within 0 to 1, `--min-share` not above
-//! `--max-share`, `--max-spread` finite and at least 1.
+//! A bad flag exits 2 before anything is built, with a message naming the
+//! flag: `--absent-share` or `--hit-share` not finite or outside 0 to 1, the
+//! two summing past 1, `--rows` 0, `--body-bytes` below 8, a `--word` that
+//! does not start and end with an ASCII letter or digit or leaves fewer than 8
+//! filler words, `--min-share`, `--max-share`, `--min-saving` or
+//! `--max-mix-gap` not finite or outside 0 to 1, `--min-share` above
+//! `--max-share`, `--max-spread` not finite or below 1, `--reps` below 3.
 //!
 //! PASS needs all of: counts exact, every figure present once and finite,
 //! `predicate_share` inside `--min-share` to `--max-share`,
-//! `reference_ns_per_row` within half to twice of scan minus decode,
-//! `reference_absent` above `reference_hit`, `precheck` at most half of
+//! `reference_ns_per_row` within half to twice of scan minus decode and within
+//! `--max-mix-gap` of `reference_mix_ns_per_row`, `reference_absent` above `reference_hit`, `precheck` at most half of
 //! `reference_absent`, `spread_max` at most `--max-spread`, and
 //! `estimated_saving_share` at or above `--min-saving`.
 //!
 //! Exit codes, one meaning each: 0 every case PASS; 1 MISS, the run is not a
-//! result (a figure missing, duplicated or not finite, the reference
-//! disagreeing with scan minus decode, `reference_absent` not above
-//! `reference_hit`, the pre-check above half of `reference_absent`,
-//! `predicate_share` above `--max-share`, `spread_max` above `--max-spread`);
-//! 2 not a release build, or a bad flag; 3 CLOSE (`predicate_share` below
-//! `--min-share` or `estimated_saving_share` below `--min-saving`: the issue
-//! closes without the reader change); 4 WRONG-FIXTURE (a count, a per-class
-//! match count, the pre-check bit count or the page shape is not what was
-//! configured); 5 NO-VERDICT (layout dict). With mixed cases the first
-//! present of 4, 1, 3, 5 wins, else 0.
+//! result (a figure missing, duplicated or not finite, `spread_max` above
+//! `--max-spread`; for layout plain also the reference disagreeing with scan
+//! minus decode or with `reference_mix_ns_per_row`, `reference_absent` not
+//! above `reference_hit`, the pre-check above half of `reference_absent`,
+//! `predicate_share` above `--max-share`); 2 not a release build, or a bad
+//! flag; 3 CLOSE (layout plain only: `predicate_share` below `--min-share` or
+//! `estimated_saving_share` below `--min-saving`: the issue closes without the
+//! reader change); 4 WRONG-FIXTURE (a count, a per-class match count, the
+//! pre-check bit count or the page shape is not what was configured);
+//! 5 NO-VERDICT (layout dict, with no WRONG-FIXTURE or MISS). With mixed cases
+//! the first present of 4, 1, 3, 5 wins, else 0.
 //!
-//! Layout dict prints every figure but skips the reference band and the
-//! saving bar, and says so on the line: the reader matches once per distinct
-//! dictionary entry, so a per-row reference cannot agree with the scan.
+//! Layout dict is capped at NO-VERDICT: it never returns CLOSE or PASS. A
+//! dictionary scan matches once per distinct entry, so a per-row reference
+//! cannot agree with the scan and a low `predicate_share` closes nothing.
+//! WRONG-FIXTURE still wins; a missing, duplicated or non-finite figure and a
+//! `spread_max` above `--max-spread` are still MISS. The reference band, the
+//! mix gap, the hit-over-absent and pre-check checks, the share bars and the
+//! saving bar are not judged, and the line says
+//! `reference_band=skipped saving_bar=skipped`.
 //!
 //! Limits. The fixture is ASCII only, so the tokenizer's Unicode path is not
-//! timed. The pre-check here is a stand-in for the reader change, whose own
+//! timed. The pre-check stand-in lowercases ASCII only. A real pre-check must
+//! also check that the page or the cell is ASCII before it may skip a row,
+//! because Unicode lowercasing can produce the word from bytes that do not
+//! hold it. That check is not timed here. The pre-check here is a stand-in for the reader change, whose own
 //! bench replaces this estimate. A figure above the bar proves nothing about
 //! a tenant: the fixture has no attributes, one stream and synthetic words.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
