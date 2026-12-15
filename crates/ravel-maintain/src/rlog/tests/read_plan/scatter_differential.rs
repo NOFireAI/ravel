@@ -2184,15 +2184,18 @@ fn cpu_idle_fields(line: &str) -> [u64; 3] {
 /// F2 built by the route on a unit share of 2 of 8 cores (four units at
 /// once), with 4 spill workers: with no CPU budget, under the budget alone,
 /// and under the budget with
-/// [`CompactorConfig::rlog_unit_cpu_idle_cores`]. The three legs leave the
-/// same objects, byte for byte. The route's line carries the three idle
-/// fields once each: all 0 in the first two legs, and in the third the idle
-/// permits (the 6 cores above the share, or the process pool's threads when
-/// another test started it with fewer), a peak from 1 to that count and the
-/// time steps ran under idle permits, beside a share of 2 whose peak is 2.
-/// The idle setting alone, with no budget, changes nothing.
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`], and with that setting and
+/// no budget. The four legs leave the same objects, byte for byte. The
+/// route's line carries the three idle fields once each: all 0 in the legs
+/// with the setting or the budget off, and in the leg with both on 6 idle
+/// cores (the 8 usable less the share of 2, the most the unit could hold),
+/// a peak from 1 to 6 and the time steps ran under idle permits, beside a
+/// share of 2 whose peak is 2. The legs count on a process of their own,
+/// where the unit is alone: its permits of both tiers peak at 8 at most,
+/// and every idle step started with fewer than 8 held.
 #[tokio::test]
 async fn f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures() {
+    let (process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
     let fixture = f2();
     let route = CompactorConfig {
         rlog_scatter_route: true,
@@ -2261,6 +2264,16 @@ async fn f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures(
         rlog_unit_cpu_idle_cores: true,
         ..budgeted.clone()
     };
+    let before = process.snapshot();
+    assert!(
+        (1..=2).contains(&before.peak_running),
+        "the budgeted leg ran on its share: {before:?}"
+    );
+    assert_eq!(
+        (before.idle_peak_running, before.idle_start_peak),
+        (0, 0),
+        "no leg so far has an idle tier: {before:?}"
+    );
     let name = "scatter-idle-on";
     let idle = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
     let line = built(&idle);
@@ -2268,12 +2281,29 @@ async fn f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures(
     assert_eq!((budget, peak), (2, 2), "{name}: {line}");
     assert!(busy_ns > 0, "{name}: {line}");
     let [idle_cores, idle_peak, idle_busy_ns] = cpu_idle_fields(&line);
-    assert!((1..=6).contains(&idle_cores), "{name}: {line}");
-    assert!((1..=idle_cores).contains(&idle_peak), "{name}: {line}");
+    assert_eq!(idle_cores, 6, "{name}: {line}");
+    assert!((1..=6).contains(&idle_peak), "{name}: {line}");
     assert!(idle_busy_ns > 0, "{name}: {line}");
     same_objects(name, &snapshot(&idle.store).await);
+    let counted = process.snapshot();
+    // The unit is alone on its process. An idle step starts with both
+    // share permits held, so as the third at least, and below 8.
+    assert!(
+        (idle_peak..=6).contains(&(counted.idle_peak_running as u64)),
+        "{name}: {counted:?} beside {line}"
+    );
+    assert!(
+        (3..=8).contains(&counted.idle_start_peak),
+        "{name}: {counted:?}"
+    );
+    assert!(
+        (counted.idle_start_peak..=8).contains(&counted.peak_running),
+        "{name}: {counted:?}"
+    );
+    assert_eq!((counted.running, counted.idle_running), (0, 0), "{name}");
     println!(
-        "{name}: share {budget} peak {peak}, idle {idle_cores} peak {idle_peak}, {} objects",
+        "{name}: share {budget} peak {peak}, idle {idle_cores} peak {idle_peak}, process \
+         {counted:?}, {} objects",
         reference.len()
     );
 }

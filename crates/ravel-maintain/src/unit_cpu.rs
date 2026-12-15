@@ -16,14 +16,24 @@
 //!   [`UnitCpu::busy`].
 //!
 //! With [`crate::config::CompactorConfig::rlog_unit_cpu_idle_cores`] on as
-//! well, the budget has a second tier of idle permits, the usable cores less
-//! the share. A step that asks while a share permit is free takes it and
-//! runs as above. One that finds none free takes an idle permit when one is
-//! free, and otherwise waits for the first permit of either tier. A step
-//! holds one permit, of one tier. Under an idle permit it runs on the
-//! process's [`MaintainCpuPool`], whose threads set themselves to nice
-//! [`MAINTAIN_CPU_NICE`] on Linux, and a part encode or read-back
+//! well, the budget has a second, idle tier, which has no permits of its
+//! own: it is bounded by the process. A [`ProcessCpu`] counts the permits
+//! held under every budget of the process, of either tier, and a step may
+//! start on the idle tier only while that count is below the usable cores.
+//! A step that asks while a share permit of its unit is free takes it and
+//! runs as above. One that finds none free takes an idle permit when the
+//! process's count allows one, and otherwise waits for a share permit of
+//! its unit or for the count to allow an idle permit, whichever comes
+//! first. A step holds one permit, of one tier. Under an idle permit it
+//! runs on the process's [`MaintainCpuPool`], whose threads set themselves
+//! to nice [`MAINTAIN_CPU_NICE`] on Linux, and a part encode or read-back
 //! ([`UnitCpu::run_gated`]) runs there without the read gate.
+//!
+//! The share tier is not bounded by the process: a step takes a free share
+//! permit of its unit whatever the process's count is, as it does with the
+//! idle tier off. So share permits taken after idle permits were handed out
+//! can take the process's count above the usable cores, until those idle
+//! steps return; no idle permit is handed out while it is.
 //!
 //! Counters, on an injected [`MonotonicClock`]: per tier, the most permits
 //! held at once and the time steps ran, from a step's first instruction on
@@ -37,10 +47,10 @@
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 
 use ravel_cpu_gate::{InstantClock, MonotonicClock, ReadSite};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::MaintainError;
 use crate::read_gate::MaintainReadGate;
@@ -48,6 +58,9 @@ use crate::read_gate::MaintainReadGate;
 /// The nice value a [`MaintainCpuPool`] thread sets itself to on Linux, the
 /// lowest priority an unprivileged thread can take.
 pub(crate) const MAINTAIN_CPU_NICE: i32 = 19;
+
+/// The stack a [`MaintainCpuPool`] thread is started with, 2 MiB.
+pub(crate) const MAINTAIN_CPU_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -70,6 +83,10 @@ pub(crate) enum PoolJobError {
 /// tokio's blocking pool's, which also runs the ingest flush encodes. On a
 /// target other than Linux the nice value is left as it is and the pool runs
 /// its jobs at the priority the threads were started with.
+///
+/// The pool bounds nothing: the permits a job runs under do
+/// ([`ProcessCpu`]). Each thread is started with a stack of
+/// [`MAINTAIN_CPU_STACK_BYTES`] and blocks on the pool's queue between jobs.
 pub(crate) struct MaintainCpuPool {
     jobs: mpsc::Sender<PoolJob>,
     threads: usize,
@@ -96,12 +113,14 @@ fn lower_thread_priority() -> std::io::Result<()> {
 }
 
 impl MaintainCpuPool {
-    /// The process's pool, started with `threads` threads (at least 1) by
-    /// the first call and returned as started by every later one, whatever
-    /// its `threads`. `None` when the first call could start no thread at
-    /// low priority.
-    pub(crate) fn process(threads: usize) -> Option<Arc<Self>> {
-        PROCESS_POOL.get_or_init(|| Self::start(threads)).clone()
+    /// The process's pool, started with `usable_cores` threads (at least 1)
+    /// by the first call and returned as started by every later one,
+    /// whatever its `usable_cores`. `None` when the first call could start
+    /// no thread at low priority.
+    pub(crate) fn process(usable_cores: usize) -> Option<Arc<Self>> {
+        PROCESS_POOL
+            .get_or_init(|| Self::start(usable_cores))
+            .clone()
     }
 
     /// A pool of `threads` threads (at least 1). A thread the host refuses
@@ -118,6 +137,7 @@ impl MaintainCpuPool {
             let ready = ready.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("ravel-maint-cpu-{n}"))
+                .stack_size(MAINTAIN_CPU_STACK_BYTES)
                 .spawn(move || Self::work(&queue, ready));
             if let Err(error) = spawned {
                 tracing::warn!(%error, thread = n, "could not start a maintenance CPU pool thread");
@@ -129,7 +149,8 @@ impl MaintainCpuPool {
         if live == 0 {
             tracing::warn!(
                 asked,
-                "no maintenance CPU pool thread started at low priority; compaction units run                  on their core share alone"
+                "no maintenance CPU pool thread started at low priority; compaction units run \
+                 on their core share alone"
             );
             return None;
         }
@@ -164,6 +185,7 @@ impl MaintainCpuPool {
     }
 
     /// The threads that take jobs.
+    #[cfg(test)]
     pub(crate) fn threads(&self) -> usize {
         self.threads
     }
@@ -305,18 +327,206 @@ impl Counters {
     }
 }
 
-/// A budget's idle tier: its permits and the pool their steps run on.
+#[derive(Default)]
+struct ProcessState {
+    /// Each budget's share permits and their semaphore, until the budget
+    /// and the last permit taken from it are gone.
+    shares: Vec<(usize, Weak<Semaphore>)>,
+    /// Idle permits held, over every budget.
+    idle_running: usize,
+    #[cfg(test)]
+    peak_running: usize,
+    #[cfg(test)]
+    idle_peak_running: usize,
+    #[cfg(test)]
+    idle_start_peak: usize,
+}
+
+impl ProcessState {
+    /// Share permits held, over every budget. A permit given back while a
+    /// caller of its budget waits is handed to that caller by the semaphore
+    /// and stays counted, so the count does not dip between the two steps.
+    fn share_running(&mut self) -> usize {
+        let mut held = 0usize;
+        self.shares
+            .retain(|(cores, semaphore)| match semaphore.upgrade() {
+                Some(semaphore) => {
+                    held += cores.saturating_sub(semaphore.available_permits());
+                    true
+                }
+                None => false,
+            });
+        held
+    }
+}
+
+/// The permits held under every unit's budget in one process, which is what
+/// bounds the idle tier (issue #3853): [`Self::idle_slot`] hands out an idle
+/// permit only while the share permits held and the idle permits held, over
+/// every budget built on this, are fewer than the asking unit's usable
+/// cores. It does not bound the share tier.
+#[derive(Default)]
+pub(crate) struct ProcessCpu {
+    state: Mutex<ProcessState>,
+    /// Wakes the callers waiting in [`Self::idle_slot`] when a permit of
+    /// either tier is given back.
+    freed: Notify,
+}
+
+static PROCESS_CPU: OnceLock<Arc<ProcessCpu>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// What [`ProcessCpu::process`] returns on this thread in place of the
+    /// process's own, so a test's count holds only its own units.
+    static PROCESS_CPU_OVERRIDE: std::cell::RefCell<Option<Arc<ProcessCpu>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a [`ProcessCpu`] holds and has held.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessCpuSnapshot {
+    /// Permits of either tier held right now.
+    pub(crate) running: usize,
+    /// Idle permits held right now.
+    pub(crate) idle_running: usize,
+    /// The most permits of either tier held at once, read as each permit
+    /// was handed out.
+    pub(crate) peak_running: usize,
+    /// The most idle permits held at once.
+    pub(crate) idle_peak_running: usize,
+    /// The most permits of either tier held as an idle permit was handed
+    /// out, that permit included.
+    pub(crate) idle_start_peak: usize,
+}
+
+/// Puts the thread's [`ProcessCpu::process`] back when dropped.
+#[cfg(test)]
+pub(crate) struct ProcessCpuScope(());
+
+#[cfg(test)]
+impl Drop for ProcessCpuScope {
+    fn drop(&mut self) {
+        PROCESS_CPU_OVERRIDE.with(|o| o.borrow_mut().take());
+    }
+}
+
+impl ProcessCpu {
+    /// The one every unit of this process counts on.
+    pub(crate) fn process() -> Arc<Self> {
+        #[cfg(test)]
+        if let Some(own) = PROCESS_CPU_OVERRIDE.with(|o| o.borrow().clone()) {
+            return own;
+        }
+        Arc::clone(PROCESS_CPU.get_or_init(Arc::default))
+    }
+
+    /// A fresh one that [`Self::process`] returns on this thread until the
+    /// guard drops.
+    #[cfg(test)]
+    pub(crate) fn scoped() -> (Arc<Self>, ProcessCpuScope) {
+        let own = Arc::new(ProcessCpu::default());
+        PROCESS_CPU_OVERRIDE.with(|o| *o.borrow_mut() = Some(Arc::clone(&own)));
+        (own, ProcessCpuScope(()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ProcessState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count the `cores` share permits of `semaphore` from here on.
+    fn register(&self, cores: usize, semaphore: &Arc<Semaphore>) {
+        let mut state = self.lock();
+        state.shares.retain(|(_, known)| known.strong_count() > 0);
+        state.shares.push((cores, Arc::downgrade(semaphore)));
+    }
+
+    /// An idle permit, when fewer than `usable_cores` permits of either
+    /// tier are held.
+    fn try_idle_slot(self: &Arc<Self>, usable_cores: usize) -> Option<IdleSlot> {
+        let mut state = self.lock();
+        let running = state.share_running() + state.idle_running;
+        if running >= usable_cores {
+            return None;
+        }
+        state.idle_running += 1;
+        #[cfg(test)]
+        {
+            state.idle_peak_running = state.idle_peak_running.max(state.idle_running);
+            state.idle_start_peak = state.idle_start_peak.max(running + 1);
+            state.peak_running = state.peak_running.max(running + 1);
+        }
+        Some(IdleSlot {
+            process: Arc::clone(self),
+        })
+    }
+
+    /// Wait for an idle permit: until fewer than `usable_cores` permits of
+    /// either tier are held. A waiter dropped before it holds one takes
+    /// none.
+    async fn idle_slot(self: &Arc<Self>, usable_cores: usize) -> IdleSlot {
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            // Listening before the count is read, so a permit given back
+            // after the read wakes this caller.
+            freed.as_mut().enable();
+            if let Some(slot) = self.try_idle_slot(usable_cores) {
+                return slot;
+            }
+            freed.await;
+        }
+    }
+
+    /// Record the permits held now in the peak, for a share permit just
+    /// handed out.
+    #[cfg(test)]
+    fn observe(&self) {
+        let mut state = self.lock();
+        let running = state.share_running() + state.idle_running;
+        state.peak_running = state.peak_running.max(running);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> ProcessCpuSnapshot {
+        let mut state = self.lock();
+        ProcessCpuSnapshot {
+            running: state.share_running() + state.idle_running,
+            idle_running: state.idle_running,
+            peak_running: state.peak_running,
+            idle_peak_running: state.idle_peak_running,
+            idle_start_peak: state.idle_start_peak,
+        }
+    }
+}
+
+/// One idle permit of a [`ProcessCpu`], counted there until it is dropped.
+struct IdleSlot {
+    process: Arc<ProcessCpu>,
+}
+
+impl Drop for IdleSlot {
+    fn drop(&mut self) {
+        let mut state = self.process.lock();
+        state.idle_running = state.idle_running.saturating_sub(1);
+    }
+}
+
+/// A budget's idle tier: the bound its steps start under and the pool they
+/// run on.
 struct IdleTier {
-    cores: usize,
-    semaphore: Arc<Semaphore>,
+    usable_cores: usize,
     pool: Arc<MaintainCpuPool>,
 }
 
-/// One unit's CPU budget: `cores` share permits, an idle tier or none, and
-/// the counters of what took them.
+/// One unit's CPU budget: `cores` share permits, an idle tier or none, the
+/// process's count it is part of, and the counters of what took its
+/// permits.
 pub(crate) struct UnitCpuBudget {
     cores: usize,
     semaphore: Arc<Semaphore>,
+    process: Arc<ProcessCpu>,
     idle: Option<IdleTier>,
     clock: Arc<dyn MonotonicClock>,
     counters: Arc<Counters>,
@@ -326,7 +536,7 @@ impl std::fmt::Debug for UnitCpuBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnitCpuBudget")
             .field("cores", &self.cores)
-            .field("idle_cores", &self.idle.as_ref().map_or(0, |i| i.cores))
+            .field("idle_cores", &self.idle_cores())
             .field("counters", &self.counters)
             .finish_non_exhaustive()
     }
@@ -350,72 +560,108 @@ pub(crate) struct UnitCpuSnapshot {
 /// A budget's idle tier at one instant, all zero with no idle tier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UnitCpuIdleSnapshot {
-    /// The idle permits the budget was built with.
+    /// The most idle permits the budget's steps could hold at once: the
+    /// usable cores less the share. Every budget of the process draws on
+    /// the same bound ([`ProcessCpu`]), so it is not reserved for this one.
     pub(crate) cores: usize,
-    /// The most idle permits held at once.
+    /// The most idle permits this budget's steps held at once.
     pub(crate) peak_running: u64,
     /// Nanoseconds steps ran under an idle permit, summed over the steps.
     pub(crate) busy_ns: u64,
 }
 
+/// What a caller of [`UnitCpuBudget::permit`] was handed.
+enum Held {
+    Share(Result<OwnedSemaphorePermit, tokio::sync::AcquireError>),
+    Idle(IdleSlot, Arc<MaintainCpuPool>),
+}
+
 impl UnitCpuBudget {
     /// A budget of `cores` share permits (at least 1, at most tokio's
-    /// semaphore maximum) and no idle tier, measuring with `clock`.
-    pub(crate) fn new(cores: usize, clock: Arc<dyn MonotonicClock>) -> Self {
+    /// semaphore maximum) and no idle tier, counted on `process` and
+    /// measuring with `clock`.
+    pub(crate) fn new(
+        cores: usize,
+        process: Arc<ProcessCpu>,
+        clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
         let cores = cores.clamp(1, Semaphore::MAX_PERMITS);
+        let semaphore = Arc::new(Semaphore::new(cores));
+        process.register(cores, &semaphore);
         UnitCpuBudget {
             cores,
-            semaphore: Arc::new(Semaphore::new(cores)),
+            semaphore,
+            process,
             idle: None,
             clock,
             counters: Arc::new(Counters::default()),
         }
     }
 
-    /// [`Self::new`], with an idle tier of `idle_cores` permits (at least 1,
-    /// at most `pool`'s threads) whose steps run on `pool`.
+    /// [`Self::new`], with an idle tier whose steps run on `pool` and start
+    /// only while `process` counts fewer than `usable_cores` permits held.
+    /// No idle tier when `usable_cores` is not above the share.
     pub(crate) fn with_idle(
         cores: usize,
-        idle_cores: usize,
+        usable_cores: usize,
+        process: Arc<ProcessCpu>,
         pool: Arc<MaintainCpuPool>,
         clock: Arc<dyn MonotonicClock>,
     ) -> Self {
-        let idle_cores = idle_cores.clamp(1, pool.threads().clamp(1, Semaphore::MAX_PERMITS));
+        let budget = UnitCpuBudget::new(cores, process, clock);
+        if usable_cores <= budget.cores {
+            return budget;
+        }
         UnitCpuBudget {
-            idle: Some(IdleTier {
-                cores: idle_cores,
-                semaphore: Arc::new(Semaphore::new(idle_cores)),
-                pool,
-            }),
-            ..UnitCpuBudget::new(cores, clock)
+            idle: Some(IdleTier { usable_cores, pool }),
+            ..budget
         }
     }
 
+    /// The most idle permits this budget's steps could hold at once, 0 with
+    /// no idle tier.
+    fn idle_cores(&self) -> usize {
+        self.idle
+            .as_ref()
+            .map_or(0, |i| i.usable_cores.saturating_sub(self.cores))
+    }
+
     /// Wait for a permit: a share permit when one is free, else an idle
-    /// permit when the budget has an idle tier and one is free, else the
-    /// first of either tier to come free. A waiter dropped before it holds
-    /// one takes none.
+    /// permit when the budget has an idle tier and the process's count
+    /// allows one, else whichever of the two comes first. A waiter dropped
+    /// before it holds one takes none.
     pub(crate) async fn permit(&self) -> Result<UnitCpuPermit, UnitCpuError> {
         let wait_started = self.clock.now_nanos();
         let share = Arc::clone(&self.semaphore).acquire_owned();
-        let (permit, pool) = match &self.idle {
-            None => (share.await, None),
-            // Polled in this order, so a free share permit is taken before a
-            // free idle one. The branch not taken is dropped, which gives
-            // back a permit it was handed: a step holds one permit.
+        let held = match &self.idle {
+            None => Held::Share(share.await),
+            // Polled in this order, so a free share permit is taken before
+            // an idle one. The branch not taken is dropped, which gives
+            // back a share permit it was handed: a step holds one permit.
             Some(idle) => tokio::select! {
                 biased;
-                permit = share => (permit, None),
-                permit = Arc::clone(&idle.semaphore).acquire_owned() => {
-                    (permit, Some(Arc::clone(&idle.pool)))
+                permit = share => Held::Share(permit),
+                slot = self.process.idle_slot(idle.usable_cores) => {
+                    Held::Idle(slot, Arc::clone(&idle.pool))
                 }
             },
         };
-        let permit = permit.map_err(|_| UnitCpuError::Closed)?;
+        let (share, idle, pool) = match held {
+            Held::Share(permit) => {
+                let permit = permit.map_err(|_| UnitCpuError::Closed)?;
+                (Some(permit), None, None)
+            }
+            Held::Idle(slot, pool) => (None, Some(slot), Some(pool)),
+        };
         let waited = self.clock.now_nanos().saturating_sub(wait_started);
         self.counters.wait_ns.fetch_add(waited, Ordering::Relaxed);
         #[cfg(test)]
-        self.counters.granted.fetch_add(1, Ordering::Relaxed);
+        {
+            self.counters.granted.fetch_add(1, Ordering::Relaxed);
+            if share.is_some() {
+                self.process.observe();
+            }
+        }
         let tier = if pool.is_some() {
             Tier::Idle
         } else {
@@ -426,8 +672,10 @@ impl UnitCpuBudget {
         Ok(UnitCpuPermit {
             counters: Arc::clone(&self.counters),
             clock: Arc::clone(&self.clock),
+            process: Arc::clone(&self.process),
             pool,
-            _permit: permit,
+            share,
+            idle,
         })
     }
 
@@ -441,7 +689,7 @@ impl UnitCpuBudget {
     /// The idle tier's figures, read once; all zero with no idle tier.
     pub(crate) fn idle_snapshot(&self) -> UnitCpuIdleSnapshot {
         UnitCpuIdleSnapshot {
-            cores: self.idle.as_ref().map_or(0, |i| i.cores),
+            cores: self.idle_cores(),
             peak_running: self.counters.idle_peak_running.load(Ordering::Acquire),
             busy_ns: self.counters.idle_busy_ns.load(Ordering::Relaxed),
         }
@@ -469,12 +717,15 @@ impl UnitCpuBudget {
         self.counters.running.load(Ordering::Acquire)
     }
 
-    /// Idle permits no step holds right now.
+    /// The permits of either tier the process could still hand out before
+    /// it refuses this budget an idle permit: the usable cores less the
+    /// permits held under every budget of the process. 0 with no idle tier.
     #[cfg(test)]
-    pub(crate) fn free_idle_permits(&self) -> usize {
-        self.idle
-            .as_ref()
-            .map_or(0, |i| i.semaphore.available_permits())
+    pub(crate) fn idle_room(&self) -> usize {
+        self.idle.as_ref().map_or(0, |i| {
+            i.usable_cores
+                .saturating_sub(self.process.snapshot().running)
+        })
     }
 
     /// Idle permits held right now.
@@ -501,9 +752,12 @@ impl UnitCpuBudget {
 pub(crate) struct UnitCpuPermit {
     counters: Arc<Counters>,
     clock: Arc<dyn MonotonicClock>,
+    process: Arc<ProcessCpu>,
     /// The pool an idle permit's step runs on; `None` for a share permit.
     pool: Option<Arc<MaintainCpuPool>>,
-    _permit: OwnedSemaphorePermit,
+    /// The permit itself, of one tier, until the drop gives it back.
+    share: Option<OwnedSemaphorePermit>,
+    idle: Option<IdleSlot>,
 }
 
 impl UnitCpuPermit {
@@ -569,11 +823,14 @@ impl UnitCpuPermit {
 
 impl Drop for UnitCpuPermit {
     fn drop(&mut self) {
-        // The semaphore permit is a field, so it is given back after this
-        // body: the tier's running count falls before the next waiter can
-        // raise it.
+        // The tier's running count falls before the permit is given back,
+        // so before the next waiter can raise it.
         let (running, _) = self.counters.running(self.tier());
         running.fetch_sub(1, Ordering::AcqRel);
+        // Given back before the wake, so a caller woken here finds it.
+        drop(self.share.take());
+        drop(self.idle.take());
+        self.process.freed.notify_waiters();
     }
 }
 
@@ -620,27 +877,32 @@ impl UnitCpu {
         UnitCpu::default()
     }
 
-    /// A budget of `cores` permits on the process's monotonic clock.
+    /// A budget of `cores` permits, counted on the process's [`ProcessCpu`],
+    /// on the process's monotonic clock.
     pub(crate) fn for_unit(cores: usize) -> Self {
-        UnitCpu::budgeted(UnitCpuBudget::new(cores, Arc::new(InstantClock::new())))
+        UnitCpu::budgeted(UnitCpuBudget::new(
+            cores,
+            ProcessCpu::process(),
+            Arc::new(InstantClock::new()),
+        ))
     }
 
-    /// [`Self::for_unit`], with an idle tier of `usable_cores` less `cores`
-    /// permits on the process's [`MaintainCpuPool`], which the first unit to
-    /// get here starts with that many threads. A later unit's idle permits
-    /// are at most the threads the pool has. No idle tier when `cores` is
-    /// every usable core, or when the pool could not start.
+    /// [`Self::for_unit`], with an idle tier bounded by the process's
+    /// [`ProcessCpu`] at `usable_cores`, whose steps run on the process's
+    /// [`MaintainCpuPool`]. The first unit to get here starts that pool
+    /// with `usable_cores` threads. No idle tier when `cores` is every
+    /// usable core, or when the pool could not start.
     pub(crate) fn for_unit_with_idle(cores: usize, usable_cores: usize) -> Self {
         let clock = Arc::new(InstantClock::new());
-        let idle_cores = usable_cores.saturating_sub(cores.max(1));
-        let pool = if idle_cores == 0 {
-            None
+        let process = ProcessCpu::process();
+        let pool = if usable_cores > cores.max(1) {
+            MaintainCpuPool::process(usable_cores)
         } else {
-            MaintainCpuPool::process(idle_cores)
+            None
         };
         UnitCpu::budgeted(match pool {
-            Some(pool) => UnitCpuBudget::with_idle(cores, idle_cores, pool, clock),
-            None => UnitCpuBudget::new(cores, clock),
+            Some(pool) => UnitCpuBudget::with_idle(cores, usable_cores, process, pool, clock),
+            None => UnitCpuBudget::new(cores, process, clock),
         })
     }
 
@@ -1051,7 +1313,11 @@ mod tests {
 
     fn budget(cores: usize) -> (Arc<UnitCpuBudget>, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::default());
-        let budget = UnitCpuBudget::new(cores, Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+        let budget = UnitCpuBudget::new(
+            cores,
+            Arc::new(ProcessCpu::default()),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        );
         (Arc::new(budget), clock)
     }
 
@@ -1268,7 +1534,8 @@ mod tests {
         assert!(text.contains("logged from a unit cpu step"), "{text}");
     }
 
-    /// A budget of `cores` share permits and `idle` idle permits on its own
+    /// A budget of `cores` share permits, alone on a process of `cores +
+    /// idle` usable cores, so with at most `idle` idle permits, on its own
     /// pool of `idle` threads.
     fn tiered(cores: usize, idle: usize) -> (Arc<UnitCpuBudget>, Arc<ManualClock>) {
         let clock = Arc::new(ManualClock::default());
@@ -1276,7 +1543,8 @@ mod tests {
         assert_eq!(pool.threads(), idle);
         let budget = UnitCpuBudget::with_idle(
             cores,
-            idle,
+            cores + idle,
+            Arc::new(ProcessCpu::default()),
             pool,
             Arc::clone(&clock) as Arc<dyn MonotonicClock>,
         );
@@ -1284,13 +1552,17 @@ mod tests {
     }
 
     /// What a budget holds right now: share permits running and free, then
-    /// idle permits running and free.
+    /// idle permits running, then the permits of either tier its process
+    /// could still hand out below the usable cores
+    /// ([`UnitCpuBudget::idle_room`]). The idle tier has no permits of its
+    /// own to count free: with one budget on the process, the room is the
+    /// free share permits plus the idle permits it could still take.
     fn held(budget: &UnitCpuBudget) -> (u64, usize, u64, usize) {
         (
             budget.running(),
             budget.free_permits(),
             budget.idle_running(),
-            budget.free_idle_permits(),
+            budget.idle_room(),
         )
     }
 
@@ -1350,23 +1622,28 @@ mod tests {
         assert!(idle_step.1.starts_with("ravel-maint-cpu-"), "{idle_step:?}");
         assert_eq!(worker, started_at, "a tokio worker's nice value");
         assert_eq!(nice(), started_at, "the test thread's nice value");
-        assert_eq!(held(&budget), (0, 1, 0, 2));
+        assert_eq!(held(&budget), (0, 1, 0, 3));
     }
 
-    /// A share permit is taken while one is free, an idle permit only when
-    /// none is, and with both tiers held a waiter gets the first permit
-    /// given back, of either tier. No step holds two: every permit not
-    /// handed out is free, at each point.
+    /// One budget of 2 on a process of 5 usable cores. A share permit is
+    /// taken while one is free, an idle permit only when none is, and with
+    /// 5 permits held a waiter gets the first permit given back, of either
+    /// tier. No step holds two: the permits held and the room left add up
+    /// to 5 at each point. A share permit given back to a waiter stays
+    /// counted until the waiter holds it.
     #[tokio::test]
     async fn a_step_takes_an_idle_permit_only_when_no_share_permit_is_free() {
         let (budget, _clock) = tiered(2, 3);
-        assert_eq!(held(&budget), (0, 2, 0, 3));
+        assert_eq!(held(&budget), (0, 2, 0, 5));
         let mut share = Vec::new();
         for taken in 1..=2u64 {
             let permit = budget.permit().await.expect("permit");
             assert!(!permit.is_idle(), "permit {taken} is the share's");
             share.push(permit);
-            assert_eq!(held(&budget), (taken, 2 - taken as usize, 0, 3));
+            assert_eq!(
+                held(&budget),
+                (taken, 2 - taken as usize, 0, 5 - taken as usize)
+            );
         }
         let mut idle = Vec::new();
         for taken in 1..=3u64 {
@@ -1395,6 +1672,9 @@ mod tests {
             tokio::pin!(waiter);
             assert!(futures::poll!(waiter.as_mut()).is_pending());
             drop(share.pop());
+            // Handed to the waiter, which has not run yet: no share permit
+            // is free and the process has no room for another idle step.
+            assert_eq!(held(&budget), (1, 0, 3, 0));
             let got = waiter.await.expect("permit");
             assert!(!got.is_idle());
             assert_eq!(held(&budget), (2, 0, 3, 0));
@@ -1403,7 +1683,7 @@ mod tests {
         // A free share permit is taken before a free idle one.
         drop(idle.pop());
         drop(share.pop());
-        assert_eq!(held(&budget), (1, 1, 2, 1));
+        assert_eq!(held(&budget), (1, 1, 2, 2));
         let next = budget.permit().await.expect("permit");
         assert!(!next.is_idle());
         assert_eq!(held(&budget), (2, 0, 2, 1));
@@ -1411,7 +1691,7 @@ mod tests {
 
         drop(share);
         drop(idle);
-        assert_eq!(held(&budget), (0, 2, 0, 3));
+        assert_eq!(held(&budget), (0, 2, 0, 5));
         assert_eq!(budget.granted(), 8);
         assert_eq!(
             (
@@ -1485,7 +1765,7 @@ mod tests {
             }
         );
         assert_eq!(budget.idle_snapshot().busy_ns, 45);
-        assert_eq!(held(&budget), (0, 1, 0, 1));
+        assert_eq!(held(&budget), (0, 1, 0, 2));
     }
 
     /// A step that panics under an idle permit resumes its panic in the
@@ -1527,7 +1807,7 @@ mod tests {
         let name = permit.run(thread_name).await.expect("the next step");
         assert_eq!(name, "ravel-maint-cpu-0");
         drop(share);
-        assert_eq!(held(&budget), (0, 1, 0, 1));
+        assert_eq!(held(&budget), (0, 1, 0, 2));
         assert_eq!(budget.idle_snapshot().peak_running, 1);
     }
 
@@ -1571,10 +1851,13 @@ mod tests {
     }
 
     /// A unit whose share is every usable core has no idle tier, and one
-    /// with cores above its share has that many idle permits, or the
-    /// process pool's threads when those are fewer.
+    /// with cores above its share reports that many as the most idle
+    /// permits it could hold. The process's pool has the usable cores'
+    /// threads whatever the share of the unit that started it: here the
+    /// first unit to ask has a share of 7 of 8 cores. Every unit this
+    /// crate's tests build on the process's pool asks with 8 usable cores.
     #[test]
-    fn a_units_idle_permits_are_the_usable_cores_above_its_share() {
+    fn a_units_idle_cores_are_the_usable_cores_above_its_share() {
         for (share, usable) in [(3, 3), (8, 3), (0, 1)] {
             let cpu = UnitCpu::for_unit_with_idle(share, usable);
             assert_eq!(
@@ -1587,11 +1870,329 @@ mod tests {
         assert_eq!(UnitCpu::off().idle_snapshot().cores, 0);
         assert_eq!(UnitCpu::for_unit(3).idle_snapshot().cores, 0);
 
+        let widened = UnitCpu::for_unit_with_idle(7, 8);
+        assert_eq!(widened.idle_snapshot().cores, 1);
+        let pool = MaintainCpuPool::process(8).expect("the process pool");
+        assert_eq!(pool.threads(), 8);
         let cpu = UnitCpu::for_unit_with_idle(3, 8);
-        let pool = MaintainCpuPool::process(5).expect("the process pool");
-        assert!((1..=5).contains(&cpu.idle_snapshot().cores), "{cpu:?}");
-        assert_eq!(cpu.idle_snapshot().cores, pool.threads().min(5));
+        assert_eq!(cpu.idle_snapshot().cores, 5);
         assert_eq!(cpu.snapshot().cores, 3);
+    }
+
+    /// A budget of 2 share permits on `process` at `usable` cores, its idle
+    /// steps on `pool`.
+    fn unit_on(
+        process: &Arc<ProcessCpu>,
+        usable: usize,
+        pool: &Arc<MaintainCpuPool>,
+    ) -> Arc<UnitCpuBudget> {
+        Arc::new(UnitCpuBudget::with_idle(
+            2,
+            usable,
+            Arc::clone(process),
+            Arc::clone(pool),
+            Arc::new(InstantClock::new()),
+        ))
+    }
+
+    /// A step held inside its body: what releases it and the task that
+    /// runs it.
+    type HeldStep = (mpsc::Sender<()>, tokio::task::JoinHandle<()>);
+
+    /// Run a step under `permit` that says it is inside, on `entered`, and
+    /// then waits there for the returned sender. `cpu`'s probe counts it.
+    fn hold_step(
+        cpu: &UnitCpu,
+        permit: UnitCpuPermit,
+        entered: &tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> HeldStep {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered = entered.clone();
+        let step = cpu.probed(false, move || {
+            entered.send(()).expect("entered");
+            release_rx.recv().expect("release");
+        });
+        let task = tokio::spawn(async move { permit.run(step).await.expect("step") });
+        (release_tx, task)
+    }
+
+    /// Two units of 2 share permits each on one process of 6 usable cores,
+    /// every step held inside its body. Each unit's two share steps and one
+    /// idle step of each run at once: 6 steps inside, 2 share permits held
+    /// per unit and 2 idle permits in all. A fourth step of each unit is
+    /// refused while they do, so no seventh enters. When a unit's share
+    /// step returns, its permit goes to that unit's waiter and 6 run again.
+    /// Over the whole run the process's count peaks at exactly 6, as does a
+    /// count taken inside the steps.
+    #[tokio::test]
+    async fn two_units_of_two_on_six_cores_run_six_steps_at_once_and_never_seven() {
+        let process = Arc::new(ProcessCpu::default());
+        let pool = MaintainCpuPool::start(4).expect("pool");
+        let probe = Arc::new(probe::StepProbe::counting());
+        let units: Vec<UnitCpu> = (0..2)
+            .map(|_| {
+                let budget = UnitCpuBudget::with_idle(
+                    2,
+                    6,
+                    Arc::clone(&process),
+                    Arc::clone(&pool),
+                    Arc::new(InstantClock::new()),
+                );
+                UnitCpu::budgeted(budget).with_probe(Arc::clone(&probe))
+            })
+            .collect();
+        let budgets: Vec<&Arc<UnitCpuBudget>> = units
+            .iter()
+            .map(|cpu| cpu.budget().expect("budget"))
+            .collect();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        // Each unit's first two steps take its share, and its third an idle
+        // permit: the fifth and the sixth of the process.
+        let mut steps: Vec<HeldStep> = Vec::new();
+        for round in 0..3 {
+            for (unit, cpu) in units.iter().enumerate() {
+                let permit = cpu.permit().await.expect("permit").expect("budget");
+                assert_eq!(permit.is_idle(), round == 2, "unit {unit}, step {round}");
+                steps.push(hold_step(cpu, permit, &entered_tx));
+            }
+        }
+        for _ in 0..6 {
+            entered_rx.recv().await.expect("a step entered");
+        }
+        let at_six = ProcessCpuSnapshot {
+            running: 6,
+            idle_running: 2,
+            peak_running: 6,
+            idle_peak_running: 2,
+            idle_start_peak: 6,
+        };
+        assert_eq!(process.snapshot(), at_six);
+        for budget in &budgets {
+            assert_eq!(held(budget), (2, 0, 1, 0));
+        }
+
+        // A fourth step of each unit is refused: 6 are running.
+        // A permit handed out here is kept until the check, so a failure
+        // reports every permit held at once.
+        let mut fourth: Vec<_> = units.iter().map(|cpu| Box::pin(cpu.permit())).collect();
+        let mut asked = Vec::new();
+        for waiter in &mut fourth {
+            asked.push(futures::poll!(waiter.as_mut()));
+        }
+        assert_eq!(
+            asked.iter().map(|p| p.is_ready()).collect::<Vec<_>>(),
+            [false, false],
+            "a step got a permit with 6 running: {:?}, units {:?}",
+            process.snapshot(),
+            budgets.iter().map(|b| held(b)).collect::<Vec<_>>()
+        );
+        drop(asked);
+        assert!(entered_rx.try_recv().is_err(), "a seventh step entered");
+        assert_eq!(probe.report().peak, 6);
+
+        // Each unit's first share step returns, and its permit goes to the
+        // unit's own waiter: 6 run again, 2 of them on the idle tier.
+        for (unit, (cpu, waiter)) in units.iter().zip(fourth).enumerate() {
+            let (release, task) = steps.remove(0);
+            release.send(()).expect("release a share step");
+            task.await.expect("join");
+            let permit = waiter.await.expect("permit").expect("budget");
+            assert!(!permit.is_idle(), "unit {unit}'s waiter takes its share");
+            steps.push(hold_step(cpu, permit, &entered_tx));
+            entered_rx.recv().await.expect("the waiter's step entered");
+            assert_eq!(process.snapshot(), at_six, "unit {unit}");
+        }
+
+        for (release, task) in steps {
+            release.send(()).expect("release");
+            task.await.expect("join");
+        }
+        assert_eq!(
+            process.snapshot(),
+            ProcessCpuSnapshot {
+                running: 0,
+                idle_running: 0,
+                ..at_six
+            }
+        );
+        let seen = probe.report();
+        assert_eq!((seen.peak, seen.entered), (6, 8), "{seen:?}");
+        for budget in &budgets {
+            assert_eq!(held(budget), (0, 2, 0, 6));
+            assert_eq!(
+                (
+                    budget.snapshot().peak_running,
+                    budget.idle_snapshot().peak_running,
+                    budget.idle_snapshot().cores,
+                    budget.granted()
+                ),
+                (2, 1, 4, 4)
+            );
+        }
+    }
+
+    /// Four units of 2 share permits each on one process of 8 usable cores,
+    /// the default unit concurrency on 8 cores. With every share permit
+    /// held, 8 run and every unit's third step is refused, though each unit
+    /// reports 6 idle cores. A share permit given back goes to its own
+    /// unit's waiter. Once a unit gives one back with no waiter of its own,
+    /// 7 run, and the first unit to ask starts one idle step, the eighth;
+    /// the next is refused again. No idle step started with 8 running, and
+    /// the process's count never passed 8.
+    #[tokio::test]
+    async fn four_units_of_two_on_eight_cores_start_an_idle_step_only_below_eight() {
+        let process = Arc::new(ProcessCpu::default());
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let units: Vec<_> = (0..4).map(|_| unit_on(&process, 8, &pool)).collect();
+        let mut share = Vec::new();
+        for unit in &units {
+            assert_eq!(unit.idle_snapshot().cores, 6);
+            for _ in 0..2 {
+                let permit = unit.permit().await.expect("permit");
+                assert!(!permit.is_idle());
+                share.push(permit);
+            }
+        }
+        let all_share = ProcessCpuSnapshot {
+            running: 8,
+            idle_running: 0,
+            peak_running: 8,
+            idle_peak_running: 0,
+            idle_start_peak: 0,
+        };
+        assert_eq!(process.snapshot(), all_share);
+
+        // A permit handed out here is kept until the check, so a failure
+        // reports every permit held at once.
+        let mut third: Vec<_> = units.iter().map(|unit| Box::pin(unit.permit())).collect();
+        let mut asked = Vec::new();
+        for waiter in &mut third {
+            asked.push(futures::poll!(waiter.as_mut()));
+        }
+        assert_eq!(
+            asked.iter().map(|p| p.is_ready()).collect::<Vec<_>>(),
+            [false; 4],
+            "a step got a permit with 8 running: {:?}, units {:?}",
+            process.snapshot(),
+            units.iter().map(|u| held(u)).collect::<Vec<_>>()
+        );
+        drop(asked);
+
+        // Unit 0 gives a share permit back, and its own waiter takes it.
+        drop(share.remove(0));
+        let own = third.remove(0).await.expect("permit");
+        assert!(!own.is_idle());
+        for waiter in &mut third {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        assert_eq!(process.snapshot(), all_share);
+
+        // Unit 0 gives back its other one, which nobody of unit 0 waits
+        // for: 7 run, and unit 1's waiter starts the eighth on the idle
+        // tier. Units 2 and 3 are refused.
+        drop(share.remove(0));
+        assert_eq!(process.snapshot().running, 7);
+        let idle = third.remove(0).await.expect("permit");
+        assert!(idle.is_idle());
+        for waiter in &mut third {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        let one_idle = ProcessCpuSnapshot {
+            idle_running: 1,
+            idle_peak_running: 1,
+            idle_start_peak: 8,
+            ..all_share
+        };
+        assert_eq!(process.snapshot(), one_idle);
+        assert_eq!(held(&units[1]), (2, 0, 1, 0));
+
+        // The idle step returns, and unit 2's waiter starts the next.
+        drop(idle);
+        let next = third.remove(0).await.expect("permit");
+        assert!(next.is_idle());
+        assert!(futures::poll!(third[0].as_mut()).is_pending());
+        assert_eq!(process.snapshot(), one_idle);
+
+        drop(third);
+        drop((own, next, share));
+        assert_eq!(
+            process.snapshot(),
+            ProcessCpuSnapshot {
+                running: 0,
+                idle_running: 0,
+                ..one_idle
+            }
+        );
+    }
+
+    /// The process bounds the idle tier and not the share tier. Unit a,
+    /// alone on 6 usable cores, holds its 2 share permits and 4 idle ones.
+    /// Unit b then takes its 2 share permits as it would with no idle tier,
+    /// which makes 8, and its third step is refused. No idle permit is
+    /// handed out at 7 or at 6: the next one is when 5 are held, and makes
+    /// 6. So the count passed the usable cores by b's share alone, and no
+    /// idle step started above them.
+    #[tokio::test]
+    async fn a_share_step_is_not_refused_by_idle_steps_that_started_before_it() {
+        let process = Arc::new(ProcessCpu::default());
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let (a, b) = (unit_on(&process, 6, &pool), unit_on(&process, 6, &pool));
+        let mut a_idle = Vec::new();
+        let mut shares = Vec::new();
+        for taken in 1..=6 {
+            let permit = a.permit().await.expect("permit");
+            assert_eq!(permit.is_idle(), taken > 2, "a's permit {taken}");
+            if permit.is_idle() {
+                a_idle.push(permit);
+            } else {
+                shares.push(permit);
+            }
+        }
+        assert_eq!(held(&a), (2, 0, 4, 0));
+        let a_waiter = a.permit();
+        tokio::pin!(a_waiter);
+        assert!(futures::poll!(a_waiter.as_mut()).is_pending());
+
+        for taken in 1..=2 {
+            let permit = b.permit().await.expect("permit");
+            assert!(!permit.is_idle(), "b's permit {taken} is its share's");
+            shares.push(permit);
+        }
+        let above = ProcessCpuSnapshot {
+            running: 8,
+            idle_running: 4,
+            peak_running: 8,
+            idle_peak_running: 4,
+            idle_start_peak: 6,
+        };
+        assert_eq!(process.snapshot(), above);
+        let b_waiter = b.permit();
+        tokio::pin!(b_waiter);
+        assert!(futures::poll!(b_waiter.as_mut()).is_pending());
+
+        // Two idle steps return: 7 held, then 6, and neither waiter gets
+        // an idle permit.
+        for left in [7, 6] {
+            drop(a_idle.pop());
+            assert_eq!(process.snapshot().running, left);
+            assert!(futures::poll!(a_waiter.as_mut()).is_pending(), "{left}");
+            assert!(futures::poll!(b_waiter.as_mut()).is_pending(), "{left}");
+        }
+        // A third returns: 5 held, and the first waiter to ask makes 6.
+        drop(a_idle.pop());
+        assert_eq!(process.snapshot().running, 5);
+        let got = a_waiter.await.expect("permit");
+        assert!(got.is_idle());
+        assert!(futures::poll!(b_waiter.as_mut()).is_pending());
+        assert_eq!(
+            process.snapshot(),
+            ProcessCpuSnapshot {
+                running: 6,
+                idle_running: 2,
+                ..above
+            }
+        );
     }
 
     /// A pool asked for no threads starts one, which runs its jobs.

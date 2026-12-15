@@ -155,7 +155,7 @@ visible:
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build is predicted, not measured, to take longer, and unit admission does not price that. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19 (Linux). Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19 (Linux), while the budgeted units of the process together hold fewer permits than there are usable cores. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -1316,34 +1316,52 @@ Without `--maintain-unit-cpu-budget` the server refuses to start:
 --maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle cores are a second tier of the unit CPU budget, and without the budget a compaction unit's steps are not bounded at all
 ```
 
-With both flags a unit has a second set of permits, the usable cores less
-its core share. A step that finds every permit of the share taken may take
-one of these instead, and then runs on a pool of threads named
-`ravel-maint-cpu-N`, which the first such unit starts. On Linux each of
-those threads sets itself to nice 19, so ingest and queries are meant to
-win any core they also want. On other systems the threads keep the
+With both flags a step that finds every permit of its unit's share taken
+may take an idle permit instead. The idle permits belong to the process and
+not to a unit: one is handed out only while the permits held by every
+budgeted unit of the process, share and idle together, are fewer than the
+usable cores. Four units with a share of 2 each on 8 usable cores, the
+share `--maintain-unit-concurrency 4` gives a unit that is planned on the
+whole machine, hold 8 permits when each keeps both of its share permits
+busy, and no idle permit is handed out. One such unit running alone reports
+a `cpu_idle_cores` of 6. A step that is refused waits for a permit of its
+share or for room on the process, whichever comes first.
+
+The process does not bound the share's permits: a step takes a free permit
+of its unit's share as it does under the budget alone. So when a unit
+starts steps on its share while other units hold idle permits, more steps
+than usable cores can run until those idle steps return. No idle permit is
+handed out while they do.
+
+A step under an idle permit runs on a pool of threads named
+`ravel-maint-cpu-N`, which the first unit with idle cores starts, with as
+many threads as there are usable cores, each with a 2 MiB stack. On Linux
+each of those threads sets itself to nice 19, so ingest and queries are
+meant to win any core they also want. On other systems the threads keep the
 priority they started with, and the flag only adds permits. A segment's
 encode or read-back that runs this way takes no read gate permit, so it
 cannot hold one a query is waiting for. A step that gets a permit of the
 share runs as it does under the budget alone. The segments published are
 the same bytes with the flag and without it.
 
-The route's line reports the second set of permits:
+The route's line reports the idle tier:
 
 | Field | Meaning |
 |---|---|
-| `cpu_idle_cores` | The unit's idle permits: the usable cores less its core share, or the pool's threads when those are fewer. 0 with the flag off, and for a unit planned on every usable core. |
-| `cpu_idle_peak_running` | The most idle permits held at once. 0 beside a `cpu_idle_cores` above 0 means no step asked while the share's permits were all taken. |
-| `cpu_idle_busy_ns` | The time steps ran under idle permits, summed over the steps. `cpu_busy_ns` beside it counts only the steps under the share's permits. |
+| `cpu_idle_cores` | An upper bound, shared with the other units: the usable cores less the unit's core share, the most idle permits the unit could hold at once. The units running beside it draw on the same cores, so it is not what the unit gets. 0 with the flag off, and for a unit planned on every usable core. |
+| `cpu_idle_peak_running` | The most idle permits the unit held at once. 0 beside a `cpu_idle_cores` above 0 means no step of the unit found its share's permits all taken while the process had room for an idle one. |
+| `cpu_idle_busy_ns` | The time the unit's steps ran under idle permits, summed over the steps. `cpu_busy_ns` beside it counts only the steps under the share's permits. |
 
 Nothing reserves the idle cores. The route's estimate prices a budgeted unit
-on its share alone, and how much a unit gets above it depends on what ingest and
-queries leave. So watch the compaction backlog and not these fields to
-know whether compaction keeps up: `ravel_maintain_compaction_backlog_buckets`
-and `ravel_maintain_compaction_backlog_oldest_age_seconds`. Those two
-metrics are added by a separate change, and a build without that change
-exports neither. No run has measured a build on idle cores, or
-ingest beside one, and both flags stay off by default until one has.
+on its share alone, and how much a unit gets above it depends on what
+ingest, queries and the other units leave. So watch the compaction backlog
+and not these fields to know whether compaction keeps up:
+`ravel_maintain_compaction_backlog_buckets` and
+`ravel_maintain_compaction_backlog_oldest_age_seconds` (added by pull
+request 5170; a build without that change exports neither). Alert on the
+oldest age. No
+run has measured a build on idle cores, or ingest beside one, and both
+flags stay off by default until one has.
 
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the

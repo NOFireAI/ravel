@@ -1360,17 +1360,21 @@ pub struct Cli {
 
     /// Let a compaction unit under `--maintain-unit-cpu-budget` also run its
     /// steps on the cores above its share, at low priority (issue #3853).
-    /// The budget gains a second set of idle permits, the usable cores less
-    /// the unit's cores. A step that finds every permit of the unit's cores
-    /// taken may take an idle permit, and then runs on a pool of
+    /// A step that finds every permit of the unit's cores taken may take an
+    /// idle permit, which the process hands out only while the steps
+    /// running under every budgeted unit, on their own cores and on idle
+    /// ones, are fewer than the usable cores. It then runs on a pool of
     /// `ravel-maint-cpu-N` threads that set themselves to nice 19 on Linux
     /// and keep their starting priority on other systems. A part encode or
     /// read-back that does so takes no read gate permit. Nothing reserves
     /// the idle cores, so a unit is still planned and priced on its own
     /// cores alone. The unit's "scatter route built the unit" line reports
-    /// `cpu_idle_cores` (0 when off), `cpu_idle_peak_running` and
-    /// `cpu_idle_busy_ns`. Requires `--maintain-unit-cpu-budget`: without it
-    /// the process is refused at startup. Off by default.
+    /// `cpu_idle_cores`, the usable cores less the unit's cores (0 when
+    /// off): the most idle permits the unit could hold, a bound it shares
+    /// with the units beside it. The line also reports
+    /// `cpu_idle_peak_running` and `cpu_idle_busy_ns`. Requires
+    /// `--maintain-unit-cpu-budget`: without it the process is refused at
+    /// startup. Off by default.
     #[arg(long)]
     pub maintain_unit_cpu_idle_cores: bool,
 

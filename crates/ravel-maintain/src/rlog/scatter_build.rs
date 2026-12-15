@@ -2413,7 +2413,9 @@ mod tests {
     use crate::read_gate::MaintainReadGate;
     use crate::rlog_scratch_extent::{ByteAllowance, ExtentConfig, ExtentWriter, Piece, StreamKey};
     use crate::unit_cpu::probe::{PROBE_PANIC, StepProbe};
-    use crate::unit_cpu::{MaintainCpuPool, UnitCpuBudget, UnitCpuIdleSnapshot, UnitCpuSnapshot};
+    use crate::unit_cpu::{
+        MaintainCpuPool, ProcessCpu, UnitCpuBudget, UnitCpuIdleSnapshot, UnitCpuSnapshot,
+    };
 
     const HOUR: i64 = 3_600_000_000_000;
     const T0: i64 = 472_222 * HOUR;
@@ -3745,12 +3747,19 @@ mod tests {
         cpu_setup_under(cpu, probe)
     }
 
-    /// [`cpu_setup`] for a budget of `cores` share permits and `idle` idle
-    /// permits on its own pool of `idle` threads.
+    /// [`cpu_setup`] for a budget of `cores` share permits, alone on a
+    /// process of `cores + idle` usable cores, so with at most `idle` idle
+    /// permits, on its own pool of `idle` threads.
     fn cpu_setup_with_idle(cores: usize, idle: usize, probe: StepProbe) -> CpuSetup {
         let pool = MaintainCpuPool::start(idle).expect("pool");
         assert_eq!(pool.threads(), idle);
-        let budget = UnitCpuBudget::with_idle(cores, idle, pool, Arc::new(InstantClock::new()));
+        let budget = UnitCpuBudget::with_idle(
+            cores,
+            cores + idle,
+            Arc::new(ProcessCpu::default()),
+            pool,
+            Arc::new(InstantClock::new()),
+        );
         cpu_setup_under(UnitCpu::budgeted(budget), probe)
     }
 
@@ -3838,11 +3847,14 @@ mod tests {
             return;
         };
         let cores = budget.snapshot().cores;
+        // With an idle tier the budget is alone on its process, whose room
+        // is then every usable core.
         let idle = budget.idle_snapshot().cores;
+        let room = if idle == 0 { 0 } else { cores + idle };
         for _ in 0..6000 {
             if budget.free_permits() == cores
                 && budget.running() == 0
-                && budget.free_idle_permits() == idle
+                && budget.idle_room() == room
                 && budget.idle_running() == 0
             {
                 return;
@@ -3850,10 +3862,11 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!(
-            "{} of {cores} permits free, {} running; {} of {idle} idle permits free, {} running",
+            "{} of {cores} permits free, {} running; room for {} of {room} on the process, {} \
+             idle running",
             budget.free_permits(),
             budget.running(),
-            budget.free_idle_permits(),
+            budget.idle_room(),
             budget.idle_running()
         );
     }
@@ -3978,15 +3991,16 @@ mod tests {
         (compaction.jobs, compaction.inline, gate.running)
     }
 
-    /// Five range workers of three encode tasks under a budget of 2 with 3
-    /// idle cores, each worker's first encode held inside its body: the
-    /// five hold every permit of both tiers, the next step a worker asks
-    /// for waits, and the probe, which counts inside the steps themselves,
-    /// sees 5 at once and never 6. The share's permits peak at exactly 2
-    /// and the idle tier's at exactly 3. The same build under a budget of 2
-    /// with no idle tier, two encodes held, runs 2 steps at once and none
-    /// on the idle tier. Both publish the row path's parts from the same
-    /// steps.
+    /// Five range workers of three encode tasks under a budget of 2, alone
+    /// on a process of 5 usable cores and so with 3 idle cores, each
+    /// worker's first encode held inside its body: the five hold both
+    /// share permits and the 3 idle permits the process allows, the next
+    /// step a worker asks for waits, and the probe, which counts inside
+    /// the steps themselves, sees 5 at once and never 6. The share's
+    /// permits peak at exactly 2 and the idle tier's at exactly 3. The same
+    /// build under a budget of 2 with no idle tier, two encodes held, runs
+    /// 2 steps at once and none on the idle tier. Both publish the row
+    /// path's parts from the same steps.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_budget_of_two_with_three_idle_cores_runs_five_steps_at_once_and_never_six() {
         let f = five_worker_fixture();

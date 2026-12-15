@@ -2461,12 +2461,17 @@ pub struct CompactorConfig {
     pub rlog_unit_cpu_budget: bool,
     /// Whether a unit under [`Self::rlog_unit_cpu_budget`] may also run its
     /// steps on the cores above its share (issue #3853). When set, the
-    /// budget has a second tier of idle permits, the usable cores less the
-    /// share and at most the threads of the process's maintenance CPU pool.
-    /// A step that finds no share permit free may take an idle permit, and
-    /// then runs on that pool, whose threads run at nice 19 on Linux and at
-    /// their starting priority elsewhere; a part encode or read-back that
-    /// does so runs without the read gate. Nothing reserves the idle cores:
+    /// budget has a second, idle tier, which the process bounds and not the
+    /// unit: a step that finds no share permit of its unit free may take an
+    /// idle permit while the permits held under every budgeted unit of the
+    /// process, of either tier, are fewer than the usable cores. It then
+    /// runs on the process's maintenance CPU pool, whose threads run at
+    /// nice 19 on Linux and at their starting priority elsewhere; a part
+    /// encode or read-back that does so runs without the read gate. The
+    /// most idle permits one unit can hold is the usable cores less its
+    /// share, a bound it shares with the units beside it. Share permits are
+    /// handed out as with this off, whatever the process's count is.
+    /// Nothing reserves the idle cores:
     /// the route's lifetime estimate prices a unit on its share alone.
     /// Without [`Self::rlog_unit_cpu_budget`] it changes nothing. Default
     /// `false`; ravel-server sets it from `--maintain-unit-cpu-idle-cores`.
