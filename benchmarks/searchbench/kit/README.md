@@ -173,10 +173,11 @@ Operator steps, on the box:
 
 Each try stops and starts the server with `--mode query` and the cell's flags
 appended to `--base-extra-flags` (which must not carry `--mode`). Query mode
-runs no maintenance loop; `--mode all`, the adapter's default, runs the loop
-that compacts, sweeps and applies retention (`Mode` and the `--mode maintain`
-and `--mode all` flag docs in `services/ravel-server/src/config.rs`). `lanes.sh`
-reads the `extra=` field of the start's line in `stamps.log` (`ravel/start`
+runs no maintenance loop. The adapter itself starts every server in query
+mode (`ravel/start`; `--mode all` would run the loop that compacts, sweeps and
+applies retention, see `Mode` and the `--mode maintain` and `--mode all` flag
+docs in `services/ravel-server/src/config.rs`), and `lanes.sh` still passes the
+flag and checks it. `lanes.sh` reads the `extra=` field of the start's line in `stamps.log` (`ravel/start`
 writes it) and exits 69, before any query of the try, when it does not show
 `--mode query`.
 It then requires that the start's `settings-N.txt` resolved the

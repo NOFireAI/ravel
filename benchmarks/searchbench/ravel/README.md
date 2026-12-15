@@ -33,7 +33,7 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_SHARDS` | yes | `--shards` for the server, the load, the compaction and the fold |
 | `RAVEL_SB_HTTP_PORT` | yes | Port of the server's HTTP listener, bound on 127.0.0.1 |
 | `RAVEL_SB_STATE_DIR` | yes | Local directory for the adapter's state and evidence (below) |
-| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log` |
+| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
 | `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free |
 | `RAVEL_SB_SEAL_WAIT` | no | Seconds `load` may spend waiting between compaction passes while buckets are unsealed (default 5400). The passes themselves do not count against it |
@@ -56,8 +56,23 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   under `sys/qualify/`.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
-  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`,
-  then `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no `--cache-dir`, and it leaves
+  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0
+  --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`. Every server runs in
+  `--mode query`, which runs no maintenance loop and no scheduled fold (any other
+  mode can write to the tenant). With the refusals below, a server `start`
+  launches also runs no audit writer and no alert evaluator; the admin fold route
+  (`POST /api/v1/admin/fold`) stays mounted in query mode and the adapter never
+  calls it. `--mode query` is added unless the extra flags
+  already carry it, once, as `--mode query` or `--mode=query`. `start` exits 1,
+  before it writes the token, `server.count` or `stamps.log` or launches
+  anything, when the extra flags carry another mode (`--mode all`,
+  `--mode=maintain`, a trailing `--mode`), more than one mode word, or
+  `--disable-maintenance` (mode all with it still runs the scheduled fold),
+  `--audit-mode` or `--alert-rules-file` in either spelling (`--flag value`,
+  `--flag=value`), a newline in the extra flags, or a `RAVEL_AUDIT_MODE` in the
+  environment that is set and is neither empty nor `off`. Each message names the flag or
+  variable. It
+  prints one line on stderr at each launch naming the mode. It passes no `--cache-dir`, and it leaves
   the catalog cache at its default. The 1 GiB read cache admits only the tail
   sections of log data objects (trailer, footer, FIELD_DIR, PAGE_DIR,
   SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS and KEY_IDX), never a BLOCKS byte or
@@ -68,7 +83,10 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   runs with the state directory as its working
   directory. `start` returns once `check` passes. It fails if the server exits
   first or `RAVEL_SB_START_TIMEOUT` passes. A server this state directory
-  already runs is left alone. The bearer token is random, made on the first
+  already runs is left alone when its start record in `stamps.log` (the line
+  for the `server.count` start) shows `mode=query` or `--mode query` in its
+  `extra=` field; otherwise, or when `server.count` or that line is missing,
+  `start` exits 1 and says to run `./stop` first. The bearer token is random, made on the first
   start and kept in `<state>/token`.
 - `stop` sends SIGTERM, waits up to 60 s, then sends SIGKILL. With no server
   running it exits 0.
@@ -158,7 +176,7 @@ Every `query` and the load's own count send that window.
 
 | File | Written by | Contents |
 |---|---|---|
-| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, every flag), ready, load start and load end |
+| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, `mode=query`, every flag, then the extra flags last), ready, load start and load end |
 | `server-<n>.log` | `start` | The server's own log for its n-th start |
 | `settings-<n>.txt` | `start` | The `resolved` lines of that log: every performance default and cache size the server settled on, and where each came from |
 | `qualify.out` | `install` | `ravel-cli store qualify` output, or the `head-object` answer for `sys/qualification` when the step was skipped |
