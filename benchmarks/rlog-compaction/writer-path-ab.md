@@ -39,7 +39,7 @@ For every input part it:
    flags whose defaults are the compactor's: `--zstd-level 3`
    (`DEFAULT_RLOG_ZSTD_LEVEL`), `--page-choice estimated` (the L1 page
    choice), `--group-target-blocks 32`, `--block-target-records 8192`.
-4. Encodes the part four ways, each with a fresh writer built with those
+4. Encodes the part five ways, each with a fresh writer built with those
    settings and closed with `finish_compacted`:
    - `row`: `RlogWriter::push` of the decoded `LogRecord`s;
    - `columnar`: `RlogWriter::push_columnar` of
@@ -47,7 +47,22 @@ For every input part it:
    - `columnar_dict`: the same batch after `with_dictionaries`, so every
      Str/Bytes column carries its dictionary shape. Today's API supports it,
      so the arm is always available;
-   - `gather`: one `push_columnar` per batch of step 2, in block order.
+   - `gather`: one `push_columnar` per batch of step 2, in block order;
+   - `feed`: the columnar feed of issue #5201, modelled. Per repetition it
+     decodes the part block by block to `RowBlock`, splits each block's rows
+     into consecutive runs of `--feed-run-rows` rows (default 8), gathers
+     each run on its own with `RowBlock::gather`, appends it to an emit batch
+     with `ColumnarLogBatch::append`, and hands the emit batch to the writer
+     with `push_columnar` once it holds 8,192 rows or more and at the end of
+     the part. The runs come from one source, in order; the real merge
+     alternates sources, so the figure is a lower bound on the feed's cost.
+     The decode, per-run gather and append are timed apart from the encode
+     and reported as `feed_decode_gather_append_us_per_record` (the arm's
+     `batch_build_thread_cpu_us_per_record`, with spread over the
+     repetitions); the encode (writer construction, push, finish) is
+     `feed_encode_us_per_record`. The run fails unless the arm's first encode
+     of every part equals the part and the rows it handed over (`feed_records`)
+     equal the footer sum.
 5. Times each encode (writer construction, push, finish) with the encoding
    thread's CPU clock and with wall time. The batch build of the
    `columnar` and `columnar_dict` arms is timed separately
@@ -163,6 +178,22 @@ Synthetic fixture:
 ```sh
 rlog_writer_path_ab --fixture --repetitions 7 > writer-path-ab.json
 ```
+
+Feed arm flags:
+
+- `--feed-run-rows N` (default 8): rows per run the `feed` arm gathers on
+  its own. 0 is refused with exit 2.
+- `--expect-feed-ratio MIN,MAX`: `feed_ratio` is the `feed` arm's
+  (`feed_decode_gather_append_us_per_record` median plus
+  `feed_encode_us_per_record` median) divided by (`decode_rebuild_us_per_record`
+  plus the `row` arm's `encode_thread_cpu_us_per_record` median). With the
+  flag the run exits 1 when `feed_ratio` is missing, appears more than once in
+  the JSON document or lies outside the closed band. Without it the figure is
+  reported (JSON and the stderr line `feed run rows N: ...`) and not checked.
+  Fixture result and bands: `single-level-feed-stage0.md`.
+
+The variation arms, the section breakdown and the thread-count arm run on the
+`columnar` arm's input only; the `feed` arm is not part of them.
 
 The fixture is not the `rlog_compaction_profile` generator, which lives in
 that binary and is not shared code. `--fixture` writes `--fixture-inputs` L0
