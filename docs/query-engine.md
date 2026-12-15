@@ -1187,7 +1187,8 @@ open. `LogsScanExec` publishes `segments_unplanned` with the count. The TopK
 threshold skip applies to such a segment before the open, so a skipped one is
 not read. With a read cache wired, these segments are not striped across
 partitions. When the scan holds fewer such segments than target partitions,
-every segment keeps the planned route described above: an unplanned segment
+every segment keeps the planned route described above, unless the scan is on
+the threshold route of ADR-5173 (the next paragraph): an unplanned segment
 has one owner, so routing them unplanned would leave partitions idle that the
 planned route stripes blocks over when a read cache is wired. The plan carry
 budget below is then at least the number of such segments, so in a scan made
@@ -1201,6 +1202,38 @@ equalities (the KEY_IDX probe below) such a segment above the block-range
 threshold is not planned either: the plan pass probes its KEY_IDX
 (`probe_segment_keyed`), drops it when a key is absent, and otherwise leaves
 it to the one whole-object read.
+
+On the threshold route of ADR-5173, a scan that feeds a confirmed `ts` TopK
+with a read cache wired, the count does not apply: when the scan holds one
+such segment or more, none of them is planned, whatever the partition count
+(ADR-5173 decision 1, `skips_sub_bound_plans` in
+`crates/ravel-sql/src/logs_scan/plan.rs`). A plan of such a segment would
+read it whole, or drop it on an absent key, before the TopK has a bound that
+could exclude it. Every partition takes its units from one shared queue, so
+the unit goes to the next partition that asks. The cost is the one the count
+rule avoids off the route: the one partition that takes the unit decodes all
+of the segment's blocks, and a scan whose queue holds fewer units than
+partitions leaves the other partitions without one. Such a segment is one unit, tested on its catalog span when
+a partition takes it: the scan reads it with one whole-object GET when the
+bound does not exclude the span, and issues no GET for it when the bound does.
+An inverted span is not excluded. For a keyed statement the KEY_IDX probe of
+the paragraph above still runs first on such a segment above the block-range
+threshold. In `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`,
+`small_objects_are_one_unplanned_unit_under_a_topk` pins the plan's
+`plan_full_reads` and `wholeObjectWireBytes` at 0, and one whole-object GET
+for each such segment the bound does not exclude and none for one it does,
+on a scan with twelve partitions and eight such segments, and
+`a_keyed_plan_on_the_route_reads_no_blocks_byte` pins that the plan pass of a
+`has_word` statement and of a keyed one reads no BLOCKS byte beyond a suffix
+probe there. Off the route the count stands: a statement with no `ORDER BY`, a
+TopK on another column, a TopK the scan does not confirm, and a `ts` TopK with
+no read cache plan those eight segments at twelve partitions
+(`without_a_topk_the_count_rule_stands`). A scan on the route that leaves a
+segment unplanned is not served from the decoded cache by the serve-if-fits
+rule below, as off the route
+(`sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route` in
+`plan.rs`).
+
 `plan_segment` itself still
 reads an object under the bound whole for a direct caller
 (`the_planned_route_reads_an_object_under_the_break_even_whole`). Above the
