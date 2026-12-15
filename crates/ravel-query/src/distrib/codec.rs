@@ -3492,10 +3492,10 @@ mod tests {
     /// The extra GET requests survive encode, the wire bytes and decode, at
     /// `u64::MAX` too, and sit on the wire as field 17 (ADR-5171 decision 3).
     ///
-    /// FLIP: drop `s3_get_extra_requests` from `encode_accounting` and every
-    /// non-zero case decodes to 0; read it in `decode_accounting` into
-    /// `s3_requests[Get]` or any other counter and the equality fails on both
-    /// counters.
+    /// FLIP: write 0 for `s3_get_extra_requests` in `encode_accounting` and
+    /// the case of 1 decodes to 0; in `decode_accounting`, add field 17 to
+    /// `s3_requests[Get]` or read it into `cache_hits` and the snapshot
+    /// equality fails.
     #[test]
     fn extra_get_requests_round_trip_through_the_wire_bytes() {
         use prost::Message;
@@ -3582,8 +3582,7 @@ mod tests {
     }
 
     /// A decoder that does not know field 17 reads this build's message
-    /// without error and with fields 1 to 16 unchanged, so no protocol version
-    /// bump is needed for it (ADR-5171 decision 3).
+    /// without error and with fields 1 to 16 unchanged (ADR-5171 decision 3).
     #[test]
     fn a_decoder_without_field_17_reads_this_builds_message() {
         use prost::Message;

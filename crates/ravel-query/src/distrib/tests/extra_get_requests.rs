@@ -34,9 +34,9 @@ enum Path {
 
 /// A federation remote that answers with a real worker's slice over
 /// `segments`. `Federation` sends a resolve-scope request, which this crate's
-/// worker serves only with a catalog behind it, so the remote swaps in a
-/// request that pins the segments. The response still crosses the wire and
-/// the production decoder.
+/// worker answers `Unsupported`, so the remote swaps in a request that pins
+/// the segments. The response comes back over loopback gRPC through
+/// `RemoteSliceFetcher`.
 struct PinnedRemote {
     worker: LoopbackSliceFetcher,
     segments: Vec<SegmentRef>,
@@ -363,12 +363,11 @@ async fn assert_the_workers_extra_requests_are_folded(path: Path, want: Expected
 /// summary through `fold_slice`, decoded by the production
 /// `RemoteSliceFetcher` and `SliceStreamDecoder`.
 ///
-/// FLIP, each run and reverted: drop `s3_get_extra_requests` from
-/// `encode_accounting` and the folded figure is the coordinator's own only;
-/// decode field 17 into `s3_requests[Get]` and the GET figure and the
-/// comparison with the one-request run fail; zero the counter in `fold_slice`
-/// before `merge_snapshot` and the folded figure is the coordinator's own
-/// only.
+/// FLIP: write 0 for `s3_get_extra_requests` in `encode_accounting` and the
+/// folded figure is the coordinator's own 2; add field 17 to
+/// `s3_requests[Get]` in `decode_accounting` and the GET figure reads 11, not
+/// 3; zero the counter in `fold_slice` before `merge_snapshot` and the folded
+/// figure is the coordinator's own 2.
 #[tokio::test]
 async fn a_metrics_fan_out_adds_its_workers_extra_get_requests() {
     assert_the_workers_extra_requests_are_folded(
@@ -413,6 +412,59 @@ async fn a_span_fan_out_adds_its_workers_extra_get_requests() {
         },
     )
     .await;
+}
+
+/// One terminal summary frame whose accounting is `accounting`, taken through
+/// its wire bytes and the production frame decoder.
+fn decoded_summary(accounting: pb::QueryAccountingSnapshot) -> SliceResponse {
+    use prost::Message;
+    let frame = pb::FetchResponse {
+        frame: Some(pb::fetch_response::Frame::Summary(pb::Summary {
+            accounting: Some(accounting),
+            status: Some(pb::Status {
+                code: pb::status::Code::Ok as i32,
+                message: String::new(),
+            }),
+            ..pb::Summary::default()
+        })),
+    };
+    let wire = pb::FetchResponse::decode(frame.encode_to_vec().as_slice()).expect("decodes");
+    client::decode_slice_frames(vec![wire]).expect("one summary frame")
+}
+
+/// A summary with no field 17, as a worker built before the field sends it,
+/// folds as 0 extra requests: the coordinator keeps its own count and still
+/// takes the summary's GET calls and bytes. The same summary with field 17
+/// set folds that many more.
+#[test]
+fn a_summary_without_field_17_folds_as_zero_extra_requests() {
+    let older = pb::QueryAccountingSnapshot {
+        s3_get_requests: 3,
+        s3_get_bytes: 99,
+        ..pb::QueryAccountingSnapshot::default()
+    };
+    let current = pb::QueryAccountingSnapshot {
+        s3_get_extra_requests: 7,
+        ..older
+    };
+    for (accounting, folded_extra, running_extra) in [(older, 2, 0), (current, 9, 7)] {
+        let live = QueryAccounting::new();
+        live.add_s3_get_extra_requests(2);
+        let mut running = QueryAccountingSnapshot::default();
+        let mut stats = crate::fetcher::FetchStats::default();
+        crate::distrib::fold_slice(
+            &live,
+            &mut running,
+            &mut stats,
+            &decoded_summary(accounting),
+        );
+        let folded = live.snapshot();
+        assert_eq!(folded.s3_get_extra_requests(), folded_extra);
+        assert_eq!(running.s3_get_extra_requests(), running_extra);
+        assert_eq!(folded.s3_requests(AccountedOp::Get), 3);
+        assert_eq!(folded.s3_bytes(AccountedOp::Get), 99);
+        assert_eq!(folded.total_s3_requests(), 3);
+    }
 }
 
 /// The federation path: `Federation::fetch` folds a remote cluster's summary

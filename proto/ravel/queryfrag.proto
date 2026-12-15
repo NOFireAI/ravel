@@ -592,9 +592,8 @@ message QueryAccountingSnapshot {
   // HTTP requests this slice's GET calls issued beyond one per call (ADR-5171
   // decision 3), as the worker's accounting counted them. s3_get_requests
   // (field 1) stays the count of store calls and does not include these.
-  // Additive field, summed across slices like the other counters. A peer built
-  // before this field omits it and it decodes as 0, so the merged figure
-  // leaves that slice's extra requests out and is a lower bound, never an
-  // inflated count.
+  // Additive field, summed across slices. A peer built before this field omits
+  // it and it decodes as 0, so the merged figure leaves that slice's extra
+  // requests out.
   uint64 s3_get_extra_requests = 17;
 }
