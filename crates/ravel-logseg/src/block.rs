@@ -585,14 +585,23 @@ impl PageEncodeJob {
     /// Seals this job's pages, as a serial encode would seal them.
     pub fn run(self) -> PageEncodeDone {
         let (zstd_level, choice) = (self.zstd_level, self.choice);
+        #[cfg(feature = "stage-timing")]
+        let cpu_start = crate::stage_cpu::thread_cpu_ns();
+        let columns = self
+            .columns
+            .into_iter()
+            .map(|c| c.encode(zstd_level, choice))
+            .collect();
+        #[cfg(all(test, feature = "stage-timing"))]
+        crate::stage_cpu::job_ran();
         PageEncodeDone {
             block: self.block,
             index: self.index,
-            columns: self
-                .columns
-                .into_iter()
-                .map(|c| c.encode(zstd_level, choice))
-                .collect(),
+            columns,
+            #[cfg(feature = "stage-timing")]
+            cpu_ns: crate::stage_cpu::thread_cpu_ns().saturating_sub(cpu_start),
+            #[cfg(feature = "stage-timing")]
+            thread: std::thread::current().id(),
         }
     }
 
@@ -615,6 +624,12 @@ pub struct PageEncodeDone {
     block: u64,
     index: usize,
     columns: Vec<ColumnPages>,
+    /// CPU time of the thread that ran the job, over the job's encode.
+    #[cfg(feature = "stage-timing")]
+    pub(crate) cpu_ns: u64,
+    /// The thread that ran the job.
+    #[cfg(feature = "stage-timing")]
+    pub(crate) thread: std::thread::ThreadId,
 }
 
 /// Runs a block's page encode jobs, on whatever threads the caller chooses,
@@ -5835,6 +5850,10 @@ mod tests {
                     str_values: Vec::new(),
                 })
                 .collect(),
+            #[cfg(feature = "stage-timing")]
+            cpu_ns: 0,
+            #[cfg(feature = "stage-timing")]
+            thread: std::thread::current().id(),
         }
     }
 
