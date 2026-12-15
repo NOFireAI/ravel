@@ -1137,6 +1137,7 @@ async fn metrics_render_the_record_cache_counter_families() {
         "ravel_catalog_record_cache_hits_total",
         "ravel_catalog_record_cache_misses_total",
         "ravel_catalog_record_cache_evictions_total",
+        "ravel_catalog_record_cache_declined_total",
     ] {
         let header = format!("# TYPE {family} counter");
         assert_eq!(
@@ -1144,6 +1145,13 @@ async fn metrics_render_the_record_cache_counter_families() {
             1,
             "{header} exactly once"
         );
+    }
+    // The server's unlimited process budget never refuses an admission.
+    for cache in ["commit", "compaction"] {
+        let line = format!(
+            "ravel_catalog_record_cache_declined_total{{mode=\"query\",cache=\"{cache}\"}} 0"
+        );
+        assert_eq!(body.lines().filter(|l| *l == line).count(), 1, "{line}");
     }
     running.shutdown().await.expect("graceful shutdown");
 }

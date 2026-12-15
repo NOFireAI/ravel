@@ -425,7 +425,8 @@ pub fn build_catalog_for_server(
                 .per_tenant_ceiling
                 .then_some(sizing.cache_capacity_per_tenant),
             "catalog record caches sized: one process-wide budget over both caches of every \
-             tenant, carved from the process memory budget; past tenant_floors_held actively \
+             tenant, charged to the shared memory budget for the bytes the caches hold, not \
+             carved from it; past tenant_floors_held actively \
              queried tenants the floors win and the caches hold up to \
              floor_bytes_per_tenant per tenant, above the budget"
         ),
