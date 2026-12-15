@@ -518,7 +518,8 @@ impl Precheck {
 
     /// [`Self::passes`] for every row of `page` at once: one search per
     /// needle over the whole value buffer, an ASCII case-insensitive needle
-    /// in one lowercased copy of it.
+    /// in one lowercased copy of it. An empty needle is skipped: every cell
+    /// holds it, as [`contains_ascii_ci`] answers.
     fn passes_page<'s, O: PageOffset>(
         &self,
         page: ValuePage<'_, O>,
@@ -537,7 +538,7 @@ impl Precheck {
         }
         let values = page.values;
         let mut lowered = false;
-        for n in &self.needles {
+        for n in self.needles.iter().filter(|n| !n.bytes.is_empty()) {
             hits.clear();
             hits.reserve_exact(words);
             hits.resize(words, 0);
@@ -595,8 +596,9 @@ impl PageOffset for i32 {
 }
 
 /// Buffers the page-level pre-check reuses from page to page. Each is reserved
-/// exactly, so it holds what the largest page it has served needed: its value
-/// bytes, or one bit per row.
+/// exactly, so its memory is bounded by the largest page it has served: that
+/// page's value bytes, and one bit per row in each of two bitmaps of whole
+/// 64-bit words. None of it is charged to a memory reservation.
 #[derive(Default)]
 pub(crate) struct PageScratch {
     /// The page's value buffer ASCII-lowercased.
@@ -1009,7 +1011,7 @@ mod tests {
             );
             (
                 Just(needles),
-                proptest::collection::vec(cell, 0..40),
+                proptest::collection::vec(cell, 0..200),
                 proptest::collection::vec(injection, 0..6),
             )
                 .prop_map(|(needles, mut cells, injections)| {
@@ -1062,14 +1064,101 @@ mod tests {
         assert_eq!(pass, [0b111]);
     }
 
+    /// Runs the page pre-check over `cells` as a plain page with `scratch`
+    /// and asserts every row's bit equals [`Precheck::passes`] on its cell,
+    /// an absent row read as the empty cell, with no bit set past the last
+    /// row.
+    fn assert_page_equals_per_cell(
+        pc: &Precheck,
+        scratch: &mut PageScratch,
+        cells: &[Option<Vec<u8>>],
+    ) {
+        let col = PlainColumn::from_cells(cells).expect("column");
+        let pass = pc.passes_page(col.page(), scratch);
+        assert_eq!(pass.len(), cells.len().div_ceil(64), "{cells:?}");
+        for (row, cell) in cells.iter().enumerate() {
+            let want = pc.passes(cell.as_deref().unwrap_or_default());
+            assert_eq!(bit(pass, row), want, "row {row} of {cells:?}");
+        }
+        if let Some(last) = pass.last()
+            && !cells.len().is_multiple_of(64)
+        {
+            assert_eq!(last >> (cells.len() % 64), 0, "bits past the last row");
+        }
+    }
+
+    /// An empty needle rejects no row on the page path, as on the per-cell
+    /// path, including an empty cell and an absent row, alone and beside a
+    /// non-empty needle.
+    #[test]
+    fn empty_needle_rejects_no_row_on_a_page() {
+        let cells = [
+            Some(Vec::new()),
+            None,
+            Some(b"ab".to_vec()),
+            Some(b"x".to_vec()),
+            None,
+            Some(Vec::new()),
+        ];
+        for needles in [
+            vec![(Vec::new(), true)],
+            vec![(Vec::new(), false)],
+            vec![(b"ab".to_vec(), false), (Vec::new(), true)],
+            vec![(Vec::new(), false), (b"AB".to_vec(), true)],
+        ] {
+            let only_empty = needles.iter().all(|(n, _)| n.is_empty());
+            let pc = Precheck::with_needles(needles);
+            assert_eq!(
+                pc.passes(b""),
+                only_empty,
+                "the per-cell path on an empty cell"
+            );
+            assert_page_equals_per_cell(&pc, &mut PageScratch::default(), &cells);
+        }
+    }
+
+    /// One scratch serves pages one after another and each answer equals the
+    /// per-cell one: two pages whose value buffers have equal length and
+    /// different bytes (so a lowercased buffer left from the first would
+    /// answer the second wrongly), then pages of 130, 3 and 70 rows, then a
+    /// dictionary's entries.
+    #[test]
+    fn one_scratch_serves_pages_of_any_contents() {
+        let pc = Precheck::with_needles(vec![(b"charg".to_vec(), true)]);
+        let mut scratch = PageScratch::default();
+        let a = [Some(b"xxCHARGyy".to_vec()), Some(b"abcde".to_vec())];
+        let b = [Some(b"abcdefghi".to_vec()), Some(b"Charg".to_vec())];
+        assert_eq!(a.iter().flatten().flatten().count(), 14);
+        assert_eq!(b.iter().flatten().flatten().count(), 14);
+        assert_page_equals_per_cell(&pc, &mut scratch, &a);
+        assert_page_equals_per_cell(&pc, &mut scratch, &b);
+        let rows = |n: usize, every: usize| -> Vec<Option<Vec<u8>>> {
+            (0..n)
+                .map(|r| match r % every {
+                    0 => Some(b"a CHARGE".to_vec()),
+                    1 => None,
+                    _ => Some(b"no".to_vec()),
+                })
+                .collect()
+        };
+        for cells in [rows(130, 3), rows(3, 2), rows(70, 5)] {
+            assert_page_equals_per_cell(&pc, &mut scratch, &cells);
+        }
+        let entries = [b"charging".to_vec(), b"nope".to_vec(), b"xCHARG".to_vec()];
+        let dict = DictValues::from_entries(&entries).expect("dictionary");
+        let pass = pc.passes_page(dict.page(), &mut scratch);
+        assert_eq!(pass, [0b101]);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(4096))]
 
         /// The page-level pre-check answers for every row exactly what the
         /// per-cell one does, an absent row read as the empty cell, over a
         /// plain page and over a dictionary's entries. One scratch serves
-        /// both pages, so a buffer left from the first cannot leak into the
-        /// second.
+        /// both pages, so the pass bitmap left from the first does not leak
+        /// into the second; `one_scratch_serves_pages_of_any_contents` pins
+        /// the same for the lowercased buffer and for row counts that differ.
         #[test]
         fn page_precheck_equals_per_cell((needles, cells) in arb_page()) {
             let pc = Precheck::with_needles(needles.clone());

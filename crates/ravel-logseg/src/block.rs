@@ -2367,8 +2367,6 @@ impl PlainColumn {
 }
 
 impl StrColumn {
-    /// A per-block dictionary column over `entries`, one id per row, every
-    /// row present, built as the decode builds one. Test constructor.
     /// A per-block dictionary column over `entries`, one id per row, `None`
     /// for an absent row. Test constructor.
     #[cfg(test)]
@@ -2376,7 +2374,17 @@ impl StrColumn {
         entries: &[Vec<u8>],
         ids: &[Option<u32>],
     ) -> Result<Self, LogSegError> {
-        let values = Arc::new(DictValues::from_entries(entries)?);
+        Self::dict_over_for_test(Arc::new(DictValues::from_entries(entries)?), ids)
+    }
+
+    /// A per-block dictionary column over the shared `values`, one id per
+    /// row, `None` for an absent row, so several blocks can share one
+    /// dictionary as a row group's blocks do. Test constructor.
+    #[cfg(test)]
+    pub(crate) fn dict_over_for_test(
+        values: Arc<DictValues>,
+        ids: &[Option<u32>],
+    ) -> Result<Self, LogSegError> {
         let present: Vec<bool> = ids.iter().map(Option::is_some).collect();
         Ok(StrColumn::Dict(DictColumn::new(
             values,
@@ -2386,6 +2394,8 @@ impl StrColumn {
         )?))
     }
 
+    /// A per-block dictionary column over `entries`, one id per row, every
+    /// row present, built as the decode builds one. Test constructor.
     #[cfg(test)]
     pub(crate) fn dict_for_test(entries: &[Vec<u8>], ids: &[u32]) -> Result<Self, LogSegError> {
         let values = Arc::new(DictValues::from_entries(entries)?);

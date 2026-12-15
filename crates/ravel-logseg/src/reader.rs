@@ -2657,6 +2657,9 @@ thread_local! {
     static DICT_ENTRY_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Match memos a `Word` arm allocated over a dictionary.
     static DICT_WORD_MEMOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Body pages (a plain page, or a dictionary's entries) [`body_kernel`]
+    /// pre-checked whole rather than cell by cell.
+    static BODY_PAGE_PRECHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What each dictionary arm learned about the dictionary it last ran over,
@@ -2957,9 +2960,11 @@ fn apply_arm(
 /// A body page is pre-checked whole, one search per needle over its value
 /// buffer, when at least one row in this many is selected (for a dictionary,
 /// when the selected rows are at least this fraction of its entries), and
-/// cell by cell otherwise. On a plain page the crate's `body_kernel` bench
-/// measured the whole-page pre-check faster at one row in 4 and slower at one
-/// in 8 (x86_64, 2026-12-14).
+/// cell by cell otherwise. The value 7 comes from one measurement, not from a
+/// property of the code: on x86_64 on 2026-12-14, the `body_kernel_density`
+/// group of the `body_kernel` bench (benches/body_kernel.rs, the plain `charg`
+/// 7% case) timed the whole-page pre-check faster than the per-cell one at one
+/// row in 4 and slower at one row in 8. No test asserts that crossover.
 const BODY_PAGE_DENSITY: usize = 7;
 
 /// Whether bit `i` of `words` is set.
@@ -2987,6 +2992,8 @@ fn body_kernel(
     match block.str_column(COL_BODY) {
         Some(StrColumn::Plain(cells)) => {
             let pass = if dense(cells.rows()) {
+                #[cfg(test)]
+                BODY_PAGE_PRECHECKS.with(|c| c.set(c.get() + 1));
                 m.precheck_page(cells.page(), &mut memo.body_page)
             } else {
                 None
@@ -3012,6 +3019,8 @@ fn body_kernel(
             } = memo;
             let pass = dict_slot(body_pass, index, values, |_| None);
             if pass.is_none() && dense(values.len()) {
+                #[cfg(test)]
+                BODY_PAGE_PRECHECKS.with(|c| c.set(c.get() + 1));
                 *pass = m
                     .precheck_page(values.page(), body_page)
                     .map(<[u64]>::to_vec);
@@ -3614,8 +3623,11 @@ impl BodyKernelBench {
                 })
                 .count();
         }
-        let mut present = crate::dict_values::Validity::unset(offsets.len() - 1);
-        for k in 0..offsets.len() - 1 {
+        let Some(entries) = offsets.len().checked_sub(1) else {
+            return 0;
+        };
+        let mut present = crate::dict_values::Validity::unset(entries);
+        for k in 0..entries {
             present.set(k);
         }
         let page = crate::body_match::ValuePage {
@@ -5177,6 +5189,208 @@ mod tests {
         let n = 200;
         assert!(RowSelection::all(n).count() * BODY_PAGE_DENSITY >= n);
         assert!(RowSelection::every(n, 64).count() * BODY_PAGE_DENSITY < n);
+    }
+
+    /// `n` entries `"{k:03} Charge"` where `k % 3 == charged`, else
+    /// `"{k:03} plain"`, sorted as a dictionary's entries are.
+    fn numbered_entries(n: usize, charged: usize) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|k| {
+                let word = if k % 3 == charged { "Charge" } else { "plain" };
+                format!("{k:03} {word}").into_bytes()
+            })
+            .collect()
+    }
+
+    /// Row `r`'s body cell for `ids` over `entries`, `None` when absent.
+    fn dict_cells(entries: &[Vec<u8>], ids: &[Option<u32>]) -> Vec<Option<Vec<u8>>> {
+        ids.iter()
+            .map(|id| id.map(|k| entries[k as usize].clone()))
+            .collect()
+    }
+
+    /// Runs `body_kernel` as arm `index` with `memo` over `sel` and asserts
+    /// the rows kept are the selected rows whose `cells` entry
+    /// `matches_cell` accepts, an absent row read as the empty cell.
+    fn assert_kernel_equals_per_row(
+        m: &BodyMatch,
+        index: usize,
+        block: &DecodedBlock,
+        cells: &[Option<Vec<u8>>],
+        memo: &mut DictArmMemo,
+        mut sel: RowSelection,
+        label: &str,
+    ) {
+        let mut selected = Vec::new();
+        sel.extend_rows(&mut selected);
+        let want: Vec<usize> = selected
+            .into_iter()
+            .filter(|&r| {
+                m.matches_cell(cells[r].as_deref().unwrap_or_default())
+                    .expect("match")
+            })
+            .collect();
+        body_kernel(m, index, block, memo, &mut sel, BODY_PAGE_DENSITY).expect("kernel");
+        let mut got = Vec::new();
+        sel.extend_rows(&mut got);
+        assert_eq!(got, want, "{label}");
+    }
+
+    /// One `DictArmMemo` kept across a scan's blocks gives every block the
+    /// per-row answer: three blocks sharing one dictionary with the selection
+    /// dense, sparse, then dense; a block over a different dictionary after
+    /// them; and two body arms with different matchers over the same
+    /// dictionary, each at its own arm index.
+    #[test]
+    fn body_kernel_memo_across_blocks_equals_per_row_matches() {
+        let n = 70;
+        let charg =
+            BodyMatch::regex(r"(^|[^\p{Alphabetic}\p{N}])charg", Some("i"), false).expect("re");
+        let plain = BodyMatch::regex("pla.n", None, false).expect("re");
+        let first = numbered_entries(n, 0);
+        let second = numbered_entries(n, 1);
+        let first_values = Arc::new(DictValues::from_entries(&first).expect("dictionary"));
+        let second_values = Arc::new(DictValues::from_entries(&second).expect("dictionary"));
+        let ids: Vec<Option<u32>> = (0..n)
+            .map(|r| (r % 11 != 5).then_some(((r * 13) % n) as u32))
+            .collect();
+        let block_over = |values: &Arc<DictValues>| {
+            DecodedBlock::with_str_column(
+                n,
+                COL_BODY,
+                StrColumn::dict_over_for_test(Arc::clone(values), &ids).expect("dict"),
+            )
+        };
+        let first_cells = dict_cells(&first, &ids);
+        let second_cells = dict_cells(&second, &ids);
+        let blocks = [
+            block_over(&first_values),
+            block_over(&first_values),
+            block_over(&first_values),
+        ];
+        let sparse = || RowSelection::every(n, 64);
+        assert!(sparse().count() * BODY_PAGE_DENSITY < n, "sparse is sparse");
+
+        let mut memo = DictArmMemo::default();
+        for (i, (block, sel)) in blocks
+            .iter()
+            .zip([RowSelection::all(n), sparse(), RowSelection::all(n)])
+            .enumerate()
+        {
+            let label = format!("shared dictionary, block {i}");
+            assert_kernel_equals_per_row(&charg, 0, block, &first_cells, &mut memo, sel, &label);
+        }
+        let other = block_over(&second_values);
+        for sel in [RowSelection::all(n), sparse()] {
+            let label = "a different dictionary after them";
+            assert_kernel_equals_per_row(&charg, 0, &other, &second_cells, &mut memo, sel, label);
+        }
+
+        let mut memo = DictArmMemo::default();
+        for (i, block) in blocks.iter().enumerate() {
+            for (index, m) in [(0, &charg), (1, &plain)] {
+                let label = format!("arm {index}, block {i}");
+                let sel = RowSelection::all(n);
+                assert_kernel_equals_per_row(m, index, block, &first_cells, &mut memo, sel, &label);
+            }
+        }
+    }
+
+    /// The page path runs exactly when the selection is at least one row in
+    /// `BODY_PAGE_DENSITY` of the page's rows (a dictionary's entries): at the
+    /// threshold, not one row under it, for a full selection, and for one row
+    /// only when the page is that one row; on a plain page and on a
+    /// dictionary page. Every case keeps the per-row answer.
+    #[test]
+    fn body_kernel_takes_the_page_path_by_density() {
+        let n = 70;
+        let m = BodyMatch::regex(r"(^|[^\p{Alphabetic}\p{N}])charg", Some("i"), false).expect("re");
+        let entries = numbered_entries(n, 2);
+        let ids: Vec<Option<u32>> = (0..n).map(|r| Some(r as u32)).collect();
+        let cells = dict_cells(&entries, &ids);
+        let plain = DecodedBlock::with_str_column(
+            n,
+            COL_BODY,
+            StrColumn::Plain(Arc::new(
+                crate::block::PlainColumn::from_cells(&cells).expect("plain"),
+            )),
+        );
+        let dict = DecodedBlock::with_str_column(
+            n,
+            COL_BODY,
+            StrColumn::dict_with_absent_for_test(&entries, &ids).expect("dict"),
+        );
+        let one_cell = vec![Some(b"a charge".to_vec())];
+        let one_plain = DecodedBlock::with_str_column(
+            1,
+            COL_BODY,
+            StrColumn::Plain(Arc::new(
+                crate::block::PlainColumn::from_cells(&one_cell).expect("plain"),
+            )),
+        );
+        let one_dict = DecodedBlock::with_str_column(
+            1,
+            COL_BODY,
+            StrColumn::dict_with_absent_for_test(&[b"a charge".to_vec()], &[Some(0)])
+                .expect("dict"),
+        );
+        let at_threshold = || RowSelection::every(n, 7);
+        let under = || RowSelection::every(n, 8);
+        assert_eq!(at_threshold().count() * BODY_PAGE_DENSITY, n);
+        assert_eq!(under().count() + 1, at_threshold().count());
+        let one_row = || {
+            let mut sel = RowSelection::every(n, 64);
+            sel.words[1] = 0;
+            sel
+        };
+        assert_eq!(one_row().count(), 1);
+        type Case<'a> = (
+            &'a str,
+            &'a DecodedBlock,
+            &'a [Option<Vec<u8>>],
+            RowSelection,
+            bool,
+        );
+        let cases: [Case<'_>; 10] = [
+            (
+                "plain at the threshold",
+                &plain,
+                &cells,
+                at_threshold(),
+                true,
+            ),
+            ("plain under it", &plain, &cells, under(), false),
+            ("plain full", &plain, &cells, RowSelection::all(n), true),
+            ("plain one row of 70", &plain, &cells, one_row(), false),
+            (
+                "plain one row of 1",
+                &one_plain,
+                &one_cell,
+                RowSelection::all(1),
+                true,
+            ),
+            ("dict at the threshold", &dict, &cells, at_threshold(), true),
+            ("dict under it", &dict, &cells, under(), false),
+            ("dict full", &dict, &cells, RowSelection::all(n), true),
+            ("dict one row of 70", &dict, &cells, one_row(), false),
+            (
+                "dict one row of 1",
+                &one_dict,
+                &one_cell,
+                RowSelection::all(1),
+                true,
+            ),
+        ];
+        for (label, block, cells, sel, page) in cases {
+            BODY_PAGE_PRECHECKS.with(|c| c.set(0));
+            let mut memo = DictArmMemo::default();
+            assert_kernel_equals_per_row(&m, 0, block, cells, &mut memo, sel, label);
+            assert_eq!(
+                BODY_PAGE_PRECHECKS.with(std::cell::Cell::get),
+                u64::from(page),
+                "{label}: page path"
+            );
+        }
     }
 
     /// The on-object stored bytes of a section (`[offset, offset+len)`).
