@@ -652,7 +652,7 @@ pub(crate) fn encoded_count_len(n: usize) -> usize {
 }
 
 /// Bytes of the LEB128 encoding of `value`.
-fn uvarint_len(value: u64) -> usize {
+pub(crate) fn uvarint_len(value: u64) -> usize {
     let bits = 64 - value.leading_zeros() as usize;
     bits.div_ceil(7).max(1)
 }
