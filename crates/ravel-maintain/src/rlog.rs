@@ -1372,12 +1372,13 @@ fn geometry_refusal(
 /// `n` input records, the unit is `eligible`
 /// ([`scatter::widen_eligible`]) and the route has not `refused_before` a
 /// widened unit of its shard during or after a spill
-/// ([`scatter::widen_refused_before`]).
+/// ([`scatter::widen_refused_before`]). The last two are asked only when
+/// the others hold, so with the knob `None` neither runs.
 fn scatter_widened(
     config: &CompactorConfig,
     plan: &MergePlan,
-    eligible: bool,
-    refused_before: bool,
+    eligible: impl FnOnce() -> bool,
+    refused_before: impl FnOnce() -> bool,
 ) -> bool {
     config.rlog_scatter_route
         && config
@@ -1387,8 +1388,8 @@ fn scatter_widened(
             plan.mode,
             MergeReadMode::Resident | MergeReadMode::FetchPerPass
         )
-        && eligible
-        && !refused_before
+        && eligible()
+        && !refused_before()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1501,9 +1502,9 @@ async fn merge_catalogs_with_geometry(
     let stream_ids: Vec<LogStreamId> = merged.keys().copied().collect();
     let width_ns = clustering.merge_width_ns.max(1);
     let plan = plan_merge(config, catalogs, &stream_ids, width_ns)?;
-    // Only compaction asks for the D0 refusal or the widened route
-    // (ADR-3853, widened route amendment), and a unit D0 routes is not
-    // widened.
+    // Only compaction, and L0 format migration through the same
+    // `build_parts`, ask for the D0 refusal or the widened route (ADR-3853,
+    // widened route amendment), and a unit D0 routes is not widened.
     let (d0, widened) = match geometry {
         GeometryCheck::Refuse(_) => {
             let d0 = geometry_refusal(
@@ -1516,8 +1517,8 @@ async fn merge_catalogs_with_geometry(
                 && scatter_widened(
                     config,
                     &plan,
-                    scatter::widen_eligible(config, catalogs, range_cut),
-                    scatter::widen_refused_before(bucket),
+                    || scatter::widen_eligible(config, catalogs, range_cut),
+                    || scatter::widen_refused_before(bucket),
                 );
             (d0, widened)
         }
