@@ -22,10 +22,11 @@
 //!     buckets of ceil(records / min(bound, records)) x N).
 //! - Both flags are refused (exit 2) with `--scenario gate`, whose own fold is
 //!   neither delayed nor measured; `resolve` and the default `all` accept them.
-//! - `--assert-bands` is refused (exit 2) without a non-zero
-//!   `--record-get-delay-ms`, and when the layout gives fewer than 2 commits
-//!   per bucket: in either case the peak and wall bands cannot tell a serial
-//!   fold from a concurrent one, and a pass would cover the GET count only.
+//! - `--assert-bands` is refused (exit 2) with a `--record-get-delay-ms`
+//!   under 10, and when the layout gives fewer than 2 commits per bucket.
+//!   Without a delay, or with one record per bucket, the peak and wall bands
+//!   cannot tell a serial fold from a concurrent one; under 10 ms the fold's
+//!   own work, which the wall band does not budget, can fail a correct fold.
 //!   The zero-delay arm of `check_fold_bands` is reached by unit tests only.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -435,6 +436,13 @@ fn check_fold_bands(
     Ok(())
 }
 
+/// The smallest record-GET delay at which the wall band is checked. The band
+/// budgets only the injected delay, so the fold's own work (bucket LISTs, the
+/// merge, the snapshot PUTs) must be small beside it: at 1 ms a concurrent fold
+/// of 200 records over 100 buckets measured 260 ms against a 150 ms midpoint,
+/// and at 10 ms the same layout passed (1,164 ms against 1,500).
+const MIN_BAND_DELAY_MS: u64 = 10;
+
 /// The flags only the resolve scenario reads: refused with `--scenario gate`,
 /// the one scenario that does not run it (`all` runs it). `--assert-bands` is
 /// also refused without a delay, and when no bucket holds two records: in
@@ -449,8 +457,10 @@ fn refuse_resolve_only_flags(args: &Args) -> Result<(), String> {
         }
         return Ok(());
     }
-    if args.assert_bands && args.record_get_delay_ms == 0 {
-        return Err("--assert-bands needs a non-zero --record-get-delay-ms".to_string());
+    if args.assert_bands && args.record_get_delay_ms < MIN_BAND_DELAY_MS {
+        return Err(format!(
+            "--assert-bands needs --record-get-delay-ms of at least {MIN_BAND_DELAY_MS}"
+        ));
     }
     let buckets = u64::from(args.resolve_shards) * u64::from(args.resolve_hours);
     let per_bucket = args.resolve_commits.div_ceil(buckets.max(1)).max(1);
@@ -995,15 +1005,17 @@ mod tests {
         );
         // Without a delay only the GET count could be checked.
         let no_delay = refuse_resolve_only_flags(&parse(&["--assert-bands"]));
-        assert!(no_delay.expect_err("refused").contains("non-zero"));
+        assert!(no_delay.expect_err("refused").contains("at least 10"));
+        let small = ["--assert-bands", "--record-get-delay-ms", "9"];
+        assert!(refuse_resolve_only_flags(&parse(&small)).is_err());
         // The default scenario, all, runs the resolve scenario too.
-        let all_bands = ["--assert-bands", "--record-get-delay-ms", "5"];
+        let all_bands = ["--assert-bands", "--record-get-delay-ms", "10"];
         assert!(refuse_resolve_only_flags(&parse(&all_bands)).is_ok());
         // One commit per bucket: a serial fold would pass, so it is refused.
         let thin = [
             "--assert-bands",
             "--record-get-delay-ms",
-            "5",
+            "10",
             "--resolve-commits",
             "100",
         ];
@@ -1020,7 +1032,7 @@ mod tests {
             "resolve",
             "--assert-bands",
             "--record-get-delay-ms",
-            "5",
+            "10",
         ];
         assert!(refuse_resolve_only_flags(&parse(&ok)).is_ok());
     }
