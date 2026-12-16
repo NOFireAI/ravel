@@ -882,8 +882,8 @@ Counts only cannot answer a combination or a phrase, so ADR-5060 decision
 3. For each referenced index, read the tail, which holds the trailer, the
    prefix, the header, the directory, OBJECTS, SPARSE and META for an
    output of up to about 1,700 objects (decision 3; above that, one more
-   read from `prefix_offset`), then the DICT block for the query token, then the payloads the
-   window needs, checking each range's crc. META carries the count-index
+   read from `prefix_offset`), then the DICT block for the query token,
+   then the payloads the window needs, checking each range's crc. META carries the count-index
    grammar version, so decision 4 (b) is checked from it before any DICT
    block or payload is read.
 4. Only then decide each output's path, once:
