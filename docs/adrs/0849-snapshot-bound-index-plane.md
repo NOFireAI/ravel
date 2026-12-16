@@ -132,6 +132,9 @@ With two-level binding an appended tail invalidates only the root (small), and
 a compacted hour invalidates only that hour's packs. A pack decoded against a
 part set it does not bind is rejected rather than trusted, unchanged.
 
+(A count index binds the content hashes of the data objects it covers, not
+a snapshot part; see the ADR-5255 count index amendment below.)
+
 ### 1a. The lifecycle is NOT inherited. It must be extended first.
 
 The draft claimed new pack suffixes inherit the existing GC lifecycle. **That is
@@ -233,6 +236,10 @@ data it never reads.
 Leaving this undefined would give an object class with no owner, reaped too
 early or never — which is how storage leaks and mysterious mid-fold failures
 both start.
+
+(ADR-5255 adds a fourth carrier, the record that publishes the covered
+parts, with protection keyed on that record; see the ADR-5255 count index
+amendment below.)
 
 ### 1b. A posting's payload is (part, entry, block bitmap), not an ordinal
 
@@ -579,6 +586,10 @@ directly, so a bound is not sufficient: `q02` needs the exact count of one
 value, and a truncated dictionary must force a scan rather than produce a
 number.
 
+(A count index bound to data-object content hashes answers COUNT without an
+erasure epoch; see the ADR-5255 count index amendment below for why the
+content binding does the epoch's job.)
+
 ### 6. Clustering is a companion, not a substitute
 
 The narrow, time-leading slice of ADR-0815 — cluster during compaction, lead
@@ -800,3 +811,40 @@ count" and the round-trip bound assumed one leaf wave.
   rejected input with a test, as section 2's `L > parallelism` case is.
 
 Refs: #2707
+
+## Amendment (2026-12-16, ADR-5255): a count index bound to data objects
+
+<!-- amendment-applies: sections="1. Packs are immutable, content-addressed, and snapshot-bound|1a. The lifecycle is NOT inherited. It must be extended first.|5. Three physical plans" pointer="ADR-5255 count index amendment" -->
+
+ADR-5255 (Accepted 2026-12-16) adds a derived index that this ADR's model
+does not describe. It changes three things here, for that index only. The
+snapshot-bound kinds (`.npost`, `.kidx`) are unchanged.
+
+- **Binding (section 1).** The count index binds the ordered content hashes
+  of the L1 data objects of one compaction output, plus the column, the
+  token class and a tokenizer identifier. It does not bind a snapshot part.
+  A refold that rewrites a part without touching the objects leaves the
+  index valid. It is valid only when the snapshot serves exactly the
+  objects it lists (ADR-5255 decision 4).
+- **A fourth carrier (section 1a).** The record that publishes the covered
+  parts (`CompactionRecord` or `RewriteRecord` field 12) names the index
+  before any fold can. Protection and deletion key on that record, as they
+  do for the parts. The `.csnap` part header carries a reference for the
+  reader. The index lives in its own derived-index container under a new
+  `cidx/` key prefix (ADR-5255 decisions 3 to 5 and 8).
+- **No erasure epoch for COUNT (section 5).** Section 5 asks every pack
+  that answers a COUNT to carry an erasure epoch, because a rule keyed on
+  listed `.dreq` objects breaks once a `.dreq` is reaped. For an index bound
+  to data-object content hashes, the binding does the epoch's job:
+  - while the `.dreq` is listed, every overlapping output takes the verify
+    path;
+  - after the rewrite, a pre-erasure index lists content hashes the
+    snapshot no longer serves, so it can only be `stale`;
+  - the `.dreq` is kept until no snapshot inside the protection horizon
+    serves the pre-rewrite parts (ADR-4747).
+
+  ADR-5255 decision 9 gives the argument, and its test
+  `stale_index_rejected_after_dreq_reaped` pins it. A snapshot-bound pack
+  that answers COUNT still needs section 5's epoch.
+
+Refs: #5255
