@@ -252,30 +252,28 @@ pub struct CountIter<'a> {
 
 impl CountIter<'_> {
     fn step(&mut self) -> Option<Result<(u64, u64), CountIndexError>> {
-        loop {
-            let seg = match self.seg {
-                Some(s) => s,
-                None => {
-                    let s = self.segments.next()?;
-                    self.seg = Some(s);
-                    self.pos = 0;
-                    self.prev = None;
-                    s
-                }
-            };
-            if self.pos < seg.closed.len() {
-                return Some(self.decode_pair(seg));
+        let seg = match self.seg {
+            Some(s) => s,
+            None => {
+                let s = self.segments.next()?;
+                self.seg = Some(s);
+                self.pos = 0;
+                self.prev = None;
+                s
             }
-            self.seg = None;
-            let closed_ok = match self.prev {
-                Some(p) => p < seg.last_block,
-                None => seg.first_block == seg.last_block,
-            };
-            if !closed_ok || seg.last_count == 0 {
-                return Some(Err(CountIndexError::CorruptCounts));
-            }
-            return Some(Ok((seg.last_block, u64::from(seg.last_count))));
+        };
+        if self.pos < seg.closed.len() {
+            return Some(self.decode_pair(seg));
         }
+        self.seg = None;
+        let closed_ok = match self.prev {
+            Some(p) => p < seg.last_block,
+            None => seg.first_block == seg.last_block,
+        };
+        if !closed_ok || seg.last_count == 0 {
+            return Some(Err(CountIndexError::CorruptCounts));
+        }
+        Some(Ok((seg.last_block, u64::from(seg.last_count))))
     }
 
     fn decode_pair(&mut self, seg: &Segment) -> Result<(u64, u64), CountIndexError> {
@@ -1610,9 +1608,9 @@ fn keep_best(cands: &mut Vec<Candidate>, parts: &[WorkerResult], order: &[usize]
 /// are moved into the output, never decoded or copied, and each worker's
 /// table and filter are freed as soon as its pass ends. Before every
 /// allocation the merge checks it against that bound; one that would pass
-/// it abandons the output (`AbandonCause::MergeOverBudget`) instead. A
-/// `merge_budget` of [`merge_scratch_bytes`] for the worker count never
-/// abandons.
+/// it abandons the output (`AbandonCause::MergeOverBudget`) instead, as does
+/// a failed allocation. With a `merge_budget` of [`merge_scratch_bytes`] for
+/// the worker count, no check fails.
 pub fn merge_workers(
     mut parts: Vec<WorkerResult>,
     first_block_ordinals: &[u64],
@@ -2078,8 +2076,9 @@ mod tests {
         merge_workers(parts, &ordinals, merge_scratch_bytes(workers)).unwrap()
     }
 
-    /// 512 cases. Across them, most cases emit terms and most evict: the
-    /// exactness below is checked under eviction, not only beside it.
+    /// 512 cases, plus the checked-in seeds. At least nine in ten cases emit
+    /// terms (single builder and merge both) and at least nine in ten evict,
+    /// so the exactness below is checked under eviction, not only beside it.
     #[test]
     fn builder_exact_against_unbounded_census() {
         let cases = 512u32;
@@ -2749,6 +2748,24 @@ mod tests {
         // Its second occurrence is a filter refusal.
         assert_eq!(out.stats.filter_refusals, 1);
         assert_eq!(emitted(&out), BTreeSet::from([b"small".to_vec()]));
+    }
+
+    /// Two builders under one seed fill identical filters and tables from
+    /// one corpus, so a property-test case replays from its seed; another
+    /// seed hashes differently.
+    #[test]
+    fn seeded_hashing_replays() {
+        let corpus = churn_corpus(80, 40);
+        let run = |seed: u64| {
+            let mut b = CountIndexBuilder::with_seed(10_000, TOKENIZER_ID, seed).unwrap();
+            feed(&mut b, &corpus);
+            let hashes: Vec<u64> = b.slab.iter().map(|e| e.hash).collect();
+            (b.filter.words.clone(), hashes, b.evictions, b.refusals)
+        };
+        let first = run(7);
+        assert!(first.2 > 0, "no eviction filled the filter");
+        assert_eq!(run(7), first);
+        assert_ne!(run(8).0, first.0);
     }
 
     #[test]
