@@ -6,6 +6,21 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-16
+
+### Fixed
+
+- **The catalog record caches charge the shared memory budget instead of
+  carving it.** In 0.38.0 the record caches' process-wide budget (2% of the
+  memory budget by default) was carved out of the SQL and fetch memory whether
+  the caches held anything or not, so a statement whose memory sat near the
+  limit spilled to disk: ClickBench q33 went from 3.3 s to 7.4 s hot on a
+  25.8 GB budget. The caches now charge the shared budget for the bytes they
+  hold, and decline an entry when it is full
+  (`ravel_catalog_record_cache_declined_total`). An explicit
+  `--catalog-record-cache-max-bytes` above the shared remainder is refused at
+  startup (issue #5247).
+
 ## [0.38.0] - 2026-12-15
 
 **Upgrade: `rate` and `increase` can give lower values on a new or reset
