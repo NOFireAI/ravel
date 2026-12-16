@@ -4,7 +4,7 @@ Status: Accepted (2026-10-14).
 Partly implemented: D1 to D4 are in `crates/ravel-maintain/src/rlog.rs`,
 `crates/ravel-maintain/src/config.rs` and `crates/ravel-logseg/src/ranged.rs`;
 D5's `--merge-cursor-budget-bytes` flag is not built
-(`services/ravel-cli/src/main.rs` has the other three flags only).
+(`services/ravel-cli/src/main.rs` has the other three flags only) (superseded: see the 2026-12-16 flag amendment below, the flag is built on `compact-tenant`).
 
 Extends ADR-0032 (RLOG L0→L1 compaction) and the ADR-0065 decision-4 memory
 model as amended by issues #711 (memory split target), #748 (row-group fetch,
@@ -322,6 +322,7 @@ the deliberate, visible outcome; the operator lowers N or sets the
 budget explicitly.
 
 Until D5's `--merge-cursor-budget-bytes` flag exists there is no way to
+(superseded: see the 2026-12-16 flag amendment below)
 set the budget explicitly, so "carries the default" is currently exact.
 When that flag lands, explicitness travels as an `Option` from the flag
 into the walk rather than being inferred by comparing the resolved value
@@ -336,7 +337,8 @@ value is honored undivided too.
 `CompactorConfig` exactly as `--max-flush-lifetime` already is. Necessary
 regardless of D1-D4 (today an operator cannot even trade part size against
 memory), not sufficient alone (no setting of the existing knobs bounds the
-cursor fan-out term).
+cursor fan-out term). Only `compact-tenant` gained the flag: see the
+2026-12-16 flag amendment below.
 
 ### The memory bound, as an operator evaluates it
 
@@ -706,3 +708,26 @@ a precondition for enabling the route by default. Keyed and mixed buckets
 keep the merge this ADR and ADR-3853 describe. The scratch the route needs
 is ADR-3853 D2's scratch directory, not the in-bucket temporary objects
 alternative A weighed, so the key layout is unchanged.
+
+## Amendment (2026-12-16): `--merge-cursor-budget-bytes` is built, on `compact-tenant` only (issue #5187)
+
+<!-- amendment-supersedes: phrase="flag is not built" pointer="2026-12-16 flag amendment" -->
+<!-- amendment-supersedes: phrase="flag exists there is no way to" pointer="2026-12-16 flag amendment" -->
+<!-- amendment-applies: sections="D5. CLI exposure" pointer="2026-12-16 flag amendment" -->
+
+`maintain compact-tenant --merge-cursor-budget-bytes` is built (issue
+#5187, task T1). Explicitness travels as an `Option` from the flag into the
+walk, as the decision 4 note above anticipated, so a flag equal to the
+default is passed through undivided too. Each bucket gets the flag's value
+as its merge cursor budget and RLOG resident ceiling, never divided by
+`--bucket-concurrency`, so N concurrent buckets may hold N times it. The
+flag is refused at zero and, when the host memory is known, when N times it
+exceeds the host's memory less the overhead reserve; `run_logged` makes both
+refusals before any store request.
+
+Departure from D5: D5 says `compact-bucket` gains the flag as well. It does
+not, and a test (`merge_cursor_budget_flag_is_compact_tenant_only` in
+`services/ravel-cli/src/main.rs`) pins that. A single bucket has no
+bucket-concurrency division for the flag to bypass, so the flag would add
+nothing there that the default does not already give at N=1, and a second
+spelling would be a second surface to keep in step with the first.

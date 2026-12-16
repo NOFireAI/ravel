@@ -193,7 +193,7 @@ default (`DEFAULT_MERGE_CURSOR_BUDGET_BYTES`, 20 GiB, crates/ravel-maintain/
 src/config.rs:1730; the test is at maintain.rs:1651) and then sets the bucket's
 resident ceiling to its own budget (maintain.rs:1655). With the default
 budget each of N buckets gets 20 GiB / N as budget and ceiling. No
-`compact-tenant` flag sets the cursor budget today: `build_compactor_config`
+`compact-tenant` flag sets the cursor budget today (superseded by the 2026-12-16 flag amendment below): `build_compactor_config`
 builds its config from `CompactorConfig::default()` (maintain.rs:503 to 519),
 `ScratchArgs::options` passes `merge_resident_ceiling_bytes: None`
 (services/ravel-cli/src/main.rs:2401), and the only non-test caller of
@@ -250,10 +250,23 @@ CPU was 597.9 core-seconds for the pass at 3, and the added time sits inside
 part PUTs (93.7 s against 16.9 s summed over shard 1). The default split
 does not leave the 801-input buckets a budget at 3, where five buckets were
 refused, and an operator cannot change that today because no flag sets the
-cursor budget. Issue #5187 plans a `compact-tenant` flag for it (task T1 of
+cursor budget (superseded by the 2026-12-16 flag amendment below). Issue #5187 plans a `compact-tenant` flag for it (task T1 of
 the plan posted there) and the measurement that chooses the setting and the
 budget for the benchmark; this ADR does not predict it.
 
 Rejected alternative 1 said bucket concurrency "is the right setting once
 rows are spread". That holds only together with a cursor budget sized to the
 corpus, which needs the flag above first.
+
+## Amendment (2026-12-16): `compact-tenant --merge-cursor-budget-bytes` sets the cursor budget (issue #5187)
+
+<!-- amendment-supersedes: phrase="flag sets the cursor budget today" pointer="2026-12-16 flag amendment" -->
+<!-- amendment-supersedes: phrase="no flag sets the" pointer="2026-12-16 flag amendment" -->
+
+The 2026-12-15 amendment says no flag sets the cursor budget. Issue #5187
+task T1 added one: `maintain compact-tenant --merge-cursor-budget-bytes`.
+When given, each bucket's merge cursor budget and resident ceiling is the
+flag's value, undivided by the bucket concurrency, instead of the default
+20 GiB divided by it. Without it the behaviour the 2026-12-15 amendment
+measured is unchanged. The measurement that chooses the setting is still
+the one #5187 plans; this amendment records no figure.
