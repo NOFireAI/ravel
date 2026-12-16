@@ -26,8 +26,8 @@ use ravel_object_store::{
     Version, list_all,
 };
 use ravel_proto::catalog::v1::{
-    ColumnStatsSegment, SnapshotColumnStatsPartRef, SnapshotEntry, SnapshotHead,
-    SnapshotKeyIndexLeafRef, SnapshotPartRef, SnapshotPostingsRef,
+    ColumnStatsSegment, CountIndexCatalogRef, SnapshotColumnStatsPartRef, SnapshotEntry,
+    SnapshotHead, SnapshotKeyIndexLeafRef, SnapshotPartRef, SnapshotPostingsRef,
 };
 use ravel_proto::commit::v1::{CommitRecord, CompactionPart, CompactionRecord, RewriteRecord};
 use ravel_segment::{ExpectedIdentity, ReaderLimits, SegmentError};
@@ -55,6 +55,8 @@ use crate::snapshot_format::{
 };
 use crate::tenant_config::DeclaredTypedColumn;
 
+mod count_index_refs;
+use count_index_refs::CountIndexRefs;
 mod series_index;
 pub use series_index::SeriesIndexOverCapPart;
 pub(crate) use series_index::{
@@ -736,8 +738,8 @@ type BucketListing = (u32, u32, Vec<ObjectMeta>);
 
 /// A decoded snapshot part's entries and the reservation that charges their
 /// decoded body to the catalog's memory budget, held together until the
-/// entries drop.
-pub(crate) type ChargedEntries = (Vec<SnapshotEntry>, Reservation);
+/// entries drop, and the count-index references its header carries.
+pub(crate) type ChargedEntries = (Vec<SnapshotEntry>, Reservation, Vec<CountIndexCatalogRef>);
 
 /// Whether `err` is `Catalog::load_part_entries` refusing a part whose header
 /// names another tenant, the one load failure that is an isolation breach.
@@ -5228,8 +5230,11 @@ impl Catalog {
             // reservations for the rest of this attempt, as long as `entries`
             // holds what they charge for. `previous_parts_attempted` counts
             // the previous parts the load tried to read; on a rebuild the
-            // parts after it are unread.
+            // parts after it are unread. `count_index_refs` starts from the
+            // previous parts' headers and takes each classified live record's
+            // field 12 (ADR-5255 decision 5).
             let mut previous_parts_attempted = 0usize;
+            let mut count_index_refs = CountIndexRefs::default();
             let (mut entries, buckets, rebuilt, previous_entries_len, _previous_charge) =
                 match &head_state {
                     HeadState::Valid { head, .. } => match self
@@ -5239,6 +5244,7 @@ impl Catalog {
                             &mut held_open_probe_cache,
                             &mut previous_parts_attempted,
                             &mut counters,
+                            &mut count_index_refs,
                         )
                         .await
                     {
@@ -5284,6 +5290,7 @@ impl Catalog {
                                 tenant = %tenant.to_hex(),
                                 "previous snapshot part unreadable, rebuilding from commit layout"
                             );
+                            count_index_refs = CountIndexRefs::default();
                             let buckets = self
                                 .discover_buckets(
                                     tenant,
@@ -5407,6 +5414,7 @@ impl Catalog {
                         &mut counters,
                         &mut layout_drift_count,
                         &mut coverage,
+                        &mut count_index_refs,
                     )
                     .await?;
                 for (entry, is_canonical) in contribution {
@@ -5477,6 +5485,7 @@ impl Catalog {
                         &mut counters,
                         &mut layout_drift_count,
                         &mut coverage,
+                        &mut count_index_refs,
                         true,
                     )
                     .await?;
@@ -5499,6 +5508,7 @@ impl Catalog {
                         &mut counters,
                         &mut layout_drift_count,
                         &mut coverage,
+                        &mut count_index_refs,
                     )
                     .await?;
             } else if refold_only && reconcile_watermark.is_some() {
@@ -5523,6 +5533,7 @@ impl Catalog {
                         &mut counters,
                         &mut layout_drift_count,
                         &mut coverage,
+                        &mut count_index_refs,
                     )
                     .await?;
             } else if let Some(watermark_hour_old) = reconcile_watermark {
@@ -5558,6 +5569,7 @@ impl Catalog {
                         &mut counters,
                         &mut layout_drift_count,
                         &mut coverage,
+                        &mut count_index_refs,
                         held_open.is_some_and(|held| (held.0..=held.1).contains(hour)),
                     )
                     .await?;
@@ -5659,6 +5671,7 @@ impl Catalog {
                                 &mut counters,
                                 &mut layout_drift_count,
                                 &mut coverage,
+                                &mut count_index_refs,
                                 false,
                             )
                             .await?;
@@ -5698,6 +5711,7 @@ impl Catalog {
                         &mut counters,
                         &mut layout_drift_count,
                         &mut coverage,
+                        &mut count_index_refs,
                     )
                     .await?;
             }
@@ -5843,13 +5857,14 @@ impl Catalog {
                             (span.min_hour, span.watermark_hour)
                         };
                         let part_entries = &entries[span.start..span.end];
-                        let bytes = snapshot_format::encode_part_ranged(
+                        let bytes = snapshot_format::encode_part_with_count_indexes(
                             tenant.0,
                             signal_num,
                             shard_ceiling,
                             min_hour,
                             watermark,
                             part_entries,
+                            &count_index_refs.for_entries(part_entries),
                         )?;
                         let hash = blake3::hash(&bytes);
                         Ok(SpanEncoding {
@@ -6964,6 +6979,10 @@ impl Catalog {
     /// `parts_attempted` ends as the number of leading parts this load tried
     /// to read, the failed one included, so on a failure the parts after it
     /// are the ones it never read.
+    ///
+    /// Each part header's count-index references go into `count_index_refs`,
+    /// so a part re-encoded around a record this fold does not re-read keeps
+    /// that record's reference (ADR-5255 decision 5).
     async fn load_previous_entries(
         &self,
         tenant: &TenantHash,
@@ -6971,17 +6990,19 @@ impl Catalog {
         probe_cache: &mut HashMap<String, ChargedEntries>,
         parts_attempted: &mut usize,
         counters: &mut RequestCounters,
+        count_index_refs: &mut CountIndexRefs,
     ) -> Result<(Vec<SnapshotEntry>, Vec<Reservation>), CatalogError> {
         let mut entries = Vec::new();
         let mut reservations = Vec::with_capacity(head.parts.len());
         for part_ref in &head.parts {
             *parts_attempted += 1;
-            let (part_entries, reservation) = match probe_cache.remove(&part_ref.key) {
+            let (part_entries, reservation, part_refs) = match probe_cache.remove(&part_ref.key) {
                 Some(cached) => cached,
                 None => self.load_part_entries(tenant, part_ref, counters).await?,
             };
             entries.extend(part_entries);
             reservations.push(reservation);
+            count_index_refs.carry(part_refs);
         }
         Ok((entries, reservations))
     }
@@ -7049,7 +7070,7 @@ impl Catalog {
         )?;
         let decoded = snapshot_format::decode_part(data, &limits)
             .map_err(|err| part_decode_error(&part_ref.key, err))?;
-        Ok((decoded.entries, reservation))
+        Ok((decoded.entries, reservation, decoded.header.count_indexes))
     }
 
     /// Before this attempt's first PUT, refuse the fold if a previous HEAD
@@ -7742,6 +7763,7 @@ impl Catalog {
                 counters,
                 layout_drift_count,
                 coverage,
+                &mut CountIndexRefs::default(),
             )
             .await
         {
@@ -7789,6 +7811,7 @@ impl Catalog {
         counters: &mut RequestCounters,
         layout_drift_count: &mut u64,
         coverage: &mut declared_stats::StampCoverage,
+        count_index_refs: &mut CountIndexRefs,
         held_open: bool,
     ) -> Result<(), CatalogError> {
         // A bucket with only immutable L0 records cannot have changed since it
@@ -7837,6 +7860,7 @@ impl Catalog {
                 counters,
                 layout_drift_count,
                 coverage,
+                count_index_refs,
             )
             .await?;
         let mut desired = dedup_contribution(contribution);
@@ -7913,6 +7937,7 @@ impl Catalog {
         counters: &mut RequestCounters,
         layout_drift_count: &mut u64,
         coverage: &mut declared_stats::StampCoverage,
+        count_index_refs: &mut CountIndexRefs,
     ) -> Result<u64, CatalogError> {
         if refold_request.is_empty() {
             return Ok(0);
@@ -7961,6 +7986,7 @@ impl Catalog {
                 counters,
                 layout_drift_count,
                 coverage,
+                count_index_refs,
                 false,
             )
             .await?;
@@ -8012,6 +8038,7 @@ impl Catalog {
         counters: &mut RequestCounters,
         layout_drift_count: &mut u64,
         coverage: &mut declared_stats::StampCoverage,
+        count_index_refs: &mut CountIndexRefs,
     ) -> Result<BucketContribution, CatalogError> {
         let mut l0_keys: Vec<&str> = Vec::new();
         let mut compaction_keys: Vec<&str> = Vec::new();
@@ -8153,6 +8180,12 @@ impl Catalog {
             {
                 continue;
             }
+            count_index_refs.observe(
+                record.shard,
+                record.ingest_hour_bucket,
+                &record.input_set_hash,
+                record.count_index.as_ref(),
+            );
             for part in &record.parts {
                 let entry = build_l1_snapshot_entry(ckey, record, part, coverage)?;
                 contributed.push((entry, true));
@@ -8166,6 +8199,12 @@ impl Catalog {
             if superseded_records.contains(rkey.as_str()) {
                 continue;
             }
+            count_index_refs.observe(
+                record.shard,
+                record.ingest_hour_bucket,
+                &record.input_set_hash,
+                record.count_index.as_ref(),
+            );
             for part in &record.parts {
                 let entry = build_rewrite_l1_snapshot_entry(rkey, record, part)?;
                 contributed.push((entry, true));
@@ -19171,7 +19210,7 @@ pub(crate) mod tests {
         // re-encoded part always writes a fresh `.cstat`), so assert the
         // re-read directly.
         let prev = read_signal_head(store.as_ref(), Signal::Logs).await;
-        let (entries, _reservation) = catalog
+        let (entries, _reservation, _) = catalog
             .load_part_entries(&tenant(), &prev.parts[0], &mut RequestCounters::default())
             .await
             .expect("previous part entries");

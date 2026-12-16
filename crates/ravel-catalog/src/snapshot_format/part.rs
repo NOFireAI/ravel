@@ -15,7 +15,7 @@
 //! ```
 
 use prost::Message;
-use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotPartHeader};
+use ravel_proto::catalog::v1::{CountIndexCatalogRef, SnapshotEntry, SnapshotPartHeader};
 
 use super::error::SnapshotFormatError;
 use super::{MAGIC, MIN_ENVELOPE_LEN, RESERVED, VERSION, ZSTD_LEVEL};
@@ -62,6 +62,31 @@ pub fn encode_part_ranged(
     watermark_hour: u32,
     entries: &[SnapshotEntry],
 ) -> Result<Vec<u8>, SnapshotFormatError> {
+    encode_part_with_count_indexes(
+        tenant_hash,
+        signal,
+        shard_count,
+        min_hour,
+        watermark_hour,
+        entries,
+        &[],
+    )
+}
+
+/// [`encode_part_ranged`] with `count_indexes` in the header (ADR-5255
+/// decision 5): the fold's copy of each live record's `CountIndexRef` for the
+/// records this part's level-1 entries come from. An empty slice encodes
+/// byte-for-byte what [`encode_part_ranged`] writes, so a part with no
+/// reference keeps its content address.
+pub fn encode_part_with_count_indexes(
+    tenant_hash: [u8; 16],
+    signal: u32,
+    shard_count: u32,
+    min_hour: u32,
+    watermark_hour: u32,
+    entries: &[SnapshotEntry],
+    count_indexes: &[CountIndexCatalogRef],
+) -> Result<Vec<u8>, SnapshotFormatError> {
     validate_entries(entries, min_hour, watermark_hour)?;
     frame_part(
         tenant_hash,
@@ -70,6 +95,7 @@ pub fn encode_part_ranged(
         min_hour,
         watermark_hour,
         entries,
+        count_indexes,
     )
 }
 
@@ -92,6 +118,7 @@ pub fn encode_part_ranged_unvalidated(
         min_hour,
         watermark_hour,
         entries,
+        &[],
     )
 }
 
@@ -104,6 +131,7 @@ fn frame_part(
     min_hour: u32,
     watermark_hour: u32,
     entries: &[SnapshotEntry],
+    count_indexes: &[CountIndexCatalogRef],
 ) -> Result<Vec<u8>, SnapshotFormatError> {
     let mut entries_raw = Vec::new();
     for entry in entries {
@@ -123,7 +151,7 @@ fn frame_part(
         entry_count: entries.len() as u64,
         entries_uncompressed_len,
         min_hour,
-        count_indexes: Vec::new(),
+        count_indexes: count_indexes.to_vec(),
     };
     let header_bytes = header.encode_to_vec();
     let header_len =
