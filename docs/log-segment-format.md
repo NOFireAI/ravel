@@ -1804,6 +1804,17 @@ negative prunes, and the exact scan re-tokenizes with the current rules,
 so no wrong row is returned. Re-ingesting or compacting the object
 rewrites its tokens under the current rules.
 
+The tokenizer carries an identifier, `ravel_codec::tokenizer::TOKENIZER_ID`,
+of two parts: `rules`, which moves when any rule above changes (the split,
+the fold, the dropped marks, the 64-byte truncation), and `tables`, the first
+16 bytes of a blake3 digest of the per-character Unicode answers the
+tokenizer uses, which moves only when one of those answers changes. Two
+tests pin it: `tokenizer_tables_digest_matches_constant` recomputes the
+digest and compares it with the constant, and `tokenizer_rules_pin` holds
+fixed inputs and their exact token sequences. A change to either part makes
+every count index built under the old identifier incompatible (ADR-5255
+decision 2).
+
 A multi-token query word is a phrase: the scan requires all its tokens to
 be present, in order, in the tokenized field value; a single-token word
 requires containment.
