@@ -17,7 +17,9 @@ use logs_ingest_cpu::{
     RunReport, ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
 };
 use logs_ingest_cpu::{
-    AccountRow, FixtureStats, Source, StageFigure, account_table, accounts, inside_band,
+    AccountRow, CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, FixtureStats,
+    GROUPED_EXPECTED_CPU_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source, StageFigure,
+    account_table, accounts, inside_band,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -588,13 +590,65 @@ fn rows_per_object_bands_follow_the_size_trigger_estimate() {
     }
 }
 
-/// The process CPU per line each shape's runs of 2026-12-07 measured at
-/// their median lands inside that shape's own band and outside the other's.
+/// Each shape's band is its measured (min, max) widened by 12% on each side
+/// and rounded outward to a 0.5 µs step, so it holds the measured range and
+/// rejects a 25% regression and a 25% drop.
+#[test]
+fn cpu_bands_follow_their_measured_ranges() {
+    let step = |v: f64, round: fn(f64) -> f64| round(v / 0.5) * 0.5;
+    let shapes = [
+        (
+            RequestShape::Cluster,
+            CLUSTER_EXPECTED_CPU_US_PER_LINE,
+            CLUSTER_MEASURED_CPU_US_PER_LINE,
+        ),
+        (
+            RequestShape::Grouped,
+            GROUPED_EXPECTED_CPU_US_PER_LINE,
+            GROUPED_MEASURED_CPU_US_PER_LINE,
+        ),
+    ];
+    for (shape, band, (min, max)) in shapes {
+        let name = shape.name();
+        assert_eq!(shape.expected_cpu_us_per_line(), band, "{name}");
+        let (lo, hi) = band;
+        assert_eq!(
+            lo.to_bits(),
+            step(min * 0.88, f64::floor).to_bits(),
+            "{name}: lo {lo} for min {min}"
+        );
+        assert_eq!(
+            hi.to_bits(),
+            step(max * 1.12, f64::ceil).to_bits(),
+            "{name}: hi {hi} for max {max}"
+        );
+        assert!(
+            inside_band(band, &[min]),
+            "{name}: min {min} outside {band:?}"
+        );
+        assert!(
+            inside_band(band, &[max]),
+            "{name}: max {max} outside {band:?}"
+        );
+        assert!(
+            !inside_band(band, &[max * 1.25]),
+            "{name}: 25% above max inside {band:?}"
+        );
+        assert!(
+            !inside_band(band, &[min * 0.75]),
+            "{name}: 25% below min inside {band:?}"
+        );
+    }
+}
+
+/// The median process CPU per line each shape measured in
+/// benchmarks/logs-ingest-cpu/band-2026-12-16.md lands inside that shape's
+/// own band and outside the other's.
 #[test]
 fn each_shape_checks_cpu_against_its_own_band() {
     let healthy = [
-        (RequestShape::Cluster, 33.23),
-        (RequestShape::Grouped, 13.21),
+        (RequestShape::Cluster, 17.87),
+        (RequestShape::Grouped, 7.65),
     ];
     for (shape, cpu) in healthy {
         assert!(
@@ -606,10 +660,15 @@ fn each_shape_checks_cpu_against_its_own_band() {
     }
     assert!(!inside_band(
         RequestShape::Cluster.expected_cpu_us_per_line(),
-        &[13.21]
+        &[7.65]
     ));
     assert!(!inside_band(
         RequestShape::Grouped.expected_cpu_us_per_line(),
+        &[17.87]
+    ));
+    // The cluster median of the 2026-12-07 runs, healthy then.
+    assert!(!inside_band(
+        RequestShape::Cluster.expected_cpu_us_per_line(),
         &[33.23]
     ));
     assert!(!inside_band((1.0, 2.0), &[]));
