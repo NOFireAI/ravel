@@ -36,12 +36,12 @@ the pre-registered HIT; the orchestrator decides.
   resident read.
 - **Which ratio maps to the change being built.** R_default. A compaction
   unit that today stays on the single-level merge at the default ceiling
-  runs `resident`; with the new knob it would run the scatter route. This
-  report did not measure the scatter route at the default 20 GiB ceiling
-  (its read mode there is not known from these runs), so R_default is the
-  scatter route as the harness forces it (4 GiB ceiling, cursor read)
-  against what production runs today. Whether the scatter route keeps its
-  figure when its read is `resident` is open.
+  runs `resident`; with the new knob it would run the scatter route. On the
+  code measured here the scatter route cannot run at the default 20 GiB
+  ceiling: it is attempted only on a cursor-mode plan (see Decision), so
+  R_default is the scatter route as the harness forces it (4 GiB ceiling,
+  cursor read) against what production runs today. A resident-read scatter
+  run exists only with the widening of #5282, and the M2 sweep measures it.
 - C-sc ratios of scratch written to stored bytes: **1.6418, 1.6418,
   1.6418** (at most 3.0). `run.route` is `scatter` with zero fallback rows in
   all three runs. `run.output_identity` (`l1_segments_blake3` and
@@ -177,8 +177,13 @@ compaction path does not use. The likely cause is the host: the bench
 derives the L1 part memory target from host memory
 (`detect_host_memory_total_bytes` in the bench), and the two rounds ran on
 hosts whose MemTotal differs (32,132,556 kB in round one, 32,132,564 kB
-here), which can move part boundaries and so the output bytes. This is not
-proven by a run that prints the part target. Within each round the hashes
+here), which can move part boundaries and so the output bytes. The bench
+prints `resolved.l1_part_memory_target_bytes` on every run; derived from
+each host's MemTotal (a 2 GiB reserve, less the 20 GiB cursor budget,
+divided by 8), the target is 1,160,177,152 bytes for round one and
+1,160,178,176 bytes here, 1 KiB apart (derived, not read back from the
+kept JSON). That the 1 KiB difference moved a part boundary is the
+remaining step, not shown here. Within each round the hashes
 are equal across C-si and C-sc, which is the check this report relies on. Peak resident bytes in run 1: 4,472,324,571.
 
 ## Arm C-si4 (single level flags plus the 4 GiB ceiling, cluster shape)

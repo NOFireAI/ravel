@@ -188,9 +188,10 @@ two-level or single-level merge. With `--scatter` and without
 `--scatter-scratch-need-percent`, the bin's scratch need is 130 percent
 (its `SCATTER_SCRATCH_NEED_PERCENT` constant), the two-level merge's figure
 and the compactor's default before that amendment, not the compactor's
-default of 300 since. Recorded scatter runs in this directory pass the need
-explicitly: earlier reports give 600, and `scatter-widen-m1.md` is a 300
-percent run. To bring a bucket of a few dozen objects
+default of 300 since. Recorded runs of this bin pass the need explicitly:
+earlier reports give 600, and `scatter-widen-m1.md` is a 300 percent run.
+`scatter-scratch-def6-2026-12-14.md` records real shard-hour scatter runs at
+the compactor's own default of 300. To bring a bucket of a few dozen objects
 onto the route, lower the part and run targets (see "Objects from a
 directory and the run census"):
 
