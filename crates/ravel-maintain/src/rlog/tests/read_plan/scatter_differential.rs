@@ -33,6 +33,10 @@
 //! changing mid-run, one absent on some inputs) with a part cut inside a
 //! stream, and the route builds the unit. Every unit the route builds logs
 //! the run-form cells and sets its batches handed the writers.
+//! The `widened` tests (ADR-3853, widened route amendment) set
+//! [`CompactorConfig::rlog_scatter_min_unit_rows`] on units D0 leaves on the
+//! single-level merge, and compare the route and its refusals with that
+//! merge.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
@@ -2570,7 +2574,10 @@ async fn widened_legs(
     );
     assert!(widened_flag(&refused), "{name}");
     let line = refused.run.line("scatter route refused the unit");
-    assert!(line.contains(" fallback=\"single_level\""), "{name}: {line}");
+    assert!(
+        line.contains(" fallback=\"single_level\""),
+        "{name}: {line}"
+    );
     assert!(line.contains(" reason=\"scratch_need\""), "{name}: {line}");
     assert!(
         line.contains("the single-level merge builds it"),
@@ -2594,16 +2601,21 @@ async fn widened_legs(
 /// `None` leaves the unit on the single-level merge, `Some(0)` builds it
 /// through the route, and a refusal during the spill hands it to the
 /// single-level merge, never the two-level one; all three publish the same
-/// bytes. The store requests of the first two legs are pinned: the route
-/// issues the single-level merge's 25 block GETs and 505 part PUTs.
+/// bytes. The store requests of the legs are pinned: the route issues the
+/// single-level merge's 25 block GETs and 505 part PUTs, and a unit refused
+/// during its spill issues 50 block GETs, the spill's reads and then the
+/// single-level merge's own.
 #[tokio::test]
 async fn widened_unit_publishes_the_single_level_bytes() {
     let fixture = f2();
     let base = f2_config(&fixture).await;
-    let [off, built, _refused] =
+    let [off, built, refused] =
         widened_legs("widen-resident", &fixture, &base, MergeReadMode::Resident).await;
-    let (o, b) = (&off.run.report, &built.run.report);
-    assert_eq!(o.part_put.requests, b.part_put.requests, "the same part PUTs");
+    let (o, b, r) = (&off.run.report, &built.run.report, &refused.run.report);
+    assert_eq!(
+        o.part_put.requests, b.part_put.requests,
+        "the same part PUTs"
+    );
     assert_eq!(
         (o.block_read.requests, o.part_put.requests),
         (25, 505),
@@ -2613,6 +2625,11 @@ async fn widened_unit_publishes_the_single_level_bytes() {
         (b.block_read.requests, b.part_put.requests),
         (25, 505),
         "the route's block GETs and part PUTs"
+    );
+    assert_eq!(
+        (r.block_read.requests, r.part_put.requests),
+        (50, 505),
+        "a refusal during the spill, then the single-level merge's own reads"
     );
 }
 
@@ -2862,7 +2879,11 @@ async fn widened_route_is_not_reached_by_the_erasure_rewrite() {
     assert_eq!(build.drops[0].dropped_count, warn);
     let report = ledger.report();
     assert_eq!(
-        (report.scatter_rows, report.fallback_rows, report.fallback_reason),
+        (
+            report.scatter_rows,
+            report.fallback_rows,
+            report.fallback_reason
+        ),
         (0, 0, None)
     );
     assert_eq!(report.scratch_write_bytes, 0);
@@ -2941,4 +2962,3 @@ async fn widened_unit_under_a_cpu_budget_runs_on_its_cores() {
         assert!((1..=budget).contains(&peak), "{name}: {line}");
     }
 }
-
