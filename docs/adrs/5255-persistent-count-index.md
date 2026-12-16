@@ -30,8 +30,11 @@ the order of decision 12 and nothing else.
 
 ## Context
 
-File and line citations are at main `83421e67c`. ADR-5060 is cited as
-`5060.md:N` and ADR-5165 as `5165.md:N`, both under `docs/adrs/`.
+File and line citations into code and into the other documents are at main
+`83421e67c`. Citations into ADR-0849, ADR-4233, ADR-4747, ADR-5060 and
+ADR-5165 are to those files as they stand with this ADR's amendments
+applied. ADR-5060 is cited as `5060.md:N` and ADR-5165 as `5165.md:N`, both
+under `docs/adrs/`.
 
 ### What S1b measured
 
@@ -277,6 +280,18 @@ sections (kind 1, count index):
 trailer (16 B):  prefix_offset u64 | trailer_crc32c u32 | "RDXT"
 ```
 
+- **Byte order in the object.** The writer stores DICT and PAYLOAD first,
+  then OBJECTS, SPARSE and META, then the prefix with the header and the
+  directory, then the trailer. `prefix_offset` locates the prefix. A reader
+  makes one ranged read of the last 64 KiB. For an output of up to about
+  1,700 objects, that read holds the trailer, the prefix, the header, the
+  directory, OBJECTS, SPARSE and META. Above that, it makes one more read
+  from `prefix_offset` back to the start of OBJECTS. The bound is derived:
+  about 36 bytes per object in OBJECTS against 64 KiB less about 3 KB for
+  the rest, at 4,096 terms. A server-default full-hour unit has 1,337 to
+  1,417 parts (`5060.md:44-45`), under it. This is the bench layout's
+  order, whose 4 KiB tail read fetched the sparse index and the metadata
+  together (`crates/ravel-bench/src/token_census/count_index.rs:2121-2135`).
 - **Checksums on the access path.** Every byte a reader interprets is under
   a crc it checks on the range it fetched: the prefix and header under
   `header_crc32c`, the directory under `dir_crc32c`, each section or frame
@@ -317,7 +332,7 @@ trailer (16 B):  prefix_offset u64 | trailer_crc32c u32 | "RDXT"
   section's digest.
 - **Validity: a narrowing of ADR-5060 decision 4.** ADR-5060 lets a pack
   stay valid while another served object of the same shard-hour is
-  uncovered (`5060.md:246-248`). This ADR is stricter. The index is valid
+  uncovered (`5060.md:250-252`). This ADR is stricter. The index is valid
   for a statement only when all four hold:
   - (a) the set of L1 content hashes the snapshot serves for its (shard,
     ingest hour) equals the set OBJECTS lists
@@ -733,7 +748,7 @@ encrypted under the tenant's active key epoch as the parts are.
   to the superseded record's index. Rule 1's existing entry check covers
   it. Test: `refold_drops_superseded_index_ref`, which pins that coupling.
   Completion does not wait for physical deletion (ADR-4747 rule 2,
-  `4747-erasure-boundary-for-statistics-bearing-objects.md:305-307`).
+  `4747-erasure-boundary-for-statistics-bearing-objects.md:308-310`).
 - **Two rows join decision (e)'s table.**
   - A count index named by a superseded record goes by the superseded-input
     sweep, with the record's parts, under row 1's bound: `.done` +
@@ -753,9 +768,11 @@ encrypted under the tenant's active key epoch as the parts are.
   rows, so its bound ends at most about 31 h after that write. That is no
   later than row 1's bound for the superseded index, which counts from
   `.done`, when `protection_horizon + 2 * S_full >= grace +
-  max_compaction_lifetime + S_full`. At the defaults that is about 38 h
-  against about 31 h (derived; `protection_horizon` from
-  `config.rs:1848-1860`), so it holds. Whether either bound fits the
+  max_compaction_lifetime + S_full`. At the defaults that is about 37 h
+  against about 31 h (derived: `protection_horizon` is
+  `max_query_duration` 1 h + `grace` 24 h + `clock_skew_allowance` 5 min,
+  about 25 h, `config.rs:1094`, `:1842`, `:1847`, `:1859-1860`; plus
+  2 x 6 h), so it holds. Whether either bound fits the
   deployment's erasure deadline is ADR-4747's question, and this ADR does
   not change it.
 - Test: `done_needs_refold_not_index_delete`. It asserts that `.done` is
@@ -765,7 +782,7 @@ encrypted under the tenant's active key epoch as the parts are.
 
 **Why the index is a carrier.** The old index's counts minus the rebuilt
 index's give, per frequent token, the number of erased rows that held it
-(`5165.md:551-555`).
+(`5165.md:555-559`).
 
 **Convergence and rebuild (answers #944 and #858).**
 
@@ -849,7 +866,7 @@ The SQL handler's existing path (`services/ravel-server/src/sql.rs:226` to
 
 Counts only cannot answer a combination or a phrase, so ADR-5060 decision
 4's last bullet takes its second branch for every such shape
-(`5060.md:266-268`): verify against bodies, which today's scan does.
+(`5060.md:270-272`): verify against bodies, which today's scan does.
 
 **One partition, decided after every range is validated.**
 
@@ -861,9 +878,12 @@ Counts only cannot answer a combination or a phrase, so ADR-5060 decision
    entry of its group, so discovery does not depend on a group sitting in
    one part. Two different references for one group are `overlapping`,
    whether two parts carry them or one part header carries both.
-3. For each referenced index, read the tail, the header, OBJECTS, the
-   SPARSE section and the DICT block for the query token, and the payloads
-   the window needs, checking each range's crc.
+3. For each referenced index, read the tail, which holds the trailer, the
+   prefix, the header, the directory, OBJECTS, SPARSE and META (decision
+   3), then the DICT block for the query token, then the payloads the
+   window needs, checking each range's crc. META carries the count-index
+   grammar version, so decision 4 (b) is checked from it before any DICT
+   block or payload is read.
 4. Only then decide each output's path, once:
 
 | Outcome | Reason counted | Path |
@@ -901,7 +921,7 @@ tenant-wide (Context); this index does not.
 every pack that answers a COUNT to carry a persistent, strictly increasing
 erasure epoch. It warns that a rule keyed on listed `.dreq` objects breaks
 once a `.dreq` is reaped
-(`docs/adrs/0849-snapshot-bound-index-plane.md:510-536`). This index answers
+(`docs/adrs/0849-snapshot-bound-index-plane.md:517-543`). This index answers
 COUNT without an epoch. Content binding does the epoch's job:
 
 1. Between the erasure's acknowledgement and its rewrite, the `.dreq` is
@@ -930,9 +950,24 @@ pins this by adding a filter and checking that the shortcut is refused.
 counter labelled by reason, beside the existing scan figures.
 
 **Cost of the index read.** Measured on A: 21 GETs, 108,784 bytes, 0.104 s
-cold for 8 outputs (comment 7748510702). The measured object had no OBJECTS
-section and no row totals; OBJECTS adds about 32 bytes per covered object,
-and row totals remove the payload read for a whole output (predicted).
+cold for 8 outputs (comment 7748510702). That probe read a tail of up to
+4 KiB holding the sparse index and the metadata, then a DICT block and a
+payload (`count_index.rs:2121-2149`), so its figures already include a META
+read. Against it, this layout predicts:
+
+- **GETs.** One tail read, one DICT block and, only when per-block counts
+  are needed, one payload: 2 GETs per output for a whole-output count and 3
+  otherwise, so at most the measured 21 for 8 outputs. An output over about
+  1,700 objects adds one GET (predicted).
+- **Bytes.** The tail grows from up to 4 KiB to up to 64 KiB, and the read
+  stops at the object's start for a smaller object. Per output it adds
+  OBJECTS, about 36 bytes per covered object, plus a header, a directory
+  and the crcs, a few hundred bytes. META adds no read, and its bytes were
+  already in the measured figure. On A2, about 322 objects per output
+  (derived: 2,580 / 8), that is about 12 KB per output and 0.1 MB for 8
+  outputs, on top of the measured 108,784 bytes (derived).
+- **Payload reads.** Row totals remove the payload read for an output that
+  lies wholly inside the window (predicted).
 
 ### 10. Worked query
 
@@ -952,7 +987,7 @@ variant. The correct answer is `r1`, `r3`, `r4`: **3**.
 ```mermaid
 flowchart TB
   S["resolve once: HEAD, .csnap parts; serves P1 P2 L; .dreq E listed"] --> G["group L1 entries by shard-hour: O = P1 P2"]
-  G --> RD["read K's tail, header, OBJECTS, DICT block for 'error'; check each crc"]
+  G --> RD["read K's tail: header, OBJECTS, SPARSE, META; check the grammar version; read the DICT block for 'error'; check each crc"]
   RD --> PT{"partition once"}
   PT -->|"K valid, holds 'error', E overlaps O"| V["erasure_pending: verify path"]
   PT -->|"L is late L0"| U["uncovered by construction: scan L"]
@@ -965,7 +1000,7 @@ flowchart TB
 
 | Variant | Snapshot serves | Path for `O` | Reads for `O` | Rows |
 |---|---|---|---|---|
-| As above | `P1`, `P2`, `L` | `erasure_pending`, verified via `K` | `K`: about 3 ranged GETs; bodies of `b0`, `b2` | 2 + 1 = **3** |
+| As above | `P1`, `P2`, `L` | `erasure_pending`, verified via `K` | `K`: 3 ranged GETs (the tail with header, OBJECTS, SPARSE and META; the DICT block; the payload, which picks the blocks); bodies of `b0`, `b2` | 2 + 1 = **3** |
 | `K` deleted | `P1`, `P2`, `L` | `missing`; bloom scan; `E` filters `r2` | tails and blooms; parts under the plan bound are read whole (`5165.md:145-149`) | 2 + 1 = **3** |
 | `K`'s DICT block fails its crc | `P1`, `P2`, `L` | `corrupt`; scan | as `missing`, plus the failed range | **3** |
 | A second index also lists `P1` | `P1`, `P2`, `L` | `overlapping` for both; scan | as `missing` | **3** |
@@ -1029,7 +1064,7 @@ readers, protos and container proceed in parallel with it (decision 12).
 **S3: SearchBench, all 92 statements.**
 
 - Tenant: the 1B SearchBench corpus loaded fresh into an empty bucket
-  (never seeded by copy, `5060.md:336`), compacted with `didx` active and
+  (never seeded by copy, `5060.md:343`), compacted with `didx` active and
   `count_index_build` on, fully folded. **Compaction method (owner
   decision, 2026-12-16): a server at its default settings.** Not the
   CLI with `--max-l1-part-bytes 5500000`, which is how A2 was compacted
@@ -1060,7 +1095,7 @@ readers, protos and container proceed in parallel with it (decision 12).
 | Wrong answers, every statement and round, against the forced-scan reference | count | 0 | 1 or more | predicted |
 | Timeouts of the 66 supported statements: the driver's `curl --max-time` firing, `RAVEL_SB_CURL_MAX_TIME`, default 3600 s (`benchmarks/searchbench/ravel/lib.sh:182`), with the value used registered on #5255 before the run | count over all rounds | 0 | 1 or more | predicted |
 | Body-page reads of blocks wholly inside the window in covered outputs, for eligible counts (Q01; Q02 and Q30 where covered). Edge-block reads of Q30, which decision 9 scans by design, are reported in a separate figure with no band | count from `stats` | 0 | 1 or more | predicted |
-| Q01 cold wall | median of the cold rounds | under 1.0 s | above 1.5 s | predicted 0.3 to 0.7 s on this geometry: up to 0.46 s of fixed time before the first body page, which holds resolve and planning (`5165.md:69-70`), plus the index read, 0.104 s for 8 outputs on A (comment 7748510702), plus OBJECTS and row-total reads, predicted to add bytes and no GET |
+| Q01 cold wall | median of the cold rounds | under 1.0 s | above 1.5 s | predicted 0.3 to 0.7 s on this geometry: up to 0.46 s of fixed time before the first body page, which holds resolve and planning (`5165.md:69-70`), plus the index read, 0.104 s for 8 outputs on A (comment 7748510702), plus OBJECTS, the header and META, which ride in the tail read (decision 9, "Cost of the index read": at most 2 GETs per output for Q01, and about 0.1 MB more for 8 outputs on A2, both predicted) |
 | Q07 (OR of four words) cold wall | median of the cold rounds | under 3.0 s | none set | predicted miss: counts cannot answer an overlapping OR (decision 9), so Q07 runs the scan with the index on or off; 11.47 s cold before #5064 and #5147 (#5022 comment 7655864516) |
 | Rare-indicator statement cold wall | median of the cold rounds | under 0.5 s | none set | predicted miss: a rare token is outside a 1/16 vocabulary by construction, so the bloom scan serves it. No statement in `benchmarks/searchbench/ravel/queries.sql` is tagged as the indicator. Its supported `freq=lo` statements are Q02 (`payment`, one term), Q05 (AND of 8 words) and Q12 (an 8-word phrase), at `queries.sql:28`, `:34`, `:48`; Q35, Q38 and Q45 are unsupported. It is the one of the three with the lowest match count on the 1B tenant, measured by a census dry run and registered on #5255 before S3 (owner decision, below) |
 | Index GETs by statements that are not eligible | count from `stats` | 0 | 1 or more | predicted |
@@ -1093,7 +1128,7 @@ have no band, because 1/16 is the decided threshold (decision 13).
 | Figure | Statistic | GO band | STOP band | Source |
 |---|---|---|---|---|
 | Build CPU, paired compactions of the same inputs, index off then on, same build and box | median of 5, process CPU difference per row | at most 2.5 µs/row | above 4 µs/row | `5060.md:169-170` |
-| I1 keep-up (ADR-5060 decision 9) with the index on, run after an index-off I1 on the same box | pass or fail | the index-off run passes and the index-on run passes | the index-off run passes and the index-on run fails | `5060.md:385-392` |
+| I1 keep-up (ADR-5060 decision 9) with the index on, run after an index-off I1 on the same box | pass or fail | the index-off run passes and the index-on run passes | the index-off run passes and the index-on run fails | `5060.md:392-399` |
 | ci_share of the S3 tenant, from the written index sizes | one figure | at most 2.0 % | above 4.0 % | `5165.md:364` |
 | Peak resident bytes of the index-on I1 run over the index-off run | one figure | at most budget x concurrent merges | above 2 x budget x concurrent merges; between the two is investigated before any default changes | predicted |
 
@@ -1236,7 +1271,7 @@ Named acceptance tests, each in the task that lands its code:
   (decision 11). S1c reports the shipping builder's coverage at 1/64 as
   information. A different threshold needs its own ADR (decision 14).
 - **The carrier.** Figure 12, the per-object variant that was to decide
-  the carrier (`5165.md:401`), is not in the result comments. The default
+  the carrier (`5165.md:403`), is not in the result comments. The default
   of one object per output stands.
 
 ### 14. What this ADR authorizes, and what needs its own ADR
@@ -1339,7 +1374,7 @@ Each of these needs its own ADR:
 | Key as a suffix under `l1/` | The unreferenced-part sweep fails on a key it cannot parse as a part (`sweep.rs:3850`) |
 | Record fields with no version bump | An older build would ignore the reference and would not delete the index on supersession, retention or erasure. That changes retention and erasure, which the additive-field rule forbids |
 | A family per kind (`cidx`) | ADR-5060 asks for one framework before another family (`5060.md:216-218`). With a per-kind family, `.kidx` and `.npost` would each need one too |
-| Counts as a section inside each RLOG object | Per-object routing and an RLOG version bump (ADR-5060 rejected alternatives, `5060.md:409`). Figure 12, the per-object size, is not in the result comments |
+| Counts as a section inside each RLOG object | Per-object routing and an RLOG version bump (ADR-5060 rejected alternatives, `5060.md:416`). Figure 12, the per-object size, is not in the result comments |
 | Refuse the shortcut tenant-wide under any `.dreq`, as `.cstat` does | One erasure would turn off the index for the whole tenant until its `.dreq` is swept. The rewrite's own selection (`bucket_may_overlap`) is exact for which outputs a request can change |
 | The toolchain's Unicode version as part of the identifier | It moves on upgrades that change no answer the tokenizer uses, and each move leaves every index `incompatible` until retention or an unrelated rewrite replaces it |
 | Row sets for the frequent terms | 42.9 % of live bytes for the above-1/16 class alone (#5071 comment 7686554221) |
