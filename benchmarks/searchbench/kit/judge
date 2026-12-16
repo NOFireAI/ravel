@@ -86,6 +86,54 @@ to four decimals only where it is printed. Figures:
                        both directions with no cache involved
   leak_unchecked       statements the leak check left out for that reason,
                        one count per statement per round
+  leak_scan_exempt     statements the leak check compared without their scan
+                       phase's bytes, one count per statement per round
+                       (ADR-5087 decision 4, threshold-scan text). A
+                       ts-ordered TopK that skips units before their fetch
+                       (ADR-5173) reads a number of units that depends on how
+                       its partitions interleave, so its scan bytes differ
+                       between tries with no cache involved. When either of
+                       the two tries being compared reports
+                       segments_skipped_key or blocks_before_fetch_key above
+                       0, the scan entry's wire bytes (scan_bytes_key) are
+                       left out of both tries' data bytes, and nothing else:
+                       the plan phase's whole-object and bridged-gap bytes and
+                       the fetch phase's bytes stay in the comparison. The
+                       probe phase's tail-section bytes sit inside the scan
+                       entry's and are already exempt, so they are taken off
+                       once. The key is the stats line, not the statement's
+                       text; a line that carries neither counter reports no
+                       skip and gets the full check. A compared line with no
+                       scan_bytes_key is an error: a missing figure is not 0
+  shape_failures       tries of the dataset's threshold-route statements
+                       (prereg.toml [shape.<dataset>]) that fail the plan-shape
+                       rule of ADR-5173 decision 6, each also printed as SHAPE
+                       lines. Every budget is stated against what the try's
+                       own stats line reports: units_fetched less
+                       units_decoded within [0, 2 x partitions]; under ORDER BY
+                       ts DESC, unit_gets at most 2 x units_fetched and
+                       unit_bytes at most units_fetched x
+                       largest_row_group_bytes; plan_whole_bytes equal to 0 (a
+                       try above 0 took the whole-object fallback and its
+                       statement is listed by name). A try whose line lacks a
+                       key the rule reads fails it, as does a try with no
+                       stats line and a statement whose text is not ORDER BY
+                       ts ... LIMIT k. The direction comes from the
+                       statement's text, since /api/v1/sql returns no explain
+                       line. Not applicable on a dataset with no [shape] table
+  shape_listed         tries of an ORDER BY ts ASC statement above one of the
+                       two descending budgets: an ascending unit is a run of
+                       several row groups, outside those budgets, so the try
+                       is printed as a LISTED line and not failed
+
+On a dataset with [topk.<dataset>...] tables (ADR-5173, "Expected figures for
+the re-measure") judge then prints one row per statement, try kind and figure:
+cold rows read each round's first try, hot rows every later try, and wall_s
+the first try and the faster later try. every_try rows read every try. A row
+whose table carries `assumption` is printed as ASSUMED with its figure and
+whether it is inside the range, and never fails the run; neither does an
+`all` row that sums one. A figure missing on any try it is read from fails
+the run on every row, assumed or not.
   hot_tail_section_ratio_plan, hot_tail_section_ratio_probe,
   hot_tail_section_ratio_keyindex
                        per phase, the sum over the common set and rounds of
@@ -128,10 +176,20 @@ FIGURES = ("rows_loaded", "data_size_bytes", "load_time_s", "load_cpu_s",
            "cold_geomean_s", "hot_geomean_s", "hot_over_cold",
            "cold_s3_gets_common", "cold_s3_http_gets_common", "cold_s3_gets_missing",
            "cold_s3_gets_timed_out",
-           "hot_cache_leaks", "leak_unchecked", "hot_tail_section_ratio",
+           "hot_cache_leaks", "leak_unchecked", "leak_scan_exempt", "hot_tail_section_ratio",
            "hot_tail_section_ratio_plan", "hot_tail_section_ratio_probe",
-           "hot_tail_section_ratio_keyindex")
+           "hot_tail_section_ratio_keyindex", "shape_failures", "shape_listed")
 OPTIONAL = ()
+# [stats] keys a stats line may lack (ADR-5173 decision 6). A line without one
+# has no such figure: it is never read as 0.
+OPTIONAL_STATS = ("segments_skipped", "blocks_before_fetch", "scan_bytes", "units_fetched",
+                  "units_decoded", "unit_bytes", "unit_gets", "unplanned_bytes",
+                  "unplanned_segments", "plan_whole_bytes", "rows")
+# The figures a [topk.<dataset>.cold.<tag>] or .hot.<tag> table may band, and
+# the ones [topk.<dataset>.every_try.<figure>] may.
+TOPK_FIGURES = ("units_fetched", "unit_wire_bytes", "wire_less_unplanned_bytes", "wire_bytes",
+                "http_gets", "wall_s")
+TOPK_EVERY_TRY = ("unplanned_segments_opened", "rows")
 # The phases whose tail-section bytes the leak check exempts, each judged on
 # its own hot over cold ratio, in the order of a stats tuple's byte fields.
 TAIL_PHASES = ("plan", "probe", "keyindex")
@@ -144,7 +202,7 @@ KEY_MISSING = object()
 HEADER = re.compile(r"^===== Q(\d+) \(rows: (.*)\) =====$")
 LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
 ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
-STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+STRING_LITERAL = sbkit.STRING_LITERAL
 
 
 def read_set_varies(query):
@@ -159,6 +217,8 @@ class Judge:
         self.values = {}
         self.errors = []
         self.notes = {}
+        # The per-statement rows of the [topk] tables: (line, failed).
+        self.rows = []
 
     def emit(self, name, value):
         self.values.setdefault(name, []).append(value)
@@ -167,16 +227,77 @@ class Judge:
         self.errors.append(msg)
 
 
-def expand(ranges):
-    tags = []
-    for r in ranges:
-        m = re.match(r"^Q(\d+)-Q(\d+)$", r) or re.match(r"^Q(\d+)()$", r)
-        if not m:
-            raise sbkit.Refusal("common_set entry %r is not Qnn or Qnn-Qmm" % r)
-        lo = int(m.group(1))
-        hi = int(m.group(2) or lo)
-        tags.extend("Q%02d" % i for i in range(lo, hi + 1))
-    return tags
+expand = sbkit.expand_tags
+
+
+def is_count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def check_range(path, table, key, v):
+    if not (isinstance(v, list) and len(v) == 2 and all(is_number(n) for n in v) and v[0] <= v[1]):
+        raise sbkit.Refusal("%s: [%s] %s must be [min, max] with min <= max" % (path, table, key))
+
+
+def load_topk_table(path, table, parts, body, shape, topk):
+    """One [topk.<dataset>.<kind>.<name>] table, checked and filed under
+    topk[dataset]."""
+    if len(parts) != 4:
+        raise sbkit.Refusal("%s: unknown table [%s]" % (path, table))
+    _, ds, kind, name = parts
+    if ds not in shape:
+        raise sbkit.Refusal("%s: [%s] needs a [shape.%s] table naming the dataset's threshold-route "
+                            "statements" % (path, table, ds))
+    if not isinstance(body.get("source"), str) or not body["source"]:
+        raise sbkit.Refusal("%s: [%s] needs a source" % (path, table))
+    into = topk.setdefault(ds, {"cold": {}, "hot": {}, "every_try": {}})
+    if kind == "every_try":
+        if name not in TOPK_EVERY_TRY:
+            raise sbkit.Refusal("%s: [%s] names unknown figure %s" % (path, table, name))
+        if set(body) != {"min", "max", "source"}:
+            raise sbkit.Refusal("%s: [%s] needs min <= max and a source, and nothing else" % (path, table))
+        check_range(path, table, "min and max", [body["min"], body["max"]])
+        into[kind][name] = body
+        return
+    if kind not in ("cold", "hot"):
+        raise sbkit.Refusal("%s: [%s]: %s is not cold, hot or every_try" % (path, table, kind))
+    if name != "all" and name not in shape[ds]["tags"]:
+        raise sbkit.Refusal("%s: [%s]: %s is not one of [shape.%s] statements, nor all"
+                            % (path, table, name, ds))
+    figures = [k for k in body if k not in ("source", "assumption")]
+    if not figures:
+        raise sbkit.Refusal("%s: [%s] bands no figure" % (path, table))
+    for key in figures:
+        if key not in TOPK_FIGURES:
+            raise sbkit.Refusal("%s: [%s] names unknown figure %s" % (path, table, key))
+        check_range(path, table, key, body[key])
+    if "assumption" in body and (not isinstance(body["assumption"], str) or not body["assumption"]):
+        raise sbkit.Refusal("%s: [%s] assumption must say why the row is not a band" % (path, table))
+    if name == "all" and "assumption" in body:
+        raise sbkit.Refusal("%s: [%s]: an all row is assumed when a row it sums is; it takes no "
+                            "assumption of its own" % (path, table))
+    into[kind][name] = body
+
+
+def load_shape_table(path, table, body):
+    known = {"statements", "partitions", "largest_row_group_bytes", "source"}
+    if set(body) - known or not {"statements", "partitions", "source"} <= set(body):
+        raise sbkit.Refusal("%s: [%s] needs statements, partitions and a source, may set "
+                            "largest_row_group_bytes, and nothing else" % (path, table))
+    if not isinstance(body["statements"], list) or not body["statements"]:
+        raise sbkit.Refusal("%s: [%s] statements must be a non-empty array of tag ranges" % (path, table))
+    tags = sbkit.expand_tags(body["statements"], "%s: [%s] statements" % (path, table))
+    if len(set(tags)) != len(tags):
+        raise sbkit.Refusal("%s: [%s] statements names a tag twice" % (path, table))
+    for key in ("partitions", "largest_row_group_bytes"):
+        if key in body and not (is_count(body[key]) and body[key] > 0):
+            raise sbkit.Refusal("%s: [%s] %s must be a positive integer" % (path, table, key))
+    return {"tags": tags, "partitions": body["partitions"],
+            "largest_row_group_bytes": body.get("largest_row_group_bytes"), "source": body["source"]}
 
 
 def load_prereg(path, dataset):
@@ -187,18 +308,30 @@ def load_prereg(path, dataset):
         if key not in meta:
             raise sbkit.Refusal("%s: [meta] lacks %s" % (path, key))
     for key in ("query_key", "gets_key", "bytes_key", "resolve_bytes_key", "tail_bytes_key",
-                "probe_tail_bytes_key", "keyindex_bytes_key", "http_gets_key"):
+                "probe_tail_bytes_key", "keyindex_bytes_key", "http_gets_key") \
+            + tuple("%s_key" % k for k in OPTIONAL_STATS):
         if key not in stats:
             raise sbkit.Refusal("%s: [stats] lacks %s" % (path, key))
     common = expand(meta["common_set"])
     if len(common) != meta["common_count"] or len(set(common)) != len(common):
         raise sbkit.Refusal("%s: common_set expands to %d distinct tags of %d, common_count is %d"
                             % (path, len(set(common)), len(common), meta["common_count"]))
-    bands = {}
+    bands, shape, topk = {}, {}, {}
+    for table, body in data.items():
+        parts = table.split(".")
+        if parts[0] == "shape":
+            if len(parts) != 2 or parts[1] not in sbkit.DATASET_ROWS:
+                raise sbkit.Refusal("%s: [%s] is not [shape.<dataset>]" % (path, table))
+            shape[parts[1]] = load_shape_table(path, table, body)
     for table, body in data.items():
         if table in ("meta", "stats"):
             continue
         parts = table.split(".")
+        if parts[0] == "shape":
+            continue
+        if parts[0] == "topk":
+            load_topk_table(path, table, parts, body, shape, topk)
+            continue
         if len(parts) != 3 or parts[0] != "band":
             raise sbkit.Refusal("%s: unknown table [%s]" % (path, table))
         _, ds, fig = parts
@@ -217,11 +350,15 @@ def load_prereg(path, dataset):
                                 % (path, table, body["max"], meta["tail_cache_ratio"]))
         if ds == dataset:
             bands[fig] = body
-    return meta, stats, common, bands
+    return meta, stats, common, bands, shape.get(dataset), topk.get(dataset)
 
 
-def read_round(j, out, n, meta, stats_keys):
-    """{tag: {query, tries, cls, stats}} for round n, or None."""
+def read_round(j, out, n, meta, stats_keys, names):
+    """{tag: {query, tries, cls, stats}} for round n, or None. A stats entry
+    is (GET calls, data bytes, exempt tail bytes by phase, HTTP GET requests
+    or None, the line's other figures); the last holds the line's wire bytes,
+    its probe tail-section bytes and one value per OPTIONAL_STATS name, None
+    where the line has no such key. names maps those names to their keys."""
     paths = {k: os.path.join(out, "round-%d.%s" % (n, k)) for k in ("json", "results.log", "stats.jsonl")}
     try:
         doc = json.load(open(paths["json"]))
@@ -313,12 +450,28 @@ def read_round(j, out, n, meta, stats_keys):
             j.error("round %d stats line %d: %s (%d) is below %s (%d)"
                     % (n, ln, hk, http_gets, gk, gets))
             continue
+        # The threshold route's figures stay absent where the line has no
+        # key. A present one that is not a count is refused, not dropped.
+        other = {"wire": nbytes, "probe_tail": probe_tail}
+        bad_key = None
+        for name in OPTIONAL_STATS:
+            other[name] = rec.get(names[name])
+            if names[name] in rec and not is_count(other[name]):
+                bad_key = names[name]
+        if bad_key:
+            j.error("round %d stats line %d: %s must be a non-negative integer when present"
+                    % (n, ln, bad_key))
+            continue
+        if other["scan_bytes"] is not None and other["scan_bytes"] > nbytes:
+            j.error("round %d stats line %d: %s (%d) exceeds %s (%d)"
+                    % (n, ln, names["scan_bytes"], other["scan_bytes"], bk, nbytes))
+            continue
         tag = by_query.get(q)
         if tag is None:
             j.error("round %d stats line %d: its %s matches no statement" % (n, ln, qk))
             continue
         exempt = (tail, probe_tail, key_index)
-        stmts[tag]["stats"].append((gets, nbytes - resolve - sum(exempt), exempt, http_gets))
+        stmts[tag]["stats"].append((gets, nbytes - resolve - sum(exempt), exempt, http_gets, other))
     for tag, s in sorted(stmts.items()):
         if len(s["stats"]) > len(s["tries"]):
             j.error("round %d: %s has %d stats lines for %d tries"
@@ -326,10 +479,7 @@ def read_round(j, out, n, meta, stats_keys):
     return stmts
 
 
-def norm_tag(t):
-    """Q7, Q07 and q07 name one statement; anything else is returned as is."""
-    m = re.fullmatch(r"[Qq]0*([0-9]+)", str(t).strip()) if t is not None else None
-    return "Q%d" % int(m.group(1)) if m else str(t)
+norm_tag = sbkit.norm_tag
 
 
 def try_seconds(s, k, timeout_s):
@@ -368,7 +518,25 @@ def geomeans(j, rounds, common, timeout_s):
     j.emit("hot_over_cold", hg / cg)
 
 
-def s3_figures(j, rounds, common, leak_ratio, http_key):
+def skipped_units(line):
+    """Whether a stats line reports a unit of any kind skipped before its
+    fetch: a planned unit counts in both counters, an unplanned whole object in
+    segments_skipped alone. A line with neither key reports none."""
+    return (line[4]["segments_skipped"] or 0) > 0 or (line[4]["blocks_before_fetch"] or 0) > 0
+
+
+def scan_data_bytes(line):
+    """The scan entry's wire bytes still counted in a line's data bytes: the
+    entry's bytes less the probe tail-section bytes it holds, which the data
+    bytes already leave out. None where the line has no scan figure, or one
+    below the probe tail bytes it should hold."""
+    scan = line[4]["scan_bytes"]
+    if scan is None or scan < line[4]["probe_tail"]:
+        return None
+    return scan - line[4]["probe_tail"]
+
+
+def s3_figures(j, rounds, common, leak_ratio, http_key, names):
     total, missing, timed_out = 0, 0, 0
     # The HTTP GET total reads the cold lines the GET total reads. One line
     # without the key leaves the whole figure missing: no partial sum.
@@ -405,7 +573,7 @@ def s3_figures(j, rounds, common, leak_ratio, http_key):
         j.emit(name, int(http_total) if http_total == int(http_total) else http_total)
     j.emit("cold_s3_gets_missing", missing)
     j.emit("cold_s3_gets_timed_out", timed_out)
-    leaks, unchecked = 0, 0
+    leaks, unchecked, scan_exempt = 0, 0, 0
     for n, stmts in enumerate(rounds, 1):
         for tag, s in sorted(stmts.items()):
             if len(s["stats"]) < 2:
@@ -413,15 +581,34 @@ def s3_figures(j, rounds, common, leak_ratio, http_key):
             if read_set_varies(s["query"]):
                 unchecked += 1
                 continue
-            cold_bytes = s["stats"][0][1]
-            for k, (_, hot_bytes, _, _) in enumerate(s["stats"][1:], 2):
+            cold = s["stats"][0]
+            exempted = False
+            for k, hot in enumerate(s["stats"][1:], 2):
+                cold_bytes, hot_bytes, less = cold[1], hot[1], ""
+                # Keyed on what the two compared lines report, not on the
+                # statement: only the scan entry's bytes leave the comparison.
+                if skipped_units(cold) or skipped_units(hot):
+                    exempted = True
+                    cold_scan, hot_scan = scan_data_bytes(cold), scan_data_bytes(hot)
+                    if cold_scan is None or hot_scan is None:
+                        j.error("round %d %s try %d: a compared try skipped units before their fetch, but "
+                                "one of the two stats lines has no %s at or above its %s: the scan bytes "
+                                "cannot be left out, and a missing figure is not 0"
+                                % (n, tag, k, names["scan_bytes"], names["probe_tail"]))
+                        continue
+                    cold_bytes -= cold_scan
+                    hot_bytes -= hot_scan
+                    less = ", and less the scan phase's: a compared try skipped units before their fetch"
                 if hot_bytes < leak_ratio * cold_bytes:
                     leaks += 1
                     print("LEAK    round %d %s try %d: %d data bytes (S3 wire bytes less resolve, plan "
-                          "tail, probe tail and keyIndex bytes), cold try read %d (below %.0f%%): a cache "
-                          "leak, not a valid hot figure" % (n, tag, k, hot_bytes, cold_bytes, leak_ratio * 100))
+                          "tail, probe tail and keyIndex bytes%s), cold try read %d (below %.0f%%): a cache "
+                          "leak, not a valid hot figure"
+                          % (n, tag, k, hot_bytes, less, cold_bytes, leak_ratio * 100))
+            scan_exempt += 1 if exempted else 0
     j.emit("hot_cache_leaks", leaks)
     j.emit("leak_unchecked", unchecked)
+    j.emit("leak_scan_exempt", scan_exempt)
     # Per phase, so a phase whose hot tries were not served from the cache is
     # not diluted by a larger phase that was.
     cold = [0] * len(TAIL_PHASES)
@@ -453,6 +640,185 @@ def s3_figures(j, rounds, common, leak_ratio, http_key):
                     "but the hot tries read %d" % (name, h))
         else:
             j.emit(name, h / c)
+
+
+def shape_rule(j, rounds, shape, names):
+    """The plan-shape rule of ADR-5173 decision 6 over every try of the
+    dataset's threshold-route statements."""
+    if shape is None:
+        for name in ("shape_failures", "shape_listed"):
+            j.emit(name, NOT_APPLICABLE)
+            j.notes[name] = "prereg.toml names no threshold-route statements for this dataset"
+        return
+    partitions, largest = shape["partitions"], shape["largest_row_group_bytes"]
+    failures, listed, unbudgeted = 0, 0, 0
+    fallback = []
+    for n, stmts in enumerate(rounds, 1):
+        for tag in shape["tags"]:
+            s = stmts.get(tag)
+            where = "round %d %s" % (n, tag)
+            if s is None:
+                failures += 1
+                print("SHAPE   %s: not among the round's statements" % where)
+                continue
+            spec = sbkit.ts_topk(s["query"])
+            if spec is None:
+                failures += 1
+                print("SHAPE   %s: prereg.toml puts it on the threshold route, but its text is not "
+                      "ORDER BY ts ... LIMIT k" % where)
+                continue
+            desc = spec["direction"] == "DESC"
+            for k in range(max(len(s["tries"]), len(s["stats"]))):
+                at = "%s try %d" % (where, k + 1)
+                if k >= len(s["stats"]):
+                    failures += 1
+                    print("SHAPE   %s: no stats line (%d for %d tries, statement %s)"
+                          % (at, len(s["stats"]), len(s["tries"]), s["cls"]))
+                    continue
+                x = s["stats"][k][4]
+                missing = [names[key] for key in ("units_fetched", "units_decoded", "unit_gets",
+                                                  "unit_bytes", "plan_whole_bytes") if x[key] is None]
+                if missing:
+                    failures += 1
+                    print("SHAPE   %s: its stats line carries no %s; a key the rule reads and does not "
+                          "find fails it, it is not 0" % (at, ", ".join(missing)))
+                    continue
+                failed, lists = [], []
+                fetched = x["units_fetched"]
+                excess = fetched - x["units_decoded"]
+                if not 0 <= excess <= 2 * partitions:
+                    failed.append("%s less %s is %d, outside [0, 2 x %d partitions = %d]: units fetched "
+                                  "and then wholly excluded"
+                                  % (names["units_fetched"], names["units_decoded"], excess, partitions,
+                                     2 * partitions))
+                if x["unit_gets"] > 2 * fetched:
+                    (failed if desc else lists).append(
+                        "%s %d is above 2 x %s = %d (one fenced run a unit and one spare)"
+                        % (names["unit_gets"], x["unit_gets"], names["units_fetched"], 2 * fetched))
+                if desc and largest is None:
+                    unbudgeted += 1
+                elif largest is not None and x["unit_bytes"] > fetched * largest:
+                    (failed if desc else lists).append(
+                        "%s %d is above %s x the largest row group = %d x %d = %d%s"
+                        % (names["unit_bytes"], x["unit_bytes"], names["units_fetched"], fetched, largest,
+                           fetched * largest,
+                           " (a unit that took the coverage crossover reads its object whole and is the "
+                           "one case outside this budget; the stats line cannot show it, the explain "
+                           "line can)" if desc else ""))
+                if x["plan_whole_bytes"] > 0:
+                    failed.append("plan %s %d is above 0: the statement took the whole-object fallback "
+                                  "(ADR-5173 decision 2)" % (names["plan_whole_bytes"], x["plan_whole_bytes"]))
+                    if tag not in fallback:
+                        fallback.append(tag)
+                for msg in failed:
+                    print("SHAPE   %s: %s" % (at, msg))
+                for msg in lists:
+                    print("LISTED  %s: ORDER BY ts ASC, a unit is a run of several row groups, outside "
+                          "the descending budget: %s" % (at, msg))
+                failures += 1 if failed else 0
+                listed += 1 if lists else 0
+    if fallback:
+        print("SHAPE   whole-object fallback taken by: %s (plan_full_reads is on each statement's "
+              "explain line, which /api/v1/sql does not return)" % ", ".join(fallback))
+    if unbudgeted:
+        j.error("shape rule: prereg.toml's [shape] table sets no largest_row_group_bytes, so the "
+                "unit-wire budget of %d descending threshold-route tries was not evaluated; stamp the "
+                "tenant's largest row group there before the run (ADR-5173 decision 6)" % unbudgeted)
+    j.emit("shape_failures", failures)
+    j.emit("shape_listed", listed)
+
+
+def topk_value(fig, s, k):
+    """One figure of try k (0-based) of a statement, or None where its stats
+    line does not carry it."""
+    line = s["stats"][k]
+    x = line[4]
+    if fig == "units_fetched":
+        return x["units_fetched"]
+    if fig == "unit_wire_bytes":
+        return x["unit_bytes"]
+    if fig == "wire_less_unplanned_bytes":
+        return None if x["unplanned_bytes"] is None else x["wire"] - x["unplanned_bytes"]
+    if fig == "wire_bytes":
+        return x["wire"]
+    if fig == "http_gets":
+        return line[3]
+    if fig == "unplanned_segments_opened":
+        return x["unplanned_segments"]
+    return x[fig]
+
+
+def topk_tables(j, rounds, shape, topk, dataset):
+    """The per-statement rows of ADR-5173's band tables. Each row reads one
+    figure of one statement on every try of its kind, in every round."""
+    if not topk:
+        return
+
+    def observed(tag, kind, fig):
+        """The figure's value on each try the row reads, None for a try that
+        does not carry it."""
+        out = []
+        for stmts in rounds:
+            s = stmts.get(tag)
+            ntries = len(s["tries"]) if s else 0
+            if s is None or s["cls"] != "answered" or ntries < 2:
+                out.append(None)
+                continue
+            if fig == "wall_s":
+                out.append(s["tries"][0] if kind == "cold" else min(s["tries"][1:]))
+                continue
+            tries = {"cold": [0], "hot": range(1, ntries), "every_try": range(ntries)}[kind]
+            lines = len(s["stats"]) == ntries
+            out.extend(topk_value(fig, s, k) if lines else None for k in tries)
+        return out
+
+    def row(name, values, lo, hi, source, assumption):
+        gaps = sum(1 for v in values if v is None)
+        if gaps:
+            j.rows.append(("MISSING %-36s expected on %d tries, not present on %d (no stats line for a try, "
+                           "a statement that was not answered, or a line without the key)"
+                           % (name, len(values), gaps), True))
+            return
+        low, high = min(values), max(values)
+        got = fmt(low) if low == high else "%s..%s" % (fmt(low), fmt(high))
+        inside = lo <= low and high <= hi
+        if assumption:
+            j.rows.append(("ASSUMED %-36s %-16s [%s, %s]  %s; an assumption, not a band (%s): reported, "
+                           "not failed. %s" % (name, got, fmt(lo), fmt(hi),
+                                               "inside" if inside else "OUTSIDE", assumption, source), False))
+            return
+        j.rows.append(("%-7s %-36s %-16s [%s, %s]  %s" % ("PASS" if inside else "MISS", name, got, fmt(lo),
+                                                          fmt(hi), source), not inside))
+
+    for kind in ("cold", "hot"):
+        tables = topk[kind]
+        tags = [t for t in shape["tags"] if t in tables]
+        for tag in tags:
+            for fig in TOPK_FIGURES:
+                if fig in tables[tag]:
+                    row("%s.%s.%s" % (tag, kind, fig), observed(tag, kind, fig), tables[tag][fig][0],
+                        tables[tag][fig][1], tables[tag]["source"], tables[tag].get("assumption"))
+        if "all" not in tables:
+            continue
+        assumed = [t for t in tags if "assumption" in tables[t]]
+        for fig in TOPK_FIGURES:
+            if fig not in tables["all"]:
+                continue
+            # One sum per try the statements' rows read, over the statements.
+            per_tag = [observed(tag, kind, fig) for tag in tags]
+            sums = [None if any(v is None for v in col) else sum(col) for col in zip(*per_tag)]
+            if len(set(len(p) for p in per_tag)) > 1 or not sums:
+                sums = [None]
+            row("all.%s.%s" % (kind, fig), sums, tables["all"][fig][0], tables["all"][fig][1],
+                tables["all"]["source"],
+                "it sums the assumed row of %s" % ", ".join(assumed) if assumed else None)
+    for fig in TOPK_EVERY_TRY:
+        body = topk["every_try"].get(fig)
+        if body is None:
+            continue
+        for tag in shape["tags"]:
+            row("%s.every_try.%s" % (tag, fig), observed(tag, "every_try", fig), body["min"], body["max"],
+                body["source"], None)
 
 
 def load_figures(j, out):
@@ -489,7 +855,7 @@ def main(argv):
     try:
         run = sbkit.resolved(sbkit.check_run(args.run_toml))
         dataset, nrounds = run["dataset"], run["rounds"]
-        meta, stats, common, bands = load_prereg(args.prereg, dataset)
+        meta, stats, common, bands, shape, topk = load_prereg(args.prereg, dataset)
     except sbkit.Refusal as e:
         print("judge: %s" % e, file=sys.stderr)
         return 2
@@ -497,12 +863,14 @@ def main(argv):
     judged = sorted(bands)
     print("judge: %s, %d round(s); judged against %s: %s. Every other figure is reported, not judged."
           % (dataset, nrounds, os.path.basename(args.prereg), ", ".join(judged) or "nothing"))
+    names = {k: stats["%s_key" % k] for k in OPTIONAL_STATS}
+    names["probe_tail"] = stats["probe_tail_bytes_key"]
     rounds = []
     for n in range(1, nrounds + 1):
         stmts = read_round(j, args.out, n, meta, (stats["query_key"], stats["gets_key"], stats["bytes_key"],
                                                  stats["resolve_bytes_key"], stats["tail_bytes_key"],
                                                  stats["probe_tail_bytes_key"], stats["keyindex_bytes_key"],
-                                                 stats["http_gets_key"]))
+                                                 stats["http_gets_key"]), names)
         if stmts is None:
             continue
         rounds.append(stmts)
@@ -511,7 +879,9 @@ def main(argv):
     load_figures(j, args.out)
     if len(rounds) == nrounds:
         geomeans(j, rounds, common, meta["timeout_s"])
-        s3_figures(j, rounds, common, meta["leak_ratio"], stats["http_gets_key"])
+        s3_figures(j, rounds, common, meta["leak_ratio"], stats["http_gets_key"], names)
+        shape_rule(j, rounds, shape, names)
+        topk_tables(j, rounds, shape, topk, dataset)
 
     expected = [f for f in FIGURES] + ["%s.round%d" % (c, n) for n in range(1, nrounds + 1) for c in COUNTS]
     bad = 0
@@ -552,6 +922,12 @@ def main(argv):
         print("%-7s %-24s %-16s [%s, %s]  %s" % ("PASS" if ok else "MISS", name, fmt(v),
                                                 fmt(band["min"]), fmt(band["max"]), band["source"]))
         bad += 0 if ok else 1
+    if topk and len(rounds) != nrounds:
+        print("MISSING the per-statement rows of the [topk.%s] tables: a round could not be read" % dataset)
+        bad += 1
+    for line, failed in j.rows:
+        print(line)
+        bad += 1 if failed else 0
     print("judge: %s" % ("every figure present once and inside its band" if not bad
                          else "%d problem(s)" % bad))
     return 1 if bad else 0

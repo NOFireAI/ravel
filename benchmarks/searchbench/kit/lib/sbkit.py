@@ -22,6 +22,11 @@ file lacks and that has no default, 64 on bad usage):
   const NAME            print one of the pinned constants below (the
                         searchbench URL and commit, the corpus URI, region
                         and size)
+
+judge and compare-rows also import it for what they share: tag ranges
+(norm_tag, expand_tags), what a statement's text says about its order
+(ts_topk) and the tie-aware comparison of two answers (compare_answers,
+ADR-5173 decision 3).
 """
 
 import json
@@ -138,6 +143,132 @@ def resolved(data):
         out.setdefault(key, default)
     out.setdefault("rounds", 3 if data["dataset"] == "otel_logs_1b" else 1)
     return out
+
+
+def norm_tag(t):
+    """Q7, Q07 and q07 name one statement; anything else is returned as is."""
+    m = re.fullmatch(r"[Qq]0*([0-9]+)", str(t).strip()) if t is not None else None
+    return "Q%d" % int(m.group(1)) if m else str(t)
+
+
+def expand_tags(ranges, what="common_set"):
+    """["Q01-Q03", "Q07"] as ["Q01", "Q02", "Q03", "Q07"]."""
+    tags = []
+    for r in ranges:
+        m = re.match(r"^Q(\d+)-Q(\d+)$", str(r)) or re.match(r"^Q(\d+)()$", str(r))
+        if not m:
+            raise Refusal("%s entry %r is not Qnn or Qnn-Qmm" % (what, r))
+        lo = int(m.group(1))
+        hi = int(m.group(2) or lo)
+        tags.extend("Q%02d" % i for i in range(lo, hi + 1))
+    return tags
+
+
+# --- ts-ordered TopK statements (ADR-5173) -----------------------------------
+
+STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
+_ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
+_ORDER_BY_TS = re.compile(r"\bORDER\s+BY\s+(?:\"ts\"|ts)(?![\w.\"(])(?:\s+(ASC|DESC)\b)?"
+                          r"(?:\s+NULLS\s+(?:FIRST|LAST)\b)?\s*(,)?", re.IGNORECASE)
+_LIMIT_N = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
+_OFFSET_N = re.compile(r"\bOFFSET\s+(\d+)\b", re.IGNORECASE)
+
+
+def ts_topk(query):
+    """What a statement's text says about its order: None unless its last
+    ORDER BY leads with the bare ts column and a LIMIT follows it, else
+    {"direction": "ASC" or "DESC", "limit": k, "offset": m, "more_keys": bool}.
+    Keywords inside a string literal do not count. The text is all the kit has:
+    /api/v1/sql returns no explain line."""
+    code = STRING_LITERAL.sub("''", query)
+    orders = list(_ORDER_BY.finditer(code))
+    if not orders:
+        return None
+    m = _ORDER_BY_TS.match(code, orders[-1].start())
+    if not m:
+        return None
+    limit = _LIMIT_N.search(code, m.end())
+    if not limit:
+        return None
+    offset = _OFFSET_N.search(code, m.end())
+    return {"direction": (m.group(1) or "ASC").upper(), "limit": int(limit.group(1)),
+            "offset": int(offset.group(1)) if offset else 0, "more_keys": bool(m.group(2))}
+
+
+def compare_answers(spec, cols_a, rows_a, cols_b, rows_b):
+    """ADR-5173 decision 3 for two answers to one ts-ordered TopK statement
+    whose spec ts_topk gave. Returns (same, detail, tied): tied counts the
+    cuts at which two same answers hold other rows.
+
+    The answers are the same when they hold the same multiset of ts values and
+    the same rows for every ts value that is not at a cut. A cut is the last ts
+    value of an answer that holds its full LIMIT, and the first one when the
+    statement has an OFFSET: rows tying there are the ones SQL leaves open, and
+    the two answers may hold different ones. Any other ts value lies wholly
+    inside the answer, so its rows must match, in any order among themselves.
+    A statement with a further sort key is compared row for row, in order.
+    An answer whose ts cells are not in the statement's order is not the same
+    as anything."""
+    def differ(detail):
+        return False, detail, 0
+
+    if cols_a != cols_b:
+        return differ("the columns differ: %s and %s" % (json.dumps(cols_a), json.dumps(cols_b)))
+    if cols_a.count("ts") != 1:
+        return differ("the answers have %d columns named ts, need one" % cols_a.count("ts"))
+    i = cols_a.index("ts")
+    for name, rows in (("first", rows_a), ("second", rows_b)):
+        for r in rows:
+            if not isinstance(r, list) or len(r) != len(cols_a):
+                return differ("a row of the %s answer does not have %d cells" % (name, len(cols_a)))
+            if isinstance(r[i], bool) or not isinstance(r[i], int):
+                return differ("a ts cell of the %s answer is %s, not an integer" % (name, json.dumps(r[i])))
+        if len(rows) > spec["limit"]:
+            return differ("the %s answer holds %d rows, more than its LIMIT %d"
+                          % (name, len(rows), spec["limit"]))
+        desc = spec["direction"] == "DESC"
+        for n in range(1, len(rows)):
+            if rows[n][i] != rows[n - 1][i] and (rows[n][i] > rows[n - 1][i]) == desc:
+                return differ("the %s answer is not in ORDER BY ts %s order at row %d"
+                              % (name, spec["direction"], n + 1))
+    if spec["more_keys"]:
+        if rows_a == rows_b:
+            return True, "%d rows equal in order (the statement has a further sort key)" % len(rows_a), 0
+        n = next((k for k, (a, b) in enumerate(zip(rows_a, rows_b)) if a != b), min(len(rows_a), len(rows_b)))
+        return differ("the statement has a further sort key, so the rows must be equal in order; "
+                      "they differ from row %d" % (n + 1))
+    groups = []
+    for rows in (rows_a, rows_b):
+        by_ts = {}
+        for r in rows:
+            by_ts.setdefault(r[i], []).append(json.dumps(r, sort_keys=True))
+        groups.append({ts: sorted(keys) for ts, keys in by_ts.items()})
+    ga, gb = groups
+    counts_a = {ts: len(keys) for ts, keys in ga.items()}
+    counts_b = {ts: len(keys) for ts, keys in gb.items()}
+    if counts_a != counts_b:
+        odd = sorted(ts for ts in set(counts_a) | set(counts_b) if counts_a.get(ts, 0) != counts_b.get(ts, 0))
+        return differ("the ts multisets differ at %d value(s); ts %d is held %d time(s) by the first "
+                      "answer and %d by the second"
+                      % (len(odd), odd[0], counts_a.get(odd[0], 0), counts_b.get(odd[0], 0)))
+    cuts = set()
+    if ga:
+        last, first = (min, max) if spec["direction"] == "DESC" else (max, min)
+        if len(rows_a) == spec["limit"]:
+            cuts.add(last(ga))
+        if spec["offset"] > 0:
+            cuts.add(first(ga))
+    for ts in sorted(ga):
+        if ts not in cuts and ga[ts] != gb[ts]:
+            return differ("the rows at ts %d differ, and that ts is not at a cut: the first answer holds "
+                          "%s there and the second %s" % (ts, ga[ts][0] if len(ga[ts]) == 1 else
+                                                          "%d rows" % len(ga[ts]),
+                                                          gb[ts][0] if len(gb[ts]) == 1 else "other rows"))
+    tied = sum(1 for ts in cuts if ga[ts] != gb[ts])
+    if tied:
+        return True, ("%d rows, the same ts multiset; the rows tying at the cut (ts %s) differ, which SQL "
+                      "leaves open" % (len(rows_a), ", ".join(str(t) for t in sorted(cuts)))), tied
+    return True, "%d rows, the same ts multiset and the same rows" % len(rows_a), 0
 
 
 def _toml_value(v):

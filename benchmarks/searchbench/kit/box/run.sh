@@ -41,8 +41,8 @@
 #               sha256
 #   round-N     ravel/benchmark.sh from the clone, with --index for round 1
 #               only, writing results/round-N.json and its .results.log;
-#               both, the driver's log and the adapter's stats.jsonl lines
-#               written during the round go to out/round-N.*
+#               both, the driver's log and the adapter's stats.jsonl and
+#               rows.jsonl lines written during the round go to out/round-N.*
 #   rows        after round 1: SELECT count(*) FROM logs through the adapter
 #               (start, check, query, stop) into out/rows.txt
 #   slice       after round 1, smoke datasets only: the sha256 of the slice
@@ -274,9 +274,10 @@ json.dump(d, open(sys.argv[1], "w"), indent=2, sort_keys=True)
 
 # run_round N: the driver, unchanged, from the adapter's directory.
 run_round() {
-  local n="$1" before=0 after index=()
+  local n="$1" before=0 rows_before=0 after index=()
   [ "$n" = 1 ] && index=(--index)
   [ -f "$STATE_DIR/stats.jsonl" ] && before="$(wc -l <"$STATE_DIR/stats.jsonl")"
+  [ -f "$STATE_DIR/rows.jsonl" ] && rows_before="$(wc -l <"$STATE_DIR/rows.jsonl")"
   (
     cd "$SB_DIR/ravel" || exit 1
     export RAVEL_SB_SERVER_BIN="$BIN_DIR/ravel-server" RAVEL_SB_CLI_BIN="$BIN_DIR/ravel-cli"
@@ -300,6 +301,14 @@ run_round() {
     sed -n "$((before + 1)),${after}p" "$STATE_DIR/stats.jsonl" >"$OUT/round-$n.stats.jsonl" || return 1
   else
     : >"$OUT/round-$n.stats.jsonl"
+  fi
+  # The rows the adapter recorded during this round, for compare-rows.
+  after=0
+  [ -f "$STATE_DIR/rows.jsonl" ] && after="$(wc -l <"$STATE_DIR/rows.jsonl")"
+  if [ "$after" -gt "$rows_before" ]; then
+    sed -n "$((rows_before + 1)),${after}p" "$STATE_DIR/rows.jsonl" >"$OUT/round-$n.rows.jsonl" || return 1
+  else
+    : >"$OUT/round-$n.rows.jsonl"
   fi
 }
 
