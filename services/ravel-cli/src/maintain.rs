@@ -355,6 +355,35 @@ fn merge_cursor_budget_product(per_bucket_bytes: u64, buckets: usize) -> u64 {
     per_bucket_bytes.saturating_mul(buckets as u64)
 }
 
+/// Refuse an explicit `--merge-cursor-budget-bytes` that is zero, or that
+/// `concurrent_merges` times exceeds the host's memory budget when
+/// `host_memory_total_bytes` is known. Pure: `main` calls it before any store
+/// request, and [`build_compactor_config`] again.
+pub fn check_merge_cursor_budget(
+    merge_cursor_budget_bytes: Option<u64>,
+    concurrent_merges: usize,
+    host_memory_total_bytes: Option<u64>,
+) -> Result<(), CompactorKnobError> {
+    let Some(per_bucket_bytes) = merge_cursor_budget_bytes else {
+        return Ok(());
+    };
+    if per_bucket_bytes == 0 {
+        return Err(CompactorKnobError::ZeroMergeCursorBudget);
+    }
+    let buckets = concurrent_merges.max(1);
+    if let Some(total) = host_memory_total_bytes {
+        let host_budget_bytes = ravel_maintain::host_memory_budget_bytes(total);
+        if merge_cursor_budget_product(per_bucket_bytes, buckets) > host_budget_bytes {
+            return Err(CompactorKnobError::MergeCursorBudgetOverHost {
+                per_bucket_bytes,
+                buckets,
+                host_budget_bytes,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The two-level RLOG merge's local settings (ADR-3853 D2 and D4) one
 /// `compact-bucket` / `compact-tenant` invocation runs with: `--scratch-dir`,
 /// `--scratch-max-bytes`, `--level1-workers`, `--level2-workers`,
@@ -571,22 +600,13 @@ pub fn build_compactor_config(
     if l1_part_memory_target_bytes == Some(0) {
         return Err(CompactorKnobError::ZeroL1PartMemoryTarget);
     }
+    check_merge_cursor_budget(
+        scratch.merge_cursor_budget_bytes,
+        concurrent_merges,
+        host_memory_total_bytes,
+    )?;
     if let Some(per_bucket_bytes) = scratch.merge_cursor_budget_bytes {
-        if per_bucket_bytes == 0 {
-            return Err(CompactorKnobError::ZeroMergeCursorBudget);
-        }
         config.merge_cursor_budget_bytes = per_bucket_bytes;
-        let buckets = concurrent_merges.max(1);
-        if let Some(total) = host_memory_total_bytes {
-            let host_budget_bytes = ravel_maintain::host_memory_budget_bytes(total);
-            if merge_cursor_budget_product(per_bucket_bytes, buckets) > host_budget_bytes {
-                return Err(CompactorKnobError::MergeCursorBudgetOverHost {
-                    per_bucket_bytes,
-                    buckets,
-                    host_budget_bytes,
-                });
-            }
-        }
     }
     let memory_budget = host_memory_total_bytes.map(|total| {
         ravel_maintain::merge_memory_budget_bytes(

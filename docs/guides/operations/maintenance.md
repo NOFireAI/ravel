@@ -1056,7 +1056,8 @@ N-bucket run therefore stays inside one host. A merge that no longer fits its
 budget fails closed with a typed `MergeCursorBudgetExceeded` error and does
 not grow past it. At N = 3 the share is 7,158,278,826 bytes. On one measured
 run at N = 3, five of the eight buckets of a one billion row tenant failed
-closed this way, needing 7,161,308,010 to 7,167,732,927 bytes each.
+closed this way, needing 7,161,308,010 to 7,167,732,927 bytes each (the
+measured run of 2026-12-15 on the one billion row corpus).
 
 `--merge-cursor-budget-bytes B` sets each bucket's merge cursor budget and
 resident ceiling to B. B is per bucket and never divided by
@@ -1065,8 +1066,9 @@ target derivation deducts N times B from the host's memory, so a large B
 makes log parts smaller (see
 [L1 segment size](#l1-segment-size) below). B is refused at
 0, and when N times B exceeds the host's memory less the overhead reserve;
-both refusals come before any store request. When the host memory cannot be
-read, B is accepted unchecked. The report prints the value each bucket runs
+both refusals come before any store request, including the tenancy read and
+the key-epoch bootstrap `--tenant-kms-config` adds. When the host memory cannot be read, the
+host check is skipped and only 0 is refused. The report prints the value each bucket runs
 with on one line, after `input_read_concurrency`:
 
 ```text

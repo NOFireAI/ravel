@@ -2760,8 +2760,10 @@ enum MaintainCommand {
         /// byte-for-byte (report line order included). Refused at 0.
         ///
         /// MEMORY: each bucket's merge carries its OWN tracker (ADR-0979), and
-        /// each is given a per-bucket SHARE of the merge cursor budget so the
-        /// whole N-bucket run still fits one box. ADR-0979's default merge cursor
+        /// by default each is given a per-bucket SHARE of the merge cursor
+        /// budget so the whole N-bucket run still fits one box; with
+        /// --merge-cursor-budget-bytes each bucket gets that value instead and
+        /// N buckets may hold N times it. ADR-0979's default merge cursor
         /// budget is DEFAULT_MERGE_CURSOR_BUDGET_BYTES = 20 GiB, sized against a
         /// single 30 GB reference box; without --merge-cursor-budget-bytes,
         /// compact-tenant sets each bucket's budget to 20 GiB / N (integer
@@ -3701,6 +3703,21 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
     }
     if let Some(scratch) = command_scratch(&cli.command) {
         scratch.options()?;
+    }
+    if let Command::Maintain {
+        command:
+            MaintainCommand::CompactTenant {
+                merge_cursor_budget_bytes,
+                bucket_concurrency,
+                ..
+            },
+    } = &cli.command
+    {
+        maintain::check_merge_cursor_budget(
+            *merge_cursor_budget_bytes,
+            *bucket_concurrency,
+            ravel_maintain::detect_host_memory_total_bytes(),
+        )?;
     }
     if matches!(
         cli.command,
@@ -10038,6 +10055,53 @@ mod tenant_kms_dispatch_tests {
     const MIGRATE: [&str; 8] = [
         "maintain", "migrate", "--tenant", TENANT, "--signal", "logs", "--shards", "1",
     ];
+
+    fn assert_no_store_request(fake: &FakeS3) {
+        assert_eq!(fake.puts(), Vec::new(), "no PUT");
+        assert_eq!(fake.gets(), Vec::<String>::new(), "no GET");
+        assert_eq!(fake.heads(), Vec::<String>::new(), "no HEAD");
+        assert_eq!(fake.lists().len(), 0, "no LIST");
+        assert_eq!(fake.deletes(), Vec::<String>::new(), "no DELETE");
+        assert_eq!(
+            fake.control_plane(),
+            Vec::<String>::new(),
+            "no control plane"
+        );
+    }
+
+    /// A refused `--merge-cursor-budget-bytes` makes no store request, not
+    /// even the tenancy read or, with `--tenant-kms-config`, the key-epoch
+    /// bootstrap that run before the compactor config is built.
+    ///
+    /// Non-vacuity: delete the `check_merge_cursor_budget` call in
+    /// `run_logged` and the first case reaches the key-epoch bootstrap, whose
+    /// refusal replaces the budget error, so the message assertion fails.
+    #[tokio::test]
+    async fn refused_merge_cursor_budget_makes_no_store_request() {
+        let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
+        let file = kms_file();
+        for (value, expected) in [
+            (
+                "0",
+                "--merge-cursor-budget-bytes must be greater than 0".to_string(),
+            ),
+            (
+                "18446744073709551615",
+                "--merge-cursor-budget-bytes 18446744073709551615 at 1 concurrent buckets needs"
+                    .to_string(),
+            ),
+        ] {
+            let mut command = COMPACT_TENANT.to_vec();
+            command.extend(["--merge-cursor-budget-bytes", value]);
+            let (result, _log) = run_command_logged(&endpoint, &file, &command).await;
+            let err = result.expect_err("the budget is refused");
+            assert!(
+                err.to_string().starts_with(&expected),
+                "value {value}: {err}"
+            );
+            assert_no_store_request(&fake);
+        }
+    }
 
     /// Non-vacuity: pass `true` for `dry_run` at the compact-bucket call site
     /// in `run_logged` and the routed-write assertion fails: every L1 part
