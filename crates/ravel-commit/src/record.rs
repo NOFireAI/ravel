@@ -24,8 +24,14 @@ pub const COMPACTION_SUPERSEDING_FORMAT_VERSION: u32 = 2;
 pub const COMPACTION_COUNT_INDEX_FORMAT_VERSION: u32 = 3;
 /// The only supported `RetentionTombstone.format_version` (ADR-0066 decision 2).
 pub const TOMBSTONE_FORMAT_VERSION: u32 = 1;
-/// The derived-index kind of the count index, the only kind a
-/// `CountIndexRef` may name (ADR-5255 decision 3).
+/// The derived-index kind of the count index, the kind this build writes and
+/// knows how to read (ADR-5255 decision 3).
+///
+/// Decode accepts a `CountIndexRef` or `CountIndexCatalogRef` of any non-zero
+/// kind and keeps `kind` unchanged, so a record or part a later release wrote
+/// with another kind still folds and sweeps. A reader that finds a kind other
+/// than this one treats the index as incompatible and scans (ADR-5255
+/// decision 3); only kind 0, the unset value, is refused.
 pub const COUNT_INDEX_KIND: u32 = 1;
 /// The length of a `CountIndexRef.blake3`, the digest of the `.cidx` object.
 pub const COUNT_INDEX_BLAKE3_LEN: usize = 32;
@@ -194,8 +200,8 @@ impl RecordError {
 /// A `CountIndexRef` (ADR-5255 decision 5) whose fields no writer produces.
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 pub enum CountIndexRefError {
-    #[error("kind {0} is not a known derived-index kind")]
-    UnknownKind(u32),
+    #[error("kind is 0")]
+    ZeroKind,
     #[error("container_version is 0")]
     ZeroContainerVersion,
     #[error("blake3 is {0} bytes, expected 32")]
@@ -204,9 +210,10 @@ pub enum CountIndexRefError {
     ZeroSize,
 }
 
-/// Check the fields of a count-index reference: a known kind
-/// ([`COUNT_INDEX_KIND`]), a container version above 0, a 32-byte blake3 and
-/// a size above 0. Shared by the record field (`CountIndexRef`) and the
+/// Check the fields of a count-index reference: a kind above 0, a container
+/// version above 0, a 32-byte blake3 and a size above 0. A non-zero kind other
+/// than [`COUNT_INDEX_KIND`] passes: the reader classifies it as incompatible
+/// (ADR-5255 decision 3), decode does not refuse it. Shared by the record field (`CountIndexRef`) and the
 /// catalog part header's copy of it (`CountIndexCatalogRef`).
 pub fn validate_count_index_fields(
     kind: u32,
@@ -214,8 +221,8 @@ pub fn validate_count_index_fields(
     blake3: &[u8],
     size: u64,
 ) -> Result<(), CountIndexRefError> {
-    if kind != COUNT_INDEX_KIND {
-        return Err(CountIndexRefError::UnknownKind(kind));
+    if kind == 0 {
+        return Err(CountIndexRefError::ZeroKind);
     }
     if container_version == 0 {
         return Err(CountIndexRefError::ZeroContainerVersion);
@@ -1289,13 +1296,12 @@ mod tests {
         CountIndexRefError,
     );
 
-    const COUNT_INDEX_CORRUPTIONS: [CountIndexCorruption; 7] = [
+    const COUNT_INDEX_CORRUPTIONS: [CountIndexCorruption; 6] = [
         (|i| i.blake3.truncate(31), CountIndexRefError::Blake3Len(31)),
         (|i| i.blake3.push(0), CountIndexRefError::Blake3Len(33)),
         (|i| i.blake3.clear(), CountIndexRefError::Blake3Len(0)),
         (|i| i.size = 0, CountIndexRefError::ZeroSize),
-        (|i| i.kind = 0, CountIndexRefError::UnknownKind(0)),
-        (|i| i.kind = 2, CountIndexRefError::UnknownKind(2)),
+        (|i| i.kind = 0, CountIndexRefError::ZeroKind),
         (
             |i| i.container_version = 0,
             CountIndexRefError::ZeroContainerVersion,
@@ -1318,6 +1324,41 @@ mod tests {
                 assert_eq!(err, RecordError::InvalidCountIndex(expected));
                 assert!(!err.is_newer_format_version(), "{err:?}");
             }
+        }
+    }
+
+    /// A kind this build does not know decodes and round-trips with the kind
+    /// unchanged: the reader classifies it as incompatible (ADR-5255
+    /// decision 3), so decode must not refuse the whole record.
+    #[test]
+    fn unknown_count_index_kind_decodes_for_compaction_record() {
+        for record in [plain_compaction(), superseding_compaction()] {
+            for kind in [2, u32::MAX] {
+                let mut v3 = with_count_index(record.clone());
+                v3.count_index.as_mut().expect("field 12 set").kind = kind;
+                let bytes = encode_compaction(&v3);
+                let decoded = decode_compaction(&bytes).expect("an unknown kind decodes");
+                assert_eq!(decoded, v3);
+                assert_eq!(
+                    decoded.count_index.as_ref().expect("field 12 kept").kind,
+                    kind
+                );
+                assert_eq!(encode_compaction(&decoded), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn count_index_kind_zero_is_refused() {
+        for record in [plain_compaction(), superseding_compaction()] {
+            let mut v3 = with_count_index(record);
+            v3.count_index.as_mut().expect("field 12 set").kind = 0;
+            let err = decode_compaction(&v3.encode_to_vec()).expect_err("kind 0 is refused");
+            assert_eq!(
+                err,
+                RecordError::InvalidCountIndex(CountIndexRefError::ZeroKind)
+            );
+            assert!(!err.is_newer_format_version(), "{err:?}");
         }
     }
 

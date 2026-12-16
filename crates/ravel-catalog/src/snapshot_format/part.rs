@@ -307,7 +307,9 @@ pub fn decode_part(bytes: &[u8], limits: &PartLimits) -> Result<DecodedPart, Sna
 
 /// The `count_indexes` rules of `proto/ravel/catalog.proto`, shared by the
 /// encoder and `decode_part`: each reference's `input_set_hash` and `blake3`
-/// are 32 bytes, the list is strictly sorted by `(ingest_hour, shard,
+/// are 32 bytes, its kind, container version and size are above 0 (any
+/// non-zero kind passes; ADR-5255 decision 3 leaves an unknown kind to the
+/// reader, which treats the index as incompatible and scans), the list is strictly sorted by `(ingest_hour, shard,
 /// input_set_hash)` with one reference per record, and each names a record a
 /// level-1 entry of `entries` comes from. `entries` must already have passed
 /// [`validate_entries`], so its level-1 entries are in the same order and the
@@ -335,6 +337,13 @@ fn validate_count_indexes(
                 });
             }
         }
+        ravel_commit::record::validate_count_index_fields(
+            r.kind,
+            r.container_version,
+            &r.blake3,
+            r.size,
+        )
+        .map_err(SnapshotFormatError::InvalidCountIndexRef)?;
         let id = (r.ingest_hour, r.shard, r.input_set_hash.as_slice());
         if let Some(previous) = previous {
             match previous.cmp(&id) {
@@ -463,6 +472,7 @@ fn take_u64_le(bytes: &[u8], pos: &mut usize) -> Result<u64, SnapshotFormatError
 #[allow(clippy::expect_used)]
 mod tests {
     use proptest::prelude::*;
+    use ravel_commit::record::CountIndexRefError;
 
     use super::*;
 
@@ -654,6 +664,61 @@ mod tests {
         );
     }
 
+    /// A kind this build does not know decodes and round-trips with the kind
+    /// unchanged: the reader classifies it as incompatible (ADR-5255
+    /// decision 3), so decode must not refuse the whole part.
+    #[test]
+    fn unknown_count_index_kind_decodes_in_part_header() {
+        for kind in [2, u32::MAX] {
+            let mut refs = indexed_refs();
+            refs[1].kind = kind;
+            let bytes =
+                encode_part_with_count_indexes([7; 16], 1, 2, 0, 10, &indexed_entries(), &refs)
+                    .expect("the encoder writes an unknown kind");
+            assert_eq!(
+                decode_part_header(&bytes).expect("peek").count_indexes,
+                refs
+            );
+            let decoded = decode_part(&bytes, &PartLimits::default()).expect("decode");
+            assert_eq!(decoded.header.count_indexes, refs);
+            assert_eq!(decoded.header.count_indexes[1].kind, kind);
+            let again = encode_part_with_count_indexes(
+                [7; 16],
+                1,
+                2,
+                0,
+                10,
+                &decoded.entries,
+                &decoded.header.count_indexes,
+            )
+            .expect("re-encode");
+            assert_eq!(again, bytes);
+        }
+    }
+
+    #[test]
+    fn count_index_kind_zero_is_refused() {
+        let mut refs = indexed_refs();
+        refs[1].kind = 0;
+        let expected = SnapshotFormatError::InvalidCountIndexRef(CountIndexRefError::ZeroKind);
+        let entries = indexed_entries();
+        let bytes = frame_part([7; 16], 1, 2, 0, 10, &entries, &refs).expect("frame");
+        assert_eq!(
+            decode_part(&bytes, &PartLimits::default()).err(),
+            Some(expected)
+        );
+        assert_eq!(
+            encode_part_with_count_indexes([7; 16], 1, 2, 0, 10, &entries, &refs).err(),
+            Some(SnapshotFormatError::InvalidCountIndexRef(
+                CountIndexRefError::ZeroKind
+            ))
+        );
+        assert!(
+            !SnapshotFormatError::InvalidCountIndexRef(CountIndexRefError::ZeroKind)
+                .is_newer_format_version()
+        );
+    }
+
     /// Each `count_indexes` rule of `proto/ravel/catalog.proto`, broken once
     /// in an otherwise valid part: `decode_part` refuses the part with the
     /// typed error for that rule, and the encoder refuses to write it.
@@ -687,6 +752,20 @@ mod tests {
             "31-byte input_set_hash",
             refs,
             bad_len("input_set_hash", 31),
+        ));
+        let mut refs = indexed_refs();
+        refs[1].container_version = 0;
+        cases.push((
+            "container_version 0",
+            refs,
+            SnapshotFormatError::InvalidCountIndexRef(CountIndexRefError::ZeroContainerVersion),
+        ));
+        let mut refs = indexed_refs();
+        refs[1].size = 0;
+        cases.push((
+            "size 0",
+            refs,
+            SnapshotFormatError::InvalidCountIndexRef(CountIndexRefError::ZeroSize),
         ));
         let mut refs = indexed_refs();
         refs.swap(0, 1);

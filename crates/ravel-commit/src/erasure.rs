@@ -1803,13 +1803,12 @@ mod tests {
     fn rewrite_v2_count_index_fields_are_validated_on_decode() {
         use crate::record::CountIndexRefError;
         type Corruption = (fn(&mut CountIndexRef), CountIndexRefError);
-        let cases: [Corruption; 7] = [
+        let cases: [Corruption; 6] = [
             (|i| i.blake3.truncate(31), CountIndexRefError::Blake3Len(31)),
             (|i| i.blake3.push(0), CountIndexRefError::Blake3Len(33)),
             (|i| i.blake3.clear(), CountIndexRefError::Blake3Len(0)),
             (|i| i.size = 0, CountIndexRefError::ZeroSize),
-            (|i| i.kind = 0, CountIndexRefError::UnknownKind(0)),
-            (|i| i.kind = 2, CountIndexRefError::UnknownKind(2)),
+            (|i| i.kind = 0, CountIndexRefError::ZeroKind),
             (
                 |i| i.container_version = 0,
                 CountIndexRefError::ZeroContainerVersion,
@@ -1826,6 +1825,41 @@ mod tests {
                 assert_eq!(err, ErasureError::InvalidCountIndex(expected));
                 assert!(!err.is_newer_format_version(), "{err:?}");
             }
+        }
+    }
+
+    /// A kind this build does not know decodes and round-trips with the kind
+    /// unchanged: the reader classifies it as incompatible (ADR-5255
+    /// decision 3), so decode must not refuse the whole record.
+    #[test]
+    fn unknown_count_index_kind_decodes_for_rewrite_record() {
+        for record in [valid_rewrite(), valid_superseding_rewrite()] {
+            for kind in [2, u32::MAX] {
+                let mut v2 = with_count_index(record.clone());
+                v2.count_index.as_mut().expect("field 12 set").kind = kind;
+                let bytes = encode_rewrite(&v2);
+                let decoded = decode_rewrite(&bytes).expect("an unknown kind decodes");
+                assert_eq!(decoded, v2);
+                assert_eq!(
+                    decoded.count_index.as_ref().expect("field 12 kept").kind,
+                    kind
+                );
+                assert_eq!(encode_rewrite(&decoded), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn count_index_kind_zero_is_refused() {
+        for record in [valid_rewrite(), valid_superseding_rewrite()] {
+            let mut v2 = with_count_index(record);
+            v2.count_index.as_mut().expect("field 12 set").kind = 0;
+            let err = decode_rewrite(&v2.encode_to_vec()).expect_err("kind 0 is refused");
+            assert_eq!(
+                err,
+                ErasureError::InvalidCountIndex(crate::record::CountIndexRefError::ZeroKind)
+            );
+            assert!(!err.is_newer_format_version(), "{err:?}");
         }
     }
 
@@ -1862,12 +1896,13 @@ mod tests {
     /// Any reference `validate_count_index_ref` accepts.
     fn count_index_strategy() -> impl Strategy<Value = CountIndexRef> {
         (
+            prop_oneof![Just(crate::record::COUNT_INDEX_KIND), 1u32..=u32::MAX],
             1u32..=u32::MAX,
             prop::collection::vec(any::<u8>(), 32),
             1u64..=u64::MAX,
         )
-            .prop_map(|(container_version, blake3, size)| CountIndexRef {
-                kind: crate::record::COUNT_INDEX_KIND,
+            .prop_map(|(kind, container_version, blake3, size)| CountIndexRef {
+                kind,
                 container_version,
                 blake3,
                 size,
