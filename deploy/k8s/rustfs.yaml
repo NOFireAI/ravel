@@ -1,10 +1,8 @@
-# RustFS as the fallback fake-S3 backend for the kind development environment
-# (ADR-0034 decision 8). floci is the default after its capability contract
-# went green; this manifest exists so that a floci release which stops
-# satisfying `Capabilities::mandatory()` or multipart is a one-flag switch
-# (`RAVEL_FAKE_S3_BACKEND=rustfs` in scripts/kind-up.sh) rather than new work.
-# RustFS is the backend this repository's object-store-contract CI job runs
-# the full contract suite against on every change.
+# RustFS as the fake-S3 backend for the kind development environment
+# (ADR-0034 decision 6, and its 2026-12-16 amendment, which made RustFS the
+# only fake-S3 backend). It is also the backend this repository's
+# object-store-contract CI job runs the full contract suite against on every
+# change.
 #
 # This is a development backend only: no PersistentVolumeClaim, so the bucket
 # lives in the pod's ephemeral filesystem and is gone when the pod restarts.
@@ -12,8 +10,10 @@
 # the same values. Production points `spec.storage.s3.endpoint` at real S3 or a
 # real RustFS with real credentials.
 #
-# The `ravel-system` Namespace is not defined here on purpose; see the same
-# note in deploy/k8s/floci.yaml.
+# The `ravel-system` Namespace is not defined here on purpose. It is created by
+# deploy/k8s/operator/operator.yaml (and by scripts/kind-up.sh before this
+# manifest is applied), and defining it twice with different labels would make
+# two `kubectl apply` invocations fight over the same object.
 #
 # Apply with:
 #   kubectl apply -f deploy/k8s/rustfs.yaml
@@ -118,15 +118,15 @@ spec:
       targetPort: console
 ---
 # Bucket creation, the direct equivalent of the `createbucket` sidecar in
-# deploy/docker-compose/rustfs.yml. Unlike floci, RustFS verifies SigV4
-# signatures, so this needs a real S3 client: the AWS CLI, the same one the
-# compose file and the CI job use.
+# deploy/docker-compose/rustfs.yml. RustFS verifies SigV4 signatures, so this
+# needs a real S3 client: the AWS CLI, the same one the compose file and the CI
+# job use.
 #
 # The operator passes --require-bucket-protection to every RavelCluster, so the
 # bucket must pass the startup check (docs/object-store-contract.md "Required
 # bucket configuration"): Object Lock enabled at creation, versioning on, and
-# one whole-bucket lifecycle rule carrying the sanctioned actions, the same rule
-# set deploy/k8s/floci.yaml sends. crates/ravel-object-store's
+# one whole-bucket lifecycle rule carrying the sanctioned actions.
+# crates/ravel-object-store's
 # `launcher_lifecycle_documents_pass_every_in_process_condition` test reads the
 # lifecycle document from this file.
 apiVersion: batch/v1

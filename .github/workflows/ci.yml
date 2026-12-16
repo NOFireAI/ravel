@@ -2436,10 +2436,9 @@ jobs:
         run: cargo nextest run --locked -p ravel-rspan --test corrupt
 
   # Runs the object-store contract suite (docs/object-store-contract.md)
-  # against real S3-compatible endpoints: RustFS, and floci. Without this job
-  # the `rustfs_contract` and `floci_contract` tests in
-  # crates/ravel-object-store/tests/contract.rs early-return
-  # (RAVEL_RUSTFS_URL / RAVEL_FLOCI_URL unset), so the only durable backend
+  # against a real S3-compatible endpoint: RustFS. Without this job the
+  # `rustfs_contract` test in crates/ravel-object-store/tests/contract.rs
+  # early-returns (RAVEL_RUSTFS_URL unset), so the only durable backend
   # Ravel ships against -- S3 -- gets zero CI coverage and an S3Store
   # regression passes green. This job is required: object
   # storage is the source of truth, so a break in the S3 adapter must fail
@@ -2450,14 +2449,10 @@ jobs:
   # `services:` syntax cannot supply. The image and credentials mirror
   # deploy/docker-compose/rustfs.yml's role.
   #
-  # floci runs as a second container alongside RustFS on its own port, not in
-  # place of it: RustFS is the backend this job proves the full contract
-  # against, and ADR-0034 decision 8 names it as the fallback if floci ever
-  # regresses. This is the
-  # permanent gate for the fake-S3 backend of the kind development
-  # environment and the k8s CI lane -- a floci release that stops satisfying
-  # `Capabilities::mandatory()` or multipart must fail here rather than be
-  # discovered in the k8s lane.
+  # RustFS is also the one fake-S3 backend of the kind development
+  # environment and the k8s CI lane, so this job gates that backend too. It
+  # replaced the former default there (issue #5287), whose Docker Hub image
+  # pull could block this required job.
   object-store-contract:
     needs: changes
     # object_store_area (ADR-0053 D4): only when object-store, bench, commit,
@@ -2583,73 +2578,8 @@ jobs:
         run: |
           PATH="$PWD/target/debug:$PATH" \
             scripts/ci-verify-protection-cases.sh http://localhost:9000 ravel-object-store-test
-      # floci: the fake-S3 backend ADR-0034 decision 8 gates here before the
-      # kind environment and the k8s lane are allowed to depend on it. Single
-      # native-binary container, S3 on port 4566, configured entirely by env
-      # vars, path-style addressing (which is what ravel-server hardcodes).
-      - name: Start floci
-        run: |
-          docker run -d --name floci \
-            -p 4566:4566 \
-            floci/floci@sha256:f5aa8c18302cedb4f2385f5c4e455b3efc77fee6bf7b6e5d1712b2817ba102db
-      - name: Wait for floci S3 to be live
-        run: |
-          # floci reports per-service readiness, so wait on S3 specifically
-          # rather than on the process being up: the container answers on
-          # 4566 before every handler is running.
-          for _ in $(seq 1 60); do
-            if curl -fsS http://localhost:4566/_floci/health | grep -q '"s3":"running"'; then
-              echo "floci S3 is live"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo "floci did not become healthy in time"
-          docker logs floci || true
-          exit 1
-      - name: Create the contract-suite bucket in floci
-        run: |
-          # A plain CreateBucket PUT. floci accepts any credentials and does
-          # not verify request signatures, so this needs no SigV4 signing and
-          # therefore no AWS CLI and no extra container -- unlike RustFS,
-          # whose bucket step above needs one. Idempotent: a repeat PUT of an
-          # existing bucket also returns 200.
-          curl -fsS -o /dev/null -X PUT http://localhost:4566/ravel-object-store-test
-          # Verify rather than trust: HEAD on a missing bucket returns 404, so
-          # a 200 here proves the bucket the test needs actually exists.
-          bucket_status=$(curl -sS -o /dev/null -w '%{http_code}' -I \
-            http://localhost:4566/ravel-object-store-test)
-          if [ "$bucket_status" != "200" ]; then
-            echo "::error::floci bucket create did not take (HEAD returned $bucket_status)"
-            docker logs floci || true
-            exit 1
-          fi
-      - name: Run object-store contract suite against floci
-        env:
-          RAVEL_FLOCI_URL: http://localhost:4566
-          RAVEL_FLOCI_BUCKET: ravel-object-store-test
-          RAVEL_FLOCI_ACCESS_KEY: test
-          RAVEL_FLOCI_SECRET_KEY: test
-          RAVEL_FLOCI_REGION: us-east-1
-        run: |
-          set -o pipefail
-          # Same invocation shape as the RustFS step above; see its comment for
-          # why `--no-capture` and `--color never` are needed for the greps.
-          cargo nextest run --locked -p ravel-object-store --test contract \
-            -E 'test(=floci_contract)' --no-capture --color never 2>&1 \
-            | tee floci-contract-output.txt
-          # Prove the suite ran against floci rather than taking the
-          # RAVEL_FLOCI_URL-unset early return.
-          if grep -q "skipping floci contract test" floci-contract-output.txt; then
-            echo "::error::floci_contract skipped despite RAVEL_FLOCI_URL set"
-            exit 1
-          fi
-          if ! grep -qE "1 tests? run: 1 passed" floci-contract-output.txt; then
-            echo "::error::floci_contract did not run (expected 1 passed)"
-            exit 1
-          fi
       # Azurite: the first-party Azure Blob emulator (ADR-4158 D8). Beside
-      # RustFS and floci so the Azure backend's own contract case runs in
+      # RustFS so the Azure backend's own contract case runs in
       # every pull request that touches object_store_area, catching the fake
       # and the real service disagreeing. No --loose: that flag makes
       # Azurite accept and silently ignore headers it does not implement,
@@ -2696,7 +2626,7 @@ jobs:
           RAVEL_AZURITE_ACCOUNT_KEY: 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=='
         run: |
           set -o pipefail
-          # Same invocation shape as the RustFS and floci steps above; see
+          # Same invocation shape as the RustFS step above; see
           # the RustFS step's comment for why --no-capture and --color never
           # are needed for the greps below.
           cargo nextest run --locked -p ravel-object-store --test contract \
@@ -2715,9 +2645,6 @@ jobs:
       - name: Stop RustFS
         if: always()
         run: docker rm -f rustfs || true
-      - name: Stop floci
-        if: always()
-        run: docker rm -f floci || true
       - name: Stop Azurite
         if: always()
         run: docker rm -f azurite || true
@@ -3091,7 +3018,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      # Still disk-hungry: a kind node image, two Ravel images, and floci all
+      # Still disk-hungry: a kind node image, two Ravel images, and RustFS all
       # land on this runner even though the release build moved to k8s-build.
       - uses: ./.github/actions/free-disk-space
       # This job compiles nothing (kind-up.sh runs with RAVEL_SKIP_IMAGE_BUILD=1

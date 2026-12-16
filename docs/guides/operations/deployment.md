@@ -365,8 +365,8 @@ sets the flag for every cluster that it reconciles, because the custom
 resource has no development or staging profile field. Create every bucket
 that a `RavelCluster` points at with Object Lock enabled, versioning on, and
 the sanctioned lifecycle rules. If you do not, its pods refuse to start. The
-dev bucket Jobs in `deploy/k8s/floci.yaml` and `deploy/k8s/rustfs.yaml`, and
-the compose `createbucket` one-shots, create such a bucket. It has one enabled
+dev bucket Job in `deploy/k8s/rustfs.yaml` and the compose `createbucket`
+one-shots create such a bucket. It has one enabled
 rule over the whole bucket with `ExpiredObjectDeleteMarker`, `NoncurrentDays`
 1 and `AbortIncompleteMultipartUpload` after 7 days.
 

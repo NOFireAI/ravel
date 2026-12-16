@@ -5,10 +5,10 @@
 //! transparent), `ScratchStore` over a temporary directory at both page
 //! sizes, `GcsStore` against the in-process fake GCS endpoint, `AzureStore`
 //! against the in-process fake Azure endpoint, and -- gated on
-//! `RAVEL_RUSTFS_URL` / `RAVEL_FLOCI_URL` / `RAVEL_GCS_TEST_BUCKET` /
-//! `RAVEL_AZURITE_URL` / `RAVEL_AZURE_TEST_ACCOUNT` -- `S3Store` against a
-//! real RustFS and against a real floci, `GcsStore` against a real bucket, and
-//! `AzureStore` against the Azurite emulator and against a real container.
+//! `RAVEL_RUSTFS_URL` / `RAVEL_GCS_TEST_BUCKET` / `RAVEL_AZURITE_URL` /
+//! `RAVEL_AZURE_TEST_ACCOUNT` -- `S3Store` against a real RustFS, `GcsStore`
+//! against a real bucket, and `AzureStore` against the Azurite emulator and
+//! against a real container.
 //!
 //! This is an integration-test binary, a crate in its own right, so it
 //! inherits `[lints] workspace = true` (including `clippy::expect_used`
@@ -64,13 +64,8 @@ async fn run_contract_suite(store: &dyn ObjectStoreBackend, root: &str) {
 /// `UploadIntegrity` is configured (#863), and all are
 /// startable. Asserting `satisfies` rather than equality keeps that difference
 /// legal while still failing the moment a backend loses a flag production
-/// needs.
-///
-/// Distinct from [`assert_mandatory_capabilities`] below: this is a cheap,
-/// synchronous check of the backend's static `capabilities()` declaration,
-/// run for every backend the suite exercises. The other function does live
-/// per-flag round trips against a real S3-compatible endpoint and is called
-/// only from the S3/RustFS/floci-specific tests.
+/// needs. A cheap, synchronous check of the backend's static
+/// `capabilities()` declaration, run for every backend the suite exercises.
 fn assert_satisfies_mandatory_capabilities(store: &dyn ObjectStoreBackend) {
     let caps = store.capabilities();
     assert!(
@@ -429,121 +424,6 @@ async fn assert_upload_checksum_verification(store: &dyn ObjectStoreBackend, pre
         matches!(store.head(&bad_key).await, Err(StoreError::NotFound)),
         "an object failing checksum verification must not have been created"
     );
-}
-
-/// Probes every flag in [`Capabilities::mandatory()`] against a live
-/// endpoint, one assertion per capability name (ADR-0034 decision 8: a
-/// candidate backend either satisfies the mandatory set or the ADR's named
-/// fallback applies, so a failure here has to say *which* capability failed,
-/// not just which suite step tripped).
-///
-/// Deliberate overlap with [`run_contract_suite`]: `create_if_absent`,
-/// `cas_version`, `suffix_range`, and `prefix_list` are each already proven
-/// by a suite assertion, and this re-runs those assertions under their
-/// capability names on their own key sub-prefixes. The duplicated round
-/// trips are a few dozen requests against a local container, and in exchange
-/// a gate failure names the capability the ADR's decision turns on.
-/// `consistent_read` and `consistent_list` are probed directly here because
-/// no suite assertion isolates them.
-async fn assert_mandatory_capabilities(store: &dyn ObjectStoreBackend, prefix: &str) {
-    // consistent_read: read-after-write and read-after-overwrite, with no
-    // sleep and no retry loop. An eventually-consistent backend fails here.
-    let key = format!("{prefix}consistent-read/k");
-    store
-        .put(&key, Bytes::from_static(b"one"), PutOptions::default())
-        .await
-        .expect("put");
-    let got = store
-        .get(&key, GetRange::Full)
-        .await
-        .expect("consistent_read: read-after-write");
-    assert_eq!(
-        &got.data[..],
-        b"one",
-        "consistent_read: a just-written object must be readable immediately"
-    );
-    store
-        .put(&key, Bytes::from_static(b"three"), PutOptions::default())
-        .await
-        .expect("overwrite");
-    let got = store
-        .get(&key, GetRange::Full)
-        .await
-        .expect("consistent_read: read-after-overwrite");
-    assert_eq!(
-        &got.data[..],
-        b"three",
-        "consistent_read: an overwrite must be visible immediately, never a stale body"
-    );
-    assert_eq!(
-        store.head(&key).await.expect("head").size,
-        5,
-        "consistent_read: head must reflect the overwrite immediately"
-    );
-
-    // consistent_list: the listing reflects a creation and a deletion
-    // immediately, which is what the catalog scan depends on.
-    let list_prefix = format!("{prefix}consistent-list/");
-    let listed = format!("{list_prefix}k");
-    store
-        .put(&listed, Bytes::from_static(b"v"), PutOptions::default())
-        .await
-        .expect("put");
-    let keys: Vec<String> = list_all(store, &list_prefix)
-        .await
-        .expect("consistent_list: list after create")
-        .into_iter()
-        .map(|m| m.key)
-        .collect();
-    assert_eq!(
-        keys,
-        vec![listed.clone()],
-        "consistent_list: a just-written key must appear in the listing immediately"
-    );
-    store.delete(&listed).await.expect("delete");
-    let after_delete: Vec<String> = list_all(store, &list_prefix)
-        .await
-        .expect("consistent_list: list after delete")
-        .into_iter()
-        .map(|m| m.key)
-        .collect();
-    assert!(
-        after_delete.is_empty(),
-        "consistent_list: a just-deleted key must be gone from the listing immediately, got {after_delete:?}"
-    );
-
-    // create_if_absent: the atomicity the commit protocol's single-writer
-    // claim rests on (ADR-0002).
-    assert_create_if_absent_atomicity(store, &format!("{prefix}create-if-absent/")).await;
-    // cas_version: If-Match semantics, mapped to PreconditionFailed.
-    assert_cas_version_semantics(store, &format!("{prefix}cas-version/")).await;
-    // suffix_range: the RSEG footer read (docs/segment-format.md).
-    assert_range_and_suffix_reads(store, &format!("{prefix}suffix-range/")).await;
-    // prefix_list: complete, ordered, paginated recursive listing plus the
-    // one-level delimited form the catalog uses.
-    assert_paginated_listing_completeness(store, &format!("{prefix}prefix-list/")).await;
-    assert_delimited_listing(store, &format!("{prefix}prefix-list-delimited/")).await;
-
-    // Declared capabilities must be exactly the mandatory set plus
-    // `multipart`, which `S3Store` implements and which
-    // `required_capabilities(Mode::Maintain)` demands. `upload_checksum` is not
-    // part of `Capabilities::mandatory()` (a permanent
-    // `object_store` 0.14 client-library limitation, not an endpoint-specific
-    // gap, so requiring it made the S3 backend unstartable
-    // everywhere). `S3Store::capabilities()` is a constant of the adapter, not
-    // a function of the endpoint, so this asserts the same thing for floci as
-    // it would for RustFS or real AWS S3. Written as an exact equality rather
-    // than `satisfies(..)` so movement in either direction -- a backend gaining
-    // a capability or the adapter losing one -- fails here instead of passing
-    // silently.
-    assert_eq!(
-        store.capabilities(),
-        s3_expected_capabilities(),
-        "declared capabilities must be exactly the mandatory set plus multipart"
-    );
-    // The behavior behind the flag still has to hold: the local CRC32C
-    // pre-flight rejects a mismatch without creating the object.
-    assert_upload_checksum_verification(store, &format!("{prefix}upload-checksum/")).await;
 }
 
 /// S3's minimum size for any part but the last, so the probe drives a real
@@ -1716,83 +1596,6 @@ async fn assert_full_read_is_verified_on_a_real_endpoint(config: S3Config, prefi
         0,
         "a caller-issued ranged read is outside the check and not counted"
     );
-}
-
-/// Real floci conformance test: the capability gate ADR-0034 decision 8 makes
-/// the first task of the k8s epic. floci is a LocalStack-class S3 emulator
-/// (single native-binary container, S3 on port 4566, path-style addressing),
-/// proposed as the fake backend for the kind development environment and the
-/// k8s CI lane. Whether its S3 implements Ravel's mandatory capability set
-/// and multipart is the open question this test answers; the ADR's fallback
-/// if it does not is the local S3-compatible store already proven in this
-/// repo's CI (MinIO when the ADR was written, RustFS now).
-///
-/// Gated on `RAVEL_FLOCI_URL` exactly like [`rustfs_contract`], so the suite
-/// skips cleanly wherever no floci is reachable. Optional overrides:
-/// `RAVEL_FLOCI_BUCKET` (must already exist -- this crate does not create
-/// buckets), `RAVEL_FLOCI_ACCESS_KEY`, `RAVEL_FLOCI_SECRET_KEY`,
-/// `RAVEL_FLOCI_REGION`. The credential defaults are floci's documented
-/// dummy values; it accepts any credentials.
-///
-/// Beyond the shared suite (which now includes [`assert_multipart_upload`] for
-/// every backend) this runs [`assert_mandatory_capabilities`] and the two
-/// S3-shaped multipart proofs, together deciding the ADR's question: every mode
-/// enforces `Capabilities::mandatory()` at startup and `Mode::Maintain`
-/// additionally enforces `multipart`.
-#[tokio::test]
-async fn floci_contract() {
-    let Ok(url) = env::var("RAVEL_FLOCI_URL") else {
-        println!("skipping floci contract test: RAVEL_FLOCI_URL not set");
-        return;
-    };
-    let bucket =
-        env::var("RAVEL_FLOCI_BUCKET").unwrap_or_else(|_| "ravel-object-store-test".to_string());
-    let access_key_id = env::var("RAVEL_FLOCI_ACCESS_KEY").unwrap_or_else(|_| "test".to_string());
-    let secret_access_key =
-        env::var("RAVEL_FLOCI_SECRET_KEY").unwrap_or_else(|_| "test".to_string());
-    let region = env::var("RAVEL_FLOCI_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-    let allow_http = url.starts_with("http://");
-
-    // `force_path_style: true` matches what `ravel-server` hardcodes and what
-    // floci addresses natively; its virtual-hosted form needs a
-    // `localhost.floci.io` DNS name Ravel never configures.
-    let config = S3Config {
-        bucket,
-        region,
-        endpoint: Some(url),
-        access_key_id,
-        secret_access_key,
-        allow_http,
-        force_path_style: true,
-        kms_key_id: None,
-        session_token: None,
-        credentials_file: None,
-        auth: Default::default(),
-        instance_metadata_endpoint: None,
-    };
-    // A small page size, as in `rustfs_contract`, so the pagination assertion
-    // exercises `start-after` continuation against the real bucket.
-    let store = S3Store::with_page_size(config, 2)
-        .expect("S3Store::with_page_size must succeed with a valid config");
-
-    let run_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after the epoch")
-        .as_nanos();
-    let root = format!("contract-floci-{run_id}");
-
-    run_contract_suite(&store, &root).await;
-    assert_mandatory_capabilities(&store, &format!("{root}/mandatory/")).await;
-    assert_multipart_composite_etag(&store, &format!("{root}/multipart-etag/")).await;
-    assert_put_above_threshold_uses_multipart(&store, &format!("{root}/multipart-threshold/"))
-        .await;
-
-    let leftovers = list_all(&store, &format!("{root}/"))
-        .await
-        .expect("list_all for cleanup");
-    for meta in leftovers {
-        let _ = store.delete(&meta.key).await;
-    }
 }
 
 /// The order a GCS pinned read is judged in (ADR-3456): the generation
