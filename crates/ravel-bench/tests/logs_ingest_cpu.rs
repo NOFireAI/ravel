@@ -19,7 +19,7 @@ use logs_ingest_cpu::{
 use logs_ingest_cpu::{
     AccountRow, CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, FixtureStats,
     GROUPED_EXPECTED_CPU_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source, StageFigure,
-    account_table, accounts, inside_band,
+    account_table, accounts, cpu_band_flags_note, inside_band,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -637,6 +637,43 @@ fn cpu_bands_follow_their_measured_ranges() {
         assert!(
             !inside_band(band, &[min * 0.75]),
             "{name}: 25% below min inside {band:?}"
+        );
+    }
+}
+
+/// `--enforce-cpu-band` with `--gzip` or `--declare-typed-columns` prints a
+/// note that the band is stated for the default flags; with neither flag, or
+/// without `--enforce-cpu-band`, it prints nothing.
+#[test]
+fn enforcing_the_cpu_band_off_default_flags_prints_a_note() {
+    for shape in [RequestShape::Cluster, RequestShape::Grouped] {
+        let name = shape.name();
+        let (lo, hi) = shape.expected_cpu_us_per_line();
+        for (gzip, declared, flags) in [
+            (true, false, "--gzip"),
+            (false, true, "--declare-typed-columns"),
+            (true, true, "--gzip and --declare-typed-columns"),
+        ] {
+            let note = cpu_band_flags_note(shape, true, gzip, declared)
+                .unwrap_or_else(|| panic!("{name} gzip={gzip} declared={declared}: no note"));
+            assert_eq!(
+                note,
+                format!(
+                    "note: the {name} shape's CPU band [{lo}, {hi}] µs/line is stated for \
+                     the default flags; runs with {flags} were not measured against it, so \
+                     --enforce-cpu-band may fail a healthy run"
+                ),
+            );
+            assert_eq!(
+                cpu_band_flags_note(shape, false, gzip, declared),
+                None,
+                "{name}: note without --enforce-cpu-band"
+            );
+        }
+        assert_eq!(
+            cpu_band_flags_note(shape, true, false, false),
+            None,
+            "{name}: note at the default flags"
         );
     }
 }
