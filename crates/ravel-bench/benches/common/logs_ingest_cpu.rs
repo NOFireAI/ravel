@@ -118,7 +118,8 @@ pub const CLUSTER_MEASURED_CPU_US_PER_LINE: (f64, f64) = (17.81, 17.95);
 pub const GROUPED_MEASURED_CPU_US_PER_LINE: (f64, f64) = (7.63, 7.82);
 
 /// Expected process CPU per line for the cluster shape at the default flags,
-/// in µs: the range of benchmarks/logs-ingest-cpu/band-2026-12-16.md with
+/// in µs: the range measured on 2026-12-16 in band-2026-12-16.md (under
+/// benchmarks/logs-ingest-cpu/), with
 /// min x 0.88 rounded down and max x 1.12 rounded up to a 0.5 µs step.
 pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (15.5, 20.5);
 
