@@ -266,7 +266,8 @@ variable (`ArgMatches::value_source`), as in ADR-3456 D6.
   contract suite, the wire-header assertions and the server and CLI
   end-to-end tests run against it in every gate.
 - **Azurite in CI.** The `object-store-contract` job starts the Azurite
-  emulator beside RustFS and floci and runs `azurite_contract` with
+  emulator beside RustFS (floci until the RustFS-only fake S3 amendment
+  below) and runs `azurite_contract` with
   `RAVEL_AZURITE_URL` set, failing if the test skipped. This catches the
   fake and the service disagreeing, in every run that touches the crate.
   GCS has no such emulator lane; Azure has a first-party one.
@@ -714,3 +715,10 @@ where two are needed.
   export through the gateway returned one commit token, and a query
   through the query tier with that token returned the value written.
   `azure_contract` has still not run against a real account (#4177).
+
+## Amendment (2026-12-16, #5287): the RustFS-only fake S3 amendment
+
+<!-- amendment-applies: sections="D8. Test surfaces" pointer="RustFS-only fake S3 amendment" -->
+
+The `object-store-contract` job no longer starts floci (ADR-0034, the
+RustFS-only fake S3 amendment). Azurite runs beside RustFS alone.
