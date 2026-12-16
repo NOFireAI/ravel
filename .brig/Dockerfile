@@ -1,4 +1,8 @@
-# syntax=docker/dockerfile:1
+# syntax=mirror.gcr.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#
+# The syntax frontend above and FETCH_IMAGE below come through mirror.gcr.io,
+# Google's cache of Docker Hub, pinned by digest: CI runners share IP
+# addresses that Docker Hub throttles and refuses.
 #
 # The guest image of the Brig dev target that #4405 adds: a development
 # environment for a Claude Code session inside a Brig sandbox, not a
@@ -25,7 +29,7 @@
 ARG GUEST_IMAGE=ghcr.io/brig-sh/claude-code-stock:root@sha256:f6bfd5213245c86ebb4165a4267b45d6b55727e11ae44cb3db311a3397d39b60
 
 # The same builder image the root Dockerfile pins.
-ARG FETCH_IMAGE=rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+ARG FETCH_IMAGE=mirror.gcr.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
 
 ARG NEXTEST_VERSION=0.9.152
 ARG CARGO_DENY_VERSION=0.20.2
