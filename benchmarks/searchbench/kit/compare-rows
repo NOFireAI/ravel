@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Compare the rows two searchbench runs returned, tie-aware (ADR-5173
+decision 3).
+
+usage: compare-rows [--statements "Q68-Q75 ..."] [--answers N] [--queries FILE]
+                    FIRST SECOND
+
+FIRST and SECOND are each a run's out/ directory as fetch.sh downloads it
+(every round-N.rows.jsonl in it is read, in round order) or one rows.jsonl
+file as the adapter's query verb writes it. A line holds one answer: the
+statement's tag, its column names and its rows.
+
+Two exact scans of an ORDER BY ts LIMIT k statement may return different rows
+where several tie on ts at the k-th position, because SQL does not say which
+of them are returned. So two answers are the same when they hold the same
+multiset of ts values and the same rows for every ts value that is not at a
+cut. A cut is the last ts value of an answer that holds its full LIMIT, and
+the first one under an OFFSET. Any other ts value lies wholly inside the
+answer, so its rows must match, in any order among themselves. A statement
+with a further sort key is compared row for row, in order: where that order
+is still not total, a tie can fail here.
+
+Every answer of both runs is compared with the first answer of FIRST, so the
+tries of one run are compared with each other too. One line is printed per
+statement:
+
+  SAME tag: ...   every answer is the same in that sense
+  DIFF tag: ...   an answer differs, a run holds no answer for the statement,
+                  a run holds another number of answers than --answers, or the
+                  statement is not ORDER BY ts ... LIMIT k
+
+--statements names the statements, as tags and tag ranges separated by spaces
+or commas. Without it, every statement of the queries file whose text is
+ORDER BY ts ... LIMIT k is compared, and the choice is printed. --queries is
+the adapter's queries.sql (default ../ravel/queries.sql beside this script);
+the direction, the LIMIT and the OFFSET come from its text.
+
+Exit codes: 0 every statement SAME; 1 any DIFF; 2 an input that cannot be
+read (no rows file, a line that is not an answer, an unknown tag); 64 usage.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import sbkit  # noqa: E402
+
+TAG_LINE = re.compile(r"^\s*--\s*(Q[0-9]+)\s.*task=")
+ROUND_FILE = re.compile(r"round-([0-9]+)\.rows\.jsonl$")
+
+
+def read_queries(path):
+    """{normalised tag: statement} from the adapter's queries.sql: the line
+    after each tag line."""
+    try:
+        lines = open(path).read().splitlines()
+    except OSError as e:
+        raise sbkit.Refusal("cannot read %s: %s" % (path, e))
+    out = {}
+    for i, line in enumerate(lines):
+        m = TAG_LINE.match(line)
+        if m and i + 1 < len(lines):
+            out[sbkit.norm_tag(m.group(1))] = lines[i + 1].strip()
+    if not out:
+        raise sbkit.Refusal("%s holds no tagged statement" % path)
+    return out
+
+
+def read_answers(path):
+    """{normalised tag: [(where, columns, rows), ...]} in file and line order."""
+    if os.path.isdir(path):
+        files = [f for f in glob.glob(os.path.join(path, "round-*.rows.jsonl")) if ROUND_FILE.search(f)]
+        files.sort(key=lambda f: int(ROUND_FILE.search(f).group(1)))
+        if not files:
+            raise sbkit.Refusal("%s holds no round-N.rows.jsonl" % path)
+    else:
+        files = [path]
+    out = {}
+    for f in files:
+        try:
+            lines = open(f).read().splitlines()
+        except OSError as e:
+            raise sbkit.Refusal("cannot read %s: %s" % (f, e))
+        for ln, raw in enumerate(lines, 1):
+            if not raw.strip():
+                continue
+            where = "%s line %d" % (os.path.basename(f), ln)
+            try:
+                rec = json.loads(raw)
+                tag, columns, rows = rec["tag"], rec["columns"], rec["rows"]
+            except (ValueError, KeyError, TypeError) as e:
+                raise sbkit.Refusal("%s line %d is not an answer (%s)" % (f, ln, e))
+            if not isinstance(columns, list) or not isinstance(rows, list):
+                raise sbkit.Refusal("%s line %d: columns and rows must be arrays" % (f, ln))
+            out.setdefault(sbkit.norm_tag(tag), []).append((where, columns, rows))
+    return out
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--statements")
+    ap.add_argument("--answers", type=int)
+    ap.add_argument("--queries", default=os.path.join(HERE, "..", "ravel", "queries.sql"))
+    ap.add_argument("first")
+    ap.add_argument("second")
+    try:
+        args = ap.parse_args(argv[1:])
+    except SystemExit as e:
+        return 64 if e.code else 0
+    try:
+        queries = read_queries(args.queries)
+        if args.statements is None:
+            tags = [t for t in sorted(queries, key=lambda t: int(t[1:])) if sbkit.ts_topk(queries[t])]
+            print("compare-rows: no --statements; comparing the %d statement(s) of %s whose text is "
+                  "ORDER BY ts ... LIMIT k: %s" % (len(tags), os.path.basename(args.queries),
+                                                   " ".join(tags) or "none"))
+            if not tags:
+                raise sbkit.Refusal("%s holds no ORDER BY ts ... LIMIT k statement" % args.queries)
+        else:
+            tags = [sbkit.norm_tag(t) for t in sbkit.expand_tags(
+                [t for t in re.split(r"[\s,]+", args.statements) if t], "--statements")]
+            if not tags:
+                raise sbkit.Refusal("--statements names no statement")
+        for tag in tags:
+            if tag not in queries:
+                raise sbkit.Refusal("%s is not a statement of %s" % (tag, args.queries))
+        runs = (read_answers(args.first), read_answers(args.second))
+    except sbkit.Refusal as e:
+        print("compare-rows: %s" % e, file=sys.stderr)
+        return 2
+    bad = 0
+    for tag in tags:
+        first, second = runs[0].get(tag, []), runs[1].get(tag, [])
+        spec = sbkit.ts_topk(queries[tag])
+        problems = []
+        if spec is None:
+            problems.append("its text is not ORDER BY ts ... LIMIT k, and ADR-5173 decision 3 defines "
+                            "no comparison for any other statement")
+        for name, answers in (("first", first), ("second", second)):
+            if not answers:
+                problems.append("the %s run holds no answer for it" % name)
+            elif args.answers is not None and len(answers) != args.answers:
+                problems.append("the %s run holds %d answer(s), --answers expects %d"
+                                % (name, len(answers), args.answers))
+        tied = 0
+        if spec is not None and first and second:
+            _, ref_cols, ref_rows = first[0]
+            for name, answers in (("first", first[1:]), ("second", second)):
+                for where, cols, rows in answers:
+                    same, detail, ties = sbkit.compare_answers(spec, ref_cols, ref_rows, cols, rows)
+                    if not same:
+                        problems.append("the %s run's %s differs from the first run's %s: %s"
+                                        % (name, where, first[0][0], detail))
+                    tied += 1 if ties else 0
+        if problems:
+            bad += 1
+            print("DIFF %s: %s" % (tag, "; ".join(problems)))
+        else:
+            print("SAME %s: %d answer(s) of the first run and %d of the second, %d rows each, the same "
+                  "ts multiset and the same rows away from the cut%s"
+                  % (tag, len(first), len(second), len(first[0][2]),
+                     "; %d answer(s) hold other rows tying on ts at the cut, which SQL leaves open" % tied
+                     if tied else ""))
+    print("compare-rows: %s" % ("every statement the same" if not bad else "%d statement(s) differ" % bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

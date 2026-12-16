@@ -366,16 +366,28 @@ fi
 
 cat >"$TMP/mkfix.py" <<'PY'
 """Synthetic fetched out/ for judge: 92 statements, 26 unsupported, 10
-common-set timeouts (Q60-Q69), 47 other common statements at 1.5 s cold
-(median across rounds: one round reads 9.0) and 1.4 s hot, nine joins at
-0.001 s, three rounds."""
+common-set timeouts (Q54-Q58 and Q60-Q64), 47 other common statements with
+cold tries whose geomean is 1.5 s (median across rounds: one round of most
+reads 9.0) and hot tries whose geomean is 1.4 s, nine joins at 0.001 s, three
+rounds.
+
+Eight of the 47 are the threshold-route statements of ADR-5173, Q68-Q75:
+ORDER BY ts DESC LIMIT 100, each try inside the statement's rows of
+prereg.toml. Their cold seconds multiply to 1.5 ** 8 and their hot seconds
+to 1.4 ** 8, so the common-set geomeans are those of 47 statements at 1.5 and
+1.4. Each of their lines reads 400000000 scan bytes (300000000 by 100 planned
+units, 90 of them decoded, in 120 GETs; 100000000 by 30 unplanned objects),
+reports units skipped before their fetch, and carries s3GetHttpRequests."""
 import json, os, sys
 out = sys.argv[1]
 opts = dict(a.split("=", 1) for a in sys.argv[2:])
 os.makedirs(out, exist_ok=True)
 unsupported = {13, 22, 23, 24, 59} | set(range(33, 54))
-timeouts = set() if opts.get("notimeouts") else set(range(60, 70))
+timeouts = set() if opts.get("notimeouts") else set(range(54, 59)) | set(range(60, 65))
 joins = set(range(84, 93))
+# tag number: (cold seconds, hot seconds, store GET calls).
+topk = {68: (0.75, 0.7, 150), 69: (3.0, 2.24, 300), 70: (2.4, 2.24, 300), 71: (1.5, 1.75, 300),
+        72: (0.75, 0.7, 150), 73: (0.75, 0.7, 150), 74: (3.0, 2.8, 350), 75: (1.875, 1.75, 300)}
 leak = opts.get("leak")
 for r in (1, 2, 3):
     tags, result, log, stats = [], [], [], []
@@ -388,6 +400,9 @@ for r in (1, 2, 3):
         text = "UNSUPPORTED: no operator" if q in unsupported else "SELECT %d FROM logs" % q
         if opts.get("limit") in (tag, "all"):
             text += " limit 100"
+        elif q in topk:
+            # asc=TAG: the statement orders ascending.
+            text += " ORDER BY ts %s LIMIT 100" % ("ASC" if opts.get("asc") == tag else "DESC")
         if opts.get("quoted") == tag:
             text += " WHERE body = 'LIMIT 5'"
         if opts.get("ordered") == tag:
@@ -398,6 +413,12 @@ for r in (1, 2, 3):
             tries, rows = [60, 60, 60], "timeout"
         elif q in joins:
             tries, rows = [0.001, 0.001, 0.001], "5"
+        elif q in topk:
+            cold, hot, _ = topk[q]
+            tries, rows = [cold * {1: 1.0, 2: 1.02, 3: 0.98}[r], hot, hot + 0.05], "100"
+            # coldwall=TAG coldwallval=S: TAG's cold try in round 2 takes S s.
+            if opts.get("coldwall") == tag and r == 2:
+                tries[0] = float(opts["coldwallval"])
         else:
             tries, rows = [{1: 1.5, 2: 9.0, 3: 1.4}[r], 1.4, 1.45], "7"
         tags.append({"id": tag, "task": "count", "filter": "term", "freq": "hi"})
@@ -424,7 +445,11 @@ for r in (1, 2, 3):
                     tail = 30000000
                 if opts.get("coldtail0"):
                     tail = 0
-                data = 1000000
+                data = 400000000 if q in topk else 1000000
+                # scanhalf=TAG: TAG's hot tries read half its cold try's scan
+                # bytes, as a scan that skipped more units would.
+                if opts.get("scanhalf") == tag and k > 0:
+                    data //= 2
                 # planS3GetWireBytes is the plan phase's whole wire bytes,
                 # for a prereg that exempts the plan phase wholesale.
                 plan = tail
@@ -440,10 +465,25 @@ for r in (1, 2, 3):
                     plan = tail + (800000 if k == 0 else 0)
                     if k > 0:
                         data, tail, plan = 200000, 0, 0
-                line = {"tag": "Q%d" % q, "s3GetRequests": 10 if q in joins else 2000,
+                gets = 10 if q in joins else topk[q][2] if q in topk else 2000
+                line = {"tag": "Q%d" % q, "s3GetRequests": gets,
                         "s3GetWireBytes": data + resolve + tail, "resolveS3GetWireBytes": resolve,
                         "planTailSectionWireBytes": tail, "planS3GetWireBytes": plan,
                         "segmentsPruned": 0}
+                if q in topk:
+                    line.update({"rows": 100, "s3GetHttpRequests": gets, "scanS3GetWireBytes": data,
+                                 "thresholdUnitWireBytes": data * 3 // 4, "thresholdUnitGetRequests": 120,
+                                 "unplannedWireBytes": data // 4, "unplannedSegmentsOpened": 30,
+                                 "thresholdUnitsFetched": 100, "thresholdUnitsDecoded": 90,
+                                 "segmentsSkippedByThreshold": 50, "blocksSkippedBeforeFetch": 400,
+                                 "planWholeObjectWireBytes": 0})
+                # planwhole=TAG planwholecold=N planwholehot=N: N plan
+                # whole-object bytes on TAG's cold try and on each hot try, on
+                # top of the line's bytes.
+                if opts.get("planwhole") == tag:
+                    whole = int(opts["planwholecold"] if k == 0 else opts["planwholehot"])
+                    line["s3GetWireBytes"] += whole
+                    line["planWholeObjectWireBytes"] = whole
                 if opts.get("notail") == tag:
                     line["s3GetWireBytes"] -= tail
                     del line["planTailSectionWireBytes"]
@@ -476,6 +516,13 @@ for r in (1, 2, 3):
                                                and int(opts.get("nohttpround", r)) == r):
                     extra = int(opts["httpgets"].split(",")[r - 1]) if k == 0 else 0
                     line["s3GetHttpRequests"] = line["s3GetRequests"] + extra
+                # topkset=TAG topkvals=JSON: those keys on TAG's lines, on the
+                # tries topktries lists (1-based, default every try).
+                # topkdel=K1,K2 with topkset=TAG: those keys left off them.
+                if opts.get("topkset") == tag and str(k + 1) in opts.get("topktries", "1,2,3").split(","):
+                    line.update(json.loads(opts.get("topkvals", "{}")))
+                    for key in filter(None, opts.get("topkdel", "").split(",")):
+                        line.pop(key, None)
                 # badtail=TAG badval=JSON, badresolve=TAG badval=JSON: that
                 # key on TAG's cold try in round 1 holds the JSON value.
                 if r == 1 and k == 0:
@@ -506,12 +553,24 @@ PY
 JUDGE_TOML="$TMP/judge.toml"
 sed '/^hits_reference/d' "$RUN_TOML" >"$JUDGE_TOML"
 
+# prereg.toml as an operator stamps it before a 1B run: the shipped file plus
+# the tenant's largest row group, which the shape rule's unit-wire budget needs
+# and the shipped file leaves unset. Every judge case reads this copy.
+PREREG="$TMP/prereg.toml"
+awk '{ print } /^\[shape\.otel_logs_1b\]$/ { print "largest_row_group_bytes = 4000000" }' \
+  "$KIT_SRC/prereg.toml" >"$PREREG"
+if [ "$(grep -c '^largest_row_group_bytes = 4000000$' "$PREREG")" = 1 ]; then
+  pass "the stamped prereg.toml sets largest_row_group_bytes once, under [shape.otel_logs_1b]"
+else
+  fail "stamped prereg" "$(grep -n 'largest_row_group_bytes\|^\[shape' "$PREREG")"
+fi
+
 # judge_case NAME WANT_CODE WANT_LINE FIXTURE_ARGS...
 judge_case() {
   local name="$1" want="$2" line="$3" dir="$TMP/fix-$RANDOM$RANDOM" code=0
   shift 3
   python3 "$TMP/mkfix.py" "$dir" "$@"
-  python3 "$KIT_SRC/judge" --run-toml "$JUDGE_TOML" --out "$dir" >"$TMP/judge.out" 2>&1 || code=$?
+  python3 "$KIT_SRC/judge" --prereg "$PREREG" --run-toml "$JUDGE_TOML" --out "$dir" >"$TMP/judge.out" 2>&1 || code=$?
   if [ "$code" = "$want" ] && grep -qE -- "$line" "$TMP/judge.out"; then
     pass "$name"
   else
@@ -522,7 +581,7 @@ judge_case() {
 # Catches: a band, a count or a geomean computed wrongly on a clean run.
 judge_case "judge passes an in-band 1b result set" 0 '^judge: every figure present once and inside its band$'
 # Catches: a geomean over every answered statement (joins in, timeouts out:
-# 0.4631 s) or one that drops timed-out statements (47 at 1.5 s: 1.5 s). Both
+# 0.4631 s) or one that drops timed-out statements (47 whose geomean is 1.5 s). Both
 # fall below the band's 2 s; the correct figure, timeouts at 60 s over the 57
 # common tags, is 2.8652.
 judge_case "judge computes the common-set cold geomean as 2.8652" 0 '^PASS +cold_geomean_s +2\.8652 '
@@ -656,26 +715,31 @@ judge_case "judge counts timed-out statements apart from missing S3 figures" 0 '
 judge_case "judge fails an answered statement with no S3 figures" 1 '^MISS +cold_s3_gets_missing +1 ' nostats=Q07
 # ADR-5171 decision 5: the HTTP GET total beside the GET total. The sum reads
 # the cold line of each of the 47 common statements that did not time out, in
-# each of 3 rounds: 141 lines. With httpgets=33,3,9 a statement's cold lines
-# carry 2033, 2003 and 2009 and its hot lines 2000, so its median across the
-# rounds is 2009 and the total 47 * 2009 = 94423. The values are not evenly
-# spaced, so the median is neither the mean nor the middle round's value.
-# Catches: the GET total (94000), the per-statement mean (47 * 2015 = 94705),
-# round 1 alone (95551), round 2 alone (94141) or the hot tries (94000)
-# reported as the HTTP GET total.
-judge_case "judge reports the cold HTTP GET total as 94423, with no band" 0 '^REPORT +cold_s3_http_gets_common +94423 +\(no band for otel_logs_1b\)$' httpgets=33,3,9
-judge_case "judge leaves the cold GET total at 94000 beside the HTTP GET total" 0 '^PASS +cold_s3_gets_common +94000 ' httpgets=33,3,9
-# Catches: a run from a server that does not report the figure printed as 0.
-# The default fixture writes no s3GetHttpRequests key on any line.
-judge_case "judge reports the HTTP GET total as missing when no line carries the key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(141 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; no band for otel_logs_1b\)$'
+# each of 3 rounds: 141 lines. Their store GET calls sum to 80000: 39
+# statements at 2000 and the eight threshold-route ones at 2000 together. With
+# httpgets=33,3,9 a statement's cold lines carry 33, 3 and 9 more than its GET
+# calls (2033, 2003 and 2009 for most) and its hot lines no more, so its median
+# across the rounds is 9 above them and the total 80000 + 47 * 9 = 80423. The
+# values are not evenly spaced, so the median is neither the mean nor the
+# middle round's value.
+# Catches: the GET total (80000), the per-statement mean (80000 + 47 * 15 =
+# 80705), round 1 alone (81551), round 2 alone (80141) or the hot tries
+# (80000) reported as the HTTP GET total.
+judge_case "judge reports the cold HTTP GET total as 80423, with no band" 0 '^REPORT +cold_s3_http_gets_common +80423 +\(no band for otel_logs_1b\)$' httpgets=33,3,9
+judge_case "judge leaves the cold GET total at 80000 beside the HTTP GET total" 0 '^PASS +cold_s3_gets_common +80000 ' httpgets=33,3,9
+# Catches: a run from a server that does not report the figure printed as 0,
+# or as the sum of the lines that do carry it. The default fixture writes
+# s3GetHttpRequests on the lines of the eight threshold-route statements only:
+# 24 of the 141 cold lines, whose sum is 6000.
+judge_case "judge reports the HTTP GET total as missing when most lines carry no key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(117 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; no band for otel_logs_1b\)$'
 # Catches: a sum over the lines that carry the key, which reads 46 statements
-# (92414) when Q07 carries none, and reads 94435 from Q07's other two rounds
+# (78414) when Q07 carries none, and reads 80435 from Q07's other two rounds
 # (median 2021) when only its round 2 line carries none.
 judge_case "judge reports the HTTP GET total as missing when one statement carries no key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(3 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; ' httpgets=33,3,9 nohttp=Q07
 judge_case "judge reports the HTTP GET total as missing when one cold line carries no key" 0 '^REPORT +cold_s3_http_gets_common +missing +\(1 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests; ' httpgets=33,3,9 nohttp=Q07 nohttpround=2
 # Catches: a statement outside the sum deciding it. Q85 is outside the common
 # set, so its lines are not read for either GET total.
-judge_case "judge reads the HTTP GET total from the common set's cold lines only" 0 '^REPORT +cold_s3_http_gets_common +94423 ' httpgets=33,3,9 nohttp=Q85
+judge_case "judge reads the HTTP GET total from the common set's cold lines only" 0 '^REPORT +cold_s3_http_gets_common +80423 ' httpgets=33,3,9 nohttp=Q85
 # Catches: a present key that is not a count read as missing or summed.
 BADHTTP_LINE='^ERROR +round 1 stats line [0-9]+: s3GetHttpRequests must be a non-negative integer when present$'
 judge_case "judge refuses a stats line whose s3GetHttpRequests is negative" 1 "$BADHTTP_LINE" httpgets=33,3,9 badhttp=Q07 badval=-1
@@ -690,7 +754,7 @@ judge_case "judge refuses a stats line whose s3GetHttpRequests is below its s3Ge
 # wrong pair.
 python3 "$TMP/mkfix.py" "$TMP/httpfix" httpgets=33,3,9
 code=0
-python3 "$KIT_SRC/judge" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/http.out" 2>&1 || code=$?
+python3 "$KIT_SRC/judge" --prereg "$PREREG" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/http.out" 2>&1 || code=$?
 if [ "$code" = 0 ] && [ "$(grep -A1 -E '^PASS +cold_s3_gets_common ' "$TMP/http.out" | tail -n 1 | awk '{print $2}')" = cold_s3_http_gets_common ]; then
   pass "judge prints the HTTP GET total on the line after the GET total"
 else
@@ -699,24 +763,24 @@ fi
 # Catches: a banded HTTP GET total passing while missing. prereg.toml sets no
 # band for it; a later pre-registration that adds one must not pass a run
 # whose server did not report the figure.
-{ cat "$KIT_SRC/prereg.toml"; printf '\n[band.otel_logs_1b.cold_s3_http_gets_common]\nmin = 90000\nmax = 100000\nsource = "test"\n'; } >"$TMP/httpband.toml"
+{ cat "$PREREG"; printf '\n[band.otel_logs_1b.cold_s3_http_gets_common]\nmin = 80000\nmax = 90000\nsource = "test"\n'; } >"$TMP/httpband.toml"
 python3 "$TMP/mkfix.py" "$TMP/nohttpfix"
 code=0
 python3 "$KIT_SRC/judge" --prereg "$TMP/httpband.toml" --run-toml "$JUDGE_TOML" --out "$TMP/nohttpfix" >"$TMP/httpband.out" 2>&1 || code=$?
-if [ "$code" = 1 ] && grep -qE '^MISSING cold_s3_http_gets_common banded, and 141 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests$' "$TMP/httpband.out"; then
+if [ "$code" = 1 ] && grep -qE '^MISSING cold_s3_http_gets_common banded, and 117 of the 141 cold stats lines the sum reads carry no s3GetHttpRequests$' "$TMP/httpband.out"; then
   pass "judge fails a banded HTTP GET total that is missing"
 else
   fail "banded http gets missing" "exit $code; $(grep -E 'cold_s3_http|judge:' "$TMP/httpband.out")"
 fi
 code=0
 python3 "$KIT_SRC/judge" --prereg "$TMP/httpband.toml" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/httpband.out" 2>&1 || code=$?
-if [ "$code" = 0 ] && grep -qE '^PASS +cold_s3_http_gets_common +94423 +\[90000, 100000\]  test$' "$TMP/httpband.out"; then
+if [ "$code" = 0 ] && grep -qE '^PASS +cold_s3_http_gets_common +80423 +\[80000, 90000\]  test$' "$TMP/httpband.out"; then
   pass "judge passes a banded HTTP GET total inside its band"
 else
   fail "banded http gets present" "exit $code; $(grep -E 'cold_s3_http|judge:' "$TMP/httpband.out")"
 fi
 # Catches: a prereg.toml that names no HTTP GET key judged as if it did.
-sed '/^http_gets_key = /d' "$KIT_SRC/prereg.toml" >"$TMP/nohttpkey.toml"
+sed '/^http_gets_key = /d' "$PREREG" >"$TMP/nohttpkey.toml"
 code=0
 python3 "$KIT_SRC/judge" --prereg "$TMP/nohttpkey.toml" --run-toml "$JUDGE_TOML" --out "$TMP/httpfix" >"$TMP/nohttpkey.out" 2>&1 || code=$?
 if [ "$code" = 2 ] && grep -q '\[stats\] lacks http_gets_key' "$TMP/nohttpkey.out"; then
@@ -734,7 +798,7 @@ judge_case "judge fails a 1b load CPU at the 100M figure" 1 '^MISS +load_cpu_s +
 sed 's/^dataset = .*/dataset = "otel_logs_1m"/' "$JUDGE_TOML" >"$TMP/smoke.toml"
 python3 "$TMP/mkfix.py" "$TMP/smokefix" rows=1000000 notimeouts=1
 code=0
-python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smokefix" >"$TMP/smoke.out" 2>&1 || code=$?
+python3 "$KIT_SRC/judge" --prereg "$PREREG" --run-toml "$TMP/smoke.toml" --out "$TMP/smokefix" >"$TMP/smoke.out" 2>&1 || code=$?
 # The smoke toml defaults to one round; the fixture's round 1 is what it reads.
 if [ "$code" = 0 ] && grep -q '^REPORT  cold_geomean_s' "$TMP/smoke.out" && grep -q '^PASS    rows_loaded' "$TMP/smoke.out" \
   && grep -q 'Every other figure is reported, not judged' "$TMP/smoke.out"; then
@@ -746,7 +810,7 @@ fi
 # a broken configuration through to the 100m and 1b runs.
 python3 "$TMP/mkfix.py" "$TMP/smoketo" rows=1000000
 code=0
-python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smoketo" >"$TMP/smoketo.out" 2>&1 || code=$?
+python3 "$KIT_SRC/judge" --prereg "$PREREG" --run-toml "$TMP/smoke.toml" --out "$TMP/smoketo" >"$TMP/smoketo.out" 2>&1 || code=$?
 if [ "$code" = 1 ] && grep -qE '^MISS +answered.round1 +56 ' "$TMP/smoketo.out" \
   && grep -qE '^MISS +timeouts.round1 +10 ' "$TMP/smoketo.out"; then
   pass "judge on otel_logs_1m fails a run whose statements time out"
@@ -757,7 +821,7 @@ fi
 # judges it.
 python3 "$TMP/mkfix.py" "$TMP/smoketail" rows=1000000 notimeouts=1 coldtail0=1
 code=0
-python3 "$KIT_SRC/judge" --run-toml "$TMP/smoke.toml" --out "$TMP/smoketail" >"$TMP/smoketail.out" 2>&1 || code=$?
+python3 "$KIT_SRC/judge" --prereg "$PREREG" --run-toml "$TMP/smoke.toml" --out "$TMP/smoketail" >"$TMP/smoketail.out" 2>&1 || code=$?
 if [ "$code" = 1 ] && grep -qE '^ERROR +hot_tail_section_ratio not computable' "$TMP/smoketail.out"; then
   pass "judge on otel_logs_1m fails a not-computable tail-section ratio"
 else
@@ -765,7 +829,7 @@ else
 fi
 # Catches: hot_over_cold rounded before the band check. The fixture's figure
 # is 0.94469906, printed as 0.9447; a band whose min is 0.9447 must fail it.
-sed '/^\[band.otel_logs_1b.hot_over_cold\]/,/^min/s/^min = .*/min = 0.9447/' "$KIT_SRC/prereg.toml" >"$TMP/hoc.toml"
+sed '/^\[band.otel_logs_1b.hot_over_cold\]/,/^min/s/^min = .*/min = 0.9447/' "$PREREG" >"$TMP/hoc.toml"
 python3 "$TMP/mkfix.py" "$TMP/hocfix"
 code=0
 python3 "$KIT_SRC/judge" --prereg "$TMP/hoc.toml" --run-toml "$JUDGE_TOML" --out "$TMP/hocfix" >"$TMP/hoc.out" 2>&1 || code=$?
@@ -778,7 +842,7 @@ fi
 # accepted.
 python3 "$TMP/mkfix.py" "$TMP/loosefix"
 for phase in plan probe keyindex; do
-  sed "/^\\[band.otel_logs_1b.hot_tail_section_ratio_$phase\\]/,/^max/s/^max = .*/max = 0.1/" "$KIT_SRC/prereg.toml" >"$TMP/loose.toml"
+  sed "/^\\[band.otel_logs_1b.hot_tail_section_ratio_$phase\\]/,/^max/s/^max = .*/max = 0.1/" "$PREREG" >"$TMP/loose.toml"
   code=0
   python3 "$KIT_SRC/judge" --prereg "$TMP/loose.toml" --run-toml "$JUDGE_TOML" --out "$TMP/loosefix" >"$TMP/loose.out" 2>&1 || code=$?
   if [ "$code" = 2 ] && grep -q "hot_tail_section_ratio_$phase\\] max 0.1 exceeds \\[meta\\] tail_cache_ratio 0.05" "$TMP/loose.out"; then
@@ -788,7 +852,7 @@ for phase in plan probe keyindex; do
   fi
 done
 # Catches: the pooled ratio judged again, which a large served phase dilutes.
-{ cat "$KIT_SRC/prereg.toml"; printf '\n[band.otel_logs_1b.hot_tail_section_ratio]\nmin = 0\nmax = 0.05\nsource = "test"\n'; } >"$TMP/pooled.toml"
+{ cat "$PREREG"; printf '\n[band.otel_logs_1b.hot_tail_section_ratio]\nmin = 0\nmax = 0.05\nsource = "test"\n'; } >"$TMP/pooled.toml"
 code=0
 python3 "$KIT_SRC/judge" --prereg "$TMP/pooled.toml" --run-toml "$JUDGE_TOML" --out "$TMP/loosefix" >"$TMP/pooled.out" 2>&1 || code=$?
 if [ "$code" = 2 ] && grep -q 'hot_tail_section_ratio\]: the pooled ratio is reported, not judged' "$TMP/pooled.out"; then
@@ -801,6 +865,8 @@ fi
 
 OUTDIR="$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/out"
 cp "$JUDGE_TOML" "$SB_KIT_RUNS_DIR/$RUN_ID/run.toml"
+# fetch.sh judges against the stamped copy, as an operator's checkout would.
+export SB_KIT_PREREG="$PREREG"
 
 # Catches: a failed box judged as if it had finished.
 mkdir -p "$OUTDIR"
