@@ -388,7 +388,7 @@ Activate a family's next write version (ADR-4233 decision 3), CASing the active 
 | `--activated-by` |  | `operator` | The operator identity recorded in `activated_by` |
 | `--alert-rule-tenant` |  |  | A tenant hash named by the alert rules file whose lease is parked on an rlog activation even before it holds an alert key. Repeatable |
 | `--clock-skew-allowance` |  | `1m` | The deployment's clock skew allowance. A humantime duration |
-| `--family` |  |  | The family to activate: rseg, rlog, rspan, a catalog family, or a record family |
+| `--family` |  |  | The family to activate: rseg, rlog, rspan, a catalog family, a record family, or didx |
 | `--json` |  |  | Emit the report as JSON |
 | `--pre-baseline-processes-terminated` |  |  | Attest that every pre-baseline (v0.33.x) process is terminated (ADR-4233 decision 4). Required; recorded in `activated_by` |
 | `--version` |  |  | The version to activate, exactly one above the current active one |

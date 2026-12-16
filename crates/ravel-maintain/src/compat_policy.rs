@@ -30,7 +30,7 @@ use futures::lock::Mutex as AsyncMutex;
 use prost::Message;
 use ravel_catalog::compat::{
     CompatClock, CompatRefusal, CompatView, FAMILY_COMMIT_RECORD, FAMILY_COMPACTION_RECORD,
-    FAMILY_REWRITE_RECORD, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN,
+    FAMILY_DIDX, FAMILY_REWRITE_RECORD, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN,
 };
 use ravel_catalog::{CompatFenceOutcome, provisioning_key, raise_compat_fence};
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
@@ -82,13 +82,24 @@ impl FamilyVersions {
             }
             FAMILY_COMPACTION_RECORD => Some(FamilyVersions {
                 writable: (record_version(ravel_commit::record::COMPACTION_FORMAT_VERSION)
-                    ..=record_version(ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION))
+                    ..=record_version(ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION))
                     .collect(),
                 baseline: record_version(ravel_commit::record::COMPACTION_FORMAT_VERSION),
             }),
-            FAMILY_REWRITE_RECORD => Some(FamilyVersions::single(record_version(
-                ravel_commit::erasure::FORMAT_VERSION,
-            ))),
+            FAMILY_REWRITE_RECORD => Some(FamilyVersions {
+                writable: (record_version(ravel_commit::erasure::FORMAT_VERSION)
+                    ..=record_version(ravel_commit::erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION))
+                    .collect(),
+                baseline: record_version(ravel_commit::erasure::FORMAT_VERSION),
+            }),
+            // Baseline 0, "write no index": a publisher passes 0 with the
+            // container versions, and an answer of 0 or a refusal builds none.
+            FAMILY_DIDX => Some(FamilyVersions {
+                writable: std::iter::once(0)
+                    .chain(ravel_catalog::compat::DIDX_CONTAINER_VERSIONS)
+                    .collect(),
+                baseline: 0,
+            }),
             FAMILY_COMMIT_RECORD => Some(FamilyVersions::single(record_version(
                 ravel_commit::record::FORMAT_VERSION,
             ))),
@@ -112,13 +123,14 @@ fn record_version(version: u32) -> u16 {
 }
 
 /// The maintenance families a policy knows by default.
-const MAINTAIN_FAMILIES: [&str; 6] = [
+const MAINTAIN_FAMILIES: [&str; 7] = [
     FAMILY_RSEG,
     FAMILY_RLOG,
     FAMILY_RSPAN,
     FAMILY_COMPACTION_RECORD,
     FAMILY_REWRITE_RECORD,
     FAMILY_COMMIT_RECORD,
+    FAMILY_DIDX,
 ];
 
 /// The data family a signal's parts belong to; `None` for a signal no part
@@ -354,9 +366,9 @@ pub enum CompatRunRefusal {
     /// A migrate target that is not the family's active write version.
     #[error("target version {target} is not the family's active write version {active}")]
     TargetNotActive { target: u32, active: u16 },
-    /// A force-2 re-encode while `compaction-record` is not active at 2.
+    /// A force-2 re-encode while `compaction-record` is not active at 2 or 3.
     #[error(
-        "compaction record version 2 needs family compaction-record active at 2; active is {active}"
+        "a force 2 re-encode writes compaction record version 2 and needs family compaction-record active at 2 or 3; active is {active}"
     )]
     CompactionRecordNotActive { active: u16 },
     /// Raising the bucket's provisioning-record fence failed; nothing above
@@ -1002,7 +1014,11 @@ mod tests {
         );
         let compaction = FamilyVersions::for_family(FAMILY_COMPACTION_RECORD).expect("record");
         assert_eq!(compaction.baseline, 1);
-        assert_eq!(compaction.writable, vec![1, 2]);
+        assert_eq!(compaction.writable, vec![1, 2, 3]);
+        let rewrite = FamilyVersions::for_family(FAMILY_REWRITE_RECORD).expect("rewrite");
+        assert_eq!((rewrite.writable, rewrite.baseline), (vec![1, 2], 1));
+        let didx = FamilyVersions::for_family(FAMILY_DIDX).expect("didx");
+        assert_eq!((didx.writable, didx.baseline), (vec![0, 1], 0));
         for family in MAINTAIN_FAMILIES {
             let versions = FamilyVersions::for_family(family).expect("known family");
             assert!(versions.writable.contains(&versions.baseline), "{family}");

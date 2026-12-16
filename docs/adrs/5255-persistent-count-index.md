@@ -488,7 +488,9 @@ below:
   change (decision 8). Test: `force2_runs_with_compaction_record_active_3`.
 - **Activation order.** `compat activate didx 1` refuses unless
   `compaction-record` is active at 3 or more and `rewrite-record` at 2 or
-  more. The operator's steps and their states:
+  more. `rewrite-record` 2 itself needs `compaction-record` 3 (see the
+  rewrite-record order amendment below). The operator's steps and their
+  states:
 
 | Step | Active | What writers emit | What a reader sees |
 |---|---|---|---|
@@ -1452,3 +1454,24 @@ Each of these needs its own ADR:
   open for the snapshot-bound kinds.
 - A failed gate stops this branch only. The evidence, the fallback and what
   would justify revisiting go on epic #5060.
+
+## Amendment (2026-12-17): rewrite-record 2 needs compaction-record 3
+
+<!-- amendment-applies: sections="6. `sys/compat`: family `didx`, a baseline that writes nothing, activation" pointer="rewrite-record order amendment" -->
+
+Decision 6 says binary rollback below release R stays ordinary until
+`compat activate compaction-record 3`. As first built, that was not true:
+`rewrite-record` 2 could be activated before `compaction-record` 3. A build
+older than R writes only `rewrite-record` 1 and takes the family as a
+written one, so after that activation a rolled-back build refuses every
+erasure rewrite with `ActiveVersionNotWritable`. No data is lost, but
+erasure stops until the newer build returns.
+
+`compat activate rewrite-record 2` therefore refuses with
+`PrerequisiteNotActive` unless `compaction-record` is active at 3 or more,
+checked inside the same compare-and-swap as the write, as the `didx` check
+is. The rollback limit then starts at `compaction-record` 3, as decision 6
+states, and the operator order in decision 6's table is the only order the
+code accepts. Tests: `rewrite_record_2_needs_compaction_record_3` and
+`activate_family_checks_order_inside_cas` (#5270).
+

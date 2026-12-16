@@ -3,8 +3,13 @@
 //!
 //! [`activate`] refuses before any write when the store is unkeyed, when the
 //! operator has not attested that every writer role can read `sys/compat`,
-//! when the version is not one this build writes, and when it is not exactly
-//! one above the active version. The version and the store-wide
+//! when the version is 0 or not one this build writes, when it is not exactly
+//! one above the active version, and when another family must be activated
+//! first (`didx` needs `compaction-record` at 3 and `rewrite-record` at 2,
+//! and `rewrite-record` at 2 needs `compaction-record` at 3, ADR-5255
+//! decision 6). [`activate_family`] repeats that check inside its CAS. A
+//! baseline-0 family with no entry reads as active at
+//! 0, and its activation at 1 inserts the entry. The version and the store-wide
 //! `compat_epoch` move together in one `sys/compat` CAS
 //! ([`ravel_catalog::compat::activate_family`]); a lost race re-reads and
 //! re-checks, so activations of different families compose and none lowers a
@@ -22,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ravel_catalog::compat::{
     FAMILY_CATALOG_HEAD, FAMILY_CSNAP, FAMILY_CSTAT, FAMILY_KIDX, FAMILY_NPOST,
-    FAMILY_RETENTION_TOMBSTONE, FAMILY_RLOG, KNOWN_FAMILIES, activate_family, read_compat,
-    update_compat,
+    FAMILY_RETENTION_TOMBSTONE, FAMILY_RLOG, KNOWN_FAMILIES, activate_family,
+    check_activation_prerequisites, is_baseline_zero_family, read_compat, update_compat,
 };
 use ravel_catalog::{
     CompatClock, CompatError, CompatFenceOutcome, CompatKeys, ProvisioningError,
@@ -64,8 +69,16 @@ impl WritableVersions {
                 FAMILY_RETENTION_TOMBSTONE => {
                     BTreeSet::from([ravel_commit::record::TOMBSTONE_FORMAT_VERSION])
                 }
+                // Version 0, a baseline-0 family's "write nothing", is never
+                // an activation target.
                 _ => FamilyVersions::for_family(family)
-                    .map(|v| v.writable.into_iter().map(u32::from).collect())
+                    .map(|v| {
+                        v.writable
+                            .into_iter()
+                            .filter(|version| *version != 0)
+                            .map(u32::from)
+                            .collect()
+                    })
                     .unwrap_or_default(),
             };
             families.insert(family.to_string(), versions.into_iter().collect());
@@ -242,6 +255,25 @@ pub enum ActivateError {
     RecordAbsent,
     #[error("family {family} has no entry in sys/compat")]
     FamilyNotInRecord { family: String },
+    /// Version 0 means "write nothing" for a baseline-0 family and is never
+    /// an activation target (ADR-5255 decision 6).
+    #[error("{family} version 0 is not an activation target; it means write nothing")]
+    ZeroTarget { family: String },
+    /// Another family must be activated first (ADR-5255 decision 6: `didx`
+    /// needs `compaction-record` at 3 and `rewrite-record` at 2, and
+    /// `rewrite-record` at 2 needs `compaction-record` at 3). `next` is
+    /// the missing step: activation moves one version at a time.
+    #[error(
+        "{family} version {version} needs {requires} active at {minimum} or more; it is at {active}. Run compat activate --family {requires} --version {next} first"
+    )]
+    PrerequisiteNotActive {
+        family: String,
+        version: u32,
+        requires: String,
+        minimum: u32,
+        active: u32,
+        next: u32,
+    },
     #[error("this build does not write {family} version {version}; it writes {writable:?}")]
     NotWritable {
         family: String,
@@ -279,6 +311,31 @@ fn family_entry<'a>(
         })
 }
 
+/// A `sys/compat` refusal as the [`ActivateError`] an operator acts on: the
+/// activation-order and zero-target refusals keep their own variants, so the
+/// CLI reports them as refusals rather than faults.
+fn typed_refusal(err: CompatError) -> ActivateError {
+    match err {
+        CompatError::ZeroVersion { family } => ActivateError::ZeroTarget { family },
+        CompatError::PrerequisiteNotActive {
+            family,
+            version,
+            requires,
+            minimum,
+            active,
+            next,
+        } => ActivateError::PrerequisiteNotActive {
+            family,
+            version,
+            requires,
+            minimum,
+            active,
+            next,
+        },
+        other => ActivateError::Compat(other),
+    }
+}
+
 /// The family's last activation has not recorded a finished fence walk.
 ///
 /// `sys/compat` carries no fenced epoch, and ravel-catalog defines a walk as
@@ -308,14 +365,31 @@ pub async fn activate(
         return Err(ActivateError::WriterRolesCannotReadCompat);
     }
     let family = request.family.as_str();
+    if request.version == 0 {
+        return Err(ActivateError::ZeroTarget {
+            family: family.to_string(),
+        });
+    }
     let mut attempts = 0;
     let mut stamp_ahead_of_clock_ns = None;
     let (outcome, entry) = loop {
         let Some((record, _)) = read_compat(store, keys).await? else {
             return Err(ActivateError::RecordAbsent);
         };
-        let entry = family_entry(&record, family)?;
-        if fence_pending(entry) {
+        // A baseline-0 family this build knows reads as active at 0 until its
+        // first activation inserts the entry.
+        let entry = match record.families.iter().find(|f| f.family == family) {
+            Some(entry) => Some(entry),
+            None if is_baseline_zero_family(family) => None,
+            None => {
+                return Err(ActivateError::FamilyNotInRecord {
+                    family: family.to_string(),
+                });
+            }
+        };
+        if let Some(entry) = entry
+            && fence_pending(entry)
+        {
             break (ActivateOutcome::ResumedPendingWalk, entry.clone());
         }
         let allowed = writable.versions(family);
@@ -326,7 +400,7 @@ pub async fn activate(
                 writable: allowed.to_vec(),
             });
         }
-        let active = entry.active_write_version;
+        let active = entry.map_or(0, |entry| entry.active_write_version);
         if request.version <= active {
             return Err(ActivateError::NotAboveActive {
                 family: family.to_string(),
@@ -341,6 +415,7 @@ pub async fn activate(
                 requested: request.version,
             });
         }
+        check_activation_prerequisites(&record, family, request.version).map_err(typed_refusal)?;
         attempts += 1;
         let now = clock.now_unix_ns();
         match activate_family(
@@ -380,7 +455,7 @@ pub async fn activate(
             Err(err) if err.is_retryable() => {
                 return Err(ActivateError::Contended { attempts });
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(typed_refusal(err)),
         }
     };
 
@@ -616,7 +691,7 @@ mod tests {
     use bytes::Bytes;
     use ravel_alerting::{AlertLease, alert_lease_key};
     use ravel_catalog::COMPAT_KEY;
-    use ravel_catalog::compat::FAMILY_RSEG;
+    use ravel_catalog::compat::{FAMILY_DIDX, FAMILY_RSEG};
     use ravel_object_store::fault::{
         FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
     };
@@ -1506,5 +1581,250 @@ mod tests {
         .expect_err("absent refuses");
         assert!(matches!(err, ActivateError::RecordAbsent), "{err:?}");
         assert!(mem.get(COMPAT_KEY, GetRange::Full).await.is_err());
+    }
+
+    /// `family` at `version` under this build's own writable table.
+    async fn activate_current(
+        store: &dyn ObjectStoreBackend,
+        family: &str,
+        version: u32,
+    ) -> Result<ActivateReport, ActivateError> {
+        activate(
+            store,
+            Some(&test_keys()),
+            &TestClock(T0),
+            &WritableVersions::current(),
+            &ActivateRequest {
+                version,
+                ..request(family)
+            },
+        )
+        .await
+    }
+
+    async fn record_of(store: &dyn ObjectStoreBackend) -> sysproto::CompatRecord {
+        read_compat(store, &test_keys())
+            .await
+            .expect("read")
+            .expect("present")
+            .0
+    }
+
+    /// Activating `didx` 1 with `store` as it is refuses with the missing
+    /// step and writes nothing.
+    async fn didx_refused(store: Arc<MemoryStore>) -> (String, u32, u32, u32) {
+        let before = record_of(store.as_ref()).await;
+        let guarded = no_put_store(store.clone());
+        let err = activate_current(&guarded, FAMILY_DIDX, 1)
+            .await
+            .expect_err("refused");
+        assert_eq!(guarded.fault_count(Op::Put, FaultKind::Permanent), 0);
+        assert_eq!(record_of(store.as_ref()).await, before, "nothing written");
+        match err {
+            ActivateError::PrerequisiteNotActive {
+                family,
+                version,
+                requires,
+                minimum,
+                active,
+                next,
+            } => {
+                assert_eq!((family.as_str(), version), (FAMILY_DIDX, 1));
+                assert_eq!(next, active + 1);
+                (requires, minimum, active, next)
+            }
+            other => panic!("expected PrerequisiteNotActive, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn didx_activate_refuses_before_record_versions() {
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_REWRITE_RECORD};
+
+        let mem = initialized().await;
+        let cr = FAMILY_COMPACTION_RECORD.to_string();
+        let rr = FAMILY_REWRITE_RECORD.to_string();
+        // At the baseline the first missing step is compaction-record 2.
+        assert_eq!(didx_refused(mem.clone()).await, (cr.clone(), 3, 1, 2));
+        activate_current(mem.as_ref(), FAMILY_COMPACTION_RECORD, 2)
+            .await
+            .expect("compaction-record 2");
+        assert_eq!(didx_refused(mem.clone()).await, (cr.clone(), 3, 2, 3));
+        activate_current(mem.as_ref(), FAMILY_COMPACTION_RECORD, 3)
+            .await
+            .expect("compaction-record 3");
+        // compaction-record is done; rewrite-record is still at 1.
+        assert_eq!(didx_refused(mem.clone()).await, (rr, 2, 1, 2));
+        let message = activate_current(mem.as_ref(), FAMILY_DIDX, 1)
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            message.contains("compat activate --family rewrite-record --version 2"),
+            "{message}"
+        );
+        assert!(
+            record_of(mem.as_ref())
+                .await
+                .families
+                .iter()
+                .all(|f| f.family != FAMILY_DIDX),
+            "no didx entry while refused"
+        );
+    }
+
+    /// `compat activate` refuses `rewrite-record` 2 before any write until
+    /// `compaction-record` is at 3, so the binary-rollback limit starts at
+    /// `compaction-record` 3 (ADR-5255 decision 6).
+    #[tokio::test]
+    async fn rewrite_record_2_activate_refuses_before_compaction_record_3() {
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_REWRITE_RECORD};
+
+        let mem = initialized().await;
+        for next in [2, 3] {
+            let before = record_of(mem.as_ref()).await;
+            let guarded = no_put_store(mem.clone());
+            let err = activate_current(&guarded, FAMILY_REWRITE_RECORD, 2)
+                .await
+                .expect_err("refused");
+            assert_eq!(guarded.fault_count(Op::Put, FaultKind::Permanent), 0);
+            assert_eq!(record_of(mem.as_ref()).await, before, "nothing written");
+            let message = err.to_string();
+            match err {
+                ActivateError::PrerequisiteNotActive {
+                    family,
+                    version,
+                    requires,
+                    minimum,
+                    active,
+                    next: step,
+                } => {
+                    assert_eq!(
+                        (family.as_str(), version, requires.as_str(), minimum),
+                        (FAMILY_REWRITE_RECORD, 2, FAMILY_COMPACTION_RECORD, 3)
+                    );
+                    assert_eq!((active, step), (next - 1, next));
+                }
+                other => panic!("expected PrerequisiteNotActive, got {other:?}"),
+            }
+            assert!(
+                message.contains(&format!(
+                    "compat activate --family compaction-record --version {next}"
+                )),
+                "{message}"
+            );
+            activate_current(mem.as_ref(), FAMILY_COMPACTION_RECORD, next)
+                .await
+                .expect("compaction-record step");
+        }
+        let report = activate_current(mem.as_ref(), FAMILY_REWRITE_RECORD, 2)
+            .await
+            .expect("rewrite-record 2");
+        assert_eq!(report.active_write_version, 2);
+    }
+
+    #[tokio::test]
+    async fn didx_activate_inserts_entry_at_1() {
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_REWRITE_RECORD};
+
+        let mem = initialized().await;
+        for (family, version) in [
+            (FAMILY_COMPACTION_RECORD, 2),
+            (FAMILY_COMPACTION_RECORD, 3),
+            (FAMILY_REWRITE_RECORD, 2),
+        ] {
+            activate_current(mem.as_ref(), family, version)
+                .await
+                .expect("record activation");
+        }
+        let before = record_of(mem.as_ref()).await;
+        assert!(before.families.iter().all(|f| f.family != FAMILY_DIDX));
+
+        // A family this build does not know gets no entry, even with a
+        // writable table that names it.
+        let guarded = no_put_store(mem.clone());
+        let err = activate(
+            &guarded,
+            Some(&test_keys()),
+            &TestClock(T0),
+            &WritableVersions::current().with_family("zidx", vec![1]),
+            &ActivateRequest {
+                family: "zidx".to_string(),
+                version: 1,
+                ..request(FAMILY_DIDX)
+            },
+        )
+        .await
+        .expect_err("unknown family");
+        assert!(
+            matches!(&err, ActivateError::FamilyNotInRecord { family } if family == "zidx"),
+            "{err:?}"
+        );
+        assert_eq!(guarded.fault_count(Op::Put, FaultKind::Permanent), 0);
+        let err = activate_current(mem.as_ref(), FAMILY_DIDX, 2)
+            .await
+            .expect_err("not written by this build");
+        assert!(matches!(err, ActivateError::NotWritable { .. }), "{err:?}");
+
+        let report = activate_current(mem.as_ref(), FAMILY_DIDX, 1)
+            .await
+            .expect("didx 1");
+        assert_eq!(
+            report.outcome,
+            ActivateOutcome::Activated {
+                previous_version: 0,
+                version: 1
+            }
+        );
+        assert!(report.walk.complete, "{:?}", report.walk);
+        let after = record_of(mem.as_ref()).await;
+        assert_eq!(after.compat_epoch, before.compat_epoch + 1);
+        let didx = entry(mem.as_ref(), FAMILY_DIDX).await;
+        assert_eq!(
+            (didx.active_write_version, didx.activated_epoch),
+            (1, after.compat_epoch)
+        );
+        assert!(didx.fence_complete_unix_ns >= didx.activated_unix_ns);
+        assert_eq!(
+            prov_epoch(mem.as_ref(), tenant(1), Signal::Logs).await,
+            after.compat_epoch,
+            "the walk fenced the buckets"
+        );
+        let err = activate_current(mem.as_ref(), FAMILY_DIDX, 1)
+            .await
+            .expect_err("repeat");
+        assert!(
+            matches!(err, ActivateError::NotAboveActive { active: 1, .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compat_activate_refuses_zero_target() {
+        let mem = initialized().await;
+        let before = record_of(mem.as_ref()).await;
+        let store = no_put_store(mem.clone());
+        for family in [FAMILY_DIDX, FAMILY_RSEG] {
+            let err = activate(
+                &store,
+                Some(&test_keys()),
+                &TestClock(T0),
+                // A table that names 0, so only the zero rule can refuse.
+                &WritableVersions::current().with_family(family, vec![0, 1]),
+                &ActivateRequest {
+                    version: 0,
+                    ..request(family)
+                },
+            )
+            .await
+            .expect_err("zero refuses");
+            assert!(
+                matches!(&err, ActivateError::ZeroTarget { family: f } if f == family),
+                "{err:?}"
+            );
+        }
+        assert_eq!(store.fault_count(Op::Put, FaultKind::Permanent), 0);
+        assert_eq!(record_of(mem.as_ref()).await, before);
+        assert_eq!(WritableVersions::current().versions(FAMILY_DIDX), &[1]);
     }
 }
