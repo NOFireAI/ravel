@@ -2822,20 +2822,17 @@ async fn widened_headroom_refusal_leaves_the_route_open_for_the_shard() {
     same_store("widen-headroom", &refused, &next).await;
 }
 
-/// Makes the route's unit directory read-only, so the spill's first extent
-/// or directory create fails with a filesystem error.
-#[cfg(unix)]
-fn read_only_unit_dir(dir: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).expect("chmod unit dir");
+/// Removes the route's unit directory once it is open, so the spill's
+/// first extent directory create fails with a filesystem error.
+fn remove_unit_dir(dir: &std::path::Path) {
+    std::fs::remove_dir_all(dir).expect("remove unit dir");
 }
 
 /// A scratch I/O fault during a widened unit's spill (the unit directory
-/// turned read-only once the route opened it) is the refusal `scratch_io`:
-/// the single-level merge publishes the bytes it publishes with the knob
+/// removed once the route opened it) is the refusal `scratch_io`: the
+/// single-level merge publishes the bytes it publishes with the knob
 /// `None`, the route memo takes no entry, and the next unit of the shard
 /// reaches the route, which builds it.
-#[cfg(unix)]
 #[tokio::test]
 async fn widened_scratch_fault_during_the_spill_falls_back_to_single_level() {
     let fixture = f2();
@@ -2850,7 +2847,7 @@ async fn widened_scratch_fault_during_the_spill_falls_back_to_single_level() {
     )
     .await;
     let config = widened(&base, ceiling, Some(0));
-    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(Some(read_only_unit_dir)));
+    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(Some(remove_unit_dir)));
     let faulted = leg(
         &fixture,
         &config,
@@ -2869,7 +2866,7 @@ async fn widened_scratch_fault_during_the_spill_falls_back_to_single_level() {
     let line = faulted.run.line("scatter route refused the unit");
     assert!(line.contains(" reason=\"scratch_io\""), "{line}");
     assert!(line.contains(" fallback=\"single_level\""), "{line}");
-    assert!(line.contains("Permission denied"), "{line}");
+    assert!(line.contains("create directory"), "{line}");
     assert!(
         !faulted.run.log.contains("scatter route memo"),
         "{}",
@@ -2893,7 +2890,6 @@ async fn widened_scratch_fault_during_the_spill_falls_back_to_single_level() {
 /// The same fault on a D0 unit keeps failing the unit, since the two-level
 /// merge that builds a refused D0 unit needs scratch too; nothing is
 /// published.
-#[cfg(unix)]
 #[tokio::test]
 async fn d0_scratch_fault_during_the_spill_fails_the_unit() {
     let fixture = f2();
@@ -2903,7 +2899,7 @@ async fn d0_scratch_fault_during_the_spill_fails_the_unit() {
         ..f2_config(&fixture).await
     };
     let dir = fresh_scratch("d0-io");
-    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(Some(read_only_unit_dir)));
+    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(Some(remove_unit_dir)));
     let (outcome, got) = run_leg(&fixture, &config, &dir, Knobs::default()).await;
     scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(None));
     assert!(
@@ -2914,6 +2910,72 @@ async fn d0_scratch_fault_during_the_spill_fails_the_unit() {
     assert!(!widened_flag(&got));
     assert_eq!(got.run.report.part_put.requests, 0);
     assert!(!got.run.log.contains("scatter route refused"));
+}
+
+/// A widened unit whose clock crosses its lifetime once the spill has
+/// written scratch is abandoned by the route's check after the spill under
+/// `before_part_put`, not `between_levels`: it has no levels, and no part
+/// PUT has happened.
+#[tokio::test]
+async fn widened_unit_past_its_deadline_after_the_spill_abandons_before_part_put() {
+    use crate::compact::DeadlineAbandonReason::{BeforePartPut, BetweenLevels};
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    let ceiling = ceiling_for(&fixture, &base, MergeReadMode::Resident).await;
+    let dir = fresh_scratch("widen-deadline");
+    let ledger = RequestLedger::new();
+    let clock = Arc::new(SpillTripClock {
+        ledger: ledger.clone(),
+        lifetime_ns: base.max_compaction_lifetime_ns,
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let config = CompactorConfig {
+        scratch_dir: Some(dir.clone()),
+        unit_pacing: Some(Arc::new(crate::compact::UnitPacing::new(clock))),
+        request_ledger: Some(ledger.clone()),
+        ..widened(&base, ceiling, Some(0))
+    };
+    let store = MemoryStore::new();
+    seed_fixture(&store, &fixture).await;
+    let total = crate::compact::compaction_deadline_abandoned_total;
+    let before = [total(BetweenLevels), total(BeforePartPut)];
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+    let (outcome, log) = compact_captured(&store, &config, false).await;
+    USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    let after = [total(BetweenLevels), total(BeforePartPut)];
+    let run = Run {
+        report: ledger.report(),
+        tracker: MergeMemoryTracker::new(),
+        log,
+    };
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: crate::PublishOutcome::Abandoned,
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    assert!(run.mode_line().contains(" scatter_widened=true"));
+    let r = &run.report;
+    assert!(r.scratch_writes > 0, "the spill ran: {r:?}");
+    assert_eq!(
+        (r.scatter_rows, r.fallback_rows, r.part_put.requests),
+        (0, 0, 0),
+        "{r:?}"
+    );
+    let abandon = run.line("compaction abandoned:");
+    assert!(abandon.contains("reason=\"before_part_put\""), "{abandon}");
+    assert_eq!(
+        [after[0] - before[0], after[1] - before[1]],
+        [0, 1],
+        "one before_part_put abandon and no between_levels one"
+    );
+    assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
 }
 
 /// A scratch fault before a widened unit's spill (the free-space probe of
