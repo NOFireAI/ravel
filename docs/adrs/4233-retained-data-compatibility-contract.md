@@ -1245,7 +1245,9 @@ path, and two regime changes ADR-5255 needs.
   the record for another family, because `check_monotone` refuses a removal.
 - **A cross-family precondition.** `compat activate didx 1` refuses unless
   `compaction-record` is active at 3 or more and `rewrite-record` at 2 or
-  more.
+  more. `compat activate rewrite-record 2` refuses unless
+  `compaction-record` is active at 3 or more, so that binary rollback stays
+  ordinary until `compaction-record` 3 (ADR-5255, amendment of 2026-12-17).
 - **`didx` regime.** A ceiling with no certificate and no rebuild. A writer
   emits the active container version or nothing. A release that drops a
   container version leaves those indexes `incompatible`, so their outputs

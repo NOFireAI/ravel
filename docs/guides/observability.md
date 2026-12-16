@@ -1016,8 +1016,8 @@ family renders only in a process started with `--tenant-hash-key-file`: an
 unkeyed process cannot authenticate the record, installs no write policy, and
 omits the whole family. `family` is one of `rseg`, `rlog`, `rspan`,
 `catalog-head`, `csnap`, `npost`, `cstat`, `kidx`, `commit-record`,
-`compaction-record`, `rewrite-record`, `retention-tombstone`, or `other` for a
-family only a newer release knows.
+`compaction-record`, `rewrite-record`, `retention-tombstone`, `didx`, or
+`other` for a family only a newer release knows.
 
 | Metric | Meaning |
 |---|---|

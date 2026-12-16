@@ -2451,8 +2451,8 @@ enum CompatCommand {
     /// `sys/compat` keeps writing the baseline version to unprovisioned paths
     /// and to buckets it first touches after the activation.
     Activate {
-        /// The family to activate: rseg, rlog, rspan, a catalog family, or a
-        /// record family.
+        /// The family to activate: rseg, rlog, rspan, a catalog family, a
+        /// record family, or didx.
         #[arg(long)]
         family: String,
         /// The version to activate, exactly one above the current active one.

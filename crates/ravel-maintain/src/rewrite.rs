@@ -1347,7 +1347,7 @@ pub(crate) async fn reencode_compaction_parts_toward(
 /// Start a force 2 re-encode's compat run (ADR-4233 decision 3) over the
 /// bucket's part family and `compaction-record`. The run writes a version 2
 /// compaction record, so it is refused unless `compaction-record` is active at
-/// 2. An outer run that took `compaction-record` as a ceiling answers with its
+/// 2 or 3 (ADR-5255 decision 6). An outer run that took `compaction-record` as a ceiling answers with its
 /// ceiling. The view must be fresh, and a `target_version` other than the part
 /// family's active write version is refused. With no policy installed nothing
 /// is checked, as before.
@@ -1393,8 +1393,9 @@ async fn reencode_compat_run(
                 ));
             }
         }
-        let superseding = ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION;
-        if u32::from(active) != superseding {
+        let accepted = ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION
+            ..=ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION;
+        if !accepted.contains(&u32::from(active)) {
             return Err(run.refuse_with(
                 record_family,
                 crate::compat_policy::CompatRunRefusal::CompactionRecordNotActive { active },

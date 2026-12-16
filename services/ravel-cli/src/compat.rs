@@ -365,6 +365,28 @@ pub async fn activate(
     }
 }
 
+/// What `compat activate --family compaction-record --version 3` prints
+/// (ADR-5255 decision 6, binary rollback).
+pub const COMPACTION_RECORD_3_ROLLBACK_LIMIT: &str = "compaction-record is now active at 3: a build \
+     older than this release cannot write the active version and refuses to publish \
+     compaction records (ActiveVersionNotWritable), and cannot read a version 3 record once one \
+     exists. Activation cannot be lowered, so rollback below this release is no longer an \
+     ordinary binary rollback: roll forward only";
+
+/// The binary-rollback limit an activation reaches, if any: the run that
+/// activates `compaction-record` 3, and a rerun that resumes that
+/// activation's pending fence walk, since the first run may have died before
+/// it printed anything.
+fn binary_rollback_limit(report: &ravel_maintain::ActivateReport) -> Option<&'static str> {
+    let version = match report.outcome {
+        ActivateOutcome::Activated { version, .. } => version,
+        ActivateOutcome::ResumedPendingWalk => report.active_write_version,
+    };
+    (report.family == ravel_catalog::compat::FAMILY_COMPACTION_RECORD
+        && version == ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION)
+        .then_some(COMPACTION_RECORD_3_ROLLBACK_LIMIT)
+}
+
 fn render_activate(report: &ravel_maintain::ActivateReport) -> CompatOutcome {
     let outcome = match report.outcome {
         ActivateOutcome::Activated { .. } => "activated",
@@ -410,6 +432,10 @@ fn render_activate(report: &ravel_maintain::ActivateReport) -> CompatOutcome {
     if let Some(failure) = &walk.failure {
         text.push_str(&format!("fence walk incomplete: {failure}\n"));
     }
+    let rollback_limit = binary_rollback_limit(report);
+    if let Some(limit) = rollback_limit {
+        text.push_str(&format!("binary rollback limit: {limit}\n"));
+    }
 
     // An incomplete fence walk blocks certification until it is resumed; a
     // completed activation whose walk finished is success.
@@ -419,6 +445,7 @@ fn render_activate(report: &ravel_maintain::ActivateReport) -> CompatOutcome {
         "family": report.family,
         "active_write_version": report.active_write_version,
         "stamp_ahead_of_clock_ns": report.stamp_ahead_of_clock_ns,
+        "binary_rollback_limit": rollback_limit,
         "fence_walk": {
             "tenants": walk.tenants,
             "buckets_raised": walk.buckets_raised,
@@ -443,6 +470,8 @@ fn classify_activate_error(err: ActivateError) -> anyhow::Result<CompatOutcome> 
         ActivateError::Unkeyed
         | ActivateError::RecordAbsent
         | ActivateError::FamilyNotInRecord { .. }
+        | ActivateError::ZeroTarget { .. }
+        | ActivateError::PrerequisiteNotActive { .. }
         | ActivateError::NotWritable { .. }
         | ActivateError::NotAboveActive { .. }
         | ActivateError::VersionJump { .. } => Ok(CompatOutcome::refused(err.to_string())),
@@ -1058,6 +1087,141 @@ mod tests {
             "operator; attests: pre-baseline-processes-terminated, writer-roles-can-read-compat",
             "activated_by records both attestations"
         );
+    }
+
+    fn family_args(family: &str, version: u32) -> ActivateArgs {
+        ActivateArgs {
+            family: family.to_string(),
+            version,
+            ..activate_args(true, true)
+        }
+    }
+
+    /// The `didx` activation order through the CLI: refused (exit 5) with the
+    /// missing step until `compaction-record` is at 3 and `rewrite-record` at
+    /// 2; `compaction-record 3` prints the binary-rollback limit, in the text
+    /// and in `--json`'s `binary_rollback_limit`, and no other fresh
+    /// activation does.
+    #[tokio::test]
+    async fn didx_activation_order_and_the_rollback_limit_reach_the_cli_output() {
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX, FAMILY_REWRITE_RECORD};
+
+        let store = store();
+        init(store.clone(), Some(keys()), T0, init_config())
+            .await
+            .expect("init");
+        let run = |family: &'static str, version: u32| {
+            activate(
+                store.clone(),
+                Some(keys()),
+                T0,
+                WritableVersions::current(),
+                family_args(family, version),
+            )
+        };
+
+        let out = run(FAMILY_DIDX, 1).await.expect("typed refusal");
+        assert_eq!(out.exit_code, EXIT_REFUSED);
+        let reason = out.json()["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("compat activate --family compaction-record --version 2"),
+            "{reason}"
+        );
+        let out = run(FAMILY_DIDX, 0).await.expect("typed refusal");
+        assert_eq!(out.exit_code, EXIT_REFUSED);
+
+        let out = run(FAMILY_COMPACTION_RECORD, 2).await.expect("activate");
+        assert_eq!(out.exit_code, EXIT_OK, "json: {}", out.json());
+        assert_eq!(out.json()["binary_rollback_limit"], Value::Null);
+        assert!(!out.text.contains("binary rollback limit"), "{}", out.text);
+
+        let out = run(FAMILY_COMPACTION_RECORD, 3).await.expect("activate");
+        assert_eq!(out.exit_code, EXIT_OK, "json: {}", out.json());
+        assert_eq!(
+            out.json()["binary_rollback_limit"],
+            COMPACTION_RECORD_3_ROLLBACK_LIMIT
+        );
+        assert!(
+            out.text.contains(&format!(
+                "binary rollback limit: {COMPACTION_RECORD_3_ROLLBACK_LIMIT}"
+            )),
+            "{}",
+            out.text
+        );
+
+        let out = run(FAMILY_DIDX, 1).await.expect("typed refusal");
+        assert_eq!(out.exit_code, EXIT_REFUSED);
+        let reason = out.json()["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("compat activate --family rewrite-record --version 2"),
+            "{reason}"
+        );
+        let out = run(FAMILY_REWRITE_RECORD, 2).await.expect("activate");
+        assert_eq!(out.exit_code, EXIT_OK, "json: {}", out.json());
+        let out = run(FAMILY_DIDX, 1).await.expect("activate");
+        assert_eq!(out.exit_code, EXIT_OK, "json: {}", out.json());
+        assert_eq!(out.json()["active_write_version"], 1);
+        assert_eq!(out.json()["binary_rollback_limit"], Value::Null);
+    }
+
+    /// A first `compat activate --family compaction-record --version 3` that
+    /// died after its `sys/compat` write and before its fence walk finished
+    /// printed nothing. The rerun resumes the walk and prints the
+    /// binary-rollback limit, in the text and in `--json`; a resumed walk of
+    /// `compaction-record` 2 does not.
+    #[tokio::test]
+    async fn rollback_limit_prints_when_a_rerun_resumes_compaction_record_3() {
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, activate_family};
+
+        let store = store();
+        init(store.clone(), Some(keys()), T0, init_config())
+            .await
+            .expect("init");
+        let run = |version: u32| {
+            activate(
+                store.clone(),
+                Some(keys()),
+                T0,
+                WritableVersions::current(),
+                family_args(FAMILY_COMPACTION_RECORD, version),
+            )
+        };
+
+        for version in [2, 3] {
+            // The interrupted first run: its CAS landed, its walk never ran.
+            activate_family(
+                store.as_ref(),
+                &keys(),
+                FAMILY_COMPACTION_RECORD,
+                version,
+                "operator",
+                T0,
+            )
+            .await
+            .expect("the first run's activation");
+
+            let out = run(version).await.expect("rerun");
+            assert_eq!(out.exit_code, EXIT_OK, "json: {}", out.json());
+            assert_eq!(out.json()["outcome"], "resumed-pending-walk");
+            assert_eq!(out.json()["active_write_version"], version);
+            assert_eq!(out.json()["fence_walk"]["complete"], true);
+            if version == 3 {
+                assert_eq!(
+                    out.json()["binary_rollback_limit"],
+                    COMPACTION_RECORD_3_ROLLBACK_LIMIT
+                );
+                assert!(
+                    out.text.contains(&format!(
+                        "binary rollback limit: {COMPACTION_RECORD_3_ROLLBACK_LIMIT}"
+                    )),
+                    "{}",
+                    out.text
+                );
+            } else {
+                assert_eq!(out.json()["binary_rollback_limit"], Value::Null);
+                assert!(!out.text.contains("binary rollback limit"), "{}", out.text);
+            }
+        }
     }
 
     async fn rseg_status(store: Arc<dyn ObjectStoreBackend>) -> Value {
