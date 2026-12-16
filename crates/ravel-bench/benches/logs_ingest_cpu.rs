@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use logs_ingest_cpu::{
     Fixture, FixtureBuilds, FixtureConfig, Mode, RequestShape, RunConfig, checks,
-    cpu_band_flags_note, inside_band, loadavg, now_ns, report_json, report_table, run,
+    cpu_band_flags_note, cpu_band_model_note, host_cpu_model, inside_band, loadavg, now_ns,
+    report_json, report_table, run,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -109,6 +110,14 @@ fn parse_args() -> Result<Args, String> {
         args.enforce_cpu_band,
         args.gzip,
         args.run.declare_typed_columns,
+        cfg!(feature = "stage-timing"),
+    ) {
+        eprintln!("{note}");
+    }
+    if let Some(note) = cpu_band_model_note(
+        args.shape,
+        args.enforce_cpu_band,
+        host_cpu_model().as_deref(),
     ) {
         eprintln!("{note}");
     }

@@ -110,15 +110,23 @@ pub const GROUPED_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
 /// rows per size-triggered object.
 pub const CLUSTER_ROWS_PER_OBJECT_BAND: (f64, f64) = (5_000.0, 20_000.0);
 
+/// The CPU model the bands below are stated for, as `/proc/cpuinfo` names it.
+/// The same commit measured 23% to 24% less CPU per line on this model than
+/// on an AMD EPYC 7R13 (the Cause section of the file below), a gap twice the
+/// 12% the bands leave, so a run on another model can fall outside a band
+/// with a healthy tree.
+pub const CPU_BAND_MODEL: &str = "AMD EPYC 9R14";
+
 /// Process CPU per line, in µs, (min, max) over the nine cluster repetitions
-/// of benchmarks/logs-ingest-cpu/band-2026-12-16.md at the default flags.
+/// of benchmarks/logs-ingest-cpu/band-2026-12-16.md at the default flags, on
+/// `CPU_BAND_MODEL`.
 pub const CLUSTER_MEASURED_CPU_US_PER_LINE: (f64, f64) = (17.81, 17.95);
 
 /// The same for the nine grouped repetitions of that file.
 pub const GROUPED_MEASURED_CPU_US_PER_LINE: (f64, f64) = (7.63, 7.82);
 
-/// Expected process CPU per line for the cluster shape at the default flags,
-/// in µs: the range measured on 2026-12-16 in
+/// Expected process CPU per line for the cluster shape at the default flags
+/// on `CPU_BAND_MODEL`, in µs:the range measured on 2026-12-16 in
 /// benchmarks/logs-ingest-cpu/band-2026-12-16.md, with min x 0.88 rounded
 /// down and max x 1.12 rounded up to a 0.5 µs step.
 pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (15.5, 20.5);
@@ -134,6 +142,7 @@ pub fn cpu_band_flags_note(
     enforce_cpu_band: bool,
     gzip: bool,
     declare_typed_columns: bool,
+    stage_timing: bool,
 ) -> Option<String> {
     if !enforce_cpu_band {
         return None;
@@ -141,6 +150,7 @@ pub fn cpu_band_flags_note(
     let flags: Vec<&str> = [
         (gzip, "--gzip"),
         (declare_typed_columns, "--declare-typed-columns"),
+        (stage_timing, "the stage-timing feature"),
     ]
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))
@@ -155,6 +165,51 @@ pub fn cpu_band_flags_note(
          fail a healthy run",
         shape.name(),
         flags.join(" and ")
+    ))
+}
+
+/// The first `model name` of a `/proc/cpuinfo` text; `None` when there is
+/// none or it is empty.
+pub fn cpu_model_from_cpuinfo(cpuinfo: &str) -> Option<String> {
+    cpuinfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        (key.trim() == "model name" && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// The host's CPU model: `/proc/cpuinfo` on Linux, `None` on any other
+/// platform or when it cannot be read.
+pub fn host_cpu_model() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|text| cpu_model_from_cpuinfo(&text))
+}
+
+/// The note printed when `--enforce-cpu-band` runs on a CPU model other than
+/// `CPU_BAND_MODEL`, or on one that could not be read; `None` otherwise.
+/// Information only: enforcement is unchanged.
+pub fn cpu_band_model_note(
+    shape: RequestShape,
+    enforce_cpu_band: bool,
+    host_model: Option<&str>,
+) -> Option<String> {
+    if !enforce_cpu_band || host_model == Some(CPU_BAND_MODEL) {
+        return None;
+    }
+    let (lo, hi) = shape.expected_cpu_us_per_line();
+    let host = match host_model {
+        Some(model) => format!("this host's CPU model is {model}"),
+        None => "this host's CPU model is unknown".to_string(),
+    };
+    Some(format!(
+        "note: the {} shape's CPU band [{lo}, {hi}] µs/line is stated for the {CPU_BAND_MODEL}; \
+         {host}, and the same code measured 23% to 24% less CPU per line on it than on an AMD \
+         EPYC 7R13, so --enforce-cpu-band may fail a healthy run",
+        shape.name()
     ))
 }
 
