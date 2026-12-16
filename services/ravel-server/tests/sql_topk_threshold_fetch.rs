@@ -380,7 +380,7 @@ fn build_object(tenant: &TenantId, n: usize) -> Built {
         ..RlogConfig::default()
     };
     let mut writer = RlogWriter::new(
-        cfg.clone(),
+        cfg,
         ObjectIdentity {
             tenant_hash: tenant_hash.0,
             shard: 0,
