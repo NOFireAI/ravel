@@ -12,6 +12,7 @@ t/<tenant_hash>/m/l1/<shard>/<ingest_hour>/<input_set_hash16>.<part:04>.<hash16>
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/l1.<input_set_hash16>.cmt       compaction record
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/rw.<input_set_hash16>.cmt       rewrite record (selective erasure; ADR-0064)
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/retire.tmb                      retention tombstone
+t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx   derived count index (immutable, logs only; ADR-5255; no writer emits it yet, see "Derived-index objects")
 t/<tenant_hash>/m/maint/<shard>/cursor                                    advisory scan cursor
 t/<tenant_hash>/<signal>/maint/migrate/<family>/cursor                  advisory migrate cursor (one per tenant, signal and format family; CAS-mutable)
 t/<tenant_hash>/<signal>/maint/unn/<shard>/<ingest_hour>/retire.unn     retention unnamed-since marker (CreateIfAbsent, immutable; ADR-1133)
@@ -4504,6 +4505,178 @@ timed-out create PUT, which `object_store` does not retry; about 200 s when the
 adapter retries a 5xx or 429 itself; see docs/object-store-contract.md), plus
 500 ms of waits, with the claim's lease kept by the checkpoint between
 attempts. A retried `Timeout` re-sends the whole part.
+
+## Derived-index objects (ADR-5255)
+
+Normative layout of the derived-index container (`didx`) and its first kind,
+the count index (ADR-5255 decisions 3 and 4). The codec is
+`ravel_codec::didx`. No writer emits this format yet: the compaction writer
+(ADR-5255 decision 12 step 4) and the query reader of decision 9 are later
+changes, as is the `ravel-cli` inspector, so the codec and its tests are its
+only users. ADR-5255 decision 1 builds the count index for the logs signal
+only; alerts and audit RLOG objects get none. The codec itself does not
+check the signal.
+
+### Key
+
+```
+t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx
+```
+
+`<shard>` (four digits) and `<ingest_hour>` (`YYYYMMDDTHH`, UTC) are written
+as in the key of an L1 segment. `<input_set_hash16>` is the first 8 bytes of the
+publishing record's `input_set_hash`, and `<blake3_16>` the first 8 bytes of
+the object's blake3, both lowercase hex. The key is derivable from a
+`CountIndexRef` and its record, so no reference carries a key string
+(`ravel_codec::didx::cidx_key`, pinned against `l1_part_key` by
+`cidx_key_components_match_l1_part_key`). The object is immutable.
+
+### Layout
+
+Integers are little-endian. The object is, in order:
+
+```
+DICT | PAYLOAD | OBJECTS | SPARSE | META | prefix (24 B) | header | directory | trailer (16 B)
+
+prefix:    magic "RDX1" | container_version u8 | kind u8 | reserved u16 (0)
+           | header_len u32 | dir_len u32 | header_crc32c u32 | dir_crc32c u32
+header:    protobuf DerivedIndexHeader (proto/ravel/catalog.proto)
+directory: one 21-byte entry per section, in object order:
+           kind u8 | offset u64 | len u64 | crc32c u32
+trailer:   prefix_offset u64 | trailer_crc32c u32 | "RDXT"
+```
+
+- Container version 1 (`CONTAINER_VERSIONS`), kind 1 is the count index
+  (`COUNT_INDEX_KIND`). For kind 1 the directory holds exactly five entries,
+  DICT (2), PAYLOAD (4), OBJECTS (1), SPARSE (3), META (5), whose ranges tile
+  `[0, prefix_offset)` in that order with no gap, and
+  `prefix_offset + 24 + header_len + dir_len + 16` is the object size.
+- Checksums, all crc32c: `trailer_crc32c` covers `prefix_offset`;
+  `header_crc32c` covers the prefix's first 16 bytes (magic through
+  `dir_len`) and the header; `dir_crc32c` covers the directory. A directory
+  entry's crc covers its whole section. For OBJECTS, SPARSE and META a tail
+  read checks it; for DICT and PAYLOAD only a whole-object read checks it
+  (`ParsedTail::verify_whole`), because a ranged reader checks each DICT
+  block's and each payload's own crc instead.
+- `DerivedIndexHeader` holds the binding of ADR-5255 decision 4: tenant hash
+  (16 bytes), signal (the `CommitRecord` enum domain), shard, ingest hour,
+  the publishing record's `input_set_hash` (32 bytes), `binding_kind`
+  (`DATA_OBJECTS`), `column_id` (`body`), `token_class` (`WORD`),
+  `tokenizer_rules` and `tokenizer_tables` (`TOKENIZER_ID`, 16 bytes), and
+  `objects_digest`, the blake3 of the OBJECTS section's bytes.
+- OBJECTS: an object count u32 (at least one, at most `MAX_OBJECTS`, ten
+  thousand, since an L1 segment key numbers its part in four digits), then
+  per object its content hash (32 bytes) and its block count u32, in output
+  order. A block's ordinal is its position across the objects in this
+  order. No content hash appears twice, and the block counts sum to META's
+  `total_blocks`.
+- DICT: the terms in strictly ascending byte order, in blocks of 128 (the
+  last block holds the rest). A block is one zstd frame followed by the
+  frame's crc32c (u32). Decompressed, at most 16 KiB: an entry count
+  (varint, 1 to 128), then per entry the shared prefix length with the
+  previous term of the block (varint, 0 for the block's first), the suffix
+  length (varint), the suffix, `df` (varint, at least 1), `rows_total`
+  (varint, at least `df`), the payload form (u8), the payload offset from
+  PAYLOAD's start (varint), the payload length (varint, at least 1) and the
+  payload's crc32c (u32). A term is 1 to 64 bytes. Payloads follow term
+  order and tile PAYLOAD.
+- SPARSE: the DICT block count u32 (`ceil(term_count / 128)`), then per block
+  its first term's length (u8), the first term, and the block's offset from
+  DICT's start (u64; the first is 0, then strictly ascending). A block ends
+  where the next begins, the last at DICT's end.
+- PAYLOAD: one payload per term. Form 0, bitset: a bitset over every block
+  (`ceil(total_blocks / 8)` bytes, block `b` at bit `b % 8` of byte `b / 8`,
+  bits past the last block zero), then each held block's row count minus
+  one, packed in runs. Form 1, dense: every block's row count, zero where the
+  term is absent, packed in runs. A run is up to 128 values: one byte giving
+  the bit width (0 to 64) of its largest value, then the values at that
+  width, least significant bit first, padded with zero bits to a byte. The
+  encoder writes the smaller form and the bitset form on a tie
+  (`payload_form_is_smaller_of_dense_and_bitset`). A payload decodes to
+  exactly `df` blocks whose rows sum to `rows_total`, using all its bytes.
+- META, grammar version 1 (`COUNT_INDEX_GRAMMAR_VERSION`): grammar version
+  u16 (first, so it is read before anything else in META), the rule's
+  divisor u64 and cap u64 (CI(1/16, 4,096) as written by this build), the
+  builder's budget in bytes u64, `total_blocks` u64, `term_count` u64 (at
+  most the cap), the builder id's length u8 (at most 64) and the builder id
+  (UTF-8).
+
+### Reading
+
+A reader reads the object's last 64 KiB (`TAIL_READ_BYTES`), or the whole
+object when it is smaller, and passes it to `parse_tail` with the object's
+size and the binding it expects from the reference and the snapshot. The
+tail parse checks, in order: the trailer, the prefix's magic and
+`header_len`, `header_crc32c`, the container version and kind; then
+container version 1's reserved bytes, `dir_len` and `dir_crc32c`, and the
+one META entry, found by its kind, with its crc and grammar version; then
+the header's binding kind, column, token class and tokenizer identifier
+(`tokenizer_tables` of any length but 16 is an unknown identifier), the
+header's binding against the expected one, kind 1's directory shape, the
+rest of META, OBJECTS (crc, then `objects_digest`) and SPARSE. When OBJECTS
+starts before the bytes given, it returns `NeedMore` with the exact range
+from OBJECTS' start to the start of those bytes, only after every check
+before it has passed, so an index bound elsewhere or under another tokenizer
+costs no second read (`a_wrongly_bound_or_incompatible_index_costs_no_second_read`);
+the reader fetches it and calls again with both joined. A `NeedMore` range
+is at most `MAX_NEED_MORE_BYTES`, 362,451 bytes: the largest OBJECTS (4 +
+36 × `MAX_OBJECTS`), SPARSE (4 + 32 × 73) and META (43 + 64) the encoder
+writes together, which an object of `MAX_OBJECTS` objects, 4,096 terms of 64 bytes
+and a 64-byte builder id reaches exactly. A larger range is `Corrupt`
+(`need_more_is_capped_at_the_largest_tail_sections`). The encoder refuses an
+output with no blocks, which a reader would call `Corrupt`
+(`encode_refuses_an_output_with_no_blocks`). At 4,096 terms of 64 bytes and
+a 64-byte builder id, the bytes from OBJECTS' start to the object's end measured 63,920 at 1,700
+objects, so the 64 KiB tail holds them up to 1,744 objects (derived: 2,720
+bytes besides the 36 per object), and 1,800 objects take the second read
+(`tail_read_holds_sections_up_to_1700_objects`). The reader then fetches the
+one DICT block `ParsedTail::dict_block_for` names (`lookup_term`), and the
+one payload the entry names (`decode_payload`), each checked against its own
+crc.
+
+Every byte a reader interprets, other than the two magics it compares with
+constants, is under a crc it checks on the range it fetched. Any crc
+mismatch, grammar break, binding difference or `objects_digest` mismatch is
+`DidxError::Corrupt`, naming the section. In an object whose crcs pass, a
+container version, kind, META grammar version, binding kind, column, token
+class or tokenizer identifier this build does not know is
+`DidxError::Incompatible`, not `Corrupt`, for any object that keeps the
+framing of "What later versions keep" below; a reader treats the index as
+`incompatible` and scans (ADR-5255 decision 4 (b)). Decision 4 (a), the set
+comparison against the snapshot's served objects, is the reader's and is
+not part of the codec.
+
+### What later versions keep
+
+A version 1 reader tells an unknown container version or kind from a
+corrupt object using only the framing below, so every later container
+version keeps it:
+
+- the 16-byte trailer at the object's end: `prefix_offset` u64,
+  `trailer_crc32c` u32 over `prefix_offset`, then `RDXT`;
+- at `prefix_offset`, a 24-byte prefix whose bytes 0..4 are `RDX1`, byte 4
+  the container version, byte 5 the kind, bytes 8..12 `header_len` u32 and
+  bytes 16..20 `header_crc32c` u32, covering prefix bytes 0..16 and the
+  header;
+- the header right after the prefix, ending at or before the trailer;
+- the prefix, header and anything after them before the trailer span at
+  most `MAX_NEED_MORE_BYTES`, so a prefix outside the bytes given costs one
+  bounded read.
+
+Prefix bytes 6..8, 12..16 and 20..24, the directory and the sections belong
+to the container version: a version 1 reader checks the reserved bytes,
+`dir_len` and `dir_crc32c` only after it knows the version is 1. Within
+container version 1, kind 1 finds its grammar version from rules every later
+grammar version of kind 1 keeps: the directory, in 21-byte entries, holds
+exactly one entry of kind 5 (META), whose range lies before the prefix and
+starts at most `MAX_NEED_MORE_BYTES` before it, and whose first two bytes are
+the grammar version u16 under the entry's crc. The number, order and kinds
+of the other entries belong to the grammar version, as does everything in
+META after the version. `unknown_container_kind_or_grammar_is_incompatible`
+reads as `Incompatible` a container version 2 that writes its own prefix
+bytes 6..8, 12..16 and 20..24 and bytes between the directory and the
+trailer, a kind 2 with a smaller directory and header, and grammar version 2
+objects with a sixth section, a reordered directory or META first.
 
 ## Online resharding (ADR-0052)
 

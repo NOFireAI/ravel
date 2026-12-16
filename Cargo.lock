@@ -4835,7 +4835,12 @@ version = "0.38.1"
 dependencies = [
  "blake3",
  "crc32c",
+ "hex",
  "proptest",
+ "prost",
+ "ravel-commit",
+ "ravel-proto",
+ "ravel-types",
  "rustix",
  "stats_alloc",
  "thiserror",
