@@ -2792,9 +2792,10 @@ enum MaintainCommand {
         /// log part target derivation deducts N times it from the host's
         /// memory, so a large value makes log parts smaller. Unset, each
         /// bucket gets the 20 GiB default divided by N (7158278826 bytes at
-        /// N=3, below what some buckets of a one billion row tenant need).
-        /// Refused at 0, and when N times it exceeds the host's memory less
-        /// the overhead reserve. The report's merge_cursor_budget_bytes line
+        /// N=3; on one measured run, five of eight buckets of a one billion
+        /// row tenant needed more). Refused at 0, and, when the host memory
+        /// can be read, when N times it exceeds the host's memory less the
+        /// overhead reserve. The report's merge_cursor_budget_bytes line
         /// prints the value each bucket runs with.
         #[arg(long, value_name = "BYTES")]
         merge_cursor_budget_bytes: Option<u64>,
