@@ -223,11 +223,15 @@ fn reseal(
     out
 }
 
-fn corrupt_section(r: Result<impl std::fmt::Debug, DidxError>) -> Section {
+fn corrupt_reason(r: Result<impl std::fmt::Debug, DidxError>) -> (Section, String) {
     match r {
-        Err(DidxError::Corrupt { section, .. }) => section,
+        Err(DidxError::Corrupt { section, reason }) => (section, reason),
         other => panic!("expected Corrupt, got {other:?}"),
     }
+}
+
+fn corrupt_section(r: Result<impl std::fmt::Debug, DidxError>) -> Section {
+    corrupt_reason(r).0
 }
 
 /// `n` distinct terms of `len` bytes.
@@ -431,42 +435,33 @@ fn cidx_each_range_validates() {
         o
     };
 
-    // Trailer: every byte.
-    for at in n - TRAILER_LEN..n {
-        assert_eq!(
-            corrupt_section(read(&flip(at))),
-            Section::Trailer,
-            "byte {at}"
-        );
-    }
-    // Prefix: magic, reserved and lengths are checked as the prefix; the
-    // container version, kind and header_crc32c under the header's crc; the
-    // dir_crc32c field against the directory.
+    // Every byte of the tail. A byte under a crc fails that crc, so the
+    // reason names it: a check of the bytes' grammar alone does not pass
+    // here. The prefix's magic, reserved bytes and lengths are checked as
+    // the prefix; its container version, kind and header_crc32c under the
+    // header's crc; its dir_crc32c against the directory.
     let p = l.prefix_offset;
-    for (range, want) in [
-        (0..4, Section::Prefix),
-        (4..6, Section::Header),
-        (6..16, Section::Prefix),
-        (16..20, Section::Header),
-        (20..24, Section::Directory),
-    ] {
+    let regions = [
+        (n - TRAILER_LEN..n - 4, Section::Trailer, true),
+        (n - 4..n, Section::Trailer, false),
+        (p..p + 4, Section::Prefix, false),
+        (p + 4..p + 6, Section::Header, true),
+        (p + 6..p + 16, Section::Prefix, false),
+        (p + 16..p + 20, Section::Header, true),
+        (p + 20..p + 24, Section::Directory, true),
+        (l.header.clone(), Section::Header, true),
+        (l.dir.clone(), Section::Directory, true),
+        (l.sections[OBJECTS].clone(), Section::Objects, true),
+        (l.sections[SPARSE].clone(), Section::Sparse, true),
+        (l.sections[META].clone(), Section::Meta, true),
+    ];
+    for (range, want, by_crc) in regions {
         for at in range {
-            assert_eq!(
-                corrupt_section(read(&flip(p + at))),
-                want,
-                "prefix byte {at}"
-            );
-        }
-    }
-    for (range, want) in [
-        (l.header.clone(), Section::Header),
-        (l.dir.clone(), Section::Directory),
-        (l.sections[OBJECTS].clone(), Section::Objects),
-        (l.sections[SPARSE].clone(), Section::Sparse),
-        (l.sections[META].clone(), Section::Meta),
-    ] {
-        for at in range {
-            assert_eq!(corrupt_section(read(&flip(at))), want, "byte {at}");
+            let (section, reason) = corrupt_reason(read(&flip(at)));
+            assert_eq!(section, want, "byte {at}: {reason}");
+            if by_crc {
+                assert!(reason.contains("crc32c"), "byte {at}: {reason}");
+            }
         }
     }
 
@@ -480,7 +475,9 @@ fn cidx_each_range_validates() {
         let o = flip(at);
         let (t, _) = read_tail(&o, &binding()).unwrap();
         let r = t.lookup_term(&block, &slice(&o, &block.range), term);
-        assert_eq!(corrupt_section(r), Section::Dict, "DICT byte {at}");
+        let (section, reason) = corrupt_reason(r);
+        assert_eq!(section, Section::Dict, "DICT byte {at}");
+        assert!(reason.contains("crc32c"), "DICT byte {at}: {reason}");
         // The other blocks still answer.
         assert!(
             ranged_counts(&t, &o, terms.keys().next().unwrap())
@@ -501,8 +498,49 @@ fn cidx_each_range_validates() {
             .unwrap()
             .unwrap();
         let r = t.decode_payload(&slice(&o, &t.payload_range(&e)), &e);
-        assert_eq!(corrupt_section(r), Section::Payload, "payload byte {at}");
+        let (section, reason) = corrupt_reason(r);
+        assert_eq!(section, Section::Payload, "payload byte {at}");
+        assert!(reason.contains("crc32c"), "payload byte {at}: {reason}");
     }
+
+    // A payload that keeps df, rows_total and its length but moves rows
+    // between blocks decodes under every grammar check; only the entry's
+    // crc32c refuses it, and no count comes back.
+    let odd = terms.keys().nth(201).unwrap();
+    let mut moved = terms.clone();
+    let c = moved.get_mut(odd).unwrap();
+    let (a, b) = (c[0].1, c[1].1);
+    assert_ne!(a, b);
+    c[0].1 = b;
+    c[1].1 = a;
+    let other = encode_count_index(
+        &binding(),
+        &objects(&[3, 5, 2, 6]),
+        &output(16, &moved),
+        &meta(),
+    )
+    .unwrap()
+    .bytes;
+    let (other_tail, _) = read_tail(&other, &binding()).unwrap();
+    let ob = other_tail.dict_block_for(odd).unwrap();
+    let oe = other_tail
+        .lookup_term(&ob, &slice(&other, &ob.range), odd)
+        .unwrap()
+        .unwrap();
+    let e = tail
+        .lookup_term(&block, &slice(&object, &block.range), odd)
+        .unwrap()
+        .unwrap();
+    let (pr, opr) = (tail.payload_range(&e), other_tail.payload_range(&oe));
+    // DICT's compressed size can differ, so the ranges can start apart.
+    assert_eq!(pr.end - pr.start, opr.end - opr.start);
+    let mut spliced = object.clone();
+    spliced[pr.start as usize..pr.end as usize].copy_from_slice(&slice(&other, &opr));
+    assert_ne!(spliced, object);
+    let r = tail.decode_payload(&slice(&spliced, &pr), &e);
+    let (section, reason) = corrupt_reason(r);
+    assert_eq!(section, Section::Payload);
+    assert!(reason.contains("crc32c"), "{reason}");
     // A whole-object read catches the same flips through the section crcs.
     let o = flip(l.sections[DICT].start);
     let (t, _) = read_tail(&o, &binding()).unwrap();
