@@ -65,8 +65,9 @@ use ravel_object_store::conformance::{
 };
 use ravel_object_store::fault::{FaultPlan, FaultStore};
 use ravel_object_store::s3::{
-    MULTIPART_PART_SIZE, MULTIPART_THRESHOLD, S3AuthMode, S3Config, S3HttpConfig, S3Store,
-    UploadIntegrity,
+    DEFAULT_MAX_WHOLE_READ_BYTES, MIN_REQUEST_BODY_BYTES, MULTIPART_PART_SIZE, MULTIPART_THRESHOLD,
+    S3AuthMode, S3Config, S3HttpConfig, S3Store, UploadIntegrity,
+    WHOLE_READ_TRANSFER_BYTES_PER_SEC,
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
@@ -466,9 +467,9 @@ impl FakeS3 {
     }
 
     /// The same store under an explicit [`S3HttpConfig`]. Used by the bounded
-    /// whole-object read tests: the read chunk is derived from
-    /// `request_timeout`, so a shorter timeout gives a small enough chunk to
-    /// exercise splitting on a test-sized object.
+    /// whole-object read tests, which set a small whole-object read cap to
+    /// exercise splitting on a test-sized object, and by the stall tests,
+    /// which set a short `read_timeout`.
     fn store_with_http(&self, http: S3HttpConfig) -> S3Store {
         S3Store::with_http_config(self.config(), http).expect("a fake-endpoint S3Store must build")
     }
@@ -2994,18 +2995,12 @@ async fn a_409_whose_head_probe_fails_terminally_stays_already_exists() {
 // Bounded whole-object reads
 // ---------------------------------------------------------------------------
 
-/// An [`S3HttpConfig`] whose read chunk is 1 MiB, so a test-sized object is
-/// enough to exercise splitting.
-///
-/// 7 s of `request_timeout` minus the 6 s connect/TLS/first-byte allowance
-/// leaves 1 s of transfer, which carries 625 000 bytes at the 5 Mbps floor the
-/// bound is sized against; that is under the 1 MiB minimum chunk, so the bound
-/// floors there. Asserted below rather than assumed, so a change to any of the
-/// three constants surfaces here instead of silently changing what these tests
-/// cover.
+/// An [`S3HttpConfig`] whose whole-object read cap is 1 MiB, the smallest the
+/// adapter accepts, so a test-sized object is enough to exercise splitting.
+/// Each test that uses it asserts the cap it got.
 fn small_chunk_http() -> S3HttpConfig {
     S3HttpConfig {
-        request_timeout: Duration::from_secs(7),
+        max_whole_read_bytes: 1024 * 1024,
         ..Default::default()
     }
 }
@@ -3017,25 +3012,20 @@ fn patterned(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()
 }
 
-/// The property [`S3HttpConfig::request_timeout`]'s stated criterion rests on:
-/// no single request carries more than the timeout can transfer at the floor
-/// rate, *including* a whole-object read, whose size the data chooses rather
-/// than this crate.
+/// A whole-object read of an object above the whole-object read cap is
+/// `ceil(size / cap)` requests, none asking for more than the cap.
 ///
-/// An unranged GET read to its end would carry a 256 MiB L1 compaction part as
-/// one request against a 20 s ceiling it needs ~410 s to satisfy at that floor
-/// rate: it could only time out, and then spend the retry budget re-issuing a
-/// request that never fits. The first request is unranged (the only form an
-/// endpoint answers with a stored checksum), so the bound is kept by reading
-/// `bound` bytes of it and ranging the rest. The assertion is on what the
-/// *server* saw: a client that read the unranged body to its end would issue
-/// no ranged requests after it, and one that ranged its first request would
-/// fail the unranged-first assertion.
+/// The first request is unranged (the only form an endpoint answers with a
+/// stored checksum), so the cap is kept by reading `bound` bytes of it and
+/// ranging the rest. The assertion is on what the *server* saw: a client that
+/// read the unranged body to its end would issue no ranged requests after it,
+/// and one that ranged its first request would fail the unranged-first
+/// assertion.
 #[tokio::test]
-async fn whole_object_read_is_split_into_requests_the_timeout_can_carry() {
+async fn whole_object_read_is_split_at_the_whole_read_cap() {
     let fake = FakeS3::start().await;
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes();
+    let bound = http.whole_read_cap();
     assert_eq!(
         bound,
         1024 * 1024,
@@ -3082,8 +3072,7 @@ async fn whole_object_read_is_split_into_requests_the_timeout_can_carry() {
             .expect("every request after the first carries a Range header");
         assert!(
             len <= bound as u64,
-            "a request asked for {len} bytes, above the {bound}-byte bound the \
-             request timeout is sized for"
+            "a request asked for {len} bytes, above the {bound}-byte whole-object read cap"
         );
     }
     // The ranges pick up exactly where the truncated first body stopped and
@@ -3142,14 +3131,14 @@ async fn whole_object_read_is_split_into_requests_the_timeout_can_carry() {
 /// request must carry the ETag as `If-Match` and the version as `versionId`.
 ///
 /// Mutation that fails it: passing `None` instead of `pin` for the first
-/// request in `S3Store::get_whole_object` (`self.get_one(key, None, None,
-/// Some(self.max_get_chunk))`) leaves `gets[0].if_match` at `None`, which the
+/// request in `S3Store::get_whole_object` (`self.get_resumable(key, None,
+/// None, caller_pinned, &resumes)`) leaves `gets[0].if_match` at `None`, which the
 /// per-request assertion below rejects on its first iteration.
 #[tokio::test]
 async fn a_caller_pinned_whole_object_read_pins_every_request_including_the_first() {
     let fake = FakeS3::start().await;
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes();
+    let bound = http.whole_read_cap();
     let metrics = Arc::new(StoreMetrics::default());
     let store = fake.store_with_http_and_metrics(http, Arc::clone(&metrics));
 
@@ -3263,7 +3252,7 @@ async fn the_fake_reports_a_version_id_on_get_and_head() {
 /// 1 MiB bound of [`small_chunk_http`], so a continuation set of two follows
 /// the unranged first request.
 fn seed_split_object(fake: &FakeS3, key: &str) -> Vec<u8> {
-    let object = patterned(2 * small_chunk_http().max_request_body_bytes() + 77);
+    let object = patterned(2 * small_chunk_http().whole_read_cap() + 77);
     fake.seed(key, &object);
     object
 }
@@ -3388,7 +3377,7 @@ async fn a_wrong_etag_pinned_full_read_fails_on_the_first_request() {
 async fn whole_object_read_below_the_bound_stays_one_request() {
     let fake = FakeS3::start().await;
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes();
+    let bound = http.whole_read_cap();
     let store = fake.store_with_http(http);
 
     let object = patterned(bound);
@@ -3442,7 +3431,7 @@ async fn whole_object_read_of_an_empty_object_is_one_unranged_request() {
 async fn a_caller_supplied_range_is_never_split() {
     let fake = FakeS3::start().await;
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes();
+    let bound = http.whole_read_cap();
     let store = fake.store_with_http(http);
 
     let object = patterned(4 * bound);
@@ -3464,38 +3453,50 @@ async fn a_caller_supplied_range_is_never_split() {
     assert_eq!(gets[0].range_len(), Some(wanted as u64));
 }
 
-/// The bound is derived from `request_timeout`, so the criterion holds for a
-/// configured value and not only for the default. Pins both ends of the clamp:
-/// the default sits at the 8 MiB cap that the multipart part size sets, and a
-/// very tight timeout floors at 1 MiB rather than shrinking without limit.
-#[tokio::test]
-async fn the_request_body_bound_tracks_the_configured_timeout() {
+/// The whole-object read cap is `max_whole_read_bytes`, kept between 1 MiB and
+/// what `request_timeout` less the 6 s allowance carries at 4.8 MB/s in whole
+/// MiB. Pins the default, the limit at three timeouts, and both ends of the
+/// clamp.
+#[test]
+fn the_whole_read_cap_is_the_setting_clamped_to_the_timeouts_limit() {
+    const MIB: usize = 1024 * 1024;
+    let with = |max_whole_read_bytes: usize, timeout_secs: u64| S3HttpConfig {
+        max_whole_read_bytes,
+        request_timeout: Duration::from_secs(timeout_secs),
+        ..Default::default()
+    };
+
     let default = S3HttpConfig::default();
-    assert_eq!(
-        default.max_request_body_bytes(),
-        8 * 1024 * 1024,
-        "the default timeout's transfer budget is capped at the multipart part size"
-    );
+    assert_eq!(default.max_whole_read_bytes, DEFAULT_MAX_WHOLE_READ_BYTES);
+    assert_eq!(DEFAULT_MAX_WHOLE_READ_BYTES, 8 * MIB);
+    assert_eq!(DEFAULT_MAX_WHOLE_READ_BYTES, MULTIPART_PART_SIZE);
+    assert_eq!(default.whole_read_cap(), 8 * MIB);
+    assert_eq!(default.request_timeout, Duration::from_secs(20));
+    assert_eq!(default.read_timeout, Duration::from_secs(10));
+    assert_eq!(MIN_REQUEST_BODY_BYTES, MIB);
+    assert_eq!(WHOLE_READ_TRANSFER_BYTES_PER_SEC, 4_800_000);
 
-    let tight = S3HttpConfig {
-        request_timeout: Duration::from_secs(1),
-        ..Default::default()
-    };
-    assert_eq!(
-        tight.max_request_body_bytes(),
-        1024 * 1024,
-        "a timeout below the overhead allowance floors the bound rather than reaching zero"
-    );
+    // 14 s at 4.8 MB/s is 67.2 MB, which is 64 whole MiB.
+    assert_eq!(default.max_whole_read_bytes_limit(), 64 * MIB);
+    // 24 s at 4.8 MB/s is 115.2 MB, which is 109 whole MiB.
+    assert_eq!(with(8 * MIB, 30).max_whole_read_bytes_limit(), 109 * MIB);
+    // 1 s at 4.8 MB/s is 4.8 MB, which is 4 whole MiB.
+    assert_eq!(with(8 * MIB, 7).max_whole_read_bytes_limit(), 4 * MIB);
+    // Nothing left after the allowance: the limit is the 1 MiB floor.
+    assert_eq!(with(8 * MIB, 6).max_whole_read_bytes_limit(), MIB);
+    assert_eq!(with(8 * MIB, 1).max_whole_read_bytes_limit(), MIB);
 
-    let middling = S3HttpConfig {
-        request_timeout: Duration::from_secs(14),
-        ..Default::default()
-    };
-    assert_eq!(
-        middling.max_request_body_bytes(),
-        8 * 625_000,
-        "8 s of transfer budget at the 5 Mbps floor is 5 MB, under the cap"
-    );
+    // Inside the bounds the setting is the cap.
+    assert_eq!(with(64 * MIB, 20).whole_read_cap(), 64 * MIB);
+    assert_eq!(with(3 * MIB + 1, 20).whole_read_cap(), 3 * MIB + 1);
+    assert_eq!(with(MIB, 20).whole_read_cap(), MIB);
+    // Under 1 MiB, 0 included, it is raised to 1 MiB.
+    assert_eq!(with(0, 20).whole_read_cap(), MIB);
+    assert_eq!(with(MIB - 1, 20).whole_read_cap(), MIB);
+    // Above the timeout's limit it is lowered to the limit.
+    assert_eq!(with(64 * MIB + 1, 20).whole_read_cap(), 64 * MIB);
+    assert_eq!(with(usize::MAX, 20).whole_read_cap(), 64 * MIB);
+    assert_eq!(with(8 * MIB, 7).whole_read_cap(), 4 * MIB);
 }
 
 // ---------------------------------------------------------------------------
@@ -3909,8 +3910,8 @@ async fn scheduled_large_put_with_integrity_takes_one_permit() {
 /// flight, or three seconds pass, as the put test above does: a read within its
 /// permits never reaches that target, so every request it sends together is in
 /// flight at once; a read that over-issues reaches it and shows the extra
-/// request in the peak. Three seconds stays inside `small_chunk_http`'s 7 s
-/// `request_timeout`.
+/// request in the peak. Three seconds stays inside `small_chunk_http`'s 10 s
+/// `read_timeout`.
 #[tokio::test]
 async fn scheduled_large_get_keeps_requests_within_its_permits() {
     // (scheduler sizing, use the background handle, permits the read can hold)
@@ -3920,7 +3921,7 @@ async fn scheduled_large_get_keeps_requests_within_its_permits() {
     ] {
         let fake = FakeS3::start().await;
         let http = small_chunk_http();
-        let bound = http.max_request_body_bytes();
+        let bound = http.whole_read_cap();
         let object = patterned(5 * bound + 123);
         fake.seed("scheduled/large-read", &object);
         fake.hold(&[Op::Get], permits + 1, Duration::from_secs(3));
@@ -3967,7 +3968,7 @@ async fn scheduled_small_and_ranged_gets_take_one_permit() {
     const PERMITS: usize = 3;
     let fake = FakeS3::start().await;
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes() as u64;
+    let bound = http.whole_read_cap() as u64;
     fake.seed("scheduled/small", b"one response carries this object");
     fake.seed(
         "scheduled/large",
@@ -4916,7 +4917,7 @@ fn get_attempts(metrics: &StoreMetrics) -> u64 {
 /// that chunk.
 fn tallied_store(fake: &FakeS3) -> (S3Store, Arc<StoreMetrics>, usize) {
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes();
+    let bound = http.whole_read_cap();
     assert_eq!(
         bound,
         1024 * 1024,
@@ -5201,7 +5202,7 @@ async fn get_get_with_pin_and_get_pinned_each_fill_the_tally() {
 async fn a_tally_outside_the_decorators_sees_the_requests_of_a_read_through_them() {
     let fake = FakeS3::start().await;
     let http = small_chunk_http();
-    let bound = http.max_request_body_bytes();
+    let bound = http.whole_read_cap();
     let metrics = Arc::new(StoreMetrics::default());
     let object = patterned(5 * bound + 123);
     fake.seed("tally/decorated", &object);
@@ -5622,7 +5623,7 @@ fn imds_timestamp_formats_known_instants() {
 /// under its own tally: the ranged read tallies 1 and the whole read its
 /// three chunks, the figures the endpoint logged for the key.
 async fn assert_reads_tally_their_own_requests(fake: &FakeS3, store: &S3Store, key: &str) {
-    let bound = small_chunk_http().max_request_body_bytes();
+    let bound = small_chunk_http().whole_read_cap();
     let object = patterned(2 * bound + 77);
     fake.seed(key, &object);
 
@@ -5790,7 +5791,7 @@ async fn a_get_that_refreshes_instance_role_credentials_tallies_only_its_own_req
     assert_eq!(imds.document_requests(), 1);
 
     let key = "tally/instance-role";
-    let bound = small_chunk_http().max_request_body_bytes();
+    let bound = small_chunk_http().whole_read_cap();
     let object = patterned(2 * bound + 77);
     fake.seed(key, &object);
 

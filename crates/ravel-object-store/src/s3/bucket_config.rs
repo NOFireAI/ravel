@@ -508,12 +508,14 @@ fn split_scheme(endpoint: &str) -> (&'static str, &str) {
 pub(crate) fn control_plane_http_client(
     connect_timeout: Duration,
     request_timeout: Duration,
+    read_timeout: Duration,
     pool_idle_timeout: Duration,
     allow_http: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
+        .read_timeout(read_timeout)
         .pool_idle_timeout(pool_idle_timeout)
         .https_only(!allow_http)
         .redirect(reqwest::redirect::Policy::none())

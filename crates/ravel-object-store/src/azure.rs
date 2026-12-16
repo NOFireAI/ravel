@@ -484,6 +484,7 @@ impl AzureStore {
                 connect_timeout: config.connect_timeout,
                 ..S3HttpConfig::default()
             },
+            None,
             config.allow_http,
         )
         .map_err(|e| {

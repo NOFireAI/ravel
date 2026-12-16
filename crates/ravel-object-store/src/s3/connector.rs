@@ -67,6 +67,17 @@
 //! whole-object read each observe their own response rather than sharing one
 //! cell.
 //!
+//! # Withholding the ETag from a whole-object read's responses
+//!
+//! `object_store` 0.14 re-requests the rest of a GET body that fails part-way
+//! by itself, but only for a response that carried an `ETag`. A whole-object
+//! read re-requests the rest itself, with an `If-Match` and a bound on how
+//! often ([`S3Store::get_whole_object`](crate::s3::S3Store)), so its requests
+//! run under [`observe_get_without_body_retry`]: the connector takes the
+//! `ETag` header out of each successful response and hands it to the adapter
+//! in the observation instead. `object_store` then sees no ETag and returns a
+//! body failure to the adapter as it happened.
+//!
 //! # Observing the store's clock
 //!
 //! A writer stamps its ingest-hour bucket from its own clock and has no second
@@ -110,7 +121,15 @@ tokio::task_local! {
     /// Where [`S3HttpService`] leaves what it saw on the current GET's
     /// response. Unset outside an [`observe_get`], which is every request that
     /// is not a single object read.
-    static GET_OBSERVATION: Arc<Mutex<Option<GetObservation>>>;
+    static GET_OBSERVATION: Arc<ObservationSlot>;
+}
+
+/// The slot one [`observe_get`] or [`observe_get_without_body_retry`] installs.
+struct ObservationSlot {
+    /// Whether the connector takes the `ETag` header out of each successful
+    /// response and reports it in the observation instead.
+    withhold_etag: bool,
+    seen: Mutex<Option<GetObservation>>,
 }
 
 /// What one GET response said about the object's stored checksum.
@@ -122,6 +141,10 @@ pub(crate) struct GetObservation {
     /// whose `Content-Range` spans byte 0 to the last byte. Only then can a
     /// whole-object checksum be recomputed from it (ADR-1696 decision 4).
     pub(crate) whole_object: bool,
+    /// The response's `ETag` header, when the connector took it out of the
+    /// response ([`observe_get_without_body_retry`]). `None` under
+    /// [`observe_get`], where the header stays on the response.
+    pub(crate) etag: Option<String>,
 }
 
 /// Run `fut` with `op` installed as the current operation, so every HTTP
@@ -137,9 +160,26 @@ pub(crate) async fn scope<F: Future>(op: StoreOp, fut: F) -> F::Output {
 /// inside one `fut`, and the bytes the caller ends up reading come from the
 /// attempt that succeeded, which is the last one to write the slot.
 pub(crate) async fn observe_get<F: Future>(fut: F) -> (F::Output, Option<GetObservation>) {
-    let slot: Arc<Mutex<Option<GetObservation>>> = Arc::new(Mutex::new(None));
+    observe(false, fut).await
+}
+
+/// [`observe_get`], with the `ETag` header of each successful response taken
+/// out of the response and reported in [`GetObservation::etag`]. With no ETag
+/// on the response, `object_store` does not re-request a body that fails
+/// part-way, so the failure reaches the caller of `fut`'s `GetResult`.
+pub(crate) async fn observe_get_without_body_retry<F: Future>(
+    fut: F,
+) -> (F::Output, Option<GetObservation>) {
+    observe(true, fut).await
+}
+
+async fn observe<F: Future>(withhold_etag: bool, fut: F) -> (F::Output, Option<GetObservation>) {
+    let slot = Arc::new(ObservationSlot {
+        withhold_etag,
+        seen: Mutex::new(None),
+    });
     let output = GET_OBSERVATION.scope(Arc::clone(&slot), fut).await;
-    let observed = slot.lock().take();
+    let observed = slot.seen.lock().take();
     (output, observed)
 }
 
@@ -292,8 +332,9 @@ impl HttpConnector for S3HttpConnector {
 /// [`RequestTally`](crate::RequestTally), delegate the request unchanged, then
 /// record what the
 /// response said about the object's stored checksum and about the store's
-/// clock. Delegation is byte-for-byte the default reqwest path, so no
-/// observation adds behaviour to the request itself.
+/// clock. The request is delegated unchanged. The response is returned
+/// unchanged except under [`observe_get_without_body_retry`], where a
+/// successful response loses its `ETag` header to the observation.
 #[derive(Debug)]
 struct S3HttpService {
     metrics: Arc<StoreMetrics>,
@@ -320,12 +361,18 @@ impl HttpService for S3HttpService {
             self.metrics.record_attempt(op);
             crate::request_tally::tally_request();
         }
-        let response = self.inner.execute(req).await;
-        if let Ok(response) = &response {
+        let mut response = self.inner.execute(req).await;
+        if let Ok(response) = &mut response {
             if let Ok(slot) = GET_OBSERVATION.try_with(Arc::clone)
-                && let Some(observation) = observation_of(response)
+                && let Some(mut observation) = observation_of(response)
             {
-                *slot.lock() = Some(observation);
+                if slot.withhold_etag {
+                    observation.etag = response
+                        .headers_mut()
+                        .remove(reqwest::header::ETAG)
+                        .and_then(|value| value.to_str().ok().map(str::to_string));
+                }
+                *slot.seen.lock() = Some(observation);
             }
             // Every response, whatever its status: a 503 comes from the store
             // and its `Date` is as good a reading of the store's clock as a
@@ -369,6 +416,7 @@ fn observation_of(response: &HttpResponse) -> Option<GetObservation> {
     Some(GetObservation {
         checksum: checksum::observe(pairs),
         whole_object,
+        etag: None,
     })
 }
 

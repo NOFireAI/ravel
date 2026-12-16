@@ -476,6 +476,7 @@ fn list_client(
             connect_timeout: config.connect_timeout,
             ..S3HttpConfig::default()
         },
+        None,
         config.allow_http,
     )
     .map_err(|e| StoreError::Permanent(format!("failed to build GCS list client: {e}")))?;
