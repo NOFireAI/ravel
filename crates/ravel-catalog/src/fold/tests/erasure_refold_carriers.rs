@@ -174,6 +174,7 @@ async fn publish_logs_rewrite_with_part(
             .collect(),
         created_unix_ns: i64::from(hour + 2) * NS_PER_HOUR,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let part_key =
         keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("rewrite part key");

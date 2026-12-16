@@ -4390,6 +4390,7 @@ mod invalidate_tests {
             }],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         store
             .put(

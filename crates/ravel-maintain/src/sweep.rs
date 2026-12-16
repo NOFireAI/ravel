@@ -3742,16 +3742,15 @@ async fn get_compaction_record_opt(
         .map(|(record, _)| record))
 }
 
-/// [`get_compaction_record_opt`] plus the store version of the bytes read.
+/// [`get_compaction_record_opt`] plus the store version of the bytes read. A
+/// decode refusal stays a typed [`MaintainError::Record`].
 async fn get_compaction_record_versioned(
     store: &dyn ObjectStoreBackend,
     key: &str,
 ) -> Result<Option<(CompactionRecord, String)>> {
     match store.get(key, GetRange::Full).await {
         Ok(got) => {
-            let record = record::decode_compaction(got.data.as_ref()).map_err(|e| {
-                MaintainError::Invariant(format!("compaction record decode failed: {e}"))
-            })?;
+            let record = record::decode_compaction(got.data.as_ref())?;
             keys::verify_compaction_record_key(&record, key)?;
             Ok(Some((record, got.version.0)))
         }
@@ -9219,7 +9218,9 @@ mod tests {
     /// otherwise fully self-consistent (its identity fields reconstruct its own
     /// key), so the version gate is the only thing that can reject it. Removing
     /// that gate makes this test fail: the record then decodes as version 1,
-    /// the pass proceeds, and `sweep_superseded` returns `Ok`.
+    /// the pass proceeds, and `sweep_superseded` returns `Ok`. The version is
+    /// one above the highest this build reads, so the record carries no field
+    /// it could be refused for instead.
     #[tokio::test]
     async fn superseded_sweep_refuses_a_future_version_compaction_record() {
         let tenant = tenant();
@@ -9227,8 +9228,9 @@ mod tests {
         let shard = 0;
         let store = MemoryStore::new();
 
+        let future = record::COMPACTION_COUNT_INDEX_FORMAT_VERSION + 1;
         let mut record = CompactionRecord {
-            format_version: 3,
+            format_version: future,
             tenant_hash: tenant.0.to_vec(),
             signal: ravel_commit::signal::to_proto(signal).into(),
             shard,
@@ -9251,13 +9253,19 @@ mod tests {
         let clock = FixedClock::new(config.orphan_age_gate_ns() + 1);
         let err = sweep_superseded(&store, &clock, &config, &NoLeases, &tenant, signal, shard)
             .await
-            .expect_err("a version-3 compaction record must fail the pass, not read as v1");
+            .expect_err("a future-version compaction record must fail the pass, not read as v1");
         match &err {
-            MaintainError::Invariant(msg) => assert!(
-                msg.contains("format_version") && msg.contains("3"),
-                "the failure names the version gate and the version seen: {msg}"
-            ),
-            other => panic!("expected Invariant from the version gate, got {other:?}"),
+            MaintainError::Record(
+                inner @ record::RecordError::UnsupportedRecordFormatVersion {
+                    kind: record::RecordKind::Compaction,
+                    actual,
+                    ..
+                },
+            ) => {
+                assert_eq!(*actual, future);
+                assert!(inner.is_newer_format_version(), "{inner:?}");
+            }
+            other => panic!("expected the newer-format version refusal, got {other:?}"),
         }
         assert!(
             present(&store, &key).await,
@@ -9358,6 +9366,7 @@ mod tests {
                 }],
                 created_unix_ns: 0,
                 superseded_record_key: below.clone(),
+                count_index: None,
             };
             let key = keys::rewrite_record_key_for(&record).expect("key");
             store
@@ -9783,6 +9792,7 @@ mod tests {
             }],
             created_unix_ns: 0,
             superseded_record_key: c1_key.clone(),
+            count_index: None,
         };
         let r1_key = keys::rewrite_record_key_for(&r1).expect("key");
         store

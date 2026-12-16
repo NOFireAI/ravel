@@ -125,11 +125,26 @@ message CompactionPart {
   repeated DeclaredColumnMinMax declared_column_stats = 12;
 }
 
+// A reference to the derived count index (`.cidx`, ADR-5255 decisions 3 to
+// 5) built over the output parts of the record that carries it. The object
+// key is derived from the record's own bucket and input_set_hash plus
+// `blake3`, so the reference carries no key string. Outside every
+// input_set_hash preimage: an index-on and an index-off record of the same
+// inputs share one key.
+message CountIndexRef {
+  uint32 kind = 1;               // derived-index kind (didx container)
+  uint32 container_version = 2;  // didx container version
+  bytes blake3 = 3;              // 32, of the .cidx object's full bytes
+  uint64 size = 4;               // the .cidx object's size in bytes
+}
+
 // L0 to L1 compaction record (ADR-0018). Additive; lives in the same key
 // prefix as CommitRecord (docs/catalog-and-mvcc.md) so the existing one
 // LIST per bucket discovers both. Immutable once published.
 message CompactionRecord {
-  uint32 format_version = 1;   // 1, or 2 when superseded_record_key is set
+  // Stamped from content (ADR-5255 decision 5): 3 when count_index is set,
+  // else 2 when superseded_record_key is set, else 1.
+  uint32 format_version = 1;
   bytes tenant_hash = 2;       // 16 bytes
   Signal signal = 3;
   uint32 shard = 4;
@@ -137,18 +152,28 @@ message CompactionRecord {
   uint32 level = 6;            // = 1
   // Sorted canonically by (writer_id, writer_epoch, writer_seq).
   repeated CompactionInputIdentity inputs = 7;
-  // blake3, 32 bytes: over the sorted inputs for version 1, over the inputs
-  // and superseded_record_key under a separate domain for version 2.
+  // blake3, 32 bytes: over the sorted inputs when superseded_record_key is
+  // empty, over the inputs and superseded_record_key under a separate domain
+  // when it is set. Chosen by content, never by format_version, and
+  // count_index is in neither preimage (ADR-5255 decision 5).
   bytes input_set_hash = 8;
   repeated CompactionPart parts = 9;
   sfixed64 created_unix_ns = 10;
-  // Set only on a format_version 2 record (ADR-0066, force 2 amendment):
-  // the key of the compaction record this one re-encodes, which it
-  // supersedes. A v2 record copies its predecessor's inputs verbatim, and its
-  // input_set_hash is taken over (inputs, superseded_record_key) under the
-  // version-2 domain (ravel-commit::erasure::
-  // compute_superseding_compaction_input_set_hash). A v1 record never sets it.
+  // Set only on a format_version 2 or 3 record (ADR-0066, force 2
+  // amendment): the key of the compaction record this one re-encodes, which
+  // it supersedes. A superseding record copies its predecessor's inputs
+  // verbatim, and its input_set_hash is taken over (inputs,
+  // superseded_record_key) under the superseding domain (ravel-commit::
+  // erasure::compute_superseding_compaction_input_set_hash). A v1 record
+  // never sets it; a v2 record always does; a v3 record may.
   string superseded_record_key = 11;
+  // The count index over this record's parts (ADR-5255 decision 5). Set
+  // exactly when format_version is 3: a v3 record without it, or a v1 or v2
+  // record with it, is refused on decode, as is a reference with a kind
+  // other than 1, a container_version or size of 0, or a blake3 that is not
+  // 32 bytes. A build from before this field refuses a v3 record in
+  // ravel-commit's decode_compaction.
+  CountIndexRef count_index = 12;
 }
 
 // Age-based retention tombstone for one sealed ingest-hour bucket
@@ -301,7 +326,8 @@ message RewriteDrop {
 // inputs contain), so the resolver keeps the query-time predicate filter
 // active until the `.dreq` is removed (ADR-0064 decision 3.5).
 message RewriteRecord {
-  uint32 format_version = 1;   // = 1
+  // 2 when count_index is set, else 1 (ADR-5255 decision 5).
+  uint32 format_version = 1;
   bytes tenant_hash = 2;       // 16 bytes
   Signal signal = 3;
   uint32 shard = 4;
@@ -335,4 +361,12 @@ message RewriteRecord {
   // `inputs` (non-empty) or `superseded_record_key` (non-empty) is set;
   // never both, never neither.
   string superseded_record_key = 11;
+  // The count index over this rewrite's output parts (ADR-5255 decision 5).
+  // Set exactly when format_version is 2: a v2 record without it, or a v1
+  // record with it, is refused on decode, with the reference checked as on
+  // CompactionRecord. Outside the input_set_hash preimage. A build from
+  // before this field refuses a v2 record in ravel-commit's decode_rewrite,
+  // but not on the paths that decode a rewrite record with a raw prost
+  // decode (docs/catalog-and-mvcc.md, "Format-version gate on read").
+  CountIndexRef count_index = 12;
 }

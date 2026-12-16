@@ -131,10 +131,10 @@ pub enum CatalogError {
         #[source]
         source: ErasureError,
     },
-    /// A `superseded_record_key` chain of rewrite records, or of version 2
+    /// A `superseded_record_key` chain of rewrite records, or of superseding
     /// compaction records, exceeded the resolver's depth bound (ADR-0064
     /// decision 3, amended: a rewrite may supersede a prior rewrite
-    /// recursively; ADR-0066's force 2 amendment chains version 2 records the
+    /// recursively; ADR-0066's force 2 amendment chains superseding records the
     /// same way). A chain this long is either corruption or a pathological
     /// write pattern; the resolver refuses it as a typed error rather than
     /// looping unboundedly. `bucket` names where it was observed.
@@ -142,22 +142,22 @@ pub enum CatalogError {
         "compaction or rewrite record supersession chain in bucket {bucket:?} exceeded the max depth of {max}"
     )]
     RewriteSupersessionChainTooDeep { bucket: String, max: usize },
-    /// A `superseded_record_key` chain of rewrite records, or of version 2
+    /// A `superseded_record_key` chain of rewrite records, or of superseding
     /// compaction records, forms a cycle (ADR-0064 decision 3). Two records
     /// naming each other, or a longer loop, would otherwise spin forever; the
     /// resolver detects the revisit and fails with this typed error. `key` is
     /// the record key first revisited.
     #[error("compaction or rewrite record supersession cycle detected at key {key:?}")]
     RewriteSupersessionCycle { key: String },
-    /// A version 2 compaction record at `key` names, in
+    /// A superseding compaction record at `key` names, in
     /// `superseded_record_key`, a present record at `superseded_key` whose
     /// deduplicated input set differs from its own (ADR-0066 force 2
-    /// amendment, item 2). A version 2 record copies its predecessor's inputs
+    /// amendment, item 2). A superseding record copies its predecessor's inputs
     /// verbatim; decoding sees one record and cannot check that, so resolution
     /// refuses the bucket rather than exclude a predecessor that alone names
     /// some input.
     #[error(
-        "version 2 compaction record {key:?} supersedes {superseded_key:?} but names a different input set"
+        "superseding compaction record {key:?} supersedes {superseded_key:?} but names a different input set"
     )]
     CompactionSupersessionInputMismatch { key: String, superseded_key: String },
     /// A fold-built per-part column-statistics object (ADR-1413, `.cstat` v3,

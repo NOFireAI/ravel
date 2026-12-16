@@ -1292,14 +1292,14 @@ async fn load_commit_record(store: &dyn ObjectStoreBackend, key: &str) -> Result
     Ok(record)
 }
 
-/// GET, decode, and key-verify one compaction record (ADR-0010 §7).
+/// GET, decode, and key-verify one compaction record (ADR-0010 §7). A decode
+/// refusal stays a typed [`MaintainError::Record`], as for a commit record.
 async fn get_compaction_record(
     store: &dyn ObjectStoreBackend,
     key: &str,
 ) -> Result<CompactionRecord> {
     let got = store.get(key, GetRange::Full).await?;
-    let record = record::decode_compaction(got.data.as_ref())
-        .map_err(|e| MaintainError::Invariant(format!("compaction record decode failed: {e}")))?;
+    let record = record::decode_compaction(got.data.as_ref())?;
     keys::verify_compaction_record_key(&record, key)?;
     Ok(record)
 }
@@ -1567,14 +1567,17 @@ mod tests {
     /// record is otherwise self-consistent (its identity fields reconstruct its
     /// own key), so the version gate is the only thing that can reject it.
     /// Removing that gate makes this test fail: the record then decodes and
-    /// key-verifies as version 1 and the call returns `Ok`.
+    /// key-verifies as version 1 and the call returns `Ok`. The version is
+    /// one above the highest this build reads, so the record carries no field
+    /// it could be refused for instead.
     #[tokio::test]
     async fn retention_refuses_a_future_version_compaction_record() {
         let store = MemoryStore::new();
         let tenant = tenant();
         let signal = Signal::Metrics;
+        let future = record::COMPACTION_COUNT_INDEX_FORMAT_VERSION + 1;
         let record = CompactionRecord {
-            format_version: 3,
+            format_version: future,
             tenant_hash: tenant.0.to_vec(),
             signal: ravel_commit::signal::to_proto(signal) as i32,
             shard: 0,
@@ -1594,13 +1597,19 @@ mod tests {
 
         let err = get_compaction_record(&store, &key)
             .await
-            .expect_err("a version-3 compaction record must be refused, not read as v1");
+            .expect_err("a future-version compaction record must be refused, not read as v1");
         match &err {
-            MaintainError::Invariant(msg) => assert!(
-                msg.contains("format_version") && msg.contains("3"),
-                "the failure names the version gate and the version seen: {msg}"
-            ),
-            other => panic!("expected Invariant from the version gate, got {other:?}"),
+            MaintainError::Record(
+                inner @ record::RecordError::UnsupportedRecordFormatVersion {
+                    kind: record::RecordKind::Compaction,
+                    actual,
+                    ..
+                },
+            ) => {
+                assert_eq!(*actual, future);
+                assert!(inner.is_newer_format_version(), "{inner:?}");
+            }
+            other => panic!("expected the newer-format version refusal, got {other:?}"),
         }
     }
 
@@ -1704,6 +1713,7 @@ mod tests {
             }],
             created_unix_ns: RETIRED_AT_NS - WINDOW_NS - 1,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 

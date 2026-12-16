@@ -258,6 +258,7 @@ fn rewrite(signal: Signal, a: &CommitRecord, request_id: Uuid) -> RewriteRecord 
         }],
         created_unix_ns: hour_start() + 5_000,
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 
@@ -277,6 +278,7 @@ fn compaction_of_rewrite_output(signal: Signal) -> CompactionRecord {
         parts: vec![part(0xc2, SURVIVING_ROWS)],
         created_unix_ns: hour_start() + 6_000,
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 
@@ -303,6 +305,7 @@ fn superseding_rewrite(signal: Signal, r_key: &str, request_id: Uuid) -> Rewrite
         }],
         created_unix_ns: hour_start() + 7_000,
         superseded_record_key: r_key.to_string(),
+        count_index: None,
     }
 }
 

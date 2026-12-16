@@ -3212,6 +3212,7 @@ mod tests {
             parts: Vec::new(),
             created_unix_ns: 0,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -3867,6 +3868,7 @@ mod tests {
                 entry_count: 0,
                 entries_uncompressed_len: 0,
                 min_hour: 0,
+                count_indexes: Vec::new(),
             },
             entries: vec![],
         }

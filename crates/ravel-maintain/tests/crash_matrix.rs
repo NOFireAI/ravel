@@ -338,6 +338,7 @@ async fn row11_already_exists_different_hash_alarms() {
         parts: vec![],
         created_unix_ns: 0,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     store
         .put(

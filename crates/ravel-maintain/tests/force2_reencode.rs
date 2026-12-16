@@ -668,6 +668,7 @@ async fn seed_rich_metrics(store: &dyn ObjectStoreBackend) -> (String, Compactio
         parts,
         created_unix_ns: sealed_now_ns() - 1_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::compaction_record_key_for(&rec).expect("record key");
     store
@@ -1102,6 +1103,7 @@ async fn a_bucket_with_a_rewrite_record_is_refused_and_writes_nothing() {
         }],
         created_unix_ns: pred.created_unix_ns + 1_000,
         superseded_record_key: pred_key.clone(),
+        count_index: None,
     };
     store
         .inner()

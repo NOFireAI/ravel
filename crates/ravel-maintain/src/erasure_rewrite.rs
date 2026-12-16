@@ -500,8 +500,8 @@ async fn get_rewrite_record(store: &dyn ObjectStoreBackend, key: &str) -> Result
 /// not a common proto type).
 #[derive(Debug, Clone)]
 enum LiveRecordBody {
-    Compaction(CompactionRecord),
-    Rewrite(RewriteRecord),
+    Compaction(Box<CompactionRecord>),
+    Rewrite(Box<RewriteRecord>),
 }
 
 impl LiveRecordBody {
@@ -557,11 +557,11 @@ async fn resolve_live_record(
     let mut decoded: Vec<(String, LiveRecordBody)> = Vec::new();
     for key in &listing.compaction_record_keys {
         let record = get_compaction_record(store, key).await?;
-        decoded.push((key.clone(), LiveRecordBody::Compaction(record)));
+        decoded.push((key.clone(), LiveRecordBody::Compaction(Box::new(record))));
     }
     for key in &listing.rewrite_record_keys {
         let record = get_rewrite_record(store, key).await?;
-        decoded.push((key.clone(), LiveRecordBody::Rewrite(record)));
+        decoded.push((key.clone(), LiveRecordBody::Rewrite(Box::new(record))));
     }
     select_live_record(decoded, &bucket_prefix_for_error(bucket))
 }
@@ -594,14 +594,14 @@ fn select_live_record(
     let compactions: Vec<(&str, &CompactionRecord)> = decoded
         .iter()
         .filter_map(|(key, body)| match body {
-            LiveRecordBody::Compaction(r) => Some((key.as_str(), r)),
+            LiveRecordBody::Compaction(r) => Some((key.as_str(), r.as_ref())),
             LiveRecordBody::Rewrite(_) => None,
         })
         .collect();
     let rewrites: Vec<(&str, &RewriteRecord)> = decoded
         .iter()
         .filter_map(|(key, body)| match body {
-            LiveRecordBody::Rewrite(r) => Some((key.as_str(), r)),
+            LiveRecordBody::Rewrite(r) => Some((key.as_str(), r.as_ref())),
             LiveRecordBody::Compaction(_) => None,
         })
         .collect();
@@ -2138,6 +2138,7 @@ pub async fn publish_rewrite_record(
         drops: build.drops,
         created_unix_ns: now,
         superseded_record_key,
+        count_index: None,
     };
 
     let record_key = keys::rewrite_record_key_for(&record)?;
@@ -9253,6 +9254,7 @@ mod tests {
             parts: vec![live_part(0xc1)],
             created_unix_ns: 1,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -9294,6 +9296,7 @@ mod tests {
             }],
             created_unix_ns: 10,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         }
     }
 
@@ -9397,8 +9400,8 @@ mod tests {
             ..version_2_record(&c1, "a")
         };
         let decoded = vec![
-            ("a".to_string(), LiveRecordBody::Compaction(a)),
-            ("b".to_string(), LiveRecordBody::Compaction(b)),
+            ("a".to_string(), LiveRecordBody::Compaction(Box::new(a))),
+            ("b".to_string(), LiveRecordBody::Compaction(Box::new(b))),
         ];
         match select_live_record(decoded, "prefix/") {
             Err(MaintainError::Invariant(message)) => {
@@ -9415,8 +9418,14 @@ mod tests {
     #[test]
     fn a_rewrite_cycle_is_a_typed_error() {
         let decoded = vec![
-            ("a".to_string(), LiveRecordBody::Rewrite(rewrite_over("b"))),
-            ("b".to_string(), LiveRecordBody::Rewrite(rewrite_over("a"))),
+            (
+                "a".to_string(),
+                LiveRecordBody::Rewrite(Box::new(rewrite_over("b"))),
+            ),
+            (
+                "b".to_string(),
+                LiveRecordBody::Rewrite(Box::new(rewrite_over("a"))),
+            ),
         ];
         match select_live_record(decoded, "prefix/") {
             Err(MaintainError::Invariant(message)) => {
@@ -9433,8 +9442,8 @@ mod tests {
         let c1 = version_1_record(vec![live_input(1), live_input(2)]);
         let c3 = version_1_record(vec![live_input(2), live_input(3)]);
         let decoded = vec![
-            ("c1".to_string(), LiveRecordBody::Compaction(c1)),
-            ("c3".to_string(), LiveRecordBody::Compaction(c3)),
+            ("c1".to_string(), LiveRecordBody::Compaction(Box::new(c1))),
+            ("c3".to_string(), LiveRecordBody::Compaction(Box::new(c3))),
         ];
         match select_live_record(decoded, "prefix/") {
             Err(MaintainError::MultipleLiveRecords { live_keys, .. }) => {
@@ -9464,11 +9473,14 @@ mod tests {
         let decoded = vec![
             (
                 "c1".to_string(),
-                LiveRecordBody::Compaction(version_1_record(vec![live_input(1), live_input(2)])),
+                LiveRecordBody::Compaction(Box::new(version_1_record(vec![
+                    live_input(1),
+                    live_input(2),
+                ]))),
             ),
             (
                 "rw".to_string(),
-                LiveRecordBody::Rewrite(raw_rewrite_over(&[1, 2])),
+                LiveRecordBody::Rewrite(Box::new(raw_rewrite_over(&[1, 2]))),
             ),
         ];
         match select_live_record(decoded, "prefix/") {
@@ -9485,15 +9497,18 @@ mod tests {
         let decoded = vec![
             (
                 "c1".to_string(),
-                LiveRecordBody::Compaction(version_1_record(vec![live_input(1), live_input(2)])),
+                LiveRecordBody::Compaction(Box::new(version_1_record(vec![
+                    live_input(1),
+                    live_input(2),
+                ]))),
             ),
             (
                 "c3".to_string(),
-                LiveRecordBody::Compaction(version_1_record(vec![live_input(3)])),
+                LiveRecordBody::Compaction(Box::new(version_1_record(vec![live_input(3)]))),
             ),
             (
                 "rw".to_string(),
-                LiveRecordBody::Rewrite(raw_rewrite_over(&[1])),
+                LiveRecordBody::Rewrite(Box::new(raw_rewrite_over(&[1]))),
             ),
         ];
         match select_live_record(decoded, "prefix/") {

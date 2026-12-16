@@ -750,7 +750,7 @@ fn check_bucket_record(
             let raw = commitproto::CompactionRecord::decode(bytes)
                 .map_err(|e| unreadable(key, family, e))?;
             let window =
-                record::COMPACTION_FORMAT_VERSION..=record::COMPACTION_SUPERSEDING_FORMAT_VERSION;
+                record::COMPACTION_FORMAT_VERSION..=record::COMPACTION_COUNT_INDEX_FORMAT_VERSION;
             if !window.contains(&raw.format_version) {
                 tally.outside(tenant, Some(signal), family, raw.format_version, key);
                 return Ok(());
@@ -763,7 +763,8 @@ fn check_bucket_record(
             let family = FAMILY_REWRITE_RECORD;
             let raw = commitproto::RewriteRecord::decode(bytes)
                 .map_err(|e| unreadable(key, family, e))?;
-            if raw.format_version != erasure::FORMAT_VERSION {
+            let window = erasure::FORMAT_VERSION..=erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION;
+            if !window.contains(&raw.format_version) {
                 tally.outside(tenant, Some(signal), family, raw.format_version, key);
                 return Ok(());
             }
