@@ -276,7 +276,8 @@ sections (kind 1, count index):
                  form, payload offset, payload len, payload crc32c
   SPARSE         first term and offset of each DICT block (one crc)
   PAYLOAD        per-term count payloads, each under the crc in its DICT entry
-  META           rule (divisor, cap), builder budget, builder id (one crc)
+  META           grammar version, rule (divisor, cap), builder budget,
+                 builder id (one crc)
 trailer (16 B):  prefix_offset u64 | trailer_crc32c u32 | "RDXT"
 ```
 
@@ -879,8 +880,9 @@ Counts only cannot answer a combination or a phrase, so ADR-5060 decision
    one part. Two different references for one group are `overlapping`,
    whether two parts carry them or one part header carries both.
 3. For each referenced index, read the tail, which holds the trailer, the
-   prefix, the header, the directory, OBJECTS, SPARSE and META (decision
-   3), then the DICT block for the query token, then the payloads the
+   prefix, the header, the directory, OBJECTS, SPARSE and META for an
+   output of up to about 1,700 objects (decision 3; above that, one more
+   read from `prefix_offset`), then the DICT block for the query token, then the payloads the
    window needs, checking each range's crc. META carries the count-index
    grammar version, so decision 4 (b) is checked from it before any DICT
    block or payload is read.
@@ -965,7 +967,9 @@ read. Against it, this layout predicts:
   and the crcs, a few hundred bytes. META adds no read, and its bytes were
   already in the measured figure. On A2, about 322 objects per output
   (derived: 2,580 / 8), that is about 12 KB per output and 0.1 MB for 8
-  outputs, on top of the measured 108,784 bytes (derived).
+  outputs, on top of the measured 108,784 bytes (derived). The two figures
+  come from different cells: the 108,784 bytes were measured on cell A, and
+  the object count is cell A2's. No cold read was run on A2.
 - **Payload reads.** Row totals remove the payload read for an output that
   lies wholly inside the window (predicted).
 
