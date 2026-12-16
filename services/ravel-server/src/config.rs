@@ -11587,13 +11587,13 @@ impl Cli {
 
     /// `--s3-max-whole-read-bytes`, or the startup error for a value outside
     /// its bounds. The lower bound is
-    /// [`ravel_object_store::s3::MIN_REQUEST_BODY_BYTES`]. The upper bound is
+    /// [`ravel_object_store::s3::MIN_WHOLE_READ_BYTES`]. The upper bound is
     /// [`ravel_object_store::s3::S3HttpConfig::max_whole_read_bytes_limit`] of
     /// [`Self::s3_http_config`], so it follows that config's request timeout,
     /// which no flag sets: it is the 20-second default's 67200000 bytes.
     pub fn resolve_s3_max_whole_read_bytes(&self) -> anyhow::Result<usize> {
         let bytes = self.object_store.s3_max_whole_read_bytes;
-        let min = ravel_object_store::s3::MIN_REQUEST_BODY_BYTES;
+        let min = ravel_object_store::s3::MIN_WHOLE_READ_BYTES;
         let http = self.s3_http_config();
         let max = http.max_whole_read_bytes_limit();
         if bytes < min {
