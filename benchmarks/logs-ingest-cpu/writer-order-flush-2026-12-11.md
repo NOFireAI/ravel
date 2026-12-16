@@ -1,5 +1,7 @@
 # Log flush rows in the writer's order, 2026-12-11
 
+Note, 2026-12-16: every band this report names is the band of 2026-12-11. The bands were moved on 2026-12-16; see [band-2026-12-16.md](band-2026-12-16.md).
+
 Issue #3853. `logs_ingest_cpu` (see README.md in this directory) on the
 cluster shape, main against the change that builds a row flush's columnar
 batch over its records in the order the RLOG writer sorts an object without
