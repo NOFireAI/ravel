@@ -19,7 +19,8 @@
 # prints that it was.
 #
 # SB_KIT_RUNS_DIR (default runs/ beside this script) relocates the local
-# records, and SB_KIT_CHECK_HITS the check-hits script; kit.test.sh uses both.
+# records, SB_KIT_CHECK_HITS the check-hits script and SB_KIT_PREREG the
+# prereg.toml judge reads; kit.test.sh uses all three.
 #
 # Exit codes:
 #   0   judged: every figure present once and inside its band (and the hits
@@ -46,6 +47,7 @@ EOF
 KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
 RUNS_DIR="${SB_KIT_RUNS_DIR:-$KIT_DIR/runs}"
 CHECK_HITS="${SB_KIT_CHECK_HITS:-$KIT_DIR/../check-hits}"
+PREREG="${SB_KIT_PREREG:-$KIT_DIR/prereg.toml}"
 
 case "${1:-}" in
   --help|-h) usage; exit 0 ;;
@@ -80,7 +82,7 @@ fi
 [ -f "$DIR/out/DONE" ] || { echo "fetch: run $RUN_ID has not finished (no DONE in $OUT_URI)" >&2; exit 4; }
 
 code=0
-python3 -B "$KIT_DIR/judge" --prereg "$KIT_DIR/prereg.toml" --run-toml "$DIR/run.toml" --out "$DIR/out" || code=$?
+python3 -B "$KIT_DIR/judge" --prereg "$PREREG" --run-toml "$DIR/run.toml" --out "$DIR/out" || code=$?
 [ "$code" -eq 0 ] || code=1
 
 REFERENCE="$(python3 -B "$KIT_DIR/lib/sbkit.py" get "$DIR/run.toml" hits_reference 2>/dev/null || true)"
@@ -100,7 +102,7 @@ else
   fi
   # The timeouts check-hits may leave uncompared: the dataset's timeouts band
   # in prereg.toml, or the room its answered band leaves, or none.
-  MAX_TIMEOUTS="$(python3 -B - "$KIT_DIR/lib" "$KIT_DIR/prereg.toml" "$DIR/run.toml" <<'PY'
+  MAX_TIMEOUTS="$(python3 -B - "$KIT_DIR/lib" "$PREREG" "$DIR/run.toml" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import sbkit

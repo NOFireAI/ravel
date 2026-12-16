@@ -11,7 +11,9 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ADAPTER="$HERE/ravel"
+# SB_TEST_ADAPTER_DIR points the cases at another copy of the adapter, to show
+# a case failing against a broken one.
+ADAPTER="${SB_TEST_ADAPTER_DIR:-$HERE/ravel}"
 QUERIES="$ADAPTER/queries.sql"
 TMP="$(mktemp -d)"
 STUB_PID=""
@@ -255,8 +257,54 @@ run_query "$q01"
 check "query count: a phase whose s3GetHttpRequests is null writes no such key" \
   eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
 
+# ADR-5173 decision 6: the threshold route's counters and byte figures. Every
+# value below differs from every other, so a key holding its neighbour's
+# figure fails. Catches: the statement's summed s3GetWireBytes (700) or the
+# plan entry's (70) written as the scan entry's (530); the plan entry's
+# tail-section bytes (20) written as its whole-object bytes (43).
+TOPK_STATS='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetHttpRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetHttpRequests":9,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"wholeObjectWireBytes":43},{"phase":"scan","s3GetRequests":3,"s3GetHttpRequests":7,"s3GetWireBytes":530,"s3ListRequests":0,"thresholdUnitWireBytes":310,"thresholdUnitGetRequests":11,"unplannedWireBytes":170,"unplannedGetRequests":5}],"pruning":{"blocksSkippedByThreshold":13,"segmentsSkippedByThreshold":2,"blocksSkippedBeforeFetch":59,"thresholdUnitsFetched":61,"thresholdUnitsDecoded":47,"unplannedSegmentsOpened":89}}'
+TOPK_KEYS='[.segmentsSkippedByThreshold, .blocksSkippedByThreshold, .blocksSkippedBeforeFetch, .thresholdUnitsFetched, .thresholdUnitsDecoded, .unplannedSegmentsOpened, .scanS3GetWireBytes, .thresholdUnitWireBytes, .thresholdUnitGetRequests, .unplannedWireBytes, .unplannedGetRequests, .planWholeObjectWireBytes]'
+TOPK_HAS='[has("segmentsSkippedByThreshold"), has("blocksSkippedByThreshold"), has("blocksSkippedBeforeFetch"), has("thresholdUnitsFetched"), has("thresholdUnitsDecoded"), has("unplannedSegmentsOpened"), has("scanS3GetWireBytes"), has("thresholdUnitWireBytes"), has("thresholdUnitGetRequests"), has("unplannedWireBytes"), has("unplannedGetRequests"), has("planWholeObjectWireBytes")]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c"],[2,"b"]]},'"$TOPK_STATS"'}'
+run_query "$(stmt Q70)"
+check "query recent: stats line carries the threshold counters, the scan entry's bytes and split, and the plan's whole-object bytes" \
+  eq "$(last_stats | jq -c "$TOPK_KEYS")" '[2,13,59,61,47,89,530,310,11,170,5,43]'
+check "query recent: the statement's summed wire bytes stay beside the scan entry's" \
+  eq "$(last_stats | jq -c '[.s3GetWireBytes, .scanS3GetWireBytes]')" '[700,530]'
+
+# Catches: 0 written for a figure the response does not carry, which reads as
+# a statement that skipped no unit, fetched none and opened no object. The
+# response has a scan entry and a plan entry and nothing else of the twelve.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: a response with no threshold figure writes the scan entry's bytes and none of the other keys, not 0" \
+  eq "$(last_stats | jq -c "[$TOPK_HAS, .scanS3GetWireBytes]")" '[[false,false,false,false,false,false,true,false,false,false,false,false],9]'
+# Catches: a key written for a figure that is present and not a number, and a
+# scan-entry figure read from the phases when the response has no scan entry.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5,"wholeObjectWireBytes":null}],"pruning":{"thresholdUnitsFetched":null,"thresholdUnitsDecoded":7,"blocksSkippedBeforeFetch":"3"}}}'
+run_query "$q01"
+check "query count: a null or string figure and a missing scan entry write no key; the one numeric counter is written" \
+  eq "$(last_stats | jq -c "[$TOPK_HAS, .thresholdUnitsDecoded]")" '[[false,false,false,false,true,false,false,false,false,false,false,false],7]'
+
+# The rows of every answered call, for kit/compare-rows. Catches: the count
+# recorded and the rows dropped, a line keyed by another call than the stats
+# line's, and cells rewritten the way stdout escapes them (a tab, a null).
+rows_before="$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')"
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c\tx"],[2,null],[1,"a"]]},'"$PHASES"'}'
+run_query "$(stmt Q68)"
+check "query recent: appends one rows line" \
+  eq "$(($(wc -l <"$STATE/rows.jsonl") - rows_before))" 1
+check "query recent: the rows line carries the tag, the columns and the cells as the response had them" \
+  eq "$(tail -n 1 "$STATE/rows.jsonl" | jq -c '[.tag, .columns, .rows]')" '["Q68",["ts","body"],[[3,"c\tx"],[2,null],[1,"a"]]]'
+check "query recent: the rows line and the stats line carry the same call counter" \
+  eq "$(tail -n 1 "$STATE/rows.jsonl" | jq -c .call)" "$(last_stats | jq -c .call)"
+check "query: one rows line per answered call so far" \
+  eq "$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')" "$(jq -c 'select(.ok)' "$STATE/stats.jsonl" | wc -l | tr -d ' ')"
+
+rows_before="$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')"
 respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
 run_query "$q01"
+check "query 4xx: appends no rows line" eq "$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')" "$rows_before"
 check "query 4xx: exits non-zero" test "$RC" -ne 0
 check "query 4xx: stderr carries the server's message" grep -q 'unknown column nosuch' "$TMP/err"
 check "query 4xx: prints no SEARCHBENCH_ROWS" eq "$(rows_tag)" ""
