@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
 /// Byte cap on a single token (docs/log-segment-format.md constant).
-const TOKEN_MAX_BYTES: usize = 64;
+pub const TOKEN_MAX_BYTES: usize = 64;
 
 /// Identifies the tokenizer a derived index was built under (ADR-5255
 /// decision 2). An index stamped with a different identifier is incompatible.
