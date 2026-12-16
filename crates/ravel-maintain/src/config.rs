@@ -1251,8 +1251,10 @@ pub fn host_memory_budget_bytes(host_memory_total_bytes: u64) -> u64 {
 /// `8 / 8 / 4 = 256 MiB` at `--maintain-unit-concurrency` 4. A process that runs
 /// several merges at once passes the cursor memory its merges hold TOGETHER:
 /// `ravel-cli maintain compact-tenant` splits the default budget across
-/// `--bucket-concurrency` buckets (`per_bucket_config`) and passes the sum, the
-/// whole budget. `ravel-server` passes the per-merge budget once, which
+/// `--bucket-concurrency` buckets and passes the sum, the whole budget; with
+/// `--merge-cursor-budget-bytes` it passes `--bucket-concurrency` times the flag
+/// (`merge_cursor_budget_total_bytes_for`, via `per_bucket_config_for`).
+/// `ravel-server` passes the per-merge budget once, which
 /// undercounts its `--maintain-unit-concurrency` concurrent merges.
 pub fn merge_memory_budget_bytes(process_budget_bytes: u64, merge_cursor_budget_bytes: u64) -> u64 {
     process_budget_bytes.saturating_sub(merge_cursor_budget_bytes)
