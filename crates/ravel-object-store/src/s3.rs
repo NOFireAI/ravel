@@ -267,7 +267,7 @@ const REQUEST_OVERHEAD_ALLOWANCE: Duration = Duration::from_secs(6);
 /// 1 MiB. [`S3HttpConfig::effective_max_whole_read_bytes`] raises a smaller
 /// setting to it, and `ravel-server` refuses one at startup. A cap of zero
 /// would never advance [`S3Store::get_whole_object`]'s range loop.
-pub const MIN_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+pub const MIN_WHOLE_READ_BYTES: usize = 1024 * 1024;
 
 /// The [`S3HttpConfig::max_whole_read_bytes`] default: 8 MiB.
 pub const DEFAULT_MAX_WHOLE_READ_BYTES: usize = 8 * 1024 * 1024;
@@ -294,7 +294,7 @@ const _: () = assert!(
         + REQUEST_OVERHEAD_ALLOWANCE.as_secs()
         <= DEFAULT_REQUEST_TIMEOUT.as_secs()
 );
-const _: () = assert!(DEFAULT_MAX_WHOLE_READ_BYTES >= MIN_REQUEST_BODY_BYTES);
+const _: () = assert!(DEFAULT_MAX_WHOLE_READ_BYTES >= MIN_WHOLE_READ_BYTES);
 
 /// How [`S3Store`] sources AWS credentials (ADR-0106).
 ///
@@ -811,12 +811,12 @@ impl S3HttpConfig {
     /// The cap [`S3Store`] splits a whole-object read at:
     /// [`S3HttpConfig::max_whole_read_bytes`] lowered to
     /// [`S3HttpConfig::max_whole_read_bytes_limit`] and then raised to
-    /// [`MIN_REQUEST_BODY_BYTES`], so the floor wins where the two bounds
+    /// [`MIN_WHOLE_READ_BYTES`], so the floor wins where the two bounds
     /// cross (a `request_timeout` under about 6.2 s).
     pub fn effective_max_whole_read_bytes(&self) -> usize {
         self.max_whole_read_bytes
             .min(self.max_whole_read_bytes_limit())
-            .max(MIN_REQUEST_BODY_BYTES)
+            .max(MIN_WHOLE_READ_BYTES)
     }
 }
 
