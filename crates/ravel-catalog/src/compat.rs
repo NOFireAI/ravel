@@ -100,9 +100,61 @@ pub const FAMILY_COMMIT_RECORD: &str = "commit-record";
 pub const FAMILY_COMPACTION_RECORD: &str = "compaction-record";
 pub const FAMILY_REWRITE_RECORD: &str = "rewrite-record";
 pub const FAMILY_RETENTION_TOMBSTONE: &str = "retention-tombstone";
+/// The derived-index container (ADR-5255 decision 6).
+pub const FAMILY_DIDX: &str = "didx";
+
+/// The `didx` container versions this build writes (ADR-5255 decision 6).
+/// Version 0 is not among them: it is the family's baseline, "write no
+/// index", and is never stored in a `sys/compat` entry.
+pub const DIDX_CONTAINER_VERSIONS: [u16; 1] = [1];
+
+/// The families whose baseline is version 0, "write nothing" (ADR-4233,
+/// ADR-5255 amendment). `compat init` writes no entry for one, a missing
+/// entry reads as active at 0, and `compat activate` inserts the entry at
+/// version 1.
+pub const BASELINE_ZERO_FAMILIES: [&str; 1] = [FAMILY_DIDX];
+
+/// Whether `family` is a family this build knows whose baseline is 0.
+pub fn is_baseline_zero_family(family: &str) -> bool {
+    BASELINE_ZERO_FAMILIES.contains(&family)
+}
+
+/// The activations that must already hold before `family` may be activated
+/// at `version`: each `(family, minimum active version)`, in the order an
+/// operator runs them. `didx` at any version needs `compaction-record` at 3
+/// and `rewrite-record` at 2 (ADR-5255 decision 6), because only those record
+/// versions can name an index.
+pub fn activation_prerequisites(family: &str, version: u32) -> &'static [(&'static str, u32)] {
+    const DIDX: [(&str, u32); 2] = [(FAMILY_COMPACTION_RECORD, 3), (FAMILY_REWRITE_RECORD, 2)];
+    if family == FAMILY_DIDX && version >= 1 {
+        &DIDX
+    } else {
+        &[]
+    }
+}
+
+/// The first prerequisite of activating `family` at `version` that `record`
+/// does not meet, as `(family, minimum, active)`; `active` is 0 for a family
+/// with no entry. `None` when every prerequisite holds.
+pub fn missing_activation_prerequisite(
+    record: &sysproto::CompatRecord,
+    family: &str,
+    version: u32,
+) -> Option<(&'static str, u32, u32)> {
+    activation_prerequisites(family, version)
+        .iter()
+        .find_map(|(needed, minimum)| {
+            let active = record
+                .families
+                .iter()
+                .find(|f| f.family == *needed)
+                .map_or(0, |f| f.active_write_version);
+            (active < *minimum).then_some((*needed, *minimum, active))
+        })
+}
 
 /// Every family name this build knows, in a fixed order.
-pub const KNOWN_FAMILIES: [&str; 12] = [
+pub const KNOWN_FAMILIES: [&str; 13] = [
     FAMILY_RSEG,
     FAMILY_RLOG,
     FAMILY_RSPAN,
@@ -115,6 +167,7 @@ pub const KNOWN_FAMILIES: [&str; 12] = [
     FAMILY_COMPACTION_RECORD,
     FAMILY_REWRITE_RECORD,
     FAMILY_RETENTION_TOMBSTONE,
+    FAMILY_DIDX,
 ];
 
 /// Whether `family` is a well-formed family name: non-empty, lowercase ASCII
@@ -255,6 +308,25 @@ pub enum CompatError {
     },
     #[error("family {family} has no entry in {COMPAT_KEY}")]
     FamilyNotInRecord { family: String },
+    /// Version 0 is a baseline-0 family's "write nothing"; no activation
+    /// targets it.
+    #[error("family {family}: version 0 is not an activation target")]
+    ZeroVersion { family: String },
+    /// A cross-family precondition of this activation does not hold:
+    /// `requires` must be active at `minimum` or more first.
+    #[error(
+        "family {family} version {version} needs {requires} active at {minimum} or more; it is at {active}, so run compat activate {requires} {next} first"
+    )]
+    PrerequisiteNotActive {
+        family: String,
+        version: u32,
+        requires: String,
+        minimum: u32,
+        active: u32,
+        /// The next activation step of `requires`: activation moves one
+        /// version at a time.
+        next: u32,
+    },
     #[error("{family:?} is not a family name (lowercase letters, digits and '-')")]
     FamilyInvalid { family: String },
     #[error("{key}: compat_epoch is exhausted")]
@@ -580,11 +652,34 @@ where
     }
 }
 
+/// The [`CompatError::PrerequisiteNotActive`] for activating `family` at
+/// `version` over `record`, if a prerequisite is missing.
+pub fn check_activation_prerequisites(
+    record: &sysproto::CompatRecord,
+    family: &str,
+    version: u32,
+) -> Result<(), CompatError> {
+    match missing_activation_prerequisite(record, family, version) {
+        None => Ok(()),
+        Some((requires, minimum, active)) => Err(CompatError::PrerequisiteNotActive {
+            family: family.to_string(),
+            version,
+            requires: requires.to_string(),
+            minimum,
+            active,
+            next: active.saturating_add(1),
+        }),
+    }
+}
+
 /// Activate `version` for `family`: raise its `active_write_version` by
 /// exactly one and the store-wide `compat_epoch` by one, recording the new
-/// epoch and `activated_by` in the family entry. Refuses an absent record, a
-/// family without an entry, an equal or lower version, and a jump of more
-/// than one. The certificate and fence fields are kept: the fence of this
+/// epoch and `activated_by` in the family entry. A baseline-0 family
+/// ([`is_baseline_zero_family`]) with no entry reads as active at 0, and its
+/// activation at 1 inserts the entry. Refuses an absent record, version 0, a
+/// family without an entry that is not baseline 0, an unmet
+/// [`activation_prerequisites`], an equal or lower version, and a jump of
+/// more than one. The certificate and fence fields are kept: the fence of this
 /// activation is complete once `fence_complete_unix_ns` is at or after
 /// `activated_unix_ns`, so the entry is stamped `now_ns` or one past the
 /// `fence_complete_unix_ns` of the record the CAS replaces, whichever is
@@ -602,6 +697,11 @@ pub async fn activate_family(
             family: family.to_string(),
         });
     }
+    if version == 0 {
+        return Err(CompatError::ZeroVersion {
+            family: family.to_string(),
+        });
+    }
     update_compat(store, keys, |record| {
         let epoch =
             record
@@ -610,10 +710,32 @@ pub async fn activate_family(
                 .ok_or_else(|| CompatError::EpochExhausted {
                     key: COMPAT_KEY.to_string(),
                 })?;
+        check_activation_prerequisites(record, family, version)?;
+        let index = match record.families.iter().position(|f| f.family == family) {
+            Some(index) => index,
+            None if is_baseline_zero_family(family) && version == 1 => {
+                record.families.push(sysproto::CompatFamily {
+                    family: family.to_string(),
+                    ..Default::default()
+                });
+                record.families.len() - 1
+            }
+            None if is_baseline_zero_family(family) => {
+                return Err(CompatError::VersionJump {
+                    family: family.to_string(),
+                    active: 0,
+                    requested: version,
+                });
+            }
+            None => {
+                return Err(CompatError::FamilyNotInRecord {
+                    family: family.to_string(),
+                });
+            }
+        };
         let entry = record
             .families
-            .iter_mut()
-            .find(|f| f.family == family)
+            .get_mut(index)
             .ok_or_else(|| CompatError::FamilyNotInRecord {
                 family: family.to_string(),
             })?;
@@ -2318,6 +2440,177 @@ mod tests {
             matches!(err, CompatError::VersionBelowFloor { got: 0, .. }),
             "got: {err}"
         );
+    }
+
+    /// [`baseline_record`] with the record families at the versions `didx`
+    /// activation needs (ADR-5255 decision 6), and no `didx` entry.
+    fn record_ready_for_didx() -> sysproto::CompatRecord {
+        let mut record = baseline_record();
+        record.families.push(family(FAMILY_COMPACTION_RECORD, 3));
+        record.families.push(family(FAMILY_REWRITE_RECORD, 2));
+        record
+    }
+
+    #[tokio::test]
+    async fn write_policy_didx_answers_zero_when_absent() {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let view = view(store.clone(), ManualClock::at(T0));
+        let writable = [0, DIDX_CONTAINER_VERSIONS[0]];
+        // No record at all: the baseline, 0.
+        assert_eq!(
+            view.write_policy(T0, FAMILY_DIDX, &writable, 0, None),
+            Ok(0)
+        );
+
+        create_compat(store.as_ref(), &keys(), record_ready_for_didx())
+            .await
+            .expect("create");
+        view.refresh().await.expect("refresh");
+        // A record without a didx entry: still 0, "write no index".
+        assert_eq!(
+            view.write_policy(T0, FAMILY_DIDX, &writable, 0, None),
+            Ok(0)
+        );
+        // A caller without 0 in its writable set is refused, which a
+        // publisher also reads as no index.
+        assert!(matches!(
+            view.write_policy(T0, FAMILY_DIDX, &DIDX_CONTAINER_VERSIONS, 0, None),
+            Err(CompatRefusal::ActiveVersionNotWritable { active: 0, .. })
+        ));
+
+        activate_family(store.as_ref(), &keys(), FAMILY_DIDX, 1, "op", T0)
+            .await
+            .expect("activate didx 1");
+        view.refresh().await.expect("refresh");
+        assert_eq!(
+            view.write_policy(T0, FAMILY_DIDX, &writable, 0, None),
+            Ok(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_baseline_zero_family_entry_is_inserted_only_at_1() {
+        let store = MemoryStore::new();
+        create_compat(&store, &keys(), record_ready_for_didx())
+            .await
+            .expect("create");
+        let before = stored_bytes(&store).await;
+        for (family_name, version) in [(FAMILY_DIDX, 0), ("zidx", 0)] {
+            let err = activate_family(&store, &keys(), family_name, version, "op", T0)
+                .await
+                .expect_err("zero");
+            assert!(matches!(err, CompatError::ZeroVersion { .. }), "got: {err}");
+        }
+        let err = activate_family(&store, &keys(), FAMILY_DIDX, 2, "op", T0)
+            .await
+            .expect_err("a jump from the absent entry");
+        assert!(
+            matches!(
+                err,
+                CompatError::VersionJump {
+                    active: 0,
+                    requested: 2,
+                    ..
+                }
+            ),
+            "got: {err}"
+        );
+        // A family this build does not know gets no entry, whatever its name.
+        let err = activate_family(&store, &keys(), "zidx", 1, "op", T0)
+            .await
+            .expect_err("unknown family");
+        assert!(
+            matches!(err, CompatError::FamilyNotInRecord { .. }),
+            "got: {err}"
+        );
+        assert_eq!(stored_bytes(&store).await, before, "refusals write nothing");
+
+        let (record, _) = activate_family(&store, &keys(), FAMILY_DIDX, 1, "op", T0)
+            .await
+            .expect("activate didx 1");
+        let didx = record
+            .families
+            .iter()
+            .find(|f| f.family == FAMILY_DIDX)
+            .expect("inserted");
+        assert_eq!(
+            (didx.active_write_version, didx.activated_epoch),
+            (1, record.compat_epoch)
+        );
+        assert_eq!(record.compat_epoch, 1);
+    }
+
+    /// The previous release's `activate_family` change, copied: it edits the
+    /// named entry in place and refuses a family the record lacks. It knows
+    /// no baseline-0 family and no cross-family prerequisite. Run through
+    /// [`update_compat`], which this release did not change, it is the
+    /// previous release's whole update path.
+    fn previous_release_activate(
+        record: &mut sysproto::CompatRecord,
+        family: &str,
+        version: u32,
+        now_ns: i64,
+    ) -> Result<(), CompatError> {
+        let epoch = record.compat_epoch + 1;
+        let entry = record
+            .families
+            .iter_mut()
+            .find(|f| f.family == family)
+            .ok_or_else(|| CompatError::FamilyNotInRecord {
+                family: family.to_string(),
+            })?;
+        entry.active_write_version = version;
+        entry.activated_epoch = epoch;
+        entry.activated_unix_ns = now_ns;
+        entry.activated_by = "previous release".to_string();
+        record.compat_epoch = epoch;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn previous_release_keeps_didx_compat_entry() {
+        let store = MemoryStore::new();
+        create_compat(&store, &keys(), record_ready_for_didx())
+            .await
+            .expect("create");
+        let (record, _) = activate_family(&store, &keys(), FAMILY_DIDX, 1, "op", T0)
+            .await
+            .expect("activate didx 1");
+        let didx = record
+            .families
+            .iter()
+            .find(|f| f.family == FAMILY_DIDX)
+            .cloned()
+            .expect("didx entry");
+
+        let (after, _) = update_compat(&store, &keys(), |r| {
+            previous_release_activate(r, FAMILY_RSEG, 8, T0 + 1)
+        })
+        .await
+        .expect("the previous release activates rseg");
+        assert_eq!(after.families[0].active_write_version, 8);
+        let (read, _) = read_compat(&store, &keys())
+            .await
+            .expect("read")
+            .expect("present");
+        assert_eq!(read, after);
+        assert_eq!(
+            read.families.iter().find(|f| f.family == FAMILY_DIDX),
+            Some(&didx),
+            "the didx entry survives unchanged"
+        );
+
+        // A rewrite that dropped the entry, as a build rebuilding the list from
+        // its own known families would, is refused rather than written.
+        let before = stored_bytes(&store).await;
+        let err = update_compat(&store, &keys(), |r| {
+            r.families.retain(|f| f.family != FAMILY_DIDX);
+            Ok(())
+        })
+        .await
+        .expect_err("removal");
+        assert!(matches!(err, CompatError::WouldLower { .. }), "got: {err}");
+        assert_eq!(stored_bytes(&store).await, before);
     }
 
     proptest! {

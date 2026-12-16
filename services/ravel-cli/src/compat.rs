@@ -443,6 +443,8 @@ fn classify_activate_error(err: ActivateError) -> anyhow::Result<CompatOutcome> 
         ActivateError::Unkeyed
         | ActivateError::RecordAbsent
         | ActivateError::FamilyNotInRecord { .. }
+        | ActivateError::ZeroTarget { .. }
+        | ActivateError::PrerequisiteNotActive { .. }
         | ActivateError::NotWritable { .. }
         | ActivateError::NotAboveActive { .. }
         | ActivateError::VersionJump { .. } => Ok(CompatOutcome::refused(err.to_string())),

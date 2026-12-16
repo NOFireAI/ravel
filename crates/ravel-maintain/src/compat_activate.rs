@@ -3,8 +3,11 @@
 //!
 //! [`activate`] refuses before any write when the store is unkeyed, when the
 //! operator has not attested that every writer role can read `sys/compat`,
-//! when the version is not one this build writes, and when it is not exactly
-//! one above the active version. The version and the store-wide
+//! when the version is 0 or not one this build writes, when it is not exactly
+//! one above the active version, and when another family must be activated
+//! first (`didx` needs `compaction-record` at 3 and `rewrite-record` at 2,
+//! ADR-5255 decision 6). A baseline-0 family with no entry reads as active at
+//! 0, and its activation at 1 inserts the entry. The version and the store-wide
 //! `compat_epoch` move together in one `sys/compat` CAS
 //! ([`ravel_catalog::compat::activate_family`]); a lost race re-reads and
 //! re-checks, so activations of different families compose and none lowers a
@@ -22,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ravel_catalog::compat::{
     FAMILY_CATALOG_HEAD, FAMILY_CSNAP, FAMILY_CSTAT, FAMILY_KIDX, FAMILY_NPOST,
-    FAMILY_RETENTION_TOMBSTONE, FAMILY_RLOG, KNOWN_FAMILIES, activate_family, read_compat,
-    update_compat,
+    FAMILY_RETENTION_TOMBSTONE, FAMILY_RLOG, KNOWN_FAMILIES, activate_family,
+    check_activation_prerequisites, is_baseline_zero_family, read_compat, update_compat,
 };
 use ravel_catalog::{
     CompatClock, CompatError, CompatFenceOutcome, CompatKeys, ProvisioningError,
@@ -64,8 +67,16 @@ impl WritableVersions {
                 FAMILY_RETENTION_TOMBSTONE => {
                     BTreeSet::from([ravel_commit::record::TOMBSTONE_FORMAT_VERSION])
                 }
+                // Version 0, a baseline-0 family's "write nothing", is never
+                // an activation target.
                 _ => FamilyVersions::for_family(family)
-                    .map(|v| v.writable.into_iter().map(u32::from).collect())
+                    .map(|v| {
+                        v.writable
+                            .into_iter()
+                            .filter(|version| *version != 0)
+                            .map(u32::from)
+                            .collect()
+                    })
                     .unwrap_or_default(),
             };
             families.insert(family.to_string(), versions.into_iter().collect());
@@ -242,6 +253,24 @@ pub enum ActivateError {
     RecordAbsent,
     #[error("family {family} has no entry in sys/compat")]
     FamilyNotInRecord { family: String },
+    /// Version 0 means "write nothing" for a baseline-0 family and is never
+    /// an activation target (ADR-5255 decision 6).
+    #[error("{family} version 0 is not an activation target; it means write nothing")]
+    ZeroTarget { family: String },
+    /// Another family must be activated first (ADR-5255 decision 6: `didx`
+    /// needs `compaction-record` at 3 and `rewrite-record` at 2). `next` is
+    /// the missing step: activation moves one version at a time.
+    #[error(
+        "{family} version {version} needs {requires} active at {minimum} or more; it is at {active}. Run compat activate --family {requires} --version {next} first"
+    )]
+    PrerequisiteNotActive {
+        family: String,
+        version: u32,
+        requires: String,
+        minimum: u32,
+        active: u32,
+        next: u32,
+    },
     #[error("this build does not write {family} version {version}; it writes {writable:?}")]
     NotWritable {
         family: String,
@@ -279,6 +308,31 @@ fn family_entry<'a>(
         })
 }
 
+/// A `sys/compat` refusal as the [`ActivateError`] an operator acts on: the
+/// activation-order and zero-target refusals keep their own variants, so the
+/// CLI reports them as refusals rather than faults.
+fn typed_refusal(err: CompatError) -> ActivateError {
+    match err {
+        CompatError::ZeroVersion { family } => ActivateError::ZeroTarget { family },
+        CompatError::PrerequisiteNotActive {
+            family,
+            version,
+            requires,
+            minimum,
+            active,
+            next,
+        } => ActivateError::PrerequisiteNotActive {
+            family,
+            version,
+            requires,
+            minimum,
+            active,
+            next,
+        },
+        other => ActivateError::Compat(other),
+    }
+}
+
 /// The family's last activation has not recorded a finished fence walk.
 ///
 /// `sys/compat` carries no fenced epoch, and ravel-catalog defines a walk as
@@ -308,14 +362,31 @@ pub async fn activate(
         return Err(ActivateError::WriterRolesCannotReadCompat);
     }
     let family = request.family.as_str();
+    if request.version == 0 {
+        return Err(ActivateError::ZeroTarget {
+            family: family.to_string(),
+        });
+    }
     let mut attempts = 0;
     let mut stamp_ahead_of_clock_ns = None;
     let (outcome, entry) = loop {
         let Some((record, _)) = read_compat(store, keys).await? else {
             return Err(ActivateError::RecordAbsent);
         };
-        let entry = family_entry(&record, family)?;
-        if fence_pending(entry) {
+        // A baseline-0 family this build knows reads as active at 0 until its
+        // first activation inserts the entry.
+        let entry = match record.families.iter().find(|f| f.family == family) {
+            Some(entry) => Some(entry),
+            None if is_baseline_zero_family(family) => None,
+            None => {
+                return Err(ActivateError::FamilyNotInRecord {
+                    family: family.to_string(),
+                });
+            }
+        };
+        if let Some(entry) = entry
+            && fence_pending(entry)
+        {
             break (ActivateOutcome::ResumedPendingWalk, entry.clone());
         }
         let allowed = writable.versions(family);
@@ -326,7 +397,7 @@ pub async fn activate(
                 writable: allowed.to_vec(),
             });
         }
-        let active = entry.active_write_version;
+        let active = entry.map_or(0, |entry| entry.active_write_version);
         if request.version <= active {
             return Err(ActivateError::NotAboveActive {
                 family: family.to_string(),
@@ -341,6 +412,8 @@ pub async fn activate(
                 requested: request.version,
             });
         }
+        check_activation_prerequisites(&record, family, request.version)
+            .map_err(typed_refusal)?;
         attempts += 1;
         let now = clock.now_unix_ns();
         match activate_family(
@@ -380,7 +453,7 @@ pub async fn activate(
             Err(err) if err.is_retryable() => {
                 return Err(ActivateError::Contended { attempts });
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(typed_refusal(err)),
         }
     };
 

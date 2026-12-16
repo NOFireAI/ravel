@@ -33,7 +33,7 @@ use prost::Message;
 use ravel_catalog::compat::{
     FAMILY_CATALOG_HEAD, FAMILY_COMMIT_RECORD, FAMILY_COMPACTION_RECORD, FAMILY_CSNAP,
     FAMILY_CSTAT, FAMILY_KIDX, FAMILY_NPOST, FAMILY_RETENTION_TOMBSTONE, FAMILY_REWRITE_RECORD,
-    FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN, KNOWN_FAMILIES,
+    FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN, KNOWN_FAMILIES, is_baseline_zero_family,
 };
 use ravel_catalog::{
     COMPAT_KEY, CompatClock, CompatError, CompatKeys, HEAD_FORMAT_VERSIONS,
@@ -358,13 +358,16 @@ fn already_initialized(
 }
 
 /// The record `init` writes: every known family at this build's baseline
-/// write version, never activated, epoch 0.
+/// write version, never activated, epoch 0. A baseline-0 family gets no entry
+/// (ADR-4233, ADR-5255 amendment), so a store initialized before the family
+/// existed compares equal.
 fn baseline_record(
     config: &InitConfig,
     adopted: &BTreeMap<(String, u32), u64>,
 ) -> Result<sysproto::CompatRecord, CompatInitError> {
     let families = KNOWN_FAMILIES
         .into_iter()
+        .filter(|family| !is_baseline_zero_family(family))
         .map(|family| {
             Ok(sysproto::CompatFamily {
                 family: family.to_string(),
