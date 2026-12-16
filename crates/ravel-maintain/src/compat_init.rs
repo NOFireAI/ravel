@@ -1112,6 +1112,74 @@ pub(crate) mod tests {
         assert!(stored.families.iter().all(|f| f.activated_epoch == 0));
     }
 
+    /// A store the previous release initialized, before `didx` existed: its
+    /// init wrote these twelve families at their baselines. This build's init
+    /// finds the record it would write and changes nothing.
+    #[tokio::test]
+    async fn compat_init_writes_no_baseline_zero_entry() {
+        const PREVIOUS_RELEASE_FAMILIES: [&str; 12] = [
+            "rseg",
+            "rlog",
+            "rspan",
+            "catalog-head",
+            "csnap",
+            "npost",
+            "cstat",
+            "kidx",
+            "commit-record",
+            "compaction-record",
+            "rewrite-record",
+            "retention-tombstone",
+        ];
+        let mem = Arc::new(MemoryStore::with_page_size(2));
+        seed_metrics(mem.as_ref(), tenant(1)).await;
+        let previous = sysproto::CompatRecord {
+            baseline_release_major: config().baseline_release_major,
+            baseline_release_minor: config().baseline_release_minor,
+            max_publish_lifetime_ns: config().max_publish_lifetime_ns,
+            families: PREVIOUS_RELEASE_FAMILIES
+                .into_iter()
+                .map(|family| sysproto::CompatFamily {
+                    family: family.to_string(),
+                    active_write_version: baseline_version(family).expect("baseline"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        ravel_catalog::compat::create_compat(mem.as_ref(), &test_keys(), previous)
+            .await
+            .expect("the previous release's init");
+        let before = mem.get(COMPAT_KEY, GetRange::Full).await.expect("get");
+
+        let store = no_put_store(mem.clone());
+        let report = init_compat(&store, Some(&test_keys()), &TestClock(T0), &config())
+            .await
+            .expect("this build's init sees no difference");
+
+        assert_eq!(report.outcome, InitOutcome::AlreadyInitialized);
+        assert_eq!(store.fault_count(Op::Put, FaultKind::Permanent), 0);
+        let after = mem.get(COMPAT_KEY, GetRange::Full).await.expect("get");
+        assert_eq!(after.version, before.version);
+        assert_eq!(baseline_version(ravel_catalog::compat::FAMILY_DIDX).ok(), Some(0));
+        assert!(
+            report
+                .record
+                .families
+                .iter()
+                .all(|f| f.family != ravel_catalog::compat::FAMILY_DIDX)
+        );
+        // Every known family's baseline is 0 exactly when ravel-catalog lists
+        // it as a baseline-0 family.
+        for family in KNOWN_FAMILIES {
+            assert_eq!(
+                baseline_version(family).expect("baseline") == 0,
+                is_baseline_zero_family(family),
+                "{family}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn init_is_idempotent() {
         let mem = Arc::new(MemoryStore::with_page_size(2));
