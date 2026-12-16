@@ -959,6 +959,24 @@ if grep -qE '^N/A +shape_failures +not applicable: prereg.toml names no threshol
 else
   fail "smoke shape" "$(grep -E 'shape|Q[0-9]+\.' "$TMP/smoke.out" | head -n 5)"
 fi
+# Catches: a banded shape figure that the run cannot compute reported as N/A,
+# which the band-check loop then skips: a 1B run judged with prereg.toml's
+# shape table (and the band rows that need it) removed must fail on it, not pass.
+python3 - "$PREREG" "$TMP/noshape.toml" <<'PY'
+import re, sys
+src = open(sys.argv[1]).read()
+out = re.sub(r"(?ms)^\[(shape|topk)\.otel_logs_1b(\.[^]]*)?\]\n.*?(?=^\[|\Z)", "", src)
+assert out != src, "no [shape.otel_logs_1b] table to remove"
+open(sys.argv[2], "w").write(out)
+PY
+noshape_dir="$TMP/fix-noshape"; code=0
+python3 "$TMP/mkfix.py" "$noshape_dir"
+python3 "$KIT_SRC/judge" --prereg "$TMP/noshape.toml" --run-toml "$JUDGE_TOML" --out "$noshape_dir" >"$TMP/noshape.out" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qE '^MISSING +shape_failures +banded, and not computed' "$TMP/noshape.out"; then
+  pass "judge fails a banded shape figure that the run cannot compute"
+else
+  fail "banded shape N/A" "exit $code (want 1); $(grep -E 'shape|judge:' "$TMP/noshape.out" | head -n 4)"
+fi
 # Catches: the shipped prereg.toml, which leaves the tenant's largest row group
 # unset, passing a 1B run with the unit-wire budget never evaluated. 8
 # statements, 3 tries, 3 rounds.
