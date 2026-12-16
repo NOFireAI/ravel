@@ -4131,7 +4131,7 @@ pub async fn check_noncurrent_versions<S: NoncurrentVersionSource + ?Sized>(
 /// identity and every part's summary and level/part_index/version.
 pub fn decode_compaction_record(bytes: &[u8]) -> anyhow::Result<()> {
     let record = ravel_commit::record::decode_compaction(bytes)
-        .map_err(|err| anyhow::anyhow!("failed to decode compaction record: {err}"))?;
+        .map_err(|err| anyhow::Error::new(err).context("failed to decode compaction record"))?;
     for line in compaction_record_lines(&record) {
         println!("{line}");
     }
@@ -5972,11 +5972,14 @@ mod tests {
     /// future `format_version` (ADR-0066 decision 2), rather than printing it as
     /// a version-1 record. Routing the bytes back through the raw prost
     /// `Message::decode` (the pre-fix path) makes this test fail: the record
-    /// decodes silently and the call returns `Ok`.
+    /// decodes silently and the call returns `Ok`. The version is one above
+    /// the highest this build reads, so the record carries no field it could
+    /// be refused for instead.
     #[test]
     fn inspect_refuses_a_future_version_compaction_record() {
+        let future = record::COMPACTION_COUNT_INDEX_FORMAT_VERSION + 1;
         let record = ravel_proto::commit::v1::CompactionRecord {
-            format_version: 3,
+            format_version: future,
             tenant_hash: vec![0u8; 16],
             signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
             shard: 0,
@@ -5986,14 +5989,20 @@ mod tests {
         };
         let bytes = record::encode_compaction(&record);
         let err = decode_compaction_record(bytes.as_ref())
-            .expect_err("a version-3 compaction record must be refused, not printed as v1");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("compaction record")
-                && msg.contains("format_version")
-                && msg.contains('3'),
-            "the error names the record kind, the gate, and the version seen: {msg}"
-        );
+            .expect_err("a future-version compaction record must be refused, not printed as v1");
+        match err.downcast_ref::<record::RecordError>() {
+            Some(
+                inner @ record::RecordError::UnsupportedRecordFormatVersion {
+                    kind: record::RecordKind::Compaction,
+                    actual,
+                    ..
+                },
+            ) => {
+                assert_eq!(*actual, future);
+                assert!(inner.is_newer_format_version(), "{inner:?}");
+            }
+            other => panic!("expected the newer-format version refusal, got {other:?} ({err:#})"),
+        }
     }
 
     /// `maintain inspect` names the record a version 2 compaction record
