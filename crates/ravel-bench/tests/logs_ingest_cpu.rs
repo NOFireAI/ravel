@@ -17,9 +17,10 @@ use logs_ingest_cpu::{
     RunReport, ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
 };
 use logs_ingest_cpu::{
-    AccountRow, CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, FixtureStats,
-    GROUPED_EXPECTED_CPU_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source, StageFigure,
-    account_table, accounts, cpu_band_flags_note, inside_band,
+    AccountRow, CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, CPU_BAND_MODEL,
+    FixtureStats, GROUPED_EXPECTED_CPU_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source,
+    StageFigure, account_table, accounts, cpu_band_flags_note, cpu_band_model_note,
+    cpu_model_from_cpuinfo, inside_band,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -654,7 +655,7 @@ fn enforcing_the_cpu_band_off_default_flags_prints_a_note() {
             (false, true, "--declare-typed-columns"),
             (true, true, "--gzip and --declare-typed-columns"),
         ] {
-            let note = cpu_band_flags_note(shape, true, gzip, declared)
+            let note = cpu_band_flags_note(shape, true, gzip, declared, false)
                 .unwrap_or_else(|| panic!("{name} gzip={gzip} declared={declared}: no note"));
             assert_eq!(
                 note,
@@ -665,17 +666,103 @@ fn enforcing_the_cpu_band_off_default_flags_prints_a_note() {
                 ),
             );
             assert_eq!(
-                cpu_band_flags_note(shape, false, gzip, declared),
+                cpu_band_flags_note(shape, false, gzip, declared, false),
                 None,
                 "{name}: note without --enforce-cpu-band"
             );
         }
         assert_eq!(
-            cpu_band_flags_note(shape, true, false, false),
+            cpu_band_flags_note(shape, true, false, false, false),
             None,
             "{name}: note at the default flags"
         );
     }
+}
+
+/// The stage-timing feature is a third basis for the flags note.
+#[test]
+fn enforcing_the_cpu_band_with_stage_timing_prints_a_note() {
+    for shape in [RequestShape::Cluster, RequestShape::Grouped] {
+        let name = shape.name();
+        let (lo, hi) = shape.expected_cpu_us_per_line();
+        assert_eq!(
+            cpu_band_flags_note(shape, true, true, false, true).as_deref(),
+            Some(
+                format!(
+                    "note: the {name} shape's CPU band [{lo}, {hi}] µs/line is stated for \
+                     the default flags; runs with --gzip and the stage-timing feature were \
+                     not measured against it, so --enforce-cpu-band may fail a healthy run"
+                )
+                .as_str()
+            ),
+        );
+        assert_eq!(
+            cpu_band_flags_note(shape, true, false, false, true).as_deref(),
+            Some(
+                format!(
+                    "note: the {name} shape's CPU band [{lo}, {hi}] µs/line is stated for \
+                     the default flags; runs with the stage-timing feature were not \
+                     measured against it, so --enforce-cpu-band may fail a healthy run"
+                )
+                .as_str()
+            ),
+        );
+        assert_eq!(cpu_band_flags_note(shape, false, false, false, true), None);
+    }
+}
+
+/// The model note names both models when they differ, says the host's is
+/// unknown when it could not be read, and is silent on the band's own model
+/// or without `--enforce-cpu-band`.
+#[test]
+fn enforcing_the_cpu_band_on_another_cpu_model_prints_a_note() {
+    assert_eq!(CPU_BAND_MODEL, "AMD EPYC 9R14");
+    for shape in [RequestShape::Cluster, RequestShape::Grouped] {
+        let name = shape.name();
+        let (lo, hi) = shape.expected_cpu_us_per_line();
+        let prefix = format!(
+            "note: the {name} shape's CPU band [{lo}, {hi}] µs/line is stated for the AMD EPYC \
+             9R14; "
+        );
+        let suffix = ", and the same code measured 23% to 24% less CPU per line on it than on an \
+                      AMD EPYC 7R13, so --enforce-cpu-band may fail a healthy run";
+        assert_eq!(
+            cpu_band_model_note(shape, true, Some("AMD EPYC 7R13 Processor")),
+            Some(format!(
+                "{prefix}this host's CPU model is AMD EPYC 7R13 Processor{suffix}"
+            )),
+        );
+        assert_eq!(
+            cpu_band_model_note(shape, true, None),
+            Some(format!("{prefix}this host's CPU model is unknown{suffix}")),
+        );
+        assert_eq!(
+            cpu_band_model_note(shape, true, Some("AMD EPYC 9R14")),
+            None
+        );
+        assert_eq!(
+            cpu_band_model_note(shape, false, Some("AMD EPYC 7R13 Processor")),
+            None
+        );
+        assert_eq!(cpu_band_model_note(shape, false, None), None);
+    }
+}
+
+/// The model is the first `model name` line of `/proc/cpuinfo`, trimmed; no
+/// such line, or an empty one, is unknown.
+#[test]
+fn cpu_model_is_read_from_the_first_model_name_line() {
+    let two = "processor\t: 0\nmodel name\t: AMD EPYC 9R14\nprocessor\t: 1\nmodel name\t: Other\n";
+    assert_eq!(
+        cpu_model_from_cpuinfo(two).as_deref(),
+        Some("AMD EPYC 9R14")
+    );
+    assert_eq!(
+        cpu_model_from_cpuinfo("processor\t: 0\nflags\t: fpu\n"),
+        None
+    );
+    assert_eq!(cpu_model_from_cpuinfo("model name\t: \n"), None);
+    assert_eq!(cpu_model_from_cpuinfo(""), None);
 }
 
 /// The median process CPU per line each shape measured in

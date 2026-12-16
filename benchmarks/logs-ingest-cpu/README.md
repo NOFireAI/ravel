@@ -69,7 +69,7 @@ CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_prof
 | `--target-bytes N` | server default (8 MiB) | `IngestConfig::target_bytes` of the log router; refused (exit 2) unless `--rows-per-object-band` is also given, because the default bands are stated against 8 MiB |
 | `--max-ingest-buffer-bytes N` | unlimited | ceiling of the ingest byte budget shared by the three routers and the gateway state; 0 leaves it unlimited. It also sets each shard's buffer memory backstop, `max(min(N / 8, 64 MiB), target bytes)` (`buffer_memory_backstop_bytes`, `crates/ravel-ingest/src/config.rs`), so a value under 512 MiB lowers the backstop below 64 MiB and buffers seal on memory before the object estimate. Unlimited resolves to the 64 MiB cap, not to no backstop. The resolved value is reported as `backstop_bytes` |
 | `--replay-requests N` | 200 | requests the request-side replay times |
-| `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped. The bands are stated for the default flags; with `--gzip` or `--declare-typed-columns` the bench prints a note saying so, and a healthy run may fail |
+| `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped. The bands are stated for the default flags on an AMD EPYC 9R14; with `--gzip`, `--declare-typed-columns`, the stage-timing feature or another or unreadable CPU model the bench prints a note saying so, and a healthy run may fail |
 
 The bench prints the fixture's measured shape, then a text table per
 repetition and a summary on stderr, and one JSON object on stdout. It exits 1
@@ -284,14 +284,19 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
 Process CPU per line has an expected band per shape, stated for the default
 flags: 15.5 to 20.5 µs for cluster and 6.5 to 9 µs for grouped. Their source
 is [band-2026-12-16.md](band-2026-12-16.md): nine repetitions per shape on
-one x86_64 16 vCPU host at `28cbb01da`, measuring 17.81 to 17.95 for cluster
+one x86_64 16 vCPU host at `28cbb01da` (CPU model AMD EPYC 9R14, inferred:
+the run recorded none, see the report), measuring 17.81 to 17.95 for cluster
 and 7.63 to 7.82 for grouped. Each band is the measured min times 0.88
 rounded down and the measured max times 1.12 rounded up, to a 0.5 µs step,
 so it leaves at least 12% on either side of its measured range; the test
 `cpu_bands_follow_their_measured_ranges` checks the constants against that
-rule. The bands cover the default flags only: `--gzip`,
+rule. The bands cover the default flags on that CPU model only: `--gzip`,
 `--declare-typed-columns` and `stage-timing` runs were not measured against
-them. The summary names the shape and its band and says whether every
+them, and the same code measured 23% to 24% less CPU per line on the 9R14 than on
+an AMD EPYC 7R13, so a healthy tree can fail `--enforce-cpu-band` on
+another model. The bench reads the model from `/proc/cpuinfo` and, under
+`--enforce-cpu-band` on any other model or one it cannot read, prints one
+note naming both; the check still runs. The summary names the shape and its band and says whether every
 repetition fell inside it; `--enforce-cpu-band` makes that a check.
 
 The bands this one replaced were 27 to 40 µs cluster and 11 to 16 µs grouped,
