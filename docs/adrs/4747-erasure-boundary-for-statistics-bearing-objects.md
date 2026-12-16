@@ -281,6 +281,9 @@ the table states, through its copy of the `.kidx` slice bounds; see
 Residuals (and, for the bounds since #4779, the implementation correction
 below).
 
+(ADR-5255's count index is one more carrier; see the ADR-5255 count index
+amendment below.)
+
 ## Decision
 
 Accepted (2026-12-01). Each subsection gives the rule and its basis. A
@@ -462,6 +465,9 @@ This is no regression for a deployment with no route. Today the `.dreq` is
 kept anyway while HEAD names a superseded input (`sweep.rs` near 4421 to
 4430), and the stale objects stay. The rule changes one thing there:
 `.done` stops claiming completion.
+
+(Rule 1 is unchanged for the count index: the entry check covers its
+reference; see the ADR-5255 count index amendment below.)
 
 ### (b) Object Lock posture
 
@@ -749,6 +755,9 @@ implementation correction below). No new sweep is
 needed:
 the existing catalog sweep already lists `snap/` and `idx/` and deletes
 what HEAD does not name (near 4134 to 4200).
+
+(Two rows for the count index join this table; see the ADR-5255 count
+index amendment below.)
 
 ### (f) HEAD exposure stated in the documents now
 
@@ -2396,3 +2405,39 @@ decision, no code and no persistent format. It records three points.
    is what the code does.
 
 Refs: #4747, #4749
+
+## Amendment (2026-12-16, ADR-5255): the count index as a carrier
+
+<!-- amendment-applies: sections="Value inventory|(a) Completion rule|(e) Stale objects after an erasure" pointer="ADR-5255 count index amendment" -->
+
+ADR-5255 (Accepted 2026-12-16) adds a count index of frequent body tokens,
+one per compaction output, under `t/<tenant_hash>/<signal>/cidx/`. It holds
+per-block row counts, so an index built before a rewrite, minus the one the
+rewrite builds, gives per token the number of erased rows that held it.
+
+- **Value inventory.** The count index is a carrier of erased data. Its
+  dictionary holds body tokens in plain bytes. It is written through the
+  same KMS routing as the parts.
+- **(a) Completion rule.** Rule 1 gains no clause. The fold writes a part
+  header's count-index references from the same live records as the
+  part's entries. A HEAD that names no entry of an object a request's
+  rewrites superseded therefore names no reference to the superseded
+  record's index. The existing entry check covers it, and ADR-5255's test
+  `refold_drops_superseded_index_ref` pins that coupling. Rule 2 stands:
+  `.done` does not wait for the old index's deletion. ADR-5255's test
+  `done_needs_refold_not_index_delete` asserts both.
+- **(e) Two rows join the table.**
+
+| Stale object | Deleted by | Bound once decision (a) holds |
+|---|---|---|
+| A count index named by a superseded compaction or rewrite record | the superseded-input sweep, with that record's parts | row 1's bound: `.done` + `protection_horizon` + up to two full sweeps |
+| An unreferenced count index (a crash before its record, or the loser of a builder race) | the unreferenced-part rule, extended to `cidx/`, which needs a record or a tombstone in the bucket | `max(T_write + grace + max_compaction_lifetime, T_first_record) + S_full`, where `S_full` is the full-pass interval (6 h by default); about 31 h after the write at the defaults (derived in ADR-5255 decision 8) |
+
+- **Pending erasure at query time.** A count shortcut is refused for an
+  output when a listed `.dreq` satisfies `bucket_may_overlap` for the
+  output's live event-time bounds. Such outputs take the verify path. This
+  is narrower than the tenant-wide refusal `.cstat` uses, and it is exact
+  for the same reason the rewrite's bucket selection is (ADR-5255 decision
+  9).
+
+Refs: #5255

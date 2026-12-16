@@ -232,6 +232,10 @@ Ordering the follow-up ADR must keep: readers, sweeper protection before and
 after fold, mixed-version tests, retention, holds and erasure rebuild ship
 before any writer is enabled (#855's rule).
 
+(The follow-up is ADR-5255. It carries the folded reference in the `.csnap`
+part header rather than a HEAD part field, and provides no `repack`; see the
+ADR-5255 format amendment below.)
+
 ### 4. The query contract any index must keep (authorized as a contract)
 
 A statement's resolved snapshot is partitioned **once** into covered and
@@ -266,6 +270,9 @@ uncovered objects:
 - AND, overlapping OR, minimum-should-match, phrases and time-window edges use
   exact row sets where present, otherwise verify candidate rows against
   bodies. Phrase order is always verified against bodies.
+
+(Validity is narrowed, and the erasure refusal is stated on event-time
+bounds; see the ADR-5255 format amendment below.)
 
 #### Worked example
 
@@ -568,3 +575,38 @@ hold `error` in its vocabulary. `E` is pending, as in the first row.
 The worked example's last row (no erasure pending, `K` counts `b0` 2 and
 `b5` 1 with zero body reads on `P`) holds only when `K` holds `error`.
 Otherwise `P` is scanned and the answer is the same 4.
+
+## Amendment (ADR-5255, 2026-12-16): the count index's format decisions
+
+<!-- amendment-applies: sections="3. The term pack: direction fixed, format undecided (not authorized)|4. The query contract any index must keep (authorized as a contract)" pointer="ADR-5255 format amendment" -->
+
+ADR-5255 (Accepted 2026-12-16) is the follow-up format ADR that decision 3
+and the ADR-5165 direction amendment call for. It resolves decision 3's
+frozen boundaries and changes three things in decisions 3 and 4.
+
+- **Decision 3, the carrier.** The publishing record names the index
+  (`CompactionRecord` field 12 at version 3, `RewriteRecord` field 12 at
+  version 2). The folded reference goes in the `.csnap` part header, not in
+  a HEAD part field, so no HEAD version is raised. A HEAD field would be
+  read by every resolve and would need HEAD version 3, which ADR-0118
+  claims. The key is under a new `cidx/` prefix, not under `l1/`. The
+  `sys/compat` family is `didx`, for a derived-index container that `.kidx`
+  and `.npost` may later join under their own ADRs.
+- **Decision 3, `repack`.** ADR-5255 provides no rebuild and no index-only
+  repack. An immutable record cannot gain a reference, and the existing
+  force-2 re-encode cannot rebuild an index (ADR-5255 decision 8). An
+  output without a valid index scans until retention or a rewrite run for
+  another reason replaces it. The owner accepted that loss on 2026-12-16,
+  and a rebuild and repack ADR is on the backlog after S3.
+- **Decision 4, validity, narrowed.** An index is valid only when the set
+  of L1 objects the snapshot serves for its (shard, ingest hour) equals the
+  set it lists. A served object it does not list makes it `stale`. That
+  replaces "it is not a reason to reject the pack" for this index.
+- **Decision 4, pending erasure.** The refusal is stated on event-time
+  bounds: an output is refused when a listed `.dreq` satisfies
+  `bucket_may_overlap` for its live event-time bounds, which is the
+  rewrite's own bucket selection. "Every shard-hour its window overlaps"
+  reads that way for this index, because an erasure window is on event
+  time.
+
+Refs: #5255
