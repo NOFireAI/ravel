@@ -152,8 +152,15 @@ run, which writes version 2, is refused unless `compaction-record` is
 active at 2 or 3. The erasure rewrite treats `rewrite-record` as a ceiling:
 it writes version 1 records whatever the active version, because no writer
 sets `count_index` yet, and it is refused when `rewrite-record` is active
-at a version this build cannot write. Neither ceiling's activation owes a
-bucket a fence.
+at a version this build cannot write. A run that takes its record family
+as a ceiling owes a bucket no fence for that family. A
+`--reencode-compaction-parts` run that starts its own compat run takes
+`compaction-record` as a written family instead, so once that family is
+active above 1 the run raises the fence of a bucket fenced below the
+family's `activated_epoch` to that epoch before its first PUT, as any run
+writing above a baseline does. Inside an outer run that took
+`compaction-record` as a ceiling it uses that run, and owes the bucket no
+fence for the family.
 
 `compat activate` takes a narrower set, the versions this build writes
 (`WritableVersions::current`), and refuses any other with `NotWritable`.
@@ -164,10 +171,20 @@ Outside the `format-drill` test feature no class A family has a version
 above its baseline to activate. `compat activate` refuses version 0 for
 any family (`ZeroTarget`). For a baseline-0 family the record has no entry
 for, it inserts the entry at version 1; for any other family without an
-entry it refuses `FamilyNotInRecord`. `compat activate --family didx
---version 1` also refuses `PrerequisiteNotActive`, naming the missing
-step, unless `compaction-record` is active at 3 or more and
-`rewrite-record` at 2 or more (ADR-5255 decision 6). A build from before
+entry it refuses `FamilyNotInRecord`. Two activations need another family
+first, and refuse `PrerequisiteNotActive` otherwise, naming the missing
+step as a full `compat activate --family F --version N` command (ADR-5255
+decision 6): `rewrite-record` at 2 needs `compaction-record` active at 3
+or more, and `didx` at 1 needs `compaction-record` active at 3 or more and
+`rewrite-record` at 2 or more. From a store at the baseline the order is
+therefore `compaction-record` 2, then 3, then `rewrite-record` 2, then
+`didx` 1. `rewrite-record` 2 waits for `compaction-record` 3 because a
+build older than the release that introduced `didx` writes only
+`rewrite-record` 1, so with `rewrite-record` active at 2 it would refuse
+every erasure rewrite (`ActiveVersionNotWritable`). The binary-rollback
+limit therefore starts at `compaction-record` 3, as ADR-5255 decision 6
+states. Both checks run inside the `sys/compat` CAS that writes
+the activation. A build from before
 `didx` keeps the entry when it activates another family: its update edits
 entries in place, and `sys/compat`'s monotone check refuses a removal.
 

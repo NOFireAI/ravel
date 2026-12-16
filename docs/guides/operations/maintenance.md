@@ -3358,8 +3358,11 @@ its content needs: version 1 for a plain compaction, version 2 only for a
 `--reencode-compaction-parts` run. Compaction and `migrate` are refused
 (`active_version_not_writable`) when `compaction-record` is active at a
 version this build cannot write. Activating `compaction-record` at 2 or 3
-does not make a plain compaction write version 2 or 3 records, and it owes
-the bucket no fence. The erasure rewrite treats `rewrite-record` the same
+does not make a plain compaction write version 2 or 3 records, and a plain
+compaction owes the bucket no fence for it. A `--reencode-compaction-parts`
+run started on its own writes `compaction-record` rather than taking it as
+a ceiling, so it raises the bucket's fence as described above. The erasure
+rewrite treats `rewrite-record` the same
 way: it writes version 1 rewrite records, since none carries a count index
 yet, is refused (`active_version_not_writable`) when `rewrite-record` is
 active at a version this build cannot write (it writes 1 and 2), and owes
@@ -4118,9 +4121,10 @@ The procedure, for family F from version N to N+1:
 
    The JSON report carries `family`, `active_write_version`,
    `stamp_ahead_of_clock_ns`, `binary_rollback_limit` (the text of the
-   rollback limit an activation of `compaction-record` at 3 reaches, also
-   printed as a `binary rollback limit:` line, and `null` for every other
-   activation) and `fence_walk` (`tenants`,
+   rollback limit an activation of `compaction-record` at 3 reaches, on the
+   run that activates it and on a rerun that resumes its pending fence
+   walk, also printed as a `binary rollback limit:` line, and `null` for
+   every other run) and `fence_walk` (`tenants`,
    `buckets_raised`, `buckets_already_fenced`, `buckets_unprovisioned`,
    `leases_created`, `leases_replaced`, `leases_already_parked`,
    `complete`, `fence_complete_unix_ns`, `failure`). A non-null
@@ -4314,9 +4318,16 @@ records the decision and changes nothing any writer emits.
 `compat activate --family didx --version 1` refuses with
 `PrerequisiteNotActive` (exit 5) unless `compaction-record` is active at 3
 or more and `rewrite-record` at 2 or more, because only those record
-versions can name an index. The refusal names the next step to run. Each
-activation moves one version, so the order, with the usual attestation
-flags on every command, is:
+versions can name an index. `compat activate --family rewrite-record
+--version 2` refuses the same way unless `compaction-record` is active at 3
+or more: a build older than this release writes only `rewrite-record` 1,
+so with `rewrite-record` active at 2 it would refuse every erasure rewrite,
+and that must not happen before the rollback limit below. Each refusal
+names the next step to run as a full `compat activate --family F --version
+N` command. Each activation moves one version, so the order, with the
+usual attestation flags on every command, is below. Read the binary
+rollback limit after the table before you run the `compaction-record 3`
+step.
 
 | Step | What writers emit afterwards |
 |---|---|
@@ -4336,7 +4347,9 @@ older than this release cannot write the active version and refuses to
 publish compaction records (`ActiveVersionNotWritable`); once a version 3
 record exists it also refuses to read it. Activation cannot be lowered, so
 no step undoes either. The command prints this limit when it activates 3,
-as text and as `binary_rollback_limit` in `--json`. So:
+and again when a rerun resumes that activation's pending fence walk
+(`outcome` `resumed-pending-walk`), as text and as `binary_rollback_limit`
+in `--json`. So:
 
 1. Before that activation, rollback below this release is an ordinary
    binary rollback: nothing this release wrote is outside what the older
