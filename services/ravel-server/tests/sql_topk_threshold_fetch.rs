@@ -13,7 +13,7 @@
 //!
 //! Four RLOG objects of one stream, sixteen 1,024-row blocks in four row
 //! groups each. Row `r` of object `n` has `ts` `4r + n + 1`, so the four
-//! objects interleave row by row: every catalog span covers the whole range
+//! objects interleave row by row: the four catalog spans overlap one another
 //! and the overlap depth is 4, against one partition. Row group `g` of every
 //! object holds the same slab of time, `(16384g, 16384(g + 1)]`, and two row
 //! groups of different `g` share no instant. Every `ts` is unique.
@@ -21,14 +21,15 @@
 //! A row's lead words and severity follow `r % 8` ([`KINDS`]); five kinds of
 //! eight match each statement. The newest slab therefore holds 10,240
 //! matching rows: more than `LIMIT 100`, and more than the 8,192 rows of one
-//! DataFusion batch, which the `FilterExec` the Q69-shaped plan keeps above
-//! its scan collects before the TopK sees any of them. So by the time the
-//! four newest row groups have been read the TopK holds 100 rows of the
-//! newest slab and its bound excludes every other row group. Until then no
-//! bound formed from rows of that slab excludes one of those four, whose
-//! greatest `ts` are within 3 of one another. Each statement fetches the
-//! newest row group of each object and is refused the other twelve before
-//! their fetch.
+//! DataFusion batch, because a `FilterExec` above a scan hands the TopK
+//! nothing until it holds a batch
+//! (`crates/ravel-sql/tests/logs_topk_threshold_skip.rs`, "Batch size"). So
+//! by the time the four newest row groups have been read the TopK holds 100
+//! rows of the newest slab and its bound excludes every other row group.
+//! Until then no bound excludes one of those four: a bound lies at least 99
+//! below the greatest `ts`, and the four end within 3 of it. Each statement
+//! fetches the newest row group of each object and is refused the other
+//! twelve before their fetch.
 //!
 //! Each row also carries filler words, which make an object's tail sections
 //! outgrow its suffix probe. The probe then lies after BLOCKS, and
@@ -85,7 +86,7 @@ const ROWS_PER_OBJECT: usize = BLOCKS_PER_OBJECT * ROWS_PER_BLOCK;
 const LIMIT: usize = 100;
 /// The one partition the server is started with.
 const PARTITIONS: usize = 1;
-/// DataFusion's default `batch_size`, which the server leaves as it is.
+/// DataFusion's default `batch_size`. The server has no flag that sets it.
 const BATCH_ROWS: usize = 8192;
 /// Filler words per row, enough that an object's tail sections outgrow its
 /// suffix probe (the test asserts it).
@@ -495,9 +496,9 @@ impl Server {
     }
 }
 
-/// The server's SQL router over `objects`, built from flags the way `start`
-/// builds it: one SQL partition, every object above the plan's whole-object
-/// bound, and `cache_flags` deciding the cache.
+/// The server's SQL router over `objects`, built from parsed flags as
+/// `cache_admit_tail.rs` builds its server: one SQL partition, every object
+/// above the plan's whole-object bound, and `cache_flags` deciding the cache.
 async fn server(objects: &[Built], cache_flags: &[&str]) -> Server {
     let recording = RecordingStore {
         inner: Arc::new(MemoryStore::new()),
@@ -727,8 +728,8 @@ async fn explained(executor: &SqlExecutor, sql: &str) -> String {
         .plan_text
 }
 
-/// `sql` run to completion through `executor`'s pinned path, the resolve and
-/// plan a Flight SQL query takes, rendered as the executed plan with its
+/// `sql` run to completion through `executor`'s pinned path, as `ravel-cli`'s
+/// `sql-explain --analyze` runs it, rendered as the executed plan with its
 /// operator metrics (the `EXPLAIN ANALYZE` view).
 async fn analyzed(executor: &SqlExecutor, sql: &str) -> String {
     let tenant_hash = tenant().hash();
@@ -799,20 +800,21 @@ fn scan_metric(line: &str, name: &str) -> u64 {
 ///   entry's `thresholdUnitWireBytes` is the bytes of those four;
 /// - on the second run the plan fetches nothing and is served the first
 ///   run's tail-section bytes from the cache, the store sees the same four
-///   unit GETs again, and no key the cache holds shares a byte with BLOCKS.
+///   unit GETs again, and no key the cache's disk tier holds shares a byte
+///   with BLOCKS.
 ///
 /// The fast path's refusal counter, `fast_path_rejected_topk_threshold`, is
 /// a metric of the scan operator. It is read here from the executed plan of
 /// the executor the router serves, because the endpoint refuses `EXPLAIN`
-/// (asserted below) and no key of the response carries it. The Q74-shaped
-/// statement records it; the Q69-shaped one, which a block predicate already
-/// keeps off the fast path, does not; and neither does on the server with no
-/// cache, where the route does not exist.
+/// and the response does not name the counter (both asserted below). The
+/// Q74-shaped statement records it; the Q69-shaped one, which a block
+/// predicate already keeps off the fast path, does not; and neither does on
+/// the server with no cache.
 ///
-/// A route gated on a cache that admits data extents never runs under
-/// `tail`: the scan then reads whole objects and reports no block skipped
-/// before a fetch. A stats key that does not reach the response fails
-/// [`pruning`] or [`phase`], which do not read a missing key as 0.
+/// Fails against a route gated on a cache that admits data extents, under
+/// which a `tail` server skips no block before a fetch, and against a stats
+/// key missing from the response: [`pruning`] and [`phase`] do not read a
+/// missing key as 0.
 #[tokio::test]
 async fn a_ts_topk_over_http_skips_units_before_their_fetch() {
     let built: Vec<Built> = (0..OBJECTS).map(|n| build_object(&tenant(), n)).collect();
@@ -1016,6 +1018,11 @@ async fn a_ts_topk_over_http_skips_units_before_their_fetch() {
         ] {
             assert!(line.contains(&part), "{sql}: no {part} in {line}");
         }
+        assert!(
+            !cold.to_string().contains("fast_path_rejected"),
+            "{sql}: the response names no fast-path rejection: {}",
+            stats(&cold)
+        );
         let (status, refused) = post(&tail.app, &format!("EXPLAIN ANALYZE {sql}")).await;
         assert!(
             status.is_client_error(),
