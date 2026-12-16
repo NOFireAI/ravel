@@ -673,9 +673,11 @@ fn wide_object(object_count: usize, term_count: usize) -> Vec<u8> {
 fn tail_read_holds_sections_up_to_1700_objects() {
     let object = wide_object(1_700, 4_096);
     let l = layout(&object);
+    // The figure docs/catalog-and-mvcc.md "Reading" states: 2,720 bytes
+    // besides 36 per object.
     let held = object.len() - l.sections[OBJECTS].start;
-    println!("tail bytes from OBJECTS to the end at 1,700 objects, 4,096 terms: {held}");
-    assert!(held as u64 <= TAIL_READ_BYTES, "{held}");
+    assert_eq!(held, 63_920);
+    assert_eq!(held - 36 * 1_700, 2_720);
     let (tail, extra) = read_tail(&object, &binding()).unwrap();
     assert!(extra.is_empty());
     assert_eq!(tail.objects.len(), 1_700);
@@ -694,6 +696,12 @@ fn tail_read_holds_sections_up_to_1700_objects() {
     let (tail, extra) = read_tail(&object, &binding()).unwrap();
     assert_eq!(extra.len(), 1);
     assert_eq!(tail.objects.len(), 1_800);
+
+    // The derived bound: 1,744 objects fit, 1,745 do not.
+    for (objects, fits) in [(1_744, true), (1_745, false)] {
+        let (_, extra) = read_tail(&wide_object(objects, 4_096), &binding()).unwrap();
+        assert_eq!(extra.is_empty(), fits, "{objects} objects");
+    }
 }
 
 #[test]
