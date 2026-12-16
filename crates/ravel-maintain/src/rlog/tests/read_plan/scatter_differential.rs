@@ -3083,6 +3083,101 @@ async fn widened_route_is_not_reached_by_the_erasure_rewrite() {
     assert!(scratch_entries(&dir).is_empty());
 }
 
+/// Seeds `fixture` on a fresh store and migrates its L0 set under `config`
+/// with the scratch directory `dir`, toward a version above the writer's
+/// output so every input is eligible; the migration must publish.
+async fn migrate_leg(fixture: &[Seeded], config: &CompactorConfig, dir: std::path::PathBuf) -> Leg {
+    let store = MemoryStore::new();
+    seed_fixture(&store, fixture).await;
+    let ledger = RequestLedger::new();
+    let config = CompactorConfig {
+        scratch_dir: Some(dir.clone()),
+        request_ledger: Some(ledger.clone()),
+        ..config.clone()
+    };
+    let log = Captured::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+    let clock = FixedClock::new(sealed_now_ns());
+    let outcome =
+        crate::rewrite::migrate_bucket_format(&store, &clock, &config, &bucket(), u32::MAX).await;
+    USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    drop(guard);
+    let run = Run {
+        report: ledger.report(),
+        tracker: MergeMemoryTracker::new(),
+        log: String::from_utf8_lossy(&log.0.lock().expect("log lock")).into_owned(),
+    };
+    assert!(
+        matches!(
+            outcome,
+            Ok(crate::rewrite::MigrateOutcome::Rewritten {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
+        "{}: {outcome:?}\n{}",
+        dir.display(),
+        run.log
+    );
+    assert!(
+        scratch_entries(&dir).is_empty(),
+        "{}: scratch left behind",
+        dir.display()
+    );
+    Leg {
+        store,
+        run,
+        pacing: None,
+    }
+}
+
+/// An L0 format migration unit shares the merge, so with the knob on it is
+/// widened, the route builds it, and it publishes the bytes the single-level
+/// merge publishes for it with the knob `None`.
+#[tokio::test]
+async fn widened_route_builds_an_l0_format_migration_unit() {
+    let fixture = f2();
+    let rows = unit_rows(&fixture);
+    let base = f2_config(&fixture).await;
+    let ceiling = ceiling_for(&fixture, &base, MergeReadMode::Resident).await;
+    let off = migrate_leg(
+        &fixture,
+        &widened(&base, ceiling, None),
+        fresh_scratch("widen-migrate-none"),
+    )
+    .await;
+    assert_eq!(route_figures(&off), (0, 0, None, 0));
+    assert!(!widened_flag(&off));
+    let on = migrate_leg(
+        &fixture,
+        &widened(&base, ceiling, Some(0)),
+        fresh_scratch("widen-migrate-on"),
+    )
+    .await;
+    assert_eq!(route_figures(&on), (rows, 0, None, 0), "{}", on.run.log);
+    assert!(widened_flag(&on));
+    same_store("widen-migrate", &off, &on).await;
+    let compacted = leg(
+        &fixture,
+        &widened(&base, ceiling, Some(0)),
+        fresh_scratch("widen-migrate-compacted"),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(route_figures(&compacted), (rows, 0, None, 0));
+    assert_eq!(
+        on.run.report.scratch_write_bytes, compacted.run.report.scratch_write_bytes,
+        "the migration spills what the widened compaction of the same unit spills"
+    );
+}
+
 /// [`scatter_widened`] holds only when its five conditions do: one row per
 /// condition turned off, and both plan modes it admits.
 #[tokio::test]
