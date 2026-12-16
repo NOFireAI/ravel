@@ -169,9 +169,10 @@ message CompactionRecord {
   string superseded_record_key = 11;
   // The count index over this record's parts (ADR-5255 decision 5). Set
   // exactly when format_version is 3: a v3 record without it, or a v1 or v2
-  // record with it, is refused on decode. An older build refuses a v3 record,
-  // so it can never supersede, retire or erase one without deleting the
-  // index.
+  // record with it, is refused on decode, as is a reference with a kind
+  // other than 1, a container_version or size of 0, or a blake3 that is not
+  // 32 bytes. A build from before this field refuses a v3 record in
+  // ravel-commit's decode_compaction.
   CountIndexRef count_index = 12;
 }
 
@@ -362,7 +363,10 @@ message RewriteRecord {
   string superseded_record_key = 11;
   // The count index over this rewrite's output parts (ADR-5255 decision 5).
   // Set exactly when format_version is 2: a v2 record without it, or a v1
-  // record with it, is refused on decode. Outside the input_set_hash
-  // preimage.
+  // record with it, is refused on decode, with the reference checked as on
+  // CompactionRecord. Outside the input_set_hash preimage. A build from
+  // before this field refuses a v2 record in ravel-commit's decode_rewrite,
+  // but not on the paths that decode a rewrite record with a raw prost
+  // decode (docs/catalog-and-mvcc.md, "Format-version gate on read").
   CountIndexRef count_index = 12;
 }

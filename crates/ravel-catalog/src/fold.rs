@@ -8010,8 +8010,8 @@ impl Catalog {
     /// authoritative record through
     /// [`crate::catalog::select_authoritative_compaction_records`] (issue
     /// #1070), the loser's parts skipped and its uncovered inputs folded in as
-    /// raw L0. The same selector skips a record a present version 2 record
-    /// supersedes, and a version 2 record a live rewrite dominates is dropped
+    /// raw L0. The same selector skips a record a present superseding record
+    /// supersedes, and a superseding record a live rewrite dominates is dropped
     /// before it runs
     /// ([`crate::catalog::erasure_dominated_compaction_records`]). A
     /// selective-erasure rewrite record (ADR-0064
@@ -8130,9 +8130,9 @@ impl Catalog {
         // Overlapping input sets in one bucket (issue #1070): pick one
         // authoritative record per overlap component through the SAME helpers
         // snapshot resolution uses, so a folded snapshot and a live resolve
-        // never disagree on which record wins: a version 2 record a live
+        // never disagree on which record wins: a superseding record a live
         // rewrite dominates is dropped first, and the selector excludes every
-        // record a present version 2 record supersedes. An excluded record's
+        // record a present superseding record supersedes. An excluded record's
         // parts are skipped below and only AUTHORITATIVE records' inputs join
         // `excluded`, so a loser input no winner names is folded in as a raw
         // L0. Disjoint records are not in conflict and both contribute.

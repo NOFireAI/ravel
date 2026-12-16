@@ -107,7 +107,7 @@ pub enum RecordError {
     #[error("invalid writer id {0:?}")]
     InvalidWriterId(String),
     #[error(
-        "format_version 1 compaction record sets superseded_record_key {0:?}: only a format_version 2 record may"
+        "format_version 1 compaction record sets superseded_record_key {0:?}: only a format_version 2 or 3 record may"
     )]
     SupersededRecordKeyOnVersionOne(String),
     #[error("format_version 2 compaction record has an empty superseded_record_key")]

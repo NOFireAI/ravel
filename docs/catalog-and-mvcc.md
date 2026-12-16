@@ -653,7 +653,7 @@ and the CAS read/write helpers.
   the blake3 digest over its sorted `inputs` list (canonical encoding, sorted
   by `(writer_id, writer_epoch, writer_seq)`); for a record that sets it
   (version 2, or version 3) it is the superseding-record hash described under
-  "Version 2 compaction record" below. The choice is by content, never by
+  "Superseding compaction record" below. The choice is by content, never by
   `format_version`, and `count_index` is in neither preimage (ADR-5255
   decision 5), so an index-on and an index-off record of the same inputs
   share one key. `hash16` on an L1 segment is the
@@ -699,37 +699,44 @@ and the CAS read/write helpers.
   `RecordError::UnsupportedRecordFormatVersion` naming the record kind and the
   version seen. A rewrite record carries one in {1, 2}, checked by
   `ravel_commit::erasure::decode_rewrite`
-  (`ErasureError::UnsupportedRewriteFormatVersion`). A record a future writer stamps at a version this build does
-  not know is refused, never read as a known version: supersession is the
-  load-bearing consumer, so a misread compaction record would let the sweeper
-  delete a live L0 input or the resolver skip one. The raw `prost` decode,
-  which skips this gate, is confined to test helpers.
-- Version 2 compaction record (ADR-0066, "force 2 for compaction parts, a
-  superseding compaction record" amendment). A `format_version = 2`
-  `CompactionRecord` re-encodes an existing compaction record: it copies that
-  record's `inputs` verbatim and names it in `superseded_record_key`, and it
-  supersedes the record it names. Its `input_set_hash` is
+  (`ErasureError::UnsupportedRewriteFormatVersion`). A record a future writer
+  stamps at a version this build does not know is refused by those decoders,
+  never read as a known version: supersession is the load-bearing consumer,
+  so a misread compaction record would let the sweeper delete a live L0 input
+  or the resolver skip one. For compaction records and tombstones the raw
+  `prost` decode, which skips this gate, is confined to test helpers. Four
+  production paths still decode a rewrite record with the raw `prost` decode
+  and so skip its version check: the late-write census
+  (`ravel_maintain::late_writes`), `compat certify`
+  (`ravel_maintain::compat_certify`), and two reads in `migrate`
+  (`ravel_maintain::migrate`, its re-audit reader and its migrate walk).
+- Superseding compaction record (ADR-0066, "force 2 for compaction parts, a
+  superseding compaction record" amendment): a `CompactionRecord` with a
+  non-empty `superseded_record_key`, at `format_version` 2, or 3 when it also
+  carries `count_index`. It re-encodes an existing compaction record: it
+  copies that record's `inputs` verbatim and names it in
+  `superseded_record_key`, and it supersedes the record it names. Its
+  `input_set_hash` is
   `ravel_commit::erasure::compute_superseding_compaction_input_set_hash` over
   `(inputs, superseded_record_key)`, a domain distinct from the version 1 and
   rewrite hashes, so its key keeps the `l1.<input_set_hash16>.cmt` shape and
   differs from its predecessor's. Decoding refuses a version 2 record whose
-  `superseded_record_key` is empty, is not a compaction record key (a rewrite
-  record key included), is not the canonical rendering of the key it parses
-  to (lowercase hex in the tenant and `hash16` fields, exactly as
-  `keys::compaction_record_key` renders it), names a different tenant,
-  signal, shard or hour bucket, or whose `input_set_hash` is not that hash,
-  and refuses a version 1 record that sets the field. A version 3 record that
-  sets the field is checked exactly as a version 2 record is. The
-  seal-divergence check (`catalog verify`, scrub) recomputes each compaction
-  record's hash from its content
+  `superseded_record_key` is empty, refuses a superseding record whose key is
+  not a compaction record key (a rewrite record key included), is not the
+  canonical rendering of the key it parses to (lowercase hex in the tenant
+  and `hash16` fields, exactly as `keys::compaction_record_key` renders it),
+  names a different tenant, signal, shard or hour bucket, or whose
+  `input_set_hash` is not that hash, and refuses a version 1 record that sets
+  the field. The seal-divergence check (`catalog verify`, scrub) recomputes
+  each compaction record's hash from its content
   (`ravel_commit::record::expected_compaction_input_set_hash`): the plain hash
   over `inputs` when `superseded_record_key` is empty, the superseding hash
   over `(inputs, superseded_record_key)` when it is set, whatever the version.
   Resolution honours its supersession (step 3 of "Snapshot
-  resolution" below), and refuses a bucket where a version 2 record's inputs
+  resolution" below), and refuses a bucket where a superseding record's inputs
   differ from those of the present record it names. The superseded-input
   sweep reclaims the record it names, with that record's parts, once the
-  version 2 record's protection horizon has passed (docs/deletion-and-gc.md,
+  superseding record's protection horizon has passed (docs/deletion-and-gc.md,
   the superseded-input row). No writer produces a version 2 record yet, so
   that reclamation has nothing to act on until the writer ships.
 - Version 3 compaction record and version 2 rewrite record (ADR-5255 decision
@@ -745,14 +752,22 @@ and the CAS read/write helpers.
   compaction record or a version 2 rewrite record without the field
   (`RecordError::MissingCountIndex`, `ErasureError::MissingCountIndex`), and a
   lower version that sets it (`RecordError::CountIndexBelowVersionThree`,
-  `ErasureError::CountIndexOnVersionOne`). The field is outside every
+  `ErasureError::CountIndexOnVersionOne`). A set field must name kind 1 (the
+  count index), a container version above 0, a 32-byte blake3 and a size above
+  0, or decoding refuses the record (`RecordError::InvalidCountIndex`,
+  `ErasureError::InvalidCountIndex`). The field is outside every
   `input_set_hash` preimage for both record types, so it changes neither key.
   The version rises with the field rather than the field being additive
   because an older build that ignored it would supersede, retire or erase the
-  record without deleting its index; an older build refuses the higher
-  version instead. No production writer sets `count_index` yet: records that
-  carry it exist only in test fixtures, and every record this build writes is
-  version 1 or 2 (compaction) and version 1 (rewrite).
+  record without deleting its index. A build from before this field refuses a
+  version 3 compaction record through `decode_compaction`, and a version 2
+  rewrite record through `decode_rewrite`, though not on the four raw-decode
+  paths named above. A build with this change reads both versions but does
+  not yet delete a count-index object when its record is superseded, retired
+  or erased: ADR-5255 decision 8 (issue #5266) adds that, and no writer sets
+  `count_index` before issue #5268. Until then records that carry it exist
+  only in test fixtures, and every record this build writes is version 1 or 2
+  (compaction) and version 1 (rewrite).
 - Selective-erasure request and completion records (ADR-0064 decision 1) live
   under a separate `t/<tenant_hash>/<signal>/del/` prefix, not in `c/`, so the
   bucket-resolution LIST never sees them; the resolver LISTs `del/` once per
@@ -2969,15 +2984,22 @@ records the part's own level-1 entries come from, in entry order
 a record's entries (the record is superseded, or its hour is dropped), its
 reference goes with them. A part carried forward by reference keeps its
 header, references included, and so does a part whose retired hour is hidden
-through the HEAD ref's `retired_hours` rather than a re-encode. The field is
-additive, with no `.csnap` envelope, `SnapshotPartHeader.format_version` or
-HEAD version bump: a part an older fold wrote, or rebuilt without the field,
-decodes with an empty list, which ADR-5255 decision 9's reader (not yet
-built) reports as a missing index and answers by scanning, and ADR-5255 decision 8 keys deletion of an index on the
-records, not on the catalog. An empty list encodes byte for byte what the
-pre-field writer wrote,
-so no existing part changes its content address. No production writer sets
-field 12 yet, so on a store written by this build every part's list is empty.
+through the HEAD ref's `retired_hours` rather than a re-encode. The list is
+strictly sorted by `(ingest_hour, shard, input_set_hash)`, one reference per
+record, each with a 32-byte `input_set_hash` and `blake3`, and each naming a
+record a level-1 entry of the same part comes from; `decode_part` refuses a
+part that breaks any of these with a typed `SnapshotFormatError`, and the
+encoder refuses to write one. The field is additive, with no `.csnap`
+envelope, `SnapshotPartHeader.format_version` or HEAD version bump: a part an
+older fold wrote, or rebuilt without the field, decodes with an empty list,
+which ADR-5255 decision 9's reader (not yet built) is to report as a missing
+index, and ADR-5255 decision 8 keys deletion of an index on the records, not
+on the catalog. An empty list encodes byte for byte what the pre-field
+writer wrote (a checked-in part written by the pre-field encoder,
+`crates/ravel-catalog/tests/fixtures/pre_count_index_part_v1.csnap`, pins
+it), so no existing part changes its content address. No production writer
+sets field 12 yet, so on a store written by this build every part's list is
+empty.
 
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only
 be raised for writers after every folder's seal computation uses the raised
@@ -3714,18 +3736,19 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      reached (a bounded, cycle-checked walk; an over-deep or cyclic chain is
      a typed error, never a hang). Every record a rewrite supersedes as a
      whole is added to `superseded_records`.
-   - A **version 2 compaction record** names, in `superseded_record_key`, the
+   - A **superseding compaction record** (version 2, or version 3 when it also
+     carries `count_index`) names, in `superseded_record_key`, the
      compaction record it re-encodes and supersedes (ADR-0066 force 2
-     amendment). Every compaction record a present version 2 record names is
+     amendment). Every compaction record a present superseding record names is
      excluded before the overlap components below are formed: its parts are
      not included and its inputs do not join `excluded` on its account (the
-     version 2 record names the same inputs). Decoding sees one record and
-     cannot check that equality, so resolution does: a version 2 record
+     superseding record names the same inputs). Decoding sees one record and
+     cannot check that equality, so resolution does: a superseding record
      whose deduplicated input set differs from that of the present record it
      names is a typed error naming both keys, never an exclusion, since
      excluding the predecessor would stop covering an input only it names.
      The check runs before erasure dominance as well as in the overlap
-     selection, so a dominated version 2 record cannot bypass it. Resolve,
+     selection, so a dominated superseding record cannot bypass it. Resolve,
      the token fallback, the index fold, the erasure completion gate and
      `migrate` fail with it; scrub logs it and scrubs every record of that
      hour, and the sweep treats none of the bucket's inputs as superseded.
@@ -3733,10 +3756,10 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      supersedes C2 supersedes C1 leaves only C3), with the same bounded,
      cycle-checked walk the rewrite chase uses: a cycle or a chain longer
      than the bound is a typed error, never a guess about which record is
-     live. A version 2 record naming a key that is not present excludes
-     nothing. The rewrite chase treats a version 2 record as a link, not an
+     live. A superseding record naming a key that is not present excludes
+     nothing. The rewrite chase treats a superseding record as a link, not an
      end: a rewrite that names one also supersedes the record it names.
-   - **Erasure dominance.** A version 2 record whose predecessor a live
+   - **Erasure dominance.** A superseding record whose predecessor a live
      rewrite record supersedes (directly or through its chain, whether or not
      the predecessor is still present), or whose predecessor is itself
      dominated, is excluded as a whole: its parts re-encode the pre-erasure
@@ -3746,7 +3769,7 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      resolution, the token fallback (step 5), the index fold, scrub, the
      erasure completion gate and `migrate`. The erasure rewrite pass picks
      the bucket's live record by the same rules: the one record no rewrite
-     chain, no present version 2 record and no dominance excludes. A cycle
+     chain, no present superseding record and no dominance excludes. A cycle
      or an over-deep chain fails the pass with an invariant error carrying
      the catalog's error as text, not with an error type of its own.
      A version 1 compaction record (empty `superseded_record_key`) that no
@@ -3757,11 +3780,11 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      a compaction that ran over the pre-erasure L0 inputs after the rewrite
      claimed them (a lost or late advisory claim, ADR-1029), so its parts
      may hold an erased subject; the rewrite wins exactly as it does over a
-     dominated version 2 record, and a version 2 record whose predecessor
+     dominated superseding record, and a superseding record whose predecessor
      is a dominated version 1 record is dominated too. A compaction record of
      either version that no rewrite's chain names, that is not dominated, and
      that shares an input with a live rewrite is an overlap conflict and is
-     left to the selection below; a version 2 re-encode carries its
+     left to the selection below; a superseding re-encode carries its
      predecessor's inputs, so it stays a conflict after its version 1
      predecessor is reclaimed. The erasure-request sweep keeps the `.dreq` of
      every request such a rewrite applied while the conflict stands
@@ -3775,21 +3798,21 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      counted again by each later resolution; the superseded-input sweep's
      evaluation of the rule does not count.
    - **Reclaiming superseded records.** The superseded-input sweep reclaims a
-     record a present version 2 record supersedes, with its parts, as one
-     chain group entered from the version 2 record at the head of the chain
+     record a present superseding record supersedes, with its parts, as one
+     chain group entered from the superseding record at the head of the chain
      and followed to its end (C3 over C2 over C1 reclaims C2 and C1), once
      that record's protection horizon has passed, only when no reachable
      HEAD names any part in the group, and never under a legal hold; parts
      go first and records after, the oldest record first. The group holds
-     no raw L0 input: those are the version 2 record's own inputs, decided
-     by the authoritative-input rule below. A dominated version 2 record
+     no raw L0 input: those are the superseding record's own inputs, decided
+     by the authoritative-input rule below. A dominated superseding record
      joins the chain group of the rewrite whose chain reaches the record it
      names and is deleted with its parts under that group's horizon,
      reachability and hold rules, ahead of the chain's own records and
      newest first. When the record it names is already gone, it joins the
      group of the rewrite whose chain ends at that same absent key, even
      when nothing else of that chain is left; a dominated record no group
-     takes is logged and counted, never skipped silently. A version 2
+     takes is logged and counted, never skipped silently. A superseding
      record naming a key that is not present reclaims nothing. A dominated
      version 1 record joins the group of the rewrite that covers it (the
      rewrite's chain group, or the group over a raw-L0 rewrite's own
@@ -3798,16 +3821,16 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      dominance is read through the chain's inputs, and the group's horizon
      runs from the newest record it holds, the dominated ones included.
      The sweep treats an input as superseded only where an authoritative
-     record names it both with and without version 2 supersession applied:
+     record names it both with and without that supersession applied:
      while a predecessor is present, excluding it can hand its overlap
      component to another record, and the two views then disagree. It
      treats none of a bucket's inputs as superseded, and reclaims nothing on
-     account of the bucket's version 2 records, when that bucket's
+     account of the bucket's superseding records, when that bucket's
      supersession does not resolve (a cycle, an over-deep chain, or a
-     version 2 record whose inputs differ from its predecessor's): in such
-     a bucket a rewrite's chain group that reaches a version 2 record
+     superseding record whose inputs differ from its predecessor's): in such
+     a bucket a rewrite's chain group that reaches a superseding record
      reclaims nothing at all, since the group is one unit and what the
-     version 2 record supersedes is not known.
+     superseding record supersedes is not known.
    - Include each compaction record's parts and each rewrite record's output
      parts as segment refs, filtered by per-part event bounds, UNLESS that
      record's key is in `superseded_records`. A superseded record's parts are
@@ -3824,10 +3847,10 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
    either (correct under overlap harmlessness; ADR-0018); overlapping input
    sets resolve to one authoritative record per overlap group, whose parts
    are included and whose inputs are excluded, with every input only a losing
-   record names served as a raw L0. The groups are formed after the version
-   2 and dominance exclusions above, so a predecessor and the version 2
-   record that re-encodes it are one record, not a conflict. Either way,
-   alarm loudly.
+   record names served as a raw L0. The groups are formed after the
+   supersession and dominance exclusions above, so a predecessor and the
+   superseding record that re-encodes it are one record, not a conflict.
+   Either way, alarm loudly.
 4. Filter the remaining L0 commit records: [min_event_ts, max_event_ts]
    overlaps the query range.
 5. For each `min_token`: reconstruct its commit key and GET it directly

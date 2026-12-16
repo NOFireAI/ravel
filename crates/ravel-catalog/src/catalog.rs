@@ -4122,7 +4122,7 @@ impl Catalog {
             }
         }
 
-        // A version 2 record whose predecessor a live rewrite superseded is
+        // A superseding record whose predecessor a live rewrite superseded is
         // dropped before selection: its parts re-encode the pre-erasure data.
         let dominated =
             erasure_dominated_compaction_records(&compaction_records, &rewrite_records, &prefix)?;
@@ -4135,7 +4135,7 @@ impl Catalog {
         // Overlapping input sets in one bucket (issue #1070): query-time dedup
         // rescues only metrics, so serving both overlapping records' parts
         // returns logs and spans rows twice. Pick one authoritative record per
-        // overlap component, after excluding every record a present version 2
+        // overlap component, after excluding every record a present superseding
         // record supersedes; the excluded records' parts are skipped below and
         // only the AUTHORITATIVE records' inputs join `excluded`, so a loser
         // input no winner names falls through to the raw-L0 pass. Disjoint
@@ -4206,7 +4206,7 @@ impl Catalog {
         // disjoint sets both serve above (harmless); overlapping sets resolved
         // to one authoritative record above (issue #1070). Either way this is
         // an interlock anomaly worth alarming on loudly (docs/catalog-and-mvcc.md
-        // step 3, §3.6 row 11). A record a present version 2 record supersedes,
+        // step 3, §3.6 row 11). A record a present superseding record supersedes,
         // and a compaction record a live rewrite dominates, are expected state
         // until a sweep removes them, not a second input set.
         let input_set_hashes: HashSet<&[u8]> = candidates
@@ -5703,7 +5703,7 @@ impl TokenBucketRecords {
         // covered by a losing record's inputs is satisfied via that loser's
         // parts even though `process_bucket` never serves them, so a snapshot
         // can carry parts from both overlapping records. Pick one
-        // authoritative record per overlap component here too. A version 2
+        // authoritative record per overlap component here too. A superseding
         // record a present one supersedes is excluded the same way, and one a
         // live rewrite dominates is dropped before the selection runs.
         let dominated = erasure_dominated_compaction_records(
@@ -6247,7 +6247,7 @@ fn build_l1_segment_ref(
 /// Maximum length of a `superseded_record_key` chase before the resolver gives
 /// up with a typed error (ADR-0064 decision 3, amended), counted in records
 /// walked. The same bound applies to a rewrite chain, which may pass through
-/// version 2 compaction records, and to a chain of version 2 compaction
+/// superseding compaction records, and to a chain of superseding compaction
 /// records alone (ADR-0066 force 2 amendment). Real chains are one
 /// link per erasure batch or re-encode over a bucket and never approach this; a chain this
 /// long is corruption or a pathological write pattern, refused rather than
@@ -6322,7 +6322,7 @@ fn build_rewrite_l1_segment_ref(
 
 /// One bucket's compaction records as
 /// [`select_authoritative_compaction_records`] resolved them: which records a
-/// present version 2 record supersedes, which lost their overlap component,
+/// present superseding record supersedes, which lost their overlap component,
 /// and how many records the largest component held once the superseded ones
 /// were set aside.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -6344,8 +6344,8 @@ impl<'a> AuthoritativeSelection<'a> {
         self.superseded.iter().chain(self.losing.iter()).copied()
     }
 
-    /// The records a present version 2 record names, directly or down a chain
-    /// of version 2 records.
+    /// The records a present superseding record names, directly or down a chain
+    /// of superseding records.
     pub fn superseded(&self) -> &HashSet<&'a str> {
         &self.superseded
     }
@@ -6356,7 +6356,7 @@ impl<'a> AuthoritativeSelection<'a> {
     }
 
     /// The number of records in the largest overlap component, counted after
-    /// the superseded records were excluded: a predecessor and the version 2
+    /// the superseded records were excluded: a predecessor and the superseding
     /// record that re-encodes it count as one. Zero for an empty bucket.
     pub fn largest_component(&self) -> usize {
         self.largest_component
@@ -6386,7 +6386,7 @@ fn input_identity_set(record: &CompactionRecord) -> HashSet<(&str, u64, u64)> {
         .collect()
 }
 
-/// Refuse a version 2 record whose present predecessor names a different
+/// Refuse a superseding record whose present predecessor names a different
 /// deduplicated input set, as
 /// [`CatalogError::CompactionSupersessionInputMismatch`]. Excluding such a
 /// predecessor would stop covering an input only it names, and the sweep,
@@ -6421,11 +6421,11 @@ where
 }
 
 /// The keys of every record in `records` that a present version 2 compaction
-/// record names in `superseded_record_key`, following chains of version 2
+/// record names in `superseded_record_key`, following chains of superseding
 /// records. A named key that is not present excludes nothing. A present one
-/// whose input set differs from the version 2 record's is a typed error
+/// whose input set differs from the superseding record's is a typed error
 /// ([`check_version_2_inputs`]), never an exclusion. Each chain is walked from
-/// every version 2 record, bounded by [`MAX_REWRITE_SUPERSESSION_DEPTH`]
+/// every superseding record, bounded by [`MAX_REWRITE_SUPERSESSION_DEPTH`]
 /// records and checked for a revisit, so a cycle or an over-deep chain is a
 /// typed error rather than a guess about which record is live.
 fn superseded_by_version_2_records<K, R>(records: &[(K, R)]) -> Result<HashSet<&str>, CatalogError>
@@ -6588,7 +6588,7 @@ fn note_erasure_dominance(outcome: &ErasureDominance<'_>, bucket_prefix: &str) {
 ///   and the rewrite's parts carry every row of those inputs but the erased
 ///   ones. Coverage is per rewrite: inputs covered only by the union of two
 ///   rewrites are not.
-/// - A version 2 record whose predecessor a rewrite record in the same bucket
+/// - A superseding record whose predecessor a rewrite record in the same bucket
 ///   supersedes, directly or through its chain, or whose predecessor is itself
 ///   dominated. Its parts are a re-encode of the pre-erasure predecessor and
 ///   may still hold an erased subject.
@@ -6596,15 +6596,15 @@ fn note_erasure_dominance(outcome: &ErasureDominance<'_>, bucket_prefix: &str) {
 /// A record of either version that no rewrite's chain names, that is not
 /// dominated, and that shares an input with a live rewrite is a conflict,
 /// reported in [`ErasureDominance::conflicts`] and otherwise left to the
-/// selector. A version 2 record carries its predecessor's inputs, so one that
+/// selector. A superseding record carries its predecessor's inputs, so one that
 /// re-encodes a conflicting version 1 record conflicts too, and goes on
 /// conflicting once a sweep has removed that predecessor.
 ///
 /// The predecessor need not be present: once a sweep has removed it, the
-/// rewrite still names it, and the version 2 record stays dominated. The
+/// rewrite still names it, and the superseding record stays dominated. The
 /// rewrite chains are resolved with [`resolve_rewrite_supersession`], so a
 /// cyclic or over-deep chain is the same typed error resolution returns;
-/// `bucket_prefix` names the bucket in it. A version 2 record whose present
+/// `bucket_prefix` names the bucket in it. A superseding record whose present
 /// predecessor names a different input set is refused here too
 /// ([`check_version_2_inputs`]): the selector never sees a dominated record,
 /// so without this check a mismatch would pass whenever a rewrite names the
@@ -6744,14 +6744,14 @@ where
 /// erasure completion gate, so every one of them derives identical bucket
 /// state.
 ///
-/// Supersession is applied first. A version 2 record names, in
+/// Supersession is applied first. A superseding record names, in
 /// `superseded_record_key`, the record it re-encodes; every present record so
 /// named is excluded before any component is formed, following chains of
-/// version 2 records (see [`superseded_by_version_2_records`] for the bound,
+/// superseding records (see [`superseded_by_version_2_records`] for the bound,
 /// the cycle check and the input-equality check, whose failures are this
 /// function's only errors). Left in, a
 /// predecessor and its successor would share every input, form one component,
-/// and the tie-break below could keep the predecessor. A version 2 record whose
+/// and the tie-break below could keep the predecessor. A superseding record whose
 /// own predecessor a rewrite record supersedes is removed by the caller before
 /// this runs ([`erasure_dominated_compaction_records`]).
 ///
@@ -6889,7 +6889,7 @@ where
 ///   `inputs` when set, or -- when `superseded_record_key` is set instead --
 ///   the inputs of the compaction/rewrite record it names, chased through any
 ///   rewrite-of-a-rewrite chain until a record with `inputs` set directly is
-///   reached. A version 2 compaction record on the chain is a link: the chase
+///   reached. A superseding compaction record on the chain is a link: the chase
 ///   continues to the record it names.
 /// - `superseded_records` gains the key of every compaction/rewrite record a
 ///   rewrite superseded as a whole, so the caller can exclude that record's
@@ -6978,7 +6978,7 @@ pub fn resolve_rewrite_supersession(
                 }
                 rewrite.superseded_record_key.as_str()
             }
-            // A version 2 compaction record is a link, not an end: it
+            // A superseding compaction record is a link, not an end: it
             // re-encodes the record it names, whose parts the rewrite also
             // superseded.
             Link::Compaction(compaction) => compaction.superseded_record_key.as_str(),
@@ -6991,7 +6991,7 @@ pub fn resolve_rewrite_supersession(
         if let Some(comp) = compaction_by_key.get(superseded_key) {
             // Exclude its L0 inputs; its parts are already excluded via
             // `superseded_records`. A version 1 record ends the chain; a
-            // version 2 record's predecessor is chased next.
+            // superseding record's predecessor is chased next.
             for input in &comp.inputs {
                 excluded.insert((
                     input.writer_id.clone(),
@@ -8425,7 +8425,7 @@ mod tests {
         chain
     }
 
-    /// A two-record cycle of version 2 compaction records is the typed
+    /// A two-record cycle of superseding compaction records is the typed
     /// `RewriteSupersessionCycle` error on `Catalog::resolve`, never a guess
     /// about which record is live and never a hang. Honest hashing makes such
     /// a cycle unconstructable in stored bytes (each key would have to follow
@@ -8517,7 +8517,7 @@ mod tests {
         ));
     }
 
-    /// A version 2 record naming an absent key excludes nothing, and a
+    /// A superseding record naming an absent key excludes nothing, and a
     /// predecessor with its successor count as one record in the largest
     /// overlap component.
     #[test]
@@ -8538,7 +8538,7 @@ mod tests {
         );
     }
 
-    /// The rewrite chase treats a version 2 compaction record as a link: a
+    /// The rewrite chase treats a superseding compaction record as a link: a
     /// rewrite naming C2, which names C1, supersedes both.
     ///
     /// Flipped line: the `if comp.superseded_record_key.is_empty()` return in
@@ -8572,7 +8572,7 @@ mod tests {
         assert_eq!(superseded, HashSet::from([c2_key.clone(), c1_key.clone()]));
         assert_eq!(excluded.len(), 1, "C1 and C2 name the same one input");
 
-        // Dominance reads the same chase: a sibling version 2 record naming C1
+        // Dominance reads the same chase: a sibling superseding record naming C1
         // is dominated because the rewrite reached C1 through C2.
         let (sibling_key, sibling) = bare_compaction(0x40, c1_key);
         let compactions = vec![
@@ -8723,7 +8723,7 @@ mod tests {
         assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
     }
 
-    /// A version 2 record whose predecessor is a coverage-dominated version 1
+    /// A superseding record whose predecessor is a coverage-dominated version 1
     /// record is dominated too, and only the version 1 record is attributed to
     /// the rewrite by coverage.
     #[test]
@@ -8747,7 +8747,7 @@ mod tests {
         );
     }
 
-    /// A version 2 record that re-encodes a conflicting version 1 record
+    /// A superseding record that re-encodes a conflicting version 1 record
     /// shares the same inputs with the live rewrite and is not dominated, so
     /// it is a conflict too, and stays one once its predecessor is gone. The
     /// dominated and version 1 outputs are unchanged.

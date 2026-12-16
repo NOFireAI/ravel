@@ -25,7 +25,7 @@ use ravel_maintain::Bucket;
 use ravel_maintain::config::{CompactorConfig, LATE_COMMIT_SETTLE_NS};
 use ravel_maintain::read::is_late_stamp;
 use ravel_object_store::{DrainStep, GetRange, MAX_LIST_PAGES, ObjectStoreBackend, drain_pages};
-use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionRecord};
+use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionRecord, CountIndexRef};
 use ravel_types::{Signal, TenantHash, TenantId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -168,6 +168,16 @@ struct CachedInput {
     writer_seq: u64,
 }
 
+/// A compaction record's `count_index` (field 12), kept so the record rebuilt
+/// from the cache matches the version it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedCountIndex {
+    kind: u32,
+    container_version: u32,
+    blake3: String,
+    size: u64,
+}
+
 /// What the report reads from one immutable record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -180,6 +190,10 @@ enum CacheEntry {
         inputs: Vec<CachedInput>,
         input_set_hash: String,
         superseded_record_key: String,
+        /// Absent from an entry an older build cached, which could not read a
+        /// record that sets the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count_index: Option<CachedCountIndex>,
     },
 }
 
@@ -270,6 +284,12 @@ fn entry_of(key: &str, data: &[u8], is_commit: bool) -> anyhow::Result<CacheEntr
             .collect(),
         input_set_hash: hex::encode(&rec.input_set_hash),
         superseded_record_key: rec.superseded_record_key,
+        count_index: rec.count_index.map(|index| CachedCountIndex {
+            kind: index.kind,
+            container_version: index.container_version,
+            blake3: hex::encode(index.blake3),
+            size: index.size,
+        }),
     })
 }
 
@@ -287,9 +307,21 @@ fn compaction_from_entry(
         inputs,
         input_set_hash,
         superseded_record_key,
+        count_index,
     } = entry
     else {
         bail!("cache entry for {key} is not a compaction record");
+    };
+    let count_index = match count_index {
+        Some(index) => Some(CountIndexRef {
+            kind: index.kind,
+            container_version: index.container_version,
+            blake3: hex::decode(&index.blake3).with_context(|| {
+                format!("cache entry for {key} has a malformed count_index blake3")
+            })?,
+            size: index.size,
+        }),
+        None => None,
     };
     Ok(CompactionRecord {
         format_version: *format_version,
@@ -311,7 +343,7 @@ fn compaction_from_entry(
         parts: Vec::new(),
         created_unix_ns: 0,
         superseded_record_key: superseded_record_key.clone(),
-        count_index: None,
+        count_index,
     })
 }
 
@@ -691,4 +723,75 @@ pub fn print_report(report: &BacklogReport, json: bool) -> anyhow::Result<()> {
         r.list_pages, r.get, r.bytes_read, r.cache_hits
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn record_with(count_index: Option<CountIndexRef>) -> (String, CompactionRecord) {
+        let inputs = vec![CompactionInputIdentity {
+            writer_id: Uuid::from_u128(7).to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        }];
+        let mut rec = CompactionRecord {
+            tenant_hash: vec![0x3c; 16],
+            signal: ravel_commit::signal::to_proto(Signal::Logs) as i32,
+            shard: 2,
+            ingest_hour_bucket: 9,
+            level: 1,
+            input_set_hash: ravel_commit::erasure::compute_compaction_input_set_hash(&inputs)
+                .to_vec(),
+            inputs,
+            count_index,
+            ..Default::default()
+        };
+        record::stamp_compaction_format_version(&mut rec);
+        let key = keys::compaction_record_key_for(&rec).expect("key");
+        (key, rec)
+    }
+
+    /// A version 3 record read into the cache, written out and read back,
+    /// rebuilds with its `count_index`, so the rebuilt record is the version
+    /// its content says and passes this build's validation.
+    #[test]
+    fn cached_record_keeps_count_index() {
+        let (key, rec) = record_with(Some(CountIndexRef {
+            kind: record::COUNT_INDEX_KIND,
+            container_version: 1,
+            blake3: vec![0xc1; 32],
+            size: 4096,
+        }));
+        assert_eq!(
+            rec.format_version,
+            record::COMPACTION_COUNT_INDEX_FORMAT_VERSION
+        );
+        let entry = entry_of(&key, &record::encode_compaction(&rec), false).expect("entry");
+        let json = serde_json::to_vec(&entry).expect("serialize");
+        let entry: CacheEntry = serde_json::from_slice(&json).expect("deserialize");
+        let rebuilt =
+            compaction_from_entry(&key, &entry, &TenantHash([0x3c; 16]), Signal::Logs, 2, 9)
+                .expect("rebuild");
+        assert_eq!(rebuilt.format_version, rec.format_version);
+        assert_eq!(rebuilt.count_index, rec.count_index);
+        record::validate_compaction(&rebuilt).expect("the rebuilt record is consistent");
+    }
+
+    /// An index-less record caches exactly as before the field existed, and
+    /// an entry an older build wrote reads back with no `count_index`.
+    #[test]
+    fn index_less_entry_has_no_count_index_key() {
+        let (key, rec) = record_with(None);
+        let entry = entry_of(&key, &record::encode_compaction(&rec), false).expect("entry");
+        let json = serde_json::to_string(&entry).expect("serialize");
+        assert!(!json.contains("count_index"), "{json}");
+        let older: CacheEntry = serde_json::from_str(&json).expect("deserialize");
+        let rebuilt =
+            compaction_from_entry(&key, &older, &TenantHash([0x3c; 16]), Signal::Logs, 2, 9)
+                .expect("rebuild");
+        assert_eq!(rebuilt.count_index, None);
+        assert_eq!(rebuilt.format_version, record::COMPACTION_FORMAT_VERSION);
+    }
 }
