@@ -16,11 +16,13 @@
 # In those files a line is checked when:
 #   - its first word is FROM, in any case, and its image, after any `--flag=`
 #     options such as `--platform=$BUILDPLATFORM`, is `rust`, `rust:<tag>` or
-#     `docker.io/library/rust:<tag>`, optionally followed by an `@sha256:`
+#     `docker.io/library/rust:<tag>` or `mirror.gcr.io/library/rust:<tag>`
+#     (Google's cache of Docker Hub), optionally followed by an `@sha256:`
 #     digest and `AS <name>`; or
 #   - its first word is ARG, in any case, and a default it sets names the
 #     official rust image the way a FROM can: `rust`, `rust:<tag>` or
-#     `rust@<digest>`, with or without `docker.io/library/` (an image a later
+#     `rust@<digest>`, with or without `docker.io/library/` or
+#     `mirror.gcr.io/library/` (an image a later
 #     FROM names by variable). An ARG whose value is the word `rust` for
 #     another purpose is a finding too, and needs the marker below.
 # Images that only start with "rust" (rustlang/rust, rust-musl-builder) are
@@ -113,6 +115,7 @@ findings=0
 image_of() {
   local w="$1"
   w="${w#docker.io/library/}"
+  w="${w#mirror.gcr.io/library/}"
   case "${w}" in
     rust) printf '' ;;
     rust:* | rust@*) printf '%s' "${w#rust}" ;;

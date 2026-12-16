@@ -495,11 +495,13 @@ than passing for "no pull request open".
   `<prefix>.Dockerfile`, at any depth; untracked files, Markdown and other
   prose are out of scope, so a doc example naming an old image is not a
   finding. A line is checked when its first word is `FROM`, in any case, and
-  its image, after any `--platform=` style flags, is `rust`, `rust:<tag>` or
-  `docker.io/library/rust:<tag>`, with an optional `@sha256:` digest and
+  its image, after any `--platform=` style flags, is `rust`, `rust:<tag>`,
+  `docker.io/library/rust:<tag>` or `mirror.gcr.io/library/rust:<tag>`
+  (Google's cache of Docker Hub), with an optional `@sha256:` digest and
   `AS <name>`; or when its first word is `ARG` and a default it sets names
   the official rust image the same way (`rust`, `rust:<tag>` or
-  `rust@<digest>`, with or without `docker.io/library/`). An `ARG` whose
+  `rust@<digest>`, with or without `docker.io/library/` or
+  `mirror.gcr.io/library/`). An `ARG` whose
   value is the word `rust` for another purpose is a finding too, and needs
   the marker. Images that only start
   with "rust" (`rustlang/rust:nightly`, `rust-musl-builder:1.0`) are not

@@ -13,7 +13,9 @@
 # ---- Builder ----------------------------------------------------------------
 # Pinned to the workspace toolchain (rust-toolchain.toml channel = 1.100.0) so
 # the image build uses the same compiler CI and local development pin to.
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+# Pulled through mirror.gcr.io, Google's cache of Docker Hub, at the same
+# digest: CI runners share IP addresses that Docker Hub throttles and refuses.
+FROM mirror.gcr.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
 
 WORKDIR /app
 

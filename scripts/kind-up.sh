@@ -50,8 +50,10 @@ CLUSTER_NAME="${RAVEL_KIND_CLUSTER:-ravel-dev}"
 # (MIN_KUBERNETES_MINOR_VERSION = 30, issue #1714), not at it: never pin
 # this below 1.30, or the apiserver drops the rendered preStop SleepAction
 # (the pod runs without it) and the operator raises
-# KubernetesVersionUnsupported on the cluster.
-NODE_IMAGE="${RAVEL_KIND_NODE_IMAGE:-kindest/node:v1.32.2@sha256:142f543559cc55d64e1ab9341df08e5ced84bd2e893736da8f51320f26f5950b}"
+# KubernetesVersionUnsupported on the cluster. Pulled through mirror.gcr.io,
+# Google's cache of Docker Hub, at the same digest: CI runners share IP
+# addresses that Docker Hub throttles and refuses.
+NODE_IMAGE="${RAVEL_KIND_NODE_IMAGE:-mirror.gcr.io/kindest/node:v1.32.2@sha256:142f543559cc55d64e1ab9341df08e5ced84bd2e893736da8f51320f26f5950b}"
 SERVER_IMAGE="${RAVEL_SERVER_IMAGE:-ravel-server:kind-dev}"
 OPERATOR_IMAGE="${RAVEL_OPERATOR_IMAGE:-ravel-operator:kind-dev}"
 SKIP_IMAGE_BUILD="${RAVEL_SKIP_IMAGE_BUILD:-0}"
