@@ -193,6 +193,52 @@ pub struct CountStream {
 }
 
 impl CountStream {
+    /// A stream holding `pairs`, `(block, rows)` with blocks strictly
+    /// ascending and rows in `1..=u32::MAX`, the bounds the builder keeps.
+    /// The decoder of the derived-index container builds a term's counts
+    /// with it. Any other input is refused as
+    /// [`CountIndexError::CorruptCounts`].
+    pub fn from_counts<I>(pairs: I) -> Result<Self, CountIndexError>
+    where
+        I: IntoIterator<Item = (u64, u64)>,
+    {
+        let mut seg: Option<Segment> = None;
+        // The last closed block, which the next closed block's gap is from.
+        let mut prev_closed: Option<u64> = None;
+        for (block, rows) in pairs {
+            let rows = u32::try_from(rows)
+                .ok()
+                .filter(|&r| r > 0)
+                .ok_or(CountIndexError::CorruptCounts)?;
+            let Some(s) = seg.as_mut() else {
+                seg = Some(Segment {
+                    first_block: block,
+                    last_block: block,
+                    last_count: rows,
+                    closed: Vec::new(),
+                });
+                continue;
+            };
+            if block <= s.last_block {
+                return Err(CountIndexError::CorruptCounts);
+            }
+            // The open block closes: its gap is from the segment's first
+            // block when it is the first closed, else from the last closed.
+            let gap = match prev_closed {
+                None => s.last_block - s.first_block,
+                Some(p) => s.last_block - p - 1,
+            };
+            put_uvarint(&mut s.closed, gap);
+            put_uvarint(&mut s.closed, u64::from(s.last_count) - 1);
+            prev_closed = Some(s.last_block);
+            s.last_block = block;
+            s.last_count = rows;
+        }
+        Ok(Self {
+            segments: seg.into_iter().collect(),
+        })
+    }
+
     /// The counts in block order. Decoding uses checked arithmetic; a stream
     /// that does not decode, or whose blocks do not ascend, yields one
     /// [`CountIndexError::CorruptCounts`] and ends.

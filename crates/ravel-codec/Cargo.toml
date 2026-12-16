@@ -11,9 +11,17 @@ thiserror = { workspace = true }
 blake3 = { workspace = true }
 crc32c = { workspace = true }
 zstd = { workspace = true }
+# The derived-index header (`didx`, ADR-5255 decision 3).
+ravel-proto = { workspace = true }
+prost = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Pins `didx::cidx_key`'s shared components against the commit crate's key
+# builders. Neither depends on this crate, so the edge is acyclic.
+ravel-commit = { workspace = true }
+ravel-types = { workspace = true }
 # The tokenizer allocation pin (tests/tokenizer_alloc_pin.rs). Pinned to the
 # 0.1.10 the other crates' allocation tests use; the workspace forbids
 # `unsafe_code`, so a hand-rolled counting allocator will not compile.
