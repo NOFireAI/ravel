@@ -403,7 +403,8 @@ test in `ravel-object-store` reads the lifecycle document from each of them
 and checks it against the startup gate's in-process conditions. The
 kubernetes guide states the commands for a real bucket as `aws s3api`
 calls. The consequence itself stands: every launcher creates a compliant
-bucket.
+bucket. (floci and its manifest have since been removed: see the RustFS-only
+fake S3 amendment below.)
 
 Decision 6 has the same substitution. The `object-store-contract` job runs
 RustFS and creates its bucket with `scripts/ci-create-bucket.sh`, so its
@@ -473,3 +474,13 @@ decision 6 states: the job's store has no replication target, and the
 helper does not pass `--expect-replication`. `object-retention` is not
 checked by the subcommand at all (see the verify-protection retention
 amendment above).
+
+## Amendment (2026-12-16, #5287): the RustFS-only fake S3 amendment
+
+<!-- amendment-applies: sections="Amendment (2026-09-30): the launcher substitution, floci and RustFS in place of MinIO" pointer="RustFS-only fake S3 amendment" -->
+
+The kind environment runs RustFS as its only fake-S3 backend (ADR-0034, the
+RustFS-only fake S3 amendment), and `deploy/k8s/floci.yaml` is removed. Every
+remaining launcher in the launcher substitution amendment's list uses the AWS
+CLI, and the `launcher_lifecycle_documents_pass_every_in_process_condition`
+test reads its reference rule set from `deploy/k8s/rustfs.yaml`.

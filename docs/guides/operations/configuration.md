@@ -106,7 +106,7 @@ startup refuses an `http://` endpoint whose host is not loopback unless
 | `rustfs:9000`, or any endpoint written with no scheme | Refused at startup. `--s3-allow-http` does not accept it. |
 
 - A container or a pod reaches its object store over the network, never over
-  loopback. So a plaintext in-cluster RustFS or floci needs the flag, although
+  loopback. So a plaintext in-cluster RustFS needs the flag, although
   the traffic stays inside the cluster.
 - An endpoint that begins with neither `https://` nor `http://` is not a
   usable URL. The refusal quotes the endpoint as it was written and asks for
