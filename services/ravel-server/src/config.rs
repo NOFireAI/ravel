@@ -3365,8 +3365,8 @@ pub struct IngestArgs {
     /// until the stall clears, and [`Cli::validate`] warns. How long one
     /// stalled flush holds its permit depends on the stall. A hung
     /// create-if-absent PUT is not retried inside object_store, so Ravel's
-    /// five attempts at the 20 s request timeout plus backoff hold it about
-    /// 101 s. A retryable status such as `503 SlowDown` (applied per prefix)
+    /// five attempts at the 10 s S3 read timeout plus backoff hold it about
+    /// 51 s. A retryable status such as `503 SlowDown` (applied per prefix)
     /// is retried inside object_store, so one Ravel attempt takes about 200 s
     /// (`retry_timeout` plus one `request_timeout`) and five approach 1000 s,
     /// bounded first by the flush deadline. A queued flush's deadline is set

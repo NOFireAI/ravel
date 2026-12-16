@@ -272,7 +272,9 @@ dependency. What the adapter does instead:
 - **Checksums are read only from unranged responses.** A ranged response
   carries none, and the adapter does not look for one.
 - **The first request of a full-object read is unranged.** Its body is read up
-  to `S3HttpConfig::max_request_body_bytes` and the rest of the response is
+  to `S3HttpConfig::max_request_body_bytes` (since replaced by a setting, and
+  a read whose body fails is resumed: see the 2026-12-16 amendment below) and
+  the rest of the response is
   dropped unread, so the per-request memory and timeout bound is the one the
   ranged first request had. No HEAD precedes it, so a commit record read stays
   exactly one store request.
@@ -445,3 +447,51 @@ documentation of `services/ravel-server/src/scrub.rs` states the same split.
 A store-checksum failure therefore surfaces in scrub as an unreadable record,
 not as a "decode failed; skipping" log line and not as a checksum mismatch.
 ADR-1686's amendment is the governing text for how scrub counts it.
+
+## Amendment (2026-12-16, #5259): the read bound is a setting, and a resumed read is verified
+
+<!-- amendment-applies: sections="Amendment (2026-09-27, #1696): checksums come only from unranged responses" pointer="2026-12-16 amendment" -->
+<!-- amendment-supersedes: phrase="`S3HttpConfig::max_request_body_bytes`" pointer="2026-12-16 amendment" -->
+
+ADR-5259 decisions 1 and 2 change two things the 2026-09-27 amendment rests
+on.
+
+**The bound.** `S3HttpConfig::max_request_body_bytes`, a value derived from
+the request timeout, no longer exists. The body of a full-object read's
+unranged first request is read up to the setting
+`S3HttpConfig::max_whole_read_bytes`, as
+`S3HttpConfig::effective_max_whole_read_bytes` clamps it: 8 MiB by default,
+which is the value the derived bound had at the default timeout, and set on
+`ravel-server` with `--s3-max-whole-read-bytes`. Wherever the 2026-09-27
+amendment says "the bound", read that setting: an object at or under it is
+served by one unranged response and verified, and an object above it is cut
+there, finished with ranged requests and counted unverified. That amendment's
+"the per-request memory and timeout bound is the one the ranged first request
+had" described the derived bound and does not describe the setting, whose
+relation to the request timeout is the upper limit `ravel-server` refuses a
+value above (docs/object-store-contract.md, "HTTP client timeouts (S3
+adapter)").
+
+**A resumed read.** When the body of a request of a full-object read fails
+after its response headers, the adapter keeps the bytes that arrived and
+fetches the rest of that request's span with a ranged request, at most twice
+per read. So "a commit record read stays exactly one store request" holds for
+a read whose body does not fail; one whose body fails is that request plus the
+resumed ones.
+
+A read of an object at or under the setting that resumed is verified, as one
+that did not resume is: the stored checksum the unranged first response
+carried is recomputed over the reassembled bytes, and a mismatch is
+`Corrupted`. The checksum is still read only from the unranged response; a
+resumed ranged response carries none and none is looked for.
+`verify_full_read`'s guard is not relaxed for this. It tests whether the
+response that carried the checksum declared the whole object (a 200, or a 206
+whose `Content-Range` spans it), and the first response of such a read did;
+what changed is that the bytes checked against it may have arrived in more
+than one response. A read split at the setting is counted unverified whether
+or not one of its requests resumed, as before: no response of it declares the
+whole object. The tests are
+`a_whole_object_read_resumes_a_body_that_stalls_or_is_reset`,
+`a_resumed_read_with_a_corrupt_tail_is_refused` and
+`a_split_read_resumes_the_request_whose_body_failed` in
+`crates/ravel-object-store/tests/s3_http_faults.rs`.

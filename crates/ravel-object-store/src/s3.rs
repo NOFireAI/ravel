@@ -712,16 +712,16 @@ fn is_loopback_authority(rest: &str) -> bool {
 /// What it retries depends on the failure. A retryable status (5xx, including
 /// `503 SlowDown`, and 429) is retried for every method. The loop checks its
 /// budget *before* each retry, so no new attempt starts once 180 s have
-/// elapsed since the first, but the final in-flight attempt still runs its
-/// full `request_timeout`: one logical operation takes up to about
-/// `retry_timeout + request_timeout` = 180 s + 20 s ≈ 200 s. A request
-/// timeout, by contrast, is retried only for a request `object_store` treats
-/// as idempotent, and a create-if-absent PUT is not one, so a hung
-/// conditional PUT returns after one 20 s `request_timeout`. The two stall
-/// modes therefore differ by an order of magnitude for an ingest flush, whose
-/// own loop makes up to five attempts: a hang holds its flush permit about
-/// 101 s (five 20 s attempts plus backoff), while a throttled prefix's five
-/// attempts approach 1000 s, bounded first by the flush deadline. In practice
+/// elapsed since the first, but the final in-flight attempt can still run to
+/// its `request_timeout`: one logical operation takes up to about
+/// `retry_timeout + request_timeout` = 180 s + 20 s ≈ 200 s. A request or
+/// read timeout, by contrast, is retried only for a request `object_store`
+/// treats as idempotent, and a create-if-absent PUT is not one, so a hung
+/// conditional PUT returns after one attempt, which `read_timeout` ends after
+/// 10 s when no response headers arrive. The two stall modes therefore differ
+/// for an ingest flush, whose own loop makes up to five attempts by default:
+/// a hang costs each attempt one `read_timeout`, while a throttled prefix's
+/// five attempts approach 1000 s, bounded first by the flush deadline. In practice
 /// every caller passes a deadline and the trait honors cancellation by drop
 /// (docs/object-store-contract.md, "Rules for callers"), so the query deadline
 /// — typically well under 180 s — bounds one operation first. Lowering `request_timeout` shortens each attempt but does
@@ -803,7 +803,7 @@ pub struct S3HttpConfig {
     ///   headers have not arrived this long after it was sent fails, whether
     ///   or not its body is still uploading.
     /// - After the headers it restarts on every read of the response body, so
-    ///   a body fails only when no bytes arrive for this long.
+    ///   it fails a body only when no bytes arrive for this long.
     ///
     /// Either failure is a timeout ([`StoreError::Timeout`]). Before the
     /// headers it fails inside `object_store`'s request, whose retry loop
@@ -4202,6 +4202,85 @@ mod tests {
             "got {outcome:?}"
         );
         assert_eq!(counts.put.load(Ordering::SeqCst), 1);
+    }
+
+    /// Until the response headers arrive the stall timeout is one timer from
+    /// the moment the request is sent, and upload progress does not restart
+    /// it: a conditional PUT whose body the endpoint is still taking in
+    /// fails with `Timeout` all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_read_timeout_fails_a_put_whose_body_is_still_uploading() {
+        use tokio::io::AsyncReadExt;
+
+        const READ_TIMEOUT: Duration = Duration::from_secs(1);
+        const DRAIN_PAUSE: Duration = Duration::from_millis(20);
+        const DRAIN_BYTES: usize = 64 * 1024;
+
+        let body = Bytes::from(vec![0x5a_u8; 15 * 1024 * 1024]);
+        assert!(body.len() < MULTIPART_THRESHOLD, "one PUT, not a multipart");
+
+        // An endpoint that takes the request in at about 3 MiB/s, without a
+        // pause longer than `DRAIN_PAUSE`, and never answers. Its receive
+        // buffer is small so the body cannot wait in it.
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .set_recv_buffer_size(DRAIN_BYTES as u32)
+            .expect("receive buffer");
+        socket
+            .bind("127.0.0.1:0".parse().expect("loopback address"))
+            .expect("bind loopback");
+        let listener = socket.listen(8).expect("listen");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let received = Arc::new(AtomicUsize::new(0));
+        let endpoint_received = Arc::clone(&received);
+        tokio::spawn(async move {
+            let Ok((mut connection, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0_u8; DRAIN_BYTES];
+            while let Ok(read) = connection.read(&mut buffer).await {
+                if read == 0 {
+                    return;
+                }
+                endpoint_received.fetch_add(read, Ordering::SeqCst);
+                tokio::time::sleep(DRAIN_PAUSE).await;
+            }
+        });
+
+        let store = S3Store::with_http_config(
+            S3Config {
+                endpoint: Some(endpoint),
+                ..test_config()
+            },
+            S3HttpConfig {
+                read_timeout: READ_TIMEOUT,
+                ..S3HttpConfig::default()
+            },
+        )
+        .expect("store builds");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.put(
+                "uploading-key",
+                body.clone(),
+                PutOptions {
+                    mode: PutMode::CreateIfAbsent,
+                    checksum: None,
+                },
+            ),
+        )
+        .await
+        .expect("the stall timeout ends the PUT, not the 20 s request timeout");
+        let received = received.load(Ordering::SeqCst);
+        assert!(
+            matches!(outcome, Err(StoreError::Timeout)),
+            "got {outcome:?}"
+        );
+        assert!(
+            received > 0 && received < body.len(),
+            "the upload was under way and unfinished: {received} of {} bytes",
+            body.len()
+        );
     }
 
     /// The bucket control-plane client carries the stall timeout: a bucket

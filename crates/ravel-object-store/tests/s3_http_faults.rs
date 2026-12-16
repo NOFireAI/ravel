@@ -3996,7 +3996,7 @@ async fn a_split_read_resumes_the_request_whose_body_failed() {
         .collect();
     assert_eq!(stalled.len(), 1, "saw {gets:?}");
     let (start, end) = stalled[0].range.expect("the stalled request is ranged");
-    let resumed_from = start + (end - start + 1) / 2;
+    let resumed_from = start + (end - start).div_ceil(2);
     let resume = gets.last().expect("four requests");
     assert_eq!(resume.range, Some((resumed_from, end)), "saw {gets:?}");
     assert_eq!(resume.if_match.as_deref(), Some(etag.as_str()));
@@ -4086,20 +4086,18 @@ async fn a_slow_body_with_gaps_under_the_read_timeout_is_not_failed() {
     fake.seed("stall/slow", &object);
     fake.script(Op::Get, [Fault::SlowGetBody]);
 
-    let started = Instant::now();
     let tally = RequestTally::new();
     let outcome = tally
         .scope(store.get("stall/slow", GetRange::Full))
         .await
         .expect("a slow body that keeps arriving is not failed");
-    let took = started.elapsed();
 
     assert_eq!(&outcome.data[..], &object[..]);
-    assert!(
-        took >= body_time,
-        "the body took {took:?}, under the {body_time:?} the fake paces it over"
+    assert_eq!(
+        tally.requests(),
+        1,
+        "the paced body was read to its end, not failed and resumed"
     );
-    assert_eq!(tally.requests(), 1);
     let gets = gets_of(&fake, "stall/slow");
     assert_eq!(gets.len(), 1, "saw {gets:?}");
     assert_eq!(gets[0].fault, Some(Fault::SlowGetBody));
@@ -4131,6 +4129,65 @@ async fn a_caller_sized_range_whose_body_stalls_is_re_requested_by_object_store(
     assert_eq!(gets[1].range, Some((30, 49)));
     assert_eq!(gets[1].if_match, None);
     assert_eq!(gets[1].version_id, None);
+}
+
+/// The adapter's two resumptions do not bound a caller-sized range: its body
+/// stalls three times and the read still succeeds, each re-request being
+/// `object_store`'s own.
+#[tokio::test]
+async fn a_caller_sized_range_is_not_bound_by_the_resume_budget() {
+    let fake = FakeS3::start().await;
+    let (store, _) = metered_store(&fake, stall_http());
+    let object = patterned(64);
+    fake.seed("stall/ranged-thrice", &object);
+    fake.script(Op::Get, [Fault::StallGetBody; 3]);
+
+    let tally = RequestTally::new();
+    let outcome = within_the_stall_bound(
+        "a ranged read stalled three times",
+        tally.scope(store.get("stall/ranged-thrice", GetRange::Range(10, 50))),
+    )
+    .await
+    .expect("a third stall does not fail a caller-sized range");
+
+    assert_eq!(&outcome.data[..], &object[10..50]);
+    assert_eq!(tally.requests(), 4);
+    let gets = gets_of(&fake, "stall/ranged-thrice");
+    let ranges: Vec<_> = gets.iter().map(|get| get.range).collect();
+    assert_eq!(
+        ranges,
+        [
+            Some((10, 49)),
+            Some((30, 49)),
+            Some((40, 49)),
+            Some((45, 49))
+        ]
+    );
+}
+
+/// `object_store`'s re-request of a caller-sized range carries no `If-Match`
+/// on an unpinned read, and the read still fails when the object was
+/// overwritten between the two responses.
+#[tokio::test]
+async fn a_caller_sized_range_overwritten_before_its_re_request_fails() {
+    let fake = FakeS3::start().await;
+    let (store, _) = metered_store(&fake, stall_http());
+    let object = patterned(64);
+    fake.seed("stall/ranged-overwritten", &object);
+    fake.script(Op::Get, [Fault::OverwriteThenStallGetBody]);
+
+    let err = within_the_stall_bound(
+        "a ranged read that spans an overwrite",
+        store.get("stall/ranged-overwritten", GetRange::Range(10, 50)),
+    )
+    .await
+    .expect_err("a ranged read that spans an overwrite must fail");
+
+    assert!(matches!(err, StoreError::Timeout), "got {err:?}");
+    let gets = gets_of(&fake, "stall/ranged-overwritten");
+    assert_eq!(gets.len(), 2, "saw {gets:?}");
+    assert_eq!(gets[1].range, Some((30, 49)));
+    assert_eq!(gets[1].if_match, None);
 }
 
 /// The listing client carries the stall timeout: a ListObjectsV2 response
