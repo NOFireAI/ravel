@@ -189,6 +189,7 @@ Every `query` and the load's own count send that window.
 | `load.json` | `load` | Load start and end, footer rows, `rows_written`, the counted rows, the window, the CPU seconds of the processes `load` ran, and the seconds of each step |
 | `window.json` | `load` | The query window |
 | `stats.jsonl` | `query` | One line per call that reaches the server |
+| `rows.jsonl` | `query` | One line per call the server answers: the rows it returned |
 
 A `stats.jsonl` line carries these fields:
 
@@ -225,6 +226,28 @@ A `stats.jsonl` line carries these fields:
   amended, issue #5132).
 - `segmentsPruned`, summed over `stats.signals[]`, or null where the
   response has none.
+- The figures of the threshold route (ADR-5173 decision 6). Each key is
+  written only when the response carries that figure as a number. A response
+  without one, such as one from a server that predates it, gets no key, not
+  a 0: a 0 would read as a statement that skipped no unit or fetched none.
+  - From `stats.pruning`, under the server's names:
+    `segmentsSkippedByThreshold`, `blocksSkippedByThreshold`,
+    `blocksSkippedBeforeFetch`, `thresholdUnitsFetched`,
+    `thresholdUnitsDecoded` and `unplannedSegmentsOpened`.
+  - From the `scan` entry of `stats.phases`: `scanS3GetWireBytes` (the
+    entry's `s3GetWireBytes`, wire bytes as transferred, which the sum above
+    also includes and which holds the probe phase's tail-section bytes), and
+    the split of them by kind of open, `thresholdUnitWireBytes` with
+    `thresholdUnitGetRequests` and `unplannedWireBytes` with
+    `unplannedGetRequests`.
+  - From the `plan` entry: `planWholeObjectWireBytes`, its
+    `wholeObjectWireBytes`.
+
+A `rows.jsonl` line carries `tag`, `call` (the same counter as the stats line
+of that call), `columns` (the column names) and `rows` (the rows as the
+response carried them, a JSON null for a null). `query` appends one for every
+call the server answers and none for a failed call. The kit's `compare-rows`
+reads them (ADR-5173 decision 3).
 
 ## Mapping
 
