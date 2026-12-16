@@ -61,6 +61,10 @@
 //! cell that would take its column past [`VAR_BYTES_MAX`] bytes is refused
 //! with the error `try_from_rows` returns for the same rows
 //! ([`CellAppendError::Batch`], test `appended_cells_refuse_where_try_from_rows_refuses`).
+//! A `severity_text` or `body` that would take its column past
+//! [`VAR_BYTES_MAX`] bytes is refused by [`ColumnarCellAppender::end_record`]
+//! the same way, naming that column, instead of wrapping its `u32` offsets
+//! (test `an_oversize_body_or_severity_text_is_refused`).
 //! Any refusal poisons the appender: every later call, `finish` included,
 //! returns [`CellAppendError::Poisoned`] (test
 //! `a_refused_appender_is_poisoned`), so the caller drops the piece and
@@ -74,6 +78,7 @@ use crate::block::FastMap;
 use crate::columnar_batch::{
     Bitmap, ColumnarLogBatch, DynCells, DynColumn, VAR_BYTES_MAX, VarBytes, attr_field_type,
 };
+use crate::columnar_rows::{NONE, new_cells, type_slot};
 use crate::error::LogSegError;
 use crate::record::FieldType;
 
@@ -182,7 +187,12 @@ pub enum CellAppendError {
     ColumnCap { cap: usize },
     /// A `Str`/`Bytes` cell would take its column past its byte limit; the
     /// [`LogSegError::LimitExceeded`] `try_from_rows` returns for the same
-    /// rows, naming the column.
+    /// rows, naming the column. Also a `severity_text` or `body` that would
+    /// take that column past its byte limit, naming it. `try_from_rows` has
+    /// no such refusal: it pushes `severity_text` and `body` unchecked, so for
+    /// the same rows it wraps those columns' offsets, which
+    /// [`ColumnarLogBatch::validate`] refuses later, where the appender
+    /// refuses at once.
     #[error(transparent)]
     Batch(LogSegError),
     /// A call out of order: a record begun with no stream started or while
@@ -195,30 +205,14 @@ pub enum CellAppendError {
     Poisoned,
 }
 
-/// No column yet for this `(name, type)`.
-const NONE: u32 = u32::MAX;
-
-/// The index of `ty` in a name's per-type column slots.
-fn type_slot(ty: FieldType) -> usize {
-    match ty {
-        FieldType::Str => 0,
-        FieldType::I64 => 1,
-        FieldType::F64 => 2,
-        FieldType::Bool => 3,
-        FieldType::Bytes => 4,
-    }
-}
-
-/// An empty cell buffer of type `ty`, a `Str`/`Bytes` one refusing values past
-/// `limit` bytes (`new_cells` in `columnar_rows.rs`).
-fn new_cells(ty: FieldType, limit: usize) -> DynCells {
-    let mut cells = DynCells::new(ty);
-    match &mut cells {
-        DynCells::Str(v) => *v = VarBytes::with_byte_limit(0, 0, limit),
-        DynCells::Bytes(b) => b.values = VarBytes::with_byte_limit(0, 0, limit),
-        DynCells::I64(_) | DynCells::F64(_) | DynCells::Bool(_) => {}
-    }
-    cells
+/// The [`LogSegError::LimitExceeded`] for a push into `column` refused with
+/// `e`, naming the column as `try_from_rows` does.
+fn limit_exceeded(column: &str, e: LogSegError) -> LogSegError {
+    let detail = match e {
+        LogSegError::LimitExceeded(detail) => detail,
+        other => other.to_string(),
+    };
+    LogSegError::LimitExceeded(format!("column {column:?}: {detail}"))
 }
 
 /// A dynamic column under construction.
@@ -227,8 +221,8 @@ struct Col {
     field_type: FieldType,
     cells: DynCells,
     validity: Bitmap,
-    /// The last row this column took a cell in, so a later same-`(name, type)`
-    /// cell in that row goes to the residuals.
+    /// The last row this column took a cell in, for the first-cell rule (the
+    /// module docs, "The result").
     last_row: usize,
 }
 
@@ -266,14 +260,19 @@ impl ColumnarCellAppender {
     /// An empty appender that refuses a cell creating more than
     /// `max_columns` distinct `(name, type)` columns.
     pub fn new(max_columns: usize) -> Self {
-        Self::with_byte_limit(max_columns, VAR_BYTES_MAX)
+        Self::with_byte_limits(max_columns, VAR_BYTES_MAX, VAR_BYTES_MAX)
     }
 
-    /// [`Self::new`] with each `Str`/`Bytes` column's byte limit lowered to
-    /// `limit`, as `try_from_rows_with_limit` does.
-    pub(crate) fn with_byte_limit(max_columns: usize, limit: usize) -> Self {
+    /// [`Self::new`] with each `Str`/`Bytes` attribute column's byte limit
+    /// lowered to `limit`, as `try_from_rows_with_limit` does, and the
+    /// `severity_text` and `body` columns' byte limit lowered to `text_limit`,
+    /// so a test reaches either refusal without holding `u32::MAX` bytes.
+    pub(crate) fn with_byte_limits(max_columns: usize, limit: usize, text_limit: usize) -> Self {
+        let mut batch = ColumnarLogBatch::new();
+        batch.severity_text = VarBytes::with_byte_limit(0, 0, text_limit);
+        batch.body = VarBytes::with_byte_limit(0, 0, text_limit);
         ColumnarCellAppender {
-            batch: ColumnarLogBatch::new(),
+            batch,
             max_columns,
             limit,
             streams: Vec::new(),
@@ -415,21 +414,14 @@ impl ColumnarCellAppender {
         };
 
         let col = &mut self.cols[c as usize];
-        // First cell of a (name, type) in this record takes the column cell; a
-        // later one is a residual.
+        // The first-cell rule (the module docs, "The result").
         if col.last_row == row {
             self.batch.residual_attrs[row].push((name.to_owned(), value.to_attr()));
             return Ok(());
         }
         col.last_row = row;
         if let Err(e) = value.push_into(&mut col.cells) {
-            let detail = match e {
-                LogSegError::LimitExceeded(detail) => detail,
-                other => other.to_string(),
-            };
-            return self.refuse(CellAppendError::Batch(LogSegError::LimitExceeded(format!(
-                "column {name:?}: {detail}"
-            ))));
+            return self.refuse(CellAppendError::Batch(limit_exceeded(name, e)));
         }
         col.validity.pad_to(row);
         col.validity.push(true);
@@ -445,12 +437,22 @@ impl ColumnarCellAppender {
             ));
         }
         let b = &mut self.batch;
+        let refused = match b.severity_text.try_push(fields.severity_text.as_bytes()) {
+            Err(e) => Some(("severity_text", e)),
+            Ok(()) => b
+                .body
+                .try_push(fields.body.as_bytes())
+                .err()
+                .map(|e| ("body", e)),
+        };
+        if let Some((column, e)) = refused {
+            return self.refuse(CellAppendError::Batch(limit_exceeded(column, e)));
+        }
+        let b = &mut self.batch;
         b.ts_ns.push(fields.ts_ns);
         b.observed_ts_ns.push(fields.observed_ts_ns);
         b.severity_num.push(fields.severity_num);
         b.flags.push(fields.flags);
-        b.severity_text.push(fields.severity_text.as_bytes());
-        b.body.push(fields.body.as_bytes());
         match &fields.trace_id {
             Some(t) => {
                 b.trace_id.extend_from_slice(t);
@@ -472,7 +474,9 @@ impl ColumnarCellAppender {
 
     /// The piece: the stream directory sorted by id, `stream_refs` remapped
     /// to ranks in it, and the dynamic columns sorted by `(name, type)` with
-    /// their validity padded to the row count.
+    /// their validity padded to the row count. Every buffer is shrunk to its
+    /// length, so the piece holds no spare capacity (test
+    /// `a_finished_piece_holds_no_spare_capacity`).
     pub fn finish(self) -> Result<ColumnarLogBatch, CellAppendError> {
         self.live()?;
         if self.open.is_some() {
@@ -513,6 +517,7 @@ impl ColumnarCellAppender {
                 }
             })
             .collect();
+        batch.shrink_to_fit();
         Ok(batch)
     }
 }
@@ -523,7 +528,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::record::{LogRecord, canonical_value_bytes, stream_attrs_bytes};
+    use crate::record::{LogRecord, stream_attrs_bytes};
     use crate::writer::{ObjectIdentity, RlogConfig, RlogWriter};
 
     /// Few names, so a record often repeats one, with the same type or another.
@@ -691,27 +696,6 @@ mod tests {
         w.finish().expect("the writer encodes the batch")
     }
 
-    /// `got == want`, with residual values compared by their canonical bytes:
-    /// `AttrValue`'s own `==` holds a NaN unequal to itself, so the derived
-    /// batch equality cannot hold for a residual carrying one.
-    fn assert_same_batch(got: &ColumnarLogBatch, want: &ColumnarLogBatch) {
-        let canonical = |b: &ColumnarLogBatch| -> Vec<Vec<(String, Vec<u8>)>> {
-            b.residual_attrs
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|(k, v)| (k.clone(), canonical_value_bytes(v)))
-                        .collect()
-                })
-                .collect()
-        };
-        assert_eq!(canonical(got), canonical(want), "residual_attrs");
-        let (mut got, mut want) = (got.clone(), want.clone());
-        got.residual_attrs.clear();
-        want.residual_attrs.clear();
-        assert_eq!(got, want);
-    }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -721,7 +705,7 @@ mod tests {
             let mut app = ColumnarCellAppender::new(usize::MAX);
             append(&mut app, &case).expect("append");
             let got = app.finish().expect("finish");
-            assert_same_batch(&got, &want);
+            prop_assert_eq!(&got, &want);
             got.validate_structure().expect("validate_structure accepts the piece");
             got.validate().expect("validate accepts the piece");
             if got.num_rows > 0 {
@@ -735,10 +719,10 @@ mod tests {
             limit in 0usize..24,
         ) {
             let want = ColumnarLogBatch::try_from_rows_with_limit(&case.rows, limit);
-            let mut app = ColumnarCellAppender::with_byte_limit(usize::MAX, limit);
+            let mut app = ColumnarCellAppender::with_byte_limits(usize::MAX, limit, VAR_BYTES_MAX);
             let appended = append(&mut app, &case);
             match (want, appended) {
-                (Ok(want), Ok(())) => assert_same_batch(&app.finish().expect("finish"), &want),
+                (Ok(want), Ok(())) => prop_assert_eq!(app.finish().expect("finish"), want),
                 (Err(want), Err(CellAppendError::Batch(got))) => {
                     prop_assert_eq!(format!("{got:?}"), format!("{want:?}"));
                     prop_assert!(matches!(app.finish(), Err(CellAppendError::Poisoned)));
@@ -828,6 +812,218 @@ mod tests {
             .expect("start");
         app.begin_record().expect("begin");
         assert!(matches!(app.finish(), Err(CellAppendError::OutOfOrder(_))));
+
+        let mut app = ColumnarCellAppender::new(8);
+        app.start_stream(LogStreamId([1; 16]), &blob(1, false))
+            .expect("start");
+        app.begin_record().expect("begin");
+        let refused = app.start_stream(LogStreamId([2; 16]), &blob(2, false));
+        assert!(
+            matches!(
+                refused,
+                Err(CellAppendError::OutOfOrder(
+                    "start_stream while a record is open"
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert!(matches!(app.begin_record(), Err(CellAppendError::Poisoned)));
+
+        let mut app = ColumnarCellAppender::new(8);
+        app.start_stream(LogStreamId([1; 16]), &blob(1, false))
+            .expect("start");
+        let refused = app.end_record(&fields());
+        assert!(
+            matches!(
+                refused,
+                Err(CellAppendError::OutOfOrder(
+                    "end_record with no record open"
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(app.num_rows(), 0);
+        assert!(matches!(app.finish(), Err(CellAppendError::Poisoned)));
+    }
+
+    /// One record in stream 1 with these text fields.
+    fn one_record(app: &mut ColumnarCellAppender, severity_text: &str, body: &str) {
+        app.start_stream(LogStreamId([1; 16]), &blob(1, false))
+            .expect("start");
+        app.begin_record().expect("begin");
+        app.end_record(&RecordFields {
+            severity_text,
+            body,
+            ..fields()
+        })
+        .expect("a record within the text limit");
+    }
+
+    #[test]
+    fn an_oversize_body_or_severity_text_is_refused() {
+        for column in ["severity_text", "body"] {
+            let mut app = ColumnarCellAppender::with_byte_limits(8, VAR_BYTES_MAX, 8);
+            one_record(&mut app, "INFO", "abcd");
+            app.begin_record().expect("begin");
+            // Five more bytes take the column to nine, one past its limit of 8.
+            let (severity_text, body) = match column {
+                "severity_text" => ("WARN!", ""),
+                _ => ("", "efghi"),
+            };
+            let refused = app.end_record(&RecordFields {
+                severity_text,
+                body,
+                ..fields()
+            });
+            let Err(CellAppendError::Batch(LogSegError::LimitExceeded(detail))) = &refused else {
+                panic!("{column}: {refused:?}");
+            };
+            assert!(
+                detail.starts_with(&format!("column {column:?}: a 5-byte value")),
+                "{detail}"
+            );
+            assert!(
+                matches!(app.finish(), Err(CellAppendError::Poisoned)),
+                "{column}: the refusal poisons the appender"
+            );
+        }
+
+        // At the limit exactly, the record is stored.
+        let mut app = ColumnarCellAppender::with_byte_limits(8, VAR_BYTES_MAX, 8);
+        one_record(&mut app, "INFO", "abcd");
+        app.begin_record().expect("begin");
+        app.end_record(&RecordFields {
+            severity_text: "WARN",
+            body: "efgh",
+            ..fields()
+        })
+        .expect("eight bytes in each column");
+        let piece = app.finish().expect("finish");
+        assert_eq!(piece.body.get(1), b"efgh");
+        piece.validate().expect("validate accepts the piece");
+    }
+
+    #[test]
+    fn a_batch_holding_a_nan_residual_equals_itself() {
+        let nan = AttrValue::F64(f64::NAN);
+        let records = [LogRecord {
+            stream_id: LogStreamId([1; 16]),
+            stream_attrs: blob(1, false),
+            ts_ns: 0,
+            observed_ts_ns: 0,
+            severity_num: 0,
+            severity_text: String::new(),
+            body: String::new(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: vec![("x".to_owned(), nan.clone()), ("x".to_owned(), nan)],
+        }];
+        let batch = ColumnarLogBatch::try_from_rows(&records).expect("batch");
+        assert_eq!(
+            batch.residual_attrs[0].len(),
+            1,
+            "the second NaN is residual"
+        );
+        assert_eq!(batch, batch.clone());
+
+        // Bit patterns, not numeric equality: -0.0 is not 0.0.
+        let mut other = batch.clone();
+        other.residual_attrs[0][0].1 = AttrValue::F64(-0.0);
+        let mut zero = batch.clone();
+        zero.residual_attrs[0][0].1 = AttrValue::F64(0.0);
+        assert_ne!(other, zero);
+        assert_ne!(batch, zero);
+    }
+
+    /// The heap bytes `piece` would hold with every buffer at its length:
+    /// a clone allocates each buffer at its length.
+    fn exact_heap_bytes(piece: &ColumnarLogBatch) -> usize {
+        piece.clone().heap_bytes()
+    }
+
+    /// `rows` records of ADR-2467's sparse shape (ten `Str` attributes per
+    /// record drawn from `keys` distinct keys, over 100 streams), the shape
+    /// of ravel-ingest's `mixed_shape_memory` test.
+    fn sparse_piece(rows: usize, keys: usize) -> ColumnarLogBatch {
+        const ATTRS: usize = 10;
+        let mut app = ColumnarCellAppender::new(usize::MAX);
+        for row in 0..rows {
+            let s = (row % 100) as u8;
+            app.start_stream(LogStreamId([s; 16]), &blob(s, false))
+                .expect("start");
+            app.begin_record().expect("begin");
+            let value = format!("value-{}", row % 997);
+            let mut taken = Vec::with_capacity(ATTRS);
+            let mut j = 0u64;
+            while taken.len() < ATTRS {
+                let x = (row as u64)
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(j * 1_442_695_040_888_963_407);
+                let k = ((x >> 17) as usize + j as usize * (keys / ATTRS).max(1)) % keys;
+                j += 1;
+                if !taken.contains(&k) {
+                    taken.push(k);
+                    app.attr(&format!("attr.{k:05}"), CellValue::Str(&value))
+                        .expect("cell");
+                }
+            }
+            let body = format!("log line {row}");
+            app.end_record(&RecordFields {
+                ts_ns: row as i64,
+                observed_ts_ns: row as i64,
+                severity_num: 9,
+                severity_text: "INFO",
+                body: &body,
+                ..fields()
+            })
+            .expect("end");
+        }
+        app.finish().expect("finish")
+    }
+
+    #[test]
+    fn a_finished_piece_holds_no_spare_capacity() {
+        let piece = sparse_piece(1_024, 1_000);
+        assert_eq!(piece.num_rows, 1_024);
+        assert_eq!(piece.dyn_columns.len(), 1_000);
+        assert_eq!(
+            piece.heap_bytes(),
+            exact_heap_bytes(&piece),
+            "finish leaves no spare capacity"
+        );
+        // 498,970 bytes when measured, 627,622 before finish shrank the
+        // piece. The band is +/- 10% of the former and excludes the latter.
+        let heap = piece.heap_bytes();
+        assert!(
+            (449_073..=548_867).contains(&heap),
+            "heap {heap} outside 449,073..=548,867"
+        );
+
+        // A piece with residuals and every value kind holds none either.
+        let mut app = ColumnarCellAppender::new(usize::MAX);
+        app.start_stream(LogStreamId([1; 16]), &blob(1, false))
+            .expect("start");
+        for i in 0..37 {
+            app.begin_record().expect("begin");
+            app.attr("s", CellValue::Str("abc")).expect("cell");
+            app.attr("s", CellValue::Str("residual")).expect("residual");
+            app.attr("i", CellValue::I64(i)).expect("cell");
+            app.attr("f", CellValue::F64(0.5)).expect("cell");
+            app.attr("b", CellValue::Bool(true)).expect("cell");
+            app.attr("y", CellValue::Bytes(b"xy")).expect("cell");
+            let list = AttrValue::List(vec![AttrValue::I64(i)]);
+            app.attr("l", CellValue::Attr(&list)).expect("cell");
+            app.end_record(&RecordFields {
+                body: "body",
+                trace_id: Some([7; 16]),
+                span_id: Some([8; 8]),
+                ..fields()
+            })
+            .expect("end");
+        }
+        let piece = app.finish().expect("finish");
+        assert_eq!(piece.heap_bytes(), exact_heap_bytes(&piece));
     }
 
     #[test]

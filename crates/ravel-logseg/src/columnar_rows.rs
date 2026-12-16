@@ -68,7 +68,7 @@ impl LogRowRef for LogRecord {
 }
 
 /// No column yet for this `(name, type)`.
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// A dynamic column under construction. `name` borrows the first row that
 /// carried it and is copied once, when the column is materialized.
@@ -83,7 +83,7 @@ struct Col<'a> {
 }
 
 /// The index of `ty` in a name's per-type column slots.
-fn type_slot(ty: FieldType) -> usize {
+pub(crate) fn type_slot(ty: FieldType) -> usize {
     match ty {
         FieldType::Str => 0,
         FieldType::I64 => 1,
@@ -297,7 +297,7 @@ impl ColumnarLogBatch {
 
 /// An empty cell buffer of type `ty`, a `Str`/`Bytes` one refusing values past
 /// `limit` bytes.
-fn new_cells(ty: FieldType, limit: usize) -> DynCells {
+pub(crate) fn new_cells(ty: FieldType, limit: usize) -> DynCells {
     let mut cells = DynCells::new(ty);
     match &mut cells {
         DynCells::Str(v) => *v = VarBytes::with_byte_limit(0, 0, limit),

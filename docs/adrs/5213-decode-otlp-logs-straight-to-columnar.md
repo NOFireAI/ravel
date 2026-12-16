@@ -411,11 +411,15 @@ records the change and the figures. Both arms go through a one-shard
 1,024-row pieces with no distinct-column cap, each handed to
 `submit_pieces`, then flushed (ravel-ingest `tests/mixed_shape_memory.rs`).
 
-The gate holds at 20,000 rows with K = 100 (21.0 MB against 26.5 MB) and
-K = 10,000 (51.0 MB against 73.2 MB), and at 200,000 rows with K = 1,000
-(201.0 MB against 270.9 MB). It misses at 20,000 rows with K = 1,000
-(33.1 MB against 29.4 MB, 12.7% above), which the test pins as a band.
+Measured 2026-12-16, after `ColumnarCellAppender::finish` began shrinking
+each piece to its length (#5246), the gate holds at 20,000 rows with
+K = 100 (20.1 MB against 26.5 MB) and K = 10,000 (47.6 MB against
+73.2 MB), and at 200,000 rows with K = 1,000 (176.8 MB against 270.9 MB).
+It misses at 20,000 rows with K = 1,000 (30.6 MB against 29.4 MB, 4.1%
+above), which the test pins as a band. Before the shrink the pieces read
+21.0, 33.1, 51.0 and 201.0 MB.
 
-T4 (#5222) must re-run the pieces arm at the piece size and the
-distinct-column cap its walker picks, and bring the K = 1,000 shape under
-the row flush or record why it cannot.
+That run is T4's (#5222) re-run, at 1,024-row pieces and no column cap.
+The walker hands one piece per shard per request, and the distinct-column
+cap is T5's to pick. T5 re-runs the pieces arm at the cap it picks, and
+brings the K = 1,000 shape under the row flush or records why it cannot.
