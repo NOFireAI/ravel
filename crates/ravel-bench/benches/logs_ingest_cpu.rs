@@ -17,8 +17,8 @@ mod logs_ingest_cpu;
 use std::time::Duration;
 
 use logs_ingest_cpu::{
-    Fixture, FixtureBuilds, FixtureConfig, Mode, RequestShape, RunConfig, checks, inside_band,
-    loadavg, now_ns, report_json, report_table, run,
+    Fixture, FixtureBuilds, FixtureConfig, Mode, RequestShape, RunConfig, checks,
+    cpu_band_flags_note, inside_band, loadavg, now_ns, report_json, report_table, run,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -104,6 +104,14 @@ fn parse_args() -> Result<Args, String> {
         return Err("--lines, --reps and --clients must be non-zero".to_string());
     }
     args.cpu_band = args.shape.expected_cpu_us_per_line();
+    if let Some(note) = cpu_band_flags_note(
+        args.shape,
+        args.enforce_cpu_band,
+        args.gzip,
+        args.run.declare_typed_columns,
+    ) {
+        eprintln!("{note}");
+    }
     if !band_given {
         args.run.rows_per_object_band = args.shape.rows_per_object_band();
         if args.run.max_flush_delay.is_some() {
