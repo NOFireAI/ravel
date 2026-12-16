@@ -3802,6 +3802,13 @@ mod tests {
             configured, inherited,
             "the request timeout must be deliberately set, not inherited (30s)"
         );
+        // No stall timeout: reqwest's `read_timeout` also bounds a PUT from
+        // send to response headers, whatever its upload progress.
+        assert_eq!(
+            builder.get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ReadTimeout)),
+            None,
+            "the data-plane client must carry no read timeout"
+        );
     }
 
     /// A non-default value set through the config mechanism ([`S3HttpConfig`],

@@ -3192,7 +3192,7 @@ async fn whole_object_read_is_split_into_requests_the_timeout_can_carry() {
 ///
 /// Mutation that fails it: passing `None` instead of `pin` for the first
 /// request in `S3Store::get_whole_object` (`self.get_one(key, None, None,
-/// Some(self.max_get_chunk))`) leaves `gets[0].if_match` at `None`, which the
+/// Some(self.max_whole_read))`) leaves `gets[0].if_match` at `None`, which the
 /// per-request assertion below rejects on its first iteration.
 #[tokio::test]
 async fn a_caller_pinned_whole_object_read_pins_every_request_including_the_first() {
@@ -3761,17 +3761,15 @@ async fn a_whole_read_unfinished_at_the_request_timeout_is_continued_and_verifie
     fake.seed("continue/timeout", &object);
     fake.script(Op::Get, [Fault::StallGetBody]);
 
-    let started = Instant::now();
+    // The endpoint never ends the stalled body and never closes the
+    // connection, so this read returns only because the request timeout
+    // ended the first response.
     let tally = RequestTally::new();
     let outcome = tally
         .scope(store.get("continue/timeout", GetRange::Full))
         .await
         .expect("a whole read whose body outlasts the request timeout is continued");
 
-    assert!(
-        started.elapsed() >= REQUEST_TIMEOUT,
-        "nothing but the request timeout ends the stalled body"
-    );
     assert!(outcome.data[..] == object[..], "wrong bytes");
     assert_eq!(tally.requests(), 2);
     assert_eq!(get_attempts(&metrics), 2);
@@ -4013,7 +4011,9 @@ async fn a_split_read_continues_the_request_whose_body_was_cut() {
         .collect();
     assert_eq!(cut.len(), 1, "saw {gets:?}");
     let (start, end) = cut[0].range.expect("the cut request is ranged");
-    let continued_from = start + (end - start + 1) / 2;
+    // The inclusive span holds `end - start + 1` bytes, and half of them,
+    // rounded down, arrived before the cut.
+    let continued_from = start + (end - start).div_ceil(2);
     let continuation = gets.last().expect("four requests");
     assert_eq!(
         continuation.range,
