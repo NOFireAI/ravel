@@ -14,9 +14,8 @@
 # scratch copy of that whole subtree, with only the file(s) under test
 # mutated per case.
 #
-# All four of deploy/k8s's registry images are pinned: three mirror the exact
-# digest ci.yml already pins for the same image, and curlimages/curl was
-# resolved from the registry. The committed tree passes every category, which
+# Both of deploy/k8s's registry images (rustfs and aws-cli) are pinned, each
+# to the exact digest ci.yml already pins for the same image. The committed tree passes every category, which
 # is what the cases below assert; each seeds its own bad input instead.
 #
 # No `sed -i`: GNU sed requires a bare `-i` (in-place, no backup) while BSD
@@ -268,7 +267,7 @@ d="$(new_tree docker-run-wrong-count)"
 mutate "${d}/.github/workflows/dr-rehearsal.yml" \
   '/^          docker run -d --name rustfs \\$/,/^            ghcr\.io\/rustfs\/rustfs:1\.0\.0@sha256:/d'
 check "removing a docker run line fails the docker-run-image count assertion" \
-  "${d}" 1 "found 12 docker run/pull/create image references, expected exactly 13"
+  "${d}" 1 "found 11 docker run/pull/create image references, expected exactly 12"
 
 # A second invocation on the same logical line is scanned too. Chaining with
 # && is ordinary shell, and a scanner that stops at the first `docker` on the
@@ -604,15 +603,15 @@ check "kind_local_tag_is_exempt: exempt marker is used, not [UNPINNED]" \
 
 # Removing a k8s manifest image line must fail both the total-count and the
 # pin-required-count assertions, not silently scan fewer references. Deleting
-# rustfs.yaml's (pin-required) RustFS image line drops the total from 7 to 6
-# and the pin-required count from 4 to 3.
+# rustfs.yaml's (pin-required) RustFS image line drops the total from 5 to 4
+# and the pin-required count from 2 to 1.
 d="$(new_tree k8s-wrong-count)"
 mutate "${d}/deploy/k8s/rustfs.yaml" \
   '/^          image: ghcr\.io\/rustfs\/rustfs:/d'
 check "removing a k8s manifest image line fails the k8s total-count assertion" \
-  "${d}" 1 "found 6 k8s manifest image references, expected exactly 7"
+  "${d}" 1 "found 4 k8s manifest image references, expected exactly 5"
 check "removing a k8s manifest image line also fails the k8s pin-required-count assertion" \
-  "${d}" 1 "found 3 pin-required k8s manifest image references, expected exactly 4"
+  "${d}" 1 "found 1 pin-required k8s manifest image references, expected exactly 2"
 
 # --- seventh category: the s3s-fs binary's sha256 pin in run.sh -------------
 
