@@ -19,7 +19,8 @@ use ravel_codec::count_index::{
 };
 use ravel_codec::didx::{
     COUNT_INDEX_GRAMMAR_VERSION, CountIndexBinding, CountIndexMeta, CoveredObject, DictEntry,
-    DidxError, FORM_BITSET, FORM_DENSE, MAX_BUILDER_ID_BYTES, MAX_OBJECTS, ParsedTail, Section,
+    DidxError, FORM_BITSET, FORM_DENSE, MAX_BUILDER_ID_BYTES, MAX_NEED_MORE_BYTES, MAX_OBJECTS,
+    ParsedTail, Section,
     TAIL_READ_BYTES, TailRead, Unsupported, cidx_key, decode_dict_block, decode_payload,
     encode_count_index, parse_tail, payload_form_for,
 };
@@ -113,21 +114,33 @@ fn read_tail(
     object: &[u8],
     expected: &CountIndexBinding,
 ) -> Result<(ParsedTail, Vec<Range<u64>>), DidxError> {
+    read_tail_from(object, tail_of(object).len(), expected)
+}
+
+/// [`read_tail`] from a first read of the object's last `first` bytes. Each
+/// range asked for is at most `MAX_NEED_MORE_BYTES`.
+fn read_tail_from(
+    object: &[u8],
+    first: usize,
+    expected: &CountIndexBinding,
+) -> Result<(ParsedTail, Vec<Range<u64>>), DidxError> {
     let size = object.len() as u64;
-    let mut start = object.len() - tail_of(object).len();
+    let mut start = object.len() - first;
     let mut extra = Vec::new();
-    for _ in 0..3 {
+    // Trailer, prefix, META and OBJECTS at most.
+    for _ in 0..4 {
         match parse_tail(&object[start..], size, expected)? {
             TailRead::Parsed(t) => return Ok((*t, extra)),
             TailRead::NeedMore(r) => {
                 assert_eq!(r.end, start as u64, "NeedMore ends where the bytes start");
                 assert!(r.start < r.end);
+                assert!(r.end - r.start <= MAX_NEED_MORE_BYTES, "{r:?}");
                 start = r.start as usize;
                 extra.push(r);
             }
         }
     }
-    panic!("parse_tail asked for more three times");
+    panic!("parse_tail asked for more four times");
 }
 
 fn slice(object: &[u8], r: &Range<u64>) -> Vec<u8> {
@@ -228,6 +241,91 @@ fn reseal(
     out.extend_from_slice(&header);
     out.extend_from_slice(&dir);
     out.extend_from_slice(&object[object.len() - TRAILER_LEN..]);
+    out
+}
+
+/// The section kind bytes, in directory order.
+const SECTION_KINDS: [u8; SECTIONS] = [2, 4, 1, 3, 5];
+/// A directory listing a five-section body in object order.
+const IN_ORDER: [usize; SECTIONS] = [0, 1, 2, 3, 4];
+
+/// An object's header bytes and its sections as `(kind, bytes)`, in object
+/// order.
+fn parts(object: &[u8]) -> (Vec<u8>, Vec<(u8, Vec<u8>)>) {
+    let l = layout(object);
+    let sections = SECTION_KINDS
+        .iter()
+        .zip(&l.sections)
+        .map(|(&k, r)| (k, object[r.clone()].to_vec()))
+        .collect();
+    (object[l.header.clone()].to_vec(), sections)
+}
+
+/// What [`assemble`] writes.
+struct Frame<'a> {
+    version: u8,
+    kind: u8,
+    header: &'a [u8],
+    /// Sections, in object order.
+    body: &'a [(u8, Vec<u8>)],
+    /// The directory's entries, as indexes into `body`.
+    dir_order: &'a [usize],
+    /// Bytes between the directory and the trailer.
+    extra: &'a [u8],
+    /// Edits the prefix before `header_crc32c` is computed over it.
+    edit_prefix: fn(&mut [u8; PREFIX_LEN]),
+}
+
+/// A container version 1, kind 1 frame of `body`.
+fn frame<'a>(header: &'a [u8], body: &'a [(u8, Vec<u8>)], dir_order: &'a [usize]) -> Frame<'a> {
+    Frame {
+        version: 1,
+        kind: 1,
+        header,
+        body,
+        dir_order,
+        extra: &[],
+        edit_prefix: |_| {},
+    }
+}
+
+/// Writes a container with every crc valid, laid out as the doc states: the
+/// sections, then the prefix (`dir_len` and `dir_crc32c` of the directory
+/// written, then `edit_prefix`), the header, the directory, `extra` and the
+/// trailer.
+fn assemble(f: &Frame) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    for (_, bytes) in f.body {
+        offsets.push(out.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    let mut dir = Vec::new();
+    for &i in f.dir_order {
+        let (kind, bytes) = &f.body[i];
+        dir.push(*kind);
+        dir.extend_from_slice(&offsets[i].to_le_bytes());
+        dir.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        dir.extend_from_slice(&crc32c::crc32c(bytes).to_le_bytes());
+    }
+    let prefix_offset = (out.len() as u64).to_le_bytes();
+    let mut prefix = [0u8; PREFIX_LEN];
+    prefix[..4].copy_from_slice(b"RDX1");
+    prefix[4] = f.version;
+    prefix[5] = f.kind;
+    prefix[8..12].copy_from_slice(&(f.header.len() as u32).to_le_bytes());
+    prefix[12..16].copy_from_slice(&(dir.len() as u32).to_le_bytes());
+    prefix[20..24].copy_from_slice(&crc32c::crc32c(&dir).to_le_bytes());
+    (f.edit_prefix)(&mut prefix);
+    let hcrc = crc32c::crc32c_append(crc32c::crc32c(&prefix[..16]), f.header);
+    prefix[16..20].copy_from_slice(&hcrc.to_le_bytes());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(f.header);
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(f.extra);
+    out.extend_from_slice(&prefix_offset);
+    out.extend_from_slice(&crc32c::crc32c(&prefix_offset).to_le_bytes());
+    out.extend_from_slice(b"RDXT");
     out
 }
 
@@ -445,17 +543,27 @@ fn cidx_each_range_validates() {
 
     // Every byte of the tail. A byte under a crc fails that crc, so the
     // reason names it: a check of the bytes' grammar alone does not pass
-    // here. The prefix's magic, reserved bytes and lengths are checked as
-    // the prefix; its container version, kind and header_crc32c under the
-    // header's crc; its dir_crc32c against the directory.
+    // here. The prefix's magic is checked as the prefix; its bytes 4..16
+    // and header_crc32c under the header's crc, before the container
+    // version is read; its dir_crc32c against the directory.
     let p = l.prefix_offset;
+    // A header_len flip either still ends the header before the trailer,
+    // and fails the header's crc, or does not, and the prefix is refused
+    // before any crc can be located.
+    for at in p + 8..p + 12 {
+        let (section, reason) = corrupt_reason(read(&flip(at)));
+        match section {
+            Section::Header => assert!(reason.contains("crc32c"), "byte {at}: {reason}"),
+            Section::Prefix => assert!(reason.contains("past the trailer"), "byte {at}: {reason}"),
+            other => panic!("byte {at}: {other:?} {reason}"),
+        }
+    }
     let regions = [
         (n - TRAILER_LEN..n - 4, Section::Trailer, true),
         (n - 4..n, Section::Trailer, false),
         (p..p + 4, Section::Prefix, false),
-        (p + 4..p + 6, Section::Header, true),
-        (p + 6..p + 16, Section::Prefix, false),
-        (p + 16..p + 20, Section::Header, true),
+        (p + 4..p + 8, Section::Header, true),
+        (p + 12..p + 20, Section::Header, true),
         (p + 20..p + 24, Section::Directory, true),
         (l.header.clone(), Section::Header, true),
         (l.dir.clone(), Section::Directory, true),
@@ -617,29 +725,117 @@ fn header_field_mismatch_is_corrupt() {
 
 #[test]
 fn unknown_container_kind_or_grammar_is_incompatible() {
+    use Unsupported::*;
     let (object, _) = fixture();
-    let incompatible = |o: &[u8]| match read_tail(o, &binding()) {
-        Err(DidxError::Incompatible { what, .. }) => what,
-        other => panic!("expected Incompatible, got {other:?}"),
-    };
-    let o = reseal(&object, |p, _, _| p[4] = 2);
-    assert_eq!(incompatible(&o), Unsupported::ContainerVersion);
-    let o = reseal(&object, |p, _, _| p[5] = 2);
-    assert_eq!(incompatible(&o), Unsupported::Kind);
-    let o = reseal(&object, |_, _, s| {
-        s[2][..2].copy_from_slice(&2u16.to_le_bytes())
-    });
-    assert_eq!(incompatible(&o), Unsupported::GrammarVersion);
-    let o = reseal(&object, |_, h, _| h.tokenizer_rules = 2);
-    assert_eq!(incompatible(&o), Unsupported::Tokenizer);
-    let o = reseal(&object, |_, h, _| h.tokenizer_tables[0] ^= 1);
-    assert_eq!(incompatible(&o), Unsupported::Tokenizer);
-    let o = reseal(&object, |_, h, _| h.binding_kind = 2);
-    assert_eq!(incompatible(&o), Unsupported::BindingKind);
-    let o = reseal(&object, |_, h, _| h.column_id = "attrs".into());
-    assert_eq!(incompatible(&o), Unsupported::Column);
-    let o = reseal(&object, |_, h, _| h.token_class = 2);
-    assert_eq!(incompatible(&o), Unsupported::TokenClass);
+    let (header, body) = parts(&object);
+    assert_eq!(assemble(&frame(&header, &body, &IN_ORDER)), object);
+
+    // META of a grammar version 2, of another length than version 1's.
+    let mut v2 = body.clone();
+    v2[META].1 = vec![2, 0, 0xa5, 0x5a, 7];
+    let mut sixth = v2.clone();
+    sixth.push((6, b"a section grammar 1 does not have".to_vec()));
+    let mut meta_first = v2.clone();
+    meta_first.rotate_right(1);
+    let kind2_body = vec![(1u8, b"abc".to_vec())];
+    let v2_header: &[u8] = b"a container version 2 header";
+
+    let cases: Vec<(&str, Vec<u8>, Unsupported)> = vec![
+        (
+            "container version 2",
+            reseal(&object, |p, _, _| p[4] = 2),
+            ContainerVersion,
+        ),
+        (
+            "container version 2 using the reserved bytes, both length-free \
+             prefix words and bytes between the directory and the trailer",
+            assemble(&Frame {
+                version: 2,
+                header: v2_header,
+                extra: &[0xee; 13],
+                edit_prefix: |p| {
+                    p[6..8].copy_from_slice(&[7, 9]);
+                    p[12..16].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+                    p[20..24].copy_from_slice(&[1, 2, 3, 4]);
+                },
+                ..frame(&header, &body, &IN_ORDER)
+            }),
+            ContainerVersion,
+        ),
+        ("kind 2", reseal(&object, |p, _, _| p[5] = 2), Kind),
+        (
+            "kind 2 with a smaller directory and header",
+            assemble(&Frame {
+                kind: 2,
+                header: b"k2",
+                ..frame(&header, &kind2_body, &[0])
+            }),
+            Kind,
+        ),
+        (
+            "grammar version 2",
+            assemble(&frame(&header, &v2, &IN_ORDER)),
+            GrammarVersion,
+        ),
+        (
+            "grammar version 2 with a sixth section",
+            assemble(&frame(&header, &sixth, &[0, 1, 2, 3, 4, 5])),
+            GrammarVersion,
+        ),
+        (
+            "grammar version 2 with a reordered directory",
+            assemble(&frame(&header, &v2, &[4, 3, 2, 1, 0])),
+            GrammarVersion,
+        ),
+        (
+            "grammar version 2 with META first in the object",
+            assemble(&frame(&header, &meta_first, &IN_ORDER)),
+            GrammarVersion,
+        ),
+        (
+            "20-byte tokenizer_tables",
+            reseal(&object, |_, h, _| h.tokenizer_tables.extend([0; 4])),
+            Tokenizer,
+        ),
+        (
+            "tokenizer rules",
+            reseal(&object, |_, h, _| h.tokenizer_rules = 2),
+            Tokenizer,
+        ),
+        (
+            "tokenizer tables",
+            reseal(&object, |_, h, _| h.tokenizer_tables[0] ^= 1),
+            Tokenizer,
+        ),
+        (
+            "binding kind",
+            reseal(&object, |_, h, _| h.binding_kind = 2),
+            BindingKind,
+        ),
+        (
+            "column",
+            reseal(&object, |_, h, _| h.column_id = "attrs".into()),
+            Column,
+        ),
+        (
+            "token class",
+            reseal(&object, |_, h, _| h.token_class = 2),
+            TokenClass,
+        ),
+    ];
+    // Every case is checked before the assertion, so a run lists each one
+    // that misreads. Each is read from the usual tail and from a first read
+    // of the trailer alone.
+    let mut wrong = Vec::new();
+    for (name, o, want) in &cases {
+        for first in [tail_of(o).len(), TRAILER_LEN] {
+            match read_tail_from(o, first, &binding()) {
+                Err(DidxError::Incompatible { what, .. }) if what == *want => {}
+                other => wrong.push(format!("{name} (first read {first}): {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
     // The same bytes changed without resealing fail their crc: corrupt, not
     // incompatible.
@@ -655,6 +851,10 @@ fn unknown_container_kind_or_grammar_is_incompatible() {
 /// The worst case for the tail: every first term in SPARSE 64 bytes and the
 /// longest builder id.
 fn wide_object(object_count: usize, term_count: usize) -> Vec<u8> {
+    wide_object_under(object_count, term_count, TOKENIZER_ID)
+}
+
+fn wide_object_under(object_count: usize, term_count: usize, tokenizer: TokenizerId) -> Vec<u8> {
     let total = object_count as u64;
     let df = total / 16 + 1;
     let mut terms = Terms::new();
@@ -667,9 +867,115 @@ fn wide_object(object_count: usize, term_count: usize) -> Vec<u8> {
         builder_id: "b".repeat(MAX_BUILDER_ID_BYTES),
     };
     let blocks = objects(&vec![1; object_count]);
-    encode_count_index(&binding(), &blocks, &output(total, &terms), &m)
+    let mut out = output(total, &terms);
+    out.stats.tokenizer = tokenizer;
+    encode_count_index(&binding(), &blocks, &out, &m)
         .unwrap()
         .bytes
+}
+
+/// OBJECTS, SPARSE and META of the largest object the encoder writes take
+/// exactly the cap; a range one byte over it is refused, not fetched.
+#[test]
+fn need_more_is_capped_at_the_largest_tail_sections() {
+    assert_eq!(MAX_NEED_MORE_BYTES, 362_451);
+    let object = wide_object(MAX_OBJECTS, CI_CAP);
+    let l = layout(&object);
+    let held = (l.prefix_offset - l.sections[OBJECTS].start) as u64;
+    assert_eq!(held, MAX_NEED_MORE_BYTES);
+    let (tail, extra) = read_tail(&object, &binding()).unwrap();
+    assert_eq!(extra.len(), 1);
+    assert_eq!(tail.objects.len(), MAX_OBJECTS);
+
+    let last = |o: &[u8]| {
+        let n = o.len();
+        parse_tail(&o[n - TAIL_READ_BYTES as usize..], n as u64, &binding())
+    };
+    let need = |o: &[u8]| match last(o) {
+        Ok(TailRead::NeedMore(r)) => r.end - r.start,
+        other => panic!("expected NeedMore, got {other:?}"),
+    };
+    // OBJECTS grown under a valid crc, sized so the range lands on the cap.
+    let (header, body) = parts(&fixture().0);
+    let with_objects = |len: usize| {
+        let mut b = body.clone();
+        b[OBJECTS].1 = vec![0x33; len];
+        assemble(&frame(&header, &b, &IN_ORDER))
+    };
+    let probe = MAX_NEED_MORE_BYTES as usize;
+    let at_cap = probe + (MAX_NEED_MORE_BYTES - need(&with_objects(probe))) as usize;
+    assert_eq!(need(&with_objects(at_cap)), MAX_NEED_MORE_BYTES);
+    let (section, reason) = corrupt_reason(last(&with_objects(at_cap + 1)));
+    assert_eq!(section, Section::Directory);
+    assert!(reason.contains("at most 362451"), "{reason}");
+
+    // A prefix further back than the cap: refused at the trailer.
+    let far = vec![0; (MAX_NEED_MORE_BYTES + TAIL_READ_BYTES) as usize];
+    let o = assemble(&Frame {
+        extra: &far,
+        ..frame(&header, &body, &IN_ORDER)
+    });
+    assert_eq!(corrupt_section(last(&o)), Section::Trailer);
+}
+
+/// An index bound to another shard-hour, or under another tokenizer, is
+/// refused from the first tail read when OBJECTS starts before it.
+#[test]
+fn a_wrongly_bound_or_incompatible_index_costs_no_second_read() {
+    let first = |o: &[u8], want: &CountIndexBinding| {
+        let n = o.len();
+        parse_tail(&o[n - TAIL_READ_BYTES as usize..], n as u64, want)
+    };
+    let object = wide_object(1_800, CI_CAP);
+    assert!(matches!(
+        first(&object, &binding()),
+        Ok(TailRead::NeedMore(_))
+    ));
+    let mut want = binding();
+    want.shard += 1;
+    match first(&object, &want) {
+        Err(DidxError::Corrupt {
+            section: Section::Header,
+            reason,
+        }) => assert!(reason.contains("shard"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    let other = TokenizerId {
+        rules: TOKENIZER_ID.rules + 1,
+        tables: TOKENIZER_ID.tables,
+    };
+    let object = wide_object_under(1_800, CI_CAP, other);
+    assert!(matches!(
+        first(&object, &binding()),
+        Err(DidxError::Incompatible {
+            what: Unsupported::Tokenizer,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn encode_refuses_an_output_with_no_blocks() {
+    for blocks in [&[0u32][..], &[0, 0]] {
+        let r = encode_count_index(
+            &binding(),
+            &objects(blocks),
+            &output(0, &Terms::new()),
+            &meta(),
+        );
+        match r {
+            Err(DidxError::Encode(reason)) => assert!(reason.contains("no blocks"), "{reason}"),
+            other => panic!("{blocks:?}: {other:?}"),
+        }
+    }
+    let one = encode_count_index(
+        &binding(),
+        &objects(&[1]),
+        &output(1, &Terms::new()),
+        &meta(),
+    )
+    .unwrap();
+    assert!(read_tail(&one.bytes, &binding()).is_ok());
 }
 
 #[test]
