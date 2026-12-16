@@ -230,9 +230,27 @@ enum Fault {
     /// object's own ETag and a true prefix of the bytes asked for, so
     /// `object_store` can re-request the rest by range and splice it on.
     CutGetBody,
+    /// `get` only: [`Fault::CutGetBody`], except that after the first half of
+    /// the body the connection stays open and nothing more is sent on it.
+    StallGetBody,
+    /// `get` only: [`Fault::CutGetBody`], except that the connection is reset
+    /// (a TCP RST) instead of closed.
+    ResetGetBody,
+    /// `get` only: [`Fault::CutGetBody`], then the stored object is replaced
+    /// the way [`Fault::OverwriteAfterServing`] replaces it, so a re-request
+    /// for the rest of the body meets a new ETag.
+    CutGetBodyThenOverwrite,
+    /// `get` only, and not a failure: the whole body, sent as
+    /// [`TRICKLE_CHUNKS`] pieces with [`TRICKLE_GAP`] before each.
+    TrickleGetBody,
     /// Record the request and never answer it.
     Stall,
 }
+
+/// How [`Fault::TrickleGetBody`] paces a body: 16 pieces 50 ms apart, so the
+/// body takes 800 ms and no gap in it is longer than 50 ms.
+const TRICKLE_CHUNKS: usize = 16;
+const TRICKLE_GAP: Duration = Duration::from_millis(50);
 
 /// How a GET is served once faults have been resolved: the two ADR-1696 read
 /// paths a test needs to script are variations of a *successful* response, not
@@ -329,6 +347,10 @@ struct FakeState {
     /// grace period passes, so every request a client sends concurrently
     /// overlaps at the server.
     hold: Mutex<Option<(Vec<Op>, usize, Duration)>>,
+    /// When set to `(step, gap)`, the handler reads each request body with a
+    /// pause of `gap` after every `step` bytes, so a large upload keeps
+    /// moving for as long as the pauses add up to.
+    upload_throttle: Mutex<Option<(usize, Duration)>>,
 }
 
 /// One request's slot in [`FakeState::in_flight`], released on drop so a
@@ -585,6 +607,12 @@ impl FakeS3 {
     /// flight at once or `grace` passes, whichever comes first.
     fn hold(&self, ops: &[Op], target: usize, grace: Duration) {
         *self.state.hold.lock() = Some((ops.to_vec(), target, grace));
+    }
+
+    /// Read every request body from now on with a pause of `gap` after each
+    /// `step` bytes.
+    fn throttle_uploads(&self, step: usize, gap: Duration) {
+        *self.state.upload_throttle.lock() = Some((step, gap));
     }
 
     /// Wait until at least `target` requests are in flight.
@@ -848,25 +876,105 @@ fn drop_mid_response(headers: &HeaderMap) -> Response {
 /// stream short of the declared `Content-Length`.
 fn cut_after(sent: Body, conn: &ConnCut) -> Body {
     let conn = conn.clone();
-    let then_cut = futures::stream::once(async move {
-        conn.arm();
-        std::future::pending::<Result<Bytes, axum::Error>>().await
-    });
-    Body::from_stream(futures::StreamExt::chain(sent.into_data_stream(), then_cut))
+    silent_after(sent, move || conn.arm())
 }
 
-/// One accepted connection's cut switch, shared by its [`CuttableStream`] and
-/// by the handler serving a request on it (as its `ConnectInfo`).
+/// [`cut_after`], with the connection reset instead of shut down:
+/// [`CuttableStream`] fails the flush that follows `sent`, and hyper's close of
+/// the connection is then a TCP RST. The client receives the headers and
+/// `sent`, then a connection reset.
+fn reset_after(sent: Body, conn: &ConnCut) -> Body {
+    let conn = conn.clone();
+    silent_after(sent, move || conn.arm_reset())
+}
+
+/// A body that delivers `sent`, runs `then` once hyper has queued all of
+/// `sent`, and never yields again.
+fn silent_after(sent: Body, then: impl FnOnce() + Send + 'static) -> Body {
+    let then_silent = futures::stream::once(async move {
+        then();
+        std::future::pending::<Result<Bytes, axum::Error>>().await
+    });
+    Body::from_stream(futures::StreamExt::chain(
+        sent.into_data_stream(),
+        then_silent,
+    ))
+}
+
+/// `response` with its body sent as [`TRICKLE_CHUNKS`] pieces, each after a
+/// pause of [`TRICKLE_GAP`], under the `Content-Length` of the whole body.
+async fn trickled(response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    let piece = body.len().div_ceil(TRICKLE_CHUNKS).max(1);
+    let pieces = futures::stream::unfold(body, move |mut rest| async move {
+        if rest.is_empty() {
+            return None;
+        }
+        tokio::time::sleep(TRICKLE_GAP).await;
+        let next = rest.split_to(piece.min(rest.len()));
+        Some((Ok::<Bytes, std::io::Error>(next), rest))
+    });
+    Response::from_parts(parts, Body::from_stream(pieces))
+}
+
+/// Read a request body with a pause of `gap` after every `step` bytes.
+async fn read_throttled(body: Body, step: usize, gap: Duration) -> Bytes {
+    let mut frames = body.into_data_stream();
+    let mut data = Vec::new();
+    let mut next_pause = step;
+    while let Some(Ok(frame)) = futures::StreamExt::next(&mut frames).await {
+        data.extend_from_slice(&frame);
+        while data.len() >= next_pause {
+            tokio::time::sleep(gap).await;
+            next_pause += step;
+        }
+    }
+    Bytes::from(data)
+}
+
+/// Replace the object at `key` with one of the same length whose last byte
+/// differs, so every later request sees a new ETag.
+fn overwrite_last_byte(state: &FakeState, key: &str) {
+    if let Some(object) = state.objects.lock().get_mut(key) {
+        let mut replaced = object.to_vec();
+        let last = replaced
+            .last_mut()
+            .expect("an overwrite fault needs a non-empty object to replace");
+        *last ^= 0x01;
+        *object = Bytes::from(replaced);
+    }
+}
+
+/// One accepted connection's cut and reset switches, shared by its
+/// [`CuttableStream`] and by the handler serving a request on it (as its
+/// `ConnectInfo`).
 #[derive(Clone, Debug, Default)]
-struct ConnCut(Arc<AtomicBool>);
+struct ConnCut {
+    cut: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
+}
 
 impl ConnCut {
     fn arm(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cut.store(true, Ordering::SeqCst);
     }
 
     fn is_armed(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.cut.load(Ordering::SeqCst)
+    }
+
+    fn arm_reset(&self) {
+        self.reset.store(true, Ordering::SeqCst);
+    }
+
+    fn is_reset_armed(&self) -> bool {
+        self.reset.load(Ordering::SeqCst)
     }
 }
 
@@ -909,7 +1017,8 @@ impl Listener for CuttableListener {
 
 /// A TCP connection that passes every read and write through, and shuts its
 /// write side down at the first flush after its [`ConnCut`] is armed, once the
-/// flush has completed.
+/// flush has completed. Armed for a reset instead, that flush sets a zero
+/// linger on the socket and fails, so hyper's close of it sends a RST.
 struct CuttableStream {
     inner: tokio::net::TcpStream,
     cut: ConnCut,
@@ -951,6 +1060,10 @@ impl AsyncWrite for CuttableStream {
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
         std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_flush(cx))?;
+        if self.cut.is_reset_armed() {
+            self.inner.set_zero_linger()?;
+            return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+        }
         if self.cut.is_armed() {
             return std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
         }
@@ -1048,9 +1161,13 @@ async fn handle(
     // Read the request body before deciding anything: a fault response that
     // left an unread request body on the wire would look like a transport
     // failure to the client rather than the scripted status.
-    let data = axum::body::to_bytes(body, MAX_REQUEST_BODY)
-        .await
-        .unwrap_or_default();
+    let throttle = *state.upload_throttle.lock();
+    let data = match throttle {
+        Some((step, gap)) => read_throttled(body, step, gap).await,
+        None => axum::body::to_bytes(body, MAX_REQUEST_BODY)
+            .await
+            .unwrap_or_default(),
+    };
     // A DeleteObjects request names its keys in the body, not the path.
     let key = if op == Op::DeleteObjects {
         delete_objects_keys(&data).join(",")
@@ -1197,14 +1314,7 @@ async fn handle(
                 data,
                 GetBehavior::Normal,
             );
-            if let Some(object) = state.objects.lock().get_mut(&key) {
-                let mut replaced = object.to_vec();
-                let last = replaced
-                    .last_mut()
-                    .expect("an overwrite fault needs a non-empty object to replace");
-                *last ^= 0x01;
-                *object = Bytes::from(replaced);
-            }
+            overwrite_last_byte(&state, &key);
             response
         }
         Some(Fault::CutGetBody) => serve(
@@ -1217,6 +1327,52 @@ async fn handle(
             GetBehavior::CutBody,
         )
         .map(|sent| cut_after(sent, &conn)),
+        Some(Fault::StallGetBody) => serve(
+            &state,
+            op,
+            &key,
+            &query,
+            &headers,
+            data,
+            GetBehavior::CutBody,
+        )
+        .map(|sent| silent_after(sent, || ())),
+        Some(Fault::ResetGetBody) => serve(
+            &state,
+            op,
+            &key,
+            &query,
+            &headers,
+            data,
+            GetBehavior::CutBody,
+        )
+        .map(|sent| reset_after(sent, &conn)),
+        Some(Fault::CutGetBodyThenOverwrite) => {
+            let response = serve(
+                &state,
+                op,
+                &key,
+                &query,
+                &headers,
+                data,
+                GetBehavior::CutBody,
+            )
+            .map(|sent| cut_after(sent, &conn));
+            overwrite_last_byte(&state, &key);
+            response
+        }
+        Some(Fault::TrickleGetBody) => {
+            trickled(serve(
+                &state,
+                op,
+                &key,
+                &query,
+                &headers,
+                data,
+                GetBehavior::Normal,
+            ))
+            .await
+        }
         Some(Fault::Stall) => std::future::pending().await,
         Some(Fault::Pass) | None => serve(
             &state,
@@ -5043,26 +5199,37 @@ async fn a_retried_first_attempt_tallies_one_more_request() {
     }
 }
 
-/// A body cut mid-stream is not an error to the caller: `object_store`
-/// re-requests the bytes it has not received, by range, and that request is
-/// tallied with the one it replaces. The endpoint sends the first half of the
-/// body before it cuts, so the re-request starts at the middle.
+/// A body cut mid-stream is not an error to the caller: the bytes not
+/// received are re-requested by range, and that request is tallied with the
+/// one it replaces. The endpoint sends the first half of the body before it
+/// cuts, so the re-request starts at the middle. Who re-requests shows in the
+/// `If-Match`: the adapter's re-request for a whole-object read carries the
+/// first response's ETag, and `object_store`'s for a caller-sized range
+/// carries none.
 #[tokio::test]
 async fn a_body_cut_mid_stream_tallies_the_re_request_for_the_rest() {
     let fake = FakeS3::start().await;
     let (store, metrics, _) = tallied_store(&fake);
     let object = patterned(64);
     fake.seed("tally/cut", &object);
+    let etag = etag_of(&object);
 
     // (the read, the bytes it returns, the range of the request that is cut,
-    // the range of the re-request)
-    for (range, expected, cut, rest) in [
-        (GetRange::Full, &object[..], None, (32, 63)),
+    // the range of the re-request, the re-request's If-Match)
+    for (range, expected, cut, rest, rest_if_match) in [
+        (
+            GetRange::Full,
+            &object[..],
+            None,
+            (32, 63),
+            Some(etag.as_str()),
+        ),
         (
             GetRange::Range(10, 50),
             &object[10..50],
             Some((10, 49)),
             (30, 49),
+            None,
         ),
     ] {
         let seen_before = gets_of(&fake, "tally/cut").len();
@@ -5083,7 +5250,630 @@ async fn a_body_cut_mid_stream_tallies_the_re_request_for_the_rest() {
         assert_eq!(seen[0].range, cut, "{range:?}");
         assert_eq!(seen[1].fault, None, "{range:?}");
         assert_eq!(seen[1].range, Some(rest), "{range:?}");
+        assert_eq!(seen[1].if_match.as_deref(), rest_if_match, "{range:?}");
         assert_eq!(get_attempts(&metrics) - attempts_before, 2, "{range:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stall timeout, whole-read resume and the whole-read cap (ADR-5259, #5273)
+// ---------------------------------------------------------------------------
+
+/// `read_timeout` of the stall tests: short, so a test that waits one out
+/// waits half a second.
+const STALL_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// `request_timeout` of the stall tests, sixteen times the read timeout. A
+/// stalled request that only the total timeout ended takes this long.
+const STALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// What a stall test's call must finish inside: half the total timeout, so a
+/// stall that the read timeout did not end fails the test, with eight read
+/// timeouts of room for a loaded host.
+const STALL_DEADLINE: Duration = Duration::from_secs(4);
+
+/// An [`S3HttpConfig`] with [`STALL_READ_TIMEOUT`] and
+/// [`STALL_REQUEST_TIMEOUT`].
+fn stall_http() -> S3HttpConfig {
+    S3HttpConfig {
+        read_timeout: STALL_READ_TIMEOUT,
+        request_timeout: STALL_REQUEST_TIMEOUT,
+        ..Default::default()
+    }
+}
+
+/// A store under [`stall_http`] reporting into a fresh metrics handle.
+fn stall_store(fake: &FakeS3) -> (S3Store, Arc<StoreMetrics>) {
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_http_and_metrics(stall_http(), Arc::clone(&metrics));
+    (store, metrics)
+}
+
+/// A whole-object read whose body stops arriving after N bytes, or whose
+/// connection is reset after N bytes, is finished by exactly one ranged GET
+/// that starts at byte N and carries the first response's ETag as `If-Match`
+/// and no `versionId`. The caller gets the object, the read is verified
+/// against the checksum the first response carried, and the tally counts the
+/// re-request. The stalled read returns inside [`STALL_DEADLINE`], so it was
+/// the read timeout that ended the stall and not the total timeout.
+#[tokio::test]
+async fn a_whole_read_whose_body_stalls_or_is_reset_resumes_from_the_byte_it_stopped_at() {
+    for (fault, key) in [
+        (Fault::StallGetBody, "resume/stalled"),
+        (Fault::ResetGetBody, "resume/reset"),
+    ] {
+        let fake = FakeS3::start().await;
+        let (store, metrics) = stall_store(&fake);
+        let object = patterned(4096);
+        fake.seed(key, &object);
+        fake.script(Op::Get, [fault]);
+
+        let started = Instant::now();
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .unwrap_or_else(|e| panic!("{fault:?}: the read must be resumed, got {e:?}"));
+        let elapsed = started.elapsed();
+
+        assert_eq!(&outcome.data[..], &object[..], "{fault:?}");
+        assert_eq!(outcome.total_size, 4096, "{fault:?}");
+        let seen = gets_of(&fake, key);
+        assert_eq!(seen.len(), 2, "{fault:?}: saw {seen:?}");
+        assert_eq!(seen[0].fault, Some(fault));
+        assert_eq!(seen[0].range, None, "{fault:?}");
+        assert_eq!(seen[0].if_match, None, "{fault:?}");
+        assert_eq!(seen[1].fault, None, "{fault:?}");
+        assert_eq!(
+            seen[1].range,
+            Some((2048, 4095)),
+            "{fault:?}: the re-request starts at the first byte not received"
+        );
+        assert_eq!(
+            seen[1].if_match.as_deref(),
+            Some(etag_of(&object).as_str()),
+            "{fault:?}: the re-request is pinned to the first response's ETag"
+        );
+        assert_eq!(seen[1].version_id, None, "{fault:?}");
+        assert_eq!(tally.requests(), 2, "{fault:?}");
+        assert_eq!(get_attempts(&metrics), 2, "{fault:?}");
+        assert_eq!(
+            store.get_unverified(),
+            0,
+            "{fault:?}: the reassembled bytes were verified"
+        );
+        assert!(
+            elapsed < STALL_DEADLINE,
+            "{fault:?}: the read took {elapsed:?}"
+        );
+        if fault == Fault::StallGetBody {
+            assert!(
+                elapsed >= STALL_READ_TIMEOUT,
+                "the stall lasted until the read timeout, the read took {elapsed:?}"
+            );
+        }
+    }
+}
+
+/// The checksum a resumed read is verified against is the first response's,
+/// over the reassembled bytes: when the re-request returns a byte that
+/// differs from the stored object, the read is `Corrupted`.
+#[tokio::test]
+async fn a_resumed_whole_read_is_verified_over_its_reassembled_bytes() {
+    let fake = FakeS3::start().await;
+    let (store, _) = stall_store(&fake);
+    fake.seed("resume/corrupt-rest", &patterned(4096));
+    fake.script(Op::Get, [Fault::CutGetBody, Fault::CorruptGetBody]);
+
+    let err = store
+        .get("resume/corrupt-rest", GetRange::Full)
+        .await
+        .expect_err("a resumed read with a flipped byte must not be served");
+    assert!(matches!(err, StoreError::Corrupted(_)), "got {err:?}");
+
+    let seen = gets_of(&fake, "resume/corrupt-rest");
+    assert_eq!(seen.len(), 2, "saw {seen:?}");
+    assert_eq!(seen[1].fault, Some(Fault::CorruptGetBody));
+    assert_eq!(seen[1].range, Some((2048, 4095)));
+    assert_eq!(
+        store.get_unverified(),
+        0,
+        "the read was checked, not counted"
+    );
+}
+
+/// A whole-object read re-requests a failed body at most twice. The endpoint
+/// cuts every body half-way, so the read issues its first request and two
+/// re-requests, each starting where the one before stopped, and returns the
+/// third failure as `Transient` without a fourth request.
+#[tokio::test]
+async fn a_whole_read_whose_body_fails_three_times_is_transient() {
+    let fake = FakeS3::start().await;
+    let (store, metrics) = stall_store(&fake);
+    fake.seed("resume/exhausted", &patterned(64));
+    fake.always(Op::Get, Fault::CutGetBody);
+
+    let tally = RequestTally::new();
+    let err = tally
+        .scope(store.get("resume/exhausted", GetRange::Full))
+        .await
+        .expect_err("a body that fails three times fails the read");
+    assert!(matches!(err, StoreError::Transient(_)), "got {err:?}");
+
+    let seen = gets_of(&fake, "resume/exhausted");
+    let ranges: Vec<Option<(u64, u64)>> = seen.iter().map(|seen| seen.range).collect();
+    assert_eq!(
+        ranges,
+        vec![None, Some((32, 63)), Some((48, 63))],
+        "one request and two re-requests, saw {seen:?}"
+    );
+    assert_eq!(tally.requests(), 3);
+    assert_eq!(get_attempts(&metrics), 3);
+}
+
+/// The two re-requests are the whole read's, not each request's. An object
+/// one hundred bytes above a 1 MiB cap is two requests. The first body is cut,
+/// which takes one re-request, to the end of what that request was to
+/// deliver (the cap); the second request's body is cut, which takes the
+/// other. When that re-request's body is cut too the read fails, and when it
+/// is served the read returns the object.
+#[tokio::test]
+async fn the_resume_limit_is_shared_by_every_request_of_a_split_read() {
+    const MIB: u64 = 1024 * 1024;
+    let size = MIB as usize + 100;
+    // The cut first response delivers half the object.
+    let first_cut = size as u64 / 2;
+    let expected_ranges = vec![
+        None,
+        Some((first_cut, MIB - 1)),
+        Some((MIB, MIB + 99)),
+        Some((MIB + 50, MIB + 99)),
+    ];
+
+    for (last, succeeds) in [(Fault::Pass, true), (Fault::CutGetBody, false)] {
+        let fake = FakeS3::start().await;
+        let metrics = Arc::new(StoreMetrics::default());
+        let http = small_chunk_http();
+        assert_eq!(http.whole_read_cap() as u64, MIB);
+        let store = fake.store_with_http_and_metrics(http, Arc::clone(&metrics));
+        let object = patterned(size);
+        fake.seed("resume/split", &object);
+        fake.script(
+            Op::Get,
+            [Fault::CutGetBody, Fault::Pass, Fault::CutGetBody, last],
+        );
+
+        let tally = RequestTally::new();
+        let result = tally.scope(store.get("resume/split", GetRange::Full)).await;
+
+        let seen = gets_of(&fake, "resume/split");
+        let ranges: Vec<Option<(u64, u64)>> = seen.iter().map(|seen| seen.range).collect();
+        assert_eq!(ranges, expected_ranges, "{last:?}: saw {seen:?}");
+        let etag = etag_of(&object);
+        for request in &seen[1..] {
+            assert_eq!(request.if_match.as_deref(), Some(etag.as_str()), "{last:?}");
+        }
+        assert_eq!(tally.requests(), 4, "{last:?}");
+        assert_eq!(get_attempts(&metrics), 4, "{last:?}");
+        match result {
+            Ok(outcome) => {
+                assert!(succeeds, "the third body failure must fail the read");
+                assert_eq!(&outcome.data[..], &object[..]);
+                assert_eq!(
+                    store.get_unverified(),
+                    1,
+                    "a read split at the cap is unverified, resumed or not"
+                );
+            }
+            Err(err) => {
+                assert!(!succeeds, "two re-requests must be enough, got {err:?}");
+                assert!(matches!(err, StoreError::Transient(_)), "got {err:?}");
+            }
+        }
+    }
+}
+
+/// A re-request refused with 412, because the object changed after the first
+/// response, fails the read and is not sent again: two requests, the second
+/// carrying the first response's ETag, and no bytes of the new object are
+/// returned. An unpinned read reports it `Transient`, as it reports a split
+/// read overwritten between its requests; a caller-pinned read keeps
+/// `PreconditionFailed`.
+#[tokio::test]
+async fn a_resume_refused_because_the_object_changed_fails_the_read() {
+    for pinned in [false, true] {
+        let fake = FakeS3::start().await;
+        let (store, _) = stall_store(&fake);
+        let object = patterned(64);
+        fake.seed("resume/overwritten", &object);
+        let etag = etag_of(&object);
+        fake.script(Op::Get, [Fault::CutGetBodyThenOverwrite]);
+
+        let result = if pinned {
+            store
+                .get_pinned(
+                    "resume/overwritten",
+                    GetRange::Full,
+                    &Pin::etag(etag.clone()),
+                )
+                .await
+                .map(|read| read.outcome)
+        } else {
+            store.get("resume/overwritten", GetRange::Full).await
+        };
+        let err = result.expect_err("a read resumed across an overwrite must fail");
+        if pinned {
+            assert!(matches!(err, StoreError::PreconditionFailed), "got {err:?}");
+        } else {
+            assert!(matches!(err, StoreError::Transient(_)), "got {err:?}");
+        }
+
+        assert_ne!(
+            fake.object("resume/overwritten").as_deref(),
+            Some(&object[..]),
+            "pinned={pinned}: the fake holds a different object now"
+        );
+        let seen = gets_of(&fake, "resume/overwritten");
+        assert_eq!(seen.len(), 2, "pinned={pinned}: saw {seen:?}");
+        assert_eq!(seen[0].fault, Some(Fault::CutGetBodyThenOverwrite));
+        assert_eq!(seen[1].range, Some((32, 63)), "pinned={pinned}");
+        assert_eq!(
+            seen[1].if_match.as_deref(),
+            Some(etag.as_str()),
+            "pinned={pinned}: the re-request carried the first response's ETag"
+        );
+    }
+}
+
+/// A request that gets no response headers inside the read timeout fails
+/// inside `object_store`, which retries it: the endpoint sees the same
+/// unranged, unpinned GET twice, the read returns the object verified, and it
+/// returns inside [`STALL_DEADLINE`].
+#[tokio::test]
+async fn a_stall_before_the_headers_is_retried_by_object_store() {
+    let fake = FakeS3::start().await;
+    let (store, metrics) = stall_store(&fake);
+    let object = patterned(4096);
+    fake.seed("stall/headers", &object);
+    fake.script(Op::Get, [Fault::Stall]);
+
+    let started = Instant::now();
+    let tally = RequestTally::new();
+    let outcome = tally
+        .scope(store.get("stall/headers", GetRange::Full))
+        .await
+        .expect("a request stalled before its headers is retried");
+    let elapsed = started.elapsed();
+
+    assert_eq!(&outcome.data[..], &object[..]);
+    let seen = gets_of(&fake, "stall/headers");
+    assert_eq!(seen.len(), 2, "saw {seen:?}");
+    assert_eq!(seen[0].fault, Some(Fault::Stall));
+    for request in &seen {
+        assert_eq!(
+            request.range, None,
+            "a retry, not a re-request for the rest"
+        );
+        assert_eq!(request.if_match, None);
+    }
+    assert_eq!(tally.requests(), 2);
+    assert_eq!(get_attempts(&metrics), 2);
+    assert_eq!(store.get_unverified(), 0);
+    assert!(
+        (STALL_READ_TIMEOUT..STALL_DEADLINE).contains(&elapsed),
+        "the read took {elapsed:?}"
+    );
+}
+
+/// A body that keeps arriving is not failed by the read timeout, however long
+/// it takes in all: the endpoint sends it in pieces 50 ms apart over 800 ms,
+/// against a 500 ms read timeout, and the read is one request, verified.
+#[tokio::test]
+async fn a_slow_body_with_gaps_under_the_read_timeout_is_not_failed() {
+    assert!(TRICKLE_GAP * 5 <= STALL_READ_TIMEOUT);
+    let body_takes = TRICKLE_GAP * TRICKLE_CHUNKS as u32;
+    assert!(body_takes > STALL_READ_TIMEOUT);
+
+    let fake = FakeS3::start().await;
+    let (store, metrics) = stall_store(&fake);
+    let object = patterned(64 * 1024);
+
+    for (key, range, expected) in [
+        ("trickle/full", GetRange::Full, &object[..]),
+        (
+            "trickle/ranged",
+            GetRange::Range(100, 60_000),
+            &object[100..60_000],
+        ),
+    ] {
+        fake.seed(key, &object);
+        fake.script(Op::Get, [Fault::TrickleGetBody]);
+        let attempts_before = get_attempts(&metrics);
+
+        let started = Instant::now();
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get(key, range))
+            .await
+            .unwrap_or_else(|e| panic!("{key}: a slow body that keeps moving is read, got {e:?}"));
+        let elapsed = started.elapsed();
+
+        assert_eq!(&outcome.data[..], expected, "{key}");
+        let seen = gets_of(&fake, key);
+        assert_eq!(seen.len(), 1, "{key}: saw {seen:?}");
+        assert_eq!(seen[0].fault, Some(Fault::TrickleGetBody), "{key}");
+        assert_eq!(tally.requests(), 1, "{key}");
+        assert_eq!(get_attempts(&metrics) - attempts_before, 1, "{key}");
+        assert!(
+            elapsed >= body_takes,
+            "{key}: the body took longer than the read timeout, the read took {elapsed:?}"
+        );
+    }
+    assert_eq!(store.get_unverified(), 0, "the full read was verified");
+}
+
+/// The ListObjectsV2 client fails a stalled response at the read timeout: the
+/// first LIST is never answered, the listing's own retry sends a second, and
+/// the call returns the listing inside [`STALL_DEADLINE`].
+#[tokio::test]
+async fn the_listing_client_fails_a_stalled_response_at_the_read_timeout() {
+    let fake = FakeS3::start().await;
+    let (store, _) = stall_store(&fake);
+    fake.seed("stall/listed", b"x");
+    fake.script(Op::List, [Fault::Stall]);
+
+    let started = Instant::now();
+    let page = store
+        .list("stall/", None)
+        .await
+        .expect("a stalled LIST is retried");
+    let elapsed = started.elapsed();
+
+    assert_eq!(object_keys(&page), vec!["stall/listed"]);
+    let seen = fake.requests(Op::List);
+    assert_eq!(seen.len(), 2, "saw {seen:?}");
+    assert_eq!(seen[0].fault, Some(Fault::Stall));
+    assert!(
+        (STALL_READ_TIMEOUT..STALL_DEADLINE).contains(&elapsed),
+        "the listing took {elapsed:?}"
+    );
+}
+
+/// The bucket control-plane client fails a stalled response at the read
+/// timeout: every `?versioning`, `?lifecycle` and `?object-lock` GET is left
+/// unanswered, each fails after one read timeout, and the report comes back
+/// with every condition `Unknown` inside [`STALL_DEADLINE`].
+#[tokio::test]
+async fn the_control_plane_client_fails_a_stalled_response_at_the_read_timeout() {
+    use ravel_object_store::conformance::{
+        BucketControlPlane, BucketProtectionParams, ConditionState,
+    };
+
+    let fake = FakeS3::start().await;
+    let (store, _) = stall_store(&fake);
+    fake.always(Op::Get, Fault::Stall);
+
+    let started = Instant::now();
+    let report = store
+        .bucket_protection_report(&BucketProtectionParams::default())
+        .await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        report
+            .conditions
+            .iter()
+            .all(|condition| matches!(condition.state, ConditionState::Unknown(_))),
+        "nothing could be read, got {report:?}"
+    );
+    let seen = fake.requests(Op::Get);
+    let mut subresources: Vec<&str> = seen
+        .iter()
+        .flat_map(|request| request.query.keys().map(String::as_str))
+        .collect();
+    subresources.sort_unstable();
+    assert_eq!(
+        subresources,
+        vec!["lifecycle", "object-lock", "versioning"],
+        "saw {seen:?}"
+    );
+    assert!(
+        (STALL_READ_TIMEOUT * 3..STALL_DEADLINE).contains(&elapsed),
+        "three stalled requests took {elapsed:?}"
+    );
+}
+
+/// Before the response headers the read timeout is a deadline from the start
+/// of the request, not a limit on the gap between two reads: a PUT whose
+/// upload is still moving when the read timeout passes fails. The endpoint
+/// reads the 32 MiB body with a 150 ms pause after every 4 MiB, 1.2 s in all;
+/// under the default 10 s read timeout the PUT succeeds, and under a 500 ms
+/// one it fails inside [`STALL_DEADLINE`].
+#[tokio::test]
+async fn a_put_whose_upload_outlasts_the_read_timeout_fails() {
+    const STEP: usize = 4 * 1024 * 1024;
+    let payload = Bytes::from(patterned(8 * STEP));
+    let create = || PutOptions {
+        mode: ravel_object_store::PutMode::CreateIfAbsent,
+        ..Default::default()
+    };
+
+    let fake = FakeS3::start().await;
+    fake.throttle_uploads(STEP, Duration::from_millis(150));
+
+    let patient = fake.store_with_http(S3HttpConfig {
+        request_timeout: STALL_REQUEST_TIMEOUT,
+        ..Default::default()
+    });
+    let started = Instant::now();
+    patient
+        .put("upload/patient", payload.clone(), create())
+        .await
+        .expect("the throttled upload finishes inside the default read timeout");
+    assert!(
+        started.elapsed() > STALL_READ_TIMEOUT,
+        "the upload must outlast the short read timeout, took {:?}",
+        started.elapsed()
+    );
+
+    let (hurried, _) = stall_store(&fake);
+    let started = Instant::now();
+    let err = hurried
+        .put("upload/hurried", payload, create())
+        .await
+        .expect_err("an upload still moving at the read timeout is failed");
+    let elapsed = started.elapsed();
+    assert!(err.is_retryable(), "got {err:?}");
+    assert!(
+        (STALL_READ_TIMEOUT..STALL_DEADLINE).contains(&elapsed),
+        "the put took {elapsed:?}"
+    );
+    assert_eq!(fake.object("upload/hurried"), None);
+}
+
+/// With the whole-object read cap at 64 MiB, an object of exactly the cap is
+/// one unranged request and verified, and an object five bytes above it is
+/// two requests, `ceil(size / cap)`, and unverified.
+#[tokio::test]
+async fn a_whole_read_at_a_64_mib_cap_is_one_request_up_to_the_cap() {
+    const CAP: usize = 64 * 1024 * 1024;
+    let http = S3HttpConfig {
+        max_whole_read_bytes: CAP,
+        ..Default::default()
+    };
+    assert_eq!(http.whole_read_cap(), CAP);
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_http_and_metrics(http, Arc::clone(&metrics));
+
+    // (key, size, requests, the ranges of those requests, unverified reads)
+    let cases: [(&str, usize, u64, Vec<Option<(u64, u64)>>, u64); 2] = [
+        ("cap64/at", CAP, 1, vec![None], 0),
+        (
+            "cap64/above",
+            CAP + 5,
+            2,
+            vec![None, Some((CAP as u64, CAP as u64 + 4))],
+            1,
+        ),
+    ];
+    for (key, size, requests, ranges, unverified) in cases {
+        assert_eq!(size.div_ceil(CAP) as u64, requests, "{key}");
+        let object = patterned(size);
+        fake.seed(key, &object);
+        let attempts_before = get_attempts(&metrics);
+        let unverified_before = store.get_unverified();
+
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("a whole-object read must succeed");
+
+        assert!(outcome.data[..] == object[..], "{key}: the bytes differ");
+        assert_eq!(tally.requests(), requests, "{key}");
+        assert_eq!(get_attempts(&metrics) - attempts_before, requests, "{key}");
+        let seen = gets_of(&fake, key);
+        assert_eq!(
+            seen.iter().map(|seen| seen.range).collect::<Vec<_>>(),
+            ranges,
+            "{key}"
+        );
+        assert_eq!(
+            store.get_unverified() - unverified_before,
+            unverified,
+            "{key}"
+        );
+    }
+}
+
+/// A cap that is neither the default nor a power of two splits at itself: a
+/// 3 MiB cap reads 3 MiB as one request, 3 MiB + 1 as two, and 7 MiB + 1 as
+/// three, each request after the first asking for at most the cap.
+#[tokio::test]
+async fn a_whole_read_is_ceil_size_over_cap_requests_at_a_3_mib_cap() {
+    const CAP: usize = 3 * 1024 * 1024;
+    let http = S3HttpConfig {
+        max_whole_read_bytes: CAP,
+        ..Default::default()
+    };
+    assert_eq!(http.whole_read_cap(), CAP);
+    let fake = FakeS3::start().await;
+    let store = fake.store_with_http(http);
+
+    for (key, size, requests) in [
+        ("cap3/at", CAP, 1usize),
+        ("cap3/one-above", CAP + 1, 2),
+        ("cap3/seven", 7 * 1024 * 1024 + 1, 3),
+    ] {
+        assert_eq!(size.div_ceil(CAP), requests, "{key}");
+        let object = patterned(size);
+        fake.seed(key, &object);
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("a whole-object read must succeed");
+        assert!(outcome.data[..] == object[..], "{key}: the bytes differ");
+        assert_eq!(tally.requests() as usize, requests, "{key}");
+        let seen = gets_of(&fake, key);
+        assert_eq!(seen.len(), requests, "{key}");
+        assert_eq!(seen[0].range, None, "{key}");
+        let mut next = CAP as u64;
+        for request in &seen[1..] {
+            let (start, end) = request.range.expect("a continuation is ranged");
+            assert_eq!(start, next, "{key}");
+            assert!(end - start < CAP as u64, "{key}");
+            next = end + 1;
+        }
+        if requests > 1 {
+            assert_eq!(
+                next, size as u64,
+                "{key}: the ranges end at the object's end"
+            );
+        }
+    }
+}
+
+/// With no setting the cap is 8 MiB, the multipart part size, as before it was
+/// a setting: 8 MiB is one verified request, 8 MiB + 1 is two requests and
+/// 20 MiB is three, both unverified.
+#[tokio::test]
+async fn at_the_default_cap_a_whole_read_splits_at_8_mib() {
+    const MIB: usize = 1024 * 1024;
+    let http = S3HttpConfig::default();
+    assert_eq!(http.whole_read_cap(), 8 * MIB);
+    assert_eq!(http.whole_read_cap(), MULTIPART_PART_SIZE);
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_metrics(Arc::clone(&metrics));
+
+    for (key, size, requests, unverified) in [
+        ("cap8/at", 8 * MIB, 1u64, 0u64),
+        ("cap8/one-above", 8 * MIB + 1, 2, 1),
+        ("cap8/twenty", 20 * MIB, 3, 1),
+    ] {
+        assert_eq!(size.div_ceil(8 * MIB) as u64, requests, "{key}");
+        let object = patterned(size);
+        fake.seed(key, &object);
+        let attempts_before = get_attempts(&metrics);
+        let unverified_before = store.get_unverified();
+
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get(key, GetRange::Full))
+            .await
+            .expect("a whole-object read must succeed");
+
+        assert!(outcome.data[..] == object[..], "{key}: the bytes differ");
+        assert_eq!(tally.requests(), requests, "{key}");
+        assert_eq!(get_attempts(&metrics) - attempts_before, requests, "{key}");
+        assert_eq!(gets_of(&fake, key).len() as u64, requests, "{key}");
+        assert_eq!(
+            store.get_unverified() - unverified_before,
+            unverified,
+            "{key}"
+        );
     }
 }
 
