@@ -346,7 +346,7 @@ lane PUTs with `Crc64Nvme` and reads the stored checksum back, so the RustFS
 launchers keep the default. No test in this repository PUTs to floci with an
 upload checksum, so `scripts/kind-up.sh` sets `uploadIntegrity: off` for its
 floci backend rather than run an untested default; it is the only launcher
-that sets `off`. The store qualification Job the operator runs does not
+that sets `off`. (No longer: see the RustFS-only fake S3 amendment below.) The store qualification Job the operator runs does not
 exercise the upload checksum, so a passing qualification says nothing about
 whether the endpoint accepts the header.
 (It now does: see the 2026-09-30 CLI amendment below.)
@@ -445,3 +445,12 @@ documentation of `services/ravel-server/src/scrub.rs` states the same split.
 A store-checksum failure therefore surfaces in scrub as an unreadable record,
 not as a "decode failed; skipping" log line and not as a checksum mismatch.
 ADR-1686's amendment is the governing text for how scrub counts it.
+
+## Amendment (2026-12-16, #5287): the RustFS-only fake S3 amendment
+
+<!-- amendment-applies: sections="Amendment (2026-09-30): the server flags for upload integrity and the checksum request" pointer="RustFS-only fake S3 amendment" -->
+
+The kind environment no longer runs floci (ADR-0034, the RustFS-only fake S3
+amendment). `scripts/kind-up.sh` deploys RustFS only and sets
+`uploadIntegrity: "crc64nvme"`, the server default, so no launcher in this
+repository sets `off`.
