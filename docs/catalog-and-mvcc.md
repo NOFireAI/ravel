@@ -648,11 +648,15 @@ and the CAS read/write helpers.
 - Marker body byte layout and checksum coverage: see "Idempotency marker
   body layout" below.
 - `input_set_hash16`: first 16 hex chars of the compaction record's
-  `input_set_hash`. For a version 1 record that is the blake3 digest over its
-  sorted `inputs` list (canonical encoding, sorted by
-  `(writer_id, writer_epoch, writer_seq)`); for a version 2 record it is the
-  superseding-record hash described under "Version 2 compaction record"
-  below. `hash16` on an L1 segment is the
+  `input_set_hash`. For a record with an empty `superseded_record_key` (any
+  version 1 record, and a version 3 record that supersedes nothing) that is
+  the blake3 digest over its sorted `inputs` list (canonical encoding, sorted
+  by `(writer_id, writer_epoch, writer_seq)`); for a record that sets it
+  (version 2, or version 3) it is the superseding-record hash described under
+  "Version 2 compaction record" below. The choice is by content, never by
+  `format_version`, and `count_index` is in neither preimage (ADR-5255
+  decision 5), so an index-on and an index-off record of the same inputs
+  share one key. `hash16` on an L1 segment is the
   part object's own blake3, same convention as an L0 data key. `part` is
   zero-padded 4 digits.
 - Compaction records, rewrite records, and the retention tombstone live in
@@ -688,12 +692,14 @@ and the CAS read/write helpers.
   retains erased-and-rewritten data past `R` with no path to deletion, and a
   sweep blind to it can never see the bucket empty.
 - Format-version gate on read (ADR-0066 decision 2). A compaction record
-  carries a `format_version` in {1, 2} and a retention tombstone one of 1, and
-  every production reader decodes them through
+  carries a `format_version` in {1, 2, 3} and a retention tombstone one of 1,
+  and every production reader decodes them through
   `ravel_commit::record::decode_compaction` and `decode_tombstone`, which
   validate that version against the supported set and return a typed
   `RecordError::UnsupportedRecordFormatVersion` naming the record kind and the
-  version seen. A record a future writer stamps at a version this build does
+  version seen. A rewrite record carries one in {1, 2}, checked by
+  `ravel_commit::erasure::decode_rewrite`
+  (`ErasureError::UnsupportedRewriteFormatVersion`). A record a future writer stamps at a version this build does
   not know is refused, never read as a known version: supersession is the
   load-bearing consumer, so a misread compaction record would let the sweeper
   delete a live L0 input or the resolver skip one. The raw `prost` decode,
@@ -712,17 +718,41 @@ and the CAS read/write helpers.
   to (lowercase hex in the tenant and `hash16` fields, exactly as
   `keys::compaction_record_key` renders it), names a different tenant,
   signal, shard or hour bucket, or whose `input_set_hash` is not that hash,
-  and refuses a version 1 record that sets the field. The seal-divergence
-  check (`catalog verify`, scrub) recomputes each compaction record's hash for
-  its own version: the version 1 hash over `inputs` for a version 1 record,
-  the version 2 hash over `(inputs, superseded_record_key)` for a version 2
-  record. Resolution honours its supersession (step 3 of "Snapshot
+  and refuses a version 1 record that sets the field. A version 3 record that
+  sets the field is checked exactly as a version 2 record is. The
+  seal-divergence check (`catalog verify`, scrub) recomputes each compaction
+  record's hash from its content
+  (`ravel_commit::record::expected_compaction_input_set_hash`): the plain hash
+  over `inputs` when `superseded_record_key` is empty, the superseding hash
+  over `(inputs, superseded_record_key)` when it is set, whatever the version.
+  Resolution honours its supersession (step 3 of "Snapshot
   resolution" below), and refuses a bucket where a version 2 record's inputs
   differ from those of the present record it names. The superseded-input
   sweep reclaims the record it names, with that record's parts, once the
   version 2 record's protection horizon has passed (docs/deletion-and-gc.md,
   the superseded-input row). No writer produces a version 2 record yet, so
   that reclamation has nothing to act on until the writer ships.
+- Version 3 compaction record and version 2 rewrite record (ADR-5255 decision
+  5). `CompactionRecord` field 12 and `RewriteRecord` field 12,
+  `count_index`, are a `CountIndexRef` (kind, container version, blake3, size)
+  naming the derived count index (`.cidx`) over the record's output parts. A
+  record's version is stamped from its content
+  (`ravel_commit::record::compaction_format_version_for`,
+  `ravel_commit::erasure::rewrite_format_version_for`): a compaction record is
+  version 3 exactly when it sets `count_index`, superseding or not, else 2
+  when it sets `superseded_record_key`, else 1; a rewrite record is version 2
+  exactly when it sets `count_index`, else 1. Decoding refuses a version 3
+  compaction record or a version 2 rewrite record without the field
+  (`RecordError::MissingCountIndex`, `ErasureError::MissingCountIndex`), and a
+  lower version that sets it (`RecordError::CountIndexBelowVersionThree`,
+  `ErasureError::CountIndexOnVersionOne`). The field is outside every
+  `input_set_hash` preimage for both record types, so it changes neither key.
+  The version rises with the field rather than the field being additive
+  because an older build that ignored it would supersede, retire or erase the
+  record without deleting its index; an older build refuses the higher
+  version instead. No production writer sets `count_index` yet: records that
+  carry it exist only in test fixtures, and every record this build writes is
+  version 1 or 2 (compaction) and version 1 (rewrite).
 - Selective-erasure request and completion records (ADR-0064 decision 1) live
   under a separate `t/<tenant_hash>/<signal>/del/` prefix, not in `c/`, so the
   bucket-resolution LIST never sees them; the resolver LISTs `del/` once per
@@ -2926,6 +2956,28 @@ from the snapshot, yet its commit record stays on the store until a later sweep,
 so a superseded L0 record is excluded from the ground truth rather than reported
 missing. Level-1 entries are counted but not diffed, since they have no L0
 commit record to match.
+
+A part header also carries `count_indexes` (`SnapshotPartHeader` field 9,
+ADR-5255 decision 5): one `CountIndexCatalogRef` (shard, ingest hour,
+`input_set_hash`, kind, container version, blake3, size) per live compaction
+or rewrite record whose level-1 entries the part holds and whose record
+carries `count_index` (field 12). The fold copies it from the live record of
+each bucket it classifies, keeps the copy a previous part's header holds for a
+record it does not re-read this fold, and writes the references of the
+records the part's own level-1 entries come from, in entry order
+(`crates/ravel-catalog/src/fold/count_index_refs.rs`). When a re-encode drops
+a record's entries (the record is superseded, or its hour is dropped), its
+reference goes with them. A part carried forward by reference keeps its
+header, references included, and so does a part whose retired hour is hidden
+through the HEAD ref's `retired_hours` rather than a re-encode. The field is
+additive, with no `.csnap` envelope, `SnapshotPartHeader.format_version` or
+HEAD version bump: a part an older fold wrote, or rebuilt without the field,
+decodes with an empty list, which ADR-5255 decision 9's reader (not yet
+built) reports as a missing index and answers by scanning, and ADR-5255 decision 8 keys deletion of an index on the
+records, not on the catalog. An empty list encodes byte for byte what the
+pre-field writer wrote,
+so no existing part changes its content address. No production writer sets
+field 12 yet, so on a store written by this build every part's list is empty.
 
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only
 be raised for writers after every folder's seal computation uses the raised

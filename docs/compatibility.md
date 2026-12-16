@@ -74,8 +74,9 @@ public beside it; a constant marked crate-private is not public at all.
 | RSPAN trailer | spans data objects | {5} | 5 | A | `rspan` | `ravel_rspan::footer::VERSION`, `ravel_rspan::footer::SUPPORTED_VERSIONS`, `ravel_ingest::SPAN_SEGMENT_FORMAT_VERSION`, `ravel_maintain::rspan_codec::OUTPUT_FORMAT_VERSION` |
 | Format-drill version | test builds only | N and N+1 | N+1 once activated | A | `rseg`, `rlog`, `rspan` | `ravel_segment::VERSION_DRILL`, `ravel_logseg::footer::VERSION_DRILL`, `ravel_rspan::footer::VERSION_DRILL` |
 | Commit record | `c/<shard>/<hour>/…cmt` | {1} | 1 | C, immutable | `commit-record` | `ravel_commit::record::FORMAT_VERSION` |
-| Compaction record | `l1.<h16>.cmt` | {1,2} | by content: 1, or 2 for a `--reencode-compaction-parts` run | C, immutable | `compaction-record` | `ravel_commit::record::COMPACTION_FORMAT_VERSION`, `COMPACTION_SUPERSEDING_FORMAT_VERSION` |
-| Rewrite record, erasure request, completion | `rw.`, `del/` | {1} | 1 | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION` |
+| Compaction record | `l1.<h16>.cmt` | {1,2,3} | by content: 1, or 2 for a `--reencode-compaction-parts` run; 3 (a record carrying `count_index`, ADR-5255 decision 5) only from test fixtures, no production writer sets it | C, immutable | `compaction-record` | `ravel_commit::record::COMPACTION_FORMAT_VERSION`, `COMPACTION_SUPERSEDING_FORMAT_VERSION`, `COMPACTION_COUNT_INDEX_FORMAT_VERSION` |
+| Rewrite record | `rw.` | {1,2} | 1; 2 (a record carrying `count_index`, ADR-5255 decision 5) only from test fixtures, no production writer sets it | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION`, `REWRITE_COUNT_INDEX_FORMAT_VERSION` |
+| Erasure request, completion | `del/` | {1} | 1 | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION` |
 | Retention tombstone | `retire.tmb` | {1} | 1 | C, immutable | `retention-tombstone` | `ravel_commit::record::TOMBSTONE_FORMAT_VERSION` |
 | Catalog HEAD | `catalog/<signal>/HEAD` | {1,2} | by content: 2 only when a part ref carries a retired hour | B | `catalog-head` | `ravel_catalog::HEAD_FORMAT_VERSIONS`, `HEAD_FORMAT_VERSION_1`, `HEAD_FORMAT_VERSION_2` |
 | `.csnap` part | catalog part | {1} | 1 | B | `csnap` | `ravel_catalog::VERSION` |
