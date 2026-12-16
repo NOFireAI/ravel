@@ -997,7 +997,8 @@ fn cidx_mutation_never_gives_a_wrong_count() {
     ];
     let probe: Vec<&Vec<u8>> = terms.keys().step_by(37).collect();
     let mut runner = TestRunner::new(Config {
-        cases: 512,
+        // At least 512; PROPTEST_CASES raises it.
+        cases: Config::default().cases.max(512),
         source_file: Some(file!()),
         ..Config::default()
     });
