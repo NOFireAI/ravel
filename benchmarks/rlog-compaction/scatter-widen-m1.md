@@ -57,7 +57,8 @@ the pre-registered HIT; the orchestrator decides.
 | What | Value |
 |---|---|
 | Host | x86_64 (`uname -m`), 16 vCPU (`nproc`), kernel 7.0.0-1014-aws, MemTotal 32,132,564 kB; fleet executor |
-| Commit | e2622ad (head of PR 5279; the only change is this report and the README) |
+| Commit | e2622ad (this branch; the only change against main is this report and the README) |
+| Toolchain | rustc 1.100.0, as pinned by rust-toolchain.toml |
 | Build | `CARGO_BUILD_JOBS=4 cargo build --release -p ravel-bench --bin rlog_compaction_profile`, exit 0 |
 | Binary | `.gate-logs/m1r/bin/prof` (copied from the cargo target directory's `release/rlog_compaction_profile`) |
 | Store and scratch | in-memory `MemoryStore`; scatter scratch under `.gate-logs/m1r/scratch/<arm>-<n>`, fresh and empty per run, removed after it |
@@ -168,9 +169,17 @@ A reading, no band. Median 25.199.
 
 `l1_segments_blake3` begins `dbe90386070d` and `compaction_record_blake3`
 begins `8f6fbc421d59f02e` in all three. The first round recorded
-`1ddb6add549b...` and `a38a8b731be3ebd5` for the same flags; the cause of
-the change is not investigated here (the hashes are equal across C-si and
-C-sc within each round). Peak resident bytes in run 1: 4,472,324,571.
+`1ddb6add549b...` and `a38a8b731be3ebd5` for the same flags. No commit
+between the two builds (3a2a408 and e2622ad) touches ravel-logseg,
+ravel-maintain, ravel-segment, ravel-commit or the bench binary; the only
+source changes are in ravel-ingest's log shard and router, which the
+compaction path does not use. The likely cause is the host: the bench
+derives the L1 part memory target from host memory
+(`detect_host_memory_total_bytes` in the bench), and the two rounds ran on
+hosts whose MemTotal differs (32,132,556 kB in round one, 32,132,564 kB
+here), which can move part boundaries and so the output bytes. This is not
+proven by a run that prints the part target. Within each round the hashes
+are equal across C-si and C-sc, which is the check this report relies on. Peak resident bytes in run 1: 4,472,324,571.
 
 ## Arm C-si4 (single level flags plus the 4 GiB ceiling, cluster shape)
 
@@ -230,6 +239,12 @@ Medians: C-sc 12.4006 and C-si 25.1993, so R_default = 12.4006 / 25.1993 =
 
 For the orchestrator. R_default holds under the bar by a margin of 0.31.
 R_same does not exist: the route cannot be compared to a single-level merge
-at the same ceiling because that merge is refused. The open question is the
-scatter route's cost at the default ceiling, where the read mode would be
-`resident` rather than `cursor`.
+at the same ceiling because that merge is refused. On the code measured here
+no unconfounded ratio can exist: the scatter route is attempted only inside
+the D0 geometry refusal, which needs a cursor-mode plan
+(`crates/ravel-maintain/src/rlog.rs`, `merge_catalogs_with_geometry` and
+`geometry_refusal`), while this fixture plans `resident` at the default
+ceiling. So R_default compares the route on a cursor plan with single level
+on a resident plan by construction. A resident-read scatter run exists only
+with the widening of #5282 (`rlog_scatter_min_unit_rows`); the M2 sweep
+measures it once the bench flag lands.
