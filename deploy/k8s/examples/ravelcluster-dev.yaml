@@ -1,5 +1,5 @@
 # A minimal RavelCluster for local/dev use (ADR-0034 decision 6). Points at an
-# S3-compatible endpoint (RustFS/floci) and references four Secrets the
+# S3-compatible endpoint (RustFS) and references four Secrets the
 # platform owner creates: accessKeyId/secretAccessKey, tenant names to bearer
 # tokens, the query-audit token key under `key`, and the maintain key file
 # under `keys`.
