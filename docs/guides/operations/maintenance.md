@@ -1074,8 +1074,8 @@ merge_cursor_budget_bytes: 8700000000 (flag, per bucket)
 merge_cursor_budget_bytes: 7158278826 (default 21474836480 / 3)
 ```
 
-The first is `--merge-cursor-budget-bytes 8700000000`; the second is no flag
-at `--bucket-concurrency 3`.
+The first is `--merge-cursor-budget-bytes 8700000000`; the second is the
+default at `--bucket-concurrency 3`, with the flag unset.
 
 **`--max-flush-lifetime` on either command is a safety override, not a tuning
 knob.** Use it only for a tenant known to be quiescent, such as one whose bulk
@@ -1711,6 +1711,8 @@ merge:
 - `compact-bucket` keeps 256 MiB up to a 24 GiB host.
 - `compact-tenant` without `--merge-cursor-budget-bytes` keeps it up to
   `22 GiB + 2 GiB * --bucket-concurrency`.
+- `compact-tenant --merge-cursor-budget-bytes B` keeps it up to
+  `2 GiB + (B + 2 GiB) * --bucket-concurrency`.
 - A server at the default `--maintain-unit-concurrency` of 4 keeps it up to a
   30 GiB host.
 - A lease too short for 256 MiB (under about 51 s) still gets 256 MiB. The

@@ -499,8 +499,8 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// `concurrent_merges`, because [`per_bucket_config_for`] splits it between
 /// them, or `concurrent_merges` times an explicit
 /// [`ScratchOptions::merge_cursor_budget_bytes`], which each bucket holds
-/// undivided), floored at zero before the division by `concurrent_merges`; the claim lease
-/// caps the result at what the lease supports
+/// undivided), floored at zero before the division by `concurrent_merges`;
+/// the claim lease caps the result at what the lease supports
 /// ([`ravel_maintain::derive_l1_part_memory_target`]). A 32 GiB host at one
 /// merge divides `32 - 2 - 20 = 10 GiB` and derives 1.25 GiB. An unknown host
 /// memory falls back to 256 MiB. The RSPAN merge keeps 256 MiB unless the
@@ -634,9 +634,6 @@ pub fn l1_part_memory_target_fallback_note(
     })
 }
 
-/// The claim lease the part-split derivation caps against:
-/// `ClaimOptions::lease_duration` when set (no `ravel-cli` flag sets it today;
-/// tests do), else the compactor's default.
 /// The `compact-tenant` report line naming the merge cursor budget each bucket
 /// runs with ([`per_bucket_merge_cursor_budget_bytes`]) and where it came
 /// from: `(flag, per bucket)` for `--merge-cursor-budget-bytes`, otherwise
@@ -654,6 +651,9 @@ fn merge_cursor_budget_line(base: &CompactorConfig, concurrency: usize, explicit
     }
 }
 
+/// The claim lease the part-split derivation caps against:
+/// `ClaimOptions::lease_duration` when set (no `ravel-cli` flag sets it today;
+/// tests do), else the compactor's default.
 fn claim_lease_for_derivation(claims: &ClaimOptions) -> Duration {
     claims
         .lease_duration
