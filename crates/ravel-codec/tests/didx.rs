@@ -18,9 +18,10 @@ use ravel_codec::count_index::{
     CI_CAP, CountIndexBuilder, CountIndexOutput, CountIndexStats, CountStream, IndexedTerm,
 };
 use ravel_codec::didx::{
-    COUNT_INDEX_GRAMMAR_VERSION, CountIndexBinding, CountIndexMeta, CoveredObject, DidxError,
-    FORM_BITSET, FORM_DENSE, MAX_BUILDER_ID_BYTES, ParsedTail, Section, TAIL_READ_BYTES, TailRead,
-    Unsupported, cidx_key, encode_count_index, parse_tail, payload_form_for,
+    COUNT_INDEX_GRAMMAR_VERSION, CountIndexBinding, CountIndexMeta, CoveredObject, DictEntry,
+    DidxError, FORM_BITSET, FORM_DENSE, MAX_BUILDER_ID_BYTES, MAX_OBJECTS, ParsedTail, Section,
+    TAIL_READ_BYTES, TailRead, Unsupported, cidx_key, decode_dict_block, decode_payload,
+    encode_count_index, parse_tail, payload_form_for,
 };
 use ravel_codec::tokenizer::{TOKENIZER_ID, TokenizerId};
 use ravel_proto::catalog::v1::DerivedIndexHeader;
@@ -193,24 +194,28 @@ fn layout(object: &[u8]) -> Layout {
 }
 
 /// Rebuilds the object with valid crcs after `edit` changes the container
-/// version, the kind, the header or META (same length).
+/// version, the kind, the header, or OBJECTS, SPARSE and META (passed in
+/// that order, each kept at its length).
 fn reseal(
     object: &[u8],
-    edit: impl FnOnce(&mut [u8; PREFIX_LEN], &mut DerivedIndexHeader, &mut Vec<u8>),
+    edit: impl FnOnce(&mut [u8; PREFIX_LEN], &mut DerivedIndexHeader, &mut [Vec<u8>; 3]),
 ) -> Vec<u8> {
     let l = layout(object);
     let mut prefix: [u8; PREFIX_LEN] = object[l.prefix_offset..l.prefix_offset + PREFIX_LEN]
         .try_into()
         .unwrap();
     let mut header = DerivedIndexHeader::decode(&object[l.header.clone()]).unwrap();
-    let mut meta = object[l.sections[META].clone()].to_vec();
-    edit(&mut prefix, &mut header, &mut meta);
-    assert_eq!(meta.len(), l.sections[META].len());
-    let mut out = object[..l.sections[META].start].to_vec();
-    out.extend_from_slice(&meta);
+    let kinds = [OBJECTS, SPARSE, META];
+    let mut tail_sections = kinds.map(|k| object[l.sections[k].clone()].to_vec());
+    edit(&mut prefix, &mut header, &mut tail_sections);
+    let mut out = object[..l.sections[OBJECTS].start].to_vec();
     let mut dir = object[l.dir.clone()].to_vec();
-    let at = META * DIR_ENTRY_LEN + 17;
-    dir[at..at + 4].copy_from_slice(&crc32c::crc32c(&meta).to_le_bytes());
+    for (k, bytes) in kinds.iter().zip(&tail_sections) {
+        assert_eq!(bytes.len(), l.sections[*k].len());
+        out.extend_from_slice(bytes);
+        let at = k * DIR_ENTRY_LEN + 17;
+        dir[at..at + 4].copy_from_slice(&crc32c::crc32c(bytes).to_le_bytes());
+    }
     let header = header.encode_to_vec();
     prefix[8..12].copy_from_slice(&(header.len() as u32).to_le_bytes());
     let hcrc = crc32c::crc32c_append(crc32c::crc32c(&prefix[..16]), &header);
@@ -618,8 +623,8 @@ fn unknown_container_kind_or_grammar_is_incompatible() {
     assert_eq!(incompatible(&o), Unsupported::ContainerVersion);
     let o = reseal(&object, |p, _, _| p[5] = 2);
     assert_eq!(incompatible(&o), Unsupported::Kind);
-    let o = reseal(&object, |_, _, m| {
-        m[..2].copy_from_slice(&2u16.to_le_bytes())
+    let o = reseal(&object, |_, _, s| {
+        s[2][..2].copy_from_slice(&2u16.to_le_bytes())
     });
     assert_eq!(incompatible(&o), Unsupported::GrammarVersion);
     let o = reseal(&object, |_, h, _| h.tokenizer_rules = 2);
@@ -862,4 +867,173 @@ fn cidx_key_components_match_l1_part_key() {
         cidx_key(&th, "l/x", 0, 0, &ish, &b3),
         Err(DidxError::Key(_))
     ));
+}
+
+/// The fuzz target's seed is a container version 1 object written by an
+/// earlier build. It must keep decoding, both so the fuzzer starts past
+/// every crc and because a version 1 object stays readable.
+#[test]
+fn fuzz_seed_object_still_decodes() {
+    let object = include_bytes!("../fuzz/corpus/decode_cidx/cidx_object");
+    let (tail, extra) = read_tail(object, &binding()).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(tail.meta.term_count, 140);
+    assert_eq!(tail.meta.builder_id, "fuzz seed");
+    assert_eq!(tail.dict_block_count(), 2);
+    assert_eq!(tail.verify_whole(object).unwrap().len(), 140);
+    // w0137: blocks 1 and 9, rows 138 and 2.
+    assert_eq!(
+        ranged_counts(&tail, object, b"w0137").unwrap(),
+        Some((2, 140, vec![(1, 138), (9, 2)]))
+    );
+}
+
+/// Bytes under a passing crc that break the grammar are corrupt, refused
+/// before any allocation their fields would size.
+#[test]
+fn grammar_breaks_under_a_passing_crc_are_corrupt() {
+    let (object, _) = fixture();
+    let objects_corrupt = |count: u32| {
+        let o = reseal(&object, |_, h, s| {
+            s[0][..4].copy_from_slice(&count.to_le_bytes());
+            h.objects_digest = blake3::hash(&s[0]).as_bytes().to_vec();
+        });
+        corrupt_section(read_tail(&o, &binding()))
+    };
+    assert_eq!(objects_corrupt(MAX_OBJECTS as u32 + 1), Section::Objects);
+    assert_eq!(objects_corrupt(u32::MAX), Section::Objects);
+    assert_eq!(objects_corrupt(5), Section::Objects);
+    // SPARSE claiming more blocks than its bytes hold.
+    let o = reseal(&object, |_, _, s| {
+        s[1][..4].copy_from_slice(&u32::MAX.to_le_bytes())
+    });
+    assert_eq!(corrupt_section(read_tail(&o, &binding())), Section::Sparse);
+    // META's term count over its cap.
+    let o = reseal(&object, |_, _, s| {
+        s[2][34..42].copy_from_slice(&u64::MAX.to_le_bytes())
+    });
+    assert_eq!(corrupt_section(read_tail(&o, &binding())), Section::Meta);
+
+    // DICT blocks whose terms are unsorted or repeated.
+    let block = |terms: &[&[u8]]| {
+        let mut raw = vec![terms.len() as u8];
+        for (i, t) in terms.iter().enumerate() {
+            raw.extend_from_slice(&[0, t.len() as u8]);
+            raw.extend_from_slice(t);
+            // df 1, rows_total 1, bitset form, payload i..i+1, crc 0.
+            raw.extend_from_slice(&[1, 1, FORM_BITSET, i as u8, 1, 0, 0, 0, 0]);
+        }
+        let mut frame = zstd::bulk::compress(&raw, 3).unwrap();
+        let crc = crc32c::crc32c(&frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        decode_dict_block(&frame)
+    };
+    assert_eq!(block(&[b"a", b"b"]).unwrap().len(), 2);
+    assert_eq!(corrupt_section(block(&[b"b", b"a"])), Section::Dict);
+    assert_eq!(corrupt_section(block(&[b"a", b"a"])), Section::Dict);
+
+    // A payload whose decoded blocks disagree with df, or rows with
+    // rows_total.
+    let payload = |form: u8, bytes: &[u8], df: u64, rows_total: u64| {
+        let entry = DictEntry {
+            term: b"t".to_vec(),
+            df,
+            rows_total,
+            form,
+            payload_offset: 0,
+            payload_len: bytes.len() as u64,
+            payload_crc32c: crc32c::crc32c(bytes),
+        };
+        decode_payload(bytes, &entry, 8)
+    };
+    // Bitset: blocks 0 and 1, then a run of width 0 (one row each).
+    let bitset = [0b11, 0];
+    assert_eq!(
+        payload(FORM_BITSET, &bitset, 2, 2).unwrap(),
+        vec![(0, 1), (1, 1)]
+    );
+    assert_eq!(
+        corrupt_section(payload(FORM_BITSET, &bitset, 3, 3)),
+        Section::Payload
+    );
+    assert_eq!(
+        corrupt_section(payload(FORM_BITSET, &bitset, 2, 5)),
+        Section::Payload
+    );
+    // Dense: eight 1-bit values 1,1,0,...: blocks 0 and 1.
+    let dense = [1, 0b11];
+    assert_eq!(
+        payload(FORM_DENSE, &dense, 2, 2).unwrap(),
+        vec![(0, 1), (1, 1)]
+    );
+    assert_eq!(
+        corrupt_section(payload(FORM_DENSE, &dense, 1, 1)),
+        Section::Payload
+    );
+    assert_eq!(
+        corrupt_section(payload(FORM_DENSE, &[1, 0b11, 0], 2, 2)),
+        Section::Payload
+    );
+}
+
+#[derive(Debug, Clone)]
+enum Mutation {
+    Flip { at: usize, bit: u8 },
+    Overwrite { at: usize, bytes: Vec<u8> },
+    Truncate { len: usize },
+}
+
+/// Mutated objects and arbitrary bytes through the whole ranged read: no
+/// panic, and every term either fails or answers exactly what the unmutated
+/// object answers.
+#[test]
+fn cidx_mutation_never_gives_a_wrong_count() {
+    let (object, terms) = fixture();
+    let mutation = prop_oneof![
+        (any::<usize>(), 0u8..8).prop_map(|(at, bit)| Mutation::Flip { at, bit }),
+        (any::<usize>(), prop::collection::vec(any::<u8>(), 1..=4))
+            .prop_map(|(at, bytes)| Mutation::Overwrite { at, bytes }),
+        any::<usize>().prop_map(|len| Mutation::Truncate { len }),
+    ];
+    let probe: Vec<&Vec<u8>> = terms.keys().step_by(37).collect();
+    let mut runner = TestRunner::new(Config {
+        cases: 512,
+        source_file: Some(file!()),
+        ..Config::default()
+    });
+    runner
+        .run(
+            &(mutation, prop::collection::vec(any::<u8>(), 0..512)),
+            |(m, noise)| {
+                let mut o = object.clone();
+                match m {
+                    Mutation::Flip { at, bit } => {
+                        let n = o.len();
+                        o[at % n] ^= 1 << bit;
+                    }
+                    Mutation::Overwrite { at, bytes } => {
+                        let start = at % o.len();
+                        for (slot, b) in o[start..].iter_mut().zip(&bytes) {
+                            *slot = *b;
+                        }
+                    }
+                    Mutation::Truncate { len } => o.truncate(len % o.len()),
+                }
+                let _ = read_tail(&noise, &binding());
+                let Ok((tail, _)) = read_tail(&o, &binding()) else {
+                    return Ok(());
+                };
+                for t in &probe {
+                    if let Ok(got) = ranged_counts(&tail, &o, t) {
+                        let want =
+                            ranged_counts(&read_tail(&object, &binding()).unwrap().0, &object, t)
+                                .unwrap();
+                        prop_assert_eq!(got, want);
+                    }
+                }
+                let _ = tail.verify_whole(&o);
+                Ok(())
+            },
+        )
+        .unwrap();
 }
