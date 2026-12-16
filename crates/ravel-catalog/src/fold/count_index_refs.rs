@@ -113,15 +113,23 @@ mod tests {
         }
     }
 
+    /// Two records share bucket (shard 0, hour 10), so a map keyed by bucket
+    /// instead of by record keeps one of their references and fails here; so
+    /// does one that hands a record's entries the reference of a record
+    /// observed later in the same bucket (0xab, which has no entries here).
     #[test]
     fn one_ref_per_record_in_entry_order_and_only_for_present_records() {
         let mut refs = CountIndexRefs::default();
         refs.observe(0, 10, &[0xaa; 32], Some(&index(1)));
+        refs.observe(0, 10, &[0xa0; 32], Some(&index(5)));
         refs.observe(1, 10, &[0xbb; 32], Some(&index(2)));
         refs.observe(0, 11, &[0xcc; 32], Some(&index(3)));
-        // A record with no entries in the part contributes nothing.
+        // A record with no entries in the part contributes nothing, in its
+        // own bucket or in one a present record shares.
         refs.observe(0, 12, &[0xdd; 32], Some(&index(4)));
+        refs.observe(0, 10, &[0xab; 32], Some(&index(6)));
         let entries = [
+            l1(0, 10, 0xa0, 0),
             l1(0, 10, 0xaa, 0),
             l1(0, 10, 0xaa, 1),
             l1(1, 10, 0xbb, 0),
@@ -132,12 +140,19 @@ mod tests {
             l1(0, 11, 0xcc, 0),
         ];
         let got = refs.for_entries(&entries);
-        let tags: Vec<(u32, u32, u8)> = got
+        let tags: Vec<(u32, u32, u8, u8)> = got
             .iter()
-            .map(|r| (r.ingest_hour, r.shard, r.blake3[0]))
+            .map(|r| (r.ingest_hour, r.shard, r.input_set_hash[0], r.blake3[0]))
             .collect();
-        assert_eq!(tags, vec![(10, 0, 1), (10, 1, 2), (11, 0, 3)]);
-        assert_eq!(got[0].input_set_hash, vec![0xaa; 32]);
+        assert_eq!(
+            tags,
+            vec![
+                (10, 0, 0xa0, 5),
+                (10, 0, 0xaa, 1),
+                (10, 1, 0xbb, 2),
+                (11, 0, 0xcc, 3)
+            ]
+        );
     }
 
     #[test]

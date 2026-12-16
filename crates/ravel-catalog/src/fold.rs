@@ -14144,6 +14144,328 @@ pub(crate) mod tests {
         assert_eq!(header.count_indexes, expected);
     }
 
+    fn tagged_count_index(tag: u8) -> ravel_proto::commit::v1::CountIndexRef {
+        ravel_proto::commit::v1::CountIndexRef {
+            kind: record::COUNT_INDEX_KIND,
+            container_version: 1,
+            blake3: vec![tag; 32],
+            size: 4096 + u64::from(tag),
+        }
+    }
+
+    /// The folded copy of a rewrite record's field 12.
+    fn folded_rewrite_count_index(record: &RewriteRecord) -> CountIndexCatalogRef {
+        let index = record.count_index.clone().expect("field 12 set");
+        CountIndexCatalogRef {
+            shard: record.shard,
+            ingest_hour: record.ingest_hour_bucket,
+            input_set_hash: record.input_set_hash.clone(),
+            kind: index.kind,
+            container_version: index.container_version,
+            blake3: index.blake3,
+            size: index.size,
+        }
+    }
+
+    /// `refs` in the order a part header holds them.
+    fn header_order(mut refs: Vec<CountIndexCatalogRef>) -> Vec<CountIndexCatalogRef> {
+        refs.sort_by(|a, b| {
+            (a.ingest_hour, a.shard, &a.input_set_hash).cmp(&(
+                b.ingest_hour,
+                b.shard,
+                &b.input_set_hash,
+            ))
+        });
+        refs
+    }
+
+    /// The count-index references of the part the current HEAD names for
+    /// `hour`.
+    async fn hour_count_indexes(store: &MemoryStore, hour: u32) -> Vec<CountIndexCatalogRef> {
+        let head = read_head(store).await;
+        part_covering(store, &head, hour).await.1.count_indexes
+    }
+
+    /// Publish a compaction record that re-encodes `predecessor` and
+    /// supersedes it: the same inputs, a new part, the superseding hash over
+    /// the inputs and the predecessor's key, and `count_index` when given.
+    async fn publish_superseding_compaction(
+        store: &MemoryStore,
+        predecessor: &CompactionRecord,
+        created_unix_ns: i64,
+        count_index: Option<ravel_proto::commit::v1::CountIndexRef>,
+    ) -> CompactionRecord {
+        let predecessor_key =
+            keys::compaction_record_key_for(predecessor).expect("predecessor key");
+        let payload = format!(
+            "l1-reencoded-{}-{}",
+            predecessor.shard, predecessor.ingest_hour_bucket
+        )
+        .into_bytes();
+        let part = CompactionPart {
+            content_hash: blake3::hash(&payload).as_bytes().to_vec(),
+            object_size: payload.len() as u64,
+            ..predecessor.parts[0].clone()
+        };
+        let mut record = CompactionRecord {
+            input_set_hash: erasure::compute_superseding_compaction_input_set_hash(
+                &predecessor.inputs,
+                &predecessor_key,
+            )
+            .to_vec(),
+            superseded_record_key: predecessor_key,
+            parts: vec![part],
+            created_unix_ns,
+            count_index,
+            ..predecessor.clone()
+        };
+        record::stamp_compaction_format_version(&mut record);
+        let key = keys::compaction_record_key_for(&record).expect("superseding key");
+        store
+            .put(
+                &key,
+                record::encode_compaction(&record),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put superseding compaction record");
+        record
+    }
+
+    /// Two indexed compaction records, A and C, over disjoint inputs in hour
+    /// 10 of shard 0, folded once at `now_at_seal(11)`. Both references are in
+    /// hour 10's part header. Returns the catalog, A and C.
+    async fn two_indexed_records_folded(
+        store: &Arc<MemoryStore>,
+    ) -> (Catalog, CompactionRecord, CompactionRecord) {
+        let cfg = CatalogConfig {
+            shard_count: 1,
+            ..Default::default()
+        };
+        let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+        let now_1 = now_at_seal(11);
+        let created = now_1 - 2 * NS_PER_HOUR;
+        let seg_a = publish_segment(store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let seg_c = publish_segment(store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let a = publish_compaction_indexed(
+            store,
+            0,
+            10,
+            &[&seg_a],
+            created,
+            Some(tagged_count_index(0xa1)),
+        )
+        .await;
+        let c = publish_compaction_indexed(
+            store,
+            0,
+            10,
+            &[&seg_c],
+            created,
+            Some(tagged_count_index(0xc1)),
+        )
+        .await;
+        publish_segment(store, 0, Uuid::new_v4(), 1, 11, now_1 - NS_PER_HOUR).await;
+        catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_1, &[], None)
+            .await
+            .expect("first fold");
+        assert_eq!(
+            hour_count_indexes(store, 10).await,
+            header_order(vec![folded_count_index(&a), folded_count_index(&c)]),
+            "both records of the bucket carry their own reference"
+        );
+        (catalog, a, c)
+    }
+
+    /// Fold again at `now_at_seal(13)`, where the reconcile window re-reads
+    /// hour 10.
+    async fn refold(catalog: &Catalog) {
+        let second = catalog
+            .fold(
+                &tenant(),
+                Signal::Metrics,
+                Uuid::new_v4(),
+                now_at_seal(13),
+                &[],
+                None,
+            )
+            .await
+            .expect("second fold");
+        assert!(!second.no_op && !second.rebuilt, "{second:?}");
+    }
+
+    /// ADR-5255 decision 5: a record superseded by a re-encode loses its
+    /// reference from the part header, and the superseding record's own
+    /// reference takes its place beside the untouched record C of the same
+    /// bucket. Two records share the bucket, so a reference map keyed by
+    /// (shard, hour) instead of by record fails the first fold's assertion.
+    #[tokio::test]
+    async fn fold_drops_superseded_record_index_ref() {
+        let store = Arc::new(MemoryStore::new());
+        let (catalog, a, c) = two_indexed_records_folded(&store).await;
+
+        let b = publish_superseding_compaction(
+            &store,
+            &a,
+            now_at_seal(11),
+            Some(tagged_count_index(0xb1)),
+        )
+        .await;
+        assert_eq!(
+            b.format_version,
+            record::COMPACTION_COUNT_INDEX_FORMAT_VERSION
+        );
+        refold(&catalog).await;
+
+        let refs = hour_count_indexes(&store, 10).await;
+        assert_eq!(
+            refs,
+            header_order(vec![folded_count_index(&b), folded_count_index(&c)])
+        );
+        assert!(
+            !refs.iter().any(|r| r.input_set_hash == a.input_set_hash),
+            "the superseded record's reference is gone"
+        );
+    }
+
+    /// An erasure rewrite that supersedes record A as a whole drops A's
+    /// reference; the rewrite carries none, so only C's remains.
+    #[tokio::test]
+    async fn fold_drops_ref_after_erasure_rewrite() {
+        let store = Arc::new(MemoryStore::new());
+        let (catalog, a, c) = two_indexed_records_folded(&store).await;
+
+        let a_key = keys::compaction_record_key_for(&a).expect("A key");
+        let rewrite =
+            publish_rewrite_with(&store, 0, 10, &[], Some(&a_key), now_at_seal(11), None).await;
+        assert_eq!(rewrite.format_version, erasure::FORMAT_VERSION);
+        refold(&catalog).await;
+
+        let head = read_head(store.as_ref()).await;
+        let entries = collect_head_entries(store.as_ref(), &head).await;
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.level == 1 && e.writer_id == rewrite.input_set_hash),
+            "the rewrite's output is in the snapshot"
+        );
+        assert!(
+            !entries.iter().any(|e| e.writer_id == a.input_set_hash),
+            "A's entries are gone"
+        );
+        assert_eq!(
+            hour_count_indexes(&store, 10).await,
+            vec![folded_count_index(&c)]
+        );
+    }
+
+    /// Of two records whose inputs overlap, the loser (the smaller input set)
+    /// is not served, and its reference leaves the part with its entries; the
+    /// winner's takes its place.
+    #[tokio::test]
+    async fn fold_drops_overlap_loser_ref() {
+        let store = Arc::new(MemoryStore::new());
+        let cfg = CatalogConfig {
+            shard_count: 1,
+            ..Default::default()
+        };
+        let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+        let now_1 = now_at_seal(11);
+        let created = now_1 - 2 * NS_PER_HOUR;
+        let seg_a = publish_segment(&store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let seg_b = publish_segment(&store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let loser = publish_compaction_indexed(
+            &store,
+            0,
+            10,
+            &[&seg_a],
+            created,
+            Some(tagged_count_index(0x1a)),
+        )
+        .await;
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 11, now_1 - NS_PER_HOUR).await;
+        catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_1, &[], None)
+            .await
+            .expect("first fold");
+        assert_eq!(
+            hour_count_indexes(&store, 10).await,
+            vec![folded_count_index(&loser)]
+        );
+
+        let winner = publish_compaction_indexed(
+            &store,
+            0,
+            10,
+            &[&seg_a, &seg_b],
+            created,
+            Some(tagged_count_index(0x2b)),
+        )
+        .await;
+        refold(&catalog).await;
+
+        let head = read_head(store.as_ref()).await;
+        let entries = collect_head_entries(store.as_ref(), &head).await;
+        assert!(
+            !entries.iter().any(|e| e.writer_id == loser.input_set_hash),
+            "the loser's parts are not served"
+        );
+        assert_eq!(
+            hour_count_indexes(&store, 10).await,
+            vec![folded_count_index(&winner)]
+        );
+    }
+
+    /// A rewrite record that carries field 12 (version 2) has its reference
+    /// copied into the part header beside its level-1 entries, and a later
+    /// fold keeps it.
+    #[tokio::test]
+    async fn fold_keeps_rewrite_record_ref() {
+        let store = Arc::new(MemoryStore::new());
+        let cfg = CatalogConfig {
+            shard_count: 1,
+            ..Default::default()
+        };
+        let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+        let now_1 = now_at_seal(11);
+        let created = now_1 - 2 * NS_PER_HOUR;
+        let seg_a = publish_segment(&store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let rewrite = publish_rewrite_with(
+            &store,
+            0,
+            10,
+            &[&seg_a],
+            None,
+            created,
+            Some(tagged_count_index(0x77)),
+        )
+        .await;
+        assert_eq!(
+            rewrite.format_version,
+            erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION
+        );
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 11, now_1 - NS_PER_HOUR).await;
+        catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_1, &[], None)
+            .await
+            .expect("first fold");
+        let expected = vec![folded_rewrite_count_index(&rewrite)];
+        assert_eq!(hour_count_indexes(&store, 10).await, expected);
+
+        publish_segment(
+            &store,
+            0,
+            Uuid::new_v4(),
+            1,
+            12,
+            now_at_seal(13) - 2 * NS_PER_HOUR,
+        )
+        .await;
+        refold(&catalog).await;
+        assert_eq!(hour_count_indexes(&store, 10).await, expected);
+    }
+
     /// A compaction record published into an hour that a
     /// PREVIOUS fold already sealed and folded is discovered and applied by the
     /// reconcile pass of a later fold, and the sealed part covering that hour is
@@ -15459,6 +15781,31 @@ pub(crate) mod tests {
         inputs: &[&CommitRecord],
         created_unix_ns: i64,
     ) -> RewriteRecord {
+        publish_rewrite_with(
+            store,
+            shard,
+            ingest_hour_bucket,
+            inputs,
+            None,
+            created_unix_ns,
+            None,
+        )
+        .await
+    }
+
+    /// [`publish_rewrite`] that supersedes the whole record at `superseded`
+    /// instead of raw inputs when given (`inputs` then empty), with
+    /// `count_index` (field 12) set when given and the version stamped by
+    /// content.
+    async fn publish_rewrite_with(
+        store: &MemoryStore,
+        shard: u32,
+        ingest_hour_bucket: u32,
+        inputs: &[&CommitRecord],
+        superseded: Option<&str>,
+        created_unix_ns: i64,
+        count_index: Option<ravel_proto::commit::v1::CountIndexRef>,
+    ) -> RewriteRecord {
         let mut input_ids: Vec<CompactionInputIdentity> = inputs
             .iter()
             .map(|r| CompactionInputIdentity {
@@ -15478,7 +15825,7 @@ pub(crate) mod tests {
         });
         let request_ids = vec![Uuid::new_v4().to_string()];
         let input_set_hash =
-            erasure::compute_rewrite_input_set_hash(&input_ids, None, &request_ids).to_vec();
+            erasure::compute_rewrite_input_set_hash(&input_ids, superseded, &request_ids).to_vec();
         let part_payload = format!("rw-{shard}-{ingest_hour_bucket}").into_bytes();
         let part = CompactionPart {
             part_index: 0,
@@ -15494,7 +15841,7 @@ pub(crate) mod tests {
             segment_format_version: 3,
             declared_column_stats: Vec::new(),
         };
-        let record = RewriteRecord {
+        let mut record = RewriteRecord {
             format_version: 1,
             tenant_hash: tenant().0.to_vec(),
             signal: signal::to_proto(Signal::Metrics) as i32,
@@ -15511,9 +15858,10 @@ pub(crate) mod tests {
                 })
                 .collect(),
             created_unix_ns,
-            superseded_record_key: String::new(),
-            count_index: None,
+            superseded_record_key: superseded.unwrap_or_default().to_string(),
+            count_index,
         };
+        erasure::stamp_rewrite_format_version(&mut record);
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store
             .put(

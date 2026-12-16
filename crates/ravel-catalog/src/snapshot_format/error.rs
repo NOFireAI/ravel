@@ -64,6 +64,26 @@ pub enum SnapshotFormatError {
         expected: usize,
         actual: usize,
     },
+    #[error("part header count_indexes {field} must be {expected} bytes, got {actual}")]
+    BadCountIndexRefFieldLen {
+        field: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    #[error(
+        "part header count_indexes are not strictly sorted by (ingest_hour, shard, input_set_hash), one per record"
+    )]
+    CountIndexRefsUnsorted,
+    #[error("part header count_indexes holds two references for one record")]
+    DuplicateCountIndexRef,
+    #[error(
+        "part header count_indexes names shard {shard} hour {ingest_hour} input_set_hash {input_set_hash}, which no level-1 entry of the part comes from"
+    )]
+    CountIndexRefWithoutEntry {
+        shard: u32,
+        ingest_hour: u32,
+        input_set_hash: String,
+    },
 
     #[error("head protobuf failed to decode: {0}")]
     HeadDecode(String),
@@ -397,6 +417,10 @@ impl SnapshotFormatError {
             | SnapshotFormatError::BelowMinHour { .. }
             | SnapshotFormatError::MinHourExceedsWatermark { .. }
             | SnapshotFormatError::BadFieldLen { .. }
+            | SnapshotFormatError::BadCountIndexRefFieldLen { .. }
+            | SnapshotFormatError::CountIndexRefsUnsorted
+            | SnapshotFormatError::DuplicateCountIndexRef
+            | SnapshotFormatError::CountIndexRefWithoutEntry { .. }
             | SnapshotFormatError::HeadDecode(_)
             | SnapshotFormatError::BadHeadTenantHashLen(_)
             | SnapshotFormatError::BadFolderIdLen(_)
