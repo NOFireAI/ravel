@@ -189,6 +189,7 @@ fn compaction(
         parts: vec![part(seed, rows)],
         created_unix_ns: hour_start(HOUR) + 2_000,
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 
@@ -256,6 +257,7 @@ async fn put_rewrite(
         }],
         created_unix_ns: hour_start(HOUR) + 5_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
     store
@@ -799,6 +801,7 @@ async fn put_superseding_rewrite(
         }],
         created_unix_ns: hour_start(HOUR) + 9_000,
         superseded_record_key: predecessor_key.to_string(),
+        count_index: None,
     };
     let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
     store

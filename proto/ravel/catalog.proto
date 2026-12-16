@@ -21,6 +21,27 @@ message SnapshotPartHeader {
   // hour-partitioned" sentinel. decode_part additionally validates
   // entry.ingest_hour_bucket >= min_hour and min_hour <= watermark_hour.
   uint32 min_hour = 8;
+  // Additive, ADR-5255 decision 5, with no csnap or HEAD version bump. One
+  // reference per live compaction or rewrite record in this part that
+  // carries CountIndexRef (field 12), copied by the fold from that record
+  // when it encodes the part, and carried with the part when the part is not
+  // re-encoded. Strictly sorted by (ingest_hour, shard, input_set_hash), one
+  // per record, each naming a record a level-1 entry of this part comes
+  // from; decode_part refuses a part that breaks this. A part an older fold
+  // wrote has none.
+  repeated CountIndexCatalogRef count_indexes = 9;
+}
+
+// A folded copy of a record's CountIndexRef, bound to that record by its
+// bucket and input_set_hash (ADR-5255 decisions 4 and 5).
+message CountIndexCatalogRef {
+  uint32 shard = 1;
+  uint32 ingest_hour = 2;
+  bytes input_set_hash = 3;      // 32, the carrying record's input_set_hash
+  uint32 kind = 4;
+  uint32 container_version = 5;
+  bytes blake3 = 6;              // 32, of the .cidx object's full bytes
+  uint64 size = 7;
 }
 
 message SnapshotEntry {

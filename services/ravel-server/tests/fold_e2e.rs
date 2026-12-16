@@ -771,6 +771,7 @@ async fn seed_compaction(
         parts: vec![part],
         created_unix_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::compaction_record_key_for(&record).expect("compaction key");
     for store in stores {

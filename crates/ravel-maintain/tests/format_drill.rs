@@ -416,13 +416,14 @@ async fn force2_lifts_parts_to_the_runs_version() {
     let listing = read::list_bucket(store.as_ref(), &bucket())
         .await
         .expect("list");
+    let predecessor_key = keys::compaction_record_key_for(&predecessor).expect("predecessor key");
     let mut successors = Vec::new();
     for key in &listing.compaction_record_keys {
         let rec = record::decode_compaction(&get_full(store.as_ref(), key).await).expect("decode");
-        if rec.format_version == record::COMPACTION_SUPERSEDING_FORMAT_VERSION {
+        if rec.superseded_record_key == predecessor_key {
             successors.push(rec);
         }
     }
-    assert_eq!(successors.len(), 1, "one version 2 record");
+    assert_eq!(successors.len(), 1, "one superseding record");
     assert_parts_at(store.as_ref(), &successors[0], drill()).await;
 }

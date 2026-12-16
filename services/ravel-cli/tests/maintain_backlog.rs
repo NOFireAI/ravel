@@ -124,6 +124,7 @@ fn compaction_bytes(
         parts: Vec::new(),
         created_unix_ns: 0,
         superseded_record_key: supersedes.unwrap_or_default().to_string(),
+        count_index: None,
     };
     (key, record::encode_compaction(&rec))
 }

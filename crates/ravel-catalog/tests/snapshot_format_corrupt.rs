@@ -64,6 +64,7 @@ fn base_header(entries: &[SnapshotEntry], entries_uncompressed_len: u64) -> Snap
         entry_count: entries.len() as u64,
         entries_uncompressed_len,
         min_hour: 0,
+        count_indexes: Vec::new(),
     }
 }
 

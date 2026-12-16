@@ -235,6 +235,7 @@ async fn put_compaction(
         parts: vec![part(0xc1, rows)],
         created_unix_ns: hour_start(HOUR) + 2_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     store
         .put(
@@ -289,6 +290,7 @@ async fn put_rewrite(
         }],
         created_unix_ns: hour_start(HOUR) + 5_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     (put_rewrite_record(store, &record).await, record)
 }
@@ -323,6 +325,7 @@ async fn put_superseding_rewrite(
         }],
         created_unix_ns: hour_start(HOUR) + 9_000,
         superseded_record_key: predecessor_key.to_string(),
+        count_index: None,
     };
     (put_rewrite_record(store, &record).await, record)
 }
