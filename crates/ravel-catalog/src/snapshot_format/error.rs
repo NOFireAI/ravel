@@ -70,6 +70,8 @@ pub enum SnapshotFormatError {
         expected: usize,
         actual: usize,
     },
+    #[error("part header count_indexes reference is invalid: {0}")]
+    InvalidCountIndexRef(ravel_commit::record::CountIndexRefError),
     #[error(
         "part header count_indexes are not strictly sorted by (ingest_hour, shard, input_set_hash), one per record"
     )]
@@ -418,6 +420,7 @@ impl SnapshotFormatError {
             | SnapshotFormatError::MinHourExceedsWatermark { .. }
             | SnapshotFormatError::BadFieldLen { .. }
             | SnapshotFormatError::BadCountIndexRefFieldLen { .. }
+            | SnapshotFormatError::InvalidCountIndexRef(_)
             | SnapshotFormatError::CountIndexRefsUnsorted
             | SnapshotFormatError::DuplicateCountIndexRef
             | SnapshotFormatError::CountIndexRefWithoutEntry { .. }
