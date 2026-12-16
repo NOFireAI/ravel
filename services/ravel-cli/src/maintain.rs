@@ -331,6 +331,28 @@ pub enum CompactorKnobError {
     ZeroRunBlockRecords,
     #[error("--range-records must be greater than 0: a range must hold at least one record")]
     ZeroRangeRecords,
+    #[error(
+        "--merge-cursor-budget-bytes must be greater than 0: every bounded RLOG merge would fail \
+         closed at its first cursor"
+    )]
+    ZeroMergeCursorBudget,
+    #[error(
+        "--merge-cursor-budget-bytes {per_bucket_bytes} at {buckets} concurrent buckets needs \
+         {total} bytes of merge cursor budget, more than the host's {host_budget_bytes} bytes of \
+         memory less the overhead reserve: lower the budget or --bucket-concurrency",
+        total = merge_cursor_budget_product(*.per_bucket_bytes, *.buckets)
+    )]
+    MergeCursorBudgetOverHost {
+        per_bucket_bytes: u64,
+        buckets: usize,
+        host_budget_bytes: u64,
+    },
+}
+
+/// What `buckets` concurrent buckets at `per_bucket_bytes` each may hold
+/// together (saturating).
+fn merge_cursor_budget_product(per_bucket_bytes: u64, buckets: usize) -> u64 {
+    per_bucket_bytes.saturating_mul(buckets as u64)
 }
 
 /// The two-level RLOG merge's local settings (ADR-3853 D2 and D4) one
@@ -364,6 +386,12 @@ pub struct ScratchOptions {
     /// ceiling ([`per_bucket_config`]). No flag sets it; a test does, to route
     /// a small bucket through the two-level merge.
     pub merge_resident_ceiling_bytes: Option<u64>,
+    /// `compact-tenant`'s `--merge-cursor-budget-bytes`: each bucket's
+    /// [`CompactorConfig::merge_cursor_budget_bytes`] and resident ceiling,
+    /// never divided by the bucket concurrency ([`per_bucket_config_for`]).
+    /// [`build_compactor_config`] refuses zero, and a value whose bucket
+    /// concurrency multiple exceeds the host budget.
+    pub merge_cursor_budget_bytes: Option<u64>,
     /// Test seam: replaces [`CompactorConfig::geometry_floor_decoded_rows`]
     /// (default [`ravel_maintain::rlog::MIN_GEOMETRY_PREDICTED_DECODED_ROWS`])
     /// when set. No flag sets it; a test sets `Some(0)` so a small bucket
@@ -467,9 +495,11 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// [`ravel_maintain::MEMORY_OVERHEAD_RESERVE_BYTES`] from 8 GiB of memory up,
 /// scaled down below it as that function states) less the
 /// merge cursor budget the same invocation runs with
-/// ([`merge_cursor_budget_total_bytes`]: the default 20 GiB for any
-/// `concurrent_merges`, because [`per_bucket_config`] splits it between them),
-/// floored at zero before the division by `concurrent_merges`; the claim lease
+/// ([`merge_cursor_budget_total_bytes_for`]: the default 20 GiB for any
+/// `concurrent_merges`, because [`per_bucket_config_for`] splits it between
+/// them, or `concurrent_merges` times an explicit
+/// [`ScratchOptions::merge_cursor_budget_bytes`], which each bucket holds
+/// undivided), floored at zero before the division by `concurrent_merges`; the claim lease
 /// caps the result at what the lease supports
 /// ([`ravel_maintain::derive_l1_part_memory_target`]). A 32 GiB host at one
 /// merge divides `32 - 2 - 20 = 10 GiB` and derives 1.25 GiB. An unknown host
@@ -480,6 +510,14 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// cap together; without it the RLOG cap follows the derived target.
 /// The resolution is returned beside the config so the caller can report where
 /// the value came from.
+///
+/// An explicit [`ScratchOptions::merge_cursor_budget_bytes`] replaces
+/// [`CompactorConfig::merge_cursor_budget_bytes`]. It is refused at zero with
+/// [`CompactorKnobError::ZeroMergeCursorBudget`], and, when the host memory is
+/// known, with [`CompactorKnobError::MergeCursorBudgetOverHost`] when
+/// `concurrent_merges` times it exceeds
+/// [`ravel_maintain::host_memory_budget_bytes`]. Neither refusal touches a
+/// store.
 ///
 /// `scratch` is validated by [`ScratchOptions::validate`] before anything else
 /// and placed in the config. With a scratch directory a fresh [`RequestLedger`]
@@ -533,10 +571,31 @@ pub fn build_compactor_config(
     if l1_part_memory_target_bytes == Some(0) {
         return Err(CompactorKnobError::ZeroL1PartMemoryTarget);
     }
+    if let Some(per_bucket_bytes) = scratch.merge_cursor_budget_bytes {
+        if per_bucket_bytes == 0 {
+            return Err(CompactorKnobError::ZeroMergeCursorBudget);
+        }
+        config.merge_cursor_budget_bytes = per_bucket_bytes;
+        let buckets = concurrent_merges.max(1);
+        if let Some(total) = host_memory_total_bytes {
+            let host_budget_bytes = ravel_maintain::host_memory_budget_bytes(total);
+            if merge_cursor_budget_product(per_bucket_bytes, buckets) > host_budget_bytes {
+                return Err(CompactorKnobError::MergeCursorBudgetOverHost {
+                    per_bucket_bytes,
+                    buckets,
+                    host_budget_bytes,
+                });
+            }
+        }
+    }
     let memory_budget = host_memory_total_bytes.map(|total| {
         ravel_maintain::merge_memory_budget_bytes(
             ravel_maintain::host_memory_budget_bytes(total),
-            merge_cursor_budget_total_bytes(&config, concurrent_merges),
+            merge_cursor_budget_total_bytes_for(
+                &config,
+                concurrent_merges,
+                scratch.merge_cursor_budget_bytes.is_some(),
+            ),
         )
     });
     let memory_target = ResolvedL1PartMemoryTarget::resolve(
@@ -578,6 +637,23 @@ pub fn l1_part_memory_target_fallback_note(
 /// The claim lease the part-split derivation caps against:
 /// `ClaimOptions::lease_duration` when set (no `ravel-cli` flag sets it today;
 /// tests do), else the compactor's default.
+/// The `compact-tenant` report line naming the merge cursor budget each bucket
+/// runs with ([`per_bucket_merge_cursor_budget_bytes`]) and where it came
+/// from: `(flag, per bucket)` for `--merge-cursor-budget-bytes`, otherwise
+/// `(default B / N)` with `base`'s budget and the bucket concurrency.
+fn merge_cursor_budget_line(base: &CompactorConfig, concurrency: usize, explicit: bool) -> String {
+    let per_bucket = per_bucket_merge_cursor_budget_bytes(base, concurrency, explicit);
+    if explicit {
+        format!("merge_cursor_budget_bytes: {per_bucket} (flag, per bucket)")
+    } else {
+        format!(
+            "merge_cursor_budget_bytes: {per_bucket} (default {} / {})",
+            base.merge_cursor_budget_bytes,
+            concurrency.max(1)
+        )
+    }
+}
+
 fn claim_lease_for_derivation(claims: &ClaimOptions) -> Duration {
     claims
         .lease_duration
@@ -1263,20 +1339,30 @@ async fn shard_hours(
 /// Because ADR-0979 sized the default 20 GiB
 /// ([`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]) merge cursor
 /// budget against one 30 GB reference box, running N buckets each at the whole
-/// budget would need N times that box; so when the operator has not configured a
-/// budget, each bucket's `merge_cursor_budget_bytes` is set to that default
-/// divided by N (floor; N=1 is unchanged at the full 20 GiB), keeping the whole
-/// N-bucket envelope inside one box. A bucket whose merge no longer fits its
-/// budget/N fails closed with the typed
+/// budget would need N times that box; so without
+/// [`ScratchOptions::merge_cursor_budget_bytes`] (`--merge-cursor-budget-bytes`)
+/// each bucket's `merge_cursor_budget_bytes` is set to that default divided by
+/// N (floor; N=1 is unchanged at the full 20 GiB), keeping the whole N-bucket
+/// envelope inside one box. With the flag each bucket runs at the flag's value,
+/// undivided, so N buckets may hold N times it; [`build_compactor_config`]
+/// refuses a value whose N-fold exceeds the host budget. A bucket whose merge
+/// no longer fits its budget fails closed with the typed
 /// [`ravel_maintain::error::MaintainError::MergeCursorBudgetExceeded`] naming the
 /// figure, which is the deliberate, visible outcome, not an out-of-memory kill.
-/// See [`per_bucket_config`]. Per-bucket report lines are emitted in
+/// See [`per_bucket_config_for`]. Per-bucket report lines are emitted in
 /// DETERMINISTIC walk order: each bucket's line is flushed as soon as every
 /// bucket before it in walk order (shard then hour) has also completed
 /// (contiguous-prefix streaming), so a long run prints partial progress as it
 /// goes rather than nothing until the end, lines are never interleaved by
 /// completion order, and N=1 output is byte-for-byte today's line-per-bucket-as-
-/// it-finishes behaviour. The stored objects are identical across any N.
+/// it-finishes behaviour. The stored objects are identical across two values of
+/// N only while both resolve the same RLOG part target and the same per-bucket
+/// cursor budget: N is an input to both, through the
+/// [`ResolvedL1PartMemoryTarget::resolve`] call and the cursor deduction in
+/// [`build_compactor_config`], and through
+/// [`per_bucket_merge_cursor_budget_bytes`]. The report's
+/// `rlog_l1_part_memory_target_bytes` and `merge_cursor_budget_bytes` lines
+/// print both values.
 /// `bucket_concurrency` of 0 is refused with a typed
 /// [`CompactTenantError::ZeroBucketConcurrency`].
 ///
@@ -1485,6 +1571,15 @@ pub async fn compact_tenant_to(
         "input_read_concurrency: {}",
         config.input_read_concurrency
     )?;
+    writeln!(
+        out,
+        "{}",
+        merge_cursor_budget_line(
+            &config,
+            bucket_concurrency,
+            scratch.merge_cursor_budget_bytes.is_some()
+        )
+    )?;
     writeln!(out, "dry_run: {dry_run}")?;
     writeln!(out, "{claims_line}")?;
     if let Some(line) = declared_stat_aggregates_line(&config, signal) {
@@ -1537,6 +1632,7 @@ pub async fn compact_tenant_to(
         sig,
         &work,
         bucket_concurrency,
+        scratch.merge_cursor_budget_bytes.is_some(),
         |shard, hour, outcome, part_put_retries| {
             emit_bucket_outcome(
                 out,
@@ -1622,54 +1718,100 @@ fn bucket_walk_exit(
 /// validated `base`. Each bucket gets a FRESH [`MergeMemoryTracker`] (the
 /// tracker is `Arc`-shared on `clone`, and ADR-0979's per-bucket memory
 /// accounting requires one tracker per concurrent run: two runs sharing one
-/// combine their figures) and, per ADR-0979's whole-box sizing, a per-bucket
-/// share of the merge cursor budget, applied ONLY while `base` carries the
-/// default 20 GiB
-/// ([`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]): the
-/// default was sized against the whole 30 GB reference box, so at N buckets
-/// each holds up to 20 GiB / N (integer floor) and the N-bucket envelope
-/// stays inside the box. A budget the operator configured away from the
-/// default is an explicit whole-box decision and is passed through per
-/// bucket undivided; dividing it would also make
-/// `MergeCursorBudgetExceeded`'s raise-to-`required_bytes` remediation wrong
-/// at N > 1. N=1 is the full budget either way. A `concurrency` of zero is
-/// clamped to one (callers refuse it upstream with a typed error). The
-/// bucket's RLOG resident ceiling (ADR-3819 D1) is that per-bucket budget,
-/// with no second division: the budget already is this bucket's share. Its
-/// [`CompactorConfig::unit_concurrency`] is `concurrency` (clamped to one), so
-/// a two-level merge's level-1 workers take the usable cores over the buckets
-/// running at once (ADR-3853 core share amendment). Every bucket gets a fresh
-/// [`RequestLedger`], for the same reason as the tracker and whether or not
-/// `base` carries one: the walk reads the bucket's part PUT retries from it for
-/// the bucket line and the summary, and with a ledger installed
-/// `ravel_maintain` also logs each bucket's per-phase request line. Every other
-/// config field is `base`, copied verbatim.
-pub fn per_bucket_config(base: &CompactorConfig, concurrency: usize) -> CompactorConfig {
+/// combine their figures) and the merge cursor budget
+/// [`per_bucket_merge_cursor_budget_bytes`] gives it. With `explicit` false
+/// that is, per ADR-0979's whole-box sizing, a per-bucket share of the
+/// default 20 GiB ([`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]):
+/// the default was sized against the whole 30 GB reference box, so at N
+/// buckets each holds up to 20 GiB / N (integer floor) and the N-bucket
+/// envelope stays inside the box. With `explicit` true (`compact-tenant
+/// --merge-cursor-budget-bytes`) `base`'s budget is passed through per bucket
+/// undivided, whatever its value, the default included; dividing it would
+/// also make `MergeCursorBudgetExceeded`'s raise-to-`required_bytes`
+/// remediation wrong at N > 1. N=1 is the full budget either way. A
+/// `concurrency` of zero is clamped to one (callers refuse it upstream with a
+/// typed error). The bucket's RLOG resident ceiling (ADR-3819 D1) is that
+/// per-bucket budget, with no second division: the budget already is this
+/// bucket's share. Its [`CompactorConfig::unit_concurrency`] is `concurrency`
+/// (clamped to one), so a two-level merge's level-1 workers take the usable
+/// cores over the buckets running at once (ADR-3853 core share amendment).
+/// Every bucket gets a fresh [`RequestLedger`], for the same reason as the
+/// tracker and whether or not `base` carries one: the walk reads the bucket's
+/// part PUT retries from it for the bucket line and the summary, and with a
+/// ledger installed `ravel_maintain` also logs each bucket's per-phase request
+/// line. Every other config field is `base`, copied verbatim.
+pub fn per_bucket_config_for(
+    base: &CompactorConfig,
+    concurrency: usize,
+    explicit: bool,
+) -> CompactorConfig {
     let mut config = base.clone();
     config.merge_memory_tracker = Some(MergeMemoryTracker::new());
     config.request_ledger = Some(RequestLedger::new());
-    if base.merge_cursor_budget_bytes == ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES {
-        config.merge_cursor_budget_bytes =
-            base.merge_cursor_budget_bytes / (concurrency.max(1) as u64);
-    }
+    config.merge_cursor_budget_bytes =
+        per_bucket_merge_cursor_budget_bytes(base, concurrency, explicit);
     config.merge_resident_ceiling_bytes = Some(config.merge_cursor_budget_bytes);
     config.unit_concurrency = concurrency.max(1);
     config
 }
 
-/// The merge cursor budget all `concurrency` buckets of one invocation may hold
-/// together, the quantity [`build_compactor_config`] deducts from the memory it
-/// derives the part-split target from. [`per_bucket_config`] splits the default
-/// budget between the buckets, so their sum is the default (not `concurrency`
-/// times it); a budget the operator configured away from the default is passed
-/// to each bucket undivided, so their sum is `concurrency` times it.
-pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usize) -> u64 {
-    if base.merge_cursor_budget_bytes == ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES {
+/// [`per_bucket_config_for`] with `explicit` inferred: a `base` budget equal
+/// to [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`] is taken
+/// as unconfigured and divided, any other as configured and passed through.
+/// `compact-tenant` passes whether its flag was given instead, so a flag
+/// equal to the default is not divided.
+pub fn per_bucket_config(base: &CompactorConfig, concurrency: usize) -> CompactorConfig {
+    per_bucket_config_for(
+        base,
+        concurrency,
+        base.merge_cursor_budget_bytes != ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+    )
+}
+
+/// The merge cursor budget each of `concurrency` buckets runs with:
+/// `base`'s budget undivided when `explicit`, otherwise that budget divided by
+/// `concurrency` (clamped to one, integer floor).
+pub fn per_bucket_merge_cursor_budget_bytes(
+    base: &CompactorConfig,
+    concurrency: usize,
+    explicit: bool,
+) -> u64 {
+    if explicit {
         base.merge_cursor_budget_bytes
     } else {
+        base.merge_cursor_budget_bytes / (concurrency.max(1) as u64)
+    }
+}
+
+/// The merge cursor budget all `concurrency` buckets of one invocation may hold
+/// together, the quantity [`build_compactor_config`] deducts from the memory it
+/// derives the part-split target from. Without `explicit`,
+/// [`per_bucket_config_for`] splits `base`'s budget between the buckets, so
+/// their sum is that budget (not `concurrency` times it); with it, each bucket
+/// holds the budget undivided, so their sum is `concurrency` times it
+/// (saturating).
+pub fn merge_cursor_budget_total_bytes_for(
+    base: &CompactorConfig,
+    concurrency: usize,
+    explicit: bool,
+) -> u64 {
+    if explicit {
         base.merge_cursor_budget_bytes
             .saturating_mul(concurrency.max(1) as u64)
+    } else {
+        base.merge_cursor_budget_bytes
     }
+}
+
+/// [`merge_cursor_budget_total_bytes_for`] with `explicit` inferred the way
+/// [`per_bucket_config`] infers it: from a `base` budget that differs from
+/// [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`].
+pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usize) -> u64 {
+    merge_cursor_budget_total_bytes_for(
+        base,
+        concurrency,
+        base.merge_cursor_budget_bytes != ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+    )
 }
 
 /// Fold one bucket's outcome into `report` and emit its report line to `out`.
@@ -1970,6 +2112,7 @@ async fn run_bucket_walk<F>(
     signal: Signal,
     work: &[(u32, u32)],
     concurrency: usize,
+    explicit_merge_cursor_budget: bool,
     mut on_ready: F,
 ) -> anyhow::Result<()>
 where
@@ -1990,7 +2133,7 @@ where
         |set: &mut JoinSet<BucketTask>, idx: usize| -> (tokio::task::Id, Option<RequestLedger>) {
             let (shard, hour) = work[idx];
             let store = Arc::clone(store);
-            let config = per_bucket_config(base, concurrency);
+            let config = per_bucket_config_for(base, concurrency, explicit_merge_cursor_budget);
             let ledger = config.request_ledger.clone();
             // The bucket logs to the walk's dispatcher, which carries the
             // compact-tenant cost meter.

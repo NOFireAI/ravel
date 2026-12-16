@@ -989,7 +989,7 @@ ravel-cli maintain compact-bucket --tenant <t> --signal <metrics|logs|spans> \
 
 ravel-cli maintain compact-tenant --tenant <t> --signal <metrics|logs|spans> \
   [--shards <n>] [--from-hour <n>] [--to-hour <n>] [--bucket-concurrency <n>] \
-  [--dry-run] [--no-claim] \
+  [--merge-cursor-budget-bytes <n>] [--dry-run] [--no-claim] \
   [--scratch-dir <path>] [--scratch-max-bytes <n>] [--level1-workers <n>]
 ```
 
@@ -1048,11 +1048,34 @@ records, which only the Maintain policy grants (see
   names the tenant. With both, the two must agree.
 
 `--bucket-concurrency N` runs up to N buckets at once and is refused at 0.
-`--bucket-concurrency 1`, the default, is the fully sequential walk. Each
-concurrent bucket gets a per-bucket share of the merge cursor budget, the
-whole budget divided by N. The memory envelope of an N-bucket run therefore
-stays inside one host. A merge that no longer fits its share fails closed with
-a typed budget-exceeded error and does not grow past the share.
+`--bucket-concurrency 1`, the default, is the fully sequential walk. Without
+`--merge-cursor-budget-bytes`, each concurrent bucket gets a per-bucket share
+of the 20 GiB default merge cursor budget, the budget divided by N, and that
+share is also the bucket's resident ceiling. The memory envelope of an
+N-bucket run therefore stays inside one host. A merge that no longer fits its
+budget fails closed with a typed `MergeCursorBudgetExceeded` error and does
+not grow past it. At N = 3 the share is 7,158,278,826 bytes. On one measured
+run at N = 3, five of the eight buckets of a one billion row tenant failed
+closed this way, needing 7,161,308,010 to 7,167,732,927 bytes each.
+
+`--merge-cursor-budget-bytes B` sets each bucket's merge cursor budget and
+resident ceiling to B. B is per bucket and never divided by
+`--bucket-concurrency`, so N buckets at once may hold N times B. The log part
+target derivation deducts N times B from the host's memory, so a large B
+makes log parts smaller (see
+[L1 segment size](#l1-segment-size) below). B is refused at
+0, and when N times B exceeds the host's memory less the overhead reserve;
+both refusals come before any store request. When the host memory cannot be
+read, B is accepted unchecked. The report prints the value each bucket runs
+with on one line, after `input_read_concurrency`:
+
+```text
+merge_cursor_budget_bytes: 8700000000 (flag, per bucket)
+merge_cursor_budget_bytes: 7158278826 (default 21474836480 / 3)
+```
+
+The first is `--merge-cursor-budget-bytes 8700000000`; the second is no flag
+at `--bucket-concurrency 3`.
 
 **`--max-flush-lifetime` on either command is a safety override, not a tuning
 knob.** Use it only for a tenant known to be quiescent, such as one whose bulk
@@ -1644,9 +1667,11 @@ The three terms inside `min` are the memory share, the claim lease and the
 ceiling. The 256 MiB floor is applied last.
 
 - The merge cursor budget is the memory that a merge can hold in its cursors
-  on top of the segment that it builds. It is 20 GiB by default, and no
-  shipped flag changes it. The derivation subtracts it so that the segment
-  does not get memory that the cursors already claim.
+  on top of the segment that it builds. It is 20 GiB by default.
+  `compact-tenant --merge-cursor-budget-bytes B` sets it per bucket, and the
+  derivation then subtracts `B * --bucket-concurrency`. The derivation
+  subtracts it so that the segment does not get memory that the cursors
+  already claim.
 - The lease term keeps the segment small enough to encode and upload inside
   the claim lease. The server's startup check assumes 10 MiB/s and warns when
   the lease is under twice the transfer time. A lease of 300 s allows
@@ -1663,7 +1688,7 @@ The inputs differ between the server and `ravel-cli`:
 |---|---|---|
 | Host memory | Its effective memory: `MemTotal` lowered to a cgroup limit, from the same detector that `ravel-cli` calls. | `MemTotal` from `/proc/meminfo`, lowered to a cgroup memory limit when one is set (`sysctl hw.memsize` on macOS). |
 | Concurrent merges | `--maintain-unit-concurrency` | `--bucket-concurrency` (1 for `compact-bucket`) |
-| Cursor budget | Deducted once. At a unit concurrency above 1 the server therefore undercounts what that many concurrent merges can hold in their cursors. | `compact-tenant` splits the one 20 GiB cursor budget between its concurrent buckets, so the whole 20 GiB is deducted whatever `--bucket-concurrency` is. |
+| Cursor budget | Deducted once. At a unit concurrency above 1 the server therefore undercounts what that many concurrent merges can hold in their cursors. | Without `--merge-cursor-budget-bytes`, `compact-tenant` splits the one 20 GiB cursor budget between its concurrent buckets, so the whole 20 GiB is deducted whatever `--bucket-concurrency` is. With `--merge-cursor-budget-bytes B`, each bucket holds B undivided and `B * --bucket-concurrency` is deducted. |
 
 Worked figures, from a segment of 256 MiB being about 32k rows and 2.1 MB
 stored on the 104-column schema below and scaled linearly from there:
@@ -1684,7 +1709,8 @@ The 256 MiB floor binds while the budget is at most 2 GiB per concurrent
 merge:
 
 - `compact-bucket` keeps 256 MiB up to a 24 GiB host.
-- `compact-tenant` keeps it up to `22 GiB + 2 GiB * --bucket-concurrency`.
+- `compact-tenant` without `--merge-cursor-budget-bytes` keeps it up to
+  `22 GiB + 2 GiB * --bucket-concurrency`.
 - A server at the default `--maintain-unit-concurrency` of 4 keeps it up to a
   30 GiB host.
 - A lease too short for 256 MiB (under about 51 s) still gets 256 MiB. The
@@ -1693,7 +1719,8 @@ merge:
 To get bigger log segments, raise one of the three things that the derivation
 reads: the host's memory, the claim lease, or the flags. Set the claim lease
 with `--maintain-claim-lease` on the server. The CLI takes the compactor's
-default. There is no flag for the cursor budget.
+default. A smaller `--merge-cursor-budget-bytes` on `compact-tenant` leaves
+more of the budget to the parts, and a larger one leaves less.
 
 When you set the larger target by hand, give `compact-bucket` and
 `compact-tenant` both flags. `--l1-part-memory-target-bytes` above 256 MiB

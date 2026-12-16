@@ -2399,6 +2399,7 @@ impl ScratchArgs {
             run_block_records: self.run_block_records,
             range_records: self.range_records,
             merge_resident_ceiling_bytes: None,
+            merge_cursor_budget_bytes: None,
             geometry_floor_decoded_rows: None,
             declared_stat_aggregates: maintain::DeclaredStatAggregates::default(),
         };
@@ -2762,7 +2763,7 @@ enum MaintainCommand {
         /// each is given a per-bucket SHARE of the merge cursor budget so the
         /// whole N-bucket run still fits one box. ADR-0979's default merge cursor
         /// budget is DEFAULT_MERGE_CURSOR_BUDGET_BYTES = 20 GiB, sized against a
-        /// single 30 GB reference box; when you have not configured a budget,
+        /// single 30 GB reference box; without --merge-cursor-budget-bytes,
         /// compact-tenant sets each bucket's budget to 20 GiB / N (integer
         /// division, floor). So each concurrent bucket may hold up to ~20 GiB / N
         /// of cursor budget plus its in-progress writer split target
@@ -2785,6 +2786,18 @@ enum MaintainCommand {
         /// total in-flight reads can reach N times --input-read-concurrency.
         #[arg(long, value_name = "N", default_value_t = 1)]
         bucket_concurrency: usize,
+        /// The merge cursor budget of EACH bucket, in bytes. It is never
+        /// divided by --bucket-concurrency, and it is also the bucket's RLOG
+        /// resident ceiling, so N concurrent buckets may hold N times it. The
+        /// log part target derivation deducts N times it from the host's
+        /// memory, so a large value makes log parts smaller. Unset, each
+        /// bucket gets the 20 GiB default divided by N (7158278826 bytes at
+        /// N=3, below what some buckets of a one billion row tenant need).
+        /// Refused at 0, and when N times it exceeds the host's memory less
+        /// the overhead reserve. The report's merge_cursor_budget_bytes line
+        /// prints the value each bucket runs with.
+        #[arg(long, value_name = "BYTES")]
+        merge_cursor_budget_bytes: Option<u64>,
         /// The zstd level an RLOG compaction writes its L1 segments at. Higher
         /// levels store smaller segments for more compaction CPU; reads decode
         /// any level the same way. Refused outside 1..=22. Default 3 (the
@@ -4074,6 +4087,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     max_l1_part_bytes,
                     input_read_concurrency,
                     bucket_concurrency,
+                    merge_cursor_budget_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
                     scratch,
@@ -4085,6 +4099,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
+                merge_cursor_budget_bytes,
                 ..scratch.options()?
             };
             maintain::compact_tenant(
@@ -8807,6 +8822,57 @@ mod tests {
             config.merge_memory_tracker.is_some(),
             "a fresh MergeMemoryTracker must be installed so the phase-split event fires"
         );
+    }
+
+    /// `--merge-cursor-budget-bytes` parses on `compact-tenant` into its field
+    /// and is refused on `compact-bucket`, which runs one bucket and has no
+    /// per-bucket split to override.
+    ///
+    /// Shown failing: with the field's `#[arg(long, ...)]` changed to
+    /// `#[arg(skip)]`, the `compact-tenant` parse is refused.
+    #[test]
+    fn merge_cursor_budget_flag_is_compact_tenant_only() {
+        let cli = Cli::try_parse_from([
+            "ravel",
+            "maintain",
+            "compact-tenant",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--merge-cursor-budget-bytes",
+            "8700000000",
+        ])
+        .expect("compact-tenant takes --merge-cursor-budget-bytes");
+        let Command::Maintain {
+            command:
+                super::MaintainCommand::CompactTenant {
+                    merge_cursor_budget_bytes,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected the maintain compact-tenant subcommand");
+        };
+        assert_eq!(merge_cursor_budget_bytes, Some(8_700_000_000));
+
+        let err = Cli::try_parse_from([
+            "ravel",
+            "maintain",
+            "compact-bucket",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--shard",
+            "0",
+            "--hour",
+            "100",
+            "--merge-cursor-budget-bytes",
+            "8700000000",
+        ])
+        .expect_err("compact-bucket has no --merge-cursor-budget-bytes");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
     }
 
     /// Without `--l1-part-memory-target-bytes` the memory split target is

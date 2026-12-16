@@ -19,8 +19,9 @@ use bytes::Bytes;
 use prost::Message;
 use ravel_cli::maintain::{
     ClaimOptions, CompactTenantError, CompactTenantReport, CompactorKnobError, ScratchOptions,
-    SignalArg, compact_tenant, compact_tenant_on_detected_memory, compact_tenant_to, compact_to,
-    compact_with_part_split_targets_to, per_bucket_config,
+    SignalArg, build_compactor_config, compact_tenant, compact_tenant_on_detected_memory,
+    compact_tenant_to, compact_to, compact_with_part_split_targets_to, per_bucket_config,
+    per_bucket_config_for,
 };
 use ravel_cli::store::{DefaultedMemoryEmptyWalk, StoreKind, StoreSelection};
 use ravel_commit::keys;
@@ -31,7 +32,10 @@ use ravel_fleet::claim::{
 };
 use ravel_logseg::{AttrValue, LogRecord, LogStreamId, ObjectIdentity, RlogConfig, RlogWriter};
 use ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES;
-use ravel_maintain::{CompactorConfig, FixedClock};
+use ravel_maintain::{
+    CompactorConfig, FixedClock, L1PartMemoryTargetBound, L1PartMemoryTargetSource,
+    ResolvedL1PartMemoryTarget,
+};
 use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -2067,6 +2071,346 @@ fn per_bucket_resident_ceiling_is_the_per_bucket_cursor_budget() {
         7 * 1024 * 1024 * 1024,
         "an operator-configured budget is the ceiling undivided"
     );
+}
+
+// ---- `--merge-cursor-budget-bytes` (issue #5187) ----
+
+/// The 64 GiB-class host of the issue #5187 runs: `MemTotal` 66198245376,
+/// so the host budget less the 2 GiB overhead reserve is 64050761728.
+const HOST_5187: u64 = 66_198_245_376;
+
+/// The default 300 s claim lease, so the lease term caps a part at
+/// 1572864000 bytes.
+const LEASE_300S: Duration = Duration::from_secs(300);
+
+/// `build_compactor_config` as `compact-tenant` calls it at bucket concurrency
+/// `buckets`, with only `--merge-cursor-budget-bytes` set.
+fn flagged_config(
+    buckets: usize,
+    flag: Option<u64>,
+    host_memory: Option<u64>,
+) -> Result<(CompactorConfig, ResolvedL1PartMemoryTarget), CompactorKnobError> {
+    build_compactor_config(
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        host_memory,
+        buckets,
+        LEASE_300S,
+        &ScratchOptions {
+            merge_cursor_budget_bytes: flag,
+            ..ScratchOptions::default()
+        },
+    )
+}
+
+/// An explicit `--merge-cursor-budget-bytes` is each bucket's cursor budget
+/// and resident ceiling, undivided at any bucket concurrency, including a
+/// value equal to the 20 GiB default.
+///
+/// Shown failing: dividing the flag by N in `per_bucket_merge_cursor_budget_bytes`
+/// (wrong implementation a) fails the N=3 row with 2900000000 seen; returning
+/// to the sentinel inference (`explicit` replaced by "the budget differs from
+/// the default", wrong implementation c) fails the 21474836480 row with
+/// 7158278826 seen.
+#[test]
+fn explicit_merge_cursor_budget_is_per_bucket_and_undivided() {
+    for n in [1usize, 3] {
+        let (base, _) = flagged_config(n, Some(8_700_000_000), None).expect("accepted");
+        assert_eq!(base.merge_cursor_budget_bytes, 8_700_000_000, "N={n}: base");
+        let bucket = per_bucket_config_for(&base, n, true);
+        assert_eq!(bucket.merge_cursor_budget_bytes, 8_700_000_000, "N={n}");
+        assert_eq!(bucket.merge_resident_ceiling(), 8_700_000_000, "N={n}");
+    }
+    let (base, _) =
+        flagged_config(3, Some(DEFAULT_MERGE_CURSOR_BUDGET_BYTES), None).expect("accepted");
+    let bucket = per_bucket_config_for(&base, 3, true);
+    assert_eq!(
+        bucket.merge_cursor_budget_bytes, 21_474_836_480,
+        "a flag equal to the default is not divided (7158278826 would be)"
+    );
+    assert_eq!(bucket.merge_resident_ceiling(), 21_474_836_480);
+}
+
+/// The log part target derivation deducts N times an explicit budget, and
+/// the whole default once without one. On the issue #5187 host at the 300 s
+/// lease: N=3 with 8700000000 leaves (64050761728 - 26100000000) / 24 =
+/// 1581281738, above the 1572864000 lease cap; N=3 with 10737418240 leaves
+/// (64050761728 - 32212254720) / 24 = 1326604458, under it; no flag leaves
+/// (64050761728 - 21474836480) / 24 = 1773996885 at N=3 (lease cap) and
+/// / 32 = 1330497664 at N=4.
+///
+/// Shown failing: deducting the flag once instead of N times (wrong
+/// implementation b, `merge_cursor_budget_total_bytes_for` returning the
+/// budget for an explicit value) makes the 10737418240 row 1572864000 bound
+/// by the lease, not 1326604458.
+#[test]
+fn explicit_merge_cursor_budget_deducts_n_times_from_the_part_target() {
+    for (n, flag, want_bytes, want_bound) in [
+        (
+            3usize,
+            Some(8_700_000_000u64),
+            1_572_864_000u64,
+            L1PartMemoryTargetBound::ClaimLease,
+        ),
+        (
+            3,
+            Some(10_737_418_240),
+            1_326_604_458,
+            L1PartMemoryTargetBound::MemoryShare,
+        ),
+        (3, None, 1_572_864_000, L1PartMemoryTargetBound::ClaimLease),
+        (4, None, 1_330_497_664, L1PartMemoryTargetBound::MemoryShare),
+    ] {
+        let (_, target) = flagged_config(n, flag, Some(HOST_5187)).expect("accepted");
+        assert_eq!(target.bytes, want_bytes, "N={n} flag={flag:?}");
+        match target.source {
+            L1PartMemoryTargetSource::Derived {
+                bound,
+                concurrent_merges,
+                ..
+            } => {
+                assert_eq!(bound, want_bound, "N={n} flag={flag:?}");
+                assert_eq!(concurrent_merges, n);
+            }
+            other => panic!("N={n} flag={flag:?}: expected a derived target, got {other:?}"),
+        }
+    }
+}
+
+/// `compact_tenant` at bucket concurrency `buckets` and `host_memory`, with the
+/// flag set, over the seeded tenant without `--shards`: the tenant has no
+/// provisioning record, so a refusal that reaches the store surfaces as
+/// `NoProvisioningRecord` instead of a knob error.
+async fn flagged_walk_without_provisioning(
+    buckets: usize,
+    flag: u64,
+    host_memory: Option<u64>,
+) -> anyhow::Error {
+    let store = seed_tenant().await;
+    let mut out: Vec<u8> = Vec::new();
+    compact_tenant_to(
+        &mut out,
+        store,
+        MEMORY,
+        TENANT,
+        SignalArg::Logs,
+        None,
+        None,
+        None,
+        true,
+        None,
+        None,
+        None,
+        None,
+        buckets,
+        None,
+        host_memory,
+        now_ns(),
+        &ClaimOptions::fresh(),
+        &ScratchOptions {
+            merge_cursor_budget_bytes: Some(flag),
+            ..ScratchOptions::default()
+        },
+    )
+    .await
+    .expect_err("the tenant has no provisioning record")
+}
+
+/// Zero, and a budget whose N-fold exceeds the host budget, are typed knob
+/// refusals that precede any store access; with the host memory unknown the
+/// same budget passes the knob checks and the walk goes on to the store,
+/// where the missing provisioning record refuses it.
+///
+/// Shown failing: removing the zero check lets the walk reach the store and
+/// the first downcast finds no knob error; comparing the flag itself (not N
+/// times it) with the host budget accepts 21474836480 and the second
+/// downcast finds none either.
+#[tokio::test]
+async fn merge_cursor_budget_refusals_precede_store_access() {
+    let err = flagged_walk_without_provisioning(3, 0, Some(HOST_5187)).await;
+    assert_eq!(
+        err.downcast_ref::<CompactorKnobError>(),
+        Some(&CompactorKnobError::ZeroMergeCursorBudget),
+        "{err:#}"
+    );
+
+    let err =
+        flagged_walk_without_provisioning(3, DEFAULT_MERGE_CURSOR_BUDGET_BYTES, Some(HOST_5187))
+            .await;
+    assert_eq!(
+        err.downcast_ref::<CompactorKnobError>(),
+        Some(&CompactorKnobError::MergeCursorBudgetOverHost {
+            per_bucket_bytes: 21_474_836_480,
+            buckets: 3,
+            host_budget_bytes: 64_050_761_728,
+        }),
+        "{err:#}"
+    );
+    let message = err.to_string();
+    for figure in ["21474836480 at 3 ", "64424509440", "64050761728"] {
+        assert!(message.contains(figure), "{figure} in {message}");
+    }
+    assert_eq!(
+        flagged_config(3, Some(DEFAULT_MERGE_CURSOR_BUDGET_BYTES), Some(HOST_5187))
+            .expect_err("over the host"),
+        CompactorKnobError::MergeCursorBudgetOverHost {
+            per_bucket_bytes: 21_474_836_480,
+            buckets: 3,
+            host_budget_bytes: 64_050_761_728,
+        }
+    );
+
+    let err = flagged_walk_without_provisioning(3, DEFAULT_MERGE_CURSOR_BUDGET_BYTES, None).await;
+    assert!(
+        err.downcast_ref::<CompactorKnobError>().is_none(),
+        "accepted with the host memory unknown: {err:#}"
+    );
+    assert!(
+        matches!(
+            err.downcast_ref::<CompactTenantError>(),
+            Some(CompactTenantError::NoProvisioningRecord { .. })
+        ),
+        "the walk reached the store: {err:#}"
+    );
+}
+
+/// A dry-run `compact-tenant` over the seeded tenant at bucket concurrency 3,
+/// host memory unknown, with `flag`; returns the report text.
+async fn merge_cursor_budget_report(flag: Option<u64>) -> String {
+    let store = seed_tenant().await;
+    let mut out: Vec<u8> = Vec::new();
+    compact_tenant_to(
+        &mut out,
+        store,
+        MEMORY,
+        TENANT,
+        SignalArg::Logs,
+        Some(SHARDS),
+        None,
+        None,
+        true,
+        None,
+        None,
+        None,
+        None,
+        3,
+        None,
+        None,
+        now_ns(),
+        &ClaimOptions::fresh(),
+        &ScratchOptions {
+            merge_cursor_budget_bytes: flag,
+            ..ScratchOptions::default()
+        },
+    )
+    .await
+    .expect("dry-run compact-tenant runs");
+    String::from_utf8(out).expect("utf-8")
+}
+
+/// The report prints exactly one `merge_cursor_budget_bytes:` line, straight
+/// after `input_read_concurrency:`, naming what each bucket runs with and
+/// where it came from.
+///
+/// Shown failing: without the line in `compact_tenant_to` the flag row finds
+/// no line; dividing the flag by N prints 2900000000 on it.
+#[tokio::test]
+async fn report_names_the_per_bucket_merge_cursor_budget() {
+    for (flag, want) in [
+        (
+            Some(8_700_000_000),
+            "merge_cursor_budget_bytes: 8700000000 (flag, per bucket)",
+        ),
+        (
+            None,
+            "merge_cursor_budget_bytes: 7158278826 (default 21474836480 / 3)",
+        ),
+    ] {
+        let text = merge_cursor_budget_report(flag).await;
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("merge_cursor_budget_bytes:"))
+            .collect();
+        assert_eq!(lines, vec![want], "flag {flag:?}: {text}");
+        assert!(
+            text.contains(&format!("\ninput_read_concurrency: 32\n{want}\n")),
+            "flag {flag:?}: the line follows input_read_concurrency: {text}"
+        );
+    }
+}
+
+/// A bucket whose merge needs more than the flag fails closed with
+/// `MergeCursorBudgetExceeded`, and the budget it names is the flag itself at
+/// bucket concurrency 2, not half of it. Each seeded bucket's one stream needs
+/// 6951 bytes, so a 5000-byte flag refuses both sealed buckets.
+///
+/// Shown failing: passing `false` for the explicit budget to
+/// `run_bucket_walk` names a budget of 2500.
+#[tokio::test]
+async fn a_bucket_over_an_explicit_budget_fails_naming_the_flag() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(seed_tenant_det().await);
+    let mut out: Vec<u8> = Vec::new();
+    let result = compact_tenant_to(
+        &mut out,
+        store,
+        MEMORY,
+        TENANT,
+        SignalArg::Logs,
+        Some(SHARDS),
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+        2,
+        None,
+        None,
+        now_ns(),
+        &ClaimOptions::fresh(),
+        &ScratchOptions {
+            merge_cursor_budget_bytes: Some(5000),
+            ..ScratchOptions::default()
+        },
+    )
+    .await;
+    let text = String::from_utf8(out).expect("utf-8");
+    let err = result.expect_err("both sealed buckets fail");
+    assert!(
+        matches!(
+            err.downcast_ref::<CompactTenantError>(),
+            Some(CompactTenantError::BucketsFailed {
+                failed: 2,
+                succeeded: 2,
+                ..
+            })
+        ),
+        "{err:#}"
+    );
+    let failed: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(" outcome=Failed "))
+        .collect();
+    assert_eq!(failed.len(), 2, "{text}");
+    for (line, shard) in failed.iter().zip([0u32, 1]) {
+        assert!(
+            line.starts_with(&format!("shard={shard} hour={HOUR_OLD} outcome=Failed ")),
+            "{line}"
+        );
+        assert!(
+            line.contains("would exceed its cursor-memory budget"),
+            "MergeCursorBudgetExceeded: {line}"
+        );
+        assert!(
+            line.contains("needs 6951 bytes total against a budget of 5000 ("),
+            "the budget named is the flag: {line}"
+        );
+    }
 }
 
 // ---- Advisory compaction claims (ADR-1029 decision 5, issue #1034) ----
