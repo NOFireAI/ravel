@@ -110,14 +110,22 @@ pub const GROUPED_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
 /// rows per size-triggered object.
 pub const CLUSTER_ROWS_PER_OBJECT_BAND: (f64, f64) = (5_000.0, 20_000.0);
 
-/// Expected process CPU per line for the cluster shape at the default flags,
-/// in µs. The runs of 2026-12-07 recorded in
-/// benchmarks/logs-ingest-cpu/README.md measured 33.17 to 35.66; the band
-/// leaves at least 12% on each side of that range for a shared host.
-pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (27.0, 40.0);
+/// Process CPU per line, in µs, (min, max) over the nine cluster repetitions
+/// of benchmarks/logs-ingest-cpu/band-2026-12-16.md at the default flags.
+pub const CLUSTER_MEASURED_CPU_US_PER_LINE: (f64, f64) = (17.81, 17.95);
 
-/// The same for the grouped shape, measured at 13.18 to 14.09 in those runs.
-pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (11.0, 16.0);
+/// The same for the nine grouped repetitions of that file.
+pub const GROUPED_MEASURED_CPU_US_PER_LINE: (f64, f64) = (7.63, 7.82);
+
+/// Expected process CPU per line for the cluster shape at the default flags,
+/// in µs: the range measured on 2026-12-16 in
+/// benchmarks/logs-ingest-cpu/band-2026-12-16.md, with min x 0.88 rounded
+/// down and max x 1.12 rounded up to a 0.5 µs step.
+pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (15.5, 20.5);
+
+/// The same for the grouped shape, from the grouped range of that file by
+/// the same rule.
+pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (6.5, 9.0);
 
 /// Whether every value lies inside the inclusive band.
 pub fn inside_band((lo, hi): (f64, f64), values: &[f64]) -> bool {
