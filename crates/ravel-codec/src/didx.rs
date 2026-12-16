@@ -14,6 +14,30 @@
 //! grammar version, binding kind, column, token class or tokenizer
 //! identifier is [`DidxError::Incompatible`].
 //!
+//! [`parse_tail`] decides the container version and kind from framing that
+//! every later container version must keep, and checks nothing else first:
+//!
+//! - the 16-byte trailer at the object's end: `prefix_offset` u64,
+//!   `trailer_crc32c` u32 over `prefix_offset`, then `RDXT`;
+//! - at `prefix_offset`, a 24-byte prefix whose bytes 0..4 are `RDX1`, byte 4
+//!   the container version, byte 5 the kind, bytes 8..12 `header_len` u32
+//!   and bytes 16..20 `header_crc32c` u32, covering prefix bytes 0..16 and
+//!   the header;
+//! - the header right after the prefix, ending at or before the trailer;
+//! - the prefix, header and anything after them before the trailer span at
+//!   most [`MAX_NEED_MORE_BYTES`], so a prefix outside the bytes given costs
+//!   one bounded read.
+//!
+//! Prefix bytes 6..8, 12..16 and 20..24, and everything outside the trailer,
+//! the prefix and the header, belong to the container version. Within
+//! container version 1, kind 1 decides its META grammar version from rules
+//! every later grammar version of kind 1 must keep: the directory holds
+//! exactly one entry of kind 5 (META), its range lies before the prefix and
+//! starts at most [`MAX_NEED_MORE_BYTES`] before it, and its first two bytes
+//! are the grammar version u16, under the entry's crc32c. Only once the
+//! container version, kind and grammar version are known does the parse
+//! check kind 1's directory shape, the header and the sections.
+//!
 //! No writer emits this format yet: #5268 adds the writer and #5267 the
 //! reader.
 
@@ -100,6 +124,19 @@ const DICT_ZSTD_LEVEL: i32 = 3;
 const MAX_DICT_BLOCK_BYTES: usize = 16 * 1024;
 /// META bytes before the builder id.
 const META_FIXED_LEN: usize = 2 + 8 * 5 + 1;
+/// Largest OBJECTS: the count, then [`MAX_OBJECTS`] entries.
+const MAX_OBJECTS_SECTION_BYTES: usize = 4 + MAX_OBJECTS * OBJECT_ENTRY_LEN;
+/// Largest SPARSE: the count, then per DICT block of a capped vocabulary a
+/// length byte, a first term of at most [`TOKEN_MAX_BYTES`] and an offset.
+const MAX_SPARSE_SECTION_BYTES: usize =
+    4 + CI_CAP.div_ceil(DICT_BLOCK_TERMS) * (1 + TOKEN_MAX_BYTES + 8);
+/// Largest META: the fixed fields and the longest builder id.
+const MAX_META_SECTION_BYTES: usize = META_FIXED_LEN + MAX_BUILDER_ID_BYTES;
+/// The largest range [`TailRead::NeedMore`] asks for: the largest OBJECTS,
+/// SPARSE and META the encoder can write together, 362,451 bytes. A larger
+/// range is refused as corrupt rather than fetched.
+pub const MAX_NEED_MORE_BYTES: u64 =
+    (MAX_OBJECTS_SECTION_BYTES + MAX_SPARSE_SECTION_BYTES + MAX_META_SECTION_BYTES) as u64;
 
 /// The range of the object an error is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -301,9 +338,11 @@ pub struct ParsedTail {
     pub container_version: u8,
     pub kind: u8,
     pub header: DerivedIndexHeader,
-    pub directory: Vec<DirEntry>,
     pub objects: Vec<CoveredObject>,
-    pub meta: ParsedMeta,
+    /// Private: the accessors index it in [`SECTION_ORDER`].
+    directory: Vec<DirEntry>,
+    /// Private: `dict_entries` sizes its checks by `term_count`.
+    meta: ParsedMeta,
     sparse: Vec<SparseEntry>,
 }
 
@@ -343,6 +382,10 @@ pub fn encode_count_index(
         block_sum += u64::from(o.block_count);
     }
     let total_blocks = output.total_blocks;
+    // A reader refuses META with no blocks as corrupt.
+    if total_blocks == 0 {
+        return Err(encode_err("the output holds no blocks"));
+    }
     if block_sum != total_blocks {
         return Err(encode_err(format!(
             "objects hold {block_sum} blocks, the output {total_blocks}"
@@ -752,11 +795,19 @@ fn check_crc(bytes: &[u8], want: u32, section: Section) -> Result<(), DidxError>
 /// Parses a tail read of a `.cidx` object of `object_size` bytes (decision 9
 /// step 3). `tail` is the object's last bytes: [`TAIL_READ_BYTES`] of them,
 /// or the whole object when smaller, or after a [`TailRead::NeedMore`], the
-/// requested range and the previous tail joined. Checks every crc on the way,
-/// then the container version, kind, META grammar version, binding kind,
-/// column, token class and tokenizer identifier against this build, then the
-/// header's binding against `expected` and OBJECTS against the header's
-/// digest (decision 4 (b) and (c)).
+/// requested range and the previous tail joined.
+///
+/// The order is what makes an unknown format `incompatible` rather than
+/// `corrupt` (the module doc lists the framing it relies on): the trailer,
+/// the prefix's magic and `header_len`, `header_crc32c`, then the container
+/// version and kind; then container version 1's reserved bytes, lengths and
+/// `dir_crc32c`, and META, found by its entry kind, with its crc and grammar
+/// version; then the header's binding kind, column, token class and
+/// tokenizer identifier, the header's binding against `expected`, kind 1's
+/// directory shape, the rest of META, and only then OBJECTS (against the
+/// header's digest) and SPARSE (decision 4 (b) and (c)). A `NeedMore` comes
+/// only after every check the bytes given allow, and never for more than
+/// [`MAX_NEED_MORE_BYTES`].
 pub fn parse_tail(
     tail: &[u8],
     object_size: u64,
@@ -769,7 +820,7 @@ pub fn parse_tail(
             format!("{tail_len} tail bytes of a {object_size}-byte object"),
         ));
     }
-    let min = (TRAILER_LEN + PREFIX_LEN + DIR_LEN) as u64;
+    let min = (TRAILER_LEN + PREFIX_LEN) as u64;
     if object_size < min {
         return Err(corrupt(
             Section::Trailer,
@@ -780,49 +831,52 @@ pub fn parse_tail(
         bytes: tail,
         start: object_size - tail_len,
     };
-    let need_more = |from: u64| Ok(TailRead::NeedMore(from..t.start));
+    // `from` is below `t.start`: `Tail::get` returned `None` for it.
+    let need_more = |from: u64, section: Section| {
+        let len = t.start - from;
+        if len > MAX_NEED_MORE_BYTES {
+            return Err(corrupt(
+                section,
+                format!("{len} more bytes needed, at most {MAX_NEED_MORE_BYTES}"),
+            ));
+        }
+        Ok(TailRead::NeedMore(from..t.start))
+    };
 
-    // Trailer.
+    // Trailer, kept by every container version.
     let trailer_at = object_size - TRAILER_LEN as u64;
     let Some(trailer) = t.get(trailer_at..object_size, Section::Trailer)? else {
-        return need_more(trailer_at);
+        return need_more(trailer_at, Section::Trailer);
     };
     if trailer[12..16] != TRAILER_MAGIC {
         return Err(corrupt(Section::Trailer, "bad trailer magic"));
     }
     check_crc(&trailer[..8], le_u32(trailer, 8), Section::Trailer)?;
     let prefix_offset = le_u64(trailer, 0);
-    if prefix_offset > trailer_at - (PREFIX_LEN + DIR_LEN) as u64 {
+    if prefix_offset > trailer_at - PREFIX_LEN as u64 {
         return Err(corrupt(
             Section::Trailer,
             format!("prefix offset {prefix_offset} past the object"),
         ));
     }
 
-    // Prefix.
+    // The prefix fields and header crc every container version keeps.
     let prefix_end = prefix_offset + PREFIX_LEN as u64;
     let Some(prefix) = t.get(prefix_offset..prefix_end, Section::Prefix)? else {
-        return need_more(prefix_offset);
+        return need_more(prefix_offset, Section::Trailer);
     };
     if prefix[..4] != MAGIC {
         return Err(corrupt(Section::Prefix, "bad magic"));
     }
-    if prefix[6..8] != [0, 0] {
-        return Err(corrupt(Section::Prefix, "reserved bytes are not zero"));
-    }
     let header_len = u64::from(le_u32(prefix, 8));
-    let dir_len = u64::from(le_u32(prefix, 12));
-    if prefix_end + header_len + dir_len != trailer_at {
+    let header_end = prefix_end + header_len;
+    if header_end > trailer_at {
         return Err(corrupt(
             Section::Prefix,
-            format!(
-                "header of {header_len} and directory of {dir_len} bytes do not end at the trailer"
-            ),
+            format!("header of {header_len} bytes runs past the trailer"),
         ));
     }
-    let header_at = prefix_end..prefix_end + header_len;
-    let dir_at = header_at.end..trailer_at;
-    let Some(header_bytes) = t.get(header_at, Section::Header)? else {
+    let Some(header_bytes) = t.get(prefix_end..header_end, Section::Header)? else {
         return Err(corrupt(Section::Header, "header before the prefix"));
     };
     if header_crc32c(prefix, header_bytes) != le_u32(prefix, 16) {
@@ -843,19 +897,44 @@ pub fn parse_tail(
         });
     }
 
-    // Directory.
-    let Some(dir_bytes) = t.get(dir_at, Section::Directory)? else {
+    // Container version 1's envelope.
+    if prefix[6..8] != [0, 0] {
+        return Err(corrupt(Section::Prefix, "reserved bytes are not zero"));
+    }
+    let dir_len = u64::from(le_u32(prefix, 12));
+    if header_end + dir_len != trailer_at {
+        return Err(corrupt(
+            Section::Prefix,
+            format!(
+                "header of {header_len} and directory of {dir_len} bytes do not end at the trailer"
+            ),
+        ));
+    }
+    let Some(dir_bytes) = t.get(header_end..trailer_at, Section::Directory)? else {
         return Err(corrupt(Section::Directory, "directory before the prefix"));
     };
     check_crc(dir_bytes, le_u32(prefix, 20), Section::Directory)?;
-    let directory = parse_directory(dir_bytes, prefix_offset)?;
+
+    // Kind 1's grammar version, from the one META entry.
+    let meta_e = find_meta(dir_bytes, prefix_offset)?;
+    let Some(meta_bytes) = t.get(meta_e.range(), Section::Meta)? else {
+        return need_more(meta_e.offset, Section::Directory);
+    };
+    check_crc(meta_bytes, meta_e.crc32c, Section::Meta)?;
+    check_grammar_version(meta_bytes)?;
+
+    // Grammar version 1: the header, then the directory's shape and META.
     let header = DerivedIndexHeader::decode(header_bytes)
         .map_err(|e| corrupt(Section::Header, format!("header does not decode: {e}")))?;
+    check_header_compat(&header)?;
+    check_binding(&header, expected)?;
+    let directory = parse_directory(dir_bytes, prefix_offset)?;
+    let meta = parse_meta(meta_bytes)?;
 
-    // OBJECTS, SPARSE and META, contiguous before the prefix.
-    let [dict, _payload, objects_e, sparse_e, meta_e] = directory_by_order(&directory);
+    // OBJECTS and SPARSE, contiguous before META.
+    let [dict, _payload, objects_e, sparse_e, _meta] = directory_by_order(&directory);
     let Some(_) = t.get(objects_e.offset..prefix_offset, Section::Objects)? else {
-        return need_more(objects_e.offset);
+        return need_more(objects_e.offset, Section::Directory);
     };
     let section = |e: &DirEntry, s: Section| -> Result<&[u8], DidxError> {
         let bytes = t
@@ -864,9 +943,6 @@ pub fn parse_tail(
         check_crc(bytes, e.crc32c, s)?;
         Ok(bytes)
     };
-    let meta = parse_meta(section(meta_e, Section::Meta)?)?;
-    check_header_compat(&header)?;
-    check_binding(&header, expected)?;
     let objects_bytes = section(objects_e, Section::Objects)?;
     let objects = parse_objects(objects_bytes, &header, &meta)?;
     let sparse = parse_sparse(section(sparse_e, Section::Sparse)?, &meta, dict.len)?;
@@ -877,11 +953,65 @@ pub fn parse_tail(
         container_version,
         kind,
         header,
-        directory,
         objects,
+        directory,
         meta,
         sparse,
     })))
+}
+
+fn dir_entry(e: &[u8]) -> DirEntry {
+    DirEntry {
+        kind: e[0],
+        offset: le_u64(e, 1),
+        len: le_u64(e, 9),
+        crc32c: le_u32(e, 17),
+    }
+}
+
+/// The one META entry of a container version 1 directory, before the kind's
+/// directory shape is known: only the entry size and the sections lying
+/// before the prefix are assumed.
+fn find_meta(bytes: &[u8], prefix_offset: u64) -> Result<DirEntry, DidxError> {
+    let bad = |r: String| corrupt(Section::Directory, r);
+    if !bytes.len().is_multiple_of(DIR_ENTRY_LEN) {
+        return Err(bad(format!(
+            "{} directory bytes, not whole {DIR_ENTRY_LEN}-byte entries",
+            bytes.len()
+        )));
+    }
+    let mut metas = bytes
+        .chunks_exact(DIR_ENTRY_LEN)
+        .map(dir_entry)
+        .filter(|e| e.kind == section_kind::META);
+    let (Some(meta), None) = (metas.next(), metas.next()) else {
+        return Err(bad("not exactly one META entry".into()));
+    };
+    if meta
+        .offset
+        .checked_add(meta.len)
+        .is_none_or(|end| end > prefix_offset)
+    {
+        return Err(bad("META runs past the prefix".into()));
+    }
+    Ok(meta)
+}
+
+fn check_grammar_version(meta: &[u8]) -> Result<(), DidxError> {
+    let Some(v) = meta.get(..2) else {
+        return Err(corrupt(
+            Section::Meta,
+            "META shorter than its grammar version",
+        ));
+    };
+    let grammar_version = u16::from_le_bytes([v[0], v[1]]);
+    if grammar_version != COUNT_INDEX_GRAMMAR_VERSION {
+        return Err(DidxError::Incompatible {
+            what: Unsupported::GrammarVersion,
+            found: grammar_version.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn parse_directory(bytes: &[u8], prefix_offset: u64) -> Result<Vec<DirEntry>, DidxError> {
@@ -895,13 +1025,7 @@ fn parse_directory(bytes: &[u8], prefix_offset: u64) -> Result<Vec<DirEntry>, Di
     let mut out = Vec::with_capacity(SECTION_ORDER.len());
     let mut next = 0u64;
     for (i, want) in SECTION_ORDER.iter().enumerate() {
-        let e = &bytes[i * DIR_ENTRY_LEN..(i + 1) * DIR_ENTRY_LEN];
-        let entry = DirEntry {
-            kind: e[0],
-            offset: le_u64(e, 1),
-            len: le_u64(e, 9),
-            crc32c: le_u32(e, 17),
-        };
+        let entry = dir_entry(&bytes[i * DIR_ENTRY_LEN..(i + 1) * DIR_ENTRY_LEN]);
         if entry.kind != *want {
             return Err(bad(format!(
                 "entry {i} is kind {}, expected {want}",
@@ -934,18 +1058,9 @@ fn directory_by_order(d: &[DirEntry]) -> [&DirEntry; 5] {
     [&d[0], &d[1], &d[2], &d[3], &d[4]]
 }
 
+/// META of grammar version 1, whose version `check_grammar_version` read.
 fn parse_meta(bytes: &[u8]) -> Result<ParsedMeta, DidxError> {
     let bad = |r: String| corrupt(Section::Meta, r);
-    if bytes.len() < 2 {
-        return Err(bad("META shorter than its grammar version".into()));
-    }
-    let grammar_version = u16::from_le_bytes([bytes[0], bytes[1]]);
-    if grammar_version != COUNT_INDEX_GRAMMAR_VERSION {
-        return Err(DidxError::Incompatible {
-            what: Unsupported::GrammarVersion,
-            found: grammar_version.to_string(),
-        });
-    }
     if bytes.len() < META_FIXED_LEN {
         return Err(bad(format!("{} META bytes", bytes.len())));
     }
@@ -960,7 +1075,7 @@ fn parse_meta(bytes: &[u8]) -> Result<ParsedMeta, DidxError> {
         .map_err(|_| bad("builder id is not UTF-8".into()))?
         .to_string();
     let meta = ParsedMeta {
-        grammar_version,
+        grammar_version: COUNT_INDEX_GRAMMAR_VERSION,
         divisor: le_u64(bytes, 2),
         cap: le_u64(bytes, 10),
         builder_budget_bytes: le_u64(bytes, 18),
@@ -988,12 +1103,7 @@ fn check_header_compat(h: &DerivedIndexHeader) -> Result<(), DidxError> {
     if h.token_class != DerivedIndexTokenClass::Word as i32 {
         return incompatible(Unsupported::TokenClass, h.token_class.to_string());
     }
-    if h.tokenizer_tables.len() != 16 {
-        return Err(corrupt(
-            Section::Header,
-            format!("tokenizer tables of {} bytes", h.tokenizer_tables.len()),
-        ));
-    }
+    // Tables of another length are another identifier's, and differ.
     if h.tokenizer_rules != u32::from(TOKENIZER_ID.rules)
         || h.tokenizer_tables != TOKENIZER_ID.tables
     {
@@ -1147,6 +1257,16 @@ fn parse_sparse(
 }
 
 impl ParsedTail {
+    /// The directory, in object order: DICT, PAYLOAD, OBJECTS, SPARSE, META.
+    pub fn directory(&self) -> &[DirEntry] {
+        &self.directory
+    }
+
+    /// META.
+    pub fn meta(&self) -> &ParsedMeta {
+        &self.meta
+    }
+
     fn section(&self, kind: u8) -> &DirEntry {
         let i = SECTION_ORDER.iter().position(|&k| k == kind).unwrap_or(0);
         &self.directory[i]

@@ -278,11 +278,11 @@ fn fixture_reads_back_through_the_ranged_api() {
     let (tail, extra) = read_tail(&object, &binding()).unwrap();
     assert!(extra.is_empty());
     assert_eq!(tail.dict_block_count(), 3);
-    assert_eq!(tail.meta.term_count, 300);
-    assert_eq!(tail.meta.grammar_version, COUNT_INDEX_GRAMMAR_VERSION);
-    assert_eq!((tail.meta.divisor, tail.meta.cap), (16, 4096));
-    assert_eq!(tail.meta.builder_budget_bytes, 160 << 20);
-    assert_eq!(tail.meta.builder_id, "ravel-maintain test");
+    assert_eq!(tail.meta().term_count, 300);
+    assert_eq!(tail.meta().grammar_version, COUNT_INDEX_GRAMMAR_VERSION);
+    assert_eq!((tail.meta().divisor, tail.meta().cap), (16, 4096));
+    assert_eq!(tail.meta().builder_budget_bytes, 160 << 20);
+    assert_eq!(tail.meta().builder_id, "ravel-maintain test");
     assert_eq!(tail.object_block_ranges(), vec![0..3, 3..8, 8..10, 10..16]);
     for (t, counts) in &terms {
         let rows: u64 = counts.iter().map(|&(_, r)| r).sum();
@@ -409,8 +409,8 @@ fn cidx_round_trip() {
                 prop_assert!(extra.is_empty());
             }
             prop_assert_eq!(&tail.objects, &blocks);
-            prop_assert_eq!(tail.meta.total_blocks, total);
-            prop_assert_eq!(tail.meta.term_count, terms.len() as u64);
+            prop_assert_eq!(tail.meta().total_blocks, total);
+            prop_assert_eq!(tail.meta().term_count, terms.len() as u64);
             for (t, counts) in &terms {
                 let rows: u64 = counts.iter().map(|&(_, r)| r).sum();
                 let got = ranged_counts(&tail, &enc.bytes, t)
@@ -684,7 +684,7 @@ fn tail_read_holds_sections_up_to_1700_objects() {
     let (tail, extra) = read_tail(&object, &binding()).unwrap();
     assert!(extra.is_empty());
     assert_eq!(tail.objects.len(), 1_700);
-    assert_eq!(tail.meta.term_count, 4_096);
+    assert_eq!(tail.meta().term_count, 4_096);
 
     let object = wide_object(1_800, 4_096);
     let l = layout(&object);
@@ -888,8 +888,8 @@ fn fuzz_seed_object_still_decodes() {
     let object = include_bytes!("../fuzz/corpus/decode_cidx/cidx_object");
     let (tail, extra) = read_tail(object, &binding()).unwrap();
     assert!(extra.is_empty());
-    assert_eq!(tail.meta.term_count, 140);
-    assert_eq!(tail.meta.builder_id, "fuzz seed");
+    assert_eq!(tail.meta().term_count, 140);
+    assert_eq!(tail.meta().builder_id, "fuzz seed");
     assert_eq!(tail.dict_block_count(), 2);
     assert_eq!(tail.verify_whole(object).unwrap().len(), 140);
     // w0137: blocks 1 and 9, rows 138 and 2.
