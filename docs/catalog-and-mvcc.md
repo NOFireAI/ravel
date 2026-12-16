@@ -754,11 +754,15 @@ and the CAS read/write helpers.
   compaction record or a version 2 rewrite record without the field
   (`RecordError::MissingCountIndex`, `ErasureError::MissingCountIndex`), and a
   lower version that sets it (`RecordError::CountIndexBelowVersionThree`,
-  `ErasureError::CountIndexOnVersionOne`). A set field must name kind 1 (the
-  count index), a container version above 0, a 32-byte blake3 and a size above
-  0, or decoding refuses the record (`RecordError::InvalidCountIndex`,
-  `ErasureError::InvalidCountIndex`). The field is outside every
-  `input_set_hash` preimage for both record types, so it changes neither key.
+  `ErasureError::CountIndexOnVersionOne`). A set field must name a kind above
+  0, a container version above 0, a 32-byte blake3 and a size above 0, or
+  decoding refuses the record (`RecordError::InvalidCountIndex`,
+  `ErasureError::InvalidCountIndex`). Kind 1 is the count index; decoding
+  keeps any other non-zero kind unchanged rather than refusing the record,
+  because ADR-5255 decision 3 has a reader that does not know a kind treat
+  the index as incompatible and scan; no reader consumes the field yet. The
+  field is outside every `input_set_hash` preimage for both record types, so
+  it changes neither key.
   The version rises with the field rather than the field being additive
   because an older build that ignored it would supersede, retire or erase the
   record without deleting its index. A build from before this field refuses a
@@ -2988,7 +2992,9 @@ reference goes with them. A part carried forward by reference keeps its
 header, references included, and so does a part whose retired hour is hidden
 through the HEAD ref's `retired_hours` rather than a re-encode. The list is
 strictly sorted by `(ingest_hour, shard, input_set_hash)`, one reference per
-record, each with a 32-byte `input_set_hash` and `blake3`, and each naming a
+record, each with a 32-byte `input_set_hash` and `blake3`, a kind, container
+version and size above 0 (any non-zero kind, as for the record field), and
+each naming a
 record a level-1 entry of the same part comes from; `decode_part` refuses a
 part that breaks any of these with a typed `SnapshotFormatError`, and the
 encoder refuses to write one. The field is additive, with no `.csnap`

@@ -24,14 +24,14 @@ pub const COMPACTION_SUPERSEDING_FORMAT_VERSION: u32 = 2;
 pub const COMPACTION_COUNT_INDEX_FORMAT_VERSION: u32 = 3;
 /// The only supported `RetentionTombstone.format_version` (ADR-0066 decision 2).
 pub const TOMBSTONE_FORMAT_VERSION: u32 = 1;
-/// The derived-index kind of the count index, the kind this build writes and
-/// knows how to read (ADR-5255 decision 3).
+/// The derived-index kind of the count index, the only kind this build knows
+/// (ADR-5255 decision 3).
 ///
 /// Decode accepts a `CountIndexRef` or `CountIndexCatalogRef` of any non-zero
 /// kind and keeps `kind` unchanged, so a record or part a later release wrote
-/// with another kind still folds and sweeps. A reader that finds a kind other
-/// than this one treats the index as incompatible and scans (ADR-5255
-/// decision 3); only kind 0, the unset value, is refused.
+/// with another kind still decodes. ADR-5255 decision 3 has a reader that
+/// finds a kind other than this one treat the index as incompatible and scan;
+/// only kind 0, the unset value, is refused.
 pub const COUNT_INDEX_KIND: u32 = 1;
 /// The length of a `CountIndexRef.blake3`, the digest of the `.cidx` object.
 pub const COUNT_INDEX_BLAKE3_LEN: usize = 32;
