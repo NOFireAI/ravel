@@ -2138,7 +2138,7 @@ mod tests {
             "{emitting} of {ran} cases emitted terms"
         );
         assert!(
-            evicting * 10 >= ran * 7,
+            evicting * 10 >= ran * 9,
             "{evicting} of {ran} cases evicted"
         );
     }
@@ -2931,7 +2931,7 @@ mod tests {
         }
         assert!(roomy.get() * 4 >= cases, "{} roomy cases", roomy.get());
         assert!(
-            pressed.get() * 8 >= cases,
+            pressed.get() * 4 >= cases,
             "{} pressed cases",
             pressed.get()
         );
