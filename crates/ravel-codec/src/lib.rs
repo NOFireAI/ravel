@@ -6,7 +6,8 @@
 //! grammar (`key_idx`, ADR-2707 decision 1), shared by RLOG and RSPAN, and
 //! the reused-context zstd frame decompression the read paths share and
 //! the reused-context frame compression RLOG pages go through
-//! (`zstd_frame`).
+//! (`zstd_frame`). `count_index` is the count-index builder of
+//! docs/adrs/5255-persistent-count-index.md decision 7.
 //! `ravel-rspan` will depend on this crate directly rather than growing a
 //! second copy of the tokenizer, which is
 //! normative because it defines word semantics identically on the write and
@@ -21,6 +22,7 @@ mod varint;
 
 pub mod bloom;
 pub mod bloom_section;
+pub mod count_index;
 pub mod encoding;
 pub mod error;
 pub mod key_idx;
