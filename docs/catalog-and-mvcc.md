@@ -704,7 +704,9 @@ and the CAS read/write helpers.
   never read as a known version: supersession is the load-bearing consumer,
   so a misread compaction record would let the sweeper delete a live L0 input
   or the resolver skip one. For compaction records and tombstones the raw
-  `prost` decode, which skips this gate, is confined to test helpers. Four
+  `prost` decode, which skips this gate, is confined to test helpers and to
+  `compat init`'s census, which reads only the version from it and then
+  decodes through the gated decoder. Four
   production paths still decode a rewrite record with the raw `prost` decode
   and so skip its version check: the late-write census
   (`ravel_maintain::late_writes`), `compat certify`
@@ -764,10 +766,10 @@ and the CAS read/write helpers.
   rewrite record through `decode_rewrite`, though not on the four raw-decode
   paths named above. A build with this change reads both versions but does
   not yet delete a count-index object when its record is superseded, retired
-  or erased: ADR-5255 decision 8 (issue #5266) adds that, and no writer sets
-  `count_index` before issue #5268. Until then records that carry it exist
-  only in test fixtures, and every record this build writes is version 1 or 2
-  (compaction) and version 1 (rewrite).
+  or erased: ADR-5255 decision 8 adds that, and no writer sets `count_index`
+  before the writer wiring of decision 12 step 4. Until then records that
+  carry it exist only in test fixtures, and every record this build writes is
+  version 1 or 2 (compaction) and version 1 (rewrite).
 - Selective-erasure request and completion records (ADR-0064 decision 1) live
   under a separate `t/<tenant_hash>/<signal>/del/` prefix, not in `c/`, so the
   bucket-resolution LIST never sees them; the resolver LISTs `del/` once per

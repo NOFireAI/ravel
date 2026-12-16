@@ -1802,7 +1802,8 @@ mod tests {
     #[test]
     fn rewrite_v2_count_index_fields_are_validated_on_decode() {
         use crate::record::CountIndexRefError;
-        let cases: [(fn(&mut CountIndexRef), CountIndexRefError); 7] = [
+        type Corruption = (fn(&mut CountIndexRef), CountIndexRefError);
+        let cases: [Corruption; 7] = [
             (|i| i.blake3.truncate(31), CountIndexRefError::Blake3Len(31)),
             (|i| i.blake3.push(0), CountIndexRefError::Blake3Len(33)),
             (|i| i.blake3.clear(), CountIndexRefError::Blake3Len(0)),
