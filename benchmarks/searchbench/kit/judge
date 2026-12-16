@@ -761,14 +761,15 @@ def topk_tables(j, rounds, shape, topk, dataset):
         for stmts in rounds:
             s = stmts.get(tag)
             ntries = len(s["tries"]) if s else 0
-            if s is None or s["cls"] != "answered" or ntries < 2 or len(s["stats"]) != ntries:
+            if s is None or s["cls"] != "answered" or ntries < 2:
                 out.append(None)
                 continue
             if fig == "wall_s":
                 out.append(s["tries"][0] if kind == "cold" else min(s["tries"][1:]))
                 continue
             tries = {"cold": [0], "hot": range(1, ntries), "every_try": range(ntries)}[kind]
-            out.extend(topk_value(fig, s, k) for k in tries)
+            lines = len(s["stats"]) == ntries
+            out.extend(topk_value(fig, s, k) if lines else None for k in tries)
         return out
 
     def row(name, values, lo, hi, source, assumption):

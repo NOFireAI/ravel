@@ -201,7 +201,9 @@ def compare_answers(spec, cols_a, rows_a, cols_b, rows_b):
     statement has an OFFSET: rows tying there are the ones SQL leaves open, and
     the two answers may hold different ones. Any other ts value lies wholly
     inside the answer, so its rows must match, in any order among themselves.
-    A statement with a further sort key is compared row for row, in order."""
+    A statement with a further sort key is compared row for row, in order.
+    An answer whose ts cells are not in the statement's order is not the same
+    as anything."""
     def differ(detail):
         return False, detail, 0
 
@@ -219,6 +221,11 @@ def compare_answers(spec, cols_a, rows_a, cols_b, rows_b):
         if len(rows) > spec["limit"]:
             return differ("the %s answer holds %d rows, more than its LIMIT %d"
                           % (name, len(rows), spec["limit"]))
+        desc = spec["direction"] == "DESC"
+        for n in range(1, len(rows)):
+            if rows[n][i] != rows[n - 1][i] and (rows[n][i] > rows[n - 1][i]) == desc:
+                return differ("the %s answer is not in ORDER BY ts %s order at row %d"
+                              % (name, spec["direction"], n + 1))
     if spec["more_keys"]:
         if rows_a == rows_b:
             return True, "%d rows equal in order (the statement has a further sort key)" % len(rows_a), 0
