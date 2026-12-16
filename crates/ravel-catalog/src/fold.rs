@@ -13764,6 +13764,27 @@ pub(crate) mod tests {
         inputs: &[&CommitRecord],
         created_unix_ns: i64,
     ) -> CompactionRecord {
+        publish_compaction_indexed(
+            store,
+            shard,
+            ingest_hour_bucket,
+            inputs,
+            created_unix_ns,
+            None,
+        )
+        .await
+    }
+
+    /// [`publish_compaction`] with `count_index` (field 12) set when given,
+    /// the version stamped by content.
+    async fn publish_compaction_indexed(
+        store: &MemoryStore,
+        shard: u32,
+        ingest_hour_bucket: u32,
+        inputs: &[&CommitRecord],
+        created_unix_ns: i64,
+        count_index: Option<ravel_proto::commit::v1::CountIndexRef>,
+    ) -> CompactionRecord {
         let input_ids: Vec<CompactionInputIdentity> = inputs
             .iter()
             .map(|r| CompactionInputIdentity {
@@ -13795,7 +13816,7 @@ pub(crate) mod tests {
             segment_format_version: 3,
             declared_column_stats: Vec::new(),
         };
-        let record = CompactionRecord {
+        let mut record = CompactionRecord {
             format_version: 1,
             tenant_hash: tenant().0.to_vec(),
             signal: signal::to_proto(Signal::Metrics).into(),
@@ -13807,8 +13828,9 @@ pub(crate) mod tests {
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
-            count_index: None,
+            count_index,
         };
+        record::stamp_compaction_format_version(&mut record);
         let key = keys::compaction_record_key_for(&record).expect("compaction key");
         store
             .put(
@@ -13967,6 +13989,159 @@ pub(crate) mod tests {
             .await
             .expect("head present");
         snapshot_format::decode_head(&got.data).expect("head decodes")
+    }
+
+    /// The part `head` names for `hour`, and its decoded header.
+    async fn part_covering(
+        store: &dyn ObjectStoreBackend,
+        head: &SnapshotHead,
+        hour: u32,
+    ) -> (
+        SnapshotPartRef,
+        ravel_proto::catalog::v1::SnapshotPartHeader,
+    ) {
+        let part = head
+            .parts
+            .iter()
+            .find(|p| p.min_hour <= hour && hour <= p.watermark_hour)
+            .expect("a part covers the hour")
+            .clone();
+        let got = store
+            .get(&part.key, GetRange::Full)
+            .await
+            .expect("part present");
+        let header = snapshot_format::decode_part(&got.data, &PartLimits::default())
+            .expect("part decodes")
+            .header;
+        (part, header)
+    }
+
+    fn test_count_index() -> ravel_proto::commit::v1::CountIndexRef {
+        ravel_proto::commit::v1::CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: vec![0xc1; 32],
+            size: 4096,
+        }
+    }
+
+    /// The folded copy of `record`'s field 12.
+    fn folded_count_index(record: &CompactionRecord) -> CountIndexCatalogRef {
+        let index = record.count_index.clone().expect("field 12 set");
+        CountIndexCatalogRef {
+            shard: record.shard,
+            ingest_hour: record.ingest_hour_bucket,
+            input_set_hash: record.input_set_hash.clone(),
+            kind: index.kind,
+            container_version: index.container_version,
+            blake3: index.blake3,
+            size: index.size,
+        }
+    }
+
+    /// ADR-5255 decision 5: a fold over a bucket whose live compaction record
+    /// carries field 12 writes the reference into the header of the part
+    /// holding that record's entries, and only that part; a later fold that
+    /// carries the part by reference keeps the same object, reference and all.
+    #[tokio::test]
+    async fn fold_copies_count_index_ref_into_part_header() {
+        let store = Arc::new(MemoryStore::new());
+        let cfg = CatalogConfig {
+            shard_count: 1,
+            snapshot_part_max_entries: 1,
+            ..Default::default()
+        };
+        let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+
+        // Hour 10 holds a version 3 compaction record and seals into its own
+        // part; hour 11 is a plain L0 tail.
+        let now_1 = now_at_seal(11);
+        let created = now_1 - 2 * NS_PER_HOUR;
+        let seg_a = publish_segment(&store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let record =
+            publish_compaction_indexed(&store, 0, 10, &[&seg_a], created, Some(test_count_index()))
+                .await;
+        assert_eq!(
+            record.format_version,
+            record::COMPACTION_COUNT_INDEX_FORMAT_VERSION
+        );
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 11, now_1 - NS_PER_HOUR).await;
+        let first = catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_1, &[], None)
+            .await
+            .expect("first fold");
+        assert_eq!(first.parts_total, 2);
+
+        let expected = vec![folded_count_index(&record)];
+        let head1 = read_head(store.as_ref()).await;
+        let (part10, header10) = part_covering(store.as_ref(), &head1, 10).await;
+        assert_eq!(header10.count_indexes, expected);
+        let (_, header11) = part_covering(store.as_ref(), &head1, 11).await;
+        assert!(header11.count_indexes.is_empty(), "hour 11 has no record");
+
+        // A later fold leaves hour 10 alone: its part is carried by reference,
+        // the same object with the same reference.
+        let now_2 = now_at_seal(13);
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 12, now_2 - 2 * NS_PER_HOUR).await;
+        let second = catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_2, &[], None)
+            .await
+            .expect("second fold");
+        assert!(!second.no_op && !second.rebuilt, "{second:?}");
+        let head2 = read_head(store.as_ref()).await;
+        let (carried, carried_header) = part_covering(store.as_ref(), &head2, 10).await;
+        assert_eq!(carried.key, part10.key, "hour 10's part is carried");
+        assert_eq!(carried.blake3, part10.blake3);
+        assert_eq!(carried_header.count_indexes, expected);
+    }
+
+    /// A part re-encoded around a record this fold does not re-read (outside
+    /// the reconcile window) keeps that record's reference, copied from the
+    /// previous part's header.
+    #[tokio::test]
+    async fn fold_keeps_count_index_ref_when_the_part_is_re_encoded() {
+        let store = Arc::new(MemoryStore::new());
+        let cfg = CatalogConfig {
+            shard_count: 1,
+            fold_reconcile_window_hours: 0,
+            ..Default::default()
+        };
+        let catalog = Catalog::new(store.clone(), cfg).expect("catalog");
+
+        let now_1 = now_at_seal(11);
+        let created = now_1 - 3 * NS_PER_HOUR;
+        let seg_a = publish_segment(&store, 0, Uuid::new_v4(), 1, 10, created).await;
+        let record =
+            publish_compaction_indexed(&store, 0, 10, &[&seg_a], created, Some(test_count_index()))
+                .await;
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 11, now_1 - NS_PER_HOUR).await;
+        catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_1, &[], None)
+            .await
+            .expect("first fold");
+        let head1 = read_head(store.as_ref()).await;
+        assert_eq!(head1.parts.len(), 1, "one part holds every hour");
+        let expected = vec![folded_count_index(&record)];
+        assert_eq!(
+            part_covering(store.as_ref(), &head1, 10)
+                .await
+                .1
+                .count_indexes,
+            expected
+        );
+
+        let now_2 = now_at_seal(13);
+        publish_segment(&store, 0, Uuid::new_v4(), 1, 12, now_2 - 2 * NS_PER_HOUR).await;
+        let second = catalog
+            .fold(&tenant(), Signal::Metrics, Uuid::new_v4(), now_2, &[], None)
+            .await
+            .expect("second fold");
+        assert!(!second.no_op && !second.rebuilt, "{second:?}");
+        let head2 = read_head(store.as_ref()).await;
+        assert_eq!(head2.parts.len(), 1);
+        assert_ne!(head2.parts[0].blake3, head1.parts[0].blake3, "re-encoded");
+        let (_, header) = part_covering(store.as_ref(), &head2, 10).await;
+        assert_eq!(header.count_indexes, expected);
     }
 
     /// A compaction record published into an hour that a

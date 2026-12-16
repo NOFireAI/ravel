@@ -470,6 +470,62 @@ mod tests {
         }
     }
 
+    fn count_index(hour: u32, tag: u8) -> CountIndexCatalogRef {
+        CountIndexCatalogRef {
+            shard: 0,
+            ingest_hour: hour,
+            input_set_hash: vec![tag; 32],
+            kind: 1,
+            container_version: 1,
+            blake3: vec![tag ^ 0xff; 32],
+            size: u64::from(tag) * 64,
+        }
+    }
+
+    /// A part an older fold wrote has no field 9 in its header: it decodes,
+    /// and its reference list is empty, which the reader reports as a missing
+    /// index (ADR-5255 decision 5). An empty list encodes byte-for-byte what
+    /// the pre-field writer wrote, so no existing part changes its address.
+    #[test]
+    fn old_part_without_field_reads_missing() {
+        let old = encode_part([7; 16], 1, 1, 10, &[entry(1), entry(2)]).expect("encode");
+        let empty =
+            encode_part_with_count_indexes([7; 16], 1, 1, 0, 10, &[entry(1), entry(2)], &[])
+                .expect("encode with no refs");
+        assert_eq!(empty, old);
+        let header = decode_part_header(&old).expect("peek");
+        assert!(header.count_indexes.is_empty());
+        let decoded = decode_part(&old, &PartLimits::default()).expect("decode");
+        assert!(decoded.header.count_indexes.is_empty());
+        assert_eq!(decoded.entries, vec![entry(1), entry(2)]);
+    }
+
+    /// The references round-trip in the order written, through both the
+    /// header peek and the full decode, under the header crc.
+    #[test]
+    fn count_indexes_round_trip_in_the_part_header() {
+        let refs = vec![count_index(5, 0x11), count_index(5, 0x22)];
+        let bytes = encode_part_with_count_indexes([7; 16], 1, 1, 0, 10, &[entry(1)], &refs)
+            .expect("encode");
+        assert_eq!(
+            decode_part_header(&bytes).expect("peek").count_indexes,
+            refs
+        );
+        let decoded = decode_part(&bytes, &PartLimits::default()).expect("decode");
+        assert_eq!(decoded.header.count_indexes, refs);
+        // The references are inside the header crc's range.
+        let mut flipped = bytes.clone();
+        let at = bytes
+            .windows(32)
+            .position(|w| w == [0x11 ^ 0xff; 32])
+            .expect("blake3 bytes present in the header");
+        flipped[at] ^= 0x01;
+        assert_eq!(
+            decode_part(&flipped, &PartLimits::default()),
+            Err(SnapshotFormatError::HeaderCrcMismatch)
+        );
+    }
+
     proptest! {
         #[test]
         fn header_peek_of_arbitrary_bytes_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
