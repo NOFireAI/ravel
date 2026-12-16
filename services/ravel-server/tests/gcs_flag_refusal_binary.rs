@@ -22,7 +22,12 @@ const EXIT_DEADLINE: Duration = Duration::from_secs(20);
 /// Each refused flag and its environment variable, with a value the flag
 /// parses. Several values equal the flag's default: the refusal reads where a
 /// value came from, not what it is.
-const REFUSED: [(&str, &str, &str); 15] = [
+const REFUSED: [(&str, &str, &str); 16] = [
+    (
+        "--s3-max-whole-read-bytes",
+        "RAVEL_S3_MAX_WHOLE_READ_BYTES",
+        "8388608",
+    ),
     (
         "--s3-endpoint",
         "RAVEL_S3_ENDPOINT",

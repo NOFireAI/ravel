@@ -175,53 +175,101 @@ per-value reasoning; the values (defaults, overridable via
 | Pool idle timeout | 30 s | ~90 s (reqwest, uncapped) |
 | HTTP/2 keep-alive interval / ack timeout | 10 s / 10 s, while-idle on | disabled |
 
-The request timeout must stay above the tail of the largest single request on
-the wire (an 8 MiB multipart part or a whole-object GET) even on a badly
-degraded connection, so it is set conservatively at 20 s pending a tail-latency
-measurement to tighten it; a timeout below the real tail turns a slow-but-
-succeeding request into a retry storm. The HTTP/2 keep-alive knobs are set for
+The request timeout bounds every request, whatever its size, and is set
+conservatively at 20 s pending a tail-latency measurement to tighten it; a
+timeout below the real tail turns a slow-but-succeeding request into a retry
+storm. The HTTP/2 keep-alive knobs are set for
 correctness but are inert under the client's HTTP/1.1 default (which we keep:
 HTTP/2 is slower for bulk S3 transfers), so under HTTP/1.1 connection liveness
 comes from the connect, request, and pool-idle timeouts.
 
-**A fixed timeout requires a bounded request, so the adapter bounds one.** Every
-request size is chosen by this crate except one: a whole-object read, whose size
-is whatever the object is. `max_l1_part_bytes` defaults to 256 MiB, 32x an 8 MiB
-multipart part, so no fixed timeout can cover both. `S3Store::get` therefore
-never reads more than `S3HttpConfig::max_request_body_bytes()` bytes from one
-request. `GetRange::Full` starts with one unranged GET (the only form an
+**A whole-object read is split at a cap (ADR-5259 decision 2).**
+`GetRange::Full` starts with one unranged GET (the only form an
 endpoint answers with the stored checksum; see "Read-side checksum
-verification"), reads its body up to the bound, and drops the rest of that
+verification"), reads its body up to the cap, and drops the rest of that
 response unread; whatever remains is fetched as ranged requests of at most the
-bound each. The bound is derived from the configured `request_timeout` as
-`(request_timeout - 6 s of connect/TLS/first-byte allowance) * 625 000 B/s`
-(a 5 Mbps floor rate), clamped to `[1 MiB, 8 MiB]`: the upper bound is the
-multipart part size, so read and write share one largest-request-on-the-wire,
-and the lower bound stops a tight `request_timeout` splitting a whole-object
-read so finely that the per-request round trips cost more than the bound buys
-back. At the default 20 s the derived value is 8 MiB, ~13.4 s at the floor rate,
-inside the 14 s transfer budget; a compile-time assertion in `s3.rs` pins the
-inequality. Below a `request_timeout` of about 7.7 s the 1 MiB floor binds and
-the formula above no longer predicts the chunk size. A caller-supplied `GetRange::Range` is passed
-through unsplit: the caller sized that request itself.
+cap each. The cap is the setting `S3HttpConfig::max_whole_read_bytes`, 8 MiB by
+default; it is not derived from the request timeout. `ravel-server` sets it
+with `--s3-max-whole-read-bytes` (`RAVEL_S3_MAX_WHOLE_READ_BYTES`) and refuses
+at startup a value below 1 MiB, zero included, or above the upper limit. The
+upper limit is what the configured `request_timeout` less a 6 s
+connect/TLS/first-byte allowance carries at 4.8 MB/s (38.4 Mbps): 67 200 000
+bytes at the default 20 s, which admits 64 MiB. No `ravel-server` flag sets the
+request timeout, so that is the limit there. The adapter clamps the setting to
+the same two bounds (`S3HttpConfig::effective_max_whole_read_bytes`), the 1 MiB
+floor winning where they cross. Two compile-time assertions in `s3.rs` check
+the defaults against the default request timeout less the allowance: one 8 MiB
+multipart part at 625 000 B/s (5 Mbps), and the default cap at 4.8 MB/s.
+A caller-supplied
+`GetRange::Range` or `GetRange::Suffix` is passed through unsplit: the caller
+sized that request itself.
 
 Cost of the split, in requests and wire bytes as transferred, excluding
-`object_store`'s internal per-request retries:
+`object_store`'s internal per-request retries, which include the continuation
+of a failed body described below:
 
 | Object size | Requests | Wire bytes |
 |---|---|---|
-| 0 .. bound | 1, unranged | the object |
-| above the bound | `ceil(size / bound)`: the unranged first, cut at the bound, then ranged ones up to 4 in flight (no more than the read's permits under a scheduled handle, below) | the object, plus one response header set per additional request, plus whatever the endpoint had already sent of the abandoned first body when its connection was dropped |
+| 0 .. cap | 1, unranged | the object |
+| above the cap | `ceil(size / cap)`: the unranged first, cut at the cap, then ranged ones up to 4 in flight (no more than the read's permits under a scheduled handle, below) | the object, plus one response header set per additional request, plus whatever the endpoint had already sent of the abandoned first body when its connection was dropped |
 
 The ranges start where the cut first body stopped and partition the rest of the
 object, so no byte is read twice. Dropping the unread remainder of the first
 response closes its connection instead of returning it to the pool, which only
-an object above the bound pays. No request is issued before the first GET to
-learn the size, so a commit record read is exactly one request. Every
+an object above the cap pays. No request is issued before the first GET to
+learn the size, so a read of an object at or under the cap is exactly one
+request. Every
 request after the first carries the first's ETag as an `If-Match`, so an object
 overwritten mid-read fails the read (retryable) rather than splicing two
-versions together; data objects are immutable, and the mutable pointer keys are
-all far below the bound, so this is a guard rather than a live path.
+versions together.
+
+**A body that fails mid-read is continued by `object_store` (ADR-5259
+decision 1).** The adapter sets no stall timeout (reqwest's `read_timeout` is
+not set on its data-plane, listing or bucket control-plane client) and has no
+resume of its own. It reads every GET body, of a whole-object read and of a
+caller-sized range or suffix alike, through `object_store`'s body stream, and
+the mechanism is that stream's `retry_stream` (`object_store` 0.14.1,
+`src/client/get.rs`). When a body fails after its response headers, because
+the connection was cut or because the body was still unfinished when the 20 s
+request timeout ended, `object_store` re-requests the bytes not received with
+one ranged GET from the first byte it does not have, and splices the response
+on. The tests named below are in
+`crates/ravel-object-store/tests/s3_http_faults.rs`.
+
+- With the cap at 64 MiB, a whole read of a 40 MiB object whose body is cut
+  after 20 971 520 bytes completes in exactly 2 requests, the second a ranged
+  GET from byte 20 971 520, returns the object's bytes and is verified
+  (`a_whole_read_whose_body_is_cut_is_continued_by_object_store_and_verified`).
+  A body unfinished when the request timeout ends is continued the same way
+  (`a_whole_read_unfinished_at_the_request_timeout_is_continued_and_verified`,
+  at a 1 s request timeout, where the adapter's clamp puts the cap at its
+  1 MiB floor).
+- The continuation repeats the original request's options: the caller's pin,
+  ETag and version id, on a pinned read
+  (`a_caller_pinned_whole_read_is_continued_under_the_callers_pin`), the
+  first response's ETag as `If-Match` on a ranged request of a split read
+  (`a_split_read_continues_the_request_whose_body_was_cut`), and no
+  `If-Match` on the first request of an unpinned read.
+- `object_store` compares the continuation's ETag with the first response's.
+  When they differ, because the object was overwritten mid-read, it drops the
+  continuation and the read fails with the first body's error, `Transient`
+  for a cut connection; no bytes of either version are returned. A pinned
+  read's continuation is refused by the endpoint with a 412 instead, which
+  `object_store` returns from inside the body stream as a generic error, so
+  that read fails `Transient` as well and not `PreconditionFailed`; the same
+  pinned read issued again fails `PreconditionFailed` on its first request
+  (`a_continuation_answered_with_a_different_etag_fails_the_read`).
+- Each continuation is one more HTTP request, counted by `attempts` and the
+  request tally. It draws on `object_store`'s retry budget for the operation
+  (`RetryConfig`, below), which it shares with that operation's request
+  retries; the adapter adds no smaller limit, and a body cut three times
+  running completes in four requests
+  (`a_body_cut_three_times_is_continued_each_time`).
+- A continued read of an object at or under the cap is verified like an
+  uninterrupted one: the checksum the unranged first response carried is
+  recomputed over the reassembled body, and a mismatch is `Corrupted`
+  (`a_continued_whole_read_with_a_corrupt_tail_is_refused`). A split read is
+  counted unverified, continued or not.
 
 Through a scheduled `ClassedStore` handle (`--store-scheduling`), where one
 permit stands for one request in flight, the handle's `get`, `get_pinned` and
@@ -494,7 +542,7 @@ caller then has to reject.
 
 A pinned read is pinned on *every* request it issues. `GetRange::Full`
 against `S3Store` is one unranged request plus ranged ones for anything past
-`max_request_body_bytes` (see "Read-side checksum verification"), and the
+`max_whole_read_bytes` (see "Read-side checksum verification"), and the
 caller's pin rides on all of them, the unranged first included: a read whose
 first request dropped the pin would pay for a body from whatever version the
 key holds now and only then compare. The continuation requests of an
@@ -527,8 +575,12 @@ Per backend, the same three rules:
 | `MemoryStore` | keeps only the current object, so any pinned version that is not the current one is gone | `NotFound` | `PreconditionFailed` |
 
 A full read (`GetRange::Full`) is bounded differently per backend. `S3Store`,
-and so the S3 kind of `ExternalStore`, splits it into requests of at most
-`max_get_chunk` bytes, so no single response outlives the request timeout.
+and so the S3 kind of `ExternalStore`, splits it into requests of at most the
+whole-read cap (`S3HttpConfig::max_whole_read_bytes`, 8 MiB by default, and
+always the default for the S3 kind of `ExternalStore`, which is built with
+`S3Store::new`). A request of it whose body is unfinished when the 20 s
+request timeout ends is continued by `object_store` from the first byte not
+received ("HTTP client timeouts (S3 adapter)").
 `GcsStore`, `AzureStore` and the GCS and Azure kinds of `ExternalStore` issue
 one unranged request and read its whole body, so on `GcsStore` a full read
 has to finish inside `GcsConfig::request_timeout` (20 s by default), and on
@@ -963,15 +1015,19 @@ counterpart below.
   checksum mode is enabled and no `Range` header is present, and RustFS, which
   derives from MinIO, does the same; a ranged GET comes back with no checksum
   whatever bytes it covers. So the first request of a `GetRange::Full` read is
-  unranged, and its body is read up to `max_request_body_bytes` (see "HTTP
-  client timeouts"). An object that fits arrives whole in that one response,
-  with its checksum, and is verified.
-- An object above `max_request_body_bytes` is cut at the bound and finished
-  with ranged requests, and no single response then carries the whole object the
+  unranged, and its body is read up to `max_whole_read_bytes` (see "HTTP
+  client timeouts"). An object that fits is served by that one response,
+  which carries its checksum, and is verified. When that response's body
+  fails part-way and `object_store` continues it with a ranged request, the
+  checksum is recomputed over the reassembled bytes: the first response
+  declared the whole object, so its checksum covers them
+  (`s3_http_faults::a_continued_whole_read_with_a_corrupt_tail_is_refused`).
+- An object above `max_whole_read_bytes` is cut at the cap and finished
+  with ranged requests, and no response then declares the whole object the
   checksum covers. Such a read is counted unverified rather than verified. Every
-  commit-family record is orders of magnitude below that bound, so a record read
-  is always one request, and it is verified wherever the endpoint stored a
-  checksum this adapter can recompute.
+  commit-family record is orders of magnitude below the default cap, so at the
+  default a record read is served by one response, and it is verified wherever
+  the endpoint stored a checksum this adapter can recompute.
 - The response headers are invisible above the HTTP layer in `object_store`
   0.14 (`GetResult` carries `payload`, `meta`, `range`, `attributes`, and
   nothing else), so the checksum is read in the counting HTTP connector the
@@ -2424,12 +2480,13 @@ What it counts: the HTTP requests issued under an operation while the call
 ran (which requests run under none is listed below).
 
 - Each request of a split whole-object read. On `S3Store` a `GetRange::Full`
-  read of an object above `S3HttpConfig::max_request_body_bytes` tallies
-  `ceil(size / chunk)`, and 1 at or under it. A caller-supplied range or
-  suffix is not split there: one larger than the chunk tallies 1.
+  read of an object above `S3HttpConfig::max_whole_read_bytes` tallies
+  `ceil(size / cap)`, and 1 at or under it. A caller-supplied range or
+  suffix is not split there: one larger than the cap tallies 1.
 - Each retry `object_store` makes inside the call: a request answered with a
   retried status, and the ranged re-request for the rest of a response body
-  that was cut mid-stream.
+  that was cut mid-stream, on a whole-object read and a caller-supplied range
+  alike.
 - Any other request the adapter issues for the call. An `AzureStore` suffix
   read tallies 2, the HEAD that learns the size and the bounded GET, and 2
   more for a round an overwrite between them forces.
