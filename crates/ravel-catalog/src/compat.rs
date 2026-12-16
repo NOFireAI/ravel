@@ -733,12 +733,13 @@ pub async fn activate_family(
                 });
             }
         };
-        let entry = record
-            .families
-            .get_mut(index)
-            .ok_or_else(|| CompatError::FamilyNotInRecord {
-                family: family.to_string(),
-            })?;
+        let entry =
+            record
+                .families
+                .get_mut(index)
+                .ok_or_else(|| CompatError::FamilyNotInRecord {
+                    family: family.to_string(),
+                })?;
         let active = entry.active_write_version;
         if version <= active {
             return Err(CompatError::VersionNotAboveActive {

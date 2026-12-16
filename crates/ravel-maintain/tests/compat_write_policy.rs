@@ -388,8 +388,9 @@ async fn rewrite_record_active_2_index_off_writes_v1() {
         .await
         .expect("list");
     assert_eq!(listing.rewrite_record_keys.len(), 1, "one rewrite record");
-    let written = erasure::decode_rewrite(&get_full(store.as_ref(), &listing.rewrite_record_keys[0]).await)
-        .expect("decode the rewrite record");
+    let written =
+        erasure::decode_rewrite(&get_full(store.as_ref(), &listing.rewrite_record_keys[0]).await)
+            .expect("decode the rewrite record");
     assert_eq!(written.format_version, erasure::FORMAT_VERSION);
     assert_eq!(written.count_index, None);
     assert_eq!(

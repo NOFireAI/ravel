@@ -3357,9 +3357,13 @@ not a version they write. A compaction record is written at the version
 its content needs: version 1 for a plain compaction, version 2 only for a
 `--reencode-compaction-parts` run. Compaction and `migrate` are refused
 (`active_version_not_writable`) when `compaction-record` is active at a
-version this build cannot write. Activating `compaction-record` at 2 does
-not make a plain compaction write version 2 records, and it owes the
-bucket no fence.
+version this build cannot write. Activating `compaction-record` at 2 or 3
+does not make a plain compaction write version 2 or 3 records, and it owes
+the bucket no fence. The erasure rewrite treats `rewrite-record` the same
+way: it writes version 1 rewrite records, since none carries a count index
+yet, is refused (`active_version_not_writable`) when `rewrite-record` is
+active at a version this build cannot write (it writes 1 and 2), and owes
+no fence when `rewrite-record` is activated.
 
 Two more refusals apply to migration:
 
@@ -3367,7 +3371,7 @@ Two more refusals apply to migration:
   active version (`target_not_active`), before it lists anything.
 - `migrate --reencode-compaction-parts` writes version 2 compaction
   records, so it is refused unless the `compaction-record` family is active
-  at 2 (`compaction_record_not_active`).
+  at 2 or 3 (`compaction_record_not_active`).
 
 `ravel_maintain::background_migrate_unit` is the background form of
 `migrate`: one budgeted walk toward the family's active version, for one
@@ -3928,10 +3932,12 @@ under the Admin credential, the `ravel-cli` default. Every subcommand takes
 | 4 | Pending: resumable work is unfinished. `activate`'s fence walk stopped, or `certify` stopped on its budget or has a finalization waiting for a late-write pass. Rerun the same command. |
 | 5 | Refused: a precondition the operator must fix, and `sys/compat` was not changed. The reason is printed. |
 
-On this release only `compaction-record` has a writable version above its
-baseline (2, for `--reencode-compaction-parts`); `rseg`, `rlog` and `rspan`
-each write one version, so `compat activate` refuses each of them with
-`NotWritable` (exit 5).
+On this release three families have a writable version above their
+baseline: `compaction-record` (2, for `--reencode-compaction-parts`, and
+3), `rewrite-record` (2) and `didx` (1). Activating them follows the order
+in [Activating the count index](#activating-the-count-index-didx). `rseg`,
+`rlog` and `rspan` each write one version, so `compat activate` refuses
+each of them with `NotWritable` (exit 5).
 
 The procedure, for family F from version N to N+1:
 
@@ -3982,7 +3988,8 @@ The procedure, for family F from version N to N+1:
    The command runs a census of every tenant's config, provisioning
    records, catalog objects, bucket records and data trailers, and on a
    clean result creates `sys/compat` at this build's baseline versions
-   with `compat_epoch` 0, `P`, and the version histogram it found. It
+   (a family whose baseline is 0, `didx`, gets no entry) with
+   `compat_epoch` 0, `P`, and the version histogram it found. It
    lists only `t/<tenant>/`, so objects under `quarantine/` are not
    checked. An identical existing record is a no-op.
 
@@ -4097,15 +4104,23 @@ The procedure, for family F from version N to N+1:
      flag and its residual), `WriterRolesCannotReadCompat` (a missing
      `--writer-roles-can-read-compat`; the reason names the flag and its
      residual), `RecordAbsent` (run step 3 first),
-     `FamilyNotInRecord` (`sys/compat` has no entry for the family),
-     `NotWritable` (this build does not write the requested version), or
+     `FamilyNotInRecord` (`sys/compat` has no entry for the family, and the
+     family is not a baseline-0 family this build knows, whose first
+     activation inserts its entry), `ZeroTarget` (`--version 0`),
+     `NotWritable` (this build does not write the requested version),
      `NotAboveActive` or `VersionJump` (the version is not exactly one
-     above the active version; no step lowers a version).
+     above the active version; no step lowers a version), or
+     `PrerequisiteNotActive` (another family must be activated first; the
+     reason names the step, see
+     [Activating the count index](#activating-the-count-index-didx)).
    - 1: a store or `sys/compat` fault, or `Contended`: all 8 attempts
      lost the conditional write or met a retryable store error. Rerun.
 
    The JSON report carries `family`, `active_write_version`,
-   `stamp_ahead_of_clock_ns` and `fence_walk` (`tenants`,
+   `stamp_ahead_of_clock_ns`, `binary_rollback_limit` (the text of the
+   rollback limit an activation of `compaction-record` at 3 reaches, also
+   printed as a `binary rollback limit:` line, and `null` for every other
+   activation) and `fence_walk` (`tenants`,
    `buckets_raised`, `buckets_already_fenced`, `buckets_unprovisioned`,
    `leases_created`, `leases_replaced`, `leases_already_parked`,
    `complete`, `fence_complete_unix_ns`, `failure`). A non-null
@@ -4284,6 +4299,57 @@ The procedure, for family F from version N to N+1:
     state, and refuses a store that has `sys/tenancy` but no `sys/compat`
     (see [Retired-reader startup gate](#retired-reader-startup-gate)).
     Rolling back from it to the release that reads both versions is safe.
+
+### Activating the count index (`didx`)
+
+The `didx` family governs the logs count index's derived-index container. Its baseline
+is 0, which means "write no index": `compat init` writes no entry for it,
+so `compat status` lists no `didx` family on a store until it is
+activated, and an existing store's `init` sees no difference. This release
+writes no index whatever the family's state: no writer builds one until a
+later release wires one, behind both the `didx` activation
+and that release's `count_index_build` switch. Activating `didx` here
+records the decision and changes nothing any writer emits.
+
+`compat activate --family didx --version 1` refuses with
+`PrerequisiteNotActive` (exit 5) unless `compaction-record` is active at 3
+or more and `rewrite-record` at 2 or more, because only those record
+versions can name an index. The refusal names the next step to run. Each
+activation moves one version, so the order, with the usual attestation
+flags on every command, is:
+
+| Step | What writers emit afterwards |
+|---|---|
+| Install this release on every role | version 1 and 2 records, no index |
+| `compat activate --family compaction-record --version 2`, if it is at 1 | unchanged: a plain compaction writes version 1, a `--reencode-compaction-parts` run version 2 |
+| `compat activate --family compaction-record --version 3` | unchanged: no record carries an index yet |
+| `compat activate --family rewrite-record --version 2` | unchanged: an erasure rewrite still writes version 1 |
+| `compat activate --family didx --version 1` | unchanged in this release; a release with the writer wired writes version 3 compaction records with an index when its build switch is on |
+
+The first `didx` activation inserts the family's entry at version 1.
+`compat activate` refuses `--version 0` for any family (`ZeroTarget`), and
+an older build that activates another family keeps the `didx` entry.
+
+**Binary rollback stops at `compaction-record` 3, before the first index.**
+From `compat activate --family compaction-record --version 3` on, a build
+older than this release cannot write the active version and refuses to
+publish compaction records (`ActiveVersionNotWritable`); once a version 3
+record exists it also refuses to read it. Activation cannot be lowered, so
+no step undoes either. The command prints this limit when it activates 3,
+as text and as `binary_rollback_limit` in `--json`. So:
+
+1. Before that activation, rollback below this release is an ordinary
+   binary rollback: nothing this release wrote is outside what the older
+   build reads.
+2. From that activation on, roll forward only. In a release with the
+   writer wired, turn its `count_index_reads` and `count_index_build`
+   switches off first, which returns every statement to the scan and stops
+   new indexes, then ship a release at or above this one that carries the
+   fix.
+
+A force 2 re-encode (`--reencode-compaction-parts`) runs with
+`compaction-record` active at 2 or 3, so this activation order does not
+stop the RLOG migration it exists for.
 
 ### A writer below a recorded format floor
 

@@ -1161,7 +1161,10 @@ pub(crate) mod tests {
         assert_eq!(store.fault_count(Op::Put, FaultKind::Permanent), 0);
         let after = mem.get(COMPAT_KEY, GetRange::Full).await.expect("get");
         assert_eq!(after.version, before.version);
-        assert_eq!(baseline_version(ravel_catalog::compat::FAMILY_DIDX).ok(), Some(0));
+        assert_eq!(
+            baseline_version(ravel_catalog::compat::FAMILY_DIDX).ok(),
+            Some(0)
+        );
         assert!(
             report
                 .record

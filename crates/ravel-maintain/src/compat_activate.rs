@@ -412,8 +412,7 @@ pub async fn activate(
                 requested: request.version,
             });
         }
-        check_activation_prerequisites(&record, family, request.version)
-            .map_err(typed_refusal)?;
+        check_activation_prerequisites(&record, family, request.version).map_err(typed_refusal)?;
         attempts += 1;
         let now = clock.now_unix_ns();
         match activate_family(

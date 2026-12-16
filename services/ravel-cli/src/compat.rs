@@ -1102,9 +1102,7 @@ mod tests {
     /// and in `--json`'s `binary_rollback_limit`, and no other activation does.
     #[tokio::test]
     async fn didx_activation_order_and_the_rollback_limit_reach_the_cli_output() {
-        use ravel_catalog::compat::{
-            FAMILY_COMPACTION_RECORD, FAMILY_DIDX, FAMILY_REWRITE_RECORD,
-        };
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX, FAMILY_REWRITE_RECORD};
 
         let store = store();
         init(store.clone(), Some(keys()), T0, init_config())
@@ -1142,8 +1140,9 @@ mod tests {
             COMPACTION_RECORD_3_ROLLBACK_LIMIT
         );
         assert!(
-            out.text
-                .contains(&format!("binary rollback limit: {COMPACTION_RECORD_3_ROLLBACK_LIMIT}")),
+            out.text.contains(&format!(
+                "binary rollback limit: {COMPACTION_RECORD_3_ROLLBACK_LIMIT}"
+            )),
             "{}",
             out.text
         );
