@@ -4276,8 +4276,10 @@ and scatter route through that call, and the widened route publishes the
 single-level merge's bytes for an unkeyed bucket (S1, the invariants
 below), so a migration unit's output does not depend on which merge builds
 it. Excluding it would add an argument through `SegmentCodec::build_parts`
-for a knob that is off by default. No test runs a migration unit through
-the widened route.
+for a knob that is off by default. Pinned by
+`widened_route_builds_an_l0_format_migration_unit`: on F2 a migration unit
+with the knob on is widened, the route builds all of its rows, and it
+publishes the bytes the same migration publishes with the knob `None`.
 
 **Why cursor plans are left out.** A cursor plan D0 does not route is one
 whose predicted decode is at or below D0's floor or at most 16 times its
@@ -4341,7 +4343,21 @@ the shard pays a discarded spill at most once per concurrently running
 unit, not every hour: the check at the merge and the insert at the refusal
 are separate steps, so units of one shard that start before the first
 refusal each spill. No other label enters the memo, `scratch_io`
-included. An entry lasts for the life of the process: nothing removes it,
+included. `scratch_cap` is decided during the spill too, from what the
+spill writes, but stays out because it is not a property of the shard:
+`RouteAllowance::charge` refuses `scratch_need` before it charges the cap,
+so the unit's own charge on the cap stays at its need, which the
+reservation admitted under the cap, and the cap refuses the unit only on
+what the scratch directory's other units hold (a two-level merge writing
+past its own need, `ScratchCharge::bytes` in
+`crates/ravel-maintain/src/rlog.rs`). That changes as those units finish.
+Pinned by
+`a_scratch_cap_refusal_turns_on_other_units_and_stays_out_of_the_memo`: a
+route unit's whole need fits beside an idle unit, is refused as
+`scratch_cap` while that unit's charge passes its need, and fits again
+once it is gone. A cap that other units keep full costs each widened unit
+its partial spill and then the single-level merge, as a bad scratch volume
+does for `scratch_io`. An entry lasts for the life of the process: nothing removes it,
 and the memo is process memory, never a durable record, so a restart
 forgets it. The memo is decided by more than the unit's shape.
 `scratch_need` and `carry_over_budget` depend in part on the unit's

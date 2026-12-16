@@ -2432,7 +2432,12 @@ pub struct CompactorConfig {
     /// the memory split target, range cutting on, a scratch directory); and
     /// the route has not refused an earlier such unit of the same tenant, signal
     /// and shard in this process during or after its spill (`scratch_need`,
-    /// `column_overflow`, `column_pairs` or `carry_over_budget`). A unit the
+    /// `column_overflow`, `column_pairs` or `carry_over_budget`). A
+    /// `scratch_cap` refusal, also decided during the spill, does not count:
+    /// the unit's own charge on the cap stays at the need its admission
+    /// fitted under the cap, so the cap refuses it only on what the scratch
+    /// directory's other units hold, which says nothing about the shard's
+    /// next unit. A unit the
     /// route refuses, including one whose scratch fails before the route's
     /// build (`scratch_io`), runs the single-level merge exactly as it would
     /// with this `None`, never the two-level merge. No command-line flag sets

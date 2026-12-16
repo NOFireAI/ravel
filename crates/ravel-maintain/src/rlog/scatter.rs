@@ -783,7 +783,11 @@ pub(super) fn widen_refused_before(bucket: &Bucket) -> bool {
 
 /// The refusals that enter the route memo: each is decided during or after
 /// the spill, so a widened unit refused with one has paid for spill work it
-/// discards.
+/// discards. `scratch_cap` is decided during the spill too but stays out:
+/// [`RouteAllowance::charge`] refuses `scratch_need` first, so the unit's own
+/// charge on the cap stays at the need its admission fitted under the cap,
+/// and the cap refuses only on what the directory's other units hold, which
+/// changes as they finish and says nothing about the shard's next unit.
 fn memo_refusal(refusal: &ScatterRefusal) -> bool {
     matches!(
         refusal,
@@ -1902,6 +1906,79 @@ mod tests {
             })
         );
         super::super::SCRATCH_RESERVED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&dir);
+    }
+
+    /// A route unit's cap charge stays at its admitted need, so `scratch_cap`
+    /// refuses it only while another unit of the directory holds more than it
+    /// did at admission, and the shard's next unit fits once that unit is
+    /// gone. The refusal stays out of the route memo.
+    #[test]
+    fn a_scratch_cap_refusal_turns_on_other_units_and_stays_out_of_the_memo() {
+        use super::super::{SCRATCH_RESERVED, ScratchCharge};
+        let dir = std::path::PathBuf::from(format!(
+            "/scatter-cap-transient-test-{}",
+            std::process::id()
+        ));
+        let set = |unit: u64, charge: Option<ScratchCharge>| {
+            let mut reserved = SCRATCH_RESERVED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let units = reserved.entry(dir.clone()).or_default();
+            match charge {
+                Some(charge) => units.insert(unit, charge),
+                None => units.remove(&unit),
+            };
+        };
+        let charge = |need, written| {
+            Some(ScratchCharge {
+                need,
+                written,
+                orphaned: false,
+            })
+        };
+        // Baseline 2, the route unit's need 10 and another unit's need 10 fit
+        // the cap of 22 exactly, as admission left them.
+        let (route, other) = (u64::MAX - 1, u64::MAX - 2);
+        let route_allowance = || {
+            set(route, charge(10, 0));
+            RouteAllowance::new(
+                10,
+                Some(ScratchCap {
+                    dir: dir.clone(),
+                    unit: route,
+                    need: 10,
+                    baseline: 2,
+                    max_bytes: 22,
+                }),
+            )
+        };
+        set(other, charge(10, 0));
+        let alone = route_allowance();
+        assert!(alone.charge(10), "the whole need fits beside an idle unit");
+        assert_eq!(alone.refused(), None);
+
+        let refused = route_allowance();
+        assert!(refused.charge(4));
+        set(other, charge(10, 11));
+        assert!(!refused.charge(1));
+        let refusal = refused.refused().expect("a refusal");
+        assert_eq!(
+            refusal,
+            ScatterRefusal::ScratchCap {
+                bytes: 1,
+                max_bytes: 22,
+            }
+        );
+        assert!(!memo_refusal(&refusal));
+
+        set(other, None);
+        let next = route_allowance();
+        assert!(next.charge(10), "the next unit fits once the other is gone");
+        assert_eq!(next.refused(), None);
+        SCRATCH_RESERVED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&dir);
