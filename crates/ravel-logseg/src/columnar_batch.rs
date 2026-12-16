@@ -109,6 +109,11 @@ impl Bitmap {
     pub fn heap_bytes(&self) -> usize {
         self.bits.capacity()
     }
+
+    /// Drops spare capacity.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.bits.shrink_to_fit();
+    }
 }
 
 /// Heap bytes a `Vec<T>`'s buffer holds: its capacity, not its length.
@@ -303,6 +308,12 @@ impl VarBytes {
     pub fn heap_bytes(&self) -> usize {
         vec_heap(&self.offsets) + self.data.capacity()
     }
+
+    /// Drops spare capacity.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.offsets.shrink_to_fit();
+        self.data.shrink_to_fit();
+    }
 }
 
 /// The present cells of a `Bytes` dynamic column.
@@ -472,6 +483,20 @@ impl DynCells {
         }
     }
 
+    /// Drops spare capacity.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        match self {
+            DynCells::Str(v) => v.shrink_to_fit(),
+            DynCells::Bytes(b) => {
+                b.values.shrink_to_fit();
+                b.nested.shrink_to_fit();
+            }
+            DynCells::I64(v) => v.shrink_to_fit(),
+            DynCells::F64(v) => v.shrink_to_fit(),
+            DynCells::Bool(v) => v.shrink_to_fit(),
+        }
+    }
+
     /// Appends `value`, refusing one whose resolved type is not this column's
     /// ([`LogSegError::MalformedColumnarBatch`]) or one that would take a
     /// `Str`/`Bytes` column past its byte limit ([`VarBytes::try_push`]). A
@@ -627,7 +652,11 @@ pub struct StrColumnDict {
 /// A batch of log records in column-major form. Row `i` is assembled by reading
 /// index `i` (or the `i`-th present slot, for optional columns) out of each
 /// buffer. All per-row buffers describe the same `num_rows` rows.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares every float by bit pattern, residual values included, so
+/// a batch holding a NaN equals itself (test
+/// `a_batch_holding_a_nan_residual_equals_itself`).
+#[derive(Clone, Debug)]
 pub struct ColumnarLogBatch {
     /// Row count. Every mandatory per-row buffer has this length; every
     /// optional column's validity bitmap has this length.
@@ -691,6 +720,56 @@ pub(crate) fn attr_field_type(value: &AttrValue) -> FieldType {
         AttrValue::F64(_) => FieldType::F64,
         AttrValue::Bool(_) => FieldType::Bool,
         AttrValue::Bytes(_) | AttrValue::List(_) | AttrValue::Map(_) => FieldType::Bytes,
+    }
+}
+
+impl PartialEq for ColumnarLogBatch {
+    fn eq(&self, other: &Self) -> bool {
+        let ColumnarLogBatch {
+            num_rows,
+            ts_ns,
+            observed_ts_ns,
+            severity_num,
+            flags,
+            severity_text,
+            body,
+            trace_id,
+            trace_id_validity,
+            span_id,
+            span_id_validity,
+            stream_refs,
+            stream_ids,
+            stream_attrs,
+            dyn_columns,
+            dyn_col_dicts,
+            residual_attrs,
+        } = self;
+        *num_rows == other.num_rows
+            && *ts_ns == other.ts_ns
+            && *observed_ts_ns == other.observed_ts_ns
+            && *severity_num == other.severity_num
+            && *flags == other.flags
+            && *severity_text == other.severity_text
+            && *body == other.body
+            && *trace_id == other.trace_id
+            && *trace_id_validity == other.trace_id_validity
+            && *span_id == other.span_id
+            && *span_id_validity == other.span_id_validity
+            && *stream_refs == other.stream_refs
+            && *stream_ids == other.stream_ids
+            && *stream_attrs == other.stream_attrs
+            && *dyn_columns == other.dyn_columns
+            && *dyn_col_dicts == other.dyn_col_dicts
+            && residual_attrs.len() == other.residual_attrs.len()
+            && residual_attrs
+                .iter()
+                .zip(&other.residual_attrs)
+                .all(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b)
+                            .all(|((ka, va), (kb, vb))| ka == kb && attr_bits_eq(va, vb))
+                })
     }
 }
 
@@ -1067,6 +1146,36 @@ impl ColumnarLogBatch {
             + dicts
             + vec_heap(&self.residual_attrs)
             + residual
+    }
+
+    /// Drops the spare capacity of every buffer the batch owns that a
+    /// producer grows by pushing: the fixed and text columns, the stream
+    /// directory, each dynamic column's cells and validity, and each row's
+    /// residuals. Names, stream blobs and residual values are left as built.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.ts_ns.shrink_to_fit();
+        self.observed_ts_ns.shrink_to_fit();
+        self.severity_num.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.severity_text.shrink_to_fit();
+        self.body.shrink_to_fit();
+        self.trace_id.shrink_to_fit();
+        self.trace_id_validity.shrink_to_fit();
+        self.span_id.shrink_to_fit();
+        self.span_id_validity.shrink_to_fit();
+        self.stream_refs.shrink_to_fit();
+        self.stream_ids.shrink_to_fit();
+        self.stream_attrs.shrink_to_fit();
+        self.dyn_columns.shrink_to_fit();
+        for c in &mut self.dyn_columns {
+            c.cells.shrink_to_fit();
+            c.validity.shrink_to_fit();
+        }
+        self.dyn_col_dicts.shrink_to_fit();
+        self.residual_attrs.shrink_to_fit();
+        for row in &mut self.residual_attrs {
+            row.shrink_to_fit();
+        }
     }
 
     /// Builds a batch from a sequence of records, column by column. This is the

@@ -13,9 +13,10 @@
 //!   then a one-row columnar write that converts it, then the flush.
 //!
 //! Every arm builds its input inside the measurement, as ADR-2467 measured.
-//! The pieces figures hold for 1,024-row pieces with no column cap only: T4
-//! (#5222) must re-run the pieces arm at the piece size and distinct-column
-//! cap its walker picks.
+//! The pieces figures hold for 1,024-row pieces with no column cap only, as
+//! re-run for T4 (#5222). The walker hands one piece per shard per request,
+//! and the distinct-column cap is ADR-5213's T5 to pick: T5 re-runs the
+//! pieces arm at that cap.
 //!
 //! Peaks are printed in every build and asserted only in a build that moves
 //! no allocation point (`BANDS_ASSERTED`). The 200,000-row shape runs only
@@ -409,7 +410,7 @@ fn pieces_peak_is_at_most_the_row_flushs_at_20k_rows_100_keys() {
         },
         Recorded {
             row_flush_mb: 26.5,
-            pieces_mb: 21.0,
+            pieces_mb: 20.1,
             gate: Gate::Holds,
         },
     );
@@ -427,7 +428,7 @@ fn pieces_peak_exceeds_the_row_flushs_within_a_band_at_20k_rows_1k_keys() {
         },
         Recorded {
             row_flush_mb: 29.4,
-            pieces_mb: 33.1,
+            pieces_mb: 30.6,
             gate: Gate::Misses,
         },
     );
@@ -441,7 +442,7 @@ fn pieces_peak_is_at_most_the_row_flushs_at_20k_rows_10k_keys() {
         },
         Recorded {
             row_flush_mb: 73.2,
-            pieces_mb: 51.0,
+            pieces_mb: 47.6,
             gate: Gate::Holds,
         },
     );
@@ -458,7 +459,7 @@ fn pieces_peak_is_at_most_the_row_flushs_at_200k_rows_1k_keys() {
         },
         Recorded {
             row_flush_mb: 270.9,
-            pieces_mb: 201.0,
+            pieces_mb: 176.8,
             gate: Gate::Holds,
         },
     );

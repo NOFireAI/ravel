@@ -441,14 +441,17 @@ The gate is measured like for like, through a one-shard
 flushes. The pieces arm hands 1,024-row pieces, appended cell by cell with
 no distinct-column cap, to `submit_pieces` one at a time, and flushes.
 Each arm builds its input inside the measurement. Heap at its global
-maximum (`tests/mixed_shape_memory.rs` in ravel-ingest):
+maximum (`tests/mixed_shape_memory.rs` in ravel-ingest), measured
+2026-12-16 after `ColumnarCellAppender::finish` began shrinking each piece
+to its length (#5246). The pieces column of 2026-12-15, before the shrink,
+read 21.0, 33.1, 51.0 and 201.0 MB; the row flush is unchanged.
 
 | Shape | Row flush | Pieces | Gate |
 |---|---|---|---|
-| 20,000 rows, K = 100 | 26.5 MB | 21.0 MB | holds |
-| 20,000 rows, K = 1,000 | 29.4 MB | 33.1 MB | misses, 12.7% above |
-| 20,000 rows, K = 10,000 | 73.2 MB | 51.0 MB | holds |
-| 200,000 rows, K = 1,000 | 270.9 MB | 201.0 MB | holds |
+| 20,000 rows, K = 100 | 26.5 MB | 20.1 MB | holds |
+| 20,000 rows, K = 1,000 | 29.4 MB | 30.6 MB | misses, 4.1% above |
+| 20,000 rows, K = 10,000 | 73.2 MB | 47.6 MB | holds |
+| 200,000 rows, K = 1,000 | 270.9 MB | 176.8 MB | holds |
 
 The test pins each figure within 10%. Where the gate holds it asserts the
 pieces peak is at or under the row flush's. At 20,000 rows and K = 1,000
@@ -458,7 +461,9 @@ of the 20 pieces draws 10,240 cells from the 1,000 keys, so each carries
 columns for most of them, where the row flush builds one batch. The
 200,000-row shape runs only with `RAVEL_SLOW_MEMORY_TESTS=1`.
 
-These figures hold for 1,024-row pieces with no column cap only. ADR-5213's
-task T4 (#5222) must re-run the pieces arm at the piece size and the
-distinct-column cap its walker picks, and bring the K = 1,000 shape under
-the row flush or record why it cannot.
+These figures hold for 1,024-row pieces with no column cap only. The
+2026-12-16 run is the re-run ADR-5213's task T4 (#5222) owed, at those
+1,024-row pieces and no column cap. The walker hands one piece per shard
+per request, not fixed 1,024-row pieces, and the distinct-column cap is
+T5's to pick. T5 re-runs the pieces arm at the cap it picks, and brings
+the K = 1,000 shape under the row flush or records why it cannot.
