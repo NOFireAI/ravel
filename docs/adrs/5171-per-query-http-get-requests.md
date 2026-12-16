@@ -19,7 +19,8 @@ forbids deriving a query's cost from that process-global counter.
 
 Both were written about retries. A second source of the difference needs no
 retry. `S3Store::get_whole_object` reads a `GetRange::Full` above
-`max_request_body_bytes` as `ceil(size / chunk)` requests
+`max_request_body_bytes` (replaced by a setting, see the 2026-12-16 amendment)
+as `ceil(size / chunk)` requests
 (crates/ravel-object-store/src/s3.rs:2554, :810), and the chunk is capped at
 the 8 MiB `MULTIPART_PART_SIZE` (s3.rs:180). The store's module docs note
 that such a read makes `attempts` exceed `calls` with no retry
@@ -251,3 +252,20 @@ T1c: they touch different crates.
 T1a adds a tally no caller sets yet. T1b is what first makes it reachable.
 T1d's first step is to establish which distributed paths return a worker's
 accounting at all.
+
+## Amendment (2026-12-16, #5259): the whole-read bound is a setting
+
+<!-- amendment-applies: sections="Context" pointer="2026-12-16 amendment" -->
+<!-- amendment-supersedes: phrase="`max_request_body_bytes`" pointer="2026-12-16 amendment" -->
+
+ADR-5259 decision 2 replaces the bound the Context describes.
+`S3HttpConfig::max_request_body_bytes`, derived from the request timeout and
+capped at `MULTIPART_PART_SIZE`, no longer exists. A `GetRange::Full` above
+the setting `S3HttpConfig::max_whole_read_bytes` (8 MiB by default, set on
+`ravel-server` with `--s3-max-whole-read-bytes`) is read as
+`ceil(size / setting)` requests, and the setting is no longer capped at the
+multipart part size. Where the Context says "the chunk", read that setting.
+The figures this ADR measured were taken at the default, where the two
+coincide, so none of them changes. The line numbers the Context cites in
+`crates/ravel-object-store/src/s3.rs` predate the change.
+
