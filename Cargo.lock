@@ -5126,6 +5126,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "futures",
+ "http-body-util",
  "object_store 0.14.1",
  "parking_lot",
  "proptest",

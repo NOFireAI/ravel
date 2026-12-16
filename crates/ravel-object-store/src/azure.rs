@@ -484,6 +484,8 @@ impl AzureStore {
                 connect_timeout: config.connect_timeout,
                 ..S3HttpConfig::default()
             },
+            // No stall timeout: the S3 adapter's does not apply to this store.
+            None,
             config.allow_http,
         )
         .map_err(|e| {

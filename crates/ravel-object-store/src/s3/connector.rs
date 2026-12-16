@@ -67,6 +67,17 @@
 //! whole-object read each observe their own response rather than sharing one
 //! cell.
 //!
+//! # Holding a GET body's failure
+//!
+//! `object_store` re-requests the rest of a GET body whose stream yields an
+//! error, with the original request's options. The S3 adapter's whole-object
+//! read resumes such a body itself (ADR-5259 decision 1), so inside a
+//! [`hold_body_failure`] the connector ends a successful GET response's body
+//! at its first error and leaves the error in the caller's [`BodyFailure`].
+//! `object_store` then sees a body that ended and issues nothing more.
+//! Outside one, which is every other request including [`crate::gcs`]'s, the
+//! body is passed through untouched.
+//!
 //! # Observing the store's clock
 //!
 //! A writer stamps its ingest-hour bucket from its own clock and has no second
@@ -85,9 +96,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use http_body_util::{BodyStream, StreamBody};
 use object_store::ClientOptions;
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
+    ReqwestConnector,
 };
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
@@ -111,6 +125,54 @@ tokio::task_local! {
     /// response. Unset outside an [`observe_get`], which is every request that
     /// is not a single object read.
     static GET_OBSERVATION: Arc<Mutex<Option<GetObservation>>>;
+
+    /// Where [`S3HttpService`] leaves the error that ended the current GET's
+    /// response body early. Unset outside a [`hold_body_failure`].
+    static BODY_FAILURE: BodyFailure;
+}
+
+/// The error that ended one GET response body before its end, held for the
+/// adapter instead of being raised through the body.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BodyFailure(Arc<Mutex<Option<HttpError>>>);
+
+impl BodyFailure {
+    /// The held error, leaving none behind.
+    pub(crate) fn take(&self) -> Option<HttpError> {
+        self.0.lock().take()
+    }
+}
+
+/// Run `fut` so that a successful GET response received inside it has its
+/// body end where it fails, with the error left in `held`, rather than yield
+/// the error.
+///
+/// `object_store` re-requests the rest of a body whose stream yields an
+/// error, under the options of the original request. A body that ends is not
+/// re-requested, so the caller of this decides what follows a failure: the
+/// S3 adapter's whole-object read resumes it under its own rules
+/// (ADR-5259 decision 1). The caller must read `held` after the body: a body
+/// that ended early with nothing held ended at the endpoint's own end of
+/// stream.
+pub(crate) async fn hold_body_failure<F: Future>(held: &BodyFailure, fut: F) -> F::Output {
+    BODY_FAILURE.scope(held.clone(), fut).await
+}
+
+/// `response` with a body that ends at its first error and leaves that error
+/// in `held`.
+fn end_body_at_failure(response: HttpResponse, held: BodyFailure) -> HttpResponse {
+    response.map(|body| {
+        let frames = BodyStream::new(body).scan(held, |held, frame| {
+            futures::future::ready(match frame {
+                Ok(frame) => Some(Ok(frame)),
+                Err(error) => {
+                    *held.0.lock() = Some(error);
+                    None
+                }
+            })
+        });
+        HttpResponseBody::new(StreamBody::new(frames))
+    })
 }
 
 /// What one GET response said about the object's stored checksum.
@@ -292,8 +354,9 @@ impl HttpConnector for S3HttpConnector {
 /// [`RequestTally`](crate::RequestTally), delegate the request unchanged, then
 /// record what the
 /// response said about the object's stored checksum and about the store's
-/// clock. Delegation is byte-for-byte the default reqwest path, so no
-/// observation adds behaviour to the request itself.
+/// clock. The request is delegated to the default reqwest path as it is. The
+/// response is returned as it is too, except inside a [`hold_body_failure`],
+/// where a successful GET response's body ends at its first error.
 #[derive(Debug)]
 struct S3HttpService {
     metrics: Arc<StoreMetrics>,
@@ -320,6 +383,7 @@ impl HttpService for S3HttpService {
             self.metrics.record_attempt(op);
             crate::request_tally::tally_request();
         }
+        let is_get = req.method() == reqwest::Method::GET;
         let response = self.inner.execute(req).await;
         if let Ok(response) = &response {
             if let Ok(slot) = GET_OBSERVATION.try_with(Arc::clone)
@@ -334,7 +398,17 @@ impl HttpService for S3HttpService {
                 self.store_time.observe(ns);
             }
         }
-        response
+        match response {
+            // Only a successful GET: the body of an error response is read by
+            // `object_store`'s retry loop, which must see it fail.
+            Ok(response) if is_get && response.status().is_success() => {
+                match BODY_FAILURE.try_with(BodyFailure::clone) {
+                    Ok(held) => Ok(end_body_at_failure(response, held)),
+                    Err(_) => Ok(response),
+                }
+            }
+            response => response,
+        }
     }
 }
 
