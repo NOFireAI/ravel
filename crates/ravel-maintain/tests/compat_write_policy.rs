@@ -362,6 +362,7 @@ async fn rewrite_record_active_2_index_off_writes_v1() {
         store.as_ref(),
         vec![
             family(FAMILY_RSEG, u32::from(VERSION_V7)),
+            family(FAMILY_COMPACTION_RECORD, 3),
             family(FAMILY_REWRITE_RECORD, 1),
         ],
     )

@@ -121,15 +121,19 @@ pub fn is_baseline_zero_family(family: &str) -> bool {
 
 /// The activations that must already hold before `family` may be activated
 /// at `version`: each `(family, minimum active version)`, in the order an
-/// operator runs them. `didx` at any version needs `compaction-record` at 3
-/// and `rewrite-record` at 2 (ADR-5255 decision 6), because only those record
-/// versions can name an index.
+/// operator runs them (ADR-5255 decision 6). `didx` at any version needs
+/// `compaction-record` at 3 and `rewrite-record` at 2, because only those
+/// record versions can name an index. `rewrite-record` at 2 or more needs
+/// `compaction-record` at 3, so the binary-rollback limit starts at
+/// `compaction-record` 3: a build older than release R writes only
+/// `rewrite-record` 1 and would refuse every erasure rewrite.
 pub fn activation_prerequisites(family: &str, version: u32) -> &'static [(&'static str, u32)] {
     const DIDX: [(&str, u32); 2] = [(FAMILY_COMPACTION_RECORD, 3), (FAMILY_REWRITE_RECORD, 2)];
-    if family == FAMILY_DIDX && version >= 1 {
-        &DIDX
-    } else {
-        &[]
+    const REWRITE_RECORD_2: [(&str, u32); 1] = [(FAMILY_COMPACTION_RECORD, 3)];
+    match family {
+        FAMILY_DIDX if version >= 1 => &DIDX,
+        FAMILY_REWRITE_RECORD if version >= 2 => &REWRITE_RECORD_2,
+        _ => &[],
     }
 }
 
@@ -315,7 +319,7 @@ pub enum CompatError {
     /// A cross-family precondition of this activation does not hold:
     /// `requires` must be active at `minimum` or more first.
     #[error(
-        "family {family} version {version} needs {requires} active at {minimum} or more; it is at {active}, so run compat activate {requires} {next} first"
+        "family {family} version {version} needs {requires} active at {minimum} or more; it is at {active}, so run compat activate --family {requires} --version {next} first"
     )]
     PrerequisiteNotActive {
         family: String,
@@ -2539,6 +2543,123 @@ mod tests {
             (1, record.compat_epoch)
         );
         assert_eq!(record.compat_epoch, 1);
+    }
+
+    /// [`baseline_record`] with the record families at their baseline, 1, as
+    /// `compat init` writes them.
+    fn record_with_record_families_at_1() -> sysproto::CompatRecord {
+        let mut record = baseline_record();
+        record.families.push(family(FAMILY_COMPACTION_RECORD, 1));
+        record.families.push(family(FAMILY_REWRITE_RECORD, 1));
+        record
+    }
+
+    fn active_of(record: &sysproto::CompatRecord, name: &str) -> u32 {
+        record
+            .families
+            .iter()
+            .find(|f| f.family == name)
+            .map_or(0, |f| f.active_write_version)
+    }
+
+    /// Activating `family` at `version` over `store` refuses
+    /// `PrerequisiteNotActive` and writes nothing; returns `(requires,
+    /// minimum, active, next)` and the refusal's text.
+    async fn refused_prerequisite(
+        store: &MemoryStore,
+        family_name: &str,
+        version: u32,
+    ) -> ((String, u32, u32, u32), String) {
+        let before = stored_bytes(store).await;
+        let err = activate_family(store, &keys(), family_name, version, "op", T0)
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            stored_bytes(store).await,
+            before,
+            "a refusal writes nothing"
+        );
+        let text = err.to_string();
+        match err {
+            CompatError::PrerequisiteNotActive {
+                family: refused,
+                version: refused_version,
+                requires,
+                minimum,
+                active,
+                next,
+            } => {
+                assert_eq!((refused.as_str(), refused_version), (family_name, version));
+                ((requires, minimum, active, next), text)
+            }
+            other => panic!("expected PrerequisiteNotActive, got {other:?}"),
+        }
+    }
+
+    /// `rewrite-record` 2 needs `compaction-record` active at 3 (ADR-5255
+    /// decision 6): a build older than release R writes only `rewrite-record`
+    /// 1, so the binary-rollback limit must not start before `compaction-record`
+    /// 3. Each refusal names the next `compaction-record` step as a full
+    /// command; once it is at 3, the activation succeeds.
+    #[tokio::test]
+    async fn rewrite_record_2_needs_compaction_record_3() {
+        let store = MemoryStore::new();
+        create_compat(&store, &keys(), record_with_record_families_at_1())
+            .await
+            .expect("create");
+        let cr = FAMILY_COMPACTION_RECORD.to_string();
+
+        let (refusal, text) = refused_prerequisite(&store, FAMILY_REWRITE_RECORD, 2).await;
+        assert_eq!(refusal, (cr.clone(), 3, 1, 2));
+        assert!(
+            text.contains("run compat activate --family compaction-record --version 2 first"),
+            "{text}"
+        );
+
+        activate_family(&store, &keys(), FAMILY_COMPACTION_RECORD, 2, "op", T0)
+            .await
+            .expect("compaction-record 2");
+        let (refusal, text) = refused_prerequisite(&store, FAMILY_REWRITE_RECORD, 2).await;
+        assert_eq!(refusal, (cr, 3, 2, 3));
+        assert!(
+            text.contains("run compat activate --family compaction-record --version 3 first"),
+            "{text}"
+        );
+
+        activate_family(&store, &keys(), FAMILY_COMPACTION_RECORD, 3, "op", T0)
+            .await
+            .expect("compaction-record 3");
+        let (record, _) = activate_family(&store, &keys(), FAMILY_REWRITE_RECORD, 2, "op", T0)
+            .await
+            .expect("rewrite-record 2 once compaction-record is at 3");
+        assert_eq!(active_of(&record, FAMILY_REWRITE_RECORD), 2);
+        assert_eq!(active_of(&record, FAMILY_COMPACTION_RECORD), 3);
+    }
+
+    /// The order check runs inside `activate_family`'s own CAS, not only in a
+    /// caller's pre-check: called directly over a record at the record
+    /// families' baseline, `didx` 1 and `rewrite-record` 2 both refuse and
+    /// write nothing, and the record still holds every family where it was.
+    #[tokio::test]
+    async fn activate_family_checks_order_inside_cas() {
+        let store = MemoryStore::new();
+        create_compat(&store, &keys(), record_with_record_families_at_1())
+            .await
+            .expect("create");
+        let cr = FAMILY_COMPACTION_RECORD.to_string();
+
+        let (refusal, _) = refused_prerequisite(&store, FAMILY_DIDX, 1).await;
+        assert_eq!(refusal, (cr.clone(), 3, 1, 2));
+        let (refusal, _) = refused_prerequisite(&store, FAMILY_REWRITE_RECORD, 2).await;
+        assert_eq!(refusal, (cr, 3, 1, 2));
+
+        let (record, _) = read_compat(&store, &keys())
+            .await
+            .expect("read")
+            .expect("present");
+        assert_eq!(record.compat_epoch, 0);
+        assert_eq!(active_of(&record, FAMILY_REWRITE_RECORD), 1);
+        assert!(record.families.iter().all(|f| f.family != FAMILY_DIDX));
     }
 
     /// The previous release's `activate_family` change, copied: it edits the

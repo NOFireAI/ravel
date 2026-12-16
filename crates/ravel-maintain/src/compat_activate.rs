@@ -6,7 +6,9 @@
 //! when the version is 0 or not one this build writes, when it is not exactly
 //! one above the active version, and when another family must be activated
 //! first (`didx` needs `compaction-record` at 3 and `rewrite-record` at 2,
-//! ADR-5255 decision 6). A baseline-0 family with no entry reads as active at
+//! and `rewrite-record` at 2 needs `compaction-record` at 3, ADR-5255
+//! decision 6). [`activate_family`] repeats that check inside its CAS. A
+//! baseline-0 family with no entry reads as active at
 //! 0, and its activation at 1 inserts the entry. The version and the store-wide
 //! `compat_epoch` move together in one `sys/compat` CAS
 //! ([`ravel_catalog::compat::activate_family`]); a lost race re-reads and
@@ -258,7 +260,8 @@ pub enum ActivateError {
     #[error("{family} version 0 is not an activation target; it means write nothing")]
     ZeroTarget { family: String },
     /// Another family must be activated first (ADR-5255 decision 6: `didx`
-    /// needs `compaction-record` at 3 and `rewrite-record` at 2). `next` is
+    /// needs `compaction-record` at 3 and `rewrite-record` at 2, and
+    /// `rewrite-record` at 2 needs `compaction-record` at 3). `next` is
     /// the missing step: activation moves one version at a time.
     #[error(
         "{family} version {version} needs {requires} active at {minimum} or more; it is at {active}. Run compat activate --family {requires} --version {next} first"
@@ -1668,6 +1671,56 @@ mod tests {
                 .all(|f| f.family != FAMILY_DIDX),
             "no didx entry while refused"
         );
+    }
+
+    /// `compat activate` refuses `rewrite-record` 2 before any write until
+    /// `compaction-record` is at 3, so the binary-rollback limit starts at
+    /// `compaction-record` 3 (ADR-5255 decision 6).
+    #[tokio::test]
+    async fn rewrite_record_2_activate_refuses_before_compaction_record_3() {
+        use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_REWRITE_RECORD};
+
+        let mem = initialized().await;
+        for next in [2, 3] {
+            let before = record_of(mem.as_ref()).await;
+            let guarded = no_put_store(mem.clone());
+            let err = activate_current(&guarded, FAMILY_REWRITE_RECORD, 2)
+                .await
+                .expect_err("refused");
+            assert_eq!(guarded.fault_count(Op::Put, FaultKind::Permanent), 0);
+            assert_eq!(record_of(mem.as_ref()).await, before, "nothing written");
+            let message = err.to_string();
+            match err {
+                ActivateError::PrerequisiteNotActive {
+                    family,
+                    version,
+                    requires,
+                    minimum,
+                    active,
+                    next: step,
+                } => {
+                    assert_eq!(
+                        (family.as_str(), version, requires.as_str(), minimum),
+                        (FAMILY_REWRITE_RECORD, 2, FAMILY_COMPACTION_RECORD, 3)
+                    );
+                    assert_eq!((active, step), (next - 1, next));
+                }
+                other => panic!("expected PrerequisiteNotActive, got {other:?}"),
+            }
+            assert!(
+                message.contains(&format!(
+                    "compat activate --family compaction-record --version {next}"
+                )),
+                "{message}"
+            );
+            activate_current(mem.as_ref(), FAMILY_COMPACTION_RECORD, next)
+                .await
+                .expect("compaction-record step");
+        }
+        let report = activate_current(mem.as_ref(), FAMILY_REWRITE_RECORD, 2)
+            .await
+            .expect("rewrite-record 2");
+        assert_eq!(report.active_write_version, 2);
     }
 
     #[tokio::test]
