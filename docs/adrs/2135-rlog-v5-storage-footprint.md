@@ -637,7 +637,7 @@ the part it is building: a 32 GiB host under `compact-bucket` divides
 `32 - 2 - 20 = 10 GiB` and derives 1.25 GiB; `ravel-server` on a 30 GiB host
 divides `30 - 2 - 20 = 8 GiB` and derives 256 MiB at its default unit
 concurrency of 4. `compact-tenant` deducts the whole 20 GiB whatever its
-bucket concurrency, because it splits that budget between its buckets;
+bucket concurrency (qualified by the 2026-12-16 flag amendment below), because it splits that budget between its buckets;
 `ravel-server` deducts the per-merge figure once. An unknown budget falls
 back to 256 MiB, and an explicit flag wins and is used as given. Part size
 therefore follows host memory: on the same corpus a 4 GiB target holds
@@ -739,3 +739,16 @@ encoding `Estimated` picks is one decision 4 already lists, and a reader
 decodes any level the same way, so no format version changes and L1
 objects already written keep the level and encodings they were written
 with.
+
+## Amendment (2026-12-16): `compact-tenant` with an explicit cursor budget deducts N times it (issue #5187)
+
+<!-- amendment-supersedes: phrase="deducts the whole 20 GiB whatever its" pointer="2026-12-16 flag amendment" -->
+
+The 2026-10-02 sentence that `compact-tenant` deducts the whole 20 GiB
+whatever its bucket concurrency holds for the default budget only. With
+`--merge-cursor-budget-bytes` each of N buckets holds the flag's value
+undivided, so the derivation deducts N times the flag's value from the
+host's memory (`merge_cursor_budget_total_bytes_for` in
+`services/ravel-cli/src/maintain.rs`). A larger flag value therefore
+lowers the derived part target. `compact-bucket` and `ravel-server` are
+unchanged.

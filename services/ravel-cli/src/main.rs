@@ -2400,6 +2400,7 @@ impl ScratchArgs {
             run_block_records: self.run_block_records,
             range_records: self.range_records,
             merge_resident_ceiling_bytes: None,
+            merge_cursor_budget_bytes: None,
             geometry_floor_decoded_rows: None,
             declared_stat_aggregates: maintain::DeclaredStatAggregates::default(),
         };
@@ -2760,10 +2761,12 @@ enum MaintainCommand {
         /// byte-for-byte (report line order included). Refused at 0.
         ///
         /// MEMORY: each bucket's merge carries its OWN tracker (ADR-0979), and
-        /// each is given a per-bucket SHARE of the merge cursor budget so the
-        /// whole N-bucket run still fits one box. ADR-0979's default merge cursor
+        /// by default each is given a per-bucket SHARE of the merge cursor
+        /// budget so the whole N-bucket run still fits one box; with
+        /// --merge-cursor-budget-bytes each bucket gets that value instead and
+        /// N buckets may hold N times it. ADR-0979's default merge cursor
         /// budget is DEFAULT_MERGE_CURSOR_BUDGET_BYTES = 20 GiB, sized against a
-        /// single 30 GB reference box; when you have not configured a budget,
+        /// single 30 GB reference box; without --merge-cursor-budget-bytes,
         /// compact-tenant sets each bucket's budget to 20 GiB / N (integer
         /// division, floor). So each concurrent bucket may hold up to ~20 GiB / N
         /// of cursor budget plus its in-progress writer split target
@@ -2786,6 +2789,19 @@ enum MaintainCommand {
         /// total in-flight reads can reach N times --input-read-concurrency.
         #[arg(long, value_name = "N", default_value_t = 1)]
         bucket_concurrency: usize,
+        /// The merge cursor budget of EACH bucket, in bytes. It is never
+        /// divided by --bucket-concurrency, and it is also the bucket's RLOG
+        /// resident ceiling, so N concurrent buckets may hold N times it. The
+        /// log part target derivation deducts N times it from the host's
+        /// memory, so a large value makes log parts smaller. Unset, each
+        /// bucket gets the 20 GiB default divided by N (7158278826 bytes at
+        /// N=3; on one measured run, five of eight buckets of a one billion
+        /// row tenant needed more). Refused at 0, and, when the host memory
+        /// can be read, when N times it exceeds the host's memory less the
+        /// overhead reserve. The report's merge_cursor_budget_bytes line
+        /// prints the value each bucket runs with.
+        #[arg(long, value_name = "BYTES")]
+        merge_cursor_budget_bytes: Option<u64>,
         /// The zstd level an RLOG compaction writes its L1 segments at. Higher
         /// levels store smaller segments for more compaction CPU; reads decode
         /// any level the same way. Refused outside 1..=22. Default 3 (the
@@ -3689,6 +3705,21 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
     if let Some(scratch) = command_scratch(&cli.command) {
         scratch.options()?;
     }
+    if let Command::Maintain {
+        command:
+            MaintainCommand::CompactTenant {
+                merge_cursor_budget_bytes,
+                bucket_concurrency,
+                ..
+            },
+    } = &cli.command
+    {
+        maintain::check_merge_cursor_budget(
+            *merge_cursor_budget_bytes,
+            *bucket_concurrency,
+            ravel_maintain::detect_host_memory_total_bytes(),
+        )?;
+    }
     if matches!(
         cli.command,
         Command::Store {
@@ -4075,6 +4106,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     max_l1_part_bytes,
                     input_read_concurrency,
                     bucket_concurrency,
+                    merge_cursor_budget_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
                     scratch,
@@ -4086,6 +4118,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
+                merge_cursor_budget_bytes,
                 ..scratch.options()?
             };
             maintain::compact_tenant(
@@ -8858,6 +8891,57 @@ mod tests {
         );
     }
 
+    /// `--merge-cursor-budget-bytes` parses on `compact-tenant` into its field
+    /// and is refused on `compact-bucket`, which runs one bucket and has no
+    /// per-bucket split to override.
+    ///
+    /// Shown failing: with the field's `#[arg(long, ...)]` changed to
+    /// `#[arg(skip)]`, the `compact-tenant` parse is refused.
+    #[test]
+    fn merge_cursor_budget_flag_is_compact_tenant_only() {
+        let cli = Cli::try_parse_from([
+            "ravel",
+            "maintain",
+            "compact-tenant",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--merge-cursor-budget-bytes",
+            "8700000000",
+        ])
+        .expect("compact-tenant takes --merge-cursor-budget-bytes");
+        let Command::Maintain {
+            command:
+                super::MaintainCommand::CompactTenant {
+                    merge_cursor_budget_bytes,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected the maintain compact-tenant subcommand");
+        };
+        assert_eq!(merge_cursor_budget_bytes, Some(8_700_000_000));
+
+        let err = Cli::try_parse_from([
+            "ravel",
+            "maintain",
+            "compact-bucket",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--shard",
+            "0",
+            "--hour",
+            "100",
+            "--merge-cursor-budget-bytes",
+            "8700000000",
+        ])
+        .expect_err("compact-bucket has no --merge-cursor-budget-bytes");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
+    }
+
     /// Without `--l1-part-memory-target-bytes` the memory split target is
     /// derived from the host memory less the overhead reserve (2 GiB from
     /// 8 GiB of memory up, the band the 32 GiB host below is in) and the
@@ -10020,6 +10104,53 @@ mod tenant_kms_dispatch_tests {
     const MIGRATE: [&str; 8] = [
         "maintain", "migrate", "--tenant", TENANT, "--signal", "logs", "--shards", "1",
     ];
+
+    fn assert_no_store_request(fake: &FakeS3) {
+        assert_eq!(fake.puts(), Vec::new(), "no PUT");
+        assert_eq!(fake.gets(), Vec::<String>::new(), "no GET");
+        assert_eq!(fake.heads(), Vec::<String>::new(), "no HEAD");
+        assert_eq!(fake.lists().len(), 0, "no LIST");
+        assert_eq!(fake.deletes(), Vec::<String>::new(), "no DELETE");
+        assert_eq!(
+            fake.control_plane(),
+            Vec::<String>::new(),
+            "no control plane"
+        );
+    }
+
+    /// A refused `--merge-cursor-budget-bytes` makes no store request, not
+    /// even the tenancy read or, with `--tenant-kms-config`, the key-epoch
+    /// bootstrap that run before the compactor config is built.
+    ///
+    /// Non-vacuity: delete the `check_merge_cursor_budget` call in
+    /// `run_logged` and the first case reaches the key-epoch bootstrap, whose
+    /// refusal replaces the budget error, so the message assertion fails.
+    #[tokio::test]
+    async fn refused_merge_cursor_budget_makes_no_store_request() {
+        let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
+        let file = kms_file();
+        for (value, expected) in [
+            (
+                "0",
+                "--merge-cursor-budget-bytes must be greater than 0".to_string(),
+            ),
+            (
+                "18446744073709551615",
+                "--merge-cursor-budget-bytes 18446744073709551615 at 1 concurrent buckets needs"
+                    .to_string(),
+            ),
+        ] {
+            let mut command = COMPACT_TENANT.to_vec();
+            command.extend(["--merge-cursor-budget-bytes", value]);
+            let (result, _log) = run_command_logged(&endpoint, &file, &command).await;
+            let err = result.expect_err("the budget is refused");
+            assert!(
+                err.to_string().starts_with(&expected),
+                "value {value}: {err}"
+            );
+            assert_no_store_request(&fake);
+        }
+    }
 
     /// Non-vacuity: pass `true` for `dry_run` at the compact-bucket call site
     /// in `run_logged` and the routed-write assertion fails: every L1 part
