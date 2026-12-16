@@ -20,8 +20,11 @@
 //!     can overlap, `fold_wall_ms` is under the midpoint of the serial time
 //!     (sum over buckets of records x N) and the concurrent bound (sum over
 //!     buckets of ceil(records / min(bound, records)) x N).
-//! - Both flags are refused (exit 2) with `--scenario gate`, the one scenario
-//!   that does not run the fold; `resolve` and the default `all` accept them.
+//! - Both flags are refused (exit 2) with `--scenario gate`, whose own fold is
+//!   neither delayed nor measured; `resolve` and the default `all` accept them.
+//! - `--assert-bands` is refused (exit 2) without a non-zero
+//!   `--record-get-delay-ms`: with no delay the peak and wall bands cannot be
+//!   checked, and a pass would cover the GET count only.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
@@ -431,16 +434,20 @@ fn check_fold_bands(
 }
 
 /// The flags only the resolve scenario reads: refused with `--scenario gate`,
-/// the one scenario that does not run it (`all` runs it).
+/// the one scenario that does not run it (`all` runs it). `--assert-bands` is
+/// also refused without a delay, which only the peak and wall bands need.
 fn refuse_resolve_only_flags(args: &Args) -> Result<(), String> {
-    if !matches!(args.scenario, Scenario::Gate) {
+    if matches!(args.scenario, Scenario::Gate) {
+        if args.assert_bands {
+            return Err("--assert-bands is ignored by --scenario gate".to_string());
+        }
+        if args.record_get_delay_ms != 0 {
+            return Err("--record-get-delay-ms is ignored by --scenario gate".to_string());
+        }
         return Ok(());
     }
-    if args.assert_bands {
-        return Err("--assert-bands is ignored by --scenario gate".to_string());
-    }
-    if args.record_get_delay_ms != 0 {
-        return Err("--record-get-delay-ms is ignored by --scenario gate".to_string());
+    if args.assert_bands && args.record_get_delay_ms == 0 {
+        return Err("--assert-bands needs a non-zero --record-get-delay-ms".to_string());
     }
     Ok(())
 }
@@ -976,8 +983,12 @@ mod tests {
                 .expect_err("refused")
                 .contains("--record-get-delay-ms")
         );
+        // Without a delay only the GET count could be checked.
+        let no_delay = refuse_resolve_only_flags(&parse(&["--assert-bands"]));
+        assert!(no_delay.expect_err("refused").contains("non-zero"));
         // The default scenario, all, runs the resolve scenario too.
-        assert!(refuse_resolve_only_flags(&parse(&["--assert-bands"])).is_ok());
+        let all_bands = ["--assert-bands", "--record-get-delay-ms", "5"];
+        assert!(refuse_resolve_only_flags(&parse(&all_bands)).is_ok());
         let all_delay = ["--scenario", "all", "--record-get-delay-ms", "5"];
         assert!(refuse_resolve_only_flags(&parse(&all_delay)).is_ok());
         assert!(refuse_resolve_only_flags(&parse(&["--scenario", "gate"])).is_ok());
