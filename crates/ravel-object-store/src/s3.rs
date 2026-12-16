@@ -3958,6 +3958,7 @@ mod tests {
 
         for key in [
             ClientConfigKey::Timeout,
+            ClientConfigKey::ReadTimeout,
             ClientConfigKey::ConnectTimeout,
             ClientConfigKey::PoolIdleTimeout,
             ClientConfigKey::Http2KeepAliveInterval,
@@ -3979,6 +3980,18 @@ mod tests {
         assert_ne!(
             configured, inherited,
             "the request timeout must be deliberately set, not inherited (30s)"
+        );
+        // `object_store` sets no read timeout of its own, so a configured one
+        // on the builder is the one `client_options` installed.
+        assert_eq!(
+            ClientOptions::default().get_config_value(&ClientConfigKey::ReadTimeout),
+            None
+        );
+        assert!(
+            builder
+                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ReadTimeout))
+                .is_some(),
+            "the builder must carry a read timeout"
         );
     }
 
@@ -4143,6 +4156,72 @@ mod tests {
         let get = tokio::spawn(async move { get_store.get("stall-key", GetRange::Full).await });
         await_second_attempt(&counts.get, "GET").await;
         get.abort();
+    }
+
+    /// A store whose stall timeout is 250 ms under the default 20 s request
+    /// timeout, so a call that returns inside five seconds was ended by the
+    /// stall timeout.
+    fn read_timeout_store(endpoint: String) -> S3Store {
+        let http = S3HttpConfig {
+            read_timeout: Duration::from_millis(250),
+            ..S3HttpConfig::default()
+        };
+        assert_eq!(http.request_timeout, Duration::from_secs(20));
+        S3Store::with_http_config(
+            S3Config {
+                endpoint: Some(endpoint),
+                ..test_config()
+            },
+            http,
+        )
+        .expect("store builds")
+    }
+
+    /// The data-plane client carries the stall timeout: a conditional PUT,
+    /// which `object_store` does not retry, whose response never comes fails
+    /// with `Timeout` after one request, long before the request timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_read_timeout_fails_a_stalled_data_plane_response() {
+        let (endpoint, counts) = spawn_stalling_endpoint().await;
+        let store = read_timeout_store(endpoint);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.put(
+                "stall-key",
+                Bytes::from_static(b"payload"),
+                PutOptions {
+                    mode: PutMode::CreateIfAbsent,
+                    checksum: None,
+                },
+            ),
+        )
+        .await
+        .expect("the stall timeout ends the PUT, not the 20 s request timeout");
+        assert!(
+            matches!(outcome, Err(StoreError::Timeout)),
+            "got {outcome:?}"
+        );
+        assert_eq!(counts.put.load(Ordering::SeqCst), 1);
+    }
+
+    /// The bucket control-plane client carries the stall timeout: a bucket
+    /// configuration read whose responses never come ends with the condition
+    /// unknown, long before the request timeout.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_read_timeout_fails_a_stalled_control_plane_response() {
+        use crate::conformance::{ObjectLockProbeSource, ObjectLockStatus};
+
+        let (endpoint, counts) = spawn_stalling_endpoint().await;
+        let store = read_timeout_store(endpoint);
+        let probe = tokio::time::timeout(Duration::from_secs(5), store.object_lock_status())
+            .await
+            .expect("the stall timeout ends each read, not the 20 s request timeout");
+        assert_eq!(probe.status, ObjectLockStatus::Unknown, "{probe:?}");
+        assert!(
+            probe.detail.contains("transport error"),
+            "the condition is unknown because the read failed in transport: {probe:?}"
+        );
+        assert!(counts.get.load(Ordering::SeqCst) >= 1);
     }
 
     /// Stand up a minimal always-succeeding mock IMDS on an ephemeral loopback

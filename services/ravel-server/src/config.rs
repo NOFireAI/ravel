@@ -166,7 +166,7 @@ pub enum StoreKind {
 /// decision D7), as (clap id, flag): every `--s3-*` store flag, and the S3
 /// control-plane features with no GCS or Azure implementation. A defaulted
 /// value is never a refusal.
-const GCS_REFUSED_FLAGS: [(&str, &str); 15] = [
+const GCS_REFUSED_FLAGS: [(&str, &str); 16] = [
     ("s3_endpoint", "--s3-endpoint"),
     ("s3_allow_http", "--s3-allow-http"),
     ("s3_bucket", "--s3-bucket"),
@@ -182,6 +182,7 @@ const GCS_REFUSED_FLAGS: [(&str, &str); 15] = [
     ),
     ("s3_upload_integrity", "--s3-upload-integrity"),
     ("s3_request_stored_checksum", "--s3-request-stored-checksum"),
+    ("s3_max_whole_read_bytes", "--s3-max-whole-read-bytes"),
     ("s3_kms_key", "--s3-kms-key"),
     ("tenant_kms_config", "--tenant-kms-config"),
     ("require_bucket_protection", "--require-bucket-protection"),
@@ -1983,6 +1984,23 @@ pub struct ObjectStoreArgs {
         action = clap::ArgAction::Set,
     )]
     pub s3_request_stored_checksum: bool,
+
+    /// The whole-object read cap under `--store s3`, in bytes. A read of a
+    /// whole object at or under it is one GET; a larger object is read as
+    /// `ceil(size / cap)` GETs, and such a split read is not checksum-verified
+    /// (it is counted in `ravel_store_get_unverified_total`). A ranged read is
+    /// not split. Refused at startup below 1048576 (1 MiB), zero included, and
+    /// above 67200000, which is what the 20-second S3 request timeout less 6
+    /// seconds carries at 4.8 MB/s and admits 67108864 (64 MiB). Ignored under
+    /// `--store memory`; refused when passed under `--store gcs` or
+    /// `--store azure`.
+    #[arg(
+        long = "s3-max-whole-read-bytes",
+        env = "RAVEL_S3_MAX_WHOLE_READ_BYTES",
+        value_name = "BYTES",
+        default_value_t = ravel_object_store::s3::DEFAULT_MAX_WHOLE_READ_BYTES,
+    )]
+    pub s3_max_whole_read_bytes: usize,
 
     /// Single-key SSE-KMS (ADR-0062 decision 1c): every PUT this process
     /// makes through the default store is encrypted with this KMS key ARN,
@@ -10406,6 +10424,7 @@ impl Cli {
                     self.object_store.s3_endpoint.as_deref(),
                     self.object_store.s3_allow_http,
                 )?;
+                self.resolve_s3_max_whole_read_bytes()?;
             }
             StoreKind::Gcs => {
                 crate::store::resolve_gcs_allow_http(self.object_store.gcs_endpoint.as_deref())?;
@@ -11502,13 +11521,45 @@ impl Cli {
 
     /// The HTTP client config `--store s3` builds its store with:
     /// [`ravel_object_store::s3::S3HttpConfig::default`] plus
-    /// `--s3-upload-integrity` and `--s3-request-stored-checksum`.
+    /// `--s3-upload-integrity`, `--s3-request-stored-checksum` and
+    /// `--s3-max-whole-read-bytes`. The cap is passed as given:
+    /// [`Self::resolve_s3_max_whole_read_bytes`] is what refuses a value out
+    /// of bounds, and the store clamps one that reaches it anyway.
     pub fn s3_http_config(&self) -> ravel_object_store::s3::S3HttpConfig {
         ravel_object_store::s3::S3HttpConfig {
             upload_integrity: self.object_store.s3_upload_integrity.mode(),
             request_stored_checksum: self.object_store.s3_request_stored_checksum,
+            max_whole_read_bytes: self.object_store.s3_max_whole_read_bytes,
             ..Default::default()
         }
+    }
+
+    /// `--s3-max-whole-read-bytes`, or the startup error for a value outside
+    /// its bounds. The lower bound is
+    /// [`ravel_object_store::s3::MIN_REQUEST_BODY_BYTES`]. The upper bound is
+    /// [`ravel_object_store::s3::S3HttpConfig::max_whole_read_bytes_limit`] of
+    /// [`Self::s3_http_config`], so it follows that config's request timeout,
+    /// which no flag sets: it is the 20-second default's 67200000 bytes.
+    pub fn resolve_s3_max_whole_read_bytes(&self) -> anyhow::Result<usize> {
+        let bytes = self.object_store.s3_max_whole_read_bytes;
+        let min = ravel_object_store::s3::MIN_REQUEST_BODY_BYTES;
+        let http = self.s3_http_config();
+        let max = http.max_whole_read_bytes_limit();
+        if bytes < min {
+            anyhow::bail!(
+                "--s3-max-whole-read-bytes {bytes} is below the minimum of {min} bytes (1 MiB). \
+                 Pass a value from {min} to {max}, or drop the flag."
+            );
+        }
+        if bytes > max {
+            anyhow::bail!(
+                "--s3-max-whole-read-bytes {bytes} is above the maximum of {max} bytes: one \
+                 request of that size does not fit the {}-second S3 request timeout less 6 \
+                 seconds at 4.8 MB/s. Pass a value from {min} to {max}, or drop the flag.",
+                http.request_timeout.as_secs()
+            );
+        }
+        Ok(bytes)
     }
 
     /// Load and validate `--parquet-profiles` (ADR-2040 decision D1) through
@@ -21800,7 +21851,11 @@ mod tests {
     /// against the built binary in `tests/gcs_flag_refusal_binary.rs`.
     #[test]
     fn gcs_store_refuses_every_passed_s3_flag() {
-        let cases: [(&str, &[&str]); 16] = [
+        let cases: [(&str, &[&str]); 17] = [
+            (
+                "--s3-max-whole-read-bytes",
+                &["--s3-max-whole-read-bytes", "8388608"],
+            ),
             ("--s3-endpoint", &["--s3-endpoint", "http://127.0.0.1:9000"]),
             ("--s3-allow-http", &["--s3-allow-http"]),
             ("--s3-bucket", &["--s3-bucket", "b"]),
@@ -22015,7 +22070,11 @@ mod tests {
     /// `tests/azure_flag_refusal_binary.rs`.
     #[test]
     fn azure_store_refuses_every_passed_s3_and_gcs_flag() {
-        let cases: [(&str, &[&str]); 18] = [
+        let cases: [(&str, &[&str]); 19] = [
+            (
+                "--s3-max-whole-read-bytes",
+                &["--s3-max-whole-read-bytes", "8388608"],
+            ),
             ("--s3-endpoint", &["--s3-endpoint", "http://127.0.0.1:9000"]),
             ("--s3-allow-http", &["--s3-allow-http"]),
             ("--s3-bucket", &["--s3-bucket", "b"]),
@@ -25906,6 +25965,87 @@ mod tests {
             Cli::try_parse_from(["ravel-server", "--s3-upload-integrity", "md5"]).is_err(),
             "an unknown algorithm is refused at parse time"
         );
+    }
+
+    /// `--s3-max-whole-read-bytes` reaches the `S3HttpConfig` the store is
+    /// built from, and its default is the library's, 8 MiB. Nothing else in
+    /// that config moves with it.
+    #[test]
+    fn s3_max_whole_read_bytes_reaches_the_http_config() {
+        let default = cli(&["--store", "s3"]);
+        assert_eq!(
+            default.object_store.s3_max_whole_read_bytes,
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            default.s3_http_config().max_whole_read_bytes,
+            ravel_object_store::s3::S3HttpConfig::default().max_whole_read_bytes
+        );
+        assert_eq!(
+            default.resolve_s3_max_whole_read_bytes().expect("default"),
+            8 * 1024 * 1024
+        );
+        default.validate().expect("the default cap validates");
+
+        for (value, bytes) in [
+            ("1048576", 1024 * 1024),
+            ("41943040", 40 * 1024 * 1024),
+            ("67108864", 64 * 1024 * 1024),
+            ("67200000", 67_200_000),
+        ] {
+            let set = cli(&["--store", "s3", "--s3-max-whole-read-bytes", value]);
+            let http = set.s3_http_config();
+            assert_eq!(http.max_whole_read_bytes, bytes, "{value}");
+            assert_eq!(
+                http.effective_max_whole_read_bytes(),
+                bytes,
+                "{value}: an accepted value is the cap the store uses, unclamped"
+            );
+            assert_eq!(
+                set.resolve_s3_max_whole_read_bytes().expect(value),
+                bytes,
+                "{value}"
+            );
+            set.validate().expect(value);
+            assert_eq!(http.request_timeout, Duration::from_secs(20), "{value}");
+            assert_eq!(http.read_timeout, Duration::from_secs(10), "{value}");
+            assert!(http.request_stored_checksum, "{value}");
+        }
+    }
+
+    /// Zero, a value under 1 MiB and a value above what the request timeout
+    /// carries are each refused at startup by `Cli::validate`, with an error
+    /// naming the flag, the value and the bound it broke.
+    #[test]
+    fn s3_max_whole_read_bytes_out_of_bounds_is_refused_at_startup() {
+        for (value, bound) in [
+            ("0", "below the minimum of 1048576 bytes"),
+            ("1048575", "below the minimum of 1048576 bytes"),
+            ("67200001", "above the maximum of 67200000 bytes"),
+            ("268435456", "above the maximum of 67200000 bytes"),
+        ] {
+            let err = cli(&["--store", "s3", "--s3-max-whole-read-bytes", value])
+                .validate()
+                .expect_err(value);
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("--s3-max-whole-read-bytes {value} is {bound}")),
+                "{value}: got {message}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["ravel-server", "--s3-max-whole-read-bytes", "8MiB"]).is_err(),
+            "a value that is not a byte count is refused at parse time"
+        );
+    }
+
+    /// Like every other `--s3-*` flag, the cap is ignored under
+    /// `--store memory`: a stray exported value cannot refuse the start.
+    #[test]
+    fn s3_max_whole_read_bytes_is_ignored_under_store_memory() {
+        cli(&["--store", "memory", "--s3-max-whole-read-bytes", "0"])
+            .validate()
+            .expect("--store memory ignores the S3 read cap");
     }
 
     /// Both checksum flags are ignored under `--store memory`, like every
