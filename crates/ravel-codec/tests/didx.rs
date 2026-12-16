@@ -1,0 +1,827 @@
+//! The derived-index container and the count-index codec
+//! (docs/adrs/5255-persistent-count-index.md decisions 3 and 4), read only
+//! through the ranged API a reader uses: a tail read, one DICT block, one
+//! payload. Layout facts the tests rely on (offsets inside the prefix, the
+//! trailer and the directory) are taken from docs/catalog-and-mvcc.md,
+//! "Derived-index objects", not from the codec, so a drift between the two
+//! fails here.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use proptest::prelude::*;
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use prost::Message;
+use ravel_codec::count_index::{
+    CI_CAP, CountIndexBuilder, CountIndexOutput, CountIndexStats, CountStream, IndexedTerm,
+};
+use ravel_codec::didx::{
+    COUNT_INDEX_GRAMMAR_VERSION, CountIndexBinding, CountIndexMeta, CoveredObject, DidxError,
+    FORM_BITSET, FORM_DENSE, MAX_BUILDER_ID_BYTES, ParsedTail, Section, TAIL_READ_BYTES, TailRead,
+    Unsupported, cidx_key, encode_count_index, parse_tail, payload_form_for,
+};
+use ravel_codec::tokenizer::{TOKENIZER_ID, TokenizerId};
+use ravel_proto::catalog::v1::DerivedIndexHeader;
+
+// Layout constants from docs/catalog-and-mvcc.md, "Derived-index objects".
+const PREFIX_LEN: usize = 24;
+const TRAILER_LEN: usize = 16;
+const DIR_ENTRY_LEN: usize = 21;
+const SECTIONS: usize = 5;
+// Directory order: DICT, PAYLOAD, OBJECTS, SPARSE, META.
+const DICT: usize = 0;
+const PAYLOAD: usize = 1;
+const OBJECTS: usize = 2;
+const SPARSE: usize = 3;
+const META: usize = 4;
+
+fn binding() -> CountIndexBinding {
+    CountIndexBinding {
+        tenant_hash: [0x5a; 16],
+        signal: 2,
+        shard: 7,
+        ingest_hour: 495_734,
+        input_set_hash: [0x11; 32],
+    }
+}
+
+fn meta() -> CountIndexMeta {
+    CountIndexMeta {
+        builder_budget_bytes: 160 << 20,
+        builder_id: "ravel-maintain test".to_string(),
+    }
+}
+
+fn stats(tokenizer: TokenizerId) -> CountIndexStats {
+    CountIndexStats {
+        tokenizer,
+        share_bytes: 0,
+        evictions: 0,
+        room_refusals: 0,
+        filter_refusals: 0,
+        peak_accounted_bytes: 0,
+        merge_peak_bytes: 0,
+        merge_dropped: 0,
+        passing_terms: 0,
+    }
+}
+
+type Terms = BTreeMap<Vec<u8>, Vec<(u64, u64)>>;
+
+fn output(total_blocks: u64, terms: &Terms) -> CountIndexOutput {
+    CountIndexOutput {
+        total_blocks,
+        terms: terms
+            .iter()
+            .map(|(t, c)| IndexedTerm {
+                term: t.clone(),
+                df: c.len() as u64,
+                rows_total: c.iter().map(|&(_, r)| r).sum(),
+                counts: CountStream::from_counts(c.iter().copied()).unwrap(),
+            })
+            .collect(),
+        stats: stats(TOKENIZER_ID),
+        abandoned: None,
+    }
+}
+
+fn objects(block_counts: &[u32]) -> Vec<CoveredObject> {
+    block_counts
+        .iter()
+        .enumerate()
+        .map(|(i, &block_count)| CoveredObject {
+            content_hash: *blake3::hash(&(i as u64).to_le_bytes()).as_bytes(),
+            block_count,
+        })
+        .collect()
+}
+
+fn tail_of(object: &[u8]) -> &[u8] {
+    let n = object.len().min(TAIL_READ_BYTES as usize);
+    &object[object.len() - n..]
+}
+
+/// Reads like a reader: the tail, then each range `NeedMore` names. Returns
+/// the parsed tail and the extra ranges fetched.
+fn read_tail(
+    object: &[u8],
+    expected: &CountIndexBinding,
+) -> Result<(ParsedTail, Vec<Range<u64>>), DidxError> {
+    let size = object.len() as u64;
+    let mut start = object.len() - tail_of(object).len();
+    let mut extra = Vec::new();
+    for _ in 0..3 {
+        match parse_tail(&object[start..], size, expected)? {
+            TailRead::Parsed(t) => return Ok((*t, extra)),
+            TailRead::NeedMore(r) => {
+                assert_eq!(r.end, start as u64, "NeedMore ends where the bytes start");
+                assert!(r.start < r.end);
+                start = r.start as usize;
+                extra.push(r);
+            }
+        }
+    }
+    panic!("parse_tail asked for more three times");
+}
+
+fn slice(object: &[u8], r: &Range<u64>) -> Vec<u8> {
+    object[r.start as usize..r.end as usize].to_vec()
+}
+
+/// One term's counts through the ranged API, `None` when not indexed.
+fn ranged_counts(
+    tail: &ParsedTail,
+    object: &[u8],
+    term: &[u8],
+) -> Result<Option<(u64, u64, Vec<(u64, u64)>)>, DidxError> {
+    let Some(block) = tail.dict_block_for(term) else {
+        return Ok(None);
+    };
+    let Some(entry) = tail.lookup_term(&block, &slice(object, &block.range), term)? else {
+        return Ok(None);
+    };
+    let stream = tail.decode_payload(&slice(object, &tail.payload_range(&entry)), &entry)?;
+    let counts = stream.iter().collect::<Result<Vec<_>, _>>().unwrap();
+    Ok(Some((entry.df, entry.rows_total, counts)))
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// The documented layout, read from the bytes.
+struct Layout {
+    prefix_offset: usize,
+    header: Range<usize>,
+    dir: Range<usize>,
+    /// (offset, len) per section, in directory order.
+    sections: Vec<Range<usize>>,
+}
+
+fn layout(object: &[u8]) -> Layout {
+    let n = object.len();
+    let trailer = &object[n - TRAILER_LEN..];
+    assert_eq!(&trailer[12..16], b"RDXT");
+    let prefix_offset = le_u64(trailer, 0) as usize;
+    let prefix = &object[prefix_offset..prefix_offset + PREFIX_LEN];
+    assert_eq!(&prefix[..4], b"RDX1");
+    let header_len = le_u32(prefix, 8) as usize;
+    let dir_len = le_u32(prefix, 12) as usize;
+    assert_eq!(dir_len, SECTIONS * DIR_ENTRY_LEN);
+    let header = prefix_offset + PREFIX_LEN..prefix_offset + PREFIX_LEN + header_len;
+    let dir = header.end..header.end + dir_len;
+    assert_eq!(dir.end + TRAILER_LEN, n);
+    let sections = (0..SECTIONS)
+        .map(|i| {
+            let e = &object[dir.start + i * DIR_ENTRY_LEN..];
+            let off = le_u64(e, 1) as usize;
+            off..off + le_u64(e, 9) as usize
+        })
+        .collect();
+    Layout {
+        prefix_offset,
+        header,
+        dir,
+        sections,
+    }
+}
+
+/// Rebuilds the object with valid crcs after `edit` changes the container
+/// version, the kind, the header or META (same length).
+fn reseal(
+    object: &[u8],
+    edit: impl FnOnce(&mut [u8; PREFIX_LEN], &mut DerivedIndexHeader, &mut Vec<u8>),
+) -> Vec<u8> {
+    let l = layout(object);
+    let mut prefix: [u8; PREFIX_LEN] = object[l.prefix_offset..l.prefix_offset + PREFIX_LEN]
+        .try_into()
+        .unwrap();
+    let mut header = DerivedIndexHeader::decode(&object[l.header.clone()]).unwrap();
+    let mut meta = object[l.sections[META].clone()].to_vec();
+    edit(&mut prefix, &mut header, &mut meta);
+    assert_eq!(meta.len(), l.sections[META].len());
+    let mut out = object[..l.sections[META].start].to_vec();
+    out.extend_from_slice(&meta);
+    let mut dir = object[l.dir.clone()].to_vec();
+    let at = META * DIR_ENTRY_LEN + 17;
+    dir[at..at + 4].copy_from_slice(&crc32c::crc32c(&meta).to_le_bytes());
+    let header = header.encode_to_vec();
+    prefix[8..12].copy_from_slice(&(header.len() as u32).to_le_bytes());
+    let hcrc = crc32c::crc32c_append(crc32c::crc32c(&prefix[..16]), &header);
+    prefix[16..20].copy_from_slice(&hcrc.to_le_bytes());
+    prefix[20..24].copy_from_slice(&crc32c::crc32c(&dir).to_le_bytes());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(&object[object.len() - TRAILER_LEN..]);
+    out
+}
+
+fn corrupt_section(r: Result<impl std::fmt::Debug, DidxError>) -> Section {
+    match r {
+        Err(DidxError::Corrupt { section, .. }) => section,
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+}
+
+/// `n` distinct terms of `len` bytes.
+fn terms_of_len(n: usize, len: usize) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|i| {
+            let mut t = format!("{i:08}").into_bytes();
+            t.resize(len, b'x');
+            t
+        })
+        .collect()
+}
+
+/// A fixture with three DICT blocks and both payload forms.
+fn fixture() -> (Vec<u8>, Terms) {
+    let blocks = objects(&[3, 5, 2, 6]);
+    let total = 16u64;
+    let mut terms = Terms::new();
+    for (i, t) in terms_of_len(300, 9).into_iter().enumerate() {
+        let i = i as u64;
+        let counts: Vec<(u64, u64)> = if i % 2 == 0 {
+            (0..total).map(|b| (b, 1 + (b * i) % 40)).collect()
+        } else {
+            vec![(i % 8, 1 + i), (8 + i % 8, 2)]
+        };
+        terms.insert(t, counts);
+    }
+    let enc = encode_count_index(&binding(), &blocks, &output(total, &terms), &meta()).unwrap();
+    assert_eq!(enc.blake3, *blake3::hash(&enc.bytes).as_bytes());
+    (enc.bytes, terms)
+}
+
+#[test]
+fn fixture_reads_back_through_the_ranged_api() {
+    let (object, terms) = fixture();
+    let (tail, extra) = read_tail(&object, &binding()).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(tail.dict_block_count(), 3);
+    assert_eq!(tail.meta.term_count, 300);
+    assert_eq!(tail.meta.grammar_version, COUNT_INDEX_GRAMMAR_VERSION);
+    assert_eq!((tail.meta.divisor, tail.meta.cap), (16, 4096));
+    assert_eq!(tail.meta.builder_budget_bytes, 160 << 20);
+    assert_eq!(tail.meta.builder_id, "ravel-maintain test");
+    assert_eq!(tail.object_block_ranges(), vec![0..3, 3..8, 8..10, 10..16]);
+    for (t, counts) in &terms {
+        let rows: u64 = counts.iter().map(|&(_, r)| r).sum();
+        assert_eq!(
+            ranged_counts(&tail, &object, t).unwrap(),
+            Some((counts.len() as u64, rows, counts.clone()))
+        );
+    }
+    for absent in [&b"0"[..], b"00000000y", b"zzz", b"00000150xx"] {
+        assert_eq!(ranged_counts(&tail, &object, absent).unwrap(), None);
+    }
+    assert_eq!(tail.verify_whole(&object).unwrap().len(), 300);
+}
+
+#[test]
+fn real_builder_output_round_trips() {
+    let mut b = CountIndexBuilder::new(160 << 20, TOKENIZER_ID).unwrap();
+    let rows: [&[&str]; 4] = [
+        &["error", "disk", "full"],
+        &["error", "timeout"],
+        &["ok"],
+        &["error", "ok", "ok"],
+    ];
+    for block in 0..20u64 {
+        b.begin_block().unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            if (block + i as u64) % 3 != 0 {
+                b.add_row(row.iter().map(|s| s.as_bytes())).unwrap();
+            }
+        }
+        b.end_block().unwrap();
+    }
+    let out = b.finish(20, 1 << 30).unwrap();
+    assert!(!out.terms.is_empty());
+    let enc = encode_count_index(&binding(), &objects(&[12, 8]), &out, &meta()).unwrap();
+    let (tail, _) = read_tail(&enc.bytes, &binding()).unwrap();
+    for t in &out.terms {
+        let want: Vec<(u64, u64)> = t.counts.iter().collect::<Result<_, _>>().unwrap();
+        assert_eq!(
+            ranged_counts(&tail, &enc.bytes, &t.term).unwrap(),
+            Some((t.df, t.rows_total, want))
+        );
+    }
+}
+
+/// Random outputs: small ones, and ones over 1,700 objects that take the
+/// NeedMore path. Every term decodes back exactly through the ranged API,
+/// and an output carrying a term over 64 bytes is refused at encode.
+#[test]
+fn cidx_round_trip() {
+    let small = (
+        prop::collection::vec(1u32..=6, 1..40),
+        prop::collection::vec(prop::collection::vec(any::<u8>(), 1..=64), 0..300),
+    );
+    let large = (
+        prop::collection::vec(1u32..=1, 1_750..1_900),
+        prop::collection::vec(prop::collection::vec(any::<u8>(), 1..=64), 0..12),
+    );
+    let strategy = (
+        prop_oneof![3 => small, 1 => large],
+        any::<u64>(),
+        prop::option::weighted(0.1, 65usize..=200),
+    );
+    let mut runner = TestRunner::new(Config {
+        cases: 96,
+        source_file: Some(file!()),
+        ..Config::default()
+    });
+    let need_more_cases = std::cell::Cell::new(0u32);
+    let refused_cases = std::cell::Cell::new(0u32);
+    runner
+        .run(&strategy, |((block_counts, raw_terms), seed, long)| {
+            let total: u64 = block_counts.iter().map(|&b| u64::from(b)).sum();
+            let mut terms = Terms::new();
+            for (i, t) in raw_terms.into_iter().enumerate() {
+                let mut state = seed ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut next = || {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    state >> 33
+                };
+                // Density from just over 1/16 to every block.
+                let keep = 1 + next() % 16;
+                let mut counts: Vec<(u64, u64)> = Vec::new();
+                for b in 0..total {
+                    if next() % 16 >= keep {
+                        continue;
+                    }
+                    let rows = match next() % 8 {
+                        0 => 1 + next() % u64::from(u32::MAX),
+                        1..=3 => 1,
+                        _ => 1 + next() % 300,
+                    };
+                    counts.push((b, rows));
+                }
+                if counts.len() as u64 * 16 > total {
+                    terms.insert(t, counts);
+                }
+            }
+            while terms.len() > CI_CAP {
+                terms.pop_last();
+            }
+            let blocks = objects(&block_counts);
+            if let Some(len) = long {
+                let mut with_long = terms.clone();
+                with_long.insert(vec![b'q'; len], (0..total).map(|b| (b, 1)).collect());
+                let r =
+                    encode_count_index(&binding(), &blocks, &output(total, &with_long), &meta());
+                prop_assert!(matches!(r, Err(DidxError::Encode(_))), "{r:?}");
+                refused_cases.set(refused_cases.get() + 1);
+            }
+            let enc = encode_count_index(&binding(), &blocks, &output(total, &terms), &meta())
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let (tail, extra) = read_tail(&enc.bytes, &binding())
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let l = layout(&enc.bytes);
+            let tail_start = enc.bytes.len() - tail_of(&enc.bytes).len();
+            let objects_at = l.sections[OBJECTS].start;
+            if objects_at < tail_start {
+                prop_assert_eq!(extra, vec![objects_at as u64..tail_start as u64]);
+                need_more_cases.set(need_more_cases.get() + 1);
+            } else {
+                prop_assert!(extra.is_empty());
+            }
+            prop_assert_eq!(&tail.objects, &blocks);
+            prop_assert_eq!(tail.meta.total_blocks, total);
+            prop_assert_eq!(tail.meta.term_count, terms.len() as u64);
+            for (t, counts) in &terms {
+                let rows: u64 = counts.iter().map(|&(_, r)| r).sum();
+                let got = ranged_counts(&tail, &enc.bytes, t)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(got, Some((counts.len() as u64, rows, counts.clone())));
+            }
+            let all = tail
+                .verify_whole(&enc.bytes)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(all.len(), terms.len());
+            Ok(())
+        })
+        .unwrap();
+    assert!(need_more_cases.get() > 0, "no case took the NeedMore path");
+    assert!(
+        refused_cases.get() > 0,
+        "no case carried a term over 64 bytes"
+    );
+}
+
+#[test]
+fn cidx_each_range_validates() {
+    let (object, terms) = fixture();
+    let l = layout(&object);
+    let n = object.len();
+    let read = |o: &[u8]| read_tail(o, &binding()).map(|_| ());
+    let flip = |at: usize| {
+        let mut o = object.clone();
+        o[at] ^= 0x40;
+        o
+    };
+
+    // Trailer: every byte.
+    for at in n - TRAILER_LEN..n {
+        assert_eq!(
+            corrupt_section(read(&flip(at))),
+            Section::Trailer,
+            "byte {at}"
+        );
+    }
+    // Prefix: magic, reserved and lengths are checked as the prefix; the
+    // container version, kind and header_crc32c under the header's crc; the
+    // dir_crc32c field against the directory.
+    let p = l.prefix_offset;
+    for (range, want) in [
+        (0..4, Section::Prefix),
+        (4..6, Section::Header),
+        (6..16, Section::Prefix),
+        (16..20, Section::Header),
+        (20..24, Section::Directory),
+    ] {
+        for at in range {
+            assert_eq!(
+                corrupt_section(read(&flip(p + at))),
+                want,
+                "prefix byte {at}"
+            );
+        }
+    }
+    for (range, want) in [
+        (l.header.clone(), Section::Header),
+        (l.dir.clone(), Section::Directory),
+        (l.sections[OBJECTS].clone(), Section::Objects),
+        (l.sections[SPARSE].clone(), Section::Sparse),
+        (l.sections[META].clone(), Section::Meta),
+    ] {
+        for at in range {
+            assert_eq!(corrupt_section(read(&flip(at))), want, "byte {at}");
+        }
+    }
+
+    // DICT and PAYLOAD are outside what the tail parse interprets; a flip
+    // there leaves it valid and fails the one range that holds it.
+    let (tail, _) = read_tail(&object, &binding()).unwrap();
+    let block = tail.dict_block(1).unwrap();
+    let term = terms.keys().nth(200).unwrap();
+    assert_eq!(tail.dict_block_for(term), Some(block.clone()));
+    for at in block.range.start as usize..block.range.end as usize {
+        let o = flip(at);
+        let (t, _) = read_tail(&o, &binding()).unwrap();
+        let r = t.lookup_term(&block, &slice(&o, &block.range), term);
+        assert_eq!(corrupt_section(r), Section::Dict, "DICT byte {at}");
+        // The other blocks still answer.
+        assert!(
+            ranged_counts(&t, &o, terms.keys().next().unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+    let entry = tail
+        .lookup_term(&block, &slice(&object, &block.range), term)
+        .unwrap()
+        .unwrap();
+    let pr = tail.payload_range(&entry);
+    for at in pr.start as usize..pr.end as usize {
+        let o = flip(at);
+        let (t, _) = read_tail(&o, &binding()).unwrap();
+        let e = t
+            .lookup_term(&block, &slice(&o, &block.range), term)
+            .unwrap()
+            .unwrap();
+        let r = t.decode_payload(&slice(&o, &t.payload_range(&e)), &e);
+        assert_eq!(corrupt_section(r), Section::Payload, "payload byte {at}");
+    }
+    // A whole-object read catches the same flips through the section crcs.
+    let o = flip(l.sections[DICT].start);
+    let (t, _) = read_tail(&o, &binding()).unwrap();
+    assert_eq!(corrupt_section(t.verify_whole(&o)), Section::Dict);
+    let o = flip(l.sections[PAYLOAD].end - 1);
+    let (t, _) = read_tail(&o, &binding()).unwrap();
+    assert_eq!(corrupt_section(t.verify_whole(&o)), Section::Payload);
+}
+
+#[test]
+fn truncated_or_short_tails_are_typed() {
+    let (object, _) = fixture();
+    let size = object.len() as u64;
+    // Every truncation of the object read as a whole object of that size.
+    for len in 0..object.len() {
+        let r = parse_tail(&object[..len], len as u64, &binding());
+        assert!(
+            matches!(r, Err(DidxError::Corrupt { .. })),
+            "len {len}: {r:?}"
+        );
+    }
+    // A tail shorter than the trailer asks for the rest, never guesses.
+    for len in [0usize, 5, 15, 16, 30] {
+        match parse_tail(&object[object.len() - len..], size, &binding()).unwrap() {
+            TailRead::NeedMore(r) => assert_eq!(r.end, size - len as u64),
+            TailRead::Parsed(_) => panic!("parsed from {len} bytes"),
+        }
+    }
+    let r = parse_tail(&object, size - 1, &binding());
+    assert_eq!(corrupt_section(r), Section::Trailer);
+}
+
+#[test]
+fn header_field_mismatch_is_corrupt() {
+    let (object, _) = fixture();
+    let fields: [(&str, fn(&mut CountIndexBinding)); 5] = [
+        ("tenant_hash", |b| b.tenant_hash[3] ^= 1),
+        ("signal", |b| b.signal = 1),
+        ("shard", |b| b.shard += 1),
+        ("ingest_hour", |b| b.ingest_hour -= 1),
+        ("input_set_hash", |b| b.input_set_hash[31] ^= 1),
+    ];
+    for (name, change) in fields {
+        let mut want = binding();
+        change(&mut want);
+        match read_tail(&object, &want) {
+            Err(DidxError::Corrupt {
+                section: Section::Header,
+                reason,
+            }) => assert!(reason.contains(name), "{name}: {reason}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // OBJECTS no longer hashing to the header's digest is corrupt too.
+    let o = reseal(&object, |_, h, _| h.objects_digest[0] ^= 1);
+    match read_tail(&o, &binding()) {
+        Err(DidxError::Corrupt {
+            section: Section::Objects,
+            reason,
+        }) => assert!(reason.contains("objects_digest"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    // A reseal that changes nothing reads back.
+    assert!(read_tail(&reseal(&object, |_, _, _| {}), &binding()).is_ok());
+}
+
+#[test]
+fn unknown_container_kind_or_grammar_is_incompatible() {
+    let (object, _) = fixture();
+    let incompatible = |o: &[u8]| match read_tail(o, &binding()) {
+        Err(DidxError::Incompatible { what, .. }) => what,
+        other => panic!("expected Incompatible, got {other:?}"),
+    };
+    let o = reseal(&object, |p, _, _| p[4] = 2);
+    assert_eq!(incompatible(&o), Unsupported::ContainerVersion);
+    let o = reseal(&object, |p, _, _| p[5] = 2);
+    assert_eq!(incompatible(&o), Unsupported::Kind);
+    let o = reseal(&object, |_, _, m| {
+        m[..2].copy_from_slice(&2u16.to_le_bytes())
+    });
+    assert_eq!(incompatible(&o), Unsupported::GrammarVersion);
+    let o = reseal(&object, |_, h, _| h.tokenizer_rules = 2);
+    assert_eq!(incompatible(&o), Unsupported::Tokenizer);
+    let o = reseal(&object, |_, h, _| h.tokenizer_tables[0] ^= 1);
+    assert_eq!(incompatible(&o), Unsupported::Tokenizer);
+    let o = reseal(&object, |_, h, _| h.binding_kind = 2);
+    assert_eq!(incompatible(&o), Unsupported::BindingKind);
+    let o = reseal(&object, |_, h, _| h.column_id = "attrs".into());
+    assert_eq!(incompatible(&o), Unsupported::Column);
+    let o = reseal(&object, |_, h, _| h.token_class = 2);
+    assert_eq!(incompatible(&o), Unsupported::TokenClass);
+
+    // The same bytes changed without resealing fail their crc: corrupt, not
+    // incompatible.
+    let l = layout(&object);
+    let mut o = object.clone();
+    o[l.prefix_offset + 4] = 2;
+    assert_eq!(corrupt_section(read_tail(&o, &binding())), Section::Header);
+    let mut o = object.clone();
+    o[l.sections[META].start] = 2;
+    assert_eq!(corrupt_section(read_tail(&o, &binding())), Section::Meta);
+}
+
+/// The worst case for the tail: every first term in SPARSE 64 bytes and the
+/// longest builder id.
+fn wide_object(object_count: usize, term_count: usize) -> Vec<u8> {
+    let total = object_count as u64;
+    let df = total / 16 + 1;
+    let mut terms = Terms::new();
+    for (i, t) in terms_of_len(term_count, 64).into_iter().enumerate() {
+        let start = (i as u64 * 7) % (total - df);
+        terms.insert(t, (start..start + df).map(|b| (b, 1 + b % 3)).collect());
+    }
+    let m = CountIndexMeta {
+        builder_budget_bytes: u64::MAX,
+        builder_id: "b".repeat(MAX_BUILDER_ID_BYTES),
+    };
+    let blocks = objects(&vec![1; object_count]);
+    encode_count_index(&binding(), &blocks, &output(total, &terms), &m)
+        .unwrap()
+        .bytes
+}
+
+#[test]
+fn tail_read_holds_sections_up_to_1700_objects() {
+    let object = wide_object(1_700, 4_096);
+    let l = layout(&object);
+    let held = object.len() - l.sections[OBJECTS].start;
+    println!("tail bytes from OBJECTS to the end at 1,700 objects, 4,096 terms: {held}");
+    assert!(held as u64 <= TAIL_READ_BYTES, "{held}");
+    let (tail, extra) = read_tail(&object, &binding()).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(tail.objects.len(), 1_700);
+    assert_eq!(tail.meta.term_count, 4_096);
+
+    let object = wide_object(1_800, 4_096);
+    let l = layout(&object);
+    let size = object.len() as u64;
+    let tail_start = size - TAIL_READ_BYTES;
+    match parse_tail(&object[tail_start as usize..], size, &binding()).unwrap() {
+        TailRead::NeedMore(r) => {
+            assert_eq!(r, l.sections[OBJECTS].start as u64..tail_start);
+        }
+        TailRead::Parsed(_) => panic!("1,800 objects fit the tail"),
+    }
+    let (tail, extra) = read_tail(&object, &binding()).unwrap();
+    assert_eq!(extra.len(), 1);
+    assert_eq!(tail.objects.len(), 1_800);
+}
+
+#[test]
+fn payload_form_is_smaller_of_dense_and_bitset() {
+    // A sparse term: the bitset form is smaller.
+    let sparse: Vec<(u64, u64)> = vec![(3, 900), (200, 1)];
+    let (form, b, d) = payload_form_for(&sparse, 256).unwrap();
+    assert!(b < d, "{b} {d}");
+    assert_eq!(form, FORM_BITSET);
+    // A term in every block with large counts: the dense form is smaller.
+    let dense: Vec<(u64, u64)> = (0..256).map(|b| (b, 1 + b % 5)).collect();
+    let (form, b, d) = payload_form_for(&dense, 256).unwrap();
+    assert!(d < b, "{b} {d}");
+    assert_eq!(form, FORM_DENSE);
+    // The tie rule: equal sizes take the bitset form. Eight blocks, one row
+    // each: bitset 1 byte plus a zero-width run (1 byte), dense a 1-bit run
+    // (1 + 1 bytes).
+    let tie: Vec<(u64, u64)> = (0..8).map(|b| (b, 1)).collect();
+    assert_eq!(payload_form_for(&tie, 8).unwrap(), (FORM_BITSET, 2, 2));
+
+    // The encoded entries carry those forms.
+    let mut terms = Terms::new();
+    terms.insert(b"dense".to_vec(), (0..8).map(|b| (b, 1 + b % 5)).collect());
+    terms.insert(b"tie".to_vec(), tie);
+    let out = output(8, &terms);
+    let enc = encode_count_index(&binding(), &objects(&[8]), &out, &meta()).unwrap();
+    let (tail, _) = read_tail(&enc.bytes, &binding()).unwrap();
+    let forms: Vec<(Vec<u8>, u8)> = tail
+        .verify_whole(&enc.bytes)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.term, e.form))
+        .collect();
+    assert_eq!(
+        forms,
+        vec![
+            (b"dense".to_vec(), FORM_DENSE),
+            (b"tie".to_vec(), FORM_BITSET)
+        ]
+    );
+}
+
+#[test]
+fn encode_refuses_what_the_format_cannot_hold() {
+    let mut terms = Terms::new();
+    terms.insert(b"a".to_vec(), vec![(0, 1), (1, 1)]);
+    let blocks = objects(&[2]);
+    let refused = |r: Result<_, DidxError>| assert!(matches!(r, Err(DidxError::Encode(_))));
+    // Blocks that do not sum to the output's.
+    refused(encode_count_index(
+        &binding(),
+        &objects(&[3]),
+        &output(2, &terms),
+        &meta(),
+    ));
+    // An object listed twice.
+    let mut twice = objects(&[1, 1]);
+    twice[1].content_hash = twice[0].content_hash;
+    refused(encode_count_index(
+        &binding(),
+        &twice,
+        &output(2, &terms),
+        &meta(),
+    ));
+    // No objects.
+    refused(encode_count_index(
+        &binding(),
+        &[],
+        &output(2, &terms),
+        &meta(),
+    ));
+    // A term failing CI(1/16): one block of 16.
+    let mut rare = Terms::new();
+    rare.insert(b"r".to_vec(), vec![(0, 1)]);
+    refused(encode_count_index(
+        &binding(),
+        &objects(&[16]),
+        &output(16, &rare),
+        &meta(),
+    ));
+    // Terms out of order.
+    let mut out = output(2, &terms);
+    out.terms.push(out.terms[0].clone());
+    refused(encode_count_index(&binding(), &blocks, &out, &meta()));
+    // df disagreeing with the counts.
+    let mut out = output(2, &terms);
+    out.terms[0].df = 1;
+    refused(encode_count_index(&binding(), &blocks, &out, &meta()));
+    // An abandoned output.
+    let mut out = output(2, &terms);
+    out.abandoned = Some(ravel_codec::count_index::AbandonCause::MergeOverBudget);
+    refused(encode_count_index(&binding(), &blocks, &out, &meta()));
+    // A builder id over the bound.
+    let long_id = CountIndexMeta {
+        builder_budget_bytes: 0,
+        builder_id: "x".repeat(MAX_BUILDER_ID_BYTES + 1),
+    };
+    refused(encode_count_index(
+        &binding(),
+        &blocks,
+        &output(2, &terms),
+        &long_id,
+    ));
+    // Over the cap.
+    let many: Terms = terms_of_len(CI_CAP + 1, 8)
+        .into_iter()
+        .map(|t| (t, vec![(0, 1), (1, 1)]))
+        .collect();
+    refused(encode_count_index(
+        &binding(),
+        &blocks,
+        &output(2, &many),
+        &meta(),
+    ));
+}
+
+#[test]
+fn count_stream_from_counts_refuses_unordered_or_zero() {
+    assert!(CountStream::from_counts([(1, 1), (1, 2)]).is_err());
+    assert!(CountStream::from_counts([(2, 1), (1, 2)]).is_err());
+    assert!(CountStream::from_counts([(0, 0)]).is_err());
+    assert!(CountStream::from_counts([(0, u64::from(u32::MAX) + 1)]).is_err());
+    let pairs = vec![(0, 3), (5, 1), (6, u64::from(u32::MAX)), (90, 2)];
+    let s = CountStream::from_counts(pairs.clone()).unwrap();
+    assert_eq!(s.iter().collect::<Result<Vec<_>, _>>().unwrap(), pairs);
+    assert_eq!(CountStream::from_counts([]).unwrap().iter().count(), 0);
+}
+
+#[test]
+fn cidx_key_components_match_l1_part_key() {
+    use ravel_types::{Signal, TenantHash};
+    let th = [0xab; 16];
+    let ish = [0x11; 32];
+    let b3 = [0x22; 32];
+    for hour in [0u32, 1, 23, 24, 495_734, 1_000_000, u32::MAX] {
+        for (signal, shard) in [
+            (Signal::Logs, 0u32),
+            (Signal::Logs, 7),
+            (Signal::Metrics, 9999),
+        ] {
+            let key = cidx_key(&th, signal.key_prefix(), shard, hour, &ish, &b3).unwrap();
+            let l1 = ravel_commit::keys::l1_part_key(
+                &TenantHash(th),
+                signal,
+                shard,
+                hour,
+                &hex::encode(&ish[..8]),
+                0,
+                &hex::encode(&b3[..8]),
+            )
+            .unwrap();
+            let want = l1
+                .replacen("/l1/", "/cidx/", 1)
+                .replace(".0000.", ".")
+                .replace(".rseg", ".cidx");
+            assert_eq!(key, want);
+        }
+    }
+    assert_eq!(
+        cidx_key(&th, "l", 3, 495_734, &ish, &b3).unwrap(),
+        format!(
+            "t/{}/l/cidx/0003/20260721T14/1111111111111111.2222222222222222.cidx",
+            "ab".repeat(16)
+        )
+    );
+    assert!(matches!(
+        cidx_key(&th, "l", 10_000, 0, &ish, &b3),
+        Err(DidxError::Key(_))
+    ));
+    assert!(matches!(
+        cidx_key(&th, "l/x", 0, 0, &ish, &b3),
+        Err(DidxError::Key(_))
+    ));
+}
