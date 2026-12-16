@@ -4254,8 +4254,8 @@ does not reach the route and counts no fallback, by
 `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`).
 
 **Why cursor plans are left out.** A cursor plan D0 does not route is one
-whose predicted decode is under D0's floor or within 16 times its records.
-Under the floor the unit is small, and the route would reserve scratch and
+whose predicted decode is at or below D0's floor or at most 16 times its
+records. At or below the floor the unit is small, and the route would reserve scratch and
 start spill workers for a few seconds of decode. A cursor plan also means
 the ceiling admitted neither resident nor fetch-per-pass reads, which is
 where the route's own sizing under the same ceiling is most likely to

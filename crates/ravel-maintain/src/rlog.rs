@@ -1371,7 +1371,8 @@ fn geometry_refusal(
 /// `Some(n)`, the plan is resident or fetch-per-pass, the unit holds at least
 /// `n` input records, the unit is `eligible`
 /// ([`scatter::widen_eligible`]) and the route has not `refused_before` a
-/// unit of its shard after a spill ([`scatter::widen_refused_before`]).
+/// widened unit of its shard during or after a spill
+/// ([`scatter::widen_refused_before`]).
 fn scatter_widened(
     config: &CompactorConfig,
     plan: &MergePlan,

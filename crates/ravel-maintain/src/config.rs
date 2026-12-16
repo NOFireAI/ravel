@@ -2429,8 +2429,8 @@ pub struct CompactorConfig {
     /// eligible, which is no input carrying a sort descriptor and the
     /// route's configuration check passing (stored-size target at or above
     /// the memory split target, range cutting on, a scratch directory); and
-    /// the route has not refused an earlier unit of the same tenant, signal
-    /// and shard in this process after its spill (`scratch_need`,
+    /// the route has not refused an earlier such unit of the same tenant, signal
+    /// and shard in this process during or after its spill (`scratch_need`,
     /// `column_overflow`, `column_pairs` or `carry_over_budget`). A unit the
     /// route refuses runs the single-level merge exactly as it would with
     /// this `None`, never the two-level merge. No command-line flag sets it

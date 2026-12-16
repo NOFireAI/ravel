@@ -62,7 +62,7 @@
 //! landed. On a refusal the route drops its extents and closes its scratch
 //! unit, which gives the reservation back, before it returns, logs one line
 //! and counts the unit's rows as fallback rows on the request ledger. A
-//! widened unit refused after its spill also enters the route memo
+//! widened unit refused during or after its spill also enters the route memo
 //! ([`widen_refused_before`]). Errors other than refusals propagate
 //! unchanged.
 
@@ -714,8 +714,8 @@ fn memo_key(bucket: &Bucket) -> MemoKey {
     (bucket.tenant_hash, bucket.signal, bucket.shard)
 }
 
-/// The route memo: shards whose widened unit the route refused after its
-/// spill, for the life of the process.
+/// The route memo: shards whose widened unit the route refused during or
+/// after its spill, for the life of the process.
 #[cfg(not(test))]
 static ROUTE_MEMO: std::sync::LazyLock<Mutex<HashSet<MemoKey>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -741,7 +741,7 @@ fn with_memo<T>(f: impl FnOnce(&mut HashSet<MemoKey>) -> T) -> T {
 }
 
 /// Whether the route refused a widened unit of `bucket`'s tenant, signal and
-/// shard after its spill earlier in this process, so the next unit of that
+/// shard during or after its spill earlier in this process, so the next unit of that
 /// shard does not pay the spill again.
 pub(super) fn widen_refused_before(bucket: &Bucket) -> bool {
     with_memo(|memo| memo.contains(&memo_key(bucket)))
