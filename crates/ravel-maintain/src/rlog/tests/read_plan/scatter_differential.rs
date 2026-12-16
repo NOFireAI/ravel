@@ -2822,6 +2822,137 @@ async fn widened_headroom_refusal_leaves_the_route_open_for_the_shard() {
     same_store("widen-headroom", &refused, &next).await;
 }
 
+/// Makes the route's unit directory read-only, so the spill's first extent
+/// or directory create fails with a filesystem error.
+#[cfg(unix)]
+fn read_only_unit_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).expect("chmod unit dir");
+}
+
+/// A scratch I/O fault during a widened unit's spill (the unit directory
+/// turned read-only once the route opened it) is the refusal `scratch_io`:
+/// the single-level merge publishes the bytes it publishes with the knob
+/// `None`, the route memo takes no entry, and the next unit of the shard
+/// reaches the route, which builds it.
+#[cfg(unix)]
+#[tokio::test]
+async fn widened_scratch_fault_during_the_spill_falls_back_to_single_level() {
+    let fixture = f2();
+    let rows = unit_rows(&fixture);
+    let base = f2_config(&fixture).await;
+    let ceiling = ceiling_for(&fixture, &base, MergeReadMode::Resident).await;
+    let off = leg(
+        &fixture,
+        &widened(&base, ceiling, None),
+        fresh_scratch("widen-io-none"),
+        Knobs::default(),
+    )
+    .await;
+    let config = widened(&base, ceiling, Some(0));
+    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(Some(read_only_unit_dir)));
+    let faulted = leg(
+        &fixture,
+        &config,
+        fresh_scratch("widen-io-faulted"),
+        Knobs::default(),
+    )
+    .await;
+    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(None));
+    assert_eq!(
+        route_figures(&faulted),
+        (0, rows, Some("scratch_io"), 0),
+        "{}",
+        faulted.run.log
+    );
+    assert!(widened_flag(&faulted));
+    let line = faulted.run.line("scatter route refused the unit");
+    assert!(line.contains(" reason=\"scratch_io\""), "{line}");
+    assert!(line.contains(" fallback=\"single_level\""), "{line}");
+    assert!(line.contains("Permission denied"), "{line}");
+    assert!(
+        !faulted.run.log.contains("scatter route memo"),
+        "{}",
+        faulted.run.log
+    );
+    assert!(!scatter::widen_refused_before(&bucket()));
+    assert_eq!(faulted.run.report.part_put.requests, 505);
+    same_store("widen-io", &off, &faulted).await;
+
+    let next = leg(
+        &fixture,
+        &config,
+        fresh_scratch("widen-io-next"),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(route_figures(&next), (rows, 0, None, 0), "{}", next.run.log);
+    same_store("widen-io-next", &off, &next).await;
+}
+
+/// The same fault on a D0 unit keeps failing the unit, since the two-level
+/// merge that builds a refused D0 unit needs scratch too; nothing is
+/// published.
+#[cfg(unix)]
+#[tokio::test]
+async fn d0_scratch_fault_during_the_spill_fails_the_unit() {
+    let fixture = f2();
+    let config = CompactorConfig {
+        rlog_scatter_route: true,
+        rlog_scatter_min_unit_rows: Some(0),
+        ..f2_config(&fixture).await
+    };
+    let dir = fresh_scratch("d0-io");
+    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(Some(read_only_unit_dir)));
+    let (outcome, got) = run_leg(&fixture, &config, &dir, Knobs::default()).await;
+    scatter::AFTER_SCRATCH_OPEN.with(|h| h.set(None));
+    assert!(
+        matches!(&outcome, Err(MaintainError::Store(StoreError::Permanent(m))) if m.contains("scatter scratch")),
+        "{outcome:?}\n{}",
+        got.run.log
+    );
+    assert!(!widened_flag(&got));
+    assert_eq!(got.run.report.part_put.requests, 0);
+    assert!(!got.run.log.contains("scatter route refused"));
+}
+
+/// A scratch fault before a widened unit's spill (the free-space probe of
+/// its reservation fails) is the refusal `scratch_io` too, outside the memo.
+#[tokio::test]
+async fn widened_scratch_reservation_fault_falls_back_to_single_level() {
+    let fixture = f2();
+    let rows = unit_rows(&fixture);
+    let base = f2_config(&fixture).await;
+    let ceiling = ceiling_for(&fixture, &base, MergeReadMode::Resident).await;
+    let off = leg(
+        &fixture,
+        &widened(&base, ceiling, None),
+        fresh_scratch("widen-free-none"),
+        Knobs::default(),
+    )
+    .await;
+    SCRATCH_FREE_OVERRIDE.with(|f| f.set(Some(Err(5))));
+    let faulted = leg(
+        &fixture,
+        &widened(&base, ceiling, Some(0)),
+        fresh_scratch("widen-free-faulted"),
+        Knobs::default(),
+    )
+    .await;
+    SCRATCH_FREE_OVERRIDE.with(|f| f.set(None));
+    assert_eq!(
+        route_figures(&faulted),
+        (0, rows, Some("scratch_io"), 0),
+        "{}",
+        faulted.run.log
+    );
+    assert_eq!(faulted.run.report.scratch_write_bytes, 0);
+    let line = faulted.run.line("scatter route refused the unit");
+    assert!(line.contains(" fallback=\"single_level\""), "{line}");
+    assert!(!scatter::widen_refused_before(&bucket()));
+    same_store("widen-free", &off, &faulted).await;
+}
+
 /// The erasure rewrite does not ask for the D0 check, so with the knob on
 /// and a scratch directory it never reaches the route, and it drops the
 /// records its request matches.
@@ -2924,11 +3055,46 @@ async fn scatter_widened_needs_every_condition() {
     for (name, config, mode, eligible, refused_before, want) in table {
         plan.mode = mode;
         assert_eq!(
-            scatter_widened(config, &plan, eligible, refused_before),
+            scatter_widened(config, &plan, || eligible, || refused_before),
             want,
             "{name}"
         );
     }
+}
+
+/// With the knob `None`, or the switch off, [`scatter_widened`] asks neither
+/// the eligibility check nor the route memo.
+#[tokio::test]
+async fn scatter_widened_asks_nothing_with_the_knob_none() {
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    let ceiling = ceiling_for(&fixture, &base, MergeReadMode::Resident).await;
+    let store = MemoryStore::new();
+    let keys = seed_fixture(&store, &fixture).await;
+    let knob_none = widened(&base, ceiling, None);
+    let switch_off = CompactorConfig {
+        rlog_scatter_route: false,
+        ..widened(&base, ceiling, Some(0))
+    };
+    let (plan, _) = plan_for(&store, &keys, &knob_none).await;
+    assert_eq!(plan.mode, MergeReadMode::Resident);
+    for (name, config) in [("knob None", &knob_none), ("switch off", &switch_off)] {
+        let asked = std::cell::Cell::new(0u32);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(!scatter_widened(config, &plan, ask, ask), "{name}");
+        assert_eq!(asked.get(), 0, "{name}");
+    }
+    let asked = std::cell::Cell::new(0u32);
+    let ask = || {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let on = widened(&base, ceiling, Some(0));
+    assert!(scatter_widened(&on, &plan, || true, ask), "knob Some(0)");
+    assert_eq!(asked.get(), 1, "the memo is asked once with the knob on");
 }
 
 /// Under a unit CPU budget, a widened unit's CPU-bound steps run on at most

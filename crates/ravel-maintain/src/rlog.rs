@@ -1372,12 +1372,13 @@ fn geometry_refusal(
 /// `n` input records, the unit is `eligible`
 /// ([`scatter::widen_eligible`]) and the route has not `refused_before` a
 /// widened unit of its shard during or after a spill
-/// ([`scatter::widen_refused_before`]).
+/// ([`scatter::widen_refused_before`]). The last two are asked only when
+/// the others hold, so with the knob `None` neither runs.
 fn scatter_widened(
     config: &CompactorConfig,
     plan: &MergePlan,
-    eligible: bool,
-    refused_before: bool,
+    eligible: impl FnOnce() -> bool,
+    refused_before: impl FnOnce() -> bool,
 ) -> bool {
     config.rlog_scatter_route
         && config
@@ -1387,8 +1388,8 @@ fn scatter_widened(
             plan.mode,
             MergeReadMode::Resident | MergeReadMode::FetchPerPass
         )
-        && eligible
-        && !refused_before
+        && eligible()
+        && !refused_before()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1516,8 +1517,8 @@ async fn merge_catalogs_with_geometry(
                 && scatter_widened(
                     config,
                     &plan,
-                    scatter::widen_eligible(config, catalogs, range_cut),
-                    scatter::widen_refused_before(bucket),
+                    || scatter::widen_eligible(config, catalogs, range_cut),
+                    || scatter::widen_refused_before(bucket),
                 );
             (d0, widened)
         }
