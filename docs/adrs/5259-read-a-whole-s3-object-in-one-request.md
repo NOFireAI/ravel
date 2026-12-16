@@ -3,7 +3,8 @@
 Status: Accepted (2026-12-16). Epic #5259. The number is the epic issue
 number. This ADR changes no persistent format and no query answer. It
 changes how many HTTP requests the S3 adapter issues for a whole-object
-read, and adds a stall timeout to its HTTP client.
+read, adds a stall timeout to its HTTP clients, and lets a whole read
+resume after a mid-body failure.
 
 ## Context
 
@@ -60,16 +61,43 @@ flowchart LR
   C -->|no| SPLIT[unranged GET cut at the cap,<br/>then ranged GETs of at most the cap]
   ONE --> T[stall timeout: no byte for 10 s fails the attempt;<br/>total timeout 20 s per request]
   SPLIT --> T
+  T -->|body fails mid-read| R[resume: ranged GET from the<br/>first byte not received,<br/>pinned to the first ETag, at most 2]
 ```
 
-### 1. A stall timeout on the S3 client
+### 1. A stall timeout on the S3 clients, and a resumed body
 
-`S3HttpConfig` gains `read_timeout`, default 10 s, installed with
-`ClientOptions::with_read_timeout` on the data-plane client and with
-reqwest's `read_timeout` on the client the adapter builds for listing
-(s3.rs:882 and :907). A connection that delivers no byte for 10 s fails
-that attempt, which `object_store`'s retry loop retries as it retries a
-timeout today. The total `request_timeout` stays 20 s.
+`S3HttpConfig` gains `read_timeout`, default 10 s, installed on all three
+HTTP clients the adapter builds: with `ClientOptions::with_read_timeout`
+on the data-plane client, and with reqwest's `read_timeout` on the
+listing client (s3.rs:907) and on the bucket control-plane client
+(`bucket_config::control_plane_http_client`, s3.rs:1073-1081). A
+connection that delivers no byte for 10 s fails. The total
+`request_timeout` stays 20 s.
+
+Where it fails decides who retries it. A stall before the response
+headers fails inside `object_store`'s `HttpService::call`, and its retry
+loop retries it as it retries a timeout today. A stall after the headers
+fails while the adapter reads the body (`get_one`, s3.rs:2440 onward:
+`get_opts` resolves on the headers), outside that loop. Today such a
+failure, a connection reset or a cut body included, reaches the caller as
+a `StoreError::Transient` and no layer above retries it: the read and the
+statement fail. That holds for an 8 MiB chunk today and would hold for a
+64 MiB body, which spends more time on the wire per request.
+
+So a whole-object read resumes. When the body of any request of a
+`GetRange::Full` read fails with a retryable error after some bytes
+arrived, the adapter keeps the bytes it has and issues a ranged GET for
+the first byte not received to the end of that request's span, pinned to
+the ETag (and version, when there is one) of the read's first response,
+so every byte comes from one version of the object. At most 2 resumptions
+per read; the third failure is returned as today. Each resumption is one
+more HTTP request, counted as one by the request tally (ADR-5171). A
+resumed read is checksum-verified over the reassembled bytes against the
+checksum its first response carried, when that checksum is one the
+adapter can recompute, as for a read that did not resume.
+
+Caller-sized ranges (`GetRange::Range`, `Suffix`) do not resume in this
+ADR; their callers keep today's behaviour.
 
 ### 2. The whole-read cap is a setting, defaulting to the fetch-run bound
 
@@ -84,8 +112,25 @@ The timeout criterion is restated for that cap: 64 MiB in the 14 s left
 after the 6 s allowance is 4.8 MB/s (38 Mbps) per connection. That is the
 per-connection rate the default tolerates for whole reads, and the rate
 the 64 MiB caller-sized runs already assume. A deployment on slower links
-lowers the cap with the flag. The compile-time assertion is rewritten to
-check the default cap against the default timeout at that stated rate.
+lowers the cap with the flag.
+
+The setting is validated where the server resolves its configuration, and
+the adapter clamps it as a second line:
+
+- 0, and any value below `MIN_REQUEST_BODY_BYTES` (1 MiB, s3.rs:267), is
+  refused at startup with an error naming the flag. A cap of 0 would loop
+  forever in `get_whole_object`'s range loop (s3.rs:2578-2583), and a
+  small one restores the request multiplication this ADR removes.
+- A value above what fits the configured `request_timeout`, less the 6 s
+  allowance, at 4.8 MB/s is refused at startup too: 64 MiB at the default
+  20 s. Raising the cap past that needs a longer request timeout first.
+
+Two compile-time assertions hold after T1. The existing one stays: the
+multipart part size (`MULTIPART_PART_SIZE`, 8 MiB, unchanged by decision
+4) fits the default timeout less the allowance at the 5 Mbps floor
+(`FLOOR_TRANSFER_BYTES_PER_SEC`), which protects the write path. A second
+one checks the default whole-read cap against the default timeout less
+the allowance at the stated 4.8 MB/s.
 
 ### 3. The default moves only after a measured A/B
 
@@ -96,9 +141,10 @@ the default to 64 MiB only if the bands hold.
 
 ### 4. What does not change
 
-Caller-sized ranges, suffix reads, GCS, Azure, pinned reads (each request
-still carries the pin), the multipart part size, PUT and LIST behaviour
-apart from the stall timeout, and every per-query figure's meaning.
+Caller-sized ranges and suffix reads (no resume), GCS, Azure, pinned
+reads (each request still carries the pin), the multipart part size and
+its compile-time check, PUT and LIST behaviour apart from the stall
+timeout, and every per-query figure's meaning.
 
 ## Rejected alternatives
 
@@ -110,9 +156,12 @@ apart from the stall timeout, and every per-query figure's meaning.
   worst case, PUT and conditional writes included, to make room for GETs.
   The stall timeout catches a dead connection sooner than today without
   doing that.
-- **Try one request and fall back to the split on a timeout.** It needs a
-  retry layer above `object_store`'s own, and a timeout on a slow link
-  would then cost one wasted long request before the split.
+- **Try one request and fall back to the split on a timeout.** A timeout
+  on a slow link would cost one wasted long request before the split, and
+  the bytes already received would be thrown away. Resuming from the
+  first byte not received keeps them.
+- **Re-issue the whole request on a mid-body failure.** It re-reads bytes
+  already received; on a 64 MiB body that can be most of the object.
 - **Keep the split.** The requests it adds are 72% of a full scan's GETs
   on the measured tenant, and they buy a guarantee the query path's own
   64 MiB runs do not have.
@@ -124,7 +173,12 @@ apart from the stall timeout, and every per-query figure's meaning.
 - Every whole read at or under the cap is checksum-verified when the
   object has a stored checksum.
 - A stalled connection fails after 10 s of silence instead of at the 20 s
-  total timeout.
+  total timeout, and a whole read whose body fails mid-way resumes instead
+  of failing its statement. Before this ADR no layer retried a mid-body
+  failure.
+- ADR-1696 names `S3HttpConfig::max_request_body_bytes` in its rule for
+  which reads are checksum-verified. T1 amends that text to the new
+  setting.
 - One object is read on one connection instead of up to four. Where a
   statement's wall time is held by per-object transfer and not by the
   box's total bandwidth, it can rise. T2 measures this.
@@ -153,10 +207,12 @@ bytes with no band.
 
 | ID | title | crates | acceptance test | risk |
 |---|---|---|---|---|
-| T1 | the stall timeout and the whole-read cap setting, default unchanged | ravel-object-store, ravel-server, docs/object-store-contract.md | against the adapter's fake endpoint: a `Full` read at or under the cap is one request and its checksum is verified; above it, `ceil(size / cap)` requests; a body that stops for longer than the read timeout fails the attempt and the retry succeeds; with the flag unset every figure equals today's; the server flag reaches `S3HttpConfig` | medium |
+| T1 | the stall timeout, the resumed whole read and the whole-read cap setting, default unchanged | ravel-object-store, ravel-server, docs/object-store-contract.md, ADR-1696 amendment | against the adapter's fake endpoint: a `Full` read at or under the cap is one request and its checksum is verified; above it, `ceil(size / cap)` requests; a body that stops for longer than the read timeout after N bytes is resumed by one ranged GET from byte N pinned to the first ETag, the bytes equal the object and the checksum is verified; a third mid-body failure is returned as a transient error; a stall before the headers is retried by `object_store`; each of the three clients fails a stalled response; with the flag unset every figure equals today's; the server flag reaches `S3HttpConfig`, and 0, a value below 1 MiB and a value above the timeout's bound are refused at startup | medium |
 | T2 | the A/B re-measure on the 1B tenant | operator | the table above, pre-registered on this issue before the box starts | low |
 | T3 | set the default cap to 64 MiB | ravel-object-store, ravel-server, docs | the default-config test of T1 re-pinned to 64 MiB; the compile-time assertion holds | low |
 
 T1's acceptance test must fail against a cap that is ignored (every full
-read still split at 8 MiB) and against a read timeout that is set on one
-of the two clients only.
+read still split at 8 MiB), against a read timeout set on fewer than the
+three clients, against a resume that is not pinned (a body that changes
+version between requests must fail, not mix versions), and against a
+resume that re-reads from byte 0.
