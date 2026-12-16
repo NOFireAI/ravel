@@ -4606,15 +4606,27 @@ trailer:   prefix_offset u64 | trailer_crc32c u32 | "RDXT"
 A reader reads the object's last 64 KiB (`TAIL_READ_BYTES`), or the whole
 object when it is smaller, and passes it to `parse_tail` with the object's
 size and the binding it expects from the reference and the snapshot. The
-tail parse checks, in order: the trailer, the prefix's magic, reserved bytes
-and lengths, `header_crc32c`, the container version and kind, the directory,
-META's crc and grammar version, the header's binding kind, column, token
-class and tokenizer identifier, the header's binding against the expected
-one, OBJECTS (crc, then `objects_digest`) and SPARSE. When OBJECTS starts
-before the bytes given, it returns `NeedMore` with the exact range from
-OBJECTS' start to the start of those bytes; the reader fetches it and calls
-again with both joined. At 4,096 terms of 64 bytes and a 64-byte builder id,
-the bytes from OBJECTS' start to the object's end measured 63,920 at 1,700
+tail parse checks, in order: the trailer, the prefix's magic and
+`header_len`, `header_crc32c`, the container version and kind; then
+container version 1's reserved bytes, `dir_len` and `dir_crc32c`, and the
+one META entry, found by its kind, with its crc and grammar version; then
+the header's binding kind, column, token class and tokenizer identifier
+(`tokenizer_tables` of any length but 16 is an unknown identifier), the
+header's binding against the expected one, kind 1's directory shape, the
+rest of META, OBJECTS (crc, then `objects_digest`) and SPARSE. When OBJECTS
+starts before the bytes given, it returns `NeedMore` with the exact range
+from OBJECTS' start to the start of those bytes, only after every check
+before it has passed, so an index bound elsewhere or under another tokenizer
+costs no second read (`a_wrongly_bound_or_incompatible_index_costs_no_second_read`);
+the reader fetches it and calls again with both joined. A `NeedMore` range
+is at most `MAX_NEED_MORE_BYTES`, 362,451 bytes: the largest OBJECTS (4 +
+36 × `MAX_OBJECTS`), SPARSE (4 + 32 × 73) and META (43 + 64) the encoder
+writes together, which an object of `MAX_OBJECTS` objects, 4,096 terms of 64 bytes
+and a 64-byte builder id reaches exactly. A larger range is `Corrupt`
+(`need_more_is_capped_at_the_largest_tail_sections`). The encoder refuses an
+output with no blocks, which a reader would call `Corrupt`
+(`encode_refuses_an_output_with_no_blocks`). At 4,096 terms of 64 bytes and
+a 64-byte builder id, the bytes from OBJECTS' start to the object's end measured 63,920 at 1,700
 objects, so the 64 KiB tail holds them up to 1,744 objects (derived: 2,720
 bytes besides the 36 per object), and 1,800 objects take the second read
 (`tail_read_holds_sections_up_to_1700_objects`). The reader then fetches the
@@ -4628,10 +4640,43 @@ mismatch, grammar break, binding difference or `objects_digest` mismatch is
 `DidxError::Corrupt`, naming the section. In an object whose crcs pass, a
 container version, kind, META grammar version, binding kind, column, token
 class or tokenizer identifier this build does not know is
-`DidxError::Incompatible`, not `Corrupt`; a reader treats the index as
+`DidxError::Incompatible`, not `Corrupt`, for any object that keeps the
+framing of "What later versions keep" below; a reader treats the index as
 `incompatible` and scans (ADR-5255 decision 4 (b)). Decision 4 (a), the set
 comparison against the snapshot's served objects, is the reader's and is
 not part of the codec.
+
+### What later versions keep
+
+A version 1 reader tells an unknown container version or kind from a
+corrupt object using only the framing below, so every later container
+version keeps it:
+
+- the 16-byte trailer at the object's end: `prefix_offset` u64,
+  `trailer_crc32c` u32 over `prefix_offset`, then `RDXT`;
+- at `prefix_offset`, a 24-byte prefix whose bytes 0..4 are `RDX1`, byte 4
+  the container version, byte 5 the kind, bytes 8..12 `header_len` u32 and
+  bytes 16..20 `header_crc32c` u32, covering prefix bytes 0..16 and the
+  header;
+- the header right after the prefix, ending at or before the trailer;
+- the prefix, header and anything after them before the trailer span at
+  most `MAX_NEED_MORE_BYTES`, so a prefix outside the bytes given costs one
+  bounded read.
+
+Prefix bytes 6..8, 12..16 and 20..24, the directory and the sections belong
+to the container version: a version 1 reader checks the reserved bytes,
+`dir_len` and `dir_crc32c` only after it knows the version is 1. Within
+container version 1, kind 1 finds its grammar version from rules every later
+grammar version of kind 1 keeps: the directory, in 21-byte entries, holds
+exactly one entry of kind 5 (META), whose range lies before the prefix and
+starts at most `MAX_NEED_MORE_BYTES` before it, and whose first two bytes are
+the grammar version u16 under the entry's crc. The number, order and kinds
+of the other entries belong to the grammar version, as does everything in
+META after the version. `unknown_container_kind_or_grammar_is_incompatible`
+reads as `Incompatible` a container version 2 that writes its own prefix
+bytes 6..8, 12..16 and 20..24 and bytes between the directory and the
+trailer, a kind 2 with a smaller directory and header, and grammar version 2
+objects with a sixth section, a reordered directory or META first.
 
 ## Online resharding (ADR-0052)
 

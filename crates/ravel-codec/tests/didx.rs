@@ -20,9 +20,8 @@ use ravel_codec::count_index::{
 use ravel_codec::didx::{
     COUNT_INDEX_GRAMMAR_VERSION, CountIndexBinding, CountIndexMeta, CoveredObject, DictEntry,
     DidxError, FORM_BITSET, FORM_DENSE, MAX_BUILDER_ID_BYTES, MAX_NEED_MORE_BYTES, MAX_OBJECTS,
-    ParsedTail, Section,
-    TAIL_READ_BYTES, TailRead, Unsupported, cidx_key, decode_dict_block, decode_payload,
-    encode_count_index, parse_tail, payload_form_for,
+    ParsedTail, Section, TAIL_READ_BYTES, TailRead, Unsupported, cidx_key, decode_dict_block,
+    decode_payload, encode_count_index, parse_tail, payload_form_for,
 };
 use ravel_codec::tokenizer::{TOKENIZER_ID, TokenizerId};
 use ravel_proto::catalog::v1::DerivedIndexHeader;
@@ -747,8 +746,8 @@ fn unknown_container_kind_or_grammar_is_incompatible() {
             ContainerVersion,
         ),
         (
-            "container version 2 using the reserved bytes, both length-free \
-             prefix words and bytes between the directory and the trailer",
+            "container version 2 writing its own prefix bytes 6..8, 12..16 and \
+             20..24 and bytes between the directory and the trailer",
             assemble(&Frame {
                 version: 2,
                 header: v2_header,
