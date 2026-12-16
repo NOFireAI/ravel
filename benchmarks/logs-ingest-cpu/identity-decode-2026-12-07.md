@@ -1,5 +1,7 @@
 # Identity-body decode from the contiguous slice, 2026-12-07
 
+Note, 2026-12-16: every band this report names is the band of 2026-12-07. The bands were moved on 2026-12-16; see [band-2026-12-16.md](band-2026-12-16.md).
+
 Issue #4958, part of #3853. This measures the logs ingest path's process CPU
 per line with `logs_ingest_cpu` (see README.md in this directory) on the
 cluster request shape, with and without the change that decodes an
