@@ -100,9 +100,8 @@
 //!   drop it whenever a `Range` header is present), so [`GetRange::Full`]
 //!   starts with one unranged request whose body is read up to
 //!   [`S3HttpConfig::max_whole_read_bytes`] ([`S3Store::get_whole_object`]).
-//!   An object that fits is served by that one response, which carries its
-//!   checksum, and is verified, over the reassembled bytes when the body
-//!   failed part-way and was resumed by range; a larger one is cut there,
+//!   An object that fits arrives in that one response with its checksum and
+//!   is verified; a larger one is cut there,
 //!   finished with ranged requests, and counted on
 //!   [`S3Store::get_unverified`] rather than verified. Every commit-family
 //!   record is orders of magnitude below the default of that setting, so at
@@ -121,7 +120,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -277,21 +276,10 @@ pub const DEFAULT_MAX_WHOLE_READ_BYTES: usize = 8 * 1024 * 1024;
 /// checks below can state their criteria against it.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The [`S3HttpConfig::read_timeout`] default.
-const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How many times one [`GetRange::Full`] read re-requests the rest of a body
-/// that failed part-way ([`S3Store::get_resumed`]). The budget is per read,
-/// shared by every request of a split one.
-const MAX_WHOLE_READ_RESUMPTIONS: u32 = 2;
-
 // One multipart part (`MULTIPART_PART_SIZE`) transfers inside the default
 // `request_timeout` at FLOOR_TRANSFER_BYTES_PER_SEC, with
 // REQUEST_OVERHEAD_ALLOWANCE left over. Lowering the default timeout or raising
-// the part size without re-deriving the pair fails the build here. This checks
-// `request_timeout` only: `read_timeout` also bounds a PUT, from the moment it
-// is sent until its response headers arrive, and is not part of this
-// inequality (see `S3HttpConfig::read_timeout`).
+// the part size without re-deriving the pair fails the build here.
 const _: () = assert!(
     (MULTIPART_PART_SIZE as u64).div_ceil(FLOOR_TRANSFER_BYTES_PER_SEC)
         + REQUEST_OVERHEAD_ALLOWANCE.as_secs()
@@ -712,16 +700,16 @@ fn is_loopback_authority(rest: &str) -> bool {
 /// What it retries depends on the failure. A retryable status (5xx, including
 /// `503 SlowDown`, and 429) is retried for every method. The loop checks its
 /// budget *before* each retry, so no new attempt starts once 180 s have
-/// elapsed since the first, but the final in-flight attempt can still run to
-/// its `request_timeout`: one logical operation takes up to about
-/// `retry_timeout + request_timeout` = 180 s + 20 s ≈ 200 s. A request or
-/// read timeout, by contrast, is retried only for a request `object_store`
-/// treats as idempotent, and a create-if-absent PUT is not one, so a hung
-/// conditional PUT returns after one attempt, which `read_timeout` ends after
-/// 10 s when no response headers arrive. The two stall modes therefore differ
-/// for an ingest flush, whose own loop makes up to five attempts by default:
-/// a hang costs each attempt one `read_timeout`, while a throttled prefix's
-/// five attempts approach 1000 s, bounded first by the flush deadline. In practice
+/// elapsed since the first, but the final in-flight attempt still runs its
+/// full `request_timeout`: one logical operation takes up to about
+/// `retry_timeout + request_timeout` = 180 s + 20 s ≈ 200 s. A request
+/// timeout, by contrast, is retried only for a request `object_store` treats
+/// as idempotent, and a create-if-absent PUT is not one, so a hung
+/// conditional PUT returns after one 20 s `request_timeout`. The two stall
+/// modes therefore differ by an order of magnitude for an ingest flush, whose
+/// own loop makes up to five attempts: a hang holds its flush permit about
+/// 101 s (five 20 s attempts plus backoff), while a throttled prefix's five
+/// attempts approach 1000 s, bounded first by the flush deadline. In practice
 /// every caller passes a deadline and the trait honors cancellation by drop
 /// (docs/object-store-contract.md, "Rules for callers"), so the query deadline
 /// — typically well under 180 s — bounds one operation first. Lowering `request_timeout` shortens each attempt but does
@@ -742,7 +730,9 @@ pub struct S3HttpConfig {
     /// at run time except the upper limit of the whole-read cap
     /// ([`S3HttpConfig::max_whole_read_bytes_limit`]): a single PUT, a
     /// caller-sized range and a whole-object read at or under the cap each go
-    /// out as one request and fail with a timeout if they outlast it.
+    /// out as one request, and this timeout ends one that outlasts it. A GET
+    /// whose response body it ends part-way is continued by `object_store`
+    /// with a ranged re-request ([`S3Store::get_one`]).
     ///
     /// There is no tail-latency measurement in this repo to justify a lower
     /// value, and a timeout below the real tail turns a slow-but-succeeding
@@ -792,26 +782,6 @@ pub struct S3HttpConfig {
     /// and counted on [`S3Store::get_unverified`] instead of verified. It is
     /// the switch for an endpoint that rejects the header outright.
     pub request_stored_checksum: bool,
-    /// Stall timeout, set on the three HTTP clients [`S3Store`] builds: the
-    /// data-plane client ([`client_options`]), the listing client
-    /// ([`list_http_client`]) and the bucket control-plane client. Default
-    /// 10 s. It is reqwest's `read_timeout`, which is two different bounds:
-    ///
-    /// - Until the response headers arrive it is one timer started when the
-    ///   request is sent. It is not restarted by progress, so it also covers
-    ///   connecting and uploading a request body: a PUT whose response
-    ///   headers have not arrived this long after it was sent fails, whether
-    ///   or not its body is still uploading.
-    /// - After the headers it restarts on every read of the response body, so
-    ///   it fails a body only when no bytes arrive for this long.
-    ///
-    /// Either failure is a timeout ([`StoreError::Timeout`]). Before the
-    /// headers it fails inside `object_store`'s request, whose retry loop
-    /// retries it for a request it treats as idempotent. After the headers it
-    /// fails while the body is read: a [`GetRange::Full`] read resumes
-    /// ([`S3Store::get_resumed`]), and a caller-sized range or suffix read is
-    /// re-requested by `object_store`.
-    pub read_timeout: Duration,
     /// The whole-object read cap: a [`GetRange::Full`] read of an object at or
     /// under it is one request, and a larger object is split at it into
     /// `ceil(size / cap)` requests ([`S3Store::get_whole_object`]). Default
@@ -860,7 +830,6 @@ impl Default for S3HttpConfig {
             http2_keep_alive_timeout: Duration::from_secs(10),
             upload_integrity: UploadIntegrity::Off,
             request_stored_checksum: true,
-            read_timeout: DEFAULT_READ_TIMEOUT,
             max_whole_read_bytes: DEFAULT_MAX_WHOLE_READ_BYTES,
         }
     }
@@ -879,8 +848,8 @@ impl Default for S3HttpConfig {
 /// `with_http2_keep_alive_while_idle` extends that detection to connections
 /// sitting idle in the pool, not only those with an active stream. Under the
 /// HTTP/1.1 default that actually runs, connection liveness is covered by
-/// `connect_timeout` (dead connect), the request and read timeouts (hung
-/// request), and `pool_idle_timeout` (stale pooled socket) instead.
+/// `connect_timeout` (dead connect), the request timeout (hung request), and
+/// `pool_idle_timeout` (stale pooled socket) instead.
 ///
 /// `pool_max_idle_per_host` is deliberately left unset (no cap): hundreds of
 /// concurrent per-query fetches want a large warm pool, and an idle cap would
@@ -913,7 +882,6 @@ fn client_options(http: &S3HttpConfig) -> ClientOptions {
     }
     ClientOptions::new()
         .with_timeout(http.request_timeout)
-        .with_read_timeout(http.read_timeout)
         .with_connect_timeout(http.connect_timeout)
         .with_pool_idle_timeout(http.pool_idle_timeout)
         .with_http2_keep_alive_interval(http.http2_keep_alive_interval)
@@ -932,20 +900,11 @@ const LIST_USER_AGENT: &str = concat!("ravel-object-store/", env!("CARGO_PKG_VER
 /// sets no redirect policy, so its client follows up to ten; a followed
 /// wrong-region 301 would fail with the target's signature error instead of
 /// the region hint, and would carry the signed request to another host.
-///
-/// `read_timeout` is the stall timeout ([`S3HttpConfig::read_timeout`]).
-/// [`S3Store`] passes its configured one; the GCS and Azure adapters, which
-/// build their listing clients here too, pass `None` and set none.
 pub(crate) fn list_http_client(
     http: &S3HttpConfig,
-    read_timeout: Option<Duration>,
     allow_http: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    let builder = match read_timeout {
-        Some(read_timeout) => reqwest::Client::builder().read_timeout(read_timeout),
-        None => reqwest::Client::builder(),
-    };
-    builder
+    reqwest::Client::builder()
         .user_agent(LIST_USER_AGENT)
         .timeout(http.request_timeout)
         .connect_timeout(http.connect_timeout)
@@ -1119,7 +1078,6 @@ impl S3Store {
         let control_plane_client = bucket_config::control_plane_http_client(
             http.connect_timeout,
             http.request_timeout,
-            http.read_timeout,
             http.pool_idle_timeout,
             config.allow_http,
         )
@@ -1127,7 +1085,7 @@ impl S3Store {
             StoreError::Permanent(format!("failed to build bucket control-plane client: {e}"))
         })?;
         let list_http = S3HttpConnector::new(Arc::clone(&metrics), Arc::clone(&store_time)).wrap(
-            list_http_client(&http, Some(http.read_timeout), config.allow_http).map_err(|e| {
+            list_http_client(&http, config.allow_http).map_err(|e| {
                 StoreError::Permanent(format!("failed to build S3 list client: {e}"))
             })?,
         );
@@ -2443,7 +2401,7 @@ impl S3Store {
     ) -> Result<PinnedRead, StoreError> {
         let os_range = match range {
             // The one read whose size the caller does not choose: split at the
-            // whole-read cap, and resumed after a mid-body failure.
+            // whole-read cap.
             GetRange::Full => return self.get_whole_object(key, pin).await,
             GetRange::Range(start, end) => {
                 if start >= end {
@@ -2477,10 +2435,12 @@ impl S3Store {
     /// reads the whole body, which is only safe for a request whose size this
     /// adapter or its caller already bounded with a range.
     ///
-    /// A body that fails part-way is re-requested by `object_store` here, from
-    /// the first byte it did not receive and under the options of this
-    /// request. That is the path of a caller-sized range or suffix read; a
-    /// whole-object read goes through [`S3Store::get_one_held`] instead.
+    /// A body that fails after the response headers is continued by
+    /// `object_store` itself (`retry_stream` in its `client/get.rs`), for a
+    /// whole-object read and a caller-sized one alike: it re-requests the
+    /// bytes not received, by range and under this request's options, and
+    /// returns the body's error when that response's ETag differs from the
+    /// first one's. Nothing here retries or resumes a body.
     async fn get_one(
         &self,
         key: &str,
@@ -2488,41 +2448,11 @@ impl S3Store {
         pin: Option<&Pin>,
         body_limit: Option<usize>,
     ) -> Result<GetChunk, StoreError> {
-        let (chunk, _) = self.get_one_with(key, range, pin, body_limit, None).await?;
-        Ok(chunk)
-    }
-
-    /// [`S3Store::get_one`] for one request of a whole-object read: a body
-    /// that fails after the response headers is not re-requested by
-    /// `object_store`. The chunk holds the bytes that arrived before the
-    /// failure, and the failure comes back beside it, classified as
-    /// [`map_error_common`] classifies the same transport error. `None` means
-    /// the body ended on its own.
-    async fn get_one_held(
-        &self,
-        key: &str,
-        range: Option<OsGetRange>,
-        pin: Option<&Pin>,
-        body_limit: Option<usize>,
-    ) -> Result<(GetChunk, Option<StoreError>), StoreError> {
-        let held = connector::BodyFailure::default();
-        self.get_one_with(key, range, pin, body_limit, Some(&held))
-            .await
-    }
-
-    async fn get_one_with(
-        &self,
-        key: &str,
-        range: Option<OsGetRange>,
-        pin: Option<&Pin>,
-        body_limit: Option<usize>,
-        held: Option<&connector::BodyFailure>,
-    ) -> Result<(GetChunk, Option<StoreError>), StoreError> {
         // The observation slot is scoped to this one request, so the
         // concurrently-polled ranged GETs of a split whole-object read do not
         // overwrite each other's response headers.
         let path = path_of(key)?;
-        let request = self.store.get_opts(
+        let (result, observation) = connector::observe_get(self.store.get_opts(
             &path,
             OsGetOptions {
                 range,
@@ -2530,11 +2460,8 @@ impl S3Store {
                 version: pin.and_then(|pin| pin.version.clone()),
                 ..Default::default()
             },
-        );
-        let (result, observation) = match held {
-            Some(held) => connector::observe_get(connector::hold_body_failure(held, request)).await,
-            None => connector::observe_get(request).await,
-        };
+        ))
+        .await;
         let result = result.map_err(map_get_error)?;
         // `get_opts` resolves on the response headers; the body is read below.
         crate::get_latency::mark_first_byte();
@@ -2552,129 +2479,26 @@ impl S3Store {
             None => result.bytes().await.map_err(map_error_common)?,
             Some(limit) => read_body_capped(result, total_size, limit).await?,
         };
-        let failure = held
-            .and_then(connector::BodyFailure::take)
-            .map(|error| classify_generic("S3", &error));
-        Ok((
-            GetChunk {
-                data,
-                etag,
-                version,
-                total_size,
-                observation,
-            },
-            failure,
-        ))
-    }
-
-    /// One request of a whole-object read, with its body resumed after a
-    /// failure part-way (ADR-5259 decision 1).
-    ///
-    /// `span` is the byte range the request asks for, `None` for the unranged
-    /// first request, whose span is the object up to `body_limit`. When the
-    /// body fails after the response headers with [`StoreError::Timeout`] or
-    /// [`StoreError::Transient`], the bytes already received are kept and one
-    /// ranged GET asks for the rest of the span, from the first byte not
-    /// received. A body that had delivered nothing is resumed from the start
-    /// of the span.
-    ///
-    /// The resumed request carries `pin` when there is one: the caller's pin,
-    /// or the pin [`S3Store::get_whole_object`] built for its continuation
-    /// requests. With none (the unranged first request of an unpinned read) it
-    /// carries the ETag of the response it resumes as `If-Match` and no
-    /// version id, for the reasons given where the continuation pin is built.
-    /// A request refused with a 412 is returned as
-    /// [`StoreError::PreconditionFailed`] and not resumed.
-    ///
-    /// `resumptions` counts the read's resumed requests. Once it stands at
-    /// [`MAX_WHOLE_READ_RESUMPTIONS`] the next failure is returned as it is.
-    ///
-    /// The chunk returned keeps the first response's observation, so a read
-    /// whose first response declared the whole object is verified over the
-    /// reassembled bytes against the checksum that response carried.
-    async fn get_resumed(
-        &self,
-        key: &str,
-        span: Option<std::ops::Range<u64>>,
-        pin: Option<&Pin>,
-        body_limit: Option<usize>,
-        resumptions: &AtomicU32,
-    ) -> Result<GetChunk, StoreError> {
-        let range = span.clone().map(OsGetRange::Bounded);
-        let (mut chunk, mut failure) = self.get_one_held(key, range, pin, body_limit).await?;
-        let (start, end) = match span {
-            Some(span) => (span.start, span.end),
-            None => {
-                let limit = body_limit.map_or(u64::MAX, |limit| limit as u64);
-                (0, chunk.total_size.min(limit))
-            }
-        };
-        let mut assembled: Option<BytesMut> = None;
-        while let Some(error) = failure.take() {
-            let received = assembled.as_ref().map_or(chunk.data.len(), BytesMut::len);
-            let next = start.saturating_add(received as u64);
-            if next >= end {
-                // Every byte of the span arrived before the body failed.
-                break;
-            }
-            if !matches!(error, StoreError::Timeout | StoreError::Transient(_)) {
-                return Err(error);
-            }
-            let claimed = resumptions.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < MAX_WHOLE_READ_RESUMPTIONS).then_some(used + 1)
-            });
-            if claimed.is_err() {
-                return Err(error);
-            }
-            let etag_only;
-            let resume_pin = match pin {
-                Some(pin) => pin,
-                None => {
-                    etag_only = Pin::etag(chunk.etag.clone());
-                    &etag_only
-                }
-            };
-            let (rest, rest_failure) = self
-                .get_one_held(
-                    key,
-                    Some(OsGetRange::Bounded(next..end)),
-                    Some(resume_pin),
-                    None,
-                )
-                .await?;
-            if rest.data.len() as u64 > end - next {
-                return Err(StoreError::Transient(format!(
-                    "get of {key}: a resumed request for bytes {next}..{end} returned {} bytes",
-                    rest.data.len()
-                )));
-            }
-            let buffer = assembled.get_or_insert_with(|| {
-                let capacity = usize::try_from(end - start).unwrap_or(chunk.data.len());
-                let mut buffer = BytesMut::with_capacity(capacity);
-                buffer.extend_from_slice(&chunk.data);
-                buffer
-            });
-            buffer.extend_from_slice(&rest.data);
-            failure = rest_failure;
-        }
-        if let Some(assembled) = assembled {
-            chunk.data = assembled.freeze();
-        }
-        Ok(chunk)
+        Ok(GetChunk {
+            data,
+            etag,
+            version,
+            total_size,
+            observation,
+        })
     }
 
     /// Read-side verification for one full-object read (ADR-1696 decisions 2
     /// and 3): recompute the stored checksum over the bytes received, or count
     /// the read unverified when there is nothing to recompute.
     ///
-    /// `chunk` must hold the *entire* object under the observation of a
-    /// response that declared the entire object (the `whole_object` guard
-    /// below). That is one unranged response read to its end, or one whose
-    /// body failed part-way and was finished by [`S3Store::get_resumed`]: the
-    /// checksum that first response carried covers the whole object, and it is
-    /// recomputed over the reassembled bytes. A read split at the whole-read
-    /// cap has no response that declared the whole object and passes `None`,
-    /// which counts unverified.
+    /// `chunk` must be a response that carried the *entire* object; a caller
+    /// that assembled the object from several ranged responses has no
+    /// whole-object body to check and passes `None`, which counts unverified.
+    /// A response whose body `object_store` continued after a failure
+    /// ([`S3Store::get_one`]) is still that one response: its observation is
+    /// the first response's, and the checksum is recomputed over the body as
+    /// `object_store` reassembled it.
     fn verify_full_read(&self, key: &str, chunk: Option<&GetChunk>) -> Result<(), StoreError> {
         if let Some(chunk) = chunk
             && let Some(observation) = chunk.observation.as_ref()
@@ -2712,15 +2536,11 @@ impl S3Store {
     /// object's size apart from one extra set of response headers per
     /// additional request and whatever the endpoint had already sent of the
     /// abandoned first body before the connection was dropped; neither figure
-    /// counts `object_store`'s internal retries, which sit inside each request,
-    /// or a resumed request (next paragraph).
+    /// counts `object_store`'s internal retries, which sit inside each request
+    /// and include the ranged re-request that continues a body that failed
+    /// part-way ([`S3Store::get_one`]).
     /// Dropping an unread body closes that connection rather than returning it
     /// to the pool, which only an object above the cap pays.
-    ///
-    /// **A body that fails part-way is resumed.** Every request here goes
-    /// through [`S3Store::get_resumed`]: at most
-    /// [`MAX_WHOLE_READ_RESUMPTIONS`] ranged re-requests per read, each one
-    /// more request on the wire.
     ///
     /// **One version, or an error.** Every request after the first carries the
     /// first's ETag as an `If-Match`, so an object overwritten mid-read fails
@@ -2737,23 +2557,9 @@ impl S3Store {
         pin: Option<&Pin>,
     ) -> Result<PinnedRead, StoreError> {
         let cap = self.max_whole_read as u64;
-        // The `If-Match` of a request after the first failed: the object was
-        // overwritten during this read. Retryable, because a fresh read sees
-        // one consistent version. A caller-supplied pin is different: it names
-        // one identity, so the refusal is the answer and stays as it is.
-        let overwritten = |e: StoreError| match e {
-            StoreError::PreconditionFailed if pin.is_none() => StoreError::Transient(format!(
-                "get of {key}: object was overwritten during a whole-object read"
-            )),
-            other => other,
-        };
-        let resumptions = AtomicU32::new(0);
-        // An unpinned first request carries no `If-Match`, so the only 412 it
-        // can return here is from a resumed request.
         let first = self
-            .get_resumed(key, None, pin, Some(self.max_whole_read), &resumptions)
-            .await
-            .map_err(overwritten)?;
+            .get_one(key, None, pin, Some(self.max_whole_read))
+            .await?;
 
         let total_size = first.total_size;
         if first.data.len() as u64 > total_size {
@@ -2763,9 +2569,8 @@ impl S3Store {
             )));
         }
         if first.data.len() as u64 == total_size {
-            // The first response declared the whole object, so the stored
-            // whole-object checksum applies to exactly these bytes, resumed
-            // or not.
+            // One request carried the whole object, so the stored whole-object
+            // checksum applies to exactly these bytes.
             self.verify_full_read(key, Some(&first))?;
             return Ok(first.into_pinned_read());
         }
@@ -2806,18 +2611,35 @@ impl S3Store {
             });
         {
             let mut inflight = futures::stream::iter(ranges.into_iter().map(|range| {
-                self.get_resumed(key, Some(range), Some(&continuation), None, &resumptions)
+                self.get_one(
+                    key,
+                    Some(OsGetRange::Bounded(range)),
+                    Some(&continuation),
+                    None,
+                )
             }))
             .buffered(concurrency);
             while let Some(piece) = inflight.next().await {
-                let piece = piece.map_err(overwritten)?;
+                let piece = piece.map_err(|e| match e {
+                    // The `If-Match` failed: the object was overwritten between
+                    // this read's first request and this one. Retryable,
+                    // because a fresh read sees one consistent version. A
+                    // caller-supplied pin is different: it names one identity,
+                    // so the refusal is the answer and stays as it is.
+                    StoreError::PreconditionFailed if pin.is_none() => {
+                        StoreError::Transient(format!(
+                            "get of {key}: object was overwritten during a bounded whole-object read"
+                        ))
+                    }
+                    other => other,
+                })?;
                 data.extend_from_slice(&piece.data);
             }
         }
 
         if data.len() as u64 != total_size {
             return Err(StoreError::Transient(format!(
-                "get of {key}: assembled {} bytes from split requests, expected {total_size}",
+                "get of {key}: assembled {} bytes from bounded requests, expected {total_size}",
                 data.len()
             )));
         }
@@ -3958,7 +3780,6 @@ mod tests {
 
         for key in [
             ClientConfigKey::Timeout,
-            ClientConfigKey::ReadTimeout,
             ClientConfigKey::ConnectTimeout,
             ClientConfigKey::PoolIdleTimeout,
             ClientConfigKey::Http2KeepAliveInterval,
@@ -3980,18 +3801,6 @@ mod tests {
         assert_ne!(
             configured, inherited,
             "the request timeout must be deliberately set, not inherited (30s)"
-        );
-        // `object_store` sets no read timeout of its own, so a configured one
-        // on the builder is the one `client_options` installed.
-        assert_eq!(
-            ClientOptions::default().get_config_value(&ClientConfigKey::ReadTimeout),
-            None
-        );
-        assert!(
-            builder
-                .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ReadTimeout))
-                .is_some(),
-            "the builder must carry a read timeout"
         );
     }
 
@@ -4156,151 +3965,6 @@ mod tests {
         let get = tokio::spawn(async move { get_store.get("stall-key", GetRange::Full).await });
         await_second_attempt(&counts.get, "GET").await;
         get.abort();
-    }
-
-    /// A store whose stall timeout is 250 ms under the default 20 s request
-    /// timeout, so a call that returns inside five seconds was ended by the
-    /// stall timeout.
-    fn read_timeout_store(endpoint: String) -> S3Store {
-        let http = S3HttpConfig {
-            read_timeout: Duration::from_millis(250),
-            ..S3HttpConfig::default()
-        };
-        assert_eq!(http.request_timeout, Duration::from_secs(20));
-        S3Store::with_http_config(
-            S3Config {
-                endpoint: Some(endpoint),
-                ..test_config()
-            },
-            http,
-        )
-        .expect("store builds")
-    }
-
-    /// The data-plane client carries the stall timeout: a conditional PUT,
-    /// which `object_store` does not retry, whose response never comes fails
-    /// with `Timeout` after one request, long before the request timeout.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_read_timeout_fails_a_stalled_data_plane_response() {
-        let (endpoint, counts) = spawn_stalling_endpoint().await;
-        let store = read_timeout_store(endpoint);
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(5),
-            store.put(
-                "stall-key",
-                Bytes::from_static(b"payload"),
-                PutOptions {
-                    mode: PutMode::CreateIfAbsent,
-                    checksum: None,
-                },
-            ),
-        )
-        .await
-        .expect("the stall timeout ends the PUT, not the 20 s request timeout");
-        assert!(
-            matches!(outcome, Err(StoreError::Timeout)),
-            "got {outcome:?}"
-        );
-        assert_eq!(counts.put.load(Ordering::SeqCst), 1);
-    }
-
-    /// Until the response headers arrive the stall timeout is one timer from
-    /// the moment the request is sent, and upload progress does not restart
-    /// it: a conditional PUT whose body the endpoint is still taking in
-    /// fails with `Timeout` all the same.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_read_timeout_fails_a_put_whose_body_is_still_uploading() {
-        use tokio::io::AsyncReadExt;
-
-        const READ_TIMEOUT: Duration = Duration::from_secs(1);
-        const DRAIN_PAUSE: Duration = Duration::from_millis(20);
-        const DRAIN_BYTES: usize = 64 * 1024;
-
-        let body = Bytes::from(vec![0x5a_u8; 15 * 1024 * 1024]);
-        assert!(body.len() < MULTIPART_THRESHOLD, "one PUT, not a multipart");
-
-        // An endpoint that takes the request in at about 3 MiB/s, without a
-        // pause longer than `DRAIN_PAUSE`, and never answers. Its receive
-        // buffer is small so the body cannot wait in it.
-        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
-        socket
-            .set_recv_buffer_size(DRAIN_BYTES as u32)
-            .expect("receive buffer");
-        socket
-            .bind("127.0.0.1:0".parse().expect("loopback address"))
-            .expect("bind loopback");
-        let listener = socket.listen(8).expect("listen");
-        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
-        let received = Arc::new(AtomicUsize::new(0));
-        let endpoint_received = Arc::clone(&received);
-        tokio::spawn(async move {
-            let Ok((mut connection, _)) = listener.accept().await else {
-                return;
-            };
-            let mut buffer = vec![0_u8; DRAIN_BYTES];
-            while let Ok(read) = connection.read(&mut buffer).await {
-                if read == 0 {
-                    return;
-                }
-                endpoint_received.fetch_add(read, Ordering::SeqCst);
-                tokio::time::sleep(DRAIN_PAUSE).await;
-            }
-        });
-
-        let store = S3Store::with_http_config(
-            S3Config {
-                endpoint: Some(endpoint),
-                ..test_config()
-            },
-            S3HttpConfig {
-                read_timeout: READ_TIMEOUT,
-                ..S3HttpConfig::default()
-            },
-        )
-        .expect("store builds");
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(5),
-            store.put(
-                "uploading-key",
-                body.clone(),
-                PutOptions {
-                    mode: PutMode::CreateIfAbsent,
-                    checksum: None,
-                },
-            ),
-        )
-        .await
-        .expect("the stall timeout ends the PUT, not the 20 s request timeout");
-        let received = received.load(Ordering::SeqCst);
-        assert!(
-            matches!(outcome, Err(StoreError::Timeout)),
-            "got {outcome:?}"
-        );
-        assert!(
-            received > 0 && received < body.len(),
-            "the upload was under way and unfinished: {received} of {} bytes",
-            body.len()
-        );
-    }
-
-    /// The bucket control-plane client carries the stall timeout: a bucket
-    /// configuration read whose responses never come ends with the condition
-    /// unknown, long before the request timeout.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_read_timeout_fails_a_stalled_control_plane_response() {
-        use crate::conformance::{ObjectLockProbeSource, ObjectLockStatus};
-
-        let (endpoint, counts) = spawn_stalling_endpoint().await;
-        let store = read_timeout_store(endpoint);
-        let probe = tokio::time::timeout(Duration::from_secs(5), store.object_lock_status())
-            .await
-            .expect("the stall timeout ends each read, not the 20 s request timeout");
-        assert_eq!(probe.status, ObjectLockStatus::Unknown, "{probe:?}");
-        assert!(
-            probe.detail.contains("transport error"),
-            "the condition is unknown because the read failed in transport: {probe:?}"
-        );
-        assert!(counts.get.load(Ordering::SeqCst) >= 1);
     }
 
     /// Stand up a minimal always-succeeding mock IMDS on an ephemeral loopback

@@ -1987,7 +1987,6 @@ fn http_client(allow_http: bool) -> reqwest::Client {
         Duration::from_secs(5),
         Duration::from_secs(10),
         Duration::from_secs(10),
-        Duration::from_secs(10),
         allow_http,
     )
     .expect("client")

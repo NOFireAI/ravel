@@ -235,20 +235,11 @@ enum Fault {
     /// headers, the whole body's `Content-Length`, the first half of the
     /// body), after which the connection stays open and nothing more is sent.
     StallGetBody,
-    /// `get` only: [`Fault::StallGetBody`], with the stored object replaced
+    /// `get` only: [`Fault::CutGetBody`], with the stored object replaced
     /// (same length, last byte differs) once the response is built, so a
     /// request for the rest of the body finds a new ETag.
-    OverwriteThenStallGetBody,
-    /// `get` only, and not a failure: the whole body under its
-    /// `Content-Length`, sent in [`SLOW_BODY_PIECES`] pieces with
-    /// [`SLOW_BODY_GAP`] between them.
-    SlowGetBody,
+    OverwriteThenCutGetBody,
 }
-
-/// How [`Fault::SlowGetBody`] paces a body: eight pieces, 100 ms apart, so the
-/// body takes at least 700 ms and no gap in it is longer than about 100 ms.
-const SLOW_BODY_PIECES: usize = 8;
-const SLOW_BODY_GAP: Duration = Duration::from_millis(100);
 
 /// How a GET is served once faults have been resolved: the two ADR-1696 read
 /// paths a test needs to script are variations of a *successful* response, not
@@ -266,9 +257,6 @@ enum GetBehavior {
     /// body. `handle` cuts the connection after that half, or leaves it open
     /// and sends nothing more.
     CutBody,
-    /// Correct headers, the whole body's `Content-Length` and the whole body,
-    /// which `handle` then paces.
-    SlowBody,
 }
 
 /// One request as the server saw it: which operation, which key, when, which
@@ -489,7 +477,7 @@ impl FakeS3 {
     /// The same store under an explicit [`S3HttpConfig`]. Used by the split
     /// whole-object read tests, which set a small
     /// [`S3HttpConfig::max_whole_read_bytes`] to exercise splitting on a
-    /// test-sized object, and by the stall tests, which set short timeouts.
+    /// test-sized object.
     fn store_with_http(&self, http: S3HttpConfig) -> S3Store {
         S3Store::with_http_config(self.config(), http).expect("a fake-endpoint S3Store must build")
     }
@@ -898,29 +886,6 @@ fn stall_after(sent: Body) -> Body {
     ))
 }
 
-/// `sent` in [`SLOW_BODY_PIECES`] pieces of equal size (the last one shorter),
-/// each after the first held back [`SLOW_BODY_GAP`].
-fn paced(sent: Body) -> Body {
-    let pieces = futures::StreamExt::flat_map(sent.into_data_stream(), |chunk| {
-        let chunk = chunk.unwrap_or_default();
-        let size = chunk.len().div_ceil(SLOW_BODY_PIECES).max(1);
-        let pieces: Vec<Bytes> = (0..chunk.len())
-            .step_by(size)
-            .map(|at| chunk.slice(at..(at + size).min(chunk.len())))
-            .collect();
-        futures::StreamExt::then(
-            futures::stream::iter(pieces.into_iter().enumerate()),
-            |(index, piece)| async move {
-                if index > 0 {
-                    tokio::time::sleep(SLOW_BODY_GAP).await;
-                }
-                Ok::<Bytes, std::io::Error>(piece)
-            },
-        )
-    });
-    Body::from_stream(pieces)
-}
-
 /// Replace the object at `key` with one of the same length whose last byte
 /// differs, so it has a new ETag.
 fn overwrite_last_byte(state: &FakeState, key: &str) {
@@ -1299,7 +1264,7 @@ async fn handle(
             GetBehavior::CutBody,
         )
         .map(stall_after),
-        Some(Fault::OverwriteThenStallGetBody) => {
+        Some(Fault::OverwriteThenCutGetBody) => {
             let response = serve(
                 &state,
                 op,
@@ -1310,18 +1275,8 @@ async fn handle(
                 GetBehavior::CutBody,
             );
             overwrite_last_byte(&state, &key);
-            response.map(stall_after)
+            response.map(|sent| cut_after(sent, &conn))
         }
-        Some(Fault::SlowGetBody) => serve(
-            &state,
-            op,
-            &key,
-            &query,
-            &headers,
-            data,
-            GetBehavior::SlowBody,
-        )
-        .map(paced),
         Some(Fault::Stall) => std::future::pending().await,
         Some(Fault::Pass) | None => serve(
             &state,
@@ -1415,10 +1370,7 @@ fn serve(
                     *first ^= 0x01;
                     Bytes::from(flipped)
                 }
-                GetBehavior::Normal
-                | GetBehavior::NoChecksum
-                | GetBehavior::CutBody
-                | GetBehavior::SlowBody => body,
+                GetBehavior::Normal | GetBehavior::NoChecksum | GetBehavior::CutBody => body,
             };
             let status = match &content_range {
                 Some(value) => {
@@ -1433,10 +1385,6 @@ fn serve(
                 GetBehavior::CutBody => {
                     response_headers.push((header::CONTENT_LENGTH, body.len().to_string()));
                     Body::from(body.slice(..body.len() / 2))
-                }
-                GetBehavior::SlowBody => {
-                    response_headers.push((header::CONTENT_LENGTH, body.len().to_string()));
-                    Body::from(body)
                 }
                 _ => Body::from(body),
             };
@@ -3582,7 +3530,6 @@ fn the_whole_read_cap_is_a_setting_clamped_to_its_bounds() {
     assert_eq!(default.max_whole_read_bytes, 8 * MIB);
     assert_eq!(default.effective_max_whole_read_bytes(), 8 * MIB);
     assert_eq!(default.max_whole_read_bytes_limit(), 67_200_000);
-    assert_eq!(default.read_timeout, Duration::from_secs(10));
     assert_eq!(default.request_timeout, Duration::from_secs(20));
 
     for (set, used) in [
@@ -3626,7 +3573,7 @@ fn the_whole_read_cap_is_a_setting_clamped_to_its_bounds() {
 }
 
 // ---------------------------------------------------------------------------
-// The whole-read cap, the stall timeout and the resumed read (ADR-5259)
+// The whole-read cap, and a failed body continued by object_store (ADR-5259)
 // ---------------------------------------------------------------------------
 
 const MIB: usize = 1024 * 1024;
@@ -3724,176 +3671,300 @@ async fn at_the_default_cap_a_whole_object_read_is_split_at_8_mib() {
     .await;
 }
 
-/// The stall timeout the stall tests run under. The request timeout stays at
-/// its 20 s default, so a test that returns inside [`STALL_TEST_BOUND`] was
-/// ended by the stall timeout and not by the request timeout.
-const STALL_READ_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// How long a stall test may take. A few stall timeouts and backoff pauses
-/// fit many times over; one 20 s request timeout does not.
-const STALL_TEST_BOUND: Duration = Duration::from_secs(5);
-
-fn stall_http() -> S3HttpConfig {
+/// The whole-read cap at 64 MiB under the default 20 s request timeout.
+fn cap_64_mib_http() -> S3HttpConfig {
     let http = S3HttpConfig {
-        read_timeout: STALL_READ_TIMEOUT,
+        max_whole_read_bytes: 64 * MIB,
         ..Default::default()
     };
-    assert!(http.request_timeout > 2 * STALL_TEST_BOUND);
+    assert_eq!(http.request_timeout, Duration::from_secs(20));
+    assert_eq!(http.effective_max_whole_read_bytes(), 64 * MIB);
     http
 }
 
-/// `read` run to its end, which must come inside [`STALL_TEST_BOUND`].
-async fn within_the_stall_bound<F: std::future::Future>(what: &str, read: F) -> F::Output {
-    tokio::time::timeout(STALL_TEST_BOUND, read)
+/// With the cap at 64 MiB, a whole read of a 40 MiB object whose body is cut
+/// after its first 20 MiB (20 971 520 bytes) completes. `object_store`
+/// continues the body: exactly one more request, a ranged GET from byte
+/// 20 971 520 to the object's last byte, under the first request's options
+/// and so with no `If-Match` and no `versionId` on this unpinned read. The
+/// bytes returned are the object, the read is verified against the checksum
+/// the first response carried, and the request tally counts 2.
+#[tokio::test]
+async fn a_whole_read_whose_body_is_cut_is_continued_by_object_store_and_verified() {
+    const SIZE: usize = 40 * MIB;
+    const CUT_AT: u64 = 20 * MIB as u64;
+    assert_eq!(CUT_AT, 20_971_520);
+
+    let fake = FakeS3::start().await;
+    let (store, metrics) = metered_store(&fake, cap_64_mib_http());
+    let object = patterned(SIZE);
+    fake.seed("continue/whole", &object);
+    fake.script(Op::Get, [Fault::CutGetBody]);
+
+    let tally = RequestTally::new();
+    let outcome = tally
+        .scope(store.get("continue/whole", GetRange::Full))
         .await
-        .unwrap_or_else(|_| panic!("{what}: not ended by the stall timeout"))
+        .expect("a whole read whose body is cut once is continued");
+
+    assert!(outcome.data[..] == object[..], "wrong bytes");
+    assert_eq!(tally.requests(), 2);
+    assert_eq!(get_attempts(&metrics), 2);
+    let gets = gets_of(&fake, "continue/whole");
+    assert_eq!(gets.len(), 2, "saw {gets:?}");
+    assert_eq!(gets[0].fault, Some(Fault::CutGetBody));
+    assert_eq!(gets[0].range, None, "the first request is unranged");
+    assert_eq!(gets[0].if_match, None);
+    assert_eq!(gets[1].fault, None);
+    assert_eq!(
+        gets[1].range,
+        Some((CUT_AT, SIZE as u64 - 1)),
+        "the continuation starts at the first byte not received"
+    );
+    assert_eq!(
+        gets[1].if_match, None,
+        "object_store's continuation repeats the first request's options"
+    );
+    assert_eq!(gets[1].version_id, None);
+    assert_eq!(
+        metrics.snapshot().get_unverified,
+        0,
+        "ravel_store_get_unverified_total did not move: the read was verified"
+    );
+    assert_eq!(store.get_unverified(), 0);
 }
 
-/// A whole-object read whose body stops after its first 32 bytes, by a stall
-/// longer than the stall timeout or by the connection closing, is resumed by
-/// exactly one ranged GET for bytes 32 to the end. That request carries the
-/// first response's ETag as `If-Match` and no `versionId` (the fake reports an
-/// `x-amz-version-id`, pinned by
-/// `the_fake_reports_a_version_id_on_get_and_head`). The read returns the
-/// object, is verified against the checksum the first response carried, and
-/// tallies one request more than an unfaulted read.
+/// The same continuation when the request timeout is what ends the body. The
+/// endpoint sends the first half of the body and then nothing, on a connection
+/// it keeps open, so the response is unfinished when the 1 s request timeout
+/// ends. `object_store` continues it with one ranged GET from the first byte
+/// not received, and the read is verified.
+///
+/// The cap is set to 64 MiB as above, but a 1 s request timeout leaves nothing
+/// after the 6 s allowance, so the adapter clamps the cap to its 1 MiB floor.
+/// The object is 1 MiB, the largest that is still one whole read there.
 #[tokio::test]
-async fn a_whole_object_read_resumes_a_body_that_stalls_or_is_reset() {
-    for fault in [Fault::StallGetBody, Fault::CutGetBody] {
+async fn a_whole_read_unfinished_at_the_request_timeout_is_continued_and_verified() {
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+    const SIZE: usize = MIB;
+    const CUT_AT: u64 = 524_288;
+
+    let http = S3HttpConfig {
+        request_timeout: REQUEST_TIMEOUT,
+        max_whole_read_bytes: 64 * MIB,
+        ..Default::default()
+    };
+    assert_eq!(http.effective_max_whole_read_bytes(), SIZE);
+    let fake = FakeS3::start().await;
+    let (store, metrics) = metered_store(&fake, http);
+    let object = patterned(SIZE);
+    fake.seed("continue/timeout", &object);
+    fake.script(Op::Get, [Fault::StallGetBody]);
+
+    let started = Instant::now();
+    let tally = RequestTally::new();
+    let outcome = tally
+        .scope(store.get("continue/timeout", GetRange::Full))
+        .await
+        .expect("a whole read whose body outlasts the request timeout is continued");
+
+    assert!(
+        started.elapsed() >= REQUEST_TIMEOUT,
+        "nothing but the request timeout ends the stalled body"
+    );
+    assert!(outcome.data[..] == object[..], "wrong bytes");
+    assert_eq!(tally.requests(), 2);
+    assert_eq!(get_attempts(&metrics), 2);
+    let gets = gets_of(&fake, "continue/timeout");
+    assert_eq!(gets.len(), 2, "saw {gets:?}");
+    assert_eq!(gets[0].fault, Some(Fault::StallGetBody));
+    assert_eq!(gets[0].range, None, "the first request is unranged");
+    assert_eq!(gets[1].fault, None);
+    assert_eq!(gets[1].range, Some((CUT_AT, SIZE as u64 - 1)));
+    assert_eq!(gets[1].if_match, None);
+    assert_eq!(gets[1].version_id, None);
+    assert_eq!(
+        metrics.snapshot().get_unverified,
+        0,
+        "ravel_store_get_unverified_total did not move: the read was verified"
+    );
+}
+
+/// The object is replaced after the first response is built and before its
+/// body is cut, so the continuation is answered from a different version.
+/// The read fails and returns no bytes of either version, after exactly two
+/// requests:
+///
+/// - An unpinned read's continuation carries no `If-Match`, so the endpoint
+///   serves it. `object_store` sees an ETag that differs from the first
+///   response's, drops that response and returns the first body's own error,
+///   which the adapter classifies `Transient`. That holds for a whole read
+///   and for a caller-sized range alike.
+/// - A caller-pinned read's continuation carries the pin's ETag as
+///   `If-Match`, and the endpoint refuses it with a 412. `object_store`
+///   returns that refusal from inside the body stream as a generic error, so
+///   this read fails `Transient` too. The same pinned read issued again is
+///   refused on its first request and fails `PreconditionFailed`.
+#[tokio::test]
+async fn a_continuation_answered_with_a_different_etag_fails_the_read() {
+    // (the read, whether it is pinned to the first version, the continuation's
+    // range)
+    for (range, pinned, rest) in [
+        (GetRange::Full, false, (32, 63)),
+        (GetRange::Full, true, (32, 63)),
+        (GetRange::Range(10, 50), false, (30, 49)),
+    ] {
         let fake = FakeS3::start().await;
-        let (store, metrics) = metered_store(&fake, stall_http());
+        let (store, _) = metered_store(&fake, S3HttpConfig::default());
         let object = patterned(64);
         let etag = etag_of(&object);
-        fake.seed("resume/whole", &object);
+        fake.seed("continue/overwritten", &object);
+        fake.script(Op::Get, [Fault::OverwriteThenCutGetBody]);
 
-        let clean = RequestTally::new();
-        clean
-            .scope(store.get("resume/whole", GetRange::Full))
-            .await
-            .expect("an unfaulted read");
-        assert_eq!(clean.requests(), 1, "{fault:?}");
-
-        fake.script(Op::Get, [fault]);
-        let attempts_before = get_attempts(&metrics);
         let tally = RequestTally::new();
-        let outcome = within_the_stall_bound(
-            "a resumed read",
-            tally.scope(store.get("resume/whole", GetRange::Full)),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{fault:?}: a body that fails once is resumed, got {e:?}"));
+        let outcome = tally
+            .scope(async {
+                if pinned {
+                    store
+                        .get_pinned("continue/overwritten", range, &Pin::etag(etag.clone()))
+                        .await
+                        .map(|read| read.outcome)
+                } else {
+                    store.get("continue/overwritten", range).await
+                }
+            })
+            .await;
 
-        assert_eq!(&outcome.data[..], &object[..], "{fault:?}");
-        assert_eq!(tally.requests(), clean.requests() + 1, "{fault:?}");
-        assert_eq!(get_attempts(&metrics) - attempts_before, 2, "{fault:?}");
-        let gets = &gets_of(&fake, "resume/whole")[1..];
-        assert_eq!(gets.len(), 2, "{fault:?}: saw {gets:?}");
-        assert_eq!(gets[0].fault, Some(fault));
-        assert_eq!(gets[0].range, None, "{fault:?}");
-        assert_eq!(gets[0].if_match, None, "{fault:?}");
-        assert_eq!(gets[1].fault, None, "{fault:?}");
-        assert_eq!(
-            gets[1].range,
-            Some((32, 63)),
-            "{fault:?}: the resume starts at the first byte not received"
+        let err = outcome.expect_err("a read that spans an overwrite must fail");
+        assert!(
+            matches!(err, StoreError::Transient(_)),
+            "{range:?} pinned {pinned}: got {err:?}"
         );
+        assert_ne!(
+            fake.object("continue/overwritten").as_deref(),
+            Some(&object[..]),
+            "the fake holds a different object now"
+        );
+        assert_eq!(tally.requests(), 2, "{range:?} pinned {pinned}");
+        let gets = gets_of(&fake, "continue/overwritten");
+        assert_eq!(gets.len(), 2, "{range:?} pinned {pinned}: saw {gets:?}");
+        assert_eq!(gets[0].fault, Some(Fault::OverwriteThenCutGetBody));
+        assert_eq!(gets[1].fault, None);
+        assert_eq!(gets[1].range, Some(rest), "{range:?} pinned {pinned}");
         assert_eq!(
             gets[1].if_match.as_deref(),
-            Some(etag.as_str()),
-            "{fault:?}: the resume pins the first response's ETag"
+            pinned.then_some(etag.as_str()),
+            "{range:?} pinned {pinned}: the continuation repeats the first request's options"
         );
+        if pinned {
+            let again = store
+                .get_pinned("continue/overwritten", range, &Pin::etag(etag.clone()))
+                .await
+                .map(|read| read.outcome)
+                .expect_err("the pinned version is gone");
+            assert!(
+                matches!(again, StoreError::PreconditionFailed),
+                "{range:?}: got {again:?}"
+            );
+            assert_eq!(gets_of(&fake, "continue/overwritten").len(), 3);
+        }
+    }
+}
+
+/// A body cut three times running is continued three times, each from where
+/// the one before it stopped, for a whole read and for a caller-sized range:
+/// four requests, and the whole read is verified. The continuations draw on
+/// `object_store`'s retry budget; nothing in the adapter ends the read after
+/// fewer.
+#[tokio::test]
+async fn a_body_cut_three_times_is_continued_each_time() {
+    // (the read, the bytes it returns, the range of each request)
+    let object = patterned(64);
+    for (range, expected, ranges) in [
+        (
+            GetRange::Full,
+            &object[..],
+            [None, Some((32, 63)), Some((48, 63)), Some((56, 63))],
+        ),
+        (
+            GetRange::Range(10, 50),
+            &object[10..50],
+            [
+                Some((10, 49)),
+                Some((30, 49)),
+                Some((40, 49)),
+                Some((45, 49)),
+            ],
+        ),
+    ] {
+        let fake = FakeS3::start().await;
+        let (store, metrics) = metered_store(&fake, S3HttpConfig::default());
+        fake.seed("continue/thrice", &object);
+        fake.script(Op::Get, [Fault::CutGetBody; 3]);
+
+        let tally = RequestTally::new();
+        let outcome = tally
+            .scope(store.get("continue/thrice", range))
+            .await
+            .unwrap_or_else(|e| panic!("{range:?}: a third cut does not fail the read, got {e:?}"));
+
+        assert_eq!(&outcome.data[..], expected, "{range:?}");
+        assert_eq!(tally.requests(), 4, "{range:?}");
+        assert_eq!(get_attempts(&metrics), 4, "{range:?}");
+        let seen: Vec<_> = gets_of(&fake, "continue/thrice")
+            .iter()
+            .map(|get| get.range)
+            .collect();
+        assert_eq!(seen, ranges, "{range:?}");
         assert_eq!(
-            gets[1].version_id, None,
-            "{fault:?}: an unpinned resume sends no versionId"
-        );
-        assert_eq!(
-            store.get_unverified(),
+            metrics.snapshot().get_unverified,
             0,
-            "{fault:?}: both reads were verified against the stored checksum"
+            "{range:?}: a continued whole read is verified, and a ranged read never counts"
         );
     }
 }
 
-/// The verification of a resumed read is a real check of the reassembled
-/// bytes: when the resumed request returns a flipped byte, the read is
-/// refused as `Corrupted` instead of served.
+/// The verification of a continued whole read is a real check of the
+/// reassembled bytes: when the continuation returns a flipped byte, the read
+/// is refused as `Corrupted` instead of served.
 #[tokio::test]
-async fn a_resumed_read_with_a_corrupt_tail_is_refused() {
+async fn a_continued_whole_read_with_a_corrupt_tail_is_refused() {
     let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
-    fake.seed("resume/corrupt", &patterned(64));
-    fake.script(Op::Get, [Fault::StallGetBody, Fault::CorruptGetBody]);
+    let (store, _) = metered_store(&fake, S3HttpConfig::default());
+    fake.seed("continue/corrupt", &patterned(64));
+    fake.script(Op::Get, [Fault::CutGetBody, Fault::CorruptGetBody]);
 
-    let err = within_the_stall_bound(
-        "a resumed read",
-        store.get("resume/corrupt", GetRange::Full),
-    )
-    .await
-    .expect_err("a corrupt reassembled body must not be served");
+    let err = store
+        .get("continue/corrupt", GetRange::Full)
+        .await
+        .expect_err("a corrupt reassembled body must not be served");
     assert!(matches!(err, StoreError::Corrupted(_)), "got {err:?}");
-    let gets = gets_of(&fake, "resume/corrupt");
+    let gets = gets_of(&fake, "continue/corrupt");
     assert_eq!(gets.len(), 2, "saw {gets:?}");
     assert_eq!(gets[1].fault, Some(Fault::CorruptGetBody));
     assert_eq!(gets[1].range, Some((32, 63)));
 }
 
-/// A read resumes at most twice. A body that fails a third time ends the read
-/// with that failure's own kind: `Timeout` for a stall, `Transient` for a
-/// closed connection. Three requests reach the endpoint, each resume starting
-/// where the one before it stopped.
+/// A caller-pinned whole read's continuation carries the caller's pin, both
+/// halves: the ETag as `If-Match` and the version as `versionId`, as its first
+/// request does.
 #[tokio::test]
-async fn a_body_that_fails_three_times_returns_the_third_failure() {
-    for fault in [Fault::StallGetBody, Fault::CutGetBody] {
-        let fake = FakeS3::start().await;
-        let (store, _) = metered_store(&fake, stall_http());
-        fake.seed("resume/thrice", &patterned(64));
-        fake.always(Op::Get, fault);
-
-        let tally = RequestTally::new();
-        let err = within_the_stall_bound(
-            "a read that fails three times",
-            tally.scope(store.get("resume/thrice", GetRange::Full)),
-        )
-        .await
-        .expect_err("the third failure ends the read");
-
-        match fault {
-            Fault::StallGetBody => assert!(matches!(err, StoreError::Timeout), "got {err:?}"),
-            _ => assert!(matches!(err, StoreError::Transient(_)), "got {err:?}"),
-        }
-        let gets = gets_of(&fake, "resume/thrice");
-        let ranges: Vec<_> = gets.iter().map(|seen| seen.range).collect();
-        assert_eq!(
-            ranges,
-            vec![None, Some((32, 63)), Some((48, 63))],
-            "{fault:?}: the first request and two resumes"
-        );
-        assert_eq!(tally.requests(), 3, "{fault:?}");
-    }
-}
-
-/// A caller-pinned read's resume carries the caller's pin, both halves: the
-/// ETag as `If-Match` and the version as `versionId`, as its first request
-/// does.
-#[tokio::test]
-async fn a_caller_pinned_read_resumes_under_the_callers_pin() {
+async fn a_caller_pinned_whole_read_is_continued_under_the_callers_pin() {
     let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
+    let (store, metrics) = metered_store(&fake, S3HttpConfig::default());
     let object = patterned(64);
-    fake.seed("resume/pinned", &object);
-    let (_, pin) = store.pin_of("resume/pinned").await.expect("the pin");
+    fake.seed("continue/pinned", &object);
+    let (_, pin) = store.pin_of("continue/pinned").await.expect("the pin");
     assert_eq!(pin.version.as_deref(), Some(VERSION_ID));
-    fake.script(Op::Get, [Fault::StallGetBody]);
+    fake.script(Op::Get, [Fault::CutGetBody]);
 
-    let read = within_the_stall_bound(
-        "a resumed pinned read",
-        store.get_pinned("resume/pinned", GetRange::Full, &pin),
-    )
-    .await
-    .expect("a pinned read whose body stalls once is resumed");
+    let read = store
+        .get_pinned("continue/pinned", GetRange::Full, &pin)
+        .await
+        .expect("a pinned read whose body is cut once is continued");
 
     assert_eq!(&read.outcome.data[..], &object[..]);
-    let gets = gets_of(&fake, "resume/pinned");
+    let gets = gets_of(&fake, "continue/pinned");
     assert_eq!(gets.len(), 2, "saw {gets:?}");
     assert_eq!(gets[0].range, None);
     assert_eq!(gets[1].range, Some((32, 63)));
@@ -3905,309 +3976,57 @@ async fn a_caller_pinned_read_resumes_under_the_callers_pin() {
         );
         assert_eq!(seen.version_id, pin.version, "{seen:?}");
     }
-    assert_eq!(store.get_unverified(), 0, "the resumed read was verified");
+    assert_eq!(
+        metrics.snapshot().get_unverified,
+        0,
+        "the continued read was verified"
+    );
 }
 
-/// The object is replaced while the first response's body is stalled, so the
-/// resume's `If-Match` is refused with a 412. The read fails without a third
-/// request, and returns no bytes of either version: `Transient` for an
-/// unpinned read, whose fresh attempt would see one version, and
-/// `PreconditionFailed` for a caller-pinned one.
+/// Any request of a split read is continued, not only the first. Here the
+/// first request passes and one of the two ranged ones is cut after half its
+/// body: one more ranged GET asks for the rest of that request's span, under
+/// the ETag pin that request carried and with no `versionId`. A split read is
+/// counted unverified, continued or not.
 #[tokio::test]
-async fn a_resume_refused_with_a_412_fails_the_read() {
-    for pinned in [false, true] {
-        let fake = FakeS3::start().await;
-        let (store, _) = metered_store(&fake, stall_http());
-        let object = patterned(64);
-        let etag = etag_of(&object);
-        fake.seed("resume/overwritten", &object);
-        fake.script(Op::Get, [Fault::OverwriteThenStallGetBody]);
-
-        let outcome = within_the_stall_bound("a refused resume", async {
-            if pinned {
-                store
-                    .get_pinned(
-                        "resume/overwritten",
-                        GetRange::Full,
-                        &Pin::etag(etag.clone()),
-                    )
-                    .await
-                    .map(|read| read.outcome)
-            } else {
-                store.get("resume/overwritten", GetRange::Full).await
-            }
-        })
-        .await;
-
-        let err = outcome.expect_err("a read that spans an overwrite must fail");
-        if pinned {
-            assert!(matches!(err, StoreError::PreconditionFailed), "got {err:?}");
-        } else {
-            assert!(matches!(err, StoreError::Transient(_)), "got {err:?}");
-        }
-        assert_ne!(
-            fake.object("resume/overwritten").as_deref(),
-            Some(&object[..]),
-            "the fake holds a different object now"
-        );
-        let gets = gets_of(&fake, "resume/overwritten");
-        assert_eq!(gets.len(), 2, "pinned {pinned}: saw {gets:?}");
-        assert_eq!(gets[1].range, Some((32, 63)), "pinned {pinned}");
-        assert_eq!(
-            gets[1].if_match.as_deref(),
-            Some(etag.as_str()),
-            "pinned {pinned}: the refused resume carried the first response's ETag"
-        );
-    }
-}
-
-/// Any request of a split read resumes, not only the first. Here the first
-/// request passes and one of the two ranged ones stalls after half its body:
-/// one more ranged GET asks for the rest of that request's span, under the
-/// same ETag pin and with no `versionId`.
-#[tokio::test]
-async fn a_split_read_resumes_the_request_whose_body_failed() {
+async fn a_split_read_continues_the_request_whose_body_was_cut() {
     let fake = FakeS3::start().await;
-    let http = S3HttpConfig {
-        max_whole_read_bytes: MIB,
-        ..stall_http()
-    };
-    let (store, _) = metered_store(&fake, http);
+    let (store, metrics) = metered_store(&fake, small_chunk_http());
     let object = patterned(2 * MIB + 77);
     let etag = etag_of(&object);
-    fake.seed("resume/split", &object);
-    fake.script(Op::Get, [Fault::Pass, Fault::StallGetBody]);
-
-    let tally = RequestTally::new();
-    let outcome = within_the_stall_bound(
-        "a resumed split read",
-        tally.scope(store.get("resume/split", GetRange::Full)),
-    )
-    .await
-    .expect("a split read whose continuation stalls once is resumed");
-
-    assert!(outcome.data[..] == object[..], "wrong bytes");
-    assert_eq!(tally.requests(), 4, "three requests and one resume");
-    let gets = gets_of(&fake, "resume/split");
-    assert_eq!(gets.len(), 4, "saw {gets:?}");
-    let stalled: Vec<&Seen> = gets
-        .iter()
-        .filter(|seen| seen.fault == Some(Fault::StallGetBody))
-        .collect();
-    assert_eq!(stalled.len(), 1, "saw {gets:?}");
-    let (start, end) = stalled[0].range.expect("the stalled request is ranged");
-    let resumed_from = start + (end - start).div_ceil(2);
-    let resume = gets.last().expect("four requests");
-    assert_eq!(resume.range, Some((resumed_from, end)), "saw {gets:?}");
-    assert_eq!(resume.if_match.as_deref(), Some(etag.as_str()));
-    assert_eq!(resume.version_id, None);
-    assert_eq!(store.get_unverified(), 1, "a split read is not verified");
-}
-
-/// The two resumptions are per read, not per request. Both ranged requests of
-/// a three-request read stall, each is resumed once, and both resumes stall:
-/// the read fails with `Timeout` after five requests. A budget per request
-/// would have issued seven.
-#[tokio::test]
-async fn the_resume_budget_is_shared_by_every_request_of_a_split_read() {
-    let fake = FakeS3::start().await;
-    let http = S3HttpConfig {
-        max_whole_read_bytes: MIB,
-        ..stall_http()
-    };
-    let (store, _) = metered_store(&fake, http);
-    fake.seed("resume/budget", &patterned(2 * MIB + 77));
-    fake.script(Op::Get, [Fault::Pass]);
-    fake.always(Op::Get, Fault::StallGetBody);
-
-    let err = within_the_stall_bound(
-        "a split read out of resumptions",
-        store.get("resume/budget", GetRange::Full),
-    )
-    .await
-    .expect_err("the third failure ends the read");
-    assert!(matches!(err, StoreError::Timeout), "got {err:?}");
-    let gets = gets_of(&fake, "resume/budget");
-    assert_eq!(gets.len(), 5, "saw {gets:?}");
-}
-
-/// A response that stalls before its headers fails inside `object_store`'s
-/// request, whose retry loop sends the request again: the read succeeds on
-/// the second request, and the tally counts both.
-#[tokio::test]
-async fn a_stall_before_the_headers_is_retried_and_the_read_succeeds() {
-    let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
-    let object = patterned(64);
-    fake.seed("stall/headers", &object);
-    fake.script(Op::Get, [Fault::Stall]);
-
-    let tally = RequestTally::new();
-    let outcome = within_the_stall_bound(
-        "a read stalled before its headers",
-        tally.scope(store.get("stall/headers", GetRange::Full)),
-    )
-    .await
-    .expect("a stall before the headers is retried");
-
-    assert_eq!(&outcome.data[..], &object[..]);
-    assert_eq!(tally.requests(), 2);
-    let gets = gets_of(&fake, "stall/headers");
-    assert_eq!(gets.len(), 2, "saw {gets:?}");
-    assert_eq!(gets[0].fault, Some(Fault::Stall));
-    // A retry of the same request, not a resume: unranged and unpinned.
-    assert_eq!(gets[1].range, None);
-    assert_eq!(gets[1].if_match, None);
-    assert_eq!(store.get_unverified(), 0);
-}
-
-/// The stall timeout restarts on every read of the body. A body that takes
-/// longer than the timeout in total, in pieces whose gaps are each shorter
-/// than it, is one request and is not failed.
-#[tokio::test]
-async fn a_slow_body_with_gaps_under_the_read_timeout_is_not_failed() {
-    let read_timeout = Duration::from_millis(600);
-    let body_time = SLOW_BODY_GAP * (SLOW_BODY_PIECES as u32 - 1);
-    assert!(
-        SLOW_BODY_GAP * 4 < read_timeout,
-        "each gap is well under it"
-    );
-    assert!(body_time > read_timeout, "the whole body is over it");
-
-    let fake = FakeS3::start().await;
-    let (store, _) = metered_store(
-        &fake,
-        S3HttpConfig {
-            read_timeout,
-            ..Default::default()
-        },
-    );
-    let object = patterned(64);
-    fake.seed("stall/slow", &object);
-    fake.script(Op::Get, [Fault::SlowGetBody]);
+    fake.seed("continue/split", &object);
+    fake.script(Op::Get, [Fault::Pass, Fault::CutGetBody]);
 
     let tally = RequestTally::new();
     let outcome = tally
-        .scope(store.get("stall/slow", GetRange::Full))
+        .scope(store.get("continue/split", GetRange::Full))
         .await
-        .expect("a slow body that keeps arriving is not failed");
+        .expect("a split read whose ranged request is cut once is continued");
 
-    assert_eq!(&outcome.data[..], &object[..]);
+    assert!(outcome.data[..] == object[..], "wrong bytes");
+    assert_eq!(tally.requests(), 4, "three requests and one continuation");
+    let gets = gets_of(&fake, "continue/split");
+    assert_eq!(gets.len(), 4, "saw {gets:?}");
+    let cut: Vec<&Seen> = gets
+        .iter()
+        .filter(|seen| seen.fault == Some(Fault::CutGetBody))
+        .collect();
+    assert_eq!(cut.len(), 1, "saw {gets:?}");
+    let (start, end) = cut[0].range.expect("the cut request is ranged");
+    let continued_from = start + (end - start + 1) / 2;
+    let continuation = gets.last().expect("four requests");
     assert_eq!(
-        tally.requests(),
+        continuation.range,
+        Some((continued_from, end)),
+        "saw {gets:?}"
+    );
+    assert_eq!(continuation.if_match.as_deref(), Some(etag.as_str()));
+    assert_eq!(continuation.version_id, None);
+    assert_eq!(
+        metrics.snapshot().get_unverified,
         1,
-        "the paced body was read to its end, not failed and resumed"
+        "a split read is not verified"
     );
-    let gets = gets_of(&fake, "stall/slow");
-    assert_eq!(gets.len(), 1, "saw {gets:?}");
-    assert_eq!(gets[0].fault, Some(Fault::SlowGetBody));
-    assert_eq!(store.get_unverified(), 0);
-}
-
-/// A caller-sized range does not go through the adapter's resume. Its stalled
-/// body is re-requested by `object_store`, which sends the original request's
-/// options again: no `If-Match` on an unpinned read.
-#[tokio::test]
-async fn a_caller_sized_range_whose_body_stalls_is_re_requested_by_object_store() {
-    let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
-    let object = patterned(64);
-    fake.seed("stall/ranged", &object);
-    fake.script(Op::Get, [Fault::StallGetBody]);
-
-    let outcome = within_the_stall_bound(
-        "a stalled ranged read",
-        store.get("stall/ranged", GetRange::Range(10, 50)),
-    )
-    .await
-    .expect("object_store re-requests the rest of a stalled ranged body");
-
-    assert_eq!(&outcome.data[..], &object[10..50]);
-    let gets = gets_of(&fake, "stall/ranged");
-    assert_eq!(gets.len(), 2, "saw {gets:?}");
-    assert_eq!(gets[0].range, Some((10, 49)));
-    assert_eq!(gets[1].range, Some((30, 49)));
-    assert_eq!(gets[1].if_match, None);
-    assert_eq!(gets[1].version_id, None);
-}
-
-/// The adapter's two resumptions do not bound a caller-sized range: its body
-/// stalls three times and the read still succeeds, each re-request being
-/// `object_store`'s own.
-#[tokio::test]
-async fn a_caller_sized_range_is_not_bound_by_the_resume_budget() {
-    let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
-    let object = patterned(64);
-    fake.seed("stall/ranged-thrice", &object);
-    fake.script(Op::Get, [Fault::StallGetBody; 3]);
-
-    let tally = RequestTally::new();
-    let outcome = within_the_stall_bound(
-        "a ranged read stalled three times",
-        tally.scope(store.get("stall/ranged-thrice", GetRange::Range(10, 50))),
-    )
-    .await
-    .expect("a third stall does not fail a caller-sized range");
-
-    assert_eq!(&outcome.data[..], &object[10..50]);
-    assert_eq!(tally.requests(), 4);
-    let gets = gets_of(&fake, "stall/ranged-thrice");
-    let ranges: Vec<_> = gets.iter().map(|get| get.range).collect();
-    assert_eq!(
-        ranges,
-        [
-            Some((10, 49)),
-            Some((30, 49)),
-            Some((40, 49)),
-            Some((45, 49))
-        ]
-    );
-}
-
-/// `object_store`'s re-request of a caller-sized range carries no `If-Match`
-/// on an unpinned read, and the read still fails when the object was
-/// overwritten between the two responses.
-#[tokio::test]
-async fn a_caller_sized_range_overwritten_before_its_re_request_fails() {
-    let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
-    let object = patterned(64);
-    fake.seed("stall/ranged-overwritten", &object);
-    fake.script(Op::Get, [Fault::OverwriteThenStallGetBody]);
-
-    let err = within_the_stall_bound(
-        "a ranged read that spans an overwrite",
-        store.get("stall/ranged-overwritten", GetRange::Range(10, 50)),
-    )
-    .await
-    .expect_err("a ranged read that spans an overwrite must fail");
-
-    assert!(matches!(err, StoreError::Timeout), "got {err:?}");
-    let gets = gets_of(&fake, "stall/ranged-overwritten");
-    assert_eq!(gets.len(), 2, "saw {gets:?}");
-    assert_eq!(gets[1].range, Some((30, 49)));
-    assert_eq!(gets[1].if_match, None);
-}
-
-/// The listing client carries the stall timeout: a ListObjectsV2 response
-/// that never comes is failed by it and the request retried, inside
-/// [`STALL_TEST_BOUND`] and so well before the 20 s request timeout.
-#[tokio::test]
-async fn a_stalled_list_response_is_failed_by_the_read_timeout_and_retried() {
-    let fake = FakeS3::start().await;
-    let (store, _) = metered_store(&fake, stall_http());
-    fake.seed("stall-list/a", b"x");
-    fake.script(Op::List, [Fault::Stall]);
-
-    let page = within_the_stall_bound("a stalled list", store.list("stall-list/", None))
-        .await
-        .expect("the retry of a stalled list succeeds");
-
-    assert_eq!(object_keys(&page), vec!["stall-list/a"]);
-    let lists = fake.requests(Op::List);
-    assert_eq!(lists.len(), 2, "saw {lists:?}");
-    assert_eq!(lists[0].fault, Some(Fault::Stall));
 }
 
 // ---------------------------------------------------------------------------
@@ -4621,8 +4440,8 @@ async fn scheduled_large_put_with_integrity_takes_one_permit() {
 /// flight, or three seconds pass, as the put test above does: a read within its
 /// permits never reaches that target, so every request it sends together is in
 /// flight at once; a read that over-issues reaches it and shows the extra
-/// request in the peak. Three seconds stays inside the default 10 s
-/// `read_timeout`, which a held request's response headers have to beat.
+/// request in the peak. Three seconds stays inside the default 20 s
+/// `request_timeout`.
 #[tokio::test]
 async fn scheduled_large_get_keeps_requests_within_its_permits() {
     // (scheduler sizing, use the background handle, permits the read can hold)
@@ -5754,37 +5573,28 @@ async fn a_retried_first_attempt_tallies_one_more_request() {
     }
 }
 
-/// A body cut mid-stream is not an error to the caller: the bytes not
-/// received are re-requested by range, and that request is tallied with the
-/// one it replaces. The endpoint sends the first half of the body before it
-/// cuts, so the re-request starts at the middle. A whole-object read is
-/// resumed by the adapter, under the first response's ETag as `If-Match`; a
-/// caller-sized range is re-requested by `object_store`, which sends the
-/// original request's options again and so no `If-Match`.
+/// A body cut mid-stream is not an error to the caller: `object_store`
+/// re-requests the bytes it has not received, by range, and that request is
+/// tallied with the one it replaces. The endpoint sends the first half of the
+/// body before it cuts, so the re-request starts at the middle. It repeats the
+/// original request's options, so on these unpinned reads it carries no
+/// `If-Match`.
 #[tokio::test]
 async fn a_body_cut_mid_stream_tallies_the_re_request_for_the_rest() {
     let fake = FakeS3::start().await;
     let (store, metrics, _) = tallied_store(&fake);
     let object = patterned(64);
-    let etag = etag_of(&object);
     fake.seed("tally/cut", &object);
 
     // (the read, the bytes it returns, the range of the request that is cut,
-    // the range of the re-request, the re-request's If-Match)
-    for (range, expected, cut, rest, if_match) in [
-        (
-            GetRange::Full,
-            &object[..],
-            None,
-            (32, 63),
-            Some(etag.as_str()),
-        ),
+    // the range of the re-request)
+    for (range, expected, cut, rest) in [
+        (GetRange::Full, &object[..], None, (32, 63)),
         (
             GetRange::Range(10, 50),
             &object[10..50],
             Some((10, 49)),
             (30, 49),
-            None,
         ),
     ] {
         let seen_before = gets_of(&fake, "tally/cut").len();
@@ -5805,7 +5615,7 @@ async fn a_body_cut_mid_stream_tallies_the_re_request_for_the_rest() {
         assert_eq!(seen[0].range, cut, "{range:?}");
         assert_eq!(seen[1].fault, None, "{range:?}");
         assert_eq!(seen[1].range, Some(rest), "{range:?}");
-        assert_eq!(seen[1].if_match.as_deref(), if_match, "{range:?}");
+        assert_eq!(seen[1].if_match, None, "{range:?}");
         assert_eq!(get_attempts(&metrics) - attempts_before, 2, "{range:?}");
     }
 }
