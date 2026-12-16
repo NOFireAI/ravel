@@ -166,7 +166,7 @@ pub enum StoreKind {
 /// decision D7), as (clap id, flag): every `--s3-*` store flag, and the S3
 /// control-plane features with no GCS or Azure implementation. A defaulted
 /// value is never a refusal.
-const GCS_REFUSED_FLAGS: [(&str, &str); 15] = [
+const GCS_REFUSED_FLAGS: [(&str, &str); 16] = [
     ("s3_endpoint", "--s3-endpoint"),
     ("s3_allow_http", "--s3-allow-http"),
     ("s3_bucket", "--s3-bucket"),
@@ -182,6 +182,7 @@ const GCS_REFUSED_FLAGS: [(&str, &str); 15] = [
     ),
     ("s3_upload_integrity", "--s3-upload-integrity"),
     ("s3_request_stored_checksum", "--s3-request-stored-checksum"),
+    ("s3_max_whole_read_bytes", "--s3-max-whole-read-bytes"),
     ("s3_kms_key", "--s3-kms-key"),
     ("tenant_kms_config", "--tenant-kms-config"),
     ("require_bucket_protection", "--require-bucket-protection"),
@@ -1983,6 +1984,23 @@ pub struct ObjectStoreArgs {
         action = clap::ArgAction::Set,
     )]
     pub s3_request_stored_checksum: bool,
+
+    /// The whole-object read cap under `--store s3`, in bytes: a read of a
+    /// whole object at or under the cap is one GET, and a larger object is
+    /// read as `ceil(size / cap)` GETs of at most the cap each. A read of a
+    /// byte range is one GET whatever its size. Startup refuses a value
+    /// below `1048576` (1 MiB), `0` included, and a value above `67108864`
+    /// (64 MiB): the most the store's 20 s request timeout carries in one
+    /// request, taken as the timeout less 6 s at 4.8 MB/s in whole MiB.
+    /// Ignored under `--store memory`; refused when passed under
+    /// `--store gcs` or `--store azure`.
+    #[arg(
+        long = "s3-max-whole-read-bytes",
+        env = "RAVEL_S3_MAX_WHOLE_READ_BYTES",
+        default_value_t = ravel_object_store::s3::DEFAULT_MAX_WHOLE_READ_BYTES,
+        value_name = "BYTES"
+    )]
+    pub s3_max_whole_read_bytes: usize,
 
     /// Single-key SSE-KMS (ADR-0062 decision 1c): every PUT this process
     /// makes through the default store is encrypted with this KMS key ARN,
@@ -10406,6 +10424,7 @@ impl Cli {
                     self.object_store.s3_endpoint.as_deref(),
                     self.object_store.s3_allow_http,
                 )?;
+                self.resolve_s3_max_whole_read_bytes()?;
             }
             StoreKind::Gcs => {
                 crate::store::resolve_gcs_allow_http(self.object_store.gcs_endpoint.as_deref())?;
@@ -11502,13 +11521,50 @@ impl Cli {
 
     /// The HTTP client config `--store s3` builds its store with:
     /// [`ravel_object_store::s3::S3HttpConfig::default`] plus
-    /// `--s3-upload-integrity` and `--s3-request-stored-checksum`.
+    /// `--s3-upload-integrity`, `--s3-request-stored-checksum` and
+    /// `--s3-max-whole-read-bytes`.
     pub fn s3_http_config(&self) -> ravel_object_store::s3::S3HttpConfig {
         ravel_object_store::s3::S3HttpConfig {
             upload_integrity: self.object_store.s3_upload_integrity.mode(),
             request_stored_checksum: self.object_store.s3_request_stored_checksum,
+            max_whole_read_bytes: self.object_store.s3_max_whole_read_bytes,
             ..Default::default()
         }
+    }
+
+    /// `--s3-max-whole-read-bytes`, refused when the S3 store would not read
+    /// under it as given: below
+    /// [`ravel_object_store::s3::MIN_REQUEST_BODY_BYTES`], or above
+    /// [`ravel_object_store::s3::S3HttpConfig::max_whole_read_bytes_limit`] of
+    /// the config [`Cli::s3_http_config`] builds. The store clamps to the same
+    /// two bounds, so a value this accepts is the cap the store uses.
+    pub fn resolve_s3_max_whole_read_bytes(&self) -> anyhow::Result<usize> {
+        const MIB: usize = 1024 * 1024;
+        let bytes = self.object_store.s3_max_whole_read_bytes;
+        let http = self.s3_http_config();
+        let min = ravel_object_store::s3::MIN_REQUEST_BODY_BYTES;
+        if bytes < min {
+            anyhow::bail!(
+                "--s3-max-whole-read-bytes '{bytes}' is below the minimum of {min} bytes \
+                 ({} MiB). Omit the flag for the default of {} bytes, or set a value from \
+                 {min} to {}.",
+                min / MIB,
+                ravel_object_store::s3::DEFAULT_MAX_WHOLE_READ_BYTES,
+                http.max_whole_read_bytes_limit(),
+            );
+        }
+        let limit = http.max_whole_read_bytes_limit();
+        if bytes > limit {
+            anyhow::bail!(
+                "--s3-max-whole-read-bytes '{bytes}' is above the maximum of {limit} bytes \
+                 ({} MiB): the most one request carries inside the S3 store's {} s request \
+                 timeout, taken as the timeout less 6 s at 4.8 MB/s in whole MiB. Set a value \
+                 from {min} to {limit}.",
+                limit / MIB,
+                http.request_timeout.as_secs(),
+            );
+        }
+        Ok(bytes)
     }
 
     /// Load and validate `--parquet-profiles` (ADR-2040 decision D1) through
