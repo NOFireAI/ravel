@@ -1055,7 +1055,7 @@ fn parse_objects(
     let mut out = Vec::with_capacity(count);
     let mut seen = std::collections::HashSet::with_capacity(count);
     let mut blocks = 0u64;
-    for e in bytes[4..].chunks_exact(OBJECT_ENTRY_LEN) {
+    for e in bytes[4..].as_chunks::<OBJECT_ENTRY_LEN>().0 {
         let mut content_hash = [0u8; 32];
         content_hash.copy_from_slice(&e[..32]);
         if !seen.insert(content_hash) {
@@ -1250,8 +1250,12 @@ impl ParsedTail {
 
     /// The object range of `entry`'s payload.
     pub fn payload_range(&self, entry: &DictEntry) -> Range<u64> {
-        let start = self.section(section_kind::PAYLOAD).offset + entry.payload_offset;
-        start..start + entry.payload_len
+        // Saturating: an entry this tail did not decode can hold any offset.
+        let start = self
+            .section(section_kind::PAYLOAD)
+            .offset
+            .saturating_add(entry.payload_offset);
+        start..start.saturating_add(entry.payload_len)
     }
 
     /// Decodes `entry`'s payload, given exactly the bytes of
@@ -1346,7 +1350,9 @@ pub fn decode_dict_block(bytes: &[u8]) -> Result<Vec<DictEntry>, DidxError> {
         let shared = v(&mut pos)?;
         let suffix = v(&mut pos)?;
         let prev = out.last().map_or(&[][..], |e| e.term.as_slice());
-        if shared > prev.len() as u64 || shared + suffix > TOKEN_MAX_BYTES as u64 {
+        // `shared` is at most 64 once the first test passes, so the
+        // subtraction cannot underflow.
+        if shared > prev.len() as u64 || suffix > TOKEN_MAX_BYTES as u64 - shared {
             return Err(bad(format!("front coding ({shared}, {suffix})")));
         }
         let suffix_bytes = raw

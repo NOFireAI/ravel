@@ -70,6 +70,9 @@ fn stats(tokenizer: TokenizerId) -> CountIndexStats {
 }
 
 type Terms = BTreeMap<Vec<u8>, Vec<(u64, u64)>>;
+/// A term's `(df, rows_total, counts)` as a reader decodes it.
+type Answer = (u64, u64, Vec<(u64, u64)>);
+type BindingEdit = fn(&mut CountIndexBinding);
 
 fn output(total_blocks: u64, terms: &Terms) -> CountIndexOutput {
     CountIndexOutput {
@@ -136,7 +139,7 @@ fn ranged_counts(
     tail: &ParsedTail,
     object: &[u8],
     term: &[u8],
-) -> Result<Option<(u64, u64, Vec<(u64, u64)>)>, DidxError> {
+) -> Result<Option<Answer>, DidxError> {
     let Some(block) = tail.dict_block_for(term) else {
         return Ok(None);
     };
@@ -257,7 +260,7 @@ fn fixture() -> (Vec<u8>, Terms) {
     let mut terms = Terms::new();
     for (i, t) in terms_of_len(300, 9).into_iter().enumerate() {
         let i = i as u64;
-        let counts: Vec<(u64, u64)> = if i % 2 == 0 {
+        let counts: Vec<(u64, u64)> = if i.is_multiple_of(2) {
             (0..total).map(|b| (b, 1 + (b * i) % 40)).collect()
         } else {
             vec![(i % 8, 1 + i), (8 + i % 8, 2)]
@@ -306,7 +309,7 @@ fn real_builder_output_round_trips() {
     for block in 0..20u64 {
         b.begin_block().unwrap();
         for (i, row) in rows.iter().enumerate() {
-            if (block + i as u64) % 3 != 0 {
+            if !(block + i as u64).is_multiple_of(3) {
                 b.add_row(row.iter().map(|s| s.as_bytes())).unwrap();
             }
         }
@@ -581,7 +584,7 @@ fn truncated_or_short_tails_are_typed() {
 #[test]
 fn header_field_mismatch_is_corrupt() {
     let (object, _) = fixture();
-    let fields: [(&str, fn(&mut CountIndexBinding)); 5] = [
+    let fields: [(&str, BindingEdit); 5] = [
         ("tenant_hash", |b| b.tenant_hash[3] ^= 1),
         ("signal", |b| b.signal = 1),
         ("shard", |b| b.shard += 1),
@@ -939,6 +942,15 @@ fn grammar_breaks_under_a_passing_crc_are_corrupt() {
     assert_eq!(block(&[b"a", b"b"]).unwrap().len(), 2);
     assert_eq!(corrupt_section(block(&[b"b", b"a"])), Section::Dict);
     assert_eq!(corrupt_section(block(&[b"a", b"a"])), Section::Dict);
+    // A suffix length of u64::MAX after a shared prefix is refused, not added
+    // to: a valid entry "a", then one sharing its byte.
+    let mut raw = vec![2, 0, 1, b'a', 1, 1, FORM_BITSET, 0, 1, 0, 0, 0, 0, 1];
+    raw.extend_from_slice(&[0xff; 9]);
+    raw.push(0x01);
+    let mut frame = zstd::bulk::compress(&raw, 3).unwrap();
+    let crc = crc32c::crc32c(&frame);
+    frame.extend_from_slice(&crc.to_le_bytes());
+    assert_eq!(corrupt_section(decode_dict_block(&frame)), Section::Dict);
 
     // A payload whose decoded blocks disagree with df, or rows with
     // rows_total.
