@@ -185,10 +185,12 @@ it, and it needs `--scratch-dir`. The bin sets the route from the flag, not
 from `CompactorConfig`'s default (on since ADR-3853's scatter default
 amendment): without `--scatter` the route is off and the call takes the
 two-level or single-level merge. With `--scatter` and without
-`--scatter-scratch-need-percent`, the route's scratch need is 130 percent,
-the two-level merge's figure and the compactor's default before that
-amendment, not its default of 300 since. Every recorded scatter run in this
-directory gives `--scatter-scratch-need-percent 600`. To bring a bucket of a few dozen objects
+`--scatter-scratch-need-percent`, the bin's scratch need is 130 percent
+(its `SCATTER_SCRATCH_NEED_PERCENT` constant), the two-level merge's figure
+and the compactor's default before that amendment, not the compactor's
+default of 300 since. Recorded scatter runs in this directory pass the need
+explicitly: earlier reports give 600, and `scatter-widen-m1.md` is a 300
+percent run. To bring a bucket of a few dozen objects
 onto the route, lower the part and run targets (see "Objects from a
 directory and the run census"):
 
