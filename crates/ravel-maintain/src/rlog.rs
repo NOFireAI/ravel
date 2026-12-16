@@ -1365,6 +1365,33 @@ fn geometry_refusal(
         })
 }
 
+/// Whether a compaction unit the D0 rule leaves on the single-level merge
+/// tries the scatter route first (ADR-3853, widened route amendment): the
+/// route's switch is on, [`CompactorConfig::rlog_scatter_min_unit_rows`] is
+/// `Some(n)`, the plan is resident or fetch-per-pass, the unit holds at least
+/// `n` input records, the unit is `eligible`
+/// ([`scatter::widen_eligible`]) and the route has not `refused_before` a
+/// widened unit of its shard during or after a spill
+/// ([`scatter::widen_refused_before`]). The last two are asked only when
+/// the others hold, so with the knob `None` neither runs.
+fn scatter_widened(
+    config: &CompactorConfig,
+    plan: &MergePlan,
+    eligible: impl FnOnce() -> bool,
+    refused_before: impl FnOnce() -> bool,
+) -> bool {
+    config.rlog_scatter_route
+        && config
+            .rlog_scatter_min_unit_rows
+            .is_some_and(|min| plan.input_records >= min)
+        && matches!(
+            plan.mode,
+            MergeReadMode::Resident | MergeReadMode::FetchPerPass
+        )
+        && eligible()
+        && !refused_before()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn merge_catalogs_with_geometry(
     store: &dyn ObjectStoreBackend,
@@ -1475,6 +1502,28 @@ async fn merge_catalogs_with_geometry(
     let stream_ids: Vec<LogStreamId> = merged.keys().copied().collect();
     let width_ns = clustering.merge_width_ns.max(1);
     let plan = plan_merge(config, catalogs, &stream_ids, width_ns)?;
+    // Only compaction, and L0 format migration through the same
+    // `build_parts`, ask for the D0 refusal or the widened route (ADR-3853,
+    // widened route amendment), and a unit D0 routes is not widened.
+    let (d0, widened) = match geometry {
+        GeometryCheck::Refuse(_) => {
+            let d0 = geometry_refusal(
+                &plan,
+                config.geometry_floor_decoded_rows,
+                catalogs.len(),
+                stream_ids.len(),
+            );
+            let widened = d0.is_none()
+                && scatter_widened(
+                    config,
+                    &plan,
+                    || scatter::widen_eligible(config, catalogs, range_cut),
+                    || scatter::widen_refused_before(bucket),
+                );
+            (d0, widened)
+        }
+        GeometryCheck::Off => (None, false),
+    };
     tracing::info!(
         signal = ?bucket.signal,
         shard = bucket.shard,
@@ -1490,6 +1539,7 @@ async fn merge_catalogs_with_geometry(
         mode = plan.mode.name(),
         input_records = plan.input_records,
         predicted_decoded_rows = plan.predicted_decoded_rows,
+        scatter_widened = widened,
         "rlog merge read mode (compared = the held raw bytes + pass floor + largest hot-stream cursor charge that decided the mode)"
     );
     // `T` is the inputs' footer sum, refused against the part key space before
@@ -1502,39 +1552,45 @@ async fn merge_catalogs_with_geometry(
         )?),
         RangeCut::Off => None,
     };
+    // The scatter route builds a unit D0 routes, or a widened one, in one
+    // pass or refuses it, having published nothing and released its scratch
+    // (ADR-3853 scatter amendment, widened route amendment); a refused unit
+    // runs on below as with the switch off, in two levels for a D0 unit and
+    // single-level for a widened one. Only compaction gets here, and it
+    // keeps every record, so the route does not read `keep`.
+    if let GeometryCheck::Refuse(shared) = geometry
+        && config.rlog_scatter_route
+        && (d0.is_some() || widened)
+    {
+        let unit = scatter::ScatterUnit {
+            store,
+            config,
+            bucket,
+            input_set_hash,
+            dry_run,
+            retain_bytes,
+            catalogs: shared,
+            stream_ids: &stream_ids,
+            range_cut,
+            fallback: if widened {
+                scatter::ScatterFallback::SingleLevel
+            } else {
+                scatter::ScatterFallback::TwoLevel
+            },
+        };
+        if let scatter::ScatterOutcome::Built(merged) =
+            scatter::scatter_merge(&unit, &output).await?
+        {
+            return Ok(merged);
+        }
+    }
     // Only a bucket the D0 refusal would stop merges in two levels, and only
     // when the process has scratch to hold the runs (ADR-3853 D0, D1); every
     // other plan runs single-level as before. Only compaction asks for the
     // refusal, and it keeps every record, so `keep` stops here.
     if let GeometryCheck::Refuse(shared) = geometry
-        && let Some(refusal) = geometry_refusal(
-            &plan,
-            config.geometry_floor_decoded_rows,
-            catalogs.len(),
-            stream_ids.len(),
-        )
+        && let Some(refusal) = d0
     {
-        // The scatter route builds the unit in one pass or refuses it, having
-        // published nothing and released its scratch (ADR-3853 scatter
-        // amendment); a refused unit runs on below as with the switch off.
-        if config.rlog_scatter_route {
-            let unit = scatter::ScatterUnit {
-                store,
-                config,
-                bucket,
-                input_set_hash,
-                dry_run,
-                retain_bytes,
-                catalogs: shared,
-                stream_ids: &stream_ids,
-                range_cut,
-            };
-            if let scatter::ScatterOutcome::Built(merged) =
-                scatter::scatter_merge(&unit, &output).await?
-            {
-                return Ok(merged);
-            }
-        }
         let Some(scratch_root) = config.scratch_root() else {
             return Err(refusal);
         };
@@ -1960,7 +2016,8 @@ fn derive_level_workers(
 /// #3853): the route's switch, and the configuration half of the route's
 /// first check, with range cutting on as compaction always runs it. It
 /// covers nothing about the unit. The merge calls the route only for a unit
-/// whose geometry sends it to the two-level merge, and the route's own
+/// whose geometry sends it to the two-level merge, or one
+/// [`scatter_widened`] admits, and the route's own
 /// checks (among them an input's sort descriptor, its sizing, its lifetime
 /// estimate and its scratch) run there, at merge time.
 pub(crate) fn scatter_route_available(config: &CompactorConfig) -> bool {
