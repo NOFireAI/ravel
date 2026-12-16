@@ -83,8 +83,13 @@ reaches the caller as one of two retryable kinds: a stalled body as
 `StoreError::Timeout` (reqwest's timeout, typed `HttpErrorKind::Timeout`
 and classified at s3.rs:1838-1846), a connection reset or a cut body as
 `StoreError::Transient`. Both kinds are retryable by the taxonomy, but no
-caller on the read path retries them today: the read and the statement
-fail. That holds for an 8 MiB chunk today and would hold for a
+caller on the query read path retries them today: the read and the
+statement fail. One caller elsewhere does: the agents store's
+`AgentStore::read_object_in` (crates/ravel-agents-store/src/publish.rs:502-527)
+retries a whole read on any retryable error, up to 3 attempts
+(`MAX_READ_ATTEMPTS`, publish.rs:87), each from byte 0. With this ADR each
+of those attempts can resume up to 2 times, so an agents read issues at
+most 3 x 3 = 9 requests for one object at or under the cap. That holds for an 8 MiB chunk today and would hold for a
 64 MiB body, which spends more time on the wire per request.
 
 So a whole-object read resumes. When the body of any request of a
@@ -99,10 +104,14 @@ first response's ETag as `If-Match` and never a version id, so an object
 overwritten mid-read fails the `If-Match` as it does today, and no
 `s3:GetObjectVersion` grant is needed. At most 2 resumptions per read;
 the third failure is returned with its own kind, as today. Each resumption is one
-more HTTP request, counted as one by the request tally (ADR-5171). A
-resumed read is checksum-verified over the reassembled bytes against the
-checksum its first response carried, when that checksum is one the
-adapter can recompute, as for a read that did not resume.
+more HTTP request, counted as one by the request tally (ADR-5171).
+
+A resumed read is checksum-verified only when its reassembled bytes are
+the whole object: an object at or under the cap whose one unranged
+response was resumed is verified against the checksum that response
+carried, when the adapter can recompute it, as for a read that did not
+resume. A split read (an object above the cap) stays counted unverified,
+as today, whether or not one of its requests resumed.
 
 Caller-sized ranges (`GetRange::Range`, `Suffix`) do not resume in this
 ADR; their callers keep today's behaviour.
@@ -185,8 +194,9 @@ timeout, and every per-query figure's meaning.
   object has a stored checksum.
 - A stalled connection fails after 10 s of silence instead of at the 20 s
   total timeout, and a whole read whose body fails mid-way resumes instead
-  of failing its statement. Before this ADR no layer retried a mid-body
-  failure.
+  of failing its statement. Before this ADR nothing on the query read path
+  retried a mid-body failure; the agents store retried a whole read from
+  byte 0, and keeps doing so.
 - ADR-1696 names `S3HttpConfig::max_request_body_bytes` in its rule for
   which reads are checksum-verified, and says a read whose object did not
   arrive in one response is counted unverified. T1 amends both: the
