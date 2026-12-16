@@ -905,6 +905,12 @@ def main(argv):
             continue
         v = got[0]
         if v is NOT_APPLICABLE:
+            if band is not None and name in ("shape_failures", "shape_listed"):
+                # A banded shape figure the run could not compute is a miss,
+                # not a pass: prereg.toml bands it for this dataset.
+                print("MISSING %-24s banded, and not computed: %s" % (name, j.notes.get(name, "")))
+                bad += 1
+                continue
             print("N/A     %-24s not applicable: %s" % (name, j.notes.get(name, "")))
             continue
         if v is KEY_MISSING:
