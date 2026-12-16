@@ -127,6 +127,37 @@ pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (15.5, 20.5);
 /// the same rule.
 pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (6.5, 9.0);
 
+/// The note printed when `--enforce-cpu-band` is combined with a flag the
+/// shape's CPU band was not measured under; `None` when nothing needs saying.
+pub fn cpu_band_flags_note(
+    shape: RequestShape,
+    enforce_cpu_band: bool,
+    gzip: bool,
+    declare_typed_columns: bool,
+) -> Option<String> {
+    if !enforce_cpu_band {
+        return None;
+    }
+    let flags: Vec<&str> = [
+        (gzip, "--gzip"),
+        (declare_typed_columns, "--declare-typed-columns"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect();
+    if flags.is_empty() {
+        return None;
+    }
+    let (lo, hi) = shape.expected_cpu_us_per_line();
+    Some(format!(
+        "note: the {} shape's CPU band [{lo}, {hi}] µs/line is stated for the default \
+         flags; runs with {} were not measured against it, so --enforce-cpu-band may \
+         fail a healthy run",
+        shape.name(),
+        flags.join(" and ")
+    ))
+}
+
 /// Whether every value lies inside the inclusive band.
 pub fn inside_band((lo, hi): (f64, f64), values: &[f64]) -> bool {
     !values.is_empty() && values.iter().all(|v| *v >= lo && *v <= hi)

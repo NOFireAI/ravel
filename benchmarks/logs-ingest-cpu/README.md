@@ -69,7 +69,7 @@ CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_prof
 | `--target-bytes N` | server default (8 MiB) | `IngestConfig::target_bytes` of the log router; refused (exit 2) unless `--rows-per-object-band` is also given, because the default bands are stated against 8 MiB |
 | `--max-ingest-buffer-bytes N` | unlimited | ceiling of the ingest byte budget shared by the three routers and the gateway state; 0 leaves it unlimited. It also sets each shard's buffer memory backstop, `max(min(N / 8, 64 MiB), target bytes)` (`buffer_memory_backstop_bytes`, `crates/ravel-ingest/src/config.rs`), so a value under 512 MiB lowers the backstop below 64 MiB and buffers seal on memory before the object estimate. Unlimited resolves to the 64 MiB cap, not to no backstop. The resolved value is reported as `backstop_bytes` |
 | `--replay-requests N` | 200 | requests the request-side replay times |
-| `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped |
+| `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped. The bands are stated for the default flags; with `--gzip` or `--declare-typed-columns` the bench prints a note saying so, and a healthy run may fail |
 
 The bench prints the fixture's measured shape, then a text table per
 repetition and a summary on stderr, and one JSON object on stdout. It exits 1
@@ -293,6 +293,16 @@ rule. The bands cover the default flags only: `--gzip`,
 `--declare-typed-columns` and `stage-timing` runs were not measured against
 them. The summary names the shape and its band and says whether every
 repetition fell inside it; `--enforce-cpu-band` makes that a check.
+
+The bands this one replaced were 27 to 40 µs cluster and 11 to 16 µs grouped,
+from the runs of 2026-12-07 on an x86_64 16 vCPU host: seven cluster runs
+measured 33.17 to 35.66 and seven grouped runs 13.18 to 14.09, on a tree cut
+before the three changes [results-2026-12-07.md](results-2026-12-07.md)
+measures. With them, main at `8ae6b038f` measured 28.54 to 29.87 over nine
+clean cluster runs on an AMD EPYC 7R13 host. On 2026-12-16, on an AMD EPYC
+9R14 host, `8ae6b038f` measured 21.88 to 22.16 cluster and 8.34 to 8.70
+grouped; most of the gap between the two days is the host, not the code. The
+Cause section of [band-2026-12-16.md](band-2026-12-16.md) has the figures.
 
 ## Per-change runs of 2026-12-07
 
