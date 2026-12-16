@@ -36,7 +36,8 @@
 //! starts at most [`MAX_NEED_MORE_BYTES`] before it, and its first two bytes
 //! are the grammar version u16, under the entry's crc32c. Only once the
 //! container version, kind and grammar version are known does the parse
-//! check kind 1's directory shape, the header and the sections.
+//! decode the header and check its fields, kind 1's directory shape and the
+//! sections.
 //!
 //! No writer emits this format yet: #5268 adds the writer and #5267 the
 //! reader.
@@ -805,9 +806,9 @@ fn check_crc(bytes: &[u8], want: u32, section: Section) -> Result<(), DidxError>
 /// version; then the header's binding kind, column, token class and
 /// tokenizer identifier, the header's binding against `expected`, kind 1's
 /// directory shape, the rest of META, and only then OBJECTS (against the
-/// header's digest) and SPARSE (decision 4 (b) and (c)). A `NeedMore` comes
-/// only after every check the bytes given allow, and never for more than
-/// [`MAX_NEED_MORE_BYTES`].
+/// header's digest) and SPARSE (decision 4 (b) and (c)). The `NeedMore` for
+/// OBJECTS comes after every check before it, the binding included, and no
+/// `NeedMore` asks for more than [`MAX_NEED_MORE_BYTES`].
 pub fn parse_tail(
     tail: &[u8],
     object_size: u64,
@@ -981,8 +982,10 @@ fn find_meta(bytes: &[u8], prefix_offset: u64) -> Result<DirEntry, DidxError> {
         )));
     }
     let mut metas = bytes
-        .chunks_exact(DIR_ENTRY_LEN)
-        .map(dir_entry)
+        .as_chunks::<DIR_ENTRY_LEN>()
+        .0
+        .iter()
+        .map(|e| dir_entry(e))
         .filter(|e| e.kind == section_kind::META);
     let (Some(meta), None) = (metas.next(), metas.next()) else {
         return Err(bad("not exactly one META entry".into()));
