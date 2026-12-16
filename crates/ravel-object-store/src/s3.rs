@@ -99,13 +99,14 @@
 //!   returns the stored checksum only on an *unranged* GET (MinIO and RustFS
 //!   drop it whenever a `Range` header is present), so [`GetRange::Full`]
 //!   starts with one unranged request whose body is read up to
-//!   [`S3HttpConfig::max_request_body_bytes`] ([`S3Store::get_whole_object`]).
+//!   [`S3HttpConfig::max_whole_read_bytes`] ([`S3Store::get_whole_object`]).
 //!   An object that fits arrives in that one response with its checksum and
-//!   is verified; a larger one is cut there, finished with ranged requests,
-//!   and counted on [`S3Store::get_unverified`] rather than verified. Every
-//!   commit-family record is orders of magnitude below that bound, so it is
-//!   always one request and verifiable wherever the endpoint stored a
-//!   checksum this adapter can recompute.
+//!   is verified; a larger one is cut there,
+//!   finished with ranged requests, and counted on
+//!   [`S3Store::get_unverified`] rather than verified. Every commit-family
+//!   record is orders of magnitude below the default of that setting, so at
+//!   the default it is one response and verifiable wherever the endpoint
+//!   stored a checksum this adapter can recompute.
 //! - **Multipart completion is unconditional.** `object_store` 0.14's
 //!   `put_multipart_opts` takes a `PutMultipartOptions` carrying tags,
 //!   attributes, and extensions --- no `PutMode` --- so no
@@ -236,52 +237,64 @@ pub(crate) fn put_fan_out(len: usize, mode: &PutMode) -> usize {
 /// handle the read keeps no more in flight than the permits it holds.
 const WHOLE_OBJECT_GET_CONCURRENCY: usize = 4;
 
-/// Transfer rate the per-request body bound is sized against: 5 Mbps
+/// Transfer rate the multipart part size is checked against: 5 Mbps
 /// (0.625 MB/s), roughly 2000x below this deployment's line rate (same-region
 /// S3 from an r6a.4xlarge, up to 10 Gbps sustained).
 ///
-/// This is a *floor*, not an estimate: it is the rate below which a request is
-/// treated as failed rather than slow. Sizing the bound against it is what lets
-/// [`S3HttpConfig::request_timeout`] stay a fixed number while the objects
-/// Ravel reads do not — see that field for the arithmetic.
+/// The compile-time assertion below states the check: one
+/// [`MULTIPART_PART_SIZE`] part at this rate, plus
+/// [`REQUEST_OVERHEAD_ALLOWANCE`], is inside the default
+/// [`S3HttpConfig::request_timeout`].
 pub const FLOOR_TRANSFER_BYTES_PER_SEC: u64 = 625_000;
 
-/// The share of [`S3HttpConfig::request_timeout`] reserved for everything that
-/// is not body transfer: TCP connect, the TLS handshake, and S3's
-/// time-to-first-byte on a degraded path. Deducted before
-/// [`S3HttpConfig::max_request_body_bytes`] converts what is left into bytes at
-/// [`FLOOR_TRANSFER_BYTES_PER_SEC`].
+/// Transfer rate the upper limit of [`S3HttpConfig::max_whole_read_bytes`] is
+/// computed at: 4.8 MB/s (38.4 Mbps).
+/// [`S3HttpConfig::max_whole_read_bytes_limit`] is this rate times what is
+/// left of [`S3HttpConfig::request_timeout`] after
+/// [`REQUEST_OVERHEAD_ALLOWANCE`]: 67 200 000 bytes at the default 20 s, which
+/// admits a 64 MiB cap (67 108 864 bytes).
+pub const WHOLE_READ_TRANSFER_BYTES_PER_SEC: u64 = 4_800_000;
+
+/// The share of [`S3HttpConfig::request_timeout`] set aside for everything that
+/// is not body transfer (TCP connect, the TLS handshake, and S3's
+/// time-to-first-byte) in the two compile-time assertions below and in
+/// [`S3HttpConfig::max_whole_read_bytes_limit`].
 ///
-/// Twice the 3 s [`S3HttpConfig::connect_timeout`], so a connect that consumes
-/// its whole budget still leaves room for a slow first byte.
+/// Twice the 3 s [`S3HttpConfig::connect_timeout`].
 const REQUEST_OVERHEAD_ALLOWANCE: Duration = Duration::from_secs(6);
 
-/// Floor on [`S3HttpConfig::max_request_body_bytes`]. Below roughly this size
-/// the per-request round trip dominates the transfer, so a whole-object read
-/// split this finely costs more in requests than the bound buys back. A
-/// `request_timeout` configured so tight that the floor binds (under
-/// `REQUEST_OVERHEAD_ALLOWANCE + 1 MiB / FLOOR_TRANSFER_BYTES_PER_SEC`, about
-/// 7.7 s) cannot satisfy the floor-bandwidth criterion at any non-degenerate
-/// chunk size; the default satisfies it with margin, and the compile-time
-/// assertion below pins that.
-const MIN_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+/// The smallest [`S3HttpConfig::max_whole_read_bytes`] the adapter uses:
+/// 1 MiB. [`S3HttpConfig::effective_max_whole_read_bytes`] raises a smaller
+/// setting to it, and `ravel-server` refuses one at startup. A cap of zero
+/// would never advance [`S3Store::get_whole_object`]'s range loop.
+pub const MIN_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// The [`S3HttpConfig::max_whole_read_bytes`] default: 8 MiB.
+pub const DEFAULT_MAX_WHOLE_READ_BYTES: usize = 8 * 1024 * 1024;
 
 /// The [`S3HttpConfig::request_timeout`] default, named so the compile-time
-/// check below can state the criterion against it.
+/// checks below can state their criteria against it.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-// The criterion `request_timeout`'s doc comment states, checked at compile time
-// rather than left to a reader re-deriving it: the largest body any single
-// request carries (`MULTIPART_PART_SIZE`, the cap on both the multipart part
-// size and the whole-object read chunk) transfers inside the default timeout at
-// FLOOR_TRANSFER_BYTES_PER_SEC, with REQUEST_OVERHEAD_ALLOWANCE left over for
-// connect, TLS, and time-to-first-byte. Lowering the default timeout or raising
+// One multipart part (`MULTIPART_PART_SIZE`) transfers inside the default
+// `request_timeout` at FLOOR_TRANSFER_BYTES_PER_SEC, with
+// REQUEST_OVERHEAD_ALLOWANCE left over. Lowering the default timeout or raising
 // the part size without re-deriving the pair fails the build here.
 const _: () = assert!(
     (MULTIPART_PART_SIZE as u64).div_ceil(FLOOR_TRANSFER_BYTES_PER_SEC)
         + REQUEST_OVERHEAD_ALLOWANCE.as_secs()
         <= DEFAULT_REQUEST_TIMEOUT.as_secs()
 );
+
+// The default whole-read cap transfers inside the default `request_timeout` at
+// WHOLE_READ_TRANSFER_BYTES_PER_SEC, with REQUEST_OVERHEAD_ALLOWANCE left over,
+// and is not below the floor the adapter clamps to.
+const _: () = assert!(
+    (DEFAULT_MAX_WHOLE_READ_BYTES as u64).div_ceil(WHOLE_READ_TRANSFER_BYTES_PER_SEC)
+        + REQUEST_OVERHEAD_ALLOWANCE.as_secs()
+        <= DEFAULT_REQUEST_TIMEOUT.as_secs()
+);
+const _: () = assert!(DEFAULT_MAX_WHOLE_READ_BYTES >= MIN_REQUEST_BODY_BYTES);
 
 /// How [`S3Store`] sources AWS credentials (ADR-0106).
 ///
@@ -705,42 +718,25 @@ fn is_loopback_authority(rest: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct S3HttpConfig {
     /// Overall per-request timeout: connect through response-body-complete.
+    /// Default 20 s; `object_store`'s inherited default is 30 s.
     ///
-    /// Inherited default is 30 s. It must stay above the tail of the single
-    /// largest request on the wire — an 8 MiB multipart part
-    /// ([`MULTIPART_PART_SIZE`]) or a whole-object GET — even on a badly
-    /// degraded connection.
+    /// It bounds every request this adapter sends, whatever its size. Two
+    /// compile-time assertions next to [`MULTIPART_PART_SIZE`] relate the
+    /// default to the sizes this crate chooses: one multipart part fits it at
+    /// [`FLOOR_TRANSFER_BYTES_PER_SEC`], and the default
+    /// [`S3HttpConfig::max_whole_read_bytes`] fits it at
+    /// [`WHOLE_READ_TRANSFER_BYTES_PER_SEC`], each after
+    /// [`REQUEST_OVERHEAD_ALLOWANCE`]. Nothing sizes a request from this field
+    /// at run time except the upper limit of the whole-read cap
+    /// ([`S3HttpConfig::max_whole_read_bytes_limit`]): a single PUT, a
+    /// caller-sized range and a whole-object read at or under the cap each go
+    /// out as one request, and this timeout ends one that outlasts it. A GET
+    /// whose response body it ends part-way is continued by `object_store`
+    /// with a ranged re-request ([`S3Store::get_one`]).
     ///
-    /// **The largest case is the read side, and it is bounded rather than
-    /// assumed.** A whole-object read is the only request whose size is set by
-    /// the data instead of by this crate: `max_l1_part_bytes` defaults to
-    /// 256 MiB, 32x an 8 MiB part, so a fixed timeout sized for a part cannot
-    /// also cover an unranged GET read to its end. [`S3Store::get`] therefore
-    /// never reads one to its end: [`GetRange::Full`] reads at most
-    /// [`S3HttpConfig::max_request_body_bytes`] from its one unranged request,
-    /// dropping the rest, and serves any remainder as ranged requests of at
-    /// most that size, which is derived from *this field* — so the criterion
-    /// holds for whatever value is configured here, not only for the default.
-    ///
-    /// The arithmetic, for the largest request rather than the smallest: at the
-    /// default 20 s, [`REQUEST_OVERHEAD_ALLOWANCE`] takes 6 s for connect, TLS,
-    /// and time-to-first-byte, leaving 14 s of transfer. At a pathological
-    /// ~5 Mbps ([`FLOOR_TRANSFER_BYTES_PER_SEC`], 0.625 MB/s, ~2000x below this
-    /// box's line rate) that carries 8.75 MB, and the bound is capped at
-    /// [`MULTIPART_PART_SIZE`] (8 MiB = 8.39 MB, ~13.4 s at the floor) so read
-    /// and write share one largest-request-on-the-wire. A 256 MiB L1 compaction
-    /// part is then 32 requests that each fit the timeout, not one ~410 s
-    /// request against a 20 s ceiling that can only time out and burn the retry
-    /// budget re-attempting a request that never fits. A compile-time assertion
-    /// next to those constants pins the inequality.
-    ///
-    /// 20 s also cuts a hung connection's slot occupancy by a third versus the
-    /// inherited 30 s. It is deliberately still conservative: there is no
-    /// tail-latency measurement in this repo to justify going lower (toward
-    /// ~10 s), and a timeout below the real tail turns a slow-but-succeeding
-    /// request into a retry storm. Tighten only with a measurement — and note
-    /// that tightening it also shrinks `max_request_body_bytes`, so a
-    /// whole-object read pays it back in extra requests.
+    /// There is no tail-latency measurement in this repo to justify a lower
+    /// value, and a timeout below the real tail turns a slow-but-succeeding
+    /// request into a retry storm.
     pub request_timeout: Duration,
     /// TCP + TLS connect-phase timeout.
     ///
@@ -786,36 +782,41 @@ pub struct S3HttpConfig {
     /// and counted on [`S3Store::get_unverified`] instead of verified. It is
     /// the switch for an endpoint that rejects the header outright.
     pub request_stored_checksum: bool,
+    /// The whole-object read cap: a [`GetRange::Full`] read of an object at or
+    /// under it is one request, and a larger object is split at it into
+    /// `ceil(size / cap)` requests ([`S3Store::get_whole_object`]). Default
+    /// [`DEFAULT_MAX_WHOLE_READ_BYTES`], 8 MiB.
+    ///
+    /// The store uses [`S3HttpConfig::effective_max_whole_read_bytes`], which
+    /// clamps this value. A caller-supplied [`GetRange::Range`] or
+    /// [`GetRange::Suffix`] is not split at it.
+    pub max_whole_read_bytes: usize,
 }
 
 impl S3HttpConfig {
-    /// The largest body a single request may carry and still finish inside
-    /// [`S3HttpConfig::request_timeout`] at [`FLOOR_TRANSFER_BYTES_PER_SEC`],
-    /// after [`REQUEST_OVERHEAD_ALLOWANCE`] is set aside for connect, TLS, and
-    /// time-to-first-byte.
-    ///
-    /// This is what makes the timeout's criterion something the code satisfies
-    /// rather than something the doc asserts: [`S3Store::get`] reads at most
-    /// this many bytes from the unranged first request of a [`GetRange::Full`]
-    /// read and splits the rest into ranged requests of at most this many
-    /// bytes, so no request reads more than the timeout can carry. Capped
-    /// at [`MULTIPART_PART_SIZE`] so the read and write paths share one largest
-    /// request, and floored at [`MIN_REQUEST_BODY_BYTES`] so an extremely tight
-    /// configured timeout degrades into more requests rather than into
-    /// unboundedly many.
-    ///
-    /// A caller-supplied [`GetRange::Range`] is *not* bounded by this: the
-    /// caller asked for exactly those bytes, and silently splitting a range the
-    /// caller sized itself would hide the cost from the code that chose it.
-    pub fn max_request_body_bytes(&self) -> usize {
+    /// The largest [`S3HttpConfig::max_whole_read_bytes`] this configuration
+    /// admits: what [`S3HttpConfig::request_timeout`] less
+    /// [`REQUEST_OVERHEAD_ALLOWANCE`] carries at
+    /// [`WHOLE_READ_TRANSFER_BYTES_PER_SEC`]. 67 200 000 bytes at the default
+    /// 20 s, and zero for a timeout at or under the allowance.
+    pub fn max_whole_read_bytes_limit(&self) -> usize {
         let transfer_budget = self
             .request_timeout
             .saturating_sub(REQUEST_OVERHEAD_ALLOWANCE);
         let millis = u64::try_from(transfer_budget.as_millis()).unwrap_or(u64::MAX);
-        let bytes = millis.saturating_mul(FLOOR_TRANSFER_BYTES_PER_SEC) / 1000;
-        usize::try_from(bytes)
-            .unwrap_or(usize::MAX)
-            .clamp(MIN_REQUEST_BODY_BYTES, MULTIPART_PART_SIZE)
+        let bytes = millis.saturating_mul(WHOLE_READ_TRANSFER_BYTES_PER_SEC) / 1000;
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// The cap [`S3Store`] splits a whole-object read at:
+    /// [`S3HttpConfig::max_whole_read_bytes`] lowered to
+    /// [`S3HttpConfig::max_whole_read_bytes_limit`] and then raised to
+    /// [`MIN_REQUEST_BODY_BYTES`], so the floor wins where the two bounds
+    /// cross (a `request_timeout` under about 6.2 s).
+    pub fn effective_max_whole_read_bytes(&self) -> usize {
+        self.max_whole_read_bytes
+            .min(self.max_whole_read_bytes_limit())
+            .max(MIN_REQUEST_BODY_BYTES)
     }
 }
 
@@ -829,6 +830,7 @@ impl Default for S3HttpConfig {
             http2_keep_alive_timeout: Duration::from_secs(10),
             upload_integrity: UploadIntegrity::Off,
             request_stored_checksum: true,
+            max_whole_read_bytes: DEFAULT_MAX_WHOLE_READ_BYTES,
         }
     }
 }
@@ -927,11 +929,10 @@ pub(crate) fn list_http_client(
 pub struct S3Store {
     store: AmazonS3,
     page_size: usize,
-    /// Largest body [`S3Store::get_whole_object`] asks for in one request,
-    /// resolved once from the [`S3HttpConfig`] this store was built with
-    /// ([`S3HttpConfig::max_request_body_bytes`]) so the per-request derivation
-    /// is not repeated on every read.
-    max_get_chunk: usize,
+    /// The cap [`S3Store::get_whole_object`] splits a whole-object read at:
+    /// [`S3HttpConfig::effective_max_whole_read_bytes`] of the
+    /// [`S3HttpConfig`] this store was built with.
+    max_whole_read: usize,
     /// `Some` only when [`S3Config::credentials_file`] was set; kept
     /// alongside the `AmazonS3` client (which holds its own clone as an
     /// opaque `object_store::CredentialProvider` trait object) purely so
@@ -1115,7 +1116,7 @@ impl S3Store {
         Ok(S3Store {
             store,
             page_size: LIST_PAGE_SIZE,
-            max_get_chunk: http.max_request_body_bytes(),
+            max_whole_read: http.effective_max_whole_read_bytes(),
             credential_provider,
             instance_role_provider,
             multipart_abort_failures: AtomicU64::new(0),
@@ -2399,9 +2400,8 @@ impl S3Store {
         pin: Option<&Pin>,
     ) -> Result<PinnedRead, StoreError> {
         let os_range = match range {
-            // The one request whose size the caller does not choose, so the one
-            // that has to be bounded here to stay inside
-            // `S3HttpConfig::request_timeout`.
+            // The one read whose size the caller does not choose: split at the
+            // whole-read cap.
             GetRange::Full => return self.get_whole_object(key, pin).await,
             GetRange::Range(start, end) => {
                 if start >= end {
@@ -2434,6 +2434,13 @@ impl S3Store {
     /// unread and the returned chunk holds exactly `body_limit` bytes. `None`
     /// reads the whole body, which is only safe for a request whose size this
     /// adapter or its caller already bounded with a range.
+    ///
+    /// A body that fails after the response headers is continued by
+    /// `object_store` itself (`retry_stream` in its `client/get.rs`), for a
+    /// whole-object read and a caller-sized one alike: it re-requests the
+    /// bytes not received, by range and under this request's options, and
+    /// returns the body's error when that response's ETag differs from the
+    /// first one's. Nothing here retries or resumes a body.
     async fn get_one(
         &self,
         key: &str,
@@ -2488,6 +2495,10 @@ impl S3Store {
     /// `chunk` must be a response that carried the *entire* object; a caller
     /// that assembled the object from several ranged responses has no
     /// whole-object body to check and passes `None`, which counts unverified.
+    /// A response whose body `object_store` continued after a failure
+    /// ([`S3Store::get_one`]) is still that one response: its observation is
+    /// the first response's, and the checksum is recomputed over the body as
+    /// `object_store` reassembled it.
     fn verify_full_read(&self, key: &str, chunk: Option<&GetChunk>) -> Result<(), StoreError> {
         if let Some(chunk) = chunk
             && let Some(observation) = chunk.observation.as_ref()
@@ -2502,32 +2513,21 @@ impl S3Store {
         Ok(())
     }
 
-    /// [`GetRange::Full`] as bounded requests: complete-object semantics for
-    /// the caller, no single request reading more than
-    /// [`S3HttpConfig::max_request_body_bytes`].
-    ///
-    /// An unranged GET is the only request this adapter issues whose size the
-    /// data decides rather than this crate, so read to its end it is the one
-    /// that can outgrow [`S3HttpConfig::request_timeout`] — a 256 MiB L1
-    /// compaction part cannot finish inside 20 s at the floor rate the timeout
-    /// is sized against, and retrying it only re-runs a request that never
-    /// fits. Cutting it at the bound and splitting the rest makes every request
-    /// one the timeout can carry.
+    /// [`GetRange::Full`]: complete-object semantics for the caller, split at
+    /// the whole-read cap ([`S3HttpConfig::max_whole_read_bytes`], as
+    /// [`S3HttpConfig::effective_max_whole_read_bytes`] clamps it).
     ///
     /// **The first request is unranged.** An endpoint returns the stored
     /// checksum only on a response to an unranged GET: MinIO, and RustFS which
     /// derives from it, drop `x-amz-checksum-*` whenever a `Range` header is
     /// present, whatever the range covers. So the first request asks for the
     /// whole object and its body is read through [`read_body_capped`], which
-    /// stops after [`S3HttpConfig::max_request_body_bytes`] and drops the rest
-    /// of the response unread. The bound on what one request moves and on what
-    /// this call buffers from it is therefore the same as a ranged first
-    /// request's; what differs is that an object that fits (every commit
-    /// record, footer and index object) arrives in one response that carries
-    /// its checksum, and is verified.
+    /// stops at the cap and drops the rest of the response unread. An object
+    /// at or under the cap is served by that one response, which carries its
+    /// checksum, and is verified.
     ///
-    /// **Cost.** An object at or below the chunk size is exactly one request,
-    /// with no HEAD before it; above it, `ceil(size / chunk)` requests, the
+    /// **Cost.** An object at or under the cap is exactly one request, with no
+    /// HEAD before it; above it, `ceil(size / cap)` requests, the
     /// first being the truncated unranged one and the rest ranged, up to
     /// [`WHOLE_OBJECT_GET_CONCURRENCY`] of them in flight, and no more than the
     /// permits a scheduled handle's read holds once it has widened its budget
@@ -2536,15 +2536,15 @@ impl S3Store {
     /// object's size apart from one extra set of response headers per
     /// additional request and whatever the endpoint had already sent of the
     /// abandoned first body before the connection was dropped; neither figure
-    /// counts `object_store`'s internal retries, which sit inside each request.
+    /// counts `object_store`'s internal retries, which sit inside each request
+    /// and include the ranged re-request that continues a body that failed
+    /// part-way ([`S3Store::get_one`]).
     /// Dropping an unread body closes that connection rather than returning it
-    /// to the pool, which only an object above the chunk size pays.
+    /// to the pool, which only an object above the cap pays.
     ///
     /// **One version, or an error.** Every request after the first carries the
     /// first's ETag as an `If-Match`, so an object overwritten mid-read fails
-    /// the read instead of splicing two versions into one buffer. Data objects
-    /// are immutable, so this is a guard on the mutable-pointer keys, and those
-    /// are small enough to take the single-request path anyway.
+    /// the read instead of splicing two versions into one buffer.
     ///
     /// **Caller-supplied pin.** With `pin` set (the `get_pinned` path) the
     /// *first* request carries it too, and a refused precondition stays a
@@ -2556,9 +2556,9 @@ impl S3Store {
         key: &str,
         pin: Option<&Pin>,
     ) -> Result<PinnedRead, StoreError> {
-        let chunk = self.max_get_chunk as u64;
+        let cap = self.max_whole_read as u64;
         let first = self
-            .get_one(key, None, pin, Some(self.max_get_chunk))
+            .get_one(key, None, pin, Some(self.max_whole_read))
             .await?;
 
         let total_size = first.total_size;
@@ -2578,7 +2578,7 @@ impl S3Store {
         let mut ranges = Vec::new();
         let mut offset = first.data.len() as u64;
         while offset < total_size {
-            let end = (offset + chunk).min(total_size);
+            let end = (offset + cap).min(total_size);
             ranges.push(offset..end);
             offset = end;
         }
@@ -3801,6 +3801,13 @@ mod tests {
         assert_ne!(
             configured, inherited,
             "the request timeout must be deliberately set, not inherited (30s)"
+        );
+        // No stall timeout: reqwest's `read_timeout` also bounds a PUT from
+        // send to response headers, whatever its upload progress.
+        assert_eq!(
+            builder.get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::ReadTimeout)),
+            None,
+            "the data-plane client must carry no read timeout"
         );
     }
 
