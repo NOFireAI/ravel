@@ -22,6 +22,11 @@ file lacks and that has no default, 64 on bad usage):
   const NAME            print one of the pinned constants below (the
                         searchbench URL and commit, the corpus URI, region
                         and size)
+
+judge and compare-rows also import it for what they share: tag ranges
+(norm_tag, expand_tags), what a statement's text says about its order
+(ts_topk) and the tie-aware comparison of two answers (compare_answers,
+ADR-5173 decision 3).
 """
 
 import json

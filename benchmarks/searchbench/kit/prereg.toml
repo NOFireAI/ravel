@@ -2,6 +2,13 @@
 # is [min, max], inclusive. A figure a dataset has no band for is printed as
 # REPORT and not judged. judge refuses a band naming a figure it does not
 # emit, and an unknown key.
+#
+# A [shape.<dataset>] table names the statements pre-registered to take the
+# threshold route (ADR-5173) and what the plan-shape rule needs. The
+# [topk.<dataset>.<cold|hot>.<Qnn|all>] tables band one statement's figures on
+# a kind of try, and [topk.<dataset>.every_try.<figure>] one figure on every
+# try of every such statement. A topk table with an `assumption` is reported
+# and never failed.
 
 [meta]
 # Statements the driver runs, in each round's result JSON and results log.

@@ -18,7 +18,9 @@ cut. A cut is the last ts value of an answer that holds its full LIMIT, and
 the first one under an OFFSET. Any other ts value lies wholly inside the
 answer, so its rows must match, in any order among themselves. A statement
 with a further sort key is compared row for row, in order: where that order
-is still not total, a tie can fail here.
+is still not total, a tie can fail here. An answer whose ts cells are not in
+the statement's order, or that holds more rows than its LIMIT, differs from
+every other.
 
 Every answer of both runs is compared with the first answer of FIRST, so the
 tries of one run are compared with each other too. One line is printed per

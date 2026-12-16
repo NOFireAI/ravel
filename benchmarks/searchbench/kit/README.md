@@ -16,7 +16,8 @@ repository's adapter (`benchmarks/searchbench/ravel/`) into the clone as
 | `box/body_precheck.py` | On `otel_logs_1b`, before the driver: counts `Body` values over `ravel-cli load`'s 65,536-byte cap. One over the cap fails the box at step `body-precheck`, since the loader would stop the whole load there. |
 | `fetch.sh RUN_ID` | Downloads `out/`, refuses a failed run, runs `judge` and the hits check. |
 | `judge` | Asserts the run's figures against `prereg.toml`. |
-| `prereg.toml` | The pre-registered bands per dataset. |
+| `prereg.toml` | The pre-registered bands per dataset, and for `otel_logs_1b` the threshold-route statements and their per-statement band tables (ADR-5173). |
+| `compare-rows FIRST SECOND` | Compares the rows two runs returned for the `ORDER BY ts LIMIT k` statements, tie-aware (ADR-5173 decision 3). Not part of `fetch.sh`. |
 | `teardown.sh RUN_ID [--yes]` | Empties the data bucket and terminates a leftover instance. |
 | `lanes.sh` | Runs named statements cold in several GET-permit and SQL-partition cells against a kept tenant, then runs `lanes-judge`. Not part of the launch flow. |
 | `lanes-judge` | Asserts a lane session's figures against `lanes-prereg.toml` and prints the verdict. |
@@ -99,6 +100,97 @@ on every try, such as a suffix probe that overlaps BLOCKS (issue #5115), adds
 the same bytes to both tries and dilutes the drop. A LEAK on a TopK or
 late-materialization statement is inspected per phase before it is believed.
 
+One more exemption applies to a pair of compared tries, not to a statement
+(ADR-5087 decision 4, threshold-scan text): when the hot try or its cold try
+reports `segmentsSkippedByThreshold` or `blocksSkippedBeforeFetch` above 0,
+the scan entry's bytes (`scanS3GetWireBytes`) are left out of both tries'
+data bytes, and nothing else is. Which blocks a threshold scan skips depends
+on when the bound rises, which varies from try to try, so its scan bytes say
+nothing about a cache. Every other check stays, including the plan phase's
+whole-object bytes: a hot try at half its cold try's plan whole-object bytes
+is a LEAK whatever it skipped. The key is the stats line, never the
+statement's text. The probe phase's tail-section bytes sit inside the scan
+entry's bytes and are already left out, so they come off once. A compared
+line with no `scanS3GetWireBytes` is an ERROR, not 0. `leak_scan_exempt`
+counts, per round, the statements with such a pair (band on 1B: 0 to 24, Q68
+to Q75 over 3 rounds). Such a statement is not counted in `leak_unchecked`.
+
+## The threshold route (ADR-5173)
+
+`prereg.toml`'s `[shape.<dataset>]` table names the statements whose plan is
+pre-registered to take the threshold route (`Q68-Q75` on `otel_logs_1b`) and
+the partition count P. `/api/v1/sql` returns no explain line, so `judge`
+cannot read `topk_threshold=` from a plan: the table is the registration, and
+the direction comes from the statement's text in the results log. A statement
+the table names whose text is not `ORDER BY ts ... LIMIT k` fails.
+
+The plan-shape rule (decision 6) runs on every try of those statements. A
+`SHAPE` line fails the run and counts in `shape_failures`:
+
+- `thresholdUnitsFetched` less `thresholdUnitsDecoded` outside 0 to 2 x P;
+- `planWholeObjectWireBytes` above 0: the statement took the whole-object
+  fallback, and a last `SHAPE` line lists every such statement by name;
+- under `ORDER BY ts DESC`, `thresholdUnitGetRequests` above 2 x
+  `thresholdUnitsFetched`, or `thresholdUnitWireBytes` above
+  `thresholdUnitsFetched` x the tenant's largest row group;
+- a stats line without a key the rule reads. A missing key is never 0.
+
+An `ORDER BY ts ASC` try above the two descending budgets is printed as
+`LISTED`, counted in `shape_listed` and not failed: its unit is a run of
+several row groups.
+
+The largest row group is `largest_row_group_bytes` in the `[shape.<dataset>]`
+table, in wire bytes. No kit tool prints it: the operator reads it off the
+loaded tenant and stamps it before judging. The shipped `prereg.toml` leaves
+it unset, and `judge` then fails a run with descending threshold-route tries,
+naming the key, so the unit-wire budget is never skipped in silence. A
+unit-wire overrun also fails where the ADR allows one for an object in the
+coverage crossover case; a stats line cannot show that case, so the line says
+to check it by hand.
+
+After the figure table `judge` prints one row per statement, try kind and
+figure from the `[topk.<dataset>.cold.<Qnn>]` and `[topk.<dataset>.hot.<Qnn>]`
+tables (`units_fetched`, `unit_wire_bytes`, `wire_less_unplanned_bytes`,
+`wire_bytes`, `http_gets`, `wall_s`), an `all` row per kind that sums the
+eight statements try for try, and the `[topk.<dataset>.every_try.<figure>]`
+rows (`unplanned_segments_opened`, `rows`). A cold row reads each round's
+first try and a hot row every later try, each against the band; the wall rows
+read the first try and the faster later try of each round. The bands are the
+predictions of ADR-5173's tables, in bytes, requests and seconds.
+
+| Row | Meaning |
+|---|---|
+| `PASS`, `MISS` | Every try the row reads is inside the band, or one is not. |
+| `ASSUMED` | The table carries an `assumption`. The row is reported as inside or OUTSIDE and never fails. Q74's tables carry one, and so the `all` rows that sum Q74 are reported the same way. |
+| `MISSING` | A try the row reads has no stats line or no such key. It fails, on an assumed row too. |
+
+`fast_path_rejected_topk_threshold`, the overlap depth and `plan_full_reads`
+appear only in an explain line or a server metric, which a kit run does not
+fetch. They are not judged here.
+
+## Comparing two runs' rows
+
+The adapter appends every answered statement's rows to `rows.jsonl`, and the
+box keeps each round's slice as `out/round-N.rows.jsonl`. `compare-rows`
+reads two fetched `out/` directories (or two `rows.jsonl` files) and, for each
+`ORDER BY ts ... LIMIT k` statement, compares every answer of both runs with
+the first answer of the first run:
+
+```sh
+benchmarks/searchbench/kit/compare-rows runs/RUN_A/out runs/RUN_B/out
+benchmarks/searchbench/kit/compare-rows --statements "Q68-Q75" --answers 9 runs/RUN_A/out runs/RUN_B/out
+```
+
+Two answers are the same when they hold the same multiset of `ts` values and
+the same rows for every `ts` value that is not at a cut. The cut is the last
+`ts` value of an answer that holds its full LIMIT (and the first one under an
+OFFSET): SQL does not say which of the rows tying there are returned. A row
+whose `ts` is unique, or a tie wholly inside the answer, must match. A
+statement with a further sort key is compared row for row. `--answers N`
+fails a run that holds another number of answers for a statement (9 for three
+rounds of three tries). It exits 0 when every statement is the same, 1 on any
+`DIFF`, 2 on an input it cannot read.
+
 The tail-cache ratio is judged per phase: `hot_tail_section_ratio_plan`,
 `hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex` each sum
 the common-set statements' larger hot try's bytes for that phase, as a
@@ -143,8 +235,8 @@ teardown record (`runs/<run-id>/teardown.json` locally and `in/teardown.json`
 in S3) before it reports success. If it cannot write the record, it
 terminates the instance and exits 1.
 
-A run's evidence (`out/`: result JSON, results logs, stats lines, the load
-record, `body-precheck.json`, the server stamps, the environment) stays under
+A run's evidence (`out/`: result JSON, results logs, stats lines, each
+round's returned rows, the load record, `body-precheck.json`, the server stamps, the environment) stays under
 `s3://<bucket>/<prefix>/runs/<run-id>/`. No kit script deletes it, and the
 bucket needs no lifecycle rule that expires it: a report cites that prefix,
 and `fetch.sh` keeps a local copy under `runs/<run-id>/`.
