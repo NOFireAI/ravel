@@ -10129,17 +10129,19 @@ mod tenant_kms_dispatch_tests {
     async fn refused_merge_cursor_budget_makes_no_store_request() {
         let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
         let file = kms_file();
-        for (value, expected) in [
-            (
-                "0",
-                "--merge-cursor-budget-bytes must be greater than 0".to_string(),
-            ),
-            (
+        let mut cases = vec![(
+            "0",
+            "--merge-cursor-budget-bytes must be greater than 0".to_string(),
+        )];
+        let host_known = ravel_maintain::detect_host_memory_total_bytes().is_some();
+        if host_known {
+            cases.push((
                 "18446744073709551615",
                 "--merge-cursor-budget-bytes 18446744073709551615 at 1 concurrent buckets needs"
                     .to_string(),
-            ),
-        ] {
+            ));
+        }
+        for (value, expected) in cases {
             let mut command = COMPACT_TENANT.to_vec();
             command.extend(["--merge-cursor-budget-bytes", value]);
             let (result, _log) = run_command_logged(&endpoint, &file, &command).await;
@@ -10149,6 +10151,19 @@ mod tenant_kms_dispatch_tests {
                 "value {value}: {err}"
             );
             assert_no_store_request(&fake);
+        }
+        if !host_known {
+            // No readable host memory: the host check is skipped, so the
+            // oversized value passes it and the run reaches a later refusal.
+            let mut command = COMPACT_TENANT.to_vec();
+            command.extend(["--merge-cursor-budget-bytes", "18446744073709551615"]);
+            let (result, _log) = run_command_logged(&endpoint, &file, &command).await;
+            let err = result.expect_err("a later refusal");
+            assert!(
+                !err.to_string()
+                    .starts_with("--merge-cursor-budget-bytes 18446744073709551615"),
+                "{err}"
+            );
         }
     }
 

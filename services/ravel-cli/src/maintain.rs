@@ -1779,7 +1779,8 @@ pub fn per_bucket_config_for(
 /// to [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`] is taken
 /// as unconfigured and divided, any other as configured and passed through.
 /// `compact-tenant` passes whether its flag was given instead, so a flag
-/// equal to the default is not divided.
+/// equal to the default is not divided. Kept for the legacy-inference tests;
+/// new callers must use [`per_bucket_config_for`].
 pub fn per_bucket_config(base: &CompactorConfig, concurrency: usize) -> CompactorConfig {
     per_bucket_config_for(
         base,
@@ -1825,7 +1826,9 @@ pub fn merge_cursor_budget_total_bytes_for(
 
 /// [`merge_cursor_budget_total_bytes_for`] with `explicit` inferred the way
 /// [`per_bucket_config`] infers it: from a `base` budget that differs from
-/// [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`].
+/// [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]. Kept for the
+/// legacy-inference tests; new callers must use
+/// [`merge_cursor_budget_total_bytes_for`].
 pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usize) -> u64 {
     merge_cursor_budget_total_bytes_for(
         base,
