@@ -1502,9 +1502,9 @@ async fn merge_catalogs_with_geometry(
     let stream_ids: Vec<LogStreamId> = merged.keys().copied().collect();
     let width_ns = clustering.merge_width_ns.max(1);
     let plan = plan_merge(config, catalogs, &stream_ids, width_ns)?;
-    // Only compaction asks for the D0 refusal or the widened route
-    // (ADR-3853, widened route amendment), and a unit D0 routes is not
-    // widened.
+    // Only compaction, and L0 format migration through the same
+    // `build_parts`, ask for the D0 refusal or the widened route (ADR-3853,
+    // widened route amendment), and a unit D0 routes is not widened.
     let (d0, widened) = match geometry {
         GeometryCheck::Refuse(_) => {
             let d0 = geometry_refusal(

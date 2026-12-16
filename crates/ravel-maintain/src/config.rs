@@ -2419,9 +2419,10 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
-    /// The fewest input records at which a compaction unit that the
-    /// single-level RLOG merge would build tries the scatter route first
-    /// (ADR-3853, widened route amendment). `None`, the default, keeps the
+    /// The fewest input records at which a compaction unit (or an L0 format
+    /// migration unit, which shares the merge) that the single-level RLOG
+    /// merge would build tries the scatter route first (ADR-3853, widened
+    /// route amendment). `None`, the default, keeps the
     /// route to units bound for the two-level merge. `Some(n)` also sends a
     /// unit there when all five of these hold: [`Self::rlog_scatter_route`]
     /// is on; the merge's read plan is resident or fetch-per-pass, not
@@ -2432,9 +2433,10 @@ pub struct CompactorConfig {
     /// the route has not refused an earlier such unit of the same tenant, signal
     /// and shard in this process during or after its spill (`scratch_need`,
     /// `column_overflow`, `column_pairs` or `carry_over_budget`). A unit the
-    /// route refuses runs the single-level merge exactly as it would with
-    /// this `None`, never the two-level merge. No command-line flag sets it
-    /// yet.
+    /// route refuses, including one whose scratch fails before the route's
+    /// build (`scratch_io`), runs the single-level merge exactly as it would
+    /// with this `None`, never the two-level merge. No command-line flag sets
+    /// it yet.
     pub rlog_scatter_min_unit_rows: Option<u64>,
     /// Scratch the scatter route reserves before it spills, as a percentage of
     /// its inputs' stored bytes. Default
