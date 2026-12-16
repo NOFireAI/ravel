@@ -1075,6 +1075,10 @@ fn compaction_entry_resident_bytes(key: &str, record: &CompactionRecord) -> u64 
         + 2 * key.len() as u64
         + record.tenant_hash.len() as u64
         + record.input_set_hash.len() as u64
+        + record
+            .count_index
+            .as_ref()
+            .map_or(0, |index| index.blake3.len() as u64)
         + inputs
         + parts
 }
@@ -3214,6 +3218,24 @@ mod tests {
             superseded_record_key: String::new(),
             count_index: None,
         }
+    }
+
+    /// A record that names a count index is charged for its hash bytes.
+    #[test]
+    fn compaction_entry_charge_counts_the_count_index() {
+        let key = "m/c/0/0/abc.cmp";
+        let plain = compaction_record([20; 16], 0);
+        let mut indexed = plain.clone();
+        indexed.count_index = Some(ravel_proto::commit::v1::CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: vec![7; 32],
+            size: 4096,
+        });
+        assert_eq!(
+            compaction_entry_resident_bytes(key, &indexed),
+            compaction_entry_resident_bytes(key, &plain) + 32
+        );
     }
 
     /// The charge is the sum of what the entry actually holds, so a record
