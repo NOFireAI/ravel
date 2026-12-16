@@ -1006,8 +1006,9 @@ pub(crate) fn note_stream_estimate(config: &CompactorConfig, stream_estimate: u6
 
 /// Record that the scatter route refused this run's unit, for admission of a
 /// later attempt of the same bucket (issue #3853). Every refusal is recorded,
-/// since each sends the whole unit to the two-level merge on the cores
-/// admission planned for the route.
+/// since each sends the whole unit to the merge it would have run without
+/// the route (the two-level merge, or the single-level merge for a widened
+/// unit) on the cores admission planned for the route.
 pub(crate) fn note_route_refused(config: &CompactorConfig) {
     if let Some((admission, deadline)) = run_admission(config) {
         learn(admission, &deadline.bucket, |l| l.route_refused = true);

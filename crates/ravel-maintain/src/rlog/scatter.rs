@@ -2,12 +2,15 @@
 //! ADR-3853, scatter amendment S1, S2, S4, S6).
 //!
 //! With [`CompactorConfig::rlog_scatter_route`] on, the merge calls
-//! [`scatter_merge`] where it would call `two_level_merge`, and nowhere
-//! else. The route spills the unit's rows to scratch ([`spill_inputs`]) and
-//! builds the published parts from them ([`build_parts`]). It either returns
-//! the parts it built or a [`ScatterRefusal`], after which the merge runs
-//! `two_level_merge` exactly as with the switch off. Checks, in the order
-//! they run:
+//! [`scatter_merge`] where it would call `two_level_merge`, and, with
+//! [`CompactorConfig::rlog_scatter_min_unit_rows`] set, for a compaction
+//! unit the single-level merge would build that `super::scatter_widened`
+//! admits (ADR-3853, widened route amendment), and nowhere else. The route
+//! spills the unit's rows to scratch ([`spill_inputs`]) and builds the
+//! published parts from them ([`build_parts`]). It either returns the parts
+//! it built or a [`ScatterRefusal`], after which the merge runs the merge
+//! the unit's [`ScatterFallback`] names exactly as with the switch off.
+//! Checks, in the order they run:
 //!
 //! 1. Before any read, [`precheck`]: an input with a sort descriptor, a
 //!    stored-size target below the memory split target, range cutting off,
@@ -58,15 +61,19 @@
 //! ([`build_error`]), so the merge never falls back after a part has
 //! landed. On a refusal the route drops its extents and closes its scratch
 //! unit, which gives the reservation back, before it returns, logs one line
-//! and counts the unit's rows as fallback rows on the request ledger.
-//! Errors other than refusals propagate unchanged.
+//! and counts the unit's rows as fallback rows on the request ledger. A
+//! widened unit refused after its spill also enters the route memo
+//! ([`widen_refused_before`]). Errors other than refusals propagate
+//! unchanged.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravel_logseg::{LogStreamId, RlogConfig};
 use ravel_object_store::{ObjectStoreBackend, StoreError};
+use ravel_types::{Signal, TenantHash};
 
 use super::scatter_build::{
     ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, WindowPlan, build_parts, plan_windows,
@@ -87,8 +94,9 @@ use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
 use crate::scratch_root::ScratchRoot;
 use crate::unit_cpu::UnitCpu;
 
-/// Why the scatter route declined a unit, which the two-level merge then
-/// builds. Every variant is decided before the route's first part PUT.
+/// Why the scatter route declined a unit, which the merge its
+/// [`ScatterFallback`] names then builds. Every variant is decided before
+/// the route's first part PUT.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(super) enum ScatterRefusal {
     /// Input `input` carries a sort descriptor (ADR-3853 S2).
@@ -185,14 +193,36 @@ impl ScatterRefusal {
 pub(super) enum ScatterOutcome {
     /// The route published the unit.
     Built(MergeOutput),
-    /// The route declined the unit and released its scratch; the two-level
-    /// merge builds it. [`fall_back`] has logged the refusal and put its
-    /// label on the request ledger.
+    /// The route declined the unit and released its scratch; the merge the
+    /// unit's [`ScatterFallback`] names builds it. [`fall_back`] has logged
+    /// the refusal and put its label on the request ledger.
     Refused,
 }
 
+/// The merge that builds a unit the route refuses: the one the unit would
+/// have run with the route off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScatterFallback {
+    /// A unit ADR-3853 D0 sends to the two-level merge.
+    TwoLevel,
+    /// A unit D0 leaves on the single-level merge, which reached the route
+    /// through `super::scatter_widened` (ADR-3853, widened route amendment).
+    SingleLevel,
+}
+
+impl ScatterFallback {
+    /// The `fallback` field of the route's refusal line.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ScatterFallback::TwoLevel => "two_level",
+            ScatterFallback::SingleLevel => "single_level",
+        }
+    }
+}
+
 /// The unit the merge hands the route: where its parts go, its inputs in
-/// canonical order and its stream order.
+/// canonical order, its stream order and the merge that builds it on a
+/// refusal.
 pub(super) struct ScatterUnit<'a> {
     pub(super) store: &'a dyn ObjectStoreBackend,
     pub(super) config: &'a CompactorConfig,
@@ -203,6 +233,7 @@ pub(super) struct ScatterUnit<'a> {
     pub(super) catalogs: &'a Arc<[RlogInputCatalog]>,
     pub(super) stream_ids: &'a [LogStreamId],
     pub(super) range_cut: RangeCut,
+    pub(super) fallback: ScatterFallback,
 }
 
 /// Settings a test pins in place of the route's derived ones.
@@ -664,6 +695,71 @@ pub(super) fn config_check(
     config.scratch_root().ok_or(ScatterRefusal::NoScratchDir)
 }
 
+/// Whether a unit the single-level merge would build is eligible for the
+/// widened route (ADR-3853, widened route amendment): no input carries a sort
+/// descriptor and [`config_check`] passes, so [`precheck`] cannot refuse it.
+pub(super) fn widen_eligible(
+    config: &CompactorConfig,
+    catalogs: &[RlogInputCatalog],
+    range_cut: RangeCut,
+) -> bool {
+    catalogs.iter().all(|c| c.sort_descriptor.is_none()) && config_check(config, range_cut).is_ok()
+}
+
+/// The key of the route memo: a bucket's tenant, signal and shard, so the
+/// memo covers every ingest hour of the shard.
+type MemoKey = (TenantHash, Signal, u32);
+
+fn memo_key(bucket: &Bucket) -> MemoKey {
+    (bucket.tenant_hash, bucket.signal, bucket.shard)
+}
+
+/// The route memo: shards whose widened unit the route refused after its
+/// spill, for the life of the process.
+#[cfg(not(test))]
+static ROUTE_MEMO: std::sync::LazyLock<Mutex<HashSet<MemoKey>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(test)]
+thread_local! {
+    /// The route memo under test, one per thread so parallel tests do not
+    /// share it.
+    static ROUTE_MEMO: std::cell::RefCell<HashSet<MemoKey>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// Run `f` over the route memo.
+fn with_memo<T>(f: impl FnOnce(&mut HashSet<MemoKey>) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        f(&mut ROUTE_MEMO.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+    #[cfg(test)]
+    {
+        ROUTE_MEMO.with(|memo| f(&mut memo.borrow_mut()))
+    }
+}
+
+/// Whether the route refused a widened unit of `bucket`'s tenant, signal and
+/// shard after its spill earlier in this process, so the next unit of that
+/// shard does not pay the spill again.
+pub(super) fn widen_refused_before(bucket: &Bucket) -> bool {
+    with_memo(|memo| memo.contains(&memo_key(bucket)))
+}
+
+/// The refusals that enter the route memo: each is decided during or after
+/// the spill, so a widened unit refused with one has paid for spill work it
+/// discards.
+fn memo_refusal(refusal: &ScatterRefusal) -> bool {
+    matches!(
+        refusal,
+        ScatterRefusal::ScratchNeed { .. }
+            | ScatterRefusal::ColumnOverflow { .. }
+            | ScatterRefusal::ColumnPairs { .. }
+            | ScatterRefusal::CarryOverBudget { .. }
+    )
+}
+
 /// Check 7 of the module docs, over what the spill reports, with `pair_cap`
 /// the spill's column pair cap.
 fn decide(
@@ -802,9 +898,9 @@ enum InUnit {
 
 /// Run the route for `unit` (see the module docs), publishing with `output`.
 /// Returns the parts it built, or the refusal after which the caller runs the
-/// two-level merge; the route's scratch is released either way before this
-/// returns. Counts the unit's rows on the request ledger as scatter rows or
-/// fallback rows.
+/// merge `unit.fallback` names; the route's scratch is released either way
+/// before this returns. Counts the unit's rows on the request ledger as
+/// scatter rows or fallback rows.
 pub(super) async fn scatter_merge(
     unit: &ScatterUnit<'_>,
     output: &OutputSpec,
@@ -979,7 +1075,8 @@ pub(super) async fn scatter_merge(
 
 /// Log and count a refusal, after the route's scratch is released, and tell
 /// admission the bucket's next attempt cannot count on the route
-/// ([`crate::compact::note_route_refused`]).
+/// ([`crate::compact::note_route_refused`]). A widened unit refused during
+/// or after its spill enters the route memo ([`widen_refused_before`]).
 fn fall_back(
     unit: &ScatterUnit<'_>,
     refusal: ScatterRefusal,
@@ -990,16 +1087,43 @@ fn fall_back(
         ledger.record_scatter_fallback(unit_rows, refusal.label());
     }
     crate::compact::note_route_refused(unit.config);
-    tracing::info!(
-        signal = ?unit.bucket.signal,
-        shard = unit.bucket.shard,
-        ingest_hour_bucket = unit.bucket.ingest_hour_bucket,
-        reason = refusal.label(),
-        detail = %refusal,
-        rows_read,
-        unit_rows,
-        "scatter route refused the unit; the two-level merge builds it (rows_read is absent when the spill stopped partway)"
-    );
+    match unit.fallback {
+        ScatterFallback::TwoLevel => tracing::info!(
+            signal = ?unit.bucket.signal,
+            shard = unit.bucket.shard,
+            ingest_hour_bucket = unit.bucket.ingest_hour_bucket,
+            reason = refusal.label(),
+            detail = %refusal,
+            rows_read,
+            unit_rows,
+            fallback = unit.fallback.label(),
+            "scatter route refused the unit; the two-level merge builds it (rows_read is absent when the spill stopped partway)"
+        ),
+        ScatterFallback::SingleLevel => tracing::info!(
+            signal = ?unit.bucket.signal,
+            shard = unit.bucket.shard,
+            ingest_hour_bucket = unit.bucket.ingest_hour_bucket,
+            reason = refusal.label(),
+            detail = %refusal,
+            rows_read,
+            unit_rows,
+            fallback = unit.fallback.label(),
+            "scatter route refused the unit; the single-level merge builds it (rows_read is absent when the spill stopped partway)"
+        ),
+    }
+    if unit.fallback == ScatterFallback::SingleLevel
+        && memo_refusal(&refusal)
+        && with_memo(|memo| memo.insert(memo_key(unit.bucket)))
+    {
+        tracing::info!(
+            tenant = %unit.bucket.tenant_hash.to_hex(),
+            signal = ?unit.bucket.signal,
+            shard = unit.bucket.shard,
+            ingest_hour_bucket = unit.bucket.ingest_hour_bucket,
+            reason = refusal.label(),
+            "scatter route memo holds the shard; its later single-level units skip the route in this process"
+        );
+    }
     ScatterOutcome::Refused
 }
 
