@@ -303,12 +303,8 @@ async fn publish_compaction_record(
     }
 
     let signal = ravel_commit::signal::to_proto(bucket.signal) as i32;
-    let format_version = match superseded_record_key {
-        Some(_) => ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION,
-        None => 1,
-    };
-    let record = CompactionRecord {
-        format_version,
+    let mut record = CompactionRecord {
+        format_version: 0,
         tenant_hash: bucket.tenant_hash.0.to_vec(),
         signal,
         shard: bucket.shard,
@@ -321,6 +317,7 @@ async fn publish_compaction_record(
         superseded_record_key: superseded_record_key.unwrap_or_default().to_string(),
         count_index: None,
     };
+    ravel_commit::record::stamp_compaction_format_version(&mut record);
 
     let record_key = keys::compaction_record_key_for(&record)?;
     let payload = bytes::Bytes::from(record.encode_to_vec());

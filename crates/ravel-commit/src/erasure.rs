@@ -704,8 +704,8 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use ravel_proto::commit::v1::{
-        CompactionInputIdentity, CompactionPart, ErasureBucketDrop, ErasurePredicateMatcher,
-        RewriteDrop,
+        CompactionInputIdentity, CompactionPart, CountIndexRef, ErasureBucketDrop,
+        ErasurePredicateMatcher, RewriteDrop,
     };
 
     const VALID_SIGNALS: [i32; 6] = [1, 2, 3, 4, 5, 6]; // METRICS..AUDIT
@@ -887,7 +887,8 @@ mod tests {
                 parts,
                 drops,
                 created_unix_ns,
-                superseded_record_key: String::new(), count_index: None,
+                superseded_record_key: String::new(),
+                count_index: None,
             }
         }
     }
@@ -1716,6 +1717,153 @@ mod tests {
         ];
         for err in &not_newer {
             assert!(!err.is_newer_format_version(), "{err:?}");
+        }
+    }
+
+    fn count_index_ref() -> CountIndexRef {
+        CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: vec![0xc1; 32],
+            size: 4096,
+        }
+    }
+
+    fn with_count_index(record: RewriteRecord) -> RewriteRecord {
+        let mut record = RewriteRecord {
+            count_index: Some(count_index_ref()),
+            ..record
+        };
+        stamp_rewrite_format_version(&mut record);
+        record
+    }
+
+    #[test]
+    fn rewrite_v2_round_trips() {
+        for record in [
+            with_count_index(valid_rewrite()),
+            with_count_index(valid_superseding_rewrite()),
+        ] {
+            assert_eq!(record.format_version, REWRITE_COUNT_INDEX_FORMAT_VERSION);
+            let decoded = decode_rewrite(&encode_rewrite(&record)).expect("decode v2");
+            assert_eq!(decoded, record);
+        }
+    }
+
+    /// Field 12 is outside the rewrite `input_set_hash` preimage: a v2 rewrite
+    /// and a v1 rewrite of the same inputs and applied requests carry the same
+    /// hash and so the same `rw.<hash16>.cmt` key.
+    #[test]
+    fn rewrite_v2_and_v1_records_same_inputs_same_key() {
+        for v1 in [valid_rewrite(), valid_superseding_rewrite()] {
+            let v2 = with_count_index(v1.clone());
+            assert_eq!(v1.format_version, FORMAT_VERSION);
+            assert_eq!(v2.format_version, REWRITE_COUNT_INDEX_FORMAT_VERSION);
+            assert_eq!(v2.input_set_hash, v1.input_set_hash);
+            validate_rewrite(&v1).expect("v1 validates");
+            validate_rewrite(&v2).expect("v2 validates with the v1 hash");
+            assert_eq!(
+                crate::keys::rewrite_record_key_for(&v2).expect("v2 key"),
+                crate::keys::rewrite_record_key_for(&v1).expect("v1 key")
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_v2_without_field_12_is_refused() {
+        let mut record = valid_rewrite();
+        record.format_version = REWRITE_COUNT_INDEX_FORMAT_VERSION;
+        assert_eq!(
+            decode_rewrite(&record.encode_to_vec()),
+            Err(ErasureError::MissingCountIndex(2))
+        );
+    }
+
+    #[test]
+    fn rewrite_field_12_on_v1_is_refused() {
+        let mut record = with_count_index(valid_rewrite());
+        record.format_version = FORMAT_VERSION;
+        assert_eq!(
+            decode_rewrite(&record.encode_to_vec()),
+            Err(ErasureError::CountIndexOnVersionOne(1))
+        );
+    }
+
+    #[test]
+    fn rewrite_version_outside_one_to_two_is_refused() {
+        for version in [0, REWRITE_COUNT_INDEX_FORMAT_VERSION + 1] {
+            let mut record = with_count_index(valid_rewrite());
+            record.format_version = version;
+            let err = decode_rewrite(&record.encode_to_vec()).expect_err("refused");
+            assert_eq!(
+                err,
+                ErasureError::UnsupportedRewriteFormatVersion {
+                    min: 1,
+                    max: 2,
+                    actual: version,
+                }
+            );
+            assert_eq!(err.is_newer_format_version(), version > 2);
+        }
+    }
+
+    #[test]
+    fn rewrite_encode_stamps_version_by_content() {
+        for (record, expected) in [(valid_rewrite(), 1), (with_count_index(valid_rewrite()), 2)] {
+            let mut stamped = record;
+            stamped.format_version = 0;
+            stamp_rewrite_format_version(&mut stamped);
+            assert_eq!(stamped.format_version, expected);
+            let decoded = decode_rewrite(&encode_rewrite(&stamped)).expect("decode");
+            assert_eq!(decoded.format_version, expected);
+        }
+    }
+
+    fn count_index_strategy() -> impl Strategy<Value = CountIndexRef> {
+        (
+            any::<u32>(),
+            any::<u32>(),
+            prop::collection::vec(any::<u8>(), 32),
+            any::<u64>(),
+        )
+            .prop_map(|(kind, container_version, blake3, size)| CountIndexRef {
+                kind,
+                container_version,
+                blake3,
+                size,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn rewrite_v2_round_trips_and_keeps_its_key(
+            record in rewrite_strategy(),
+            index in count_index_strategy(),
+        ) {
+            let mut v2 = RewriteRecord { count_index: Some(index), ..record.clone() };
+            stamp_rewrite_format_version(&mut v2);
+            prop_assert_eq!(v2.format_version, REWRITE_COUNT_INDEX_FORMAT_VERSION);
+            let decoded = decode_rewrite(&encode_rewrite(&v2)).expect("decode v2");
+            prop_assert_eq!(&decoded, &v2);
+            prop_assert_eq!(decoded.input_set_hash, record.input_set_hash);
+        }
+
+        #[test]
+        fn truncated_or_flipped_v2_rewrite_never_panics(
+            record in rewrite_strategy(),
+            index in count_index_strategy(),
+            flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let mut v2 = RewriteRecord { count_index: Some(index), ..record };
+            stamp_rewrite_format_version(&mut v2);
+            let mut bytes = encode_rewrite(&v2).to_vec();
+            for (at, value) in flips {
+                let i = at.index(bytes.len());
+                bytes[i] = value;
+            }
+            let len = cut.index(bytes.len() + 1);
+            let _ = decode_rewrite(&bytes[..len]);
         }
     }
 }

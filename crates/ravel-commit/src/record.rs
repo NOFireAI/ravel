@@ -461,7 +461,7 @@ fn validate_superseding_compaction(record: &CompactionRecord) -> Result<(), Reco
             record_hour: record.ingest_hour_bucket,
         });
     }
-    let expected = erasure::compute_superseding_compaction_input_set_hash(&record.inputs, key);
+    let expected = expected_compaction_input_set_hash(record);
     if record.input_set_hash.as_slice() != expected.as_slice() {
         return Err(RecordError::SupersedingInputSetHashMismatch);
     }
@@ -737,17 +737,17 @@ mod tests {
     }
 
     #[test]
-    fn compaction_version_three_refused_with_typed_error() {
+    fn compaction_version_four_refused_with_typed_error() {
         let mut record = superseding_compaction();
-        record.format_version = 3;
+        record.format_version = 4;
         let bytes = record.encode_to_vec();
         assert_eq!(
             decode_compaction(&bytes),
             Err(RecordError::UnsupportedRecordFormatVersion {
                 kind: RecordKind::Compaction,
                 min: 1,
-                max: 2,
-                actual: 3,
+                max: 3,
+                actual: 4,
             })
         );
     }
@@ -762,7 +762,7 @@ mod tests {
             Err(RecordError::UnsupportedRecordFormatVersion {
                 kind: RecordKind::Compaction,
                 min: 1,
-                max: 2,
+                max: 3,
                 actual: 0,
             })
         );
@@ -771,15 +771,15 @@ mod tests {
     #[test]
     fn compaction_checks_format_version_before_tenant_hash_len() {
         let mut record = sample_compaction();
-        record.format_version = 3;
+        record.format_version = 4;
         record.tenant_hash = vec![0; 15];
         assert_eq!(
             validate_compaction(&record),
             Err(RecordError::UnsupportedRecordFormatVersion {
                 kind: RecordKind::Compaction,
                 min: 1,
-                max: 2,
-                actual: 3,
+                max: 3,
+                actual: 4,
             })
         );
     }
@@ -1098,6 +1098,158 @@ mod tests {
         );
     }
 
+    fn count_index_ref() -> ravel_proto::commit::v1::CountIndexRef {
+        ravel_proto::commit::v1::CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: vec![0xc1; 32],
+            size: 4096,
+        }
+    }
+
+    /// `record` with field 12 set, stamped by content.
+    fn with_count_index(record: CompactionRecord) -> CompactionRecord {
+        let mut record = CompactionRecord {
+            count_index: Some(count_index_ref()),
+            ..record
+        };
+        stamp_compaction_format_version(&mut record);
+        record
+    }
+
+    /// A plain record whose `input_set_hash` is the plain hash of its inputs,
+    /// as the compactor writes it.
+    fn plain_compaction() -> CompactionRecord {
+        let mut record = full_v1_compaction();
+        record.input_set_hash = expected_compaction_input_set_hash(&record).to_vec();
+        record
+    }
+
+    /// Field 12 is outside the plain preimage: an index-on v3 record and an
+    /// index-off v1 record of the same inputs carry the same hash and key, and
+    /// both pass decode.
+    #[test]
+    fn v3_and_v1_records_same_inputs_same_key() {
+        let v1 = plain_compaction();
+        let mut v3 = with_count_index(v1.clone());
+        assert_eq!(v1.format_version, COMPACTION_FORMAT_VERSION);
+        assert_eq!(v3.format_version, COMPACTION_COUNT_INDEX_FORMAT_VERSION);
+        // The writer computes the hash from the v3 record's own content.
+        v3.input_set_hash = expected_compaction_input_set_hash(&v3).to_vec();
+        assert_eq!(v3.input_set_hash, v1.input_set_hash);
+        assert_eq!(
+            v3.input_set_hash,
+            erasure::compute_compaction_input_set_hash(&v1.inputs).to_vec()
+        );
+        assert_eq!(
+            keys::compaction_record_key_for(&v3).expect("v3 key"),
+            keys::compaction_record_key_for(&v1).expect("v1 key")
+        );
+        let decoded = decode_compaction(&encode_compaction(&v3)).expect("decode v3");
+        assert_eq!(decoded, v3);
+        decode_compaction(&encode_compaction(&v1)).expect("decode v1");
+    }
+
+    /// The superseding hash domain is picked by a non-empty
+    /// `superseded_record_key`, not by `format_version == 2`: a v3 and a v2
+    /// superseding record of the same predecessor share hash and key.
+    #[test]
+    fn v3_and_v2_superseding_records_same_key() {
+        let v2 = superseding_compaction();
+        let mut v3 = with_count_index(v2.clone());
+        assert_eq!(v2.format_version, COMPACTION_SUPERSEDING_FORMAT_VERSION);
+        assert_eq!(v3.format_version, COMPACTION_COUNT_INDEX_FORMAT_VERSION);
+        v3.input_set_hash = expected_compaction_input_set_hash(&v3).to_vec();
+        assert_eq!(v3.input_set_hash, v2.input_set_hash);
+        assert_eq!(
+            v3.input_set_hash,
+            erasure::compute_superseding_compaction_input_set_hash(
+                &v2.inputs,
+                &v2.superseded_record_key
+            )
+            .to_vec()
+        );
+        assert_eq!(
+            keys::compaction_record_key_for(&v3).expect("v3 key"),
+            keys::compaction_record_key_for(&v2).expect("v2 key")
+        );
+        let decoded = decode_compaction(&encode_compaction(&v3)).expect("decode v3");
+        assert_eq!(decoded, v3);
+    }
+
+    /// The superseding checks run on a v3 record too: a v3 superseding
+    /// record carrying the plain hash is refused exactly as a v2 one is.
+    #[test]
+    fn v3_superseding_record_runs_the_superseding_checks() {
+        let mut v3 = with_count_index(superseding_compaction());
+        v3.input_set_hash = erasure::compute_compaction_input_set_hash(&v3.inputs).to_vec();
+        assert_eq!(
+            decode_compaction(&encode_compaction(&v3)),
+            Err(RecordError::SupersedingInputSetHashMismatch)
+        );
+        let mut v3 = with_count_index(superseding_compaction());
+        v3.superseded_record_key = "not-a-key".to_string();
+        assert_eq!(
+            decode_compaction(&encode_compaction(&v3)),
+            Err(RecordError::InvalidSupersededRecordKey(
+                "not-a-key".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn v3_without_field_12_is_refused() {
+        for record in [plain_compaction(), superseding_compaction()] {
+            let mut v3 = record;
+            v3.format_version = COMPACTION_COUNT_INDEX_FORMAT_VERSION;
+            assert_eq!(
+                decode_compaction(&v3.encode_to_vec()),
+                Err(RecordError::MissingCountIndex(3))
+            );
+        }
+    }
+
+    #[test]
+    fn field_12_on_v1_is_refused() {
+        let mut v1 = with_count_index(plain_compaction());
+        v1.format_version = COMPACTION_FORMAT_VERSION;
+        assert_eq!(
+            decode_compaction(&v1.encode_to_vec()),
+            Err(RecordError::CountIndexBelowVersionThree(1))
+        );
+        let mut v2 = with_count_index(superseding_compaction());
+        v2.format_version = COMPACTION_SUPERSEDING_FORMAT_VERSION;
+        assert_eq!(
+            decode_compaction(&v2.encode_to_vec()),
+            Err(RecordError::CountIndexBelowVersionThree(2))
+        );
+    }
+
+    /// (superseded, field 12) of (no, no), (yes, no), (no, yes), (yes, yes)
+    /// stamp 1, 2, 3, 3, and each stamped record decodes at that version.
+    #[test]
+    fn encode_stamps_version_by_content() {
+        let cases = [
+            (plain_compaction(), false, 1),
+            (superseding_compaction(), false, 2),
+            (plain_compaction(), true, 3),
+            (superseding_compaction(), true, 3),
+        ];
+        for (record, index, expected) in cases {
+            let mut record = CompactionRecord {
+                format_version: 0,
+                count_index: index.then(count_index_ref),
+                ..record
+            };
+            assert_eq!(compaction_format_version_for(&record), expected);
+            stamp_compaction_format_version(&mut record);
+            assert_eq!(record.format_version, expected);
+            let decoded = decode_compaction(&encode_compaction(&record)).expect("decode");
+            assert_eq!(decoded.format_version, expected);
+            assert_eq!(decoded, record);
+        }
+    }
+
     mod compaction_codec_props {
         use super::*;
         use proptest::prelude::*;
@@ -1148,7 +1300,8 @@ mod tests {
                     input_set_hash: input_set_hash.to_vec(),
                     parts: Vec::new(),
                     created_unix_ns,
-                    superseded_record_key: String::new(), count_index: None,
+                    superseded_record_key: String::new(),
+                    count_index: None,
                 }
             }
         }
@@ -1160,6 +1313,40 @@ mod tests {
                 superseded_record_key: key,
                 ..predecessor
             })
+        }
+
+        fn count_index_strategy() -> impl Strategy<Value = ravel_proto::commit::v1::CountIndexRef> {
+            (
+                any::<u32>(),
+                any::<u32>(),
+                prop::collection::vec(any::<u8>(), 32),
+                any::<u64>(),
+            )
+                .prop_map(|(kind, container_version, blake3, size)| {
+                    ravel_proto::commit::v1::CountIndexRef {
+                        kind,
+                        container_version,
+                        blake3,
+                        size,
+                    }
+                })
+        }
+
+        /// A v1 or v2 record with field 12 added and the version stamped by
+        /// content, so the result is a v3 plain or v3 superseding record.
+        fn v3_strategy() -> impl Strategy<Value = CompactionRecord> {
+            (
+                prop_oneof![v1_strategy(), v1_strategy().prop_map(v2_from)],
+                count_index_strategy(),
+            )
+                .prop_map(|(record, index)| {
+                    let mut record = CompactionRecord {
+                        count_index: Some(index),
+                        ..record
+                    };
+                    stamp_compaction_format_version(&mut record);
+                    record
+                })
         }
 
         proptest! {
@@ -1176,8 +1363,24 @@ mod tests {
             }
 
             #[test]
+            fn v3_round_trips_with_its_pre_index_key(record in v3_strategy()) {
+                prop_assert_eq!(record.format_version, COMPACTION_COUNT_INDEX_FORMAT_VERSION);
+                let decoded = decode_compaction(&encode_compaction(&record)).expect("decode v3");
+                prop_assert_eq!(&decoded, &record);
+                let without = CompactionRecord { count_index: None, ..record.clone() };
+                prop_assert_eq!(
+                    expected_compaction_input_set_hash(&record),
+                    expected_compaction_input_set_hash(&without)
+                );
+                prop_assert_eq!(
+                    keys::compaction_record_key_for(&record).expect("v3 key"),
+                    keys::compaction_record_key_for(&without).expect("key without field 12")
+                );
+            }
+
+            #[test]
             fn corrupt_bytes_never_panic(
-                record in prop_oneof![v1_strategy(), v1_strategy().prop_map(v2_from)],
+                record in prop_oneof![v1_strategy(), v1_strategy().prop_map(v2_from), v3_strategy()],
                 flips in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
                 cut in any::<prop::sample::Index>(),
             ) {
@@ -1276,7 +1479,7 @@ mod tests {
                 }
                 RecordKind::Compaction => {
                     let mut record = superseding_compaction();
-                    record.format_version = 3;
+                    record.format_version = 4;
                     assert!(matches!(
                         validate_compaction(&record),
                         Err(RecordError::UnsupportedRecordFormatVersion {
@@ -1318,7 +1521,7 @@ mod tests {
 
         assert!(version_err(FORMAT_VERSION + 1).is_newer_format_version());
         assert!(
-            compaction_err(COMPACTION_SUPERSEDING_FORMAT_VERSION + 1).is_newer_format_version()
+            compaction_err(COMPACTION_COUNT_INDEX_FORMAT_VERSION + 1).is_newer_format_version()
         );
 
         let not_newer = [
