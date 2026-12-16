@@ -7179,14 +7179,16 @@ never drop a true result):
   has_word(body, 'b')) OR has_word(body, 'c')`, or `NOT has_word(body, 'a')`)
   as one `HasWordTree` arm (ADR-5086 decision 3). The reader tokenizes each
   row's value once and evaluates the whole tree from that pass; up to 32
-  distinct leaf words it allocates nothing per row. For a `HasWord` arm, and
-  an `AnyHasWord` arm of up to eight words that all hold a token, a page with
-  at least one selected row in ten (for a dictionary page, one per ten
-  entries) is first searched once for the query tokens' bytes, ignoring
-  ASCII case; an all-ASCII value that lacks a needle the match needs is
-  rejected without being tokenized, and the tokenizer decides every other
-  row, so the rows returned do not change. A `HasWordTree` arm gets no such
-  pre-check (ADR-5009, 2026-12-15 amendment). A block is pruned only
+  distinct leaf words it allocates nothing per row. For a `HasWord` arm whose
+  word holds a token, and an `AnyHasWord` arm of up to eight words that all
+  hold one, a page with at least one selected row in ten (for a dictionary
+  page, one per ten entries) is first searched once, ignoring ASCII case, for
+  the bytes of the tokens it checks: at most three per phrase, and the
+  longest token of each `AnyHasWord` word. An all-ASCII value that lacks a
+  needle the match needs is rejected without being tokenized, and the
+  tokenizer decides every other row, so the rows returned do not change. A
+  query with no tokens and a `HasWordTree` arm get no such pre-check
+  (ADR-5009, 2026-12-15 amendment). A block is pruned only
   when its bloom proves the tree false: a leaf is possibly true when every
   token of its word passes the bloom, a `NOT` subtree and a word with no
   tokens are unknown (the bloom can prove a token absent, never present, so
