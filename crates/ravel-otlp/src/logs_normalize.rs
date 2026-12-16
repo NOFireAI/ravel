@@ -661,7 +661,7 @@ fn normalize_record(
 /// OTLP timestamps are `u64` nanoseconds; real ones fit comfortably in `i64`,
 /// and a value that does not is far outside any admissible window, so it
 /// saturates rather than wrapping negative.
-fn to_i64_ns(value: u64) -> i64 {
+pub(crate) fn to_i64_ns(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
@@ -682,7 +682,7 @@ fn to_i64_ns(value: u64) -> i64 {
 /// record would make its hour bucket unexpirable. Rejecting, never clamping:
 /// rewriting a sender's event time is silent corruption of the
 /// plausible-wrong-result class; a typed rejection is visible and countable.
-fn checked_record_ts(
+pub(crate) fn checked_record_ts(
     ts_ns: i64,
     ingest_ts_ns: i64,
     limits: &LogIngestLimits,

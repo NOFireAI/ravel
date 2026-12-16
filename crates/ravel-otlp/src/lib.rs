@@ -10,7 +10,9 @@
 //! Logs take a parallel path: `logs_normalize` maps an
 //! `ExportLogsServiceRequest` to canonical log records carrying a log stream
 //! identity (ADR-0029), computed once per `ScopeLogs` from the resource and
-//! scope attributes.
+//! scope attributes. `logs_direct` walks the same request's protobuf bytes
+//! straight into columnar pieces, one per shard, and bails to that path on
+//! anything it cannot take as sent (ADR-5213).
 //!
 //! Traces take a third path: `traces_normalize` maps an
 //! `ExportTraceServiceRequest` to canonical spans (ADR-0041). Spans have no
@@ -19,6 +21,7 @@
 
 pub mod label_projection;
 pub mod limits;
+pub mod logs_direct;
 pub mod logs_limits;
 pub mod logs_normalize;
 pub mod metadata;
