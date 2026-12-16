@@ -123,6 +123,7 @@ fn frame_part(
         entry_count: entries.len() as u64,
         entries_uncompressed_len,
         min_hour,
+        count_indexes: Vec::new(),
     };
     let header_bytes = header.encode_to_vec();
     let header_len =

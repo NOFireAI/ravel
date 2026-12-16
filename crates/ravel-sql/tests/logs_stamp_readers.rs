@@ -1496,6 +1496,7 @@ async fn put_rewrite(store: &dyn ObjectStoreBackend, a: &CommitRecord) -> Rewrit
         }],
         created_unix_ns: start + 5_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let part_key = keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("part key");
     store

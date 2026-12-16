@@ -2138,6 +2138,7 @@ pub async fn publish_rewrite_record(
         drops: build.drops,
         created_unix_ns: now,
         superseded_record_key,
+        count_index: None,
     };
 
     let record_key = keys::rewrite_record_key_for(&record)?;
@@ -9253,6 +9254,7 @@ mod tests {
             parts: vec![live_part(0xc1)],
             created_unix_ns: 1,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -9294,6 +9296,7 @@ mod tests {
             }],
             created_unix_ns: 10,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         }
     }
 

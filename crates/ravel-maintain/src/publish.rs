@@ -319,6 +319,7 @@ async fn publish_compaction_record(
         parts: parts.iter().map(|p| p.part.clone()).collect(),
         created_unix_ns: now,
         superseded_record_key: superseded_record_key.unwrap_or_default().to_string(),
+        count_index: None,
     };
 
     let record_key = keys::compaction_record_key_for(&record)?;

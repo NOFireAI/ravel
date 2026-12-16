@@ -3229,6 +3229,7 @@ mod tests {
             }],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let part_key = keys::reconstruct_rewrite_part_key(&record, &part).expect("part key");
         store
@@ -3444,6 +3445,7 @@ mod tests {
             }],
             created_unix_ns,
             superseded_record_key: compaction_record_key.clone(),
+            count_index: None,
         };
         let rewrite_part_key =
             keys::reconstruct_rewrite_part_key(&rewrite_record, &rewrite_part).expect("part key");
@@ -3658,6 +3660,7 @@ mod tests {
             parts: vec![loser_part.clone()],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let loser_record_key = keys::compaction_record_key_for(&loser).expect("loser record key");
         assert_ne!(
@@ -3805,6 +3808,7 @@ mod tests {
             }],
             created_unix_ns: 500_000 * NS_PER_HOUR,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -3921,6 +3925,7 @@ mod tests {
             }],
             created_unix_ns: c1.created_unix_ns + 1,
             superseded_record_key: c1_key.clone(),
+            count_index: None,
         };
         let rewrite_key = keys::rewrite_record_key_for(&rewrite).expect("rewrite key");
         store
@@ -4100,6 +4105,7 @@ mod tests {
             parts: vec![live_part.clone()],
             created_unix_ns: live_created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let live_record_key = keys::compaction_record_key_for(&live).expect("live record key");
         let live_part_key =
@@ -5968,6 +5974,7 @@ mod tests {
             parts: vec![late_part.clone()],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         // The record key is ordered by the input set's hash, and the walk only
         // ever reaches a key that sorts after the marker. Either single-input

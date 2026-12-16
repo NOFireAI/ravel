@@ -2740,6 +2740,7 @@ mod tests {
                 .collect(),
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         for p in &record.parts {
             let part_key =

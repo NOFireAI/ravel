@@ -858,6 +858,7 @@ mod tests {
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -1558,6 +1559,7 @@ mod tests {
                 .collect(),
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store

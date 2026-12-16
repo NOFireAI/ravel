@@ -1051,6 +1051,7 @@ async fn forge_partial_rewrite(
         }],
         created_unix_ns: 20,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     ravel_commit::erasure::validate_rewrite(&record).expect("forged rewrite is valid");
     let key = keys::rewrite_record_key_for(&record).expect("rewrite record key");

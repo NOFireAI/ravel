@@ -1704,6 +1704,7 @@ mod tests {
             }],
             created_unix_ns: RETIRED_AT_NS - WINDOW_NS - 1,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 

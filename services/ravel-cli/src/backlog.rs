@@ -311,6 +311,7 @@ fn compaction_from_entry(
         parts: Vec::new(),
         created_unix_ns: 0,
         superseded_record_key: superseded_record_key.clone(),
+        count_index: None,
     })
 }
 

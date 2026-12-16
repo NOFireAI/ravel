@@ -130,6 +130,7 @@ async fn seed_compaction(store: &MemoryStore, tenant: &str, inputs: &[(Uuid, u64
         parts: vec![part.clone()],
         created_unix_ns: 999,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let part_key = keys::reconstruct_l1_part_key(&record, &part).expect("part key");
     store
@@ -780,6 +781,7 @@ fn decode_compaction_record_prints_fields() {
         }],
         created_unix_ns: 999,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     decode_compaction_record(&record.encode_to_vec()).expect("decode + print");
 }

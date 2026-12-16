@@ -28,8 +28,14 @@ use crate::keys::{
 };
 use crate::signal;
 
-/// The only supported `format_version` for every selective-erasure record.
+/// The only supported `format_version` of an erasure request and an erasure
+/// completion, and the `RewriteRecord.format_version` of a rewrite that
+/// carries no `count_index`.
 pub const FORMAT_VERSION: u32 = 1;
+/// The `RewriteRecord.format_version` of a rewrite that carries
+/// `count_index` (field 12), and the ceiling of the rewrite record's
+/// supported range (ADR-5255 decision 5).
+pub const REWRITE_COUNT_INDEX_FORMAT_VERSION: u32 = 2;
 
 /// Errors building, validating, or decoding a selective-erasure record.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -38,6 +44,16 @@ pub enum ErasureError {
     InvalidTenantHashLen(usize),
     #[error("unsupported format_version: expected {expected}, got {actual}")]
     UnsupportedFormatVersion { expected: u32, actual: u32 },
+    #[error("unsupported rewrite record format_version: supported {min}..={max}, got {actual}")]
+    UnsupportedRewriteFormatVersion { min: u32, max: u32, actual: u32 },
+    #[error(
+        "format_version {0} rewrite record carries no count_index: only a record that sets it is version 2"
+    )]
+    MissingCountIndex(u32),
+    #[error(
+        "format_version {0} rewrite record sets count_index: only a format_version 2 record may"
+    )]
+    CountIndexOnVersionOne(u32),
     #[error("unknown or unspecified signal enum value {0}")]
     UnknownSignal(i32),
     #[error("invalid request id {0:?}: not a UUID")]
@@ -127,8 +143,11 @@ impl ErasureError {
     pub fn is_newer_format_version(&self) -> bool {
         match self {
             ErasureError::UnsupportedFormatVersion { expected, actual } => actual > expected,
+            ErasureError::UnsupportedRewriteFormatVersion { max, actual, .. } => actual > max,
 
-            ErasureError::UnknownSignal(_)
+            ErasureError::MissingCountIndex(_)
+            | ErasureError::CountIndexOnVersionOne(_)
+            | ErasureError::UnknownSignal(_)
             | ErasureError::UnknownDeferralCause(_)
             | ErasureError::InvalidTenantHashLen(_)
             | ErasureError::InvalidRequestId(_)
@@ -480,8 +499,28 @@ fn sorted_applied_request_ids(record: &RewriteRecord) -> Vec<String> {
 /// its output parts may be empty (a bucket whose every record matched is
 /// rewritten to nothing). Each output part's `content_hash` must be 32 bytes
 /// because the part key is reconstructed from it (ADR-0010 §7 discipline).
+///
+/// The version must be the one [`rewrite_format_version_for`] stamps for the
+/// record's content: `count_index` is set exactly when the record is version
+/// 2 (ADR-5255 decision 5). `count_index` is outside the `input_set_hash`
+/// preimage, so every other check is the same for both versions.
 pub fn validate_rewrite(record: &RewriteRecord) -> Result<(), ErasureError> {
-    check_format_version(record.format_version)?;
+    if !(FORMAT_VERSION..=REWRITE_COUNT_INDEX_FORMAT_VERSION).contains(&record.format_version) {
+        return Err(ErasureError::UnsupportedRewriteFormatVersion {
+            min: FORMAT_VERSION,
+            max: REWRITE_COUNT_INDEX_FORMAT_VERSION,
+            actual: record.format_version,
+        });
+    }
+    match (record.format_version, record.count_index.is_some()) {
+        (REWRITE_COUNT_INDEX_FORMAT_VERSION, false) => {
+            return Err(ErasureError::MissingCountIndex(record.format_version));
+        }
+        (FORMAT_VERSION, true) => {
+            return Err(ErasureError::CountIndexOnVersionOne(record.format_version));
+        }
+        _ => {}
+    }
     check_tenant_hash(&record.tenant_hash)?;
     check_signal(record.signal)?;
     if record.input_set_hash.len() != 32 {
@@ -628,6 +667,23 @@ pub fn validate_rewrite(record: &RewriteRecord) -> Result<(), ErasureError> {
         return Err(ErasureError::InputSetHashMismatch);
     }
     Ok(())
+}
+
+/// The `format_version` a rewrite record's content requires (ADR-5255
+/// decision 5): [`REWRITE_COUNT_INDEX_FORMAT_VERSION`] when `count_index` is
+/// set, else [`FORMAT_VERSION`]. The one rule every writer stamps by and
+/// [`validate_rewrite`] checks.
+pub fn rewrite_format_version_for(record: &RewriteRecord) -> u32 {
+    if record.count_index.is_some() {
+        REWRITE_COUNT_INDEX_FORMAT_VERSION
+    } else {
+        FORMAT_VERSION
+    }
+}
+
+/// Set `record.format_version` to [`rewrite_format_version_for`] its content.
+pub fn stamp_rewrite_format_version(record: &mut RewriteRecord) {
+    record.format_version = rewrite_format_version_for(record);
 }
 
 /// Serialize a [`RewriteRecord`]. Infallible.
@@ -831,7 +887,7 @@ mod tests {
                 parts,
                 drops,
                 created_unix_ns,
-                superseded_record_key: String::new(),
+                superseded_record_key: String::new(), count_index: None,
             }
         }
     }
@@ -931,6 +987,7 @@ mod tests {
             drops,
             created_unix_ns: 0,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -970,6 +1027,7 @@ mod tests {
             drops,
             created_unix_ns: 0,
             superseded_record_key: superseded,
+            count_index: None,
         }
     }
 
@@ -1220,6 +1278,7 @@ mod tests {
                     .collect(),
                 created_unix_ns: 0,
                 superseded_record_key: String::new(),
+                count_index: None,
             }
         };
         let first = build(&[Uuid::from_u128(1).to_string()]);
@@ -1405,6 +1464,7 @@ mod tests {
             drops,
             created_unix_ns: 0,
             superseded_record_key: superseded,
+            count_index: None,
         };
         assert_eq!(validate_rewrite(&rw), Ok(()));
     }

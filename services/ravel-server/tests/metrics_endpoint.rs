@@ -896,6 +896,7 @@ async fn publish_fat_bucket(
         }],
         created_unix_ns: start + 60_000_000_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key =
         ravel_commit::keys::compaction_record_key_for(&compaction).expect("compaction record key");

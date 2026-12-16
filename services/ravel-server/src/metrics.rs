@@ -16092,6 +16092,7 @@ mod tests {
             }],
             created_unix_ns: start + DECODED_CACHE_NS_PER_HOUR - 1,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = ravel_commit::keys::compaction_record_key_for(&compaction)
             .expect("compaction record key");

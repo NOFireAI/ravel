@@ -133,6 +133,7 @@ async fn put_compaction_record(
         parts,
         created_unix_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     for p in &record.parts {
         let part_key = keys::reconstruct_l1_part_key(&record, p).expect("part key");
@@ -208,6 +209,7 @@ async fn put_rewrite_record(
             .collect(),
         created_unix_ns,
         superseded_record_key: superseded_record_key.to_string(),
+        count_index: None,
     };
     for p in &record.parts {
         let part_key = keys::reconstruct_rewrite_part_key(&record, p).expect("rewrite part key");

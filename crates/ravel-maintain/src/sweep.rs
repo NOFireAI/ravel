@@ -9358,6 +9358,7 @@ mod tests {
                 }],
                 created_unix_ns: 0,
                 superseded_record_key: below.clone(),
+                count_index: None,
             };
             let key = keys::rewrite_record_key_for(&record).expect("key");
             store
@@ -9783,6 +9784,7 @@ mod tests {
             }],
             created_unix_ns: 0,
             superseded_record_key: c1_key.clone(),
+            count_index: None,
         };
         let r1_key = keys::rewrite_record_key_for(&r1).expect("key");
         store

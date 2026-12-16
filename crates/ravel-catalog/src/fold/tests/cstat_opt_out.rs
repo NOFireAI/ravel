@@ -195,6 +195,7 @@ async fn publish_opt_out_l1(store: &dyn ObjectStoreBackend, rows: Rows) -> Vec<u
         parts: vec![part],
         created_unix_ns: max_ts,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::reconstruct_l1_part_key(&record, &record.parts[0]).expect("l1 part key");
     publish::put_data_object(store, &key, bytes)

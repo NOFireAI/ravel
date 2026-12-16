@@ -10962,6 +10962,7 @@ pub(crate) mod tests {
             parts: compaction_parts,
             created_unix_ns: max_ts_all,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         for (part, bytes) in record.parts.iter().zip(part_bytes) {
             let key = keys::reconstruct_l1_part_key(&record, part).expect("l1 part key");
@@ -13767,6 +13768,7 @@ pub(crate) mod tests {
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = keys::compaction_record_key_for(&record).expect("compaction key");
         store
@@ -13856,6 +13858,7 @@ pub(crate) mod tests {
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let data_key =
             keys::reconstruct_l1_part_key(&record, &record.parts[0]).expect("l1 part key");
@@ -15295,6 +15298,7 @@ pub(crate) mod tests {
                 .collect(),
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store
@@ -21857,6 +21861,7 @@ pub(crate) mod tests {
                 .collect(),
             created_unix_ns: i64::from(hour + 1) * NS_PER_HOUR,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store
@@ -24781,6 +24786,7 @@ pub(crate) mod tests {
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let data_key =
             keys::reconstruct_l1_part_key(&record, &record.parts[0]).expect("l1 part key");

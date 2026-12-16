@@ -15,9 +15,13 @@ pub const FORMAT_VERSION: u32 = 1;
 /// and the floor of the supported range (ADR-0066 decision 2).
 pub const COMPACTION_FORMAT_VERSION: u32 = 1;
 /// The `CompactionRecord.format_version` of a record that names, in
-/// `superseded_record_key`, the compaction record it re-encodes, and the
-/// ceiling of the supported range (ADR-0066, force 2 amendment).
+/// `superseded_record_key`, the compaction record it re-encodes and carries
+/// no `count_index` (ADR-0066, force 2 amendment).
 pub const COMPACTION_SUPERSEDING_FORMAT_VERSION: u32 = 2;
+/// The `CompactionRecord.format_version` of a record that carries
+/// `count_index` (field 12), superseding or not, and the ceiling of the
+/// supported range (ADR-5255 decision 5).
+pub const COMPACTION_COUNT_INDEX_FORMAT_VERSION: u32 = 3;
 /// The only supported `RetentionTombstone.format_version` (ADR-0066 decision 2).
 pub const TOMBSTONE_FORMAT_VERSION: u32 = 1;
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
@@ -104,11 +108,19 @@ pub enum RecordError {
     #[error("format_version 2 compaction record has an empty superseded_record_key")]
     MissingSupersededRecordKey,
     #[error(
-        "superseded_record_key {0:?} of a format_version 2 compaction record does not parse as a compaction record key"
+        "format_version {0} compaction record carries no count_index: only a record that sets it is version 3"
+    )]
+    MissingCountIndex(u32),
+    #[error(
+        "format_version {0} compaction record sets count_index: only a format_version 3 record may"
+    )]
+    CountIndexBelowVersionThree(u32),
+    #[error(
+        "superseded_record_key {0:?} of a superseding compaction record does not parse as a compaction record key"
     )]
     InvalidSupersededRecordKey(String),
     #[error(
-        "superseded_record_key {0:?} of a format_version 2 compaction record is not the canonical rendering of the key it parses to"
+        "superseded_record_key {0:?} of a superseding compaction record is not the canonical rendering of the key it parses to"
     )]
     NonCanonicalSupersededRecordKey(String),
     #[error(
@@ -127,7 +139,7 @@ pub enum RecordError {
         record_hour: u32,
     },
     #[error(
-        "format_version 2 compaction record's input_set_hash is not the version 2 hash over its own inputs and superseded_record_key"
+        "superseding compaction record's input_set_hash is not the superseding hash over its own inputs and superseded_record_key"
     )]
     SupersedingInputSetHashMismatch,
     #[error(transparent)]
@@ -159,6 +171,8 @@ impl RecordError {
             | RecordError::InvalidWriterId(_)
             | RecordError::SupersededRecordKeyOnVersionOne(_)
             | RecordError::MissingSupersededRecordKey
+            | RecordError::MissingCountIndex(_)
+            | RecordError::CountIndexBelowVersionThree(_)
             | RecordError::InvalidSupersededRecordKey(_)
             | RecordError::NonCanonicalSupersededRecordKey(_)
             | RecordError::SupersededRecordKeyBucketMismatch { .. }
@@ -323,32 +337,88 @@ pub fn token_for(record: &CommitRecord) -> Result<CommitToken, RecordError> {
 /// distinct `object_key`/identity reconstruction is a separate reader check
 /// (see [`crate::keys::verify_compaction_record_key`]), not repeated here.
 ///
-/// `superseded_record_key` is set exactly when the record is version 2. A
-/// version 2 record's key must be the canonical rendering of a compaction
-/// record key (never a rewrite record key) in this record's own bucket, and
-/// its `input_set_hash` must be
-/// [`crate::erasure::compute_superseding_compaction_input_set_hash`] over its
-/// own inputs and that key. No selector honours the key yet; once one does it
-/// will exclude whatever a present version 2 record names (ADR-0066 force 2
-/// amendment, item 3), so an unchecked value would then drop a live record.
+/// The version must be the one [`compaction_format_version_for`] stamps for
+/// the record's content (ADR-5255 decision 5): `count_index` is set exactly
+/// when the record is version 3, and `superseded_record_key` is empty on
+/// version 1, set on version 2, and either on version 3.
+///
+/// Whether the record supersedes is decided by content, never by
+/// `format_version`: a record with a non-empty `superseded_record_key` (v2 or
+/// v3) must name the canonical rendering of a compaction record key (never a
+/// rewrite record key) in this record's own bucket, and its `input_set_hash`
+/// must be [`crate::erasure::compute_superseding_compaction_input_set_hash`]
+/// over its own inputs and that key. `count_index` is in no preimage.
 pub fn validate_compaction(record: &CompactionRecord) -> Result<(), RecordError> {
     check_format_version(
         RecordKind::Compaction,
         record.format_version,
         COMPACTION_FORMAT_VERSION,
-        COMPACTION_SUPERSEDING_FORMAT_VERSION,
+        COMPACTION_COUNT_INDEX_FORMAT_VERSION,
     )?;
     if record.tenant_hash.len() != 16 {
         return Err(RecordError::InvalidTenantHashLen(record.tenant_hash.len()));
     }
-    if record.format_version == COMPACTION_SUPERSEDING_FORMAT_VERSION {
-        validate_superseding_compaction(record)
-    } else if !record.superseded_record_key.is_empty() {
-        Err(RecordError::SupersededRecordKeyOnVersionOne(
+    let has_count_index = record.count_index.is_some();
+    if record.format_version == COMPACTION_COUNT_INDEX_FORMAT_VERSION {
+        if !has_count_index {
+            return Err(RecordError::MissingCountIndex(record.format_version));
+        }
+    } else if has_count_index {
+        return Err(RecordError::CountIndexBelowVersionThree(
+            record.format_version,
+        ));
+    }
+    let superseding = !record.superseded_record_key.is_empty();
+    if record.format_version == COMPACTION_FORMAT_VERSION && superseding {
+        return Err(RecordError::SupersededRecordKeyOnVersionOne(
             record.superseded_record_key.clone(),
-        ))
+        ));
+    }
+    if record.format_version == COMPACTION_SUPERSEDING_FORMAT_VERSION && !superseding {
+        return Err(RecordError::MissingSupersededRecordKey);
+    }
+    if superseding {
+        validate_superseding_compaction(record)
     } else {
         Ok(())
+    }
+}
+
+/// The `format_version` a compaction record's content requires (ADR-5255
+/// decision 5): [`COMPACTION_COUNT_INDEX_FORMAT_VERSION`] when `count_index`
+/// is set, whether or not the record supersedes; else
+/// [`COMPACTION_SUPERSEDING_FORMAT_VERSION`] when `superseded_record_key` is
+/// set; else [`COMPACTION_FORMAT_VERSION`]. The one rule every writer stamps
+/// by and [`validate_compaction`] checks.
+pub fn compaction_format_version_for(record: &CompactionRecord) -> u32 {
+    if record.count_index.is_some() {
+        COMPACTION_COUNT_INDEX_FORMAT_VERSION
+    } else if !record.superseded_record_key.is_empty() {
+        COMPACTION_SUPERSEDING_FORMAT_VERSION
+    } else {
+        COMPACTION_FORMAT_VERSION
+    }
+}
+
+/// Set `record.format_version` to [`compaction_format_version_for`] its
+/// content.
+pub fn stamp_compaction_format_version(record: &mut CompactionRecord) {
+    record.format_version = compaction_format_version_for(record);
+}
+
+/// The hash a compaction record's `input_set_hash` must equal, picked by
+/// content: the superseding hash over `(inputs, superseded_record_key)` when
+/// the key is set, else the plain hash over `inputs`. Never keyed on
+/// `format_version`, and `count_index` is in neither preimage (ADR-5255
+/// decision 5).
+pub fn expected_compaction_input_set_hash(record: &CompactionRecord) -> [u8; 32] {
+    if record.superseded_record_key.is_empty() {
+        erasure::compute_compaction_input_set_hash(&record.inputs)
+    } else {
+        erasure::compute_superseding_compaction_input_set_hash(
+            &record.inputs,
+            &record.superseded_record_key,
+        )
     }
 }
 
@@ -640,6 +710,7 @@ mod tests {
             parts: Vec::new(),
             created_unix_ns: 495_734 * NS_PER_HOUR,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -769,6 +840,7 @@ mod tests {
             }],
             created_unix_ns: 495_734 * NS_PER_HOUR + 17,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -1076,7 +1148,7 @@ mod tests {
                     input_set_hash: input_set_hash.to_vec(),
                     parts: Vec::new(),
                     created_unix_ns,
-                    superseded_record_key: String::new(),
+                    superseded_record_key: String::new(), count_index: None,
                 }
             }
         }

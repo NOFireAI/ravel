@@ -217,6 +217,7 @@ async fn put_compaction_record(
         parts,
         created_unix_ns: i64::from(hour) * NS_PER_HOUR + 120_000_000_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let hash16: String = input_set_hash[..8]
         .iter()

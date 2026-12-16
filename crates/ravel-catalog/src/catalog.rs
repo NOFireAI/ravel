@@ -8268,6 +8268,7 @@ mod tests {
             drops: Vec::new(),
             created_unix_ns: 0,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         }
     }
 
@@ -8404,6 +8405,7 @@ mod tests {
             parts: Vec::new(),
             created_unix_ns: 0,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         };
         let key = keys::compaction_record_key_for(&record).expect("record key");
         (key, record)
@@ -11736,6 +11738,7 @@ mod tests {
             parts: vec![present_compacted_logs_part()],
             created_unix_ns: start + 3_000,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let compaction_key = keys::compaction_record_key_for(&compaction).expect("key");
         store
@@ -11953,6 +11956,7 @@ mod tests {
             }],
             created_unix_ns: 500_000 * NS_PER_HOUR + 5_000,
             superseded_record_key: superseded_record_key.to_owned(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store
@@ -19087,6 +19091,7 @@ mod resolve_memo_tests {
             }],
             created_unix_ns: i64::from(HOUR + 1) * NS_PER_HOUR,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let compaction_key = keys::compaction_record_key_for(&compaction).expect("key");
         store
