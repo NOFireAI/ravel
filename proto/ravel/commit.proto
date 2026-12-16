@@ -169,9 +169,11 @@ message CompactionRecord {
   string superseded_record_key = 11;
   // The count index over this record's parts (ADR-5255 decision 5). Set
   // exactly when format_version is 3: a v3 record without it, or a v1 or v2
-  // record with it, is refused on decode, as is a reference with a kind
-  // other than 1, a container_version or size of 0, or a blake3 that is not
-  // 32 bytes. A build from before this field refuses a v3 record in
+  // record with it, is refused on decode, as is a reference with a kind,
+  // container_version or size of 0, or a blake3 that is not 32 bytes. A
+  // non-zero kind this build does not know decodes unchanged; the reader
+  // treats it as incompatible (ADR-5255 decision 3). A build from before
+  // this field refuses a v3 record in
   // ravel-commit's decode_compaction.
   CountIndexRef count_index = 12;
 }
