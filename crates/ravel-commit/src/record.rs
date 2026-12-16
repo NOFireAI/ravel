@@ -2,7 +2,7 @@
 //! (docs/catalog-and-mvcc.md, ADR-0010 §1).
 
 use prost::Message;
-use ravel_proto::commit::v1::{CommitRecord, CompactionRecord, RetentionTombstone};
+use ravel_proto::commit::v1::{CommitRecord, CompactionRecord, CountIndexRef, RetentionTombstone};
 use ravel_types::{CommitToken, Signal, TenantHash};
 use uuid::Uuid;
 
@@ -24,6 +24,11 @@ pub const COMPACTION_SUPERSEDING_FORMAT_VERSION: u32 = 2;
 pub const COMPACTION_COUNT_INDEX_FORMAT_VERSION: u32 = 3;
 /// The only supported `RetentionTombstone.format_version` (ADR-0066 decision 2).
 pub const TOMBSTONE_FORMAT_VERSION: u32 = 1;
+/// The derived-index kind of the count index, the only kind a
+/// `CountIndexRef` may name (ADR-5255 decision 3).
+pub const COUNT_INDEX_KIND: u32 = 1;
+/// The length of a `CountIndexRef.blake3`, the digest of the `.cidx` object.
+pub const COUNT_INDEX_BLAKE3_LEN: usize = 32;
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
 
 /// A durable commit-protocol record kind that carries a `format_version`.
@@ -115,6 +120,8 @@ pub enum RecordError {
         "format_version {0} compaction record sets count_index: only a format_version 3 record may"
     )]
     CountIndexBelowVersionThree(u32),
+    #[error("compaction record count_index is invalid: {0}")]
+    InvalidCountIndex(CountIndexRefError),
     #[error(
         "superseded_record_key {0:?} of a superseding compaction record does not parse as a compaction record key"
     )]
@@ -173,6 +180,7 @@ impl RecordError {
             | RecordError::MissingSupersededRecordKey
             | RecordError::MissingCountIndex(_)
             | RecordError::CountIndexBelowVersionThree(_)
+            | RecordError::InvalidCountIndex(_)
             | RecordError::InvalidSupersededRecordKey(_)
             | RecordError::NonCanonicalSupersededRecordKey(_)
             | RecordError::SupersededRecordKeyBucketMismatch { .. }
@@ -181,6 +189,54 @@ impl RecordError {
             | RecordError::Decode(_) => false,
         }
     }
+}
+
+/// A `CountIndexRef` (ADR-5255 decision 5) whose fields no writer produces.
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+pub enum CountIndexRefError {
+    #[error("kind {0} is not a known derived-index kind")]
+    UnknownKind(u32),
+    #[error("container_version is 0")]
+    ZeroContainerVersion,
+    #[error("blake3 is {0} bytes, expected 32")]
+    Blake3Len(usize),
+    #[error("size is 0")]
+    ZeroSize,
+}
+
+/// Check the fields of a count-index reference: a known kind
+/// ([`COUNT_INDEX_KIND`]), a container version above 0, a 32-byte blake3 and
+/// a size above 0. Shared by the record field (`CountIndexRef`) and the
+/// catalog part header's copy of it (`CountIndexCatalogRef`).
+pub fn validate_count_index_fields(
+    kind: u32,
+    container_version: u32,
+    blake3: &[u8],
+    size: u64,
+) -> Result<(), CountIndexRefError> {
+    if kind != COUNT_INDEX_KIND {
+        return Err(CountIndexRefError::UnknownKind(kind));
+    }
+    if container_version == 0 {
+        return Err(CountIndexRefError::ZeroContainerVersion);
+    }
+    if blake3.len() != COUNT_INDEX_BLAKE3_LEN {
+        return Err(CountIndexRefError::Blake3Len(blake3.len()));
+    }
+    if size == 0 {
+        return Err(CountIndexRefError::ZeroSize);
+    }
+    Ok(())
+}
+
+/// [`validate_count_index_fields`] over a record's `CountIndexRef`.
+pub fn validate_count_index_ref(index: &CountIndexRef) -> Result<(), CountIndexRefError> {
+    validate_count_index_fields(
+        index.kind,
+        index.container_version,
+        &index.blake3,
+        index.size,
+    )
 }
 
 /// Inputs to [`build`]. Every timestamp is caller-supplied: this crate never
@@ -340,7 +396,8 @@ pub fn token_for(record: &CommitRecord) -> Result<CommitToken, RecordError> {
 /// The version must be the one [`compaction_format_version_for`] stamps for
 /// the record's content (ADR-5255 decision 5): `count_index` is set exactly
 /// when the record is version 3, and `superseded_record_key` is empty on
-/// version 1, set on version 2, and either on version 3.
+/// version 1, set on version 2, and either on version 3. A set `count_index`
+/// must pass [`validate_count_index_ref`].
 ///
 /// Whether the record supersedes is decided by content, never by
 /// `format_version`: a record with a non-empty `superseded_record_key` (v2 or
@@ -358,12 +415,12 @@ pub fn validate_compaction(record: &CompactionRecord) -> Result<(), RecordError>
     if record.tenant_hash.len() != 16 {
         return Err(RecordError::InvalidTenantHashLen(record.tenant_hash.len()));
     }
-    let has_count_index = record.count_index.is_some();
     if record.format_version == COMPACTION_COUNT_INDEX_FORMAT_VERSION {
-        if !has_count_index {
+        let Some(index) = &record.count_index else {
             return Err(RecordError::MissingCountIndex(record.format_version));
-        }
-    } else if has_count_index {
+        };
+        validate_count_index_ref(index).map_err(RecordError::InvalidCountIndex)?;
+    } else if record.count_index.is_some() {
         return Err(RecordError::CountIndexBelowVersionThree(
             record.format_version,
         ));
@@ -1225,6 +1282,45 @@ mod tests {
         );
     }
 
+    /// One corruption per field rule of a `CountIndexRef`, each with the typed
+    /// error it must produce.
+    type CountIndexCorruption = (
+        fn(&mut ravel_proto::commit::v1::CountIndexRef),
+        CountIndexRefError,
+    );
+
+    const COUNT_INDEX_CORRUPTIONS: [CountIndexCorruption; 7] = [
+        (|i| i.blake3.truncate(31), CountIndexRefError::Blake3Len(31)),
+        (|i| i.blake3.push(0), CountIndexRefError::Blake3Len(33)),
+        (|i| i.blake3.clear(), CountIndexRefError::Blake3Len(0)),
+        (|i| i.size = 0, CountIndexRefError::ZeroSize),
+        (|i| i.kind = 0, CountIndexRefError::UnknownKind(0)),
+        (|i| i.kind = 2, CountIndexRefError::UnknownKind(2)),
+        (
+            |i| i.container_version = 0,
+            CountIndexRefError::ZeroContainerVersion,
+        ),
+    ];
+
+    /// A v3 record, plain or superseding, whose `count_index` breaks one field
+    /// rule is refused on decode with the typed error for that rule, and the
+    /// refusal is not a newer-format one.
+    #[test]
+    fn v3_count_index_fields_are_validated_on_decode() {
+        for record in [plain_compaction(), superseding_compaction()] {
+            let valid = with_count_index(record);
+            decode_compaction(&valid.encode_to_vec()).expect("the valid v3 record decodes");
+            for (corrupt, expected) in COUNT_INDEX_CORRUPTIONS {
+                let mut v3 = valid.clone();
+                corrupt(v3.count_index.as_mut().expect("field 12 set"));
+                let err = decode_compaction(&v3.encode_to_vec())
+                    .expect_err("a corrupt count_index is refused");
+                assert_eq!(err, RecordError::InvalidCountIndex(expected));
+                assert!(!err.is_newer_format_version(), "{err:?}");
+            }
+        }
+    }
+
     /// (superseded, field 12) of (no, no), (yes, no), (no, yes), (yes, yes)
     /// stamp 1, 2, 3, 3, and each stamped record decodes at that version.
     #[test]
@@ -1315,16 +1411,16 @@ mod tests {
             })
         }
 
+        /// Any reference [`validate_count_index_ref`] accepts.
         fn count_index_strategy() -> impl Strategy<Value = ravel_proto::commit::v1::CountIndexRef> {
             (
-                any::<u32>(),
-                any::<u32>(),
-                prop::collection::vec(any::<u8>(), 32),
-                any::<u64>(),
+                1u32..=u32::MAX,
+                prop::collection::vec(any::<u8>(), COUNT_INDEX_BLAKE3_LEN),
+                1u64..=u64::MAX,
             )
-                .prop_map(|(kind, container_version, blake3, size)| {
+                .prop_map(|(container_version, blake3, size)| {
                     ravel_proto::commit::v1::CountIndexRef {
-                        kind,
+                        kind: COUNT_INDEX_KIND,
                         container_version,
                         blake3,
                         size,

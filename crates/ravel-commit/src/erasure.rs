@@ -54,6 +54,8 @@ pub enum ErasureError {
         "format_version {0} rewrite record sets count_index: only a format_version 2 record may"
     )]
     CountIndexOnVersionOne(u32),
+    #[error("rewrite record count_index is invalid: {0}")]
+    InvalidCountIndex(crate::record::CountIndexRefError),
     #[error("unknown or unspecified signal enum value {0}")]
     UnknownSignal(i32),
     #[error("invalid request id {0:?}: not a UUID")]
@@ -147,6 +149,7 @@ impl ErasureError {
 
             ErasureError::MissingCountIndex(_)
             | ErasureError::CountIndexOnVersionOne(_)
+            | ErasureError::InvalidCountIndex(_)
             | ErasureError::UnknownSignal(_)
             | ErasureError::UnknownDeferralCause(_)
             | ErasureError::InvalidTenantHashLen(_)
@@ -502,7 +505,8 @@ fn sorted_applied_request_ids(record: &RewriteRecord) -> Vec<String> {
 ///
 /// The version must be the one [`rewrite_format_version_for`] stamps for the
 /// record's content: `count_index` is set exactly when the record is version
-/// 2 (ADR-5255 decision 5). `count_index` is outside the `input_set_hash`
+/// 2 (ADR-5255 decision 5), and a set one must pass
+/// [`crate::record::validate_count_index_ref`]. `count_index` is outside the `input_set_hash`
 /// preimage, so every other check is the same for both versions.
 pub fn validate_rewrite(record: &RewriteRecord) -> Result<(), ErasureError> {
     if !(FORMAT_VERSION..=REWRITE_COUNT_INDEX_FORMAT_VERSION).contains(&record.format_version) {
@@ -512,14 +516,18 @@ pub fn validate_rewrite(record: &RewriteRecord) -> Result<(), ErasureError> {
             actual: record.format_version,
         });
     }
-    match (record.format_version, record.count_index.is_some()) {
-        (REWRITE_COUNT_INDEX_FORMAT_VERSION, false) => {
+    match (record.format_version, &record.count_index) {
+        (REWRITE_COUNT_INDEX_FORMAT_VERSION, None) => {
             return Err(ErasureError::MissingCountIndex(record.format_version));
         }
-        (FORMAT_VERSION, true) => {
+        (FORMAT_VERSION, Some(_)) => {
             return Err(ErasureError::CountIndexOnVersionOne(record.format_version));
         }
-        _ => {}
+        (_, Some(index)) => {
+            crate::record::validate_count_index_ref(index)
+                .map_err(ErasureError::InvalidCountIndex)?;
+        }
+        (_, None) => {}
     }
     check_tenant_hash(&record.tenant_hash)?;
     check_signal(record.signal)?;
@@ -1789,6 +1797,37 @@ mod tests {
         );
     }
 
+    /// A v2 rewrite, plain or superseding, whose `count_index` breaks one
+    /// field rule is refused on decode with the typed error for that rule.
+    #[test]
+    fn rewrite_v2_count_index_fields_are_validated_on_decode() {
+        use crate::record::CountIndexRefError;
+        let cases: [(fn(&mut CountIndexRef), CountIndexRefError); 7] = [
+            (|i| i.blake3.truncate(31), CountIndexRefError::Blake3Len(31)),
+            (|i| i.blake3.push(0), CountIndexRefError::Blake3Len(33)),
+            (|i| i.blake3.clear(), CountIndexRefError::Blake3Len(0)),
+            (|i| i.size = 0, CountIndexRefError::ZeroSize),
+            (|i| i.kind = 0, CountIndexRefError::UnknownKind(0)),
+            (|i| i.kind = 2, CountIndexRefError::UnknownKind(2)),
+            (
+                |i| i.container_version = 0,
+                CountIndexRefError::ZeroContainerVersion,
+            ),
+        ];
+        for record in [valid_rewrite(), valid_superseding_rewrite()] {
+            let valid = with_count_index(record);
+            decode_rewrite(&valid.encode_to_vec()).expect("the valid v2 rewrite decodes");
+            for (corrupt, expected) in cases {
+                let mut v2 = valid.clone();
+                corrupt(v2.count_index.as_mut().expect("field 12 set"));
+                let err = decode_rewrite(&v2.encode_to_vec())
+                    .expect_err("a corrupt count_index is refused");
+                assert_eq!(err, ErasureError::InvalidCountIndex(expected));
+                assert!(!err.is_newer_format_version(), "{err:?}");
+            }
+        }
+    }
+
     #[test]
     fn rewrite_version_outside_one_to_two_is_refused() {
         for version in [0, REWRITE_COUNT_INDEX_FORMAT_VERSION + 1] {
@@ -1819,15 +1858,15 @@ mod tests {
         }
     }
 
+    /// Any reference `validate_count_index_ref` accepts.
     fn count_index_strategy() -> impl Strategy<Value = CountIndexRef> {
         (
-            any::<u32>(),
-            any::<u32>(),
+            1u32..=u32::MAX,
             prop::collection::vec(any::<u8>(), 32),
-            any::<u64>(),
+            1u64..=u64::MAX,
         )
-            .prop_map(|(kind, container_version, blake3, size)| CountIndexRef {
-                kind,
+            .prop_map(|(container_version, blake3, size)| CountIndexRef {
+                kind: crate::record::COUNT_INDEX_KIND,
                 container_version,
                 blake3,
                 size,
