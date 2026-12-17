@@ -393,6 +393,46 @@ async fn resolve_carries_count_index_refs() {
         "the carried references are charged"
     );
     assert_eq!(parts.charged_bytes(), parts.heap_bytes());
+    let clone = parts.clone();
+    assert!(
+        std::ptr::eq(
+            clone.count_index_refs().as_ptr(),
+            parts.count_index_refs().as_ptr()
+        ),
+        "a clone shares the carriage"
+    );
+}
+
+/// With no HEAD the resolve lists the whole window: an indexed compaction's
+/// group is `NotCollected`, not `Missing`.
+#[tokio::test]
+async fn unfolded_store_is_not_collected() {
+    let store = Arc::new(MemoryStore::new());
+    let created = now_at_seal(HOUR + 1) - 2 * NS_PER_HOUR;
+    let seg = publish_seg(&store, Signal::Logs, 1, HOUR, created).await;
+    publish_logs_compaction(
+        &store,
+        &[&seg],
+        created,
+        "unfolded",
+        Some(tagged_count_index(0x15)),
+    )
+    .await;
+    let now = now_at_seal(HOUR + 1);
+
+    let (snapshot, parts, _) = resolve_with_parts(&store, hours_from(now), now).await;
+    assert!(parts.parts.is_empty(), "no HEAD, no part");
+    assert_eq!(parts.count_index_refs(), []);
+    assert_eq!(
+        parts.count_index_groups(&snapshot),
+        vec![CountIndexGroup {
+            shard: 0,
+            ingest_hour: HOUR,
+            folded_hashes: &[],
+            other_hashes: vec![part_hash("unfolded", 0)],
+            claim: CountIndexClaim::NotCollected,
+        }]
+    );
 }
 
 /// ADR-5255 decision 1: a metrics or spans resolve over the same shape of
@@ -427,6 +467,10 @@ async fn non_logs_resolve_collects_and_charges_nothing() {
 
         let (snapshot, parts, _) =
             resolve_parts_with(&store, signal, hours_from(now), now, &[], None).await;
+        let bare = SnapshotParts::new(parts.parts.clone(), parts.origin.clone());
+        assert!(!parts.parts.is_empty(), "{signal:?}: served from a part");
+        assert_eq!(parts.charged_bytes(), bare.heap_bytes(), "{signal:?}");
+        assert_eq!(parts.heap_bytes(), bare.heap_bytes(), "{signal:?}");
         assert_eq!(parts.count_index_refs(), [], "{signal:?}");
         assert_eq!(
             parts.count_index_groups(&snapshot),
@@ -439,10 +483,6 @@ async fn non_logs_resolve_collects_and_charges_nothing() {
             }],
             "{signal:?}"
         );
-        let bare = SnapshotParts::new(parts.parts.clone(), parts.origin.clone());
-        assert!(!parts.parts.is_empty(), "{signal:?}: served from a part");
-        assert_eq!(parts.heap_bytes(), bare.heap_bytes(), "{signal:?}");
-        assert_eq!(parts.charged_bytes(), bare.heap_bytes(), "{signal:?}");
     }
 }
 

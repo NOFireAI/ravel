@@ -220,8 +220,9 @@ pub enum CountIndexClaim<'a> {
     /// other than logs, an hour served from a listing rather than from folded
     /// parts (above the watermark, or with no usable HEAD or part), a retired
     /// hour, or a [`crate::SnapshotParts`] that was not the one the resolve
-    /// returned. Nothing was checked, so the reader states no reason the
-    /// group has no index, and scans.
+    /// returned. Nothing was checked, so a reader states no reason the
+    /// group has no index; it scans the group as uncovered (ADR-5255
+    /// decision 9 step 5).
     NotCollected,
 }
 
@@ -238,9 +239,16 @@ pub struct CountIndexGroup<'a> {
     pub folded_hashes: &'a [[u8; 32]],
     /// The content hashes of the level-1 segments the snapshot holds for the
     /// group that `folded_hashes` does not (a listed or token-resolved
-    /// record's parts), sorted and distinct. A listed hour's parts are pruned
-    /// by event time before they reach the snapshot, so for a group whose
-    /// claim is [`CountIndexClaim::NotCollected`] this set can be incomplete.
+    /// record's parts), sorted and distinct.
+    ///
+    /// The served set is complete only for an hour served from folded parts.
+    /// A listed hour's level-1 parts are pruned by event time before they
+    /// reach the snapshot, so its set can miss parts outside the window. Such
+    /// a group is always [`CountIndexClaim::NotCollected`]: the resolve
+    /// collects only hours at or below the snapshot watermark, and lists only
+    /// hours above it. That is safe because ADR-5255 decision 9 step 5 scans
+    /// unfolded objects as uncovered, so a reader of a `NotCollected` group
+    /// scans it and never compares its hashes with an index.
     pub other_hashes: Vec<[u8; 32]>,
     pub claim: CountIndexClaim<'a>,
 }
