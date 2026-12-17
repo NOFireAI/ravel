@@ -184,6 +184,11 @@ impl LogsScanExec {
     /// the one OBJECTS states voids its output's verify items, and every
     /// segment of that output not already scanned whole is scanned whole.
     ///
+    /// Before any read, a segment of the snapshot inside this scan's window
+    /// whose recorded format version this build cannot read fails the
+    /// statement with the scan's `UnsupportedVersion` error, counted from the
+    /// index or not ([`refuse_unreadable_version`]).
+    ///
     /// The statement's byte and request budgets are checked after every
     /// completed read, the reader's included, and the first refusal fails
     /// the statement with the scan's typed error; no read starts after it.
@@ -192,8 +197,20 @@ impl LogsScanExec {
         shape: &CountIndexShape,
         context: Arc<TaskContext>,
     ) -> DFResult<CountIndexAnswer> {
-        let budget = PoolIndexBudget(Arc::clone(context.memory_pool()));
         let source = &shape.source;
+        // The scan refuses an unreadable version for every segment its window
+        // keeps before its first read, and a covered output is counted here
+        // without opening its objects, so the refusal runs over the same set
+        // first.
+        for seg in source
+            .snapshot
+            .segments
+            .iter()
+            .filter(|s| LogSegmentFetcher::ts_range_relevant(s, self.ts_min, self.ts_max))
+        {
+            refuse_unreadable_version(seg)?;
+        }
+        let budget = PoolIndexBudget(Arc::clone(context.memory_pool()));
         let refusal: Mutex<Option<SqlError>> = Mutex::new(None);
         let read_check = || {
             self.budget.check().map_err(|e| {
