@@ -665,6 +665,16 @@ impl Resolved {
         LaneParts {
             spans: take(TargetSignal::Spans),
             logs: take(TargetSignal::Logs),
+            logs_count_index: None,
+        }
+    }
+
+    /// The logs lane's parts for the count-index shortcut only, taken out
+    /// for an explain, which routes nothing through them.
+    fn take_count_index_parts(&mut self) -> LaneParts {
+        LaneParts {
+            logs_count_index: self.take_lane_parts().logs,
+            ..LaneParts::default()
         }
     }
 
@@ -802,6 +812,10 @@ enum SpillAttempt {
 struct LaneParts {
     spans: Option<SnapshotParts>,
     logs: Option<SnapshotParts>,
+    /// The logs lane's parts for the count-index shortcut alone, when `logs`
+    /// is not given: an explain routes nothing, but plans the shortcut an
+    /// execution would run, which issues no GET until it runs.
+    logs_count_index: Option<SnapshotParts>,
 }
 
 /// One SQL request, fully resolved from its transport.
@@ -992,6 +1006,12 @@ pub struct SqlStats {
     /// scan a declared-key equality, zeros included; `None` for every other
     /// statement.
     pub key_index: Option<KeyIndexStats>,
+    /// What the count-index shortcut did (`stats.countIndex`, ADR-5255
+    /// decision 9): outputs per outcome, the index's covered rows, and its
+    /// `.cidx` (probe phase) and SKIP_IDX (plan phase) GETs and bytes, read
+    /// off every `CountIndexExec` in the plan. `Some` exactly when the plan
+    /// carried one; `None` for every other statement.
+    pub count_index: Option<crate::CountIndexStats>,
     /// Blocks of opened segments, and owned segments never opened, that the
     /// successful attempt's logs scans skipped because their minimum `ts` was
     /// above an `ORDER BY ts ... LIMIT k` TopK's threshold (ADR-2677 decision
@@ -1494,6 +1514,8 @@ struct BlockCounts {
     spans_key_index: Option<KeyIndexStats>,
     /// The logs scans' share of [`Self::key_index`].
     logs_key_index: Option<KeyIndexStats>,
+    /// The `CountIndexExec` figures, `Some` once a node published them.
+    count_index: Option<crate::CountIndexStats>,
 }
 
 /// Sum the `blocks_total` / `blocks_scanned` / `blocks_pruned_by_postings` /
@@ -1560,6 +1582,12 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.rowpath_batches += sum("rowpath_batches");
         counts.columnar_batches += sum("columnar_batches");
         counts.histogram_series_skipped += sum(crate::scan::HISTOGRAM_SERIES_SKIPPED_METRIC);
+        if let Some(figures) = crate::CountIndexStats::from_metrics(&metrics) {
+            counts
+                .count_index
+                .get_or_insert_with(crate::CountIndexStats::default)
+                .add(&figures);
+        }
         if let Some(figures) = KeyIndexStats::from_metrics(&metrics) {
             counts.key_index.get_or_insert_default().add(&figures);
             let lane = if logs_scan.is_some() {
@@ -2569,6 +2597,13 @@ impl SqlExecutor {
         self.log_fetcher = self.log_fetcher.clone().with_decoded_cache(cache);
     }
 
+    /// Sets [`SqlConfig::count_index_reads`], the server's
+    /// `--count-index-reads` switch (ADR-5255 decision 12), on an executor
+    /// already built.
+    pub fn set_count_index_reads(&mut self, on: bool) {
+        self.config.count_index_reads = on;
+    }
+
     /// The `min_grace_ms` `execute_ddl` passes to
     /// `ravel_pqtable::writer::apply`: [`Self::with_ddl_min_grace_ms`]'s
     /// value, or [`crate::ddl::DEFAULT_MIN_GRACE_MS`] when none was set.
@@ -2940,7 +2975,7 @@ impl SqlExecutor {
         // right after resolve returns, so `explain` gets that enforcement
         // for free here without ever reaching the segment-fetch loop in
         // scan.rs (which it never runs: explain fetches no segment).
-        let resolved = self
+        let mut resolved = self
             .resolve_admitted(
                 tenant_hash,
                 // A deliberate narrowing: explain does not carry a principal's
@@ -2960,6 +2995,7 @@ impl SqlExecutor {
         let target = resolved.target;
         let unbounded_components =
             unbounded_lane_components(&resolved.lanes, resolved.parquet.is_some());
+        let lane_parts = resolved.take_count_index_parts();
         let (lanes, parquet) = resolved.into_snapshots();
 
         let planned = self
@@ -2984,8 +3020,10 @@ impl SqlExecutor {
                     capabilities: SqlCapabilities::default(),
                     // An explain builds the physical plan, where the spans
                     // router would read leaves; it issues no GET, so it
-                    // routes nothing and shows tier 1's plan.
-                    lane_parts: LaneParts::default(),
+                    // routes nothing and shows tier 1's plan. The logs
+                    // parts reach the count-index shortcut alone, which
+                    // reads nothing until it runs.
+                    lane_parts,
                     // The plan an execution runs first; a spill retry runs
                     // only after that plan's memory refusal.
                     spill: SpillAttempt::First,
@@ -3232,6 +3270,7 @@ impl SqlExecutor {
                     stats.segments_pruned_by_key_index = blocks.segments_pruned_by_key_index;
                     stats.blocks_pruned_by_key_index = blocks.blocks_pruned_by_key_index;
                     stats.key_index = blocks.key_index;
+                    stats.count_index = blocks.count_index.clone();
                     stats.blocks_skipped_by_threshold = blocks.blocks_skipped_by_threshold;
                     stats.segments_skipped_by_threshold = blocks.segments_skipped_by_threshold;
                     stats.blocks_skipped_before_fetch = blocks.blocks_skipped_before_fetch;
@@ -4084,6 +4123,7 @@ impl SqlExecutor {
         let LaneParts {
             spans: mut span_parts,
             logs: mut log_parts,
+            logs_count_index: mut count_index_parts,
         } = extras.lane_parts;
         let mut session_tables = Vec::with_capacity(lanes.len());
         if let Some((resolution, tables)) = parquet_tables {
@@ -4197,6 +4237,25 @@ impl SqlExecutor {
                         .with_segment_timing(config.segment_timing)
                         .with_scan_executions(Arc::clone(&self.scan_executions))
                         .with_scan_budget(phase_accounting.scan_budget(signal, &config.engine));
+                        // Without parts (a resolve whose parts charge was
+                        // refused) neither the router nor the count-index
+                        // shortcut plans, and every scan runs as it would.
+                        // The shortcut plans over this resolve's own parts,
+                        // never a rebuilt set, which carries no index.
+                        // The switch is tested first, so with it off no
+                        // parts are cloned.
+                        let shortcut_parts = if config.count_index_reads {
+                            log_parts.clone().or_else(|| count_index_parts.take())
+                        } else {
+                            None
+                        };
+                        let provider = match shortcut_parts {
+                            Some(parts) => provider.with_count_index_reads(
+                                parts,
+                                Arc::clone(self.log_fetcher.store()),
+                            ),
+                            None => provider,
+                        };
                         let provider = match log_parts.take() {
                             Some(parts) => provider
                                 .with_key_index_route(Arc::clone(&self.catalog), parts)

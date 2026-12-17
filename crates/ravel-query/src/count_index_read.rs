@@ -15,6 +15,18 @@
 //! list, so the scan runs once over exactly the uncovered set and no block is
 //! both counted and read.
 //!
+//! An output is part of the statement only when the snapshot serves one of
+//! its level-1 segments whose bounds the window does not exclude
+//! ([`TsWindow::disjoint_span`], so a segment with inverted bounds keeps its
+//! output). The resolve collects whole ingest hours, so it can name outputs
+//! none of whose served segments can hold a row of the window, or whose
+//! segments it pruned. Such an output is never read (no `.cidx` GET, no
+//! SKIP_IDX GET, no reservation), adds nothing to the count, the scan list
+//! or the verify list, and gets no [`OutputReport`] or reason count. A
+//! segment of the same shard and hour that is not one of its level-1
+//! segments, such as a late L0, still reaches the scan list unless the
+//! window excludes it.
+//!
 //! The answer is `covered_rows`, plus the rows the scan list yields, plus the
 //! rows the verify list yields. Both lists are read with the statement's
 //! `has_word`, its window and the snapshot's pending erasure predicates: the
@@ -34,10 +46,16 @@
 //!
 //! Cost: the `.cidx` reads charge [`PhaseAccounting::probe`], the SKIP_IDX
 //! reads [`PhaseAccounting::plan`]. Each output's own figures are in its
-//! [`OutputReport`].
+//! [`OutputReport`]. The caller's [`CountIndexRequest::read_check`] runs after
+//! every one of those reads completes, and its first refusal stops the plan
+//! with [`CountIndexReadError::Refused`]: no read starts after it, and the
+//! reads already in flight, at most one per output of the
+//! [`READ_CONCURRENCY`] being read, are dropped with the plan's stream and so
+//! cancelled; a cancelled GET may already have reached the store.
 
 use std::collections::HashMap;
 use std::ops::{Bound, Range};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use ravel_catalog::{CountIndexClaim, CountIndexGroup, SegmentLevel, Snapshot, SnapshotParts};
@@ -55,11 +73,75 @@ use ravel_types::{Signal, TenantHash};
 
 use ravel_logseg::skip_index::SkipIndex;
 
+use crate::key_index_route::{LeafDecodeBudget, LeafDecodeGuard};
 use crate::log_fetcher::{LogFetchError, LogSegmentFetcher};
 use crate::phase_accounting::PhaseAccounting;
 
 /// Outputs whose index reads run at once.
-const READ_CONCURRENCY: usize = 16;
+pub const READ_CONCURRENCY: usize = 16;
+
+/// The caller's budget, run after every store read the reader completes
+/// ([`CountIndexRequest::read_check`]). Implemented for any
+/// `Fn() -> Result<(), ReadRefused>`.
+pub trait ReadCheck: Sync {
+    /// `Err` stops the plan: no further read is issued.
+    fn check(&self) -> Result<(), ReadRefused>;
+}
+
+impl<F: Fn() -> Result<(), ReadRefused> + Sync> ReadCheck for F {
+    fn check(&self) -> Result<(), ReadRefused> {
+        self()
+    }
+}
+
+/// A [`ReadCheck`] refusal. The caller holds the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRefused;
+
+/// Why [`plan_count_index_read`] returned no plan.
+#[derive(Debug, thiserror::Error)]
+pub enum CountIndexReadError {
+    /// A SKIP_IDX read of a data object failed, as the scan of that object
+    /// would.
+    #[error(transparent)]
+    Fetch(#[from] LogFetchError),
+    /// The caller's [`ReadCheck`] refused after a completed read.
+    #[error("the caller's read check refused a count-index read")]
+    Refused,
+}
+
+/// One plan's [`ReadCheck`] and whether it has refused yet, shared by every
+/// output's reads.
+struct ReadStop<'a> {
+    check: Option<&'a dyn ReadCheck>,
+    stopped: AtomicBool,
+}
+
+impl ReadStop<'_> {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// Runs the check after a completed read; a refusal stops every later
+    /// read of the plan.
+    fn after_read(&self) -> Result<(), ReadRefused> {
+        let Some(check) = self.check else {
+            return Ok(());
+        };
+        check.check().inspect_err(|_| {
+            self.stopped.store(true, Ordering::Relaxed);
+        })
+    }
+}
+
+/// Where one output's reads are charged, and the plan's stop.
+struct OutputReads<'r, 's> {
+    /// The `.cidx` reads, in the probe phase.
+    index: &'r QueryAccounting,
+    /// The SKIP_IDX reads, in the plan phase.
+    skip: &'r QueryAccounting,
+    stop: &'r ReadStop<'s>,
+}
 
 /// The one token a `has_word` argument must yield for the index to answer
 /// it (decision 9, eligible shape): what [`tokens`] makes of the word, so a
@@ -199,11 +281,15 @@ pub enum CountIndexOutcome {
     /// unfolded or retired hour, or parts not the resolve's own). Nothing
     /// was checked; scanned.
     NotCollected,
+    /// The caller's memory budget ([`CountIndexRequest::budget`]) refused a
+    /// reservation for one of the output's `.cidx` reads before its GET.
+    /// Scanned.
+    ReservationRefused,
 }
 
 impl CountIndexOutcome {
     /// Every outcome, in [`OutcomeCounts`] order.
-    pub const ALL: [CountIndexOutcome; 9] = [
+    pub const ALL: [CountIndexOutcome; 10] = [
         CountIndexOutcome::Missing,
         CountIndexOutcome::Corrupt,
         CountIndexOutcome::Stale,
@@ -213,6 +299,7 @@ impl CountIndexOutcome {
         CountIndexOutcome::ErasurePending,
         CountIndexOutcome::Covered,
         CountIndexOutcome::NotCollected,
+        CountIndexOutcome::ReservationRefused,
     ];
 
     /// The reason label decision 9 names.
@@ -227,6 +314,7 @@ impl CountIndexOutcome {
             CountIndexOutcome::ErasurePending => "erasure_pending",
             CountIndexOutcome::Covered => "covered",
             CountIndexOutcome::NotCollected => "not_collected",
+            CountIndexOutcome::ReservationRefused => "reservation_refused",
         }
     }
 
@@ -237,7 +325,7 @@ impl CountIndexOutcome {
 
 /// Outputs per [`CountIndexOutcome`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OutcomeCounts([u64; 9]);
+pub struct OutcomeCounts([u64; 10]);
 
 impl OutcomeCounts {
     pub fn get(&self, outcome: CountIndexOutcome) -> u64 {
@@ -381,16 +469,57 @@ pub struct CountIndexRequest<'a> {
     /// reader cannot check this: it never sees the scan's filter.
     pub window: TsWindow,
     pub phases: &'a PhaseAccounting,
+    /// The statement's memory budget, reserved before each `.cidx` read for
+    /// the bytes that read holds: the tail, a `NeedMore` range (which the
+    /// codec caps at [`didx::MAX_NEED_MORE_BYTES`]) and the tail it is joined
+    /// to, the DICT block, and the payload with its decoded counts (the
+    /// payload capped by [`payload_cap`] of the output's block count). A
+    /// refusal makes the output [`CountIndexOutcome::ReservationRefused`],
+    /// scanned. `None` reserves nothing.
+    pub budget: Option<&'a dyn LeafDecodeBudget>,
+    /// The statement's request and byte budgets, run after every `.cidx`
+    /// and SKIP_IDX read completes. Its first refusal stops the plan with
+    /// [`CountIndexReadError::Refused`]. `None` checks nothing.
+    pub read_check: Option<&'a dyn ReadCheck>,
+}
+
+/// The largest payload a term can have over `total_blocks` blocks: the
+/// larger of the two forms, each run of up to 128 counts at 64 bits a count
+/// plus its width byte, and the bitset form's leading bitmap.
+pub fn payload_cap(total_blocks: u64) -> u64 {
+    total_blocks
+        .div_ceil(8)
+        .saturating_add(total_blocks.div_ceil(128))
+        .saturating_add(total_blocks.saturating_mul(8))
+}
+
+/// Reserves `bytes` through `budget`, `Ok(None)` when there is no budget.
+fn reserve(
+    budget: Option<&dyn LeafDecodeBudget>,
+    bytes: u64,
+    what: &str,
+) -> Result<Option<LeafDecodeGuard>, Refusal> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    budget
+        .try_reserve(bytes)
+        .map(Some)
+        .map_err(|refused| Refusal {
+            outcome: CountIndexOutcome::ReservationRefused,
+            detail: Some(format!("{what}: {} bytes refused", refused.bytes)),
+        })
 }
 
 /// Plans one `has_word` count over `req.snapshot` (see the module docs).
 ///
 /// A failed `.cidx` read decides its output, never the statement. A failed
 /// SKIP_IDX read of a data object is returned as an error, as the scan of
-/// that object would fail.
+/// that object would fail, and so is a refusal of
+/// [`CountIndexRequest::read_check`].
 pub async fn plan_count_index_read(
     req: &CountIndexRequest<'_>,
-) -> Result<CountIndexPlan, LogFetchError> {
+) -> Result<CountIndexPlan, CountIndexReadError> {
     plan_with_tokenizer(req, tokenizer_id_matches_runtime()).await
 }
 
@@ -402,7 +531,7 @@ pub async fn plan_count_index_read(
 pub async fn plan_count_index_read_with_tokenizer_check(
     req: &CountIndexRequest<'_>,
     tokenizer_ok: bool,
-) -> Result<CountIndexPlan, LogFetchError> {
+) -> Result<CountIndexPlan, CountIndexReadError> {
     plan_with_tokenizer(req, tokenizer_ok).await
 }
 
@@ -411,7 +540,7 @@ pub async fn plan_count_index_read_with_tokenizer_check(
 async fn plan_with_tokenizer(
     req: &CountIndexRequest<'_>,
     tokenizer_ok: bool,
-) -> Result<CountIndexPlan, LogFetchError> {
+) -> Result<CountIndexPlan, CountIndexReadError> {
     let snapshot = req.snapshot;
     let groups = req.parts.count_index_groups(snapshot);
 
@@ -425,26 +554,56 @@ async fn plan_with_tokenizer(
         }
     }
 
-    let decisions: Vec<Result<Decision, LogFetchError>> = futures::stream::iter(groups.iter())
-        .map(|group| {
-            let segments = by_group
-                .get(&(group.shard, group.ingest_hour))
-                .map_or(&[][..], Vec::as_slice);
-            decide_output(req, group, segments, tokenizer_ok)
+    let segments_of = |group: &CountIndexGroup<'_>| {
+        by_group
+            .get(&(group.shard, group.ingest_hour))
+            .map_or(&[][..], Vec::as_slice)
+    };
+    // Outputs of the statement: those with a served segment the window does
+    // not exclude by its bounds. The rest are never read or reported.
+    let in_statement: Vec<usize> = (0..groups.len())
+        .filter(|&g| {
+            segments_of(&groups[g]).iter().any(|&i| {
+                let s = &snapshot.segments[i];
+                !req.window
+                    .disjoint_span(s.min_event_ts_ns, s.max_event_ts_ns)
+            })
         })
-        .buffered(READ_CONCURRENCY)
-        .collect()
-        .await;
+        .collect();
+
+    // Indices, not `&CountIndexGroup` items: a closure over a borrowed item
+    // makes the future fail the `Send` check a caller's `'static` stream
+    // imposes (rust-lang/rust#64552).
+    let stop = ReadStop {
+        check: req.read_check,
+        stopped: AtomicBool::new(false),
+    };
+    let mut decisions = Vec::with_capacity(in_statement.len());
+    {
+        let mut pending = futures::stream::iter(in_statement.iter().copied())
+            .map(|g| {
+                let group = &groups[g];
+                let segments = by_group
+                    .get(&(group.shard, group.ingest_hour))
+                    .map_or(&[][..], Vec::as_slice);
+                decide_output(req, group, segments, tokenizer_ok, &stop)
+            })
+            .buffered(READ_CONCURRENCY);
+        // The first error ends the stream, so no output starts reading after
+        // it.
+        while let Some(decision) = pending.next().await {
+            decisions.push(decision?);
+        }
+    }
 
     // `handled[i]`: segment i is counted, verified or listed by an output.
     let mut handled = vec![false; snapshot.segments.len()];
     let mut scan = Vec::new();
     let mut verify = Vec::new();
-    let mut outputs = Vec::with_capacity(groups.len());
+    let mut outputs = Vec::with_capacity(in_statement.len());
     let mut reasons = OutcomeCounts::default();
     let mut covered_rows = 0u64;
-    for (group, decision) in groups.iter().zip(decisions) {
-        let d = decision?;
+    for (group, d) in in_statement.iter().map(|&g| &groups[g]).zip(decisions) {
         reasons.add(d.outcome);
         covered_rows = covered_rows.saturating_add(d.covered_rows);
         for i in d.handled {
@@ -545,6 +704,12 @@ impl Refusal {
             detail: Some(detail.into()),
         }
     }
+
+    /// A read the [`ReadStop`] refused or stopped. Never reported:
+    /// [`decide_output`] returns [`CountIndexReadError::Refused`] instead.
+    fn stopped() -> Self {
+        Refusal::corrupt("stopped by the read check")
+    }
 }
 
 impl From<DidxError> for Refusal {
@@ -565,7 +730,11 @@ async fn decide_output(
     group: &CountIndexGroup<'_>,
     segments: &[usize],
     tokenizer_ok: bool,
-) -> Result<Decision, LogFetchError> {
+    stop: &ReadStop<'_>,
+) -> Result<Decision, CountIndexReadError> {
+    if stop.stopped() {
+        return Err(CountIndexReadError::Refused);
+    }
     let reference = match group.claim {
         CountIndexClaim::NotCollected => {
             return Ok(Decision::scanned(CountIndexOutcome::NotCollected, None));
@@ -580,16 +749,15 @@ async fn decide_output(
     };
     let index_accounting = req.phases.probe().child();
     let skip_accounting = req.phases.plan().child();
-    let result = read_output(
-        req,
-        group,
-        reference,
-        segments,
-        tokenizer_ok,
-        &index_accounting,
-        &skip_accounting,
-    )
-    .await;
+    let reads = OutputReads {
+        index: &index_accounting,
+        skip: &skip_accounting,
+        stop,
+    };
+    let result = read_output(req, group, reference, segments, tokenizer_ok, reads).await;
+    if stop.stopped() {
+        return Err(CountIndexReadError::Refused);
+    }
     let mut decision = match result {
         Ok(Ok(decision)) => decision,
         Ok(Err(refusal)) => Decision::scanned(refusal.outcome, refusal.detail),
@@ -600,25 +768,42 @@ async fn decide_output(
     Ok(decision)
 }
 
-/// GETs `range` of `key`, charging `accounting`.
+/// Why a [`get_range`] returned no bytes.
+enum GetFailure {
+    Store(StoreError),
+    /// The plan's [`ReadCheck`] has refused: this GET was not issued, or its
+    /// bytes are not used.
+    Stopped,
+}
+
+/// GETs `range` of `key`, charging `accounting`, unless `stop` has refused,
+/// and runs `stop`'s check once the GET completes, failed or not.
 async fn get_range(
     store: &dyn ObjectStoreBackend,
     key: &str,
     range: GetRange,
     accounting: &QueryAccounting,
-) -> Result<ravel_object_store::GetOutcome, StoreError> {
+    stop: &ReadStop<'_>,
+) -> Result<ravel_object_store::GetOutcome, GetFailure> {
+    if stop.stopped() {
+        return Err(GetFailure::Stopped);
+    }
     accounting.record_s3_request(AccountedOp::Get);
-    let got = ravel_catalog::tallied_get(accounting, store.get(key, range)).await?;
-    accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
-    Ok(got)
+    let got = ravel_catalog::tallied_get(accounting, store.get(key, range)).await;
+    if let Ok(got) = &got {
+        accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
+    }
+    stop.after_read().map_err(|_| GetFailure::Stopped)?;
+    got.map_err(GetFailure::Store)
 }
 
 /// A store failure on the index: absent is `missing`, anything else
 /// `corrupt`.
-fn store_refusal(e: StoreError) -> Refusal {
+fn store_refusal(e: GetFailure) -> Refusal {
     match e {
-        StoreError::NotFound => Refusal::plain(CountIndexOutcome::Missing),
-        e => Refusal::corrupt(format!("GET failed: {e}")),
+        GetFailure::Store(StoreError::NotFound) => Refusal::plain(CountIndexOutcome::Missing),
+        GetFailure::Store(e) => Refusal::corrupt(format!("GET failed: {e}")),
+        GetFailure::Stopped => Refusal::stopped(),
     }
 }
 
@@ -630,9 +815,13 @@ async fn read_output(
     reference: &CountIndexCatalogRef,
     segments: &[usize],
     tokenizer_ok: bool,
-    index_accounting: &QueryAccounting,
-    skip_accounting: &QueryAccounting,
-) -> Result<Result<Decision, Refusal>, LogFetchError> {
+    reads: OutputReads<'_, '_>,
+) -> Result<Result<Decision, Refusal>, CountIndexReadError> {
+    let OutputReads {
+        index: index_accounting,
+        skip: skip_accounting,
+        stop,
+    } = reads;
     // Decision 4 (b) from the reference itself: nothing to read.
     let kind_known = u8::try_from(reference.kind).is_ok_and(|k| k == COUNT_INDEX_KIND);
     let version_known =
@@ -669,7 +858,17 @@ async fn read_output(
         return Ok(Err(Refusal::corrupt("reference names an empty object")));
     }
 
-    let parsed = match read_tail(req.store, &key, size, &binding, index_accounting).await {
+    let (parsed, _tail_held) = match read_tail(
+        req.store,
+        &key,
+        size,
+        &binding,
+        req.budget,
+        index_accounting,
+        stop,
+    )
+    .await
+    {
         Ok(parsed) => parsed,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -701,11 +900,20 @@ async fn read_output(
     let Some(block) = parsed.dict_block_for(req.token.as_bytes()) else {
         return Ok(Err(Refusal::plain(CountIndexOutcome::Unindexed)));
     };
+    let _dict_held = match reserve(
+        req.budget,
+        block.range.end.saturating_sub(block.range.start),
+        "DICT block",
+    ) {
+        Ok(held) => held,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let dict_bytes = match get_range(
         req.store,
         &key,
         GetRange::Range(block.range.start, block.range.end),
         index_accounting,
+        stop,
     )
     .await
     {
@@ -739,9 +947,14 @@ async fn read_output(
     };
 
     // Forced objects are listed level-1 parts that are not folded: never
-    // covered, scanned whole.
+    // covered, scanned whole unless wholly outside the window.
     for p in &objects.placed {
-        if p.place == Place::Forced {
+        let s = &req.snapshot.segments[p.segment];
+        if p.place == Place::Forced
+            && !req
+                .window
+                .disjoint_span(s.min_event_ts_ns, s.max_event_ts_ns)
+        {
             decision.scan.push(ScanItem {
                 segment: p.segment,
                 blocks: ScanBlocks::All,
@@ -762,7 +975,17 @@ async fn read_output(
     if !needs_counts {
         return Ok(Ok(decision));
     }
-    let counts = match read_payload(req.store, &key, &parsed, &entry, index_accounting).await {
+    let counts = match read_payload(
+        req.store,
+        &key,
+        &parsed,
+        &entry,
+        req.budget,
+        index_accounting,
+        stop,
+    )
+    .await
+    {
         Ok(counts) => counts,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -777,10 +1000,16 @@ async fn read_output(
             continue;
         }
         let seg_ref = &req.snapshot.segments[p.segment];
+        if stop.stopped() {
+            return Err(CountIndexReadError::Refused);
+        }
         let skip = req
             .fetcher
             .fetch_skip_index_any_size(seg_ref, req.tenant, skip_accounting)
-            .await?;
+            .await;
+        stop.after_read()
+            .map_err(|_| CountIndexReadError::Refused)?;
+        let skip = skip?;
         let listed = p.ordinals.end - p.ordinals.start;
         if skip.l0.len() as u64 != listed {
             return Ok(Err(Refusal::corrupt(format!(
@@ -793,13 +1022,20 @@ async fn read_output(
     }
 
     if erasure_pending {
-        for p in &objects.placed {
+        for (p, skip) in objects.placed.iter().zip(&skips) {
             if !matches!(p.place, Place::Inside | Place::Straddling) {
                 continue;
             }
+            // A straddling object's SKIP_IDX is already read: a block wholly
+            // outside the window holds no row the verify would keep.
             let blocks: Vec<usize> = counts
                 .in_range(&p.ordinals)
                 .map(|(ordinal, _)| (ordinal - p.ordinals.start) as usize)
+                .filter(|&j| {
+                    skip.as_ref()
+                        .and_then(|s| s.l0.get(j))
+                        .is_none_or(|b| !req.window.disjoint_span(b.min_ts, b.max_ts))
+                })
                 .collect();
             if !blocks.is_empty() {
                 decision.verify.push(VerifyItem {
@@ -856,22 +1092,24 @@ fn overlaps_pending(min: i64, max: i64, pending: &[ErasureRequest]) -> bool {
         .any(|request| ravel_maintain::erasure_rewrite::bucket_may_overlap(min, max, request))
 }
 
-/// Tail read, then the one `NeedMore` the codec may ask for.
+/// Tail read, then the one `NeedMore` the codec may ask for, each reserved
+/// through `budget` before its GET. The guards come back with the parsed
+/// tail, which holds what they reserve, for the caller to keep while it uses
+/// it.
 async fn read_tail(
     store: &dyn ObjectStoreBackend,
     key: &str,
     size: u64,
     binding: &CountIndexBinding,
+    budget: Option<&dyn LeafDecodeBudget>,
     accounting: &QueryAccounting,
-) -> Result<ParsedTail, Refusal> {
-    let got = get_range(
-        store,
-        key,
-        GetRange::Suffix(TAIL_READ_BYTES.min(size)),
-        accounting,
-    )
-    .await
-    .map_err(store_refusal)?;
+    stop: &ReadStop<'_>,
+) -> Result<(ParsedTail, Vec<LeafDecodeGuard>), Refusal> {
+    let tail_len = TAIL_READ_BYTES.min(size);
+    let mut held: Vec<LeafDecodeGuard> = reserve(budget, tail_len, "tail")?.into_iter().collect();
+    let got = get_range(store, key, GetRange::Suffix(tail_len), accounting, stop)
+        .await
+        .map_err(store_refusal)?;
     if got.total_size != size {
         return Err(Refusal::corrupt(format!(
             "object of {} bytes, the reference says {size}",
@@ -880,14 +1118,23 @@ async fn read_tail(
     }
     let tail = got.data;
     let range = match didx::parse_tail(&tail, size, binding)? {
-        TailRead::Parsed(parsed) => return Ok(*parsed),
+        TailRead::Parsed(parsed) => return Ok((*parsed, held)),
         TailRead::NeedMore(range) => range,
     };
+    // `parse_tail` refuses a range over `MAX_NEED_MORE_BYTES`, so this
+    // reservation is bounded: the range, and the range joined to the tail.
+    let more_len = range.end.saturating_sub(range.start);
+    held.extend(reserve(
+        budget,
+        more_len.saturating_mul(2).saturating_add(tail.len() as u64),
+        "NeedMore",
+    )?);
     let more = get_range(
         store,
         key,
         GetRange::Range(range.start, range.end),
         accounting,
+        stop,
     )
     .await
     .map_err(store_refusal)?;
@@ -895,25 +1142,29 @@ async fn read_tail(
     joined.extend_from_slice(&more.data);
     joined.extend_from_slice(&tail);
     match didx::parse_tail(&joined, size, binding)? {
-        TailRead::Parsed(parsed) => Ok(*parsed),
+        TailRead::Parsed(parsed) => Ok((*parsed, held)),
         TailRead::NeedMore(_) => Err(Refusal::corrupt("a second NeedMore")),
     }
 }
 
-/// A term's decoded per-block counts, ascending by ordinal.
-struct Counts(Vec<(u64, u64)>);
+/// A term's decoded per-block counts, ascending by ordinal, and the
+/// reservation that holds them.
+struct Counts {
+    pairs: Vec<(u64, u64)>,
+    _held: Option<LeafDecodeGuard>,
+}
 
 impl Counts {
     fn in_range(&self, r: &Range<u64>) -> impl Iterator<Item = (u64, u64)> + '_ {
-        let start = self.0.partition_point(|(b, _)| *b < r.start);
-        let end = self.0.partition_point(|(b, _)| *b < r.end);
-        self.0[start..end].iter().copied()
+        let start = self.pairs.partition_point(|(b, _)| *b < r.start);
+        let end = self.pairs.partition_point(|(b, _)| *b < r.end);
+        self.pairs[start..end].iter().copied()
     }
 
     fn at(&self, ordinal: u64) -> u64 {
-        self.0
+        self.pairs
             .binary_search_by_key(&ordinal, |(b, _)| *b)
-            .map_or(0, |i| self.0[i].1)
+            .map_or(0, |i| self.pairs[i].1)
     }
 }
 
@@ -922,17 +1173,35 @@ async fn read_payload(
     key: &str,
     parsed: &ParsedTail,
     entry: &DictEntry,
+    budget: Option<&dyn LeafDecodeBudget>,
     accounting: &QueryAccounting,
+    stop: &ReadStop<'_>,
 ) -> Result<Counts, Refusal> {
     let range = parsed.payload_range(entry);
     if range.is_empty() {
         return Err(Refusal::corrupt("an empty payload"));
     }
+    let total_blocks = parsed.meta().total_blocks;
+    let cap = payload_cap(total_blocks);
+    if entry.payload_len > cap {
+        return Err(Refusal::corrupt(format!(
+            "a payload of {} bytes, at most {cap} over {total_blocks} blocks",
+            entry.payload_len
+        )));
+    }
+    // The payload's bytes, then its decoded `(block, rows)` pairs, at most
+    // one per block the entry's `df` names.
+    let decoded = entry
+        .df
+        .min(total_blocks)
+        .saturating_mul(std::mem::size_of::<(u64, u64)>() as u64);
+    let held = reserve(budget, entry.payload_len.saturating_add(decoded), "payload")?;
     let got = get_range(
         store,
         key,
         GetRange::Range(range.start, range.end),
         accounting,
+        stop,
     )
     .await
     .map_err(store_refusal)?;
@@ -941,7 +1210,7 @@ async fn read_payload(
         .iter()
         .collect::<Result<_, _>>()
         .map_err(|e| Refusal::corrupt(format!("PAYLOAD counts: {e}")))?;
-    Ok(Counts(pairs))
+    Ok(Counts { pairs, _held: held })
 }
 
 /// Where one listed object stands against the window.
@@ -1120,7 +1389,8 @@ mod tests {
                 "unindexed",
                 "erasure_pending",
                 "covered",
-                "not_collected"
+                "not_collected",
+                "reservation_refused"
             ]
         );
         for (i, o) in CountIndexOutcome::ALL.iter().enumerate() {
@@ -1130,7 +1400,10 @@ mod tests {
 
     #[test]
     fn counts_in_range_and_at() {
-        let c = Counts(vec![(0, 2), (2, 1), (5, 4)]);
+        let c = Counts {
+            pairs: vec![(0, 2), (2, 1), (5, 4)],
+            _held: None,
+        };
         assert_eq!(
             c.in_range(&(0..3)).collect::<Vec<_>>(),
             vec![(0, 2), (2, 1)]

@@ -1931,6 +1931,13 @@ impl LogSegmentFetcher {
         self.cache.is_some()
     }
 
+    /// The store this fetcher reads from, uncached, for a reader of the same
+    /// bucket's other objects (the count-index reader's `.cidx` GETs).
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn ObjectStoreBackend> {
+        &self.store
+    }
+
     /// The object-size threshold above which a tenant-aware fetch reads only
     /// pruning-relevant blocks (ADR-0107,
     /// [`with_block_range_threshold`](Self::with_block_range_threshold)). Exposed
@@ -2440,6 +2447,111 @@ impl LogSegmentFetcher {
                 tenant_hash,
                 query,
                 columns,
+                ProbePhase::Scan,
+                accounting,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key = &seg_ref.data_object_key;
+        let span = decode_span();
+        let (scan, block_job_bytes) = self
+            .open_scan_on_gate(
+                key,
+                &bytes,
+                query,
+                columns,
+                None,
+                false,
+                &[],
+                true,
+                accounting,
+                &span,
+            )
+            .await?;
+        Ok(Some(self.scan_handle(
+            key,
+            bytes,
+            scan,
+            block_job_bytes,
+            query,
+            span,
+            accounting,
+        )))
+    }
+
+    /// [`scan_accounted_with_tenant`](Self::scan_accounted_with_tenant), with
+    /// an above-threshold ranged read restricted to `blocks`, whole-object
+    /// block indices, ascending (the count-index shortcut's verify and edge
+    /// blocks, ADR-5255 decision 9). The open is the same pruned open over the
+    /// object, so the scan's survivor list, its
+    /// [`next_block_index`](LogSegmentScan::next_block_index) and
+    /// `stats().blocks_total` are the whole object's, whatever `blocks` holds.
+    /// Only `blocks`' pages are fetched, so the caller skips every other
+    /// survivor ([`skip_next_block`](LogSegmentScan::skip_next_block)):
+    /// decoding one addresses pages this never brought, a typed `Corrupt`
+    /// error. At or below the threshold, and when the coverage crossover
+    /// fires, the whole object is read.
+    pub async fn scan_accounted_with_tenant_blocks(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        blocks: &[usize],
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        let result = self
+            .scan_accounted_with_tenant_blocks_unsettled(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                blocks,
+                accounting,
+            )
+            .await;
+        let result = self
+            .settle_version_refusal(seg_ref, ReadPhases::SCAN.metadata, accounting, result)
+            .await;
+        if let Ok(Some(_)) = &result {
+            accounting.add_segments_opened(1);
+        }
+        result
+    }
+
+    /// The body of
+    /// [`scan_accounted_with_tenant_blocks`](Self::scan_accounted_with_tenant_blocks),
+    /// before [`settle_version_refusal`](Self::settle_version_refusal).
+    async fn scan_accounted_with_tenant_blocks_unsettled(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        blocks: &[usize],
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        // `survivors: blocks` names no other owner, so the ranged read keeps
+        // only `blocks` as candidates and the crossover weighs only them.
+        let owned = OwnedBlocks {
+            blocks,
+            survivors: blocks,
+            dirs: None,
+        };
+        let Some((bytes, _blocks_read, _)) = self
+            .tenant_bytes_with_footer(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                None,
+                None,
+                None,
+                Some(owned),
+                None,
+                None,
                 ProbePhase::Scan,
                 accounting,
             )

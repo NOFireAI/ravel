@@ -40,10 +40,14 @@ use ravel_proto::commit::v1::{
     ErasurePredicateMatcher, ErasureRequest, RewriteDrop, RewriteRecord,
 };
 use ravel_query::count_index_read::{
-    CountIndexOutcome, CountIndexPlan, CountIndexRequest, QueryToken, ScanBlocks, TsWindow,
-    plan_count_index_read, plan_count_index_read_with_tokenizer_check,
+    CountIndexOutcome, CountIndexPlan, CountIndexReadError, CountIndexRequest, QueryToken,
+    ReadCheck, ScanBlocks, TsWindow, plan_count_index_read,
+    plan_count_index_read_with_tokenizer_check,
 };
-use ravel_query::erasure::{retain_log_records, snapshot_pending_erasure_predicates};
+use ravel_query::erasure::{
+    retain_log_records, retain_unerased_log_records, snapshot_pending_erasure_predicates,
+};
+use ravel_query::key_index_route::{BudgetRefused, LeafDecodeBudget, LeafDecodeGuard};
 use ravel_query::{LogFetchError, LogSegmentFetcher, PhaseAccounting, QueryPhase};
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::logstream::{AttrValue, log_stream_id};
@@ -80,6 +84,11 @@ struct Row {
     /// A `part` attribute no query or erasure predicate reads, so two
     /// objects of otherwise equal rows differ in bytes.
     part: Option<usize>,
+    /// A resource attribute beside `service.name=api`, which makes the row's
+    /// stream its own.
+    resource: Option<(&'static str, &'static str)>,
+    /// A scope attribute, which makes the row's stream its own.
+    scope: Option<(&'static str, &'static str)>,
 }
 
 fn row(ts: i64, body: &str, user: &'static str) -> Row {
@@ -88,16 +97,63 @@ fn row(ts: i64, body: &str, user: &'static str) -> Row {
         body: body.to_string(),
         user,
         part: None,
+        resource: None,
+        scope: None,
+    }
+}
+
+/// Where a `.dreq`'s subject is named: the record attribute `user=u2`, the
+/// resource attribute `host.name=h2`, or the scope attribute `scope.tag=s2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    Record,
+    Resource,
+    Scope,
+}
+
+impl Subject {
+    const ALL: [Subject; 3] = [Subject::Record, Subject::Resource, Subject::Scope];
+
+    /// The `.dreq` matcher.
+    fn matcher(self) -> (&'static str, &'static str) {
+        match self {
+            Subject::Record => ("user", "u2"),
+            Subject::Resource => ("host.name", "h2"),
+            Subject::Scope => ("scope.tag", "s2"),
+        }
+    }
+
+    /// A row the `.dreq` erases (in its window): `user=u2`, or `user=u1`
+    /// with the subject in the resource or scope attributes.
+    fn erased_row(self, ts: i64, body: &str) -> Row {
+        let (key, value) = self.matcher();
+        match self {
+            Subject::Record => row(ts, body, "u2"),
+            Subject::Resource => Row {
+                resource: Some((key, value)),
+                ..row(ts, body, "u1")
+            },
+            Subject::Scope => Row {
+                scope: Some((key, value)),
+                ..row(ts, body, "u1")
+            },
+        }
+    }
+
+    /// Whether `r` carries this subject in any of the three places.
+    fn names(self, r: &Row) -> bool {
+        let m = Some(self.matcher());
+        match self {
+            Subject::Record => r.user == "u2",
+            Subject::Resource => r.resource == m,
+            Subject::Scope => r.scope == m,
+        }
     }
 }
 
 /// One RLOG object of `rows` (sorted by `ts`, one stream), cutting a block
 /// every `block` records.
 fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
-    let resource = vec![(
-        "service.name".to_string(),
-        AttrValue::Str("api".to_string()),
-    )];
     let mut w = RlogWriter::new(
         RlogConfig {
             block_target_records: block,
@@ -112,9 +168,15 @@ fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
         },
     );
     for r in rows {
+        let attr = |(k, v): (&str, &str)| (k.to_string(), AttrValue::Str(v.to_string()));
+        let resource: Vec<(String, AttrValue)> = std::iter::once(("service.name", "api"))
+            .chain(r.resource)
+            .map(attr)
+            .collect();
+        let scope: Vec<(String, AttrValue)> = r.scope.into_iter().map(attr).collect();
         w.push(LogRecord {
-            stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
-            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            stream_id: log_stream_id(&resource, "scope", "1.0", &scope),
+            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &scope),
             ts_ns: r.ts,
             observed_ts_ns: r.ts,
             severity_num: 9,
@@ -573,6 +635,17 @@ async fn publish_dreq(
     user: &str,
     window: (i64, i64),
 ) -> String {
+    publish_dreq_on(store, request_id, ("user", user), window).await
+}
+
+/// Publishes a `.dreq` for rows whose merged attributes hold `matcher`, over
+/// `[start, end)` (`(0, 0)` is windowless). Returns its key.
+async fn publish_dreq_on(
+    store: &MemoryStore,
+    request_id: &str,
+    matcher: (&str, &str),
+    window: (i64, i64),
+) -> String {
     let request = ErasureRequest {
         format_version: 1,
         tenant_hash: TENANT.0.to_vec(),
@@ -580,8 +653,8 @@ async fn publish_dreq(
         request_id: request_id.to_string(),
         created_unix_ns: created(),
         predicate: vec![ErasurePredicateMatcher {
-            key: "user".into(),
-            value: user.into(),
+            key: matcher.0.into(),
+            value: matcher.1.into(),
         }],
         window_start_ns: window.0,
         window_end_ns: window.1,
@@ -664,6 +737,10 @@ struct PlanOpts {
     tokenizer_ok: bool,
     /// The suffix probe's length; `None` keeps the per-object derivation.
     suffix_len: Option<u64>,
+    /// The memory budget the reads reserve through; `None` reserves nothing.
+    budget: Option<&'static dyn LeafDecodeBudget>,
+    /// The read check run after every completed read; `None` checks nothing.
+    read_check: Option<&'static dyn ReadCheck>,
 }
 
 /// Every fixture object is far below the default threshold, under which
@@ -673,6 +750,8 @@ const RANGED: PlanOpts = PlanOpts {
     threshold: Some(0),
     tokenizer_ok: true,
     suffix_len: None,
+    budget: None,
+    read_check: None,
 };
 
 async fn plan_on(
@@ -682,7 +761,7 @@ async fn plan_on(
     word: &str,
     window: TsWindow,
     opts: PlanOpts,
-) -> (Result<CountIndexPlan, LogFetchError>, PhaseAccounting) {
+) -> (Result<CountIndexPlan, CountIndexReadError>, PhaseAccounting) {
     let mut fetcher = LogSegmentFetcher::new(store.clone());
     if let Some(threshold) = opts.threshold {
         fetcher = fetcher.with_block_range_threshold(threshold);
@@ -701,6 +780,8 @@ async fn plan_on(
         token: &token,
         window,
         phases: &phases,
+        budget: opts.budget,
+        read_check: opts.read_check,
     };
     let plan = if opts.tokenizer_ok {
         plan_count_index_read(&req).await
@@ -739,7 +820,9 @@ fn admits(window: TsWindow, ts: i64) -> bool {
 }
 
 /// Rows of `segment` in `blocks` (all when `None`) inside `window` whose body
-/// holds `token`, after the snapshot's pending erasure predicates.
+/// holds `token`, after the snapshot's pending erasure predicates: the
+/// fetcher's per-record pre-filter, then the authoritative merged resource,
+/// scope and record view (ADR-0064 decision 2), as every reader applies them.
 async fn count_rows(
     store: &MemoryStore,
     snapshot: &Snapshot,
@@ -761,6 +844,7 @@ async fn count_rows(
             continue;
         }
         retain_log_records(&mut rows, &predicates);
+        retain_unerased_log_records(&mut rows, &predicates).expect("stream attributes");
         n += rows
             .iter()
             .filter(|r| admits(window, r.ts_ns) && distinct_tokens(&r.body).contains(token))
@@ -1731,6 +1815,58 @@ async fn outcomes(store: &Arc<MemoryStore>, now: i64) -> Vec<(u32, CountIndexOut
         .collect()
 }
 
+/// The read check runs after every completed `.cidx` read: admitting, it
+/// sees each of them; refusing after the `n`-th, the plan fails with
+/// `Refused` and the store saw at most `n` plus `READ_CONCURRENCY` reads,
+/// so no output starts reading after the refusal.
+#[tokio::test]
+async fn read_check_stops_the_plan() {
+    use ravel_query::count_index_read::{READ_CONCURRENCY, ReadRefused};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (store, now) = two_outputs(None).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(20) + NS_PER_HOUR),
+    };
+
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    fn admit() -> Result<(), ReadRefused> {
+        SEEN.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    let opts = PlanOpts {
+        read_check: Some(&admit),
+        ..RANGED
+    };
+    let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    let p = p.expect("plan");
+    let (index_gets, _) = get_requests(&phases, QueryPhase::Probe);
+    let (skip_gets, _) = get_requests(&phases, QueryPhase::Plan);
+    assert!(index_gets >= 4, "both outputs read a tail and more: {p:?}");
+    assert!(skip_gets >= 1, "a straddling object's SKIP_IDX: {p:?}");
+    assert_eq!(SEEN.load(Ordering::Relaxed), index_gets + skip_gets);
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    fn refuse_first() -> Result<(), ReadRefused> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Err(ReadRefused)
+    }
+    let opts = PlanOpts {
+        read_check: Some(&refuse_first),
+        ..RANGED
+    };
+    let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    assert!(matches!(p, Err(CountIndexReadError::Refused)), "{p:?}");
+    let gets =
+        get_requests(&phases, QueryPhase::Probe).0 + get_requests(&phases, QueryPhase::Plan).0;
+    assert!(gets >= 1);
+    assert!(gets <= 1 + READ_CONCURRENCY as u64, "{gets}");
+    assert!(gets < SEEN.load(Ordering::Relaxed), "{gets}");
+    assert_eq!(CALLS.load(Ordering::Relaxed), gets);
+}
+
 #[tokio::test]
 async fn windowless_dreq_refuses_every_output() {
     let (store, now) = two_outputs(Some((0, 0))).await;
@@ -2202,7 +2338,7 @@ async fn skip_idx_version_refusal_is_settled() {
     .await;
     let err = p.expect_err("A's version is refused");
     assert!(
-        matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
+        matches!(err, CountIndexReadError::Fetch(LogFetchError::UnsupportedVersion { version: v, .. }) if v == u32::from(version)),
         "{err:?}"
     );
 
@@ -2223,7 +2359,7 @@ async fn skip_idx_version_refusal_is_settled() {
     .await;
     let err = p.expect_err("A's version is refused when read whole");
     assert!(
-        matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
+        matches!(err, CountIndexReadError::Fetch(LogFetchError::UnsupportedVersion { version: v, .. }) if v == u32::from(version)),
         "{err:?}"
     );
 }
@@ -2317,7 +2453,10 @@ async fn get_failure_at_each_read_step() {
     .await;
     let err = p.expect_err("a failed SKIP_IDX read fails the plan");
     assert!(fault.fault_count(Op::Get, FaultKind::Permanent) >= 1);
-    assert!(matches!(err, LogFetchError::Store { .. }), "{err:?}");
+    assert!(
+        matches!(err, CountIndexReadError::Fetch(LogFetchError::Store { .. })),
+        "{err:?}"
+    );
 }
 
 /// The process-start check finds this build's tokenizer tables differ from
@@ -2329,9 +2468,8 @@ async fn tokenizer_mismatch_at_process_start() {
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
     let all = TsWindow::UNBOUNDED;
     let mismatch = PlanOpts {
-        threshold: Some(0),
         tokenizer_ok: false,
-        suffix_len: None,
+        ..RANGED
     };
     let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", all, mismatch).await;
     let p = p.expect("plan");
@@ -2394,6 +2532,305 @@ async fn forced_object_is_scanned_not_counted() {
     );
     assert_eq!(execute(&store, &snapshot, &p, "error", all).await, 4);
     assert_eq!(full_scan(&store, &snapshot, "error", all).await, 4);
+
+    // A window `[10 s, 20 s]` that misses P3 at 25 s: the forced object is
+    // wholly outside it and goes on no list. Scanning it anyway would read
+    // its object for no row.
+    let before_p3 = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(20)),
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", before_p3).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered, "{p:?}");
+    assert!(
+        p.scan.iter().all(|s| s.segment != p3_segment),
+        "a forced object outside the window is not scanned: {p:?}"
+    );
+    assert_eq!(execute(&store, &snapshot, &p, "error", before_p3).await, 3);
+    assert_eq!(full_scan(&store, &snapshot, "error", before_p3).await, 3);
+}
+
+/// Hours of [`many_outputs`]: one indexed output per hour.
+const MANY: u32 = 6;
+
+/// One indexed output per hour `HOUR..HOUR + MANY`, each `P1` and `P2`
+/// shifted by its hour, and a late L0 in ingest hour `HOUR + 3` whose one
+/// row (`late error` at 15 s of `HOUR`) sits inside [`first_hour`]. The
+/// snapshot is resolved over every hour, so it serves every output.
+async fn many_outputs() -> (Arc<MemoryStore>, Snapshot, SnapshotParts) {
+    let store = Arc::new(MemoryStore::new());
+    let shift = |rows: Vec<Row>, k: u32| -> Vec<Row> {
+        rows.into_iter()
+            .map(|r| Row {
+                ts: r.ts + i64::from(k) * NS_PER_HOUR,
+                ..r
+            })
+            .collect()
+    };
+    for k in 0..MANY {
+        let hour_created = created() + i64::from(k) * NS_PER_HOUR;
+        let input = publish_l0(
+            &store,
+            u64::from(k) + 1,
+            HOUR + k,
+            hour_created,
+            &[row(at(1) + i64::from(k) * NS_PER_HOUR, "input", "u1")],
+        )
+        .await;
+        publish_compaction(
+            &store,
+            HOUR + k,
+            &[&input],
+            &[shift(p1_rows(), k), shift(p2_rows(), k)],
+            2,
+            Some(&IndexSpec::valid()),
+        )
+        .await;
+    }
+    publish_l0(
+        &store,
+        50,
+        HOUR + 3,
+        created() + 3 * NS_PER_HOUR + 1_000,
+        &[row(at(15), "late error", "u4")],
+    )
+    .await;
+    let now = fold_through(&store, HOUR + MANY, 90).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    (store, snapshot, parts)
+}
+
+/// `[10 s, 21 s]` of `HOUR`: every object of the `HOUR` output, and no
+/// object of a later hour.
+fn first_hour() -> TsWindow {
+    TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(21)),
+    }
+}
+
+/// An output whose served segments all lie outside the window by their
+/// bounds is not part of the statement: no `.cidx` GET, no SKIP_IDX GET, no
+/// report. Of six indexed outputs, only `HOUR`'s is read, and the plan's GETs
+/// are exactly that output's: the tail and the DICT block, with
+/// `rows_total` answering it. The late L0 of `HOUR + 3`, one of the
+/// skipped output's hour but none of its objects, still reaches the scan
+/// list: r1, r2, r3 counted, `late error` scanned.
+#[tokio::test]
+async fn outputs_outside_the_window_are_not_read() {
+    let (store, snapshot, parts) = many_outputs().await;
+    assert_eq!(parts.count_index_groups(&snapshot).len(), MANY as usize);
+    let window = first_hour();
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
+    assert_eq!(p.outputs.len(), 1, "{p:?}");
+    let out = &p.outputs[0];
+    assert_eq!(out.ingest_hour, HOUR);
+    assert_eq!(out.outcome, CountIndexOutcome::Covered);
+    assert!(out.used_rows_total, "{p:?}");
+    assert_eq!(out.covered_rows, 3);
+    assert_eq!(out.index_reads.gets, 2, "tail and DICT: {p:?}");
+    assert_eq!(get_requests(&phases, QueryPhase::Probe).0, 2, "{p:?}");
+    assert_eq!(get_requests(&phases, QueryPhase::Plan).0, 0, "{p:?}");
+    let reported: Vec<(&str, u64)> = p.reasons.iter().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(reported, vec![("covered", 1)]);
+
+    let late = snapshot
+        .segments
+        .iter()
+        .position(|s| s.ingest_hour_bucket == HOUR + 3 && s.level == SegmentLevel::L0)
+        .expect("the late L0 is served");
+    assert_eq!(
+        p.scan.iter().map(|s| s.segment).collect::<Vec<_>>(),
+        vec![late],
+        "{p:?}"
+    );
+    assert!(p.verify.is_empty());
+}
+
+/// A forced level-1 segment of `HOUR + 4` inside the window makes that
+/// output part of the statement: it is read, found stale (OBJECTS does not
+/// list the forced object), and its forced segment is scanned, while its own
+/// out-of-window objects are on no list.
+#[tokio::test]
+async fn forced_segment_in_the_window_keeps_its_output() {
+    let (store, mut snapshot, parts) = many_outputs().await;
+    let rows = vec![row(at(16), "forced error", "u1")];
+    let object = rlog(&rows, 2);
+    let key = "t/forced/many.rlog".to_string();
+    store
+        .put(&key, Bytes::from(object.clone()), PutOptions::default())
+        .await
+        .expect("put forced");
+    let donor = snapshot
+        .segments
+        .iter()
+        .position(|s| s.ingest_hour_bucket == HOUR + 4 && s.level != SegmentLevel::L0)
+        .expect("an L1 segment of HOUR + 4");
+    let mut forced = snapshot.segments[donor].clone();
+    forced.data_object_key = key;
+    forced.content_hash = *blake3::hash(&object).as_bytes();
+    forced.object_size = object.len() as u64;
+    forced.min_event_ts_ns = at(16);
+    forced.max_event_ts_ns = at(16);
+    snapshot.segments.push(forced);
+    let forced = snapshot.segments.len() - 1;
+
+    let window = first_hour();
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    let hours: Vec<(u32, CountIndexOutcome)> = p
+        .outputs
+        .iter()
+        .map(|o| (o.ingest_hour, o.outcome))
+        .collect();
+    assert_eq!(
+        hours,
+        vec![
+            (HOUR, CountIndexOutcome::Covered),
+            (HOUR + 4, CountIndexOutcome::Stale)
+        ],
+        "{p:?}"
+    );
+    let scanned: Vec<usize> = p.scan.iter().map(|s| s.segment).collect();
+    assert!(scanned.contains(&forced), "{p:?}");
+    assert_eq!(scanned.len(), 2, "the forced and the late L0: {p:?}");
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 5);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 5);
+}
+
+/// Inverted bounds are no bounds: an output whose served segments carry
+/// `min > max` in the snapshot is never left out of the statement. Its
+/// objects straddle, their SKIP_IDX decides per block, and r1, r2, r3 are
+/// counted. Treating the inverted span as disjoint would drop all three.
+#[tokio::test]
+async fn inverted_bounds_keep_the_output() {
+    let (store, mut snapshot, parts) = many_outputs().await;
+    for s in snapshot
+        .segments
+        .iter_mut()
+        .filter(|s| s.ingest_hour_bucket == HOUR && s.level != SegmentLevel::L0)
+    {
+        s.min_event_ts_ns = at(3_000);
+        s.max_event_ts_ns = at(0);
+    }
+    let window = first_hour();
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
+    assert_eq!(p.outputs.len(), 1, "{p:?}");
+    assert_eq!(p.outputs[0].ingest_hour, HOUR);
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered);
+    assert_eq!(p.outputs[0].covered_rows, 3, "{p:?}");
+    assert_eq!(get_requests(&phases, QueryPhase::Plan).0, 2, "{p:?}");
+}
+
+/// Under a windowless `.dreq`, `(13 s, 150 s]` straddles A: its SKIP_IDX is
+/// read, block 0 (10..=12 s) is wholly outside, so A's verify item names
+/// blocks 1 and 2 only, B's names its one block, and C is on no list.
+/// Verifying every block with a non-zero count would decode A's block 0 for
+/// no row.
+#[tokio::test]
+async fn erasure_straddling_verify_blocks_follow_block_bounds() {
+    let (store, o, now) = output_of(window_parts(), None, Some(&IndexSpec::valid()), true).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let (p, _) = plan(&store, &snapshot, &parts, "error", straddle()).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::ErasurePending);
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let mut want = vec![(a, vec![1, 2]), (b, vec![0])];
+    want.sort();
+    let got: Vec<(usize, Vec<usize>)> = p
+        .verify
+        .iter()
+        .map(|v| (v.segment, v.blocks.clone()))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
+}
+
+/// A budget that records every reservation and refuses those over `limit`.
+struct RecordingBudget {
+    limit: u64,
+    asked: std::sync::Mutex<Vec<u64>>,
+}
+
+impl LeafDecodeBudget for RecordingBudget {
+    fn try_reserve(&self, bytes: u64) -> Result<LeafDecodeGuard, BudgetRefused> {
+        self.asked.lock().unwrap().push(bytes);
+        if bytes > self.limit {
+            return Err(BudgetRefused { bytes });
+        }
+        Ok(LeafDecodeGuard::new(()))
+    }
+}
+
+fn recording_budget(limit: u64) -> &'static RecordingBudget {
+    Box::leak(Box::new(RecordingBudget {
+        limit,
+        asked: std::sync::Mutex::new(Vec::new()),
+    }))
+}
+
+/// Every `.cidx` read reserves its bytes before its GET: the tail, the DICT
+/// block, then the payload and its decoded counts (two `(u64, u64)` pairs
+/// for `b0` and `b2`). A budget that refuses the tail makes the output
+/// `reservation_refused` with no index GET, and the answer is the scan's.
+#[tokio::test]
+async fn index_reads_reserve_through_the_budget() {
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let index = o.index.as_ref().expect("index");
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let (tail, dict, payload) = index_read_sizes(index, "error");
+    // `[10 s, 20 s]` holds P1 whole and P2 partly: the payload is read.
+    let window = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(20)),
+    };
+
+    let admits = recording_budget(u64::MAX);
+    let opts = PlanOpts {
+        budget: Some(admits),
+        ..RANGED
+    };
+    let (p, _) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    let p = p.expect("plan");
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered, "{p:?}");
+    assert_eq!(p.outputs[0].index_reads.gets, 3);
+    assert_eq!(
+        *admits.asked.lock().unwrap(),
+        vec![tail, dict, payload + 2 * 16]
+    );
+
+    let refuses = recording_budget(0);
+    let opts = PlanOpts {
+        budget: Some(refuses),
+        ..RANGED
+    };
+    let (p, _) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    let p = p.expect("plan");
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::ReservationRefused, "{p:?}");
+    assert_eq!(out.index_reads.gets, 0);
+    assert_eq!(p.reasons.get(CountIndexOutcome::ReservationRefused), 1);
+    assert_eq!(*refuses.asked.lock().unwrap(), vec![tail]);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 3);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 3);
+}
+
+#[test]
+fn payload_cap_covers_both_forms() {
+    use ravel_query::count_index_read::payload_cap;
+    for total in [1u64, 7, 8, 127, 128, 129, 1_000, 4_096] {
+        let counts: Vec<(u64, u64)> = (0..total).map(|b| (b, u64::MAX / total)).collect();
+        let (_, bitset, dense) = didx::payload_form_for(&counts, total).expect("forms");
+        assert!(
+            bitset as u64 <= payload_cap(total),
+            "{total} bitset {bitset}"
+        );
+        assert!(dense as u64 <= payload_cap(total), "{total} dense {dense}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2457,6 +2894,9 @@ struct Case {
     late: Option<Vec<usize>>,
     /// 0 and 1 none, 2 windowless, 3 windowed.
     dreq: u8,
+    /// Where the `.dreq`'s subject is named, and so where an erased row
+    /// carries it.
+    subject: Subject,
     /// (row pick for the start, length in seconds).
     dreq_window: (usize, i64),
     /// (0 unbounded, 1 closed, 2 open; row pick; seconds added, -1 to 1):
@@ -2498,7 +2938,7 @@ fn case() -> impl Strategy<Value = Case> {
         prop::collection::vec(group_case(), 1..4),
         prop::option::weighted(0.3, group_case()),
         prop::option::of(prop::collection::vec(0usize..4, 1..3)),
-        0u8..4,
+        (0u8..4, prop::sample::select(Subject::ALL.to_vec())),
         (any::<usize>(), 1i64..60),
         bound.clone(),
         bound,
@@ -2507,11 +2947,23 @@ fn case() -> impl Strategy<Value = Case> {
         any::<bool>(),
     )
         .prop_map(
-            |(folded, listed, late, dreq, dreq_window, lower, upper, prune, word, ranged)| Case {
+            |(
+                folded,
+                listed,
+                late,
+                (dreq, subject),
+                dreq_window,
+                lower,
+                upper,
+                prune,
+                word,
+                ranged,
+            )| Case {
                 folded,
                 listed,
                 late,
                 dreq,
+                subject,
                 dreq_window,
                 lower,
                 upper,
@@ -2570,6 +3022,7 @@ async fn publish_group(
     ts: &mut i64,
     seq: &mut u64,
     word: &str,
+    subject: Subject,
     published: &mut Published,
 ) -> GroupPublished {
     // `published` only grows, and by more than this group's parts, so
@@ -2585,9 +3038,14 @@ async fn publish_group(
             rows.iter()
                 .map(|(step, words, erased)| {
                     *ts += step;
+                    let r = if *erased {
+                        subject.erased_row(at(*ts), &body(words))
+                    } else {
+                        row(at(*ts), &body(words), "u1")
+                    };
                     Row {
                         part: Some(base + i),
-                        ..row(at(*ts), &body(words), if *erased { "u2" } else { "u1" })
+                        ..r
                     }
                 })
                 .collect()
@@ -2724,7 +3182,7 @@ impl MiscountResult {
 
 /// Runs one case and returns every output's outcome, and how each
 /// `Miscount` output went.
-async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
+async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>, u64) {
     let store = Arc::new(MemoryStore::new());
     let word = ["error", "warn"][case.word];
     let token = QueryToken::from_word(word).expect("one token");
@@ -2747,6 +3205,7 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
             &mut ts,
             &mut seq,
             word,
+            case.subject,
             &mut published,
         )
         .await;
@@ -2764,13 +3223,14 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
             &mut ts,
             &mut seq,
             word,
+            case.subject,
             &mut published,
         )
         .await;
     }
     if let Some(words) = &case.late {
         ts += 1;
-        let late = vec![row(at(ts), &body(words), "u2")];
+        let late = vec![case.subject.erased_row(at(ts), &body(words))];
         publish_l0(&store, seq, HOUR, created() + 1_000, &late).await;
         published.push((*blake3::hash(&rlog(&late, 3)).as_bytes(), late));
     }
@@ -2784,13 +3244,13 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     let dreq = match case.dreq {
         0 | 1 => None,
         2 => {
-            publish_dreq(&store, E, "u2", (0, 0)).await;
+            publish_dreq_on(&store, E, case.subject.matcher(), (0, 0)).await;
             Some(None)
         }
         _ => {
             let start = pick(case.dreq_window.0);
             let end = start + case.dreq_window.1 * NS_PER_SEC;
-            publish_dreq(&store, E, "u2", (start, end)).await;
+            publish_dreq_on(&store, E, case.subject.matcher(), (start, end)).await;
             Some(Some((start, end)))
         }
     };
@@ -2820,14 +3280,16 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     };
     let opts = PlanOpts {
         threshold: if case.ranged { Some(0) } else { None },
-        tokenizer_ok: true,
-        suffix_len: None,
+        ..RANGED
     };
     let (p, _) = plan_on(store.clone(), &snapshot, &parts, word, window, opts).await;
     let p = p.expect("plan");
 
-    // One output per hour the snapshot serves a level-1 part of, each with
-    // the reason its index's construction dictates.
+    // One output per hour with a served level-1 part the window does not
+    // exclude by its bounds, each with the reason its index's construction
+    // dictates. A folded hour whose parts the resolve pruned, or whose
+    // served parts all fall outside the window, is not part of the
+    // statement: no output, no read.
     let served_l1 = |hour: u32| {
         snapshot.segments.iter().filter(move |s| {
             s.ingest_hour_bucket == hour && matches!(s.level, SegmentLevel::L1 { .. })
@@ -2837,16 +3299,18 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
         .segments
         .iter()
         .filter(|s| matches!(s.level, SegmentLevel::L1 { .. }))
+        .filter(|s| {
+            s.min_event_ts_ns > s.max_event_ts_ns
+                || place_against(window, s.min_event_ts_ns, s.max_event_ts_ns) != TestPlace::Outside
+        })
         .map(|s| s.ingest_hour_bucket)
         .collect();
     let reported: BTreeSet<u32> = p.outputs.iter().map(|o| o.ingest_hour).collect();
-    assert!(reported.is_superset(&hours), "{case:?}\n{p:?}");
+    assert_eq!(reported, hours, "{case:?}\n{p:?}");
+    // Folded hours left out of the statement, for the mix.
+    let out_of_statement = groups.keys().filter(|h| !hours.contains(h)).count() as u64;
     for out in &p.outputs {
-        // A folded group whose parts the resolve pruned is still a group.
-        if !hours.contains(&out.ingest_hour) {
-            assert!(groups.contains_key(&out.ingest_hour), "{case:?}\n{p:?}");
-            assert!(out.segments.is_empty(), "{case:?}\n{p:?}");
-        }
+        assert!(!out.segments.is_empty(), "{case:?}\n{p:?}");
     }
     let valid_want = |hour: u32, objects: &[Vec<u8>]| {
         let (min, max) = served_l1(hour).fold((i64::MAX, i64::MIN), |(lo, hi), s| {
@@ -2921,8 +3385,8 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     // under the window and the `.dreq` checked here.
     let erased = |r: &Row| match dreq {
         None => false,
-        Some(None) => r.user == "u2",
-        Some(Some((start, end))) => r.user == "u2" && start <= r.ts && r.ts < end,
+        Some(None) => case.subject.names(r),
+        Some(Some((start, end))) => case.subject.names(r) && start <= r.ts && r.ts < end,
     };
     let mut oracle = 0u64;
     for s in &snapshot.segments {
@@ -2951,7 +3415,11 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
             "{case:?}\n{p:?}"
         );
     }
-    (p.outputs.iter().map(|o| o.outcome).collect(), miscounts)
+    (
+        p.outputs.iter().map(|o| o.outcome).collect(),
+        miscounts,
+        out_of_statement,
+    )
 }
 
 /// Where an object with event-time bounds `[min, max]` stands against a
@@ -3009,12 +3477,28 @@ fn count_index_exact_against_scan() {
     let mix: std::sync::Mutex<BTreeMap<&'static str, u64>> = Default::default();
     let result = runner.run(&case(), |case| {
         let ranged = case.ranged;
-        let (outcomes, miscounts) = tokio::runtime::Builder::new_current_thread()
+        let erasing = match case.dreq {
+            2 => Some((case.subject, "windowless")),
+            3 => Some((case.subject, "windowed")),
+            _ => None,
+        };
+        let (outcomes, miscounts, out_of_statement) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(run_case(case));
         let mut mix = mix.lock().expect("mix");
+        if let Some((subject, form)) = erasing {
+            let name = match (subject, form) {
+                (Subject::Record, "windowless") => "erasure_record_windowless",
+                (Subject::Record, _) => "erasure_record_windowed",
+                (Subject::Resource, "windowless") => "erasure_resource_windowless",
+                (Subject::Resource, _) => "erasure_resource_windowed",
+                (Subject::Scope, "windowless") => "erasure_scope_windowless",
+                (Subject::Scope, _) => "erasure_scope_windowed",
+            };
+            *mix.entry(name).or_default() += 1;
+        }
         for m in miscounts {
             *mix.entry(m.name()).or_default() += 1;
             if m == MiscountResult::Corrupt && !ranged {
@@ -3024,6 +3508,7 @@ fn count_index_exact_against_scan() {
         for o in outcomes {
             *mix.entry(o.name()).or_default() += 1;
         }
+        *mix.entry("out_of_statement").or_default() += out_of_statement;
         Ok(())
     });
     if let Err(e) = result {
@@ -3031,11 +3516,34 @@ fn count_index_exact_against_scan() {
     }
     let mix = mix.into_inner().expect("mix");
     eprintln!("outcome mix: {mix:?}");
-    for o in CountIndexOutcome::ALL {
+    // The property plans with no budget; index_reads_reserve_through_the_budget
+    // pins the refusal.
+    for o in CountIndexOutcome::ALL
+        .into_iter()
+        .filter(|o| *o != CountIndexOutcome::ReservationRefused)
+    {
         assert!(
             mix.get(o.name()).copied().unwrap_or(0) > 0,
             "{} never occurred: {mix:?}",
             o.name()
+        );
+    }
+    assert!(
+        mix.get("out_of_statement").copied().unwrap_or(0) > 0,
+        "no folded hour fell outside a window: {mix:?}"
+    );
+    // A `.dreq` naming its subject in each place, windowed and windowless.
+    for name in [
+        "erasure_record_windowless",
+        "erasure_record_windowed",
+        "erasure_resource_windowless",
+        "erasure_resource_windowed",
+        "erasure_scope_windowless",
+        "erasure_scope_windowed",
+    ] {
+        assert!(
+            mix.get(name).copied().unwrap_or(0) > 0,
+            "{name} never occurred: {mix:?}"
         );
     }
     // The default-threshold refusal is too rare per run to assert here; the
@@ -3066,6 +3574,7 @@ fn identical_part_rows_publish_distinct_objects() {
         listed: None,
         late: None,
         dreq: 0,
+        subject: Subject::Record,
         dreq_window: (0, 1),
         lower: (0, 0, 0),
         upper: (0, 0, 0),
@@ -3073,7 +3582,7 @@ fn identical_part_rows_publish_distinct_objects() {
         word: 0,
         ranged: false,
     };
-    let (outcomes, _) = tokio::runtime::Builder::new_current_thread()
+    let (outcomes, _, _) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime")

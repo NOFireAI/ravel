@@ -59,7 +59,9 @@ use crate::flight_ticket::SlicePushdown;
 use crate::logs_pushdown::{
     LogsPushdown, extract_logs_keyed, filter_has_row_filter, filter_is_exact,
 };
-use crate::logs_scan::{LogsKeyIndexRoute, LogsScanExec, RowFilters, ScanExecutions};
+use crate::logs_scan::{
+    CountIndexSource, LogsKeyIndexRoute, LogsScanExec, RowFilters, ScanExecutions,
+};
 use crate::logs_schema::{logs_schema, logs_schema_with_declared};
 use crate::logs_stats_prune::prune_segments_by_stats;
 use crate::scan_budget::ScanBudget;
@@ -133,6 +135,11 @@ pub struct LogsTableProvider {
     /// for a snapshot resolved without its parts, which leaves every segment
     /// to its object's KEY_IDX.
     key_index_route: Option<LogsKeyIndexRoute>,
+    /// The snapshot and the resolve's own parts every scan carries for the
+    /// count-index shortcut (ADR-5255 decision 9), installed with
+    /// [`Self::with_count_index_reads`]. `None`, the default, leaves every
+    /// scan without them, so the shortcut never plans.
+    count_index: Option<Arc<CountIndexSource>>,
 }
 
 impl LogsTableProvider {
@@ -167,7 +174,28 @@ impl LogsTableProvider {
             scan_executions: None,
             scan_budget,
             key_index_route: None,
+            count_index: None,
         }
+    }
+
+    /// Hand every scan this provider builds the parts `parts`, which must be
+    /// the value the resolve that produced this provider's snapshot returned
+    /// (one rebuilt with `SnapshotParts::new` carries no count-index
+    /// references), and the store the `.cidx` objects are read from, so an
+    /// eligible `has_word` count can be answered from the count index
+    /// (`crate::count_index`).
+    #[must_use]
+    pub(crate) fn with_count_index_reads(
+        mut self,
+        parts: SnapshotParts,
+        store: Arc<dyn ravel_object_store::ObjectStoreBackend>,
+    ) -> Self {
+        self.count_index = Some(Arc::new(CountIndexSource {
+            snapshot: Arc::clone(&self.snapshot),
+            parts,
+            store,
+        }));
+        self
     }
 
     /// Route declared-key lookups through the parts' key-index leaves once
@@ -442,7 +470,8 @@ impl LogsTableProvider {
             .with_key_in(pushdown.key_in.clone().map(Arc::new))
             .with_scan_executions(self.scan_executions.clone())
             .with_scan_budget(self.scan_budget.clone())
-            .with_key_index_route(self.scan_key_index_route(&segments, pushdown));
+            .with_key_index_route(self.scan_key_index_route(&segments, pushdown))
+            .with_count_index(self.count_index.clone());
         Ok(Arc::new(scan))
     }
 
