@@ -430,6 +430,10 @@ That run is T4's (#5222) re-run, at 1,024-row pieces and no column cap.
 The walker hands one piece per shard per request, and the distinct-column
 cap is T5's to pick. T5 re-runs the pieces arm at the cap it picks, and
 brings the K = 1,000 shape under the row flush or records why it cannot.
+The coalesced pieces amendment below records that re-run, at the walker's
+500-row pieces and 1,000-column cap, and the shard buffer merge that
+brings every shape that builds pieces under the row flush (at K = 10,000
+the cap sends every request to the row path).
 
 ## Amendment (2026-12-16): the server wiring amendment (#5223)
 
@@ -482,7 +486,9 @@ K = 1,000 the cap does not engage, so the pieces arm at this cap is the arm
 the sparse-shape baseline amendment above measured, and its 4.1% miss at
 20,000 rows stands. This change makes no change to the piece layout that
 could close it. At K = 10,000 the walk bails and the request takes the row
-path.
+path. (The coalesced pieces amendment below re-measures at the walker's
+500-row pieces, where the miss was larger, and closes it in the shard
+buffer.)
 
 **The memory bound, in full.** The bound under "Memory before the
 projection charge" leaves out terms. Measured by logical size (the lengths
@@ -533,3 +539,74 @@ piece the walker built, so no request is known to reach this reason. A
 request written as pieces counts on
 `ravel_ingest_logs_direct_decode_requests_total`. Decision 6's refused lines
 render as `ravel_ingest_lines_refused_without_waiter_total{signal,reason}`.
+
+## Amendment (2026-12-17): the coalesced pieces amendment (#5285)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the sparse-shape baseline amendment (#5221)|Amendment (2026-12-16): the server wiring amendment (#5223)" pointer="coalesced pieces amendment" -->
+
+Issue #5285 re-ran ADR-2467's sparse-shape gate at the pieces the walker
+hands the router: 500-row pieces, one per shard of a 2,000-line request on
+4 shards, under the 1,000-column cap. A request whose piece would pass the
+cap takes the row path, as the `column_cap` bail sends it. At that size
+the K = 1,000 shape peaked at 35.2 MB against the row flush's 29.4 MB, a
+larger miss than at 1,024-row pieces: twice as many pieces each carry
+most of the 1,000 column directories and validity bitmaps. The shard
+buffer now merges small pieces, and every shape that builds pieces holds;
+at K = 10,000 the cap sends every request to the row path. ADR-2467's
+coalesced pieces amendment has the figures and the two baselines, the row
+flush in two writes and the row flush of the same requests.
+
+**The merge.** A columnar shard buffer tracks the run of small batches at
+its end, a small batch being one under 4,096 rows and under 4 MiB of
+buffered estimate (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES` in
+crates/ravel-ingest/src/log_coalesce.rs). When a pushed batch takes a run
+of two or more batches to either mark, `merge_batches` replaces the run
+with one batch: its rows in buffer order, streams and dynamic columns in
+order of first appearance, and a column absent from an input null over that
+input's rows, which is the batch `ColumnarLogBatch::append` builds. Every
+buffer of the merged batch is sized from its inputs first and allocated
+once at that size, and the inputs are dropped when it replaces them, so
+the merge holds both copies of one run only, and a run is under twice
+either mark. A row write to a columnar buffer, a conversion and a flush
+start a new run. The merge is not made, and the run is left as it is,
+when the merged batch would hold more column directory and validity
+bitmap bytes than its inputs (pieces with disjoint columns), or would copy
+more than 64 rows and cells per column instance it removes
+(`COALESCE_COPY_PER_COLUMN`; pieces of few dense columns, where the copy
+costs more CPU than the encode saves). It is not made either when an input
+carries column dictionaries or the run names one stream with two blobs.
+
+**What does not change.** The buffered estimate and the charges a buffer
+holds are those of the writes it took, so the charge stays the row path's
+estimate for the same rows (ADR-0109 decision 6). Every write's waiter is
+answered once, from the flush that stores its rows. The stored object is
+byte-equal to the uncoalesced buffer's. Tests in
+crates/ravel-ingest/src/log_shard.rs pin each over 12 pieces of 400 rows
+that the buffer merges into one batch of 4,400 rows and one of 400:
+`coalesced_pieces_store_the_uncoalesced_bytes` (the objects),
+`a_coalesced_buffer_answers_every_writes_waiter` (12 waiters and a refused
+row write), and `coalesced_pieces_hold_and_refund_the_row_paths_charge`
+(the byte budget's `in_flight_bytes` and `peak_bytes`, and the
+`buffered_bytes_total` metric). `merged_batches_equal_the_appended_batches`
+(proptest, crates/ravel-ingest/src/log_coalesce.rs) checks the merged batch
+against `ColumnarLogBatch::append` for runs of 2 to 5 generated batches,
+and `a_run_a_skip_rule_refuses_is_not_merged` checks that a run a skip rule
+applies to (a dictionary, one stream with two blobs, or either size rule)
+is left unmerged.
+
+**CPU.** The ignored probe `coalesced_pieces_encode_cpu_probe` in
+crates/ravel-ingest/src/log_shard.rs times a buffer's pushes plus the
+writer's encode of what it holds, with and without the merge, over
+20,000 rows in 500-row pieces (thread CPU, 7 interleaved reps, medians).
+Measured 2026-12-17 on x86_64, AMD EPYC 7R13, release build:
+
+| Shape | Uncoalesced | Coalesced | Batches pushed | Source |
+|---|---|---|---|---|
+| sparse, K = 1,000 | 14.499 µs/line | 12.949 µs/line | 40, 8 | `coalesced_pieces_encode_cpu_probe`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| sparse, K = 100 | 6.849 µs/line | 6.600 µs/line | 40, 8 | `coalesced_pieces_encode_cpu_probe`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| bench_corpus ingest shape | 9.749 µs/line | 9.600 µs/line | 40, 40 | `coalesced_pieces_encode_cpu_probe`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+
+The probe asserts the coalesced figure at or under the uncoalesced one
+plus 2%, and the objects equal. The ingest shape's pieces are not merged
+under the 64-cell rule, so its two arms do the same work and their
+difference is noise.

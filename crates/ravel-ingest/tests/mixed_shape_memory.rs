@@ -5,18 +5,23 @@
 //! `write` and flushed, which builds one batch with `try_from_rows` and
 //! pushes it (`flush_rows_batch` in src/log_shard.rs).
 //!
-//! - Pieces (ADR-2467's direct OTLP log decode amendment): `PIECE_ROWS`-row
-//!   pieces appended cell by cell with `ColumnarCellAppender` under a
-//!   distinct-column cap of `PIECE_COLUMN_CAP` (none), each handed to
-//!   `submit_pieces`, then the flush.
+//! - Pieces (ADR-2467's direct OTLP log decode amendment), as the server's
+//!   direct path submits them: one piece per request per shard, here
+//!   `PIECE_ROWS` rows (a 2,000-line request on 4 shards), appended cell by
+//!   cell with `ColumnarCellAppender` under the walker's distinct-column cap,
+//!   `PIECE_COLUMN_CAP` (the writer's `max_dynamic_columns`). Rows whose
+//!   piece would pass the cap are not a piece: the walker bails with
+//!   `column_cap` and the request takes the row path, so they are written as
+//!   rows. Each piece is handed to `submit_pieces`, then the flush. The shard
+//!   buffer coalesces the pieces as they arrive (src/log_coalesce.rs, issue
+//!   #5285). The baseline for this arm is the row flush of the same requests,
+//!   `PIECE_ROWS` rows per `write`, so both arms hold one budget charge per
+//!   request.
 //! - A shard buffer's conversion (ADR-5213 decision 6): a buffered row write,
-//!   then a one-row columnar write that converts it, then the flush.
+//!   then a one-row columnar write that converts it, then the flush. Its
+//!   baseline is the same records as two row writes.
 //!
 //! Every arm builds its input inside the measurement, as ADR-2467 measured.
-//! The pieces figures hold for 1,024-row pieces with no column cap only, as
-//! re-run for T4 (#5222). The walker hands one piece per shard per request,
-//! and the distinct-column cap is ADR-5213's T5 to pick: T5 re-runs the
-//! pieces arm at that cap.
 //!
 //! Peaks are printed in every build and asserted only in a build that moves
 //! no allocation point (`BANDS_ASSERTED`). The 200,000-row shape runs only
@@ -33,7 +38,8 @@ use std::time::Duration;
 
 use ravel_ingest::{IngestConfig, LogIngestRouter, PendingAckBudget, WriteMode};
 use ravel_logseg::{
-    CellValue, ColumnarCellAppender, ColumnarLogBatch, RecordFields, RlogConfig, stream_attrs_bytes,
+    CellAppendError, CellValue, ColumnarCellAppender, ColumnarLogBatch, RecordFields, RlogConfig,
+    stream_attrs_bytes,
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::memory::MemoryStore;
@@ -50,10 +56,12 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 const BASE_NS: i64 = 1_700_000_000_000_000_000;
 const STREAMS: usize = 100;
 const ATTRS: usize = 10;
-/// Rows per piece.
-const PIECE_ROWS: usize = 1_024;
-/// The distinct-column cap each piece's appender is built with: none.
-const PIECE_COLUMN_CAP: usize = usize::MAX;
+/// Rows per piece: one shard's share of a 2,000-line request on 4 shards, the
+/// one piece per request per shard the direct path submits.
+const PIECE_ROWS: usize = 500;
+/// The distinct-column cap each piece's appender is built with: the writer's
+/// default `max_dynamic_columns`, the `max_columns` the server walks with.
+const PIECE_COLUMN_CAP: usize = 1_000;
 /// Set to `1` to run the 200,000-row shape.
 const SLOW_ENV: &str = "RAVEL_SLOW_MEMORY_TESTS";
 
@@ -122,67 +130,103 @@ fn streams() -> Vec<(LogStreamId, Arc<[u8]>)> {
 }
 
 fn records(shape: Shape, streams: &[(LogStreamId, Arc<[u8]>)]) -> Vec<NormalizedLogRecord> {
-    (0..shape.rows)
-        .map(|row| {
-            let (id, blob) = &streams[row % STREAMS];
-            NormalizedLogRecord {
-                stream_id: *id,
-                stream_attrs: Arc::clone(blob),
-                ts_ns: BASE_NS + row as i64,
-                observed_ts_ns: BASE_NS + row as i64,
-                severity_num: 9,
-                severity_text: "INFO".to_string(),
-                body: format!("log line {row}"),
-                trace_id: None,
-                span_id: None,
-                flags: 0,
-                attrs: row_keys(row, shape.keys)
-                    .into_iter()
-                    .map(|k| {
-                        (
-                            format!("attr.{k:05}"),
-                            AttrValue::Str(format!("value-{}", row % 997)),
-                        )
-                    })
-                    .collect(),
-            }
-        })
-        .collect()
+    records_in(0..shape.rows, shape, streams)
 }
 
-/// The shape's records as `PIECE_ROWS`-row pieces, appended cell by cell.
-fn pieces(shape: Shape, streams: &[(LogStreamId, Arc<[u8]>)]) -> Vec<ColumnarLogBatch> {
+/// Records `rows` of `shape`.
+fn records_in(
+    rows: std::ops::Range<usize>,
+    shape: Shape,
+    streams: &[(LogStreamId, Arc<[u8]>)],
+) -> Vec<NormalizedLogRecord> {
+    rows.map(|row| {
+        let (id, blob) = &streams[row % STREAMS];
+        NormalizedLogRecord {
+            stream_id: *id,
+            stream_attrs: Arc::clone(blob),
+            ts_ns: BASE_NS + row as i64,
+            observed_ts_ns: BASE_NS + row as i64,
+            severity_num: 9,
+            severity_text: "INFO".to_string(),
+            body: format!("log line {row}"),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: row_keys(row, shape.keys)
+                .into_iter()
+                .map(|k| {
+                    (
+                        format!("attr.{k:05}"),
+                        AttrValue::Str(format!("value-{}", row % 997)),
+                    )
+                })
+                .collect(),
+        }
+    })
+    .collect()
+}
+
+/// One request's share of the shape as the direct path hands it to the router.
+/// Unboxed, so the pieces arm allocates nothing the direct path does not.
+#[allow(clippy::large_enum_variant)]
+enum Submission {
+    /// A piece the walker built, for `submit_pieces`.
+    Piece(ColumnarLogBatch),
+    /// Rows of a request the walker bailed on at the column cap, for `write`:
+    /// the row path the server falls back to.
+    Rows(Vec<NormalizedLogRecord>),
+}
+
+/// The shape's records as `PIECE_ROWS`-row pieces, appended cell by cell
+/// under `PIECE_COLUMN_CAP`. A run of rows whose piece would pass the cap is
+/// not a piece on the direct path: the walker bails with `column_cap` and the
+/// request goes through the row path, so it arrives here as rows.
+fn submissions(shape: Shape, streams: &[(LogStreamId, Arc<[u8]>)]) -> Vec<Submission> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < shape.rows {
         let end = (start + PIECE_ROWS).min(shape.rows);
-        let mut app = ColumnarCellAppender::new(PIECE_COLUMN_CAP);
-        for row in start..end {
-            let (id, blob) = &streams[row % STREAMS];
-            app.start_stream(*id, blob).expect("start stream");
-            app.begin_record().expect("begin record");
-            let value = format!("value-{}", row % 997);
-            for k in row_keys(row, shape.keys) {
-                app.attr(&format!("attr.{k:05}"), CellValue::Str(&value))
-                    .expect("append cell");
+        out.push(match piece(start..end, shape, streams) {
+            Ok(piece) => Submission::Piece(piece),
+            Err(CellAppendError::ColumnCap { .. }) => {
+                Submission::Rows(records_in(start..end, shape, streams))
             }
-            let body = format!("log line {row}");
-            app.end_record(&RecordFields {
-                ts_ns: BASE_NS + row as i64,
-                observed_ts_ns: BASE_NS + row as i64,
-                severity_num: 9,
-                flags: 0,
-                severity_text: "INFO",
-                body: &body,
-                trace_id: None,
-                span_id: None,
-            })
-            .expect("end record");
-        }
-        out.push(app.finish().expect("finish piece"));
+            Err(e) => panic!("rows {start}..{end} do not append: {e}"),
+        });
         start = end;
     }
     out
+}
+
+/// Rows `rows` of `shape` as one piece under `PIECE_COLUMN_CAP`, or the
+/// appender's refusal.
+fn piece(
+    rows: std::ops::Range<usize>,
+    shape: Shape,
+    streams: &[(LogStreamId, Arc<[u8]>)],
+) -> Result<ColumnarLogBatch, CellAppendError> {
+    let mut app = ColumnarCellAppender::new(PIECE_COLUMN_CAP);
+    for row in rows {
+        let (id, blob) = &streams[row % STREAMS];
+        app.start_stream(*id, blob)?;
+        app.begin_record()?;
+        let value = format!("value-{}", row % 997);
+        for k in row_keys(row, shape.keys) {
+            app.attr(&format!("attr.{k:05}"), CellValue::Str(&value))?;
+        }
+        let body = format!("log line {row}");
+        app.end_record(&RecordFields {
+            ts_ns: BASE_NS + row as i64,
+            observed_ts_ns: BASE_NS + row as i64,
+            severity_num: 9,
+            flags: 0,
+            severity_text: "INFO",
+            body: &body,
+            trace_id: None,
+            span_id: None,
+        })?;
+    }
+    app.finish()
 }
 
 /// The heap's maximum while `f` runs, counted from its start, and its result.
@@ -239,10 +283,14 @@ enum Arm {
     /// Every record as rows, in two writes (all but the last, then the last):
     /// today's row flush.
     Rows,
+    /// Every record as rows, `PIECE_ROWS` per write: today's row flush of the
+    /// requests the pieces arm submits.
+    RowRequests,
     /// All but the last record as rows, then the last as a one-row columnar
     /// write, which converts the buffered rows.
     Converted,
-    /// `PIECE_ROWS`-row pieces, one `submit_pieces` each.
+    /// `PIECE_ROWS`-row pieces, one `submit_pieces` each, or a row write for
+    /// rows whose piece would pass the column cap.
     Pieces,
 }
 
@@ -268,21 +316,48 @@ fn buffered_then_flushed(shape: Shape, arm: Arm) -> (u64, Vec<(String, Vec<u8>)>
             if arm == Arm::Pieces {
                 let count = router.peek_shard_count(tenant.hash()).unwrap_or(1);
                 assert_eq!(count, 1, "one shard");
-                for piece in pieces(shape, &s) {
+                for submission in submissions(shape, &s) {
+                    let _receipt = match submission {
+                        Submission::Piece(piece) => router
+                            .submit_pieces(
+                                tenant.clone(),
+                                count,
+                                vec![(0, piece)],
+                                WriteMode::Buffered,
+                                Duration::from_secs(5),
+                                None,
+                            )
+                            .await
+                            .expect("the piece is submitted")
+                            .acks()
+                            .await
+                            .expect("the piece is buffered"),
+                        Submission::Rows(rows) => router
+                            .write(
+                                tenant.clone(),
+                                rows,
+                                WriteMode::Buffered,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            .expect("the bailed rows are buffered"),
+                    };
+                }
+            } else if arm == Arm::RowRequests {
+                let requests: Vec<Vec<NormalizedLogRecord>> = (0..shape.rows)
+                    .step_by(PIECE_ROWS)
+                    .map(|start| records_in(start..(start + PIECE_ROWS).min(shape.rows), shape, &s))
+                    .collect();
+                for rows in requests {
                     router
-                        .submit_pieces(
+                        .write(
                             tenant.clone(),
-                            count,
-                            vec![(0, piece)],
+                            rows,
                             WriteMode::Buffered,
                             Duration::from_secs(5),
-                            None,
                         )
                         .await
-                        .expect("the piece is submitted")
-                        .acks()
-                        .await
-                        .expect("the piece is buffered");
+                        .expect("the request's rows are buffered");
                 }
             } else {
                 let mut rows = records(shape, &s);
@@ -344,61 +419,91 @@ fn buffered_then_flushed(shape: Shape, arm: Arm) -> (u64, Vec<(String, Vec<u8>)>
     })
 }
 
-/// What the pieces arm's peak is held to against the row flush's.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Gate {
-    /// ADR-2467's sparse-shape gate: no higher than the row flush's peak.
-    Holds,
-    /// Above the row flush's peak: a recorded miss of the gate, pinned so the
-    /// test fails, to be turned into the gate, once the pieces come under.
-    Misses,
-}
-
-/// The peaks recorded at one shape, in MB, from a build with
-/// `BANDS_ASSERTED`, and the gate that held there.
+/// What one shape records, from a build with `BANDS_ASSERTED`: the peaks in
+/// MB, and how the pieces arm hands its rows over.
 struct Recorded {
+    /// Today's row flush as two writes, the figure ADR-2467's row flush
+    /// baseline amendment records.
     row_flush_mb: f64,
+    /// Today's row flush of the requests the pieces arm submits, the gate's
+    /// baseline.
+    row_requests_mb: f64,
     pieces_mb: f64,
-    gate: Gate,
+    /// Requests the walker turns into a piece.
+    pieces: usize,
+    /// Requests whose piece would pass the column cap, written as rows.
+    row_writes: usize,
 }
 
-/// ADR-2467's sparse-shape gate for pieces, against the row flush, at
-/// `shape`: the pieces arm's peak against the row arm's as `recorded.gate`
-/// says, and each peak within `BAND_TOLERANCE` of its recorded figure, so
-/// the test fails if either side moves materially. Both arms store one data
-/// object.
+/// ADR-2467's sparse-shape gate for pieces at `shape`, with no tolerance: the
+/// pieces arm's peak at most the row flush's for the same requests and, when
+/// the arm builds any piece, at most the row flush's in two writes. Neither
+/// baseline is the lower at every shape, so both are asserted. Each
+/// peak must be within `BAND_TOLERANCE` of its recorded figure, so the test
+/// fails if any side moves materially, and the arm must hand over exactly the
+/// recorded counts of pieces and row writes. Every arm stores one data object.
 fn assert_pieces_gate(shape: Shape, recorded: Recorded) {
+    assert_eq!(
+        PIECE_COLUMN_CAP,
+        RlogConfig::default().max_dynamic_columns,
+        "the walker's cap is the writer's max_dynamic_columns"
+    );
+    let (pieces, row_writes) = submissions(shape, &streams())
+        .iter()
+        .fold((0, 0), |(p, r), s| match s {
+            Submission::Piece(_) => (p + 1, r),
+            Submission::Rows(_) => (p, r + 1),
+        });
+    assert_eq!(
+        (pieces, row_writes),
+        (recorded.pieces, recorded.row_writes),
+        "rows={} K={}: pieces and row writes",
+        shape.rows,
+        shape.keys
+    );
     let (row_peak, row_objects) = buffered_then_flushed(shape, Arm::Rows);
+    let (requests_peak, requests_objects) = buffered_then_flushed(shape, Arm::RowRequests);
     let (piece_peak, piece_objects) = buffered_then_flushed(shape, Arm::Pieces);
-    assert_eq!(row_objects.len(), 1, "one data object");
-    assert_eq!(piece_objects.len(), 1, "one data object");
+    for objects in [&row_objects, &requests_objects, &piece_objects] {
+        assert_eq!(objects.len(), 1, "one data object");
+    }
     println!(
-        "rows={} K={}: row flush {:.1} MB, {PIECE_ROWS}-row pieces through the router {:.1} MB",
+        "rows={} K={}: row flush {:.1} MB in two writes, {:.1} MB in {PIECE_ROWS}-row writes; \
+         {PIECE_ROWS}-row pieces through the router {:.1} MB ({pieces} pieces, {row_writes} row \
+         writes past the {PIECE_COLUMN_CAP}-column cap); bytes {row_peak}, {requests_peak}, \
+         {piece_peak}",
         shape.rows,
         shape.keys,
         mb(row_peak),
+        mb(requests_peak),
         mb(piece_peak)
     );
     if !BANDS_ASSERTED {
         println!("peaks not asserted: a feature that moves allocation points is on");
         return;
     }
-    match recorded.gate {
-        Gate::Holds => assert!(
+    assert!(
+        piece_peak <= requests_peak,
+        "rows={} K={}: pieces peak {piece_peak} above the row flush's {requests_peak} for the \
+         same requests",
+        shape.rows,
+        shape.keys
+    );
+    if pieces > 0 {
+        assert!(
             piece_peak <= row_peak,
-            "rows={} K={}: pieces peak {piece_peak} above the row flush's {row_peak}",
+            "rows={} K={}: pieces peak {piece_peak} above the row flush's {row_peak} in two \
+             writes",
             shape.rows,
             shape.keys
-        ),
-        Gate::Misses => assert!(
-            piece_peak > row_peak,
-            "rows={} K={}: pieces peak {piece_peak} is now at or under the row flush's \
-             {row_peak}: make this shape hold the gate",
-            shape.rows,
-            shape.keys
-        ),
+        );
     }
     assert_in_band("row flush", row_peak, recorded.row_flush_mb);
+    assert_in_band(
+        "row flush of the requests",
+        requests_peak,
+        recorded.row_requests_mb,
+    );
     assert_in_band("pieces", piece_peak, recorded.pieces_mb);
 }
 
@@ -410,17 +515,20 @@ fn pieces_peak_is_at_most_the_row_flushs_at_20k_rows_100_keys() {
         },
         Recorded {
             row_flush_mb: 26.5,
-            pieces_mb: 20.1,
-            gate: Gate::Holds,
+            row_requests_mb: 26.5,
+            pieces_mb: 19.7,
+            pieces: 40,
+            row_writes: 0,
         },
     );
 }
 
-/// The gate's one miss at 1,024-row pieces, not yet attributed by
-/// allocation site: each of the 20 pieces draws 10,240 cells from the 1,000
-/// keys, so each carries columns for most of them, where the row flush
-/// builds one batch.
-fn pieces_peak_exceeds_the_row_flushs_within_a_band_at_20k_rows_1k_keys() {
+/// Each 500-row piece draws 5,000 cells from the 1,000 keys and carries a
+/// column for most of them; uncoalesced, the 40 pieces peaked at 35.2 MB
+/// against the row flush's 29.4 MB. The shard buffer merges them as they
+/// arrive, nine at a time into 4,500-row batches; the last four pieces stay
+/// unmerged, since their 2,000 rows never reach the 4,096-row mark.
+fn pieces_peak_is_at_most_the_row_flushs_at_20k_rows_1k_keys() {
     assert_pieces_gate(
         Shape {
             rows: 20_000,
@@ -428,13 +536,20 @@ fn pieces_peak_exceeds_the_row_flushs_within_a_band_at_20k_rows_1k_keys() {
         },
         Recorded {
             row_flush_mb: 29.4,
-            pieces_mb: 30.6,
-            gate: Gate::Misses,
+            row_requests_mb: 29.4,
+            pieces_mb: 27.9,
+            pieces: 40,
+            row_writes: 0,
         },
     );
 }
 
-fn pieces_peak_is_at_most_the_row_flushs_at_20k_rows_10k_keys() {
+/// Every 500-row piece would hold more than the cap's 1,000 columns, so every
+/// request takes the row path, as the walker's `column_cap` bail sends it.
+/// No piece is built, so the gate here pins only the routing (0 pieces, 40
+/// row writes): the arm is the row flush of the same 40 requests, and the
+/// same rows in two writes peak 5,830 bytes lower.
+fn no_pieces_at_20k_rows_10k_keys_every_request_takes_the_row_path() {
     assert_pieces_gate(
         Shape {
             rows: 20_000,
@@ -442,8 +557,10 @@ fn pieces_peak_is_at_most_the_row_flushs_at_20k_rows_10k_keys() {
         },
         Recorded {
             row_flush_mb: 73.2,
-            pieces_mb: 47.6,
-            gate: Gate::Holds,
+            row_requests_mb: 73.2,
+            pieces_mb: 73.2,
+            pieces: 0,
+            row_writes: 40,
         },
     );
 }
@@ -459,8 +576,10 @@ fn pieces_peak_is_at_most_the_row_flushs_at_200k_rows_1k_keys() {
         },
         Recorded {
             row_flush_mb: 270.9,
-            pieces_mb: 176.8,
-            gate: Gate::Holds,
+            row_requests_mb: 271.0,
+            pieces_mb: 143.5,
+            pieces: 400,
+            row_writes: 0,
         },
     );
 }
@@ -550,12 +669,12 @@ const TESTS: [Test; 7] = [
         pieces_peak_is_at_most_the_row_flushs_at_20k_rows_100_keys,
     ),
     (
-        "pieces_peak_exceeds_the_row_flushs_within_a_band_at_20k_rows_1k_keys",
-        pieces_peak_exceeds_the_row_flushs_within_a_band_at_20k_rows_1k_keys,
+        "pieces_peak_is_at_most_the_row_flushs_at_20k_rows_1k_keys",
+        pieces_peak_is_at_most_the_row_flushs_at_20k_rows_1k_keys,
     ),
     (
-        "pieces_peak_is_at_most_the_row_flushs_at_20k_rows_10k_keys",
-        pieces_peak_is_at_most_the_row_flushs_at_20k_rows_10k_keys,
+        "no_pieces_at_20k_rows_10k_keys_every_request_takes_the_row_path",
+        no_pieces_at_20k_rows_10k_keys_every_request_takes_the_row_path,
     ),
     (
         "pieces_peak_is_at_most_the_row_flushs_at_200k_rows_1k_keys",

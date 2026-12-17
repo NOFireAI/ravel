@@ -466,4 +466,58 @@ These figures hold for 1,024-row pieces with no column cap only. The
 1,024-row pieces and no column cap. The walker hands one piece per shard
 per request, not fixed 1,024-row pieces, and the distinct-column cap is
 T5's to pick. T5 re-runs the pieces arm at the cap it picks, and brings
-the K = 1,000 shape under the row flush or records why it cannot.
+the K = 1,000 shape under the row flush or records why it cannot. T5 did
+not re-run it; the coalesced pieces amendment below records the re-run at
+the walker's piece size and cap, and the gate it now asserts at every
+shape that builds pieces.
+
+## Amendment (2026-12-17): the coalesced pieces amendment (#5285)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the row flush baseline amendment (#5221)" pointer="coalesced pieces amendment" -->
+
+Issue #5285 re-ran the sparse-shape gate for pieces at the direct path's
+real piece size and column cap. The pieces arm of `tests/mixed_shape_memory.rs`
+in ravel-ingest now hands the router 500-row pieces, one per shard of a
+2,000-line request on 4 shards. Each is built under the walker's
+1,000-column cap (`max_columns`, the writer's `max_dynamic_columns`). A
+request whose piece would pass the cap takes the row path, as the walker's
+`column_cap` bail sends it, so the arm writes its rows with `write`.
+
+The gate has two baselines, each asserted with no tolerance. The first is
+the row flush in two writes, the baseline of #5221's row flush baseline
+amendment: at every shape where the arm builds a piece, the pieces peak at
+or under it. The second is the row flush of the same requests, each
+500-row request buffered with `write` and then the flush: the pieces peak
+at or under it at every shape. Neither baseline is always the lower: the
+two-write flush peaks 5,830 bytes under the same-requests flush at
+K = 1,000 (29,359,860 against 29,365,690) and 29,254 bytes under it at
+200,000 rows (270,943,132 against 270,972,386), and 18,322 bytes over it
+at K = 100 (26,493,844 against 26,475,522). The test
+also pins each figure within 10%. At K = 10,000 every request takes the
+row path and no piece is built, so the pieces arm is the row flush of the
+same requests, 73,205,672 bytes, 5,830 bytes above the same rows in two
+writes (73,199,842), and the shape pins only that routing.
+
+At 500-row pieces the K = 1,000 shape missed by more than at 1,024-row
+pieces: 35.2 MB against 29.4 MB. The shard buffer now merges runs of small
+pieces into one batch with the same rows in the same order (ADR-5213's
+coalesced pieces amendment gives the rule), and with that merge every
+shape that builds pieces holds against both baselines. Heap at its global
+maximum, release build, measured 2026-12-17 on this repository's fleet
+executor (x86_64, AMD EPYC 7R13). Pieces are 500 rows under a
+1,000-column cap. The test cases are
+`pieces_peak_is_at_most_the_row_flushs_at_20k_rows_100_keys`, `_1k_keys`,
+`_200k_rows_1k_keys`, and
+`no_pieces_at_20k_rows_10k_keys_every_request_takes_the_row_path`.
+
+| Shape | Row flush, two writes | Row flush, 500-row writes | Pieces, coalescing off | Pieces, coalescing on | Gate | Source |
+|---|---|---|---|---|---|---|
+| 20,000 rows, K = 100 | 26.5 MB | 26.5 MB | 20.7 MB | 19.7 MB | holds | `mixed_shape_memory`, `..._20k_rows_100_keys`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| 20,000 rows, K = 1,000 | 29.4 MB | 29.4 MB | 35.2 MB | 27.9 MB | holds | `mixed_shape_memory`, `..._20k_rows_1k_keys`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| 20,000 rows, K = 10,000 | 73.2 MB | 73.2 MB | 73.2 MB, 40 row writes | 73.2 MB, 40 row writes | no pieces: the column cap sends every request to the row path | `mixed_shape_memory`, `no_pieces_at_20k_rows_10k_keys_...`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| 200,000 rows, K = 1,000 | 270.9 MB | 271.0 MB | 223.4 MB | 143.5 MB | holds | `mixed_shape_memory`, `..._200k_rows_1k_keys`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+
+The coalescing-off column is the first run at this piece size, before the
+merge existed; the test no longer has an arm without it. The 200,000-row
+shape runs only with `RAVEL_SLOW_MEMORY_TESTS=1`. The test that pinned the
+K = 1,000 miss as a band is removed.

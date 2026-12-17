@@ -23,6 +23,7 @@ mod generation;
 mod idempotency;
 mod indexed_fields;
 mod lifecycle;
+mod log_coalesce;
 mod log_declared_stats;
 mod log_error;
 mod log_latency;
