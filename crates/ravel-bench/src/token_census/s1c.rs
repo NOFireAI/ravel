@@ -111,6 +111,15 @@ pub const S1C_STOP_CPU_US_PER_ROW: f64 = 4.0;
 /// is between.
 pub const S1C_ORDER_MAX_PER_MILLE: u64 = 1;
 
+/// `CompactorConfig::min_compaction_inputs` of every S1c compaction, below
+/// the production `DEFAULT_MIN_COMPACTION_INPUTS` (2). An output of one
+/// served object under `--input-rows` rows seeds one input, and at 2 the
+/// compactor would skip its bucket and measure nothing. The setting only
+/// decides whether a bucket compacts, so an output seeded into two or more
+/// inputs compacts as production would; a one-input output is one production
+/// leaves uncompacted and unindexed. The cell stamp prints it.
+pub const S1C_MIN_COMPACTION_INPUTS: usize = 1;
+
 /// True when `count` of an output's `rows` is at most
 /// [`S1C_ORDER_MAX_PER_MILLE`] per thousand of them.
 pub fn order_within(count: u64, rows: u64) -> bool {
@@ -291,9 +300,7 @@ impl S1cGeometry {
             request_ledger: Some(ledger.clone()),
             scratch_dir: Some(self.scratch_dir.clone()),
             rlog_scatter_route: false,
-            // An output of one served object seeds one input when it holds
-            // under `seed_input_rows` rows.
-            min_compaction_inputs: 1,
+            min_compaction_inputs: S1C_MIN_COMPACTION_INPUTS,
             rlog_l1_part_memory_target_bytes: Some(self.memory_target_bytes),
             rlog_max_l1_part_bytes: Some(self.stored_target_bytes),
             max_l1_part_bytes: if self.server_parts {
@@ -1349,6 +1356,8 @@ pub struct S1cOutput {
     pub peak_staged_bytes: u64,
     /// Parts whose restaging the share refused; their peak is a lower bound.
     pub staged_capped_parts: u64,
+    /// The share each part was restaged into ([`restage_share`]).
+    pub restage_share_bytes: u64,
     pub terms: Vec<S1cTerm>,
     /// Process CPU of each repeat's index-on run (its compaction and its
     /// index encode) and index-off compaction.
@@ -1388,7 +1397,7 @@ impl S1cOutput {
              builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
              merge_peak_bytes={} mismatches={} index_bytes={} peak_staged_bytes={} \
-             staged_capped_parts={}",
+             staged_capped_parts={} restage_share_bytes={}",
             self.output.shard,
             self.output.ingest_hour_bucket,
             self.source_objects,
@@ -1419,6 +1428,7 @@ impl S1cOutput {
             self.index_bytes,
             self.peak_staged_bytes,
             self.staged_capped_parts,
+            self.restage_share_bytes,
         )
     }
 
@@ -1618,6 +1628,15 @@ async fn covered_objects(
     Ok((rec, covered))
 }
 
+/// The share a published part is restaged into: the builder share of the
+/// worker that wrote it. Each of an output's `builders` level-2 workers (1
+/// for a single-level merge) gets `budget_bytes / builders`, as
+/// `ravel_maintain`'s count-index start divides the merge's budget; raised to
+/// the builder's minimum, under which production builds nothing.
+pub fn restage_share(budget_bytes: u64, builders: u64) -> u64 {
+    (budget_bytes / builders.max(1)).max(ravel_codec::count_index::MIN_SHARE_BYTES)
+}
+
 /// The largest staging one part takes: its rows staged into a builder of
 /// `share` bytes, the staged part's heap bytes read at each block's end.
 /// `true` beside it when the share refused the staging before the part
@@ -1745,9 +1764,9 @@ async fn analyse(
         ..CensusConfig::default()
     });
     let cfg = RlogConfig::default();
-    let share = geometry
-        .budget_bytes
-        .max(ravel_codec::count_index::MIN_SHARE_BYTES);
+    let report = run.ledger.report();
+    let builders = report.level2_workers.max(1);
+    let share = restage_share(geometry.budget_bytes, builders);
     let (mut peak_staged, mut capped) = (0u64, 0u64);
     for p in &parts {
         let key = keys::reconstruct_l1_part_key(&rec, p).map_err(|e| format!("part key: {e}"))?;
@@ -1777,7 +1796,6 @@ async fn analyse(
             run.results.len()
         ));
     };
-    let report = run.ledger.report();
     let mut out = S1cOutput {
         output: seeded.output,
         source_objects: seeded.source_objects,
@@ -1800,7 +1818,7 @@ async fn analyse(
             S1cRoute::Single
         },
         level1_groups: report.level1_groups,
-        builders: report.level2_workers.max(1),
+        builders,
         result: S1cResult::Indexed,
         abandoned_total_blocks: None,
         indexed_terms: 0,
@@ -1815,6 +1833,7 @@ async fn analyse(
         index_bytes: 0,
         peak_staged_bytes: peak_staged,
         staged_capped_parts: capped,
+        restage_share_bytes: share,
         terms: Vec::new(),
         cpu_on_s: Vec::new(),
         cpu_off_s: Vec::new(),
@@ -1988,6 +2007,21 @@ impl S1cCell {
             .collect()
     }
 
+    /// `shard/hour=reason` of every output whose builder reported
+    /// `CountIndexResult::NotBuilt`.
+    pub fn not_built(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter_map(|o| match &o.result {
+                S1cResult::NotBuilt { reason } => Some(format!(
+                    "{}/{}={reason}",
+                    o.output.shard, o.output.ingest_hour_bucket
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `shard/hour=out_of_hour:fallback/rows` of every output where either
     /// count is over [`S1C_ORDER_MAX_PER_MILLE`] per thousand of its rows.
     pub fn order_offenders(&self) -> Vec<String> {
@@ -2023,6 +2057,7 @@ impl S1cCell {
         format!(
             "s1c_stamp geometry={} budget_bytes={} memory_target_bytes={} \
              memory_target_source={} stored_target_bytes={} scatter_route=off \
+             min_compaction_inputs={S1C_MIN_COMPACTION_INPUTS} \
              unit_concurrency=1 level2_workers={} w2_source={} builders_per_output={} \
              single_outputs={} two_level_outputs={two_level} expect_route={} part_closing={} \
              parts={} ranges={} probe_closed_parts={} memory_closed_parts={} \
@@ -2281,6 +2316,7 @@ pub fn s1c_band_lines(budget_bytes: u64) -> Vec<String> {
         ),
         "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts, else any is between"
             .to_string(),
+        "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP".to_string(),
         "s1c_band route GO every output on --expect-route single or two-level, any other is \
          between, --expect-route any (the default) is between, no STOP"
             .to_string(),
@@ -2332,6 +2368,8 @@ pub struct S1cGates<'a> {
     pub level2_workers: Option<usize>,
     /// [`S1cCell::order_offenders`].
     pub order_offenders: Vec<String>,
+    /// [`S1cCell::not_built`].
+    pub not_built: Vec<String>,
 }
 
 /// One `ci_decide s1c.<row>` line per gated row, then the cell's decision:
@@ -2339,8 +2377,9 @@ pub struct S1cGates<'a> {
 /// otherwise; `None` when a gated figure is missing. A noisy CPU figure, or
 /// one taken over fewer than [`S1C_CPU_MIN_REPEAT`] repeats, is neither GO
 /// nor STOP. A cell without a pinned `W2`, without a checked route
-/// (`--expect-route any`), or with an output whose input order is in doubt
-/// ([`S1cCell::order_offenders`]) is EXPERIMENTAL at best.
+/// (`--expect-route any`), with an output whose input order is in doubt
+/// ([`S1cCell::order_offenders`]), or with an output whose builder reported
+/// NotBuilt ([`S1cCell::not_built`]) is EXPERIMENTAL at best.
 pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
@@ -2461,6 +2500,35 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             }
         },
     );
+    let mut hits = figures.iter().filter(|f| f.name == "s1c_not_built_outputs");
+    match (hits.next(), hits.next()) {
+        (Some(Figure { value: Some(v), .. }), None) => {
+            let d = if *v == 0.0 && gates.not_built.is_empty() {
+                Decision::Go
+            } else {
+                Decision::Experimental
+            };
+            let listed = if gates.not_built.is_empty() {
+                String::new()
+            } else {
+                format!("; not built: {}", gates.not_built.join(","))
+            };
+            lines.push(format!(
+                "ci_decide s1c.not_built {} s1c_not_built_outputs={} (GO 0, any is \
+                 between{listed})",
+                decision_name(d),
+                shown(*v),
+            ));
+            decisions.push(Some(d));
+        }
+        _ => {
+            lines.push(
+                "ci_decide s1c.not_built missing: s1c_not_built_outputs absent or repeated"
+                    .to_string(),
+            );
+            decisions.push(None);
+        }
+    }
     let order: Vec<Option<f64>> = ["s1c_order_out_of_hour_rows", "s1c_order_fallback_rows"]
         .iter()
         .map(|name| {
@@ -2669,6 +2737,7 @@ mod tests {
             route_mismatches: Vec::new(),
             level2_workers: Some(4),
             order_offenders: Vec::new(),
+            not_built: Vec::new(),
         }
     }
 
@@ -2770,6 +2839,57 @@ mod tests {
                 &"ci_decide s1c.w2 EXPERIMENTAL w2_source=derived_on_census_host \
                   (--level2-workers not given: a two-level output's W2 is not the production \
                   value)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+    }
+
+    /// A cell where every output reported NotBuilt indexed nothing, so the
+    /// not_built row is between and lists each output with its reason, and
+    /// the cell cannot go however clean every other row reads.
+    #[test]
+    fn all_not_built_cannot_go() {
+        let mut a = out_with(1, 0, 1);
+        a.result = S1cResult::NotBuilt {
+            reason: "share_too_small".into(),
+        };
+        let mut b = out_with(1, 0, 1);
+        b.output.ingest_hour_bucket = 2;
+        b.result = S1cResult::NotBuilt {
+            reason: "signal_not_logs".into(),
+        };
+        let cell = S1cCell {
+            geometry: S1cGeometry::production(false, None, PathBuf::from("/nonexistent"), None),
+            live_bytes: 1,
+            outputs: vec![a, b],
+        };
+        let not_built =
+            crate::token_census::figure(&s1c_figures(&cell, &[], &[]), "s1c_not_built_outputs");
+        assert_eq!(not_built, Some(2.0));
+        let mut figs = zero_figures(1.0, false);
+        let mut g = gates(5);
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Go), "{lines:#?}");
+        assert!(
+            lines.contains(
+                &"ci_decide s1c.not_built GO s1c_not_built_outputs=0 (GO 0, any is between)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+        for f in &mut figs {
+            if f.name == "s1c_not_built_outputs" {
+                f.value = not_built;
+            }
+        }
+        g.not_built = cell.not_built();
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(
+            lines.contains(
+                &"ci_decide s1c.not_built EXPERIMENTAL s1c_not_built_outputs=2 (GO 0, any is \
+                  between; not built: 0/1=share_too_small,0/2=signal_not_logs)"
                     .to_string()
             ),
             "{lines:#?}"
@@ -2938,6 +3058,7 @@ mod tests {
             index_bytes: 0,
             peak_staged_bytes: 0,
             staged_capped_parts: 0,
+            restage_share_bytes: 0,
             terms: Vec::new(),
             cpu_on_s: Vec::new(),
             cpu_off_s: Vec::new(),
