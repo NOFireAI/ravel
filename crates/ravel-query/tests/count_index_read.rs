@@ -238,6 +238,9 @@ struct IndexSpec {
     phantoms: usize,
     /// Content hashes OBJECTS states in place of the listed objects' own.
     hashes: Option<Vec<[u8; 32]>>,
+    /// META grammar version stamped over the encoder's, every checksum
+    /// recomputed.
+    grammar_version: Option<u16>,
 }
 
 impl IndexSpec {
@@ -249,6 +252,7 @@ impl IndexSpec {
             block_counts: None,
             phantoms: 0,
             hashes: None,
+            grammar_version: None,
         }
     }
 
@@ -334,7 +338,7 @@ fn build_index(
         },
         abandoned: None,
     };
-    didx::encode_count_index(
+    let encoded = didx::encode_count_index(
         binding,
         &covered,
         &output,
@@ -343,7 +347,41 @@ fn build_index(
             builder_id: "count-index-read-test".into(),
         },
     )
-    .expect("encode")
+    .expect("encode");
+    match spec.grammar_version {
+        Some(version) => restamp_grammar_version(encoded.bytes, version),
+        None => encoded,
+    }
+}
+
+/// `bytes` with META's grammar version replaced by `version`, and the META
+/// entry's crc32c, the prefix's `dir_crc32c` and the object's BLAKE3
+/// recomputed. The header crc32c covers prefix bytes 0..16 and the header,
+/// neither of which changes.
+fn restamp_grammar_version(mut bytes: Vec<u8>, version: u16) -> didx::EncodedCountIndex {
+    let le_u32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let le_u64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let trailer = bytes.len() - didx::TRAILER_LEN;
+    let prefix = le_u64(&bytes, trailer) as usize;
+    let header_len = le_u32(&bytes, prefix + 8) as usize;
+    let dir_len = le_u32(&bytes, prefix + 12) as usize;
+    let dir = prefix + didx::PREFIX_LEN + header_len;
+    assert_eq!(dir + dir_len, trailer);
+    let entry = (dir..trailer)
+        .step_by(didx::DIR_ENTRY_LEN)
+        .find(|&e| bytes[e] == didx::section_kind::META)
+        .expect("META entry");
+    let meta = le_u64(&bytes, entry + 1) as usize;
+    let meta_len = le_u64(&bytes, entry + 9) as usize;
+    bytes[meta..meta + 2].copy_from_slice(&version.to_le_bytes());
+    let meta_crc = crc32c::crc32c(&bytes[meta..meta + meta_len]);
+    bytes[entry + 17..entry + 21].copy_from_slice(&meta_crc.to_le_bytes());
+    let dir_crc = crc32c::crc32c(&bytes[dir..trailer]);
+    bytes[prefix + 20..prefix + 24].copy_from_slice(&dir_crc.to_le_bytes());
+    didx::EncodedCountIndex {
+        blake3: *blake3::hash(&bytes).as_bytes(),
+        bytes,
+    }
 }
 
 fn binding(hour: u32, input_set_hash: [u8; 32]) -> CountIndexBinding {
@@ -1594,6 +1632,97 @@ async fn each_outcome_reported() {
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
     let p = assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::NotCollected).await;
     assert_eq!(p.outputs[0].index_reads.gets, 0);
+}
+
+/// Decision 9: a `.cidx` whose META grammar version is one above the one this
+/// build reads, every checksum valid, is `incompatible`, not `corrupt`; every
+/// served part of its output is scanned whole and the total is the full
+/// scan's. The index is larger than the tail read (2,000 phantom objects in
+/// OBJECTS), and the refusal comes from that one read: the grammar version
+/// sits in META, which the tail holds, and the codec checks it before it asks
+/// for OBJECTS.
+#[tokio::test]
+async fn unknown_grammar_is_incompatible() {
+    let unknown = didx::COUNT_INDEX_GRAMMAR_VERSION + 1;
+    let spec = IndexSpec {
+        phantoms: 2_000,
+        grammar_version: Some(unknown),
+        ..IndexSpec::valid()
+    };
+    let (store, o, now) = one_output(Some(&spec), false).await;
+    let k = o.index.as_ref().expect("K");
+    let size = k.bytes.len() as u64;
+    assert!(size > didx::TAIL_READ_BYTES, "{size}");
+
+    // The fixture is what it claims: the same object read whole, under its
+    // own binding, is refused for its grammar version and nothing else, and
+    // the encoder's own bytes with the grammar version put back parse.
+    match didx::parse_tail(&k.bytes, size, &binding_of(k)) {
+        Err(didx::DidxError::Incompatible {
+            what: didx::Unsupported::GrammarVersion,
+            found,
+        }) => assert_eq!(found, unknown.to_string()),
+        other => panic!("{other:?}"),
+    }
+    let restored = restamp_grammar_version(k.bytes.clone(), didx::COUNT_INDEX_GRAMMAR_VERSION);
+    assert!(didx::parse_tail(&restored.bytes, size, &binding_of(k)).is_ok());
+
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let all = TsWindow::UNBOUNDED;
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", all).await;
+    // The same plan through the one-reason helper: one output, reason
+    // `incompatible` alone, and the plan's total equal to a full scan.
+    let checked =
+        assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Incompatible).await;
+    assert_eq!(checked, p);
+    let out = &p.outputs[0];
+    assert_eq!(
+        out.detail.as_deref(),
+        Some(format!("incompatible derived index: grammar version {unknown}").as_str())
+    );
+
+    // Every served part of the output is scanned whole, nothing is counted
+    // from the index, and nothing is verified. The output is the snapshot's
+    // only one, so the scan list is every served segment (the rest are
+    // outside any output), each whole.
+    let mut served: Vec<usize> = o.parts.iter().map(|b| segment_of(&snapshot, b)).collect();
+    served.sort_unstable();
+    assert_eq!(out.segments, served);
+    let scanned: Vec<(usize, ScanBlocks)> = p
+        .scan
+        .iter()
+        .map(|s| (s.segment, s.blocks.clone()))
+        .collect();
+    let want_scan: Vec<(usize, ScanBlocks)> = (0..snapshot.segments.len())
+        .map(|s| (s, ScanBlocks::All))
+        .collect();
+    assert_eq!(scanned, want_scan);
+    assert!(
+        served
+            .iter()
+            .all(|s| p.scan.iter().any(|i| i.segment == *s))
+    );
+    assert_eq!(p.covered_rows, 0);
+    assert_eq!(out.covered_rows, 0);
+    assert!(!out.used_rows_total);
+    assert!(p.verify.is_empty());
+    assert_lists_disjoint(&p);
+    let total = execute(&store, &snapshot, &p, "error", all).await;
+    let reference = full_scan(&store, &snapshot, "error", all).await;
+    assert_eq!(total, reference);
+    assert_eq!(reference, 3);
+
+    // One read, the 64 KiB tail, smaller than the object: no NeedMore for
+    // OBJECTS, no DICT block, no payload, no SKIP_IDX.
+    assert_eq!(out.index_reads.gets, 1);
+    assert_eq!(out.index_reads.bytes, didx::TAIL_READ_BYTES);
+    assert!(out.index_reads.bytes < size);
+    assert_eq!(out.skip_idx_reads.gets, 0);
+    assert_eq!(out.skip_idx_reads.bytes, 0);
+    assert_eq!(
+        get_requests(&phases, QueryPhase::Probe),
+        (1, didx::TAIL_READ_BYTES)
+    );
 }
 
 // ---------------------------------------------------------------------------
