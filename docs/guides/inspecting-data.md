@@ -795,8 +795,12 @@ term "error": df=2 rows_total=5
   `--verify` it compares that one too, against the blake3 of the bytes it
   read. A mismatch exits 3 and names the segment, for example
   `key does not match the header binding: segment shard: key has "0004",
-  the header gives "0003"`. A local file has no key, so its binding is not
-  checked against one, and the `key_binding:` line says so and lists the
+  the header gives "0003"`. When `--verify` finds the object corrupt, its
+  blake3 cannot match the key's blake3 segment, so the command keeps the
+  whole verify report and records the key's mismatch as a second finding:
+  a `key_binding: MISMATCH: segment blake3: ...` line after the
+  `verify: FAILED` line, `key_check.mismatch` with `--json`, exit 3. A
+  local file has no key, so its binding is not checked against one, and the `key_binding:` line says so and lists the
   fields not checked: tenant, signal, shard, hour, input_set_hash, blake3.
 - `--term WORD` folds the word with the tokenizer, the way `has_word` folds
   its argument: lowercased, non-word characters split off, cut to 64 bytes.
