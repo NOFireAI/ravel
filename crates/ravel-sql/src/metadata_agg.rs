@@ -221,7 +221,9 @@ fn classify_scan_chain(plan: &Arc<dyn ExecutionPlan>) -> Option<ScanChainStep> {
 /// candidate), `None` for anything else this rule does not attempt: a
 /// grouping set, a null-expr placeholder, more than one group column, or a
 /// group expression that is not a plain column reference.
-pub(crate) fn group_index(group_by: &physical_plan::aggregates::PhysicalGroupBy) -> Option<Option<usize>> {
+pub(crate) fn group_index(
+    group_by: &physical_plan::aggregates::PhysicalGroupBy,
+) -> Option<Option<usize>> {
     if group_by.has_grouping_set() || !group_by.null_expr().is_empty() {
         return None;
     }

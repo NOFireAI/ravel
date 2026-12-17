@@ -29,11 +29,11 @@ pub mod analytics;
 pub mod bucket_protection;
 pub mod cache_warm;
 pub mod cli_reference;
-pub mod count_index_metrics;
 pub mod compat;
 pub mod compat_gate;
 pub mod compat_maintain;
 pub mod config;
+pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
 pub mod declared_columns;
@@ -4120,7 +4120,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 };
                 executor.set_count_index_reads(true);
             }
-            tracing::info!(count_index_reads, "SQL count-index reads for has_word counts");
+            tracing::info!(
+                count_index_reads,
+                "SQL count-index reads for has_word counts"
+            );
             // ADR-3326: `--decoded-cache-max-bytes` above zero installs one
             // process-wide decoded-column cache on the logs fetcher, its
             // entries charged to the process memory budget. Zero builds none.

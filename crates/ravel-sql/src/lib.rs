@@ -174,6 +174,9 @@ pub use config::{
     GROUP_VALUES_UNDERCOUNT_FACTOR, SQL_SPILL_SUBDIR, SpillConfig, SpillConfigError, SqlConfig,
     cache_spill_dir, compensated_group_values_ceiling, derive_spill_max_bytes, measure_free_bytes,
 };
+pub use count_index::{
+    COUNT_INDEX_AGGREGATE_RULE, CountIndexAggregate, CountIndexExec, CountIndexStats,
+};
 pub use ddl::{DEFAULT_MIN_GRACE_MS, DdlErrorClass, DdlExecuteError, DdlOutcome};
 pub use ddl_cost::{
     DDL_COST_BYTES, DDL_PHASE_COUNT, DdlCost, DdlExecution, DdlPhase, DdlPhaseCost,
@@ -247,7 +250,6 @@ pub use memory::{
     TenantDelegatingPool, TenantMemoryAccountant, plan_aggregate_profile, process_envelope_width,
     sql_memory_aggregate_envelope_bytes, sql_memory_held_bytes,
 };
-pub use count_index::{COUNT_INDEX_AGGREGATE_RULE, CountIndexAggregate, CountIndexExec, CountIndexStats};
 pub use metadata_agg::{METADATA_ONLY_AGGREGATE_RULE, MetadataOnlyAggregate, MetadataOnlyExec};
 pub use min_commit_token::{MinCommitToken, MinCommitTokenParseError};
 pub use output::QueryOutput;

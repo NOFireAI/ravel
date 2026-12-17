@@ -409,7 +409,11 @@ async fn fold(store: &Arc<MemoryStore>) -> i64 {
         90,
         HOUR + 1,
         now - NS_PER_HOUR,
-        &[row(i64::from(HOUR + 1) * NS_PER_HOUR + NS_PER_SEC, "tail row", "t")],
+        &[row(
+            i64::from(HOUR + 1) * NS_PER_HOUR + NS_PER_SEC,
+            "tail row",
+            "t",
+        )],
     )
     .await;
     Catalog::new(store.clone(), catalog_config())
@@ -478,7 +482,12 @@ impl RecordingStore {
 
 #[async_trait]
 impl ObjectStoreBackend for RecordingStore {
-    async fn put(&self, key: &str, data: Bytes, opts: PutOptions) -> Result<PutOutcome, StoreError> {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
         self.inner.put(key, data, opts).await
     }
     async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
@@ -660,14 +669,7 @@ fn late_rows() -> Vec<Row> {
 }
 
 async fn worked(dreq: Option<(&str, (i64, i64))>) -> Fx {
-    fixture(
-        &[p1_rows(), p2_rows()],
-        2,
-        None,
-        Some(&late_rows()),
-        dreq,
-    )
-    .await
+    fixture(&[p1_rows(), p2_rows()], 2, None, Some(&late_rows()), dreq).await
 }
 
 /// Decision 10's rows through the executor: the covered output counted from
@@ -846,7 +848,8 @@ async fn windowed_count_parity() {
         "{sql} AND ts BETWEEN to_timestamp_nanos({lo}) AND to_timestamp_nanos({})",
         at(150)
     );
-    let half_open = format!("{sql} AND ts >= to_timestamp_nanos({lo}) AND ts < to_timestamp_nanos({hi})");
+    let half_open =
+        format!("{sql} AND ts >= to_timestamp_nanos({lo}) AND ts < to_timestamp_nanos({hi})");
     let request_window = TimeRange {
         start_ns: lo,
         end_ns: hi,
@@ -931,7 +934,10 @@ async fn rollback_switches_restore_scan() {
     assert_planned(&on);
     assert!(on.cidx_gets() >= 1);
     assert_eq!(on.count, off.count);
-    eprintln!("EXPLAIN switch off:\n{}\nEXPLAIN switch on:\n{}", off.plan, on.plan);
+    eprintln!(
+        "EXPLAIN switch off:\n{}\nEXPLAIN switch on:\n{}",
+        off.plan, on.plan
+    );
 }
 
 /// A fully covered output in a window that lists nothing else: the answer

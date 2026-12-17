@@ -417,11 +417,17 @@ async fn q01_zero_body_pages_through_sql_handler() {
     assert_eq!(ci["rowsTotalOutputs"], 1, "{stats}");
     assert_eq!(ci["scanSegments"], 0, "{stats}");
     assert!(
-        ci["reads"]["probe"]["getRequests"].as_u64().expect("probe gets") >= 1,
+        ci["reads"]["probe"]["getRequests"]
+            .as_u64()
+            .expect("probe gets")
+            >= 1,
         "{stats}"
     );
     assert!(
-        ci["reads"]["probe"]["wireBytes"].as_u64().expect("probe bytes") > 0,
+        ci["reads"]["probe"]["wireBytes"]
+            .as_u64()
+            .expect("probe bytes")
+            > 0,
         "{stats}"
     );
     assert_eq!(ci["reads"]["plan"]["getRequests"], 0, "{stats}");

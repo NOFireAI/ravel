@@ -43,7 +43,9 @@ use datafusion::physical_plan::aggregates::{
     AggregateExec, AggregateInputMode, AggregateOutputMode,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::metrics::{
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -136,7 +138,10 @@ impl CountIndexStats {
     /// The figures one node's metric set publishes, `None` when it publishes
     /// none: only a [`CountIndexExec`] registers them.
     pub(crate) fn from_metrics(metrics: &MetricsSet) -> Option<Self> {
-        let covered = format!("{METRIC_OUTPUTS_PREFIX}{}", CountIndexOutcome::Covered.name());
+        let covered = format!(
+            "{METRIC_OUTPUTS_PREFIX}{}",
+            CountIndexOutcome::Covered.name()
+        );
         metrics.sum_by_name(&covered)?;
         let sum = |name: &str| metrics.sum_by_name(name).map_or(0, |v| v.as_usize() as u64);
         Some(CountIndexStats {

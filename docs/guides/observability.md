@@ -415,6 +415,27 @@ POSTINGS index drops almost nothing and the scans read most blocks. Either
 the queries use predicates that the index cannot serve, or the index does not
 discriminate for this workload.
 
+### Count-index reads (`ravel_logs_count_index_outputs_total`)
+
+Labels: `mode`, `signal="logs"` and `reason`. With `--count-index-reads`
+on, each `has_word` count the shortcut answers adds one per output (one
+(shard, ingest hour) group of compacted objects) under the reason that
+output took.
+
+| Metric | Labels | HELP text |
+|---|---|---|
+| `ravel_logs_count_index_outputs_total` | `mode`, `signal`, `reason` (`missing`, `corrupt`, `stale`, `overlapping`, `incompatible`, `unindexed`, `erasure_pending`, `covered`, `not_collected`, `reservation_refused`) | Count-index outputs of has_word counts, by outcome: covered answered from the index, erasure_pending verified against bodies, any other reason fell back to the scan. |
+
+`covered` outputs read no body page; `erasure_pending` outputs read the
+blocks a pending erasure could touch; every other reason is a fallback to
+the scan for that output. A rising `stale` or `missing` share means the
+indexes lag compaction; `reservation_refused` means the statement's memory
+pool refused an index read. One statement's figures come back in the
+response's `stats.countIndex` ([query engine
+reference](../query-engine.md)). The test
+`q01_zero_body_pages_through_sql_handler` asserts the counter on `/metrics`
+and the stats on the response.
+
 ### Catalog integrity (`ravel_catalog_*`)
 
 Labels: `mode`.
