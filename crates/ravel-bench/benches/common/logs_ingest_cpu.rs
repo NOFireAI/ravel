@@ -32,9 +32,10 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message as _;
 use ravel_catalog::{DeclaredColumnType, DeclaredTypedColumn, TenantConfig, TenantLifecycleState};
 use ravel_ingest::{
-    AdmissionController, AdmissionLimits, CountLimit, FlushPhase, IngestByteBudget,
-    IngestByteBudgetLimit, IngestConfig, IngestRouter, LogIngestRouter, PendingAckBudget,
-    RateLimit, SpanIngestRouter, SystemClock, buffer_memory_backstop_bytes,
+    AdmissionController, AdmissionLimits, CountLimit, FlushPhase, IndexedFieldsOverlay,
+    IngestByteBudget, IngestByteBudgetLimit, IngestConfig, IngestRouter, LogIngestRouter,
+    NoIndexedFields, PendingAckBudget, RateLimit, SpanIngestRouter, SystemClock,
+    buffer_memory_backstop_bytes,
 };
 use ravel_logseg::{LogStreamId, RlogConfig, RlogReader};
 use ravel_object_store::memory::MemoryStore;
@@ -46,6 +47,7 @@ use ravel_server::cpu_gates::CpuGates;
 use ravel_server::ingest_byte_metrics::IngestByteMetrics;
 use ravel_server::ingest_concurrency::{IngestConcurrencyController, IngestConcurrencyLimit};
 use ravel_server::ipcrypt::IpcryptPolicy;
+use ravel_server::logs_direct::{DirectDecode, FallbackReason};
 use ravel_server::normalize_reject_metrics::NormalizeRejectMetrics;
 use ravel_server::otlp_http::{GatewayState, INGEST_MODE_HEADER};
 use ravel_types::{Signal, TenantId};
@@ -329,6 +331,11 @@ pub struct FixtureConfig {
     /// Test hook, cluster shape: wrap every record in its own
     /// `ResourceLogs`, repeating the resource attributes per record.
     pub resource_logs_per_record: bool,
+    /// Cluster shape: set each record's observed time to its event time.
+    /// Off, the server stores the request's wall-clock ingest time as the
+    /// observed time, so two runs of the same requests store different
+    /// object bytes; the byte comparison turns it on.
+    pub observed_time: bool,
 }
 
 impl FixtureConfig {
@@ -354,6 +361,7 @@ impl FixtureConfig {
             one_stream: false,
             stream_subset: None,
             resource_logs_per_record: false,
+            observed_time: false,
         }
     }
 
@@ -1210,6 +1218,7 @@ fn cluster_request(
         }
         let record = LogRecord {
             time_unix_nano: ts as u64,
+            observed_time_unix_nano: if config.observed_time { ts as u64 } else { 0 },
             severity_number: level.1,
             severity_text: level.0.to_string(),
             body: Some(AnyValue {
@@ -1350,6 +1359,29 @@ impl Fixture {
         records.pop();
         encode_body(self.config.gzip, &req)
     }
+
+    /// Request `i` with an array value added to its first record's
+    /// attributes, encoded as sent. The direct-decode walker bails on it
+    /// (`structured_value`) and the row path stores it. Test hook for a
+    /// forced fallback.
+    pub fn body_with_array_attribute(&self, i: usize) -> anyhow::Result<Bytes> {
+        let mut req = self.decode_request(i)?;
+        let record = req
+            .resource_logs
+            .first_mut()
+            .and_then(|rl| rl.scope_logs.first_mut())
+            .and_then(|sl| sl.log_records.first_mut())
+            .ok_or_else(|| anyhow!("request {i} has no records"))?;
+        record.attributes.push(kv(
+            "forced_fallback",
+            any_value::Value::ArrayValue(opentelemetry_proto::tonic::common::v1::ArrayValue {
+                values: vec![AnyValue {
+                    value: Some(any_value::Value::IntValue(1)),
+                }],
+            }),
+        ));
+        encode_body(self.config.gzip, &req)
+    }
 }
 
 fn request_slots(config: &FixtureConfig, i: usize) -> Vec<usize> {
@@ -1483,6 +1515,9 @@ pub struct TestHooks {
     pub lose_one_commit: bool,
     /// Build a fixture inside the timed window.
     pub build_fixture_in_timer: bool,
+    /// Send request 0 with an array attribute value the direct-decode walker
+    /// bails on.
+    pub array_attribute_in_first_request: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1504,7 +1539,30 @@ pub struct RunConfig {
     pub rows_per_object_band_given: bool,
     /// Requests the single-thread replay decodes, projects and normalizes.
     pub replay_requests: usize,
+    /// `--logs-direct-decode`: the gateway state's logs handler walks each
+    /// request straight into columnar pieces.
+    pub direct_decode: bool,
+    /// For a byte comparison only: the log router on a pinned clock and a
+    /// seeded writer id source, as ravel-server's direct-decode differential
+    /// test builds it. `None` is the server's `SystemClock` and OS entropy.
+    pub pinned_writer: Option<PinnedWriter>,
     pub hooks: TestHooks,
+}
+
+/// A log router clock reading and writer id seed that two runs share, so
+/// the same records cut into the same flushes store the same object bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedWriter {
+    pub clock_ns: i64,
+    pub rng_seed: u64,
+}
+
+struct PinnedClock(i64);
+
+impl ravel_ingest::Clock for PinnedClock {
+    fn now_ns(&self) -> i64 {
+        self.0
+    }
 }
 
 impl Default for RunConfig {
@@ -1519,6 +1577,8 @@ impl Default for RunConfig {
             rows_per_object_band: RequestShape::Cluster.rows_per_object_band(),
             rows_per_object_band_given: false,
             replay_requests: 200,
+            direct_decode: false,
+            pinned_writer: None,
             hooks: TestHooks::default(),
         }
     }
@@ -1633,15 +1693,20 @@ fn ingest_config(cfg: &RunConfig) -> anyhow::Result<IngestConfig> {
 /// Gateway state built as `ravel_server::start` builds it for logs: default
 /// ingest config, the host's write gate, no admission limit. The one byte
 /// budget, shared by the three routers and the gateway state, is returned
-/// for the readout.
+/// for the readout. `direct` is `--logs-direct-decode`, set where `start`
+/// sets it: on the one `NormalizeRejectMetrics` every surface and `/metrics`
+/// share, which is returned for the direct-decode counters.
 fn gateway_state(
     store: Arc<dyn ObjectStoreBackend>,
     config: IngestConfig,
     limit: IngestByteBudgetLimit,
+    direct: DirectDecode,
+    pinned: Option<PinnedWriter>,
 ) -> (
     Arc<GatewayState>,
     Arc<LogIngestRouter>,
     Arc<IngestByteBudget>,
+    Arc<NormalizeRejectMetrics>,
 ) {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let gate = CpuGates::new(CpuGatePermits::derive(cores)).write;
@@ -1655,15 +1720,26 @@ fn gateway_state(
     )
     .with_budget(budget.clone())
     .with_write_gate(gate.clone());
-    let log_router = Arc::new(
-        LogIngestRouter::new(
+    let log_router = match pinned {
+        None => LogIngestRouter::new(
             config,
             store.clone(),
             Arc::new(SystemClock),
             Arc::new(PendingAckBudget::new(0)),
-        )
-        .with_budget(budget.clone())
-        .with_write_gate(gate.clone()),
+        ),
+        Some(p) => LogIngestRouter::with_rng(
+            config,
+            store.clone(),
+            Arc::new(PinnedClock(p.clock_ns)),
+            Arc::new(IndexedFieldsOverlay::new(Arc::new(NoIndexedFields))),
+            Arc::new(ravel_commit::rng::SeededRng::new(p.rng_seed)),
+            Arc::new(PendingAckBudget::new(0)),
+        ),
+    };
+    let log_router = Arc::new(
+        log_router
+            .with_budget(budget.clone())
+            .with_write_gate(gate.clone()),
     );
     let span_router = SpanIngestRouter::new(
         IngestConfig::default(),
@@ -1674,7 +1750,7 @@ fn gateway_state(
     .with_budget(budget.clone())
     .with_write_gate(gate.clone());
     let admission = unlimited_admission();
-    let normalize_metrics = Arc::new(NormalizeRejectMetrics::new());
+    let normalize_metrics = Arc::new(NormalizeRejectMetrics::with_logs_direct_decode(direct));
     let state = Arc::new(GatewayState {
         tenant_resolver: Arc::new(FixedTenant),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
@@ -1710,7 +1786,7 @@ fn gateway_state(
             store: store.clone(),
             recovery: None,
             provisioning: None,
-            normalize_metrics,
+            normalize_metrics: normalize_metrics.clone(),
             budget: budget.clone(),
             ipcrypt: IpcryptPolicy::disabled(),
         },
@@ -1720,7 +1796,19 @@ fn gateway_state(
         ingest_byte_metrics: Arc::new(IngestByteMetrics::new()),
         write_gate: Some(gate),
     });
-    (state, log_router, budget)
+    (state, log_router, budget, normalize_metrics)
+}
+
+/// The direct-decode counters as `/metrics` renders them
+/// (`render_logs_direct_decode_families`): read from the same
+/// `LogsDirectDecode` the renderer reads, every fallback reason in render
+/// order, zeros included.
+fn direct_decode_counters(metrics: &NormalizeRejectMetrics) -> (u64, Vec<(&'static str, u64)>) {
+    let direct = metrics.logs_direct();
+    let fallbacks = FallbackReason::all()
+        .map(|reason| (reason.as_str(), direct.fallbacks(reason)))
+        .collect();
+    (direct.direct_requests(), fallbacks)
 }
 
 async fn declare_typed_columns(
@@ -1867,9 +1955,31 @@ pub struct RunReport {
     pub rows_per_object_band: (f64, f64),
     pub loadavg_before: String,
     pub loadavg_after: String,
+    /// Whether the gateway state ran with `--logs-direct-decode` on.
+    pub direct_decode: bool,
+    /// `ravel_ingest_logs_direct_decode_requests_total` after the run.
+    pub direct_requests: u64,
+    /// `ravel_ingest_logs_direct_decode_fallbacks_total` by `reason` after the
+    /// run, every reason `/metrics` renders, zeros included.
+    pub direct_fallbacks: Vec<(&'static str, u64)>,
+    /// blake3 of every stored data object, per shard, sorted.
+    pub object_hashes: Vec<Vec<[u8; 32]>>,
 }
 
 impl RunReport {
+    pub fn direct_fallbacks_total(&self) -> u64 {
+        self.direct_fallbacks.iter().map(|(_, n)| n).sum()
+    }
+
+    /// The count under one fallback reason label; `None` when `/metrics`
+    /// renders no such reason.
+    pub fn direct_fallbacks_for(&self, reason: &str) -> Option<u64> {
+        self.direct_fallbacks
+            .iter()
+            .find(|(r, _)| *r == reason)
+            .map(|(_, n)| *n)
+    }
+
     pub fn cpu_us_per_line(&self) -> f64 {
         self.process_cpu_ns as f64 / self.lines_sent.max(1) as f64 / 1_000.0
     }
@@ -1911,6 +2021,9 @@ pub fn run(
     let mut bodies = fixture.bodies.clone();
     if cfg.hooks.drop_one_line {
         bodies[0] = fixture.body_without_last_line(0)?;
+    }
+    if cfg.hooks.array_attribute_in_first_request {
+        bodies[0] = fixture.body_with_array_attribute(0)?;
     }
     let bodies = Arc::new(bodies);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1956,6 +2069,10 @@ pub fn run(
         rows_per_object_band: cfg.rows_per_object_band,
         loadavg_before,
         loadavg_after,
+        direct_decode: cfg.direct_decode,
+        direct_requests: timed.direct_requests,
+        direct_fallbacks: timed.direct_fallbacks,
+        object_hashes: timed.readback.object_hashes,
     })
 }
 
@@ -1967,6 +2084,8 @@ struct Readback {
     shards_with_data: u32,
     hash_cpu_ns: u64,
     hashed_lines: u64,
+    /// blake3 of every data object, per shard, sorted.
+    object_hashes: Vec<Vec<[u8; 32]>>,
 }
 
 #[derive(Default)]
@@ -1997,6 +2116,8 @@ struct Timed {
     stage_clock: Option<StageClockTotals>,
     /// (samples, sum_ns) by flush phase.
     flush_phases: Vec<(FlushPhase, u64, u64)>,
+    direct_requests: u64,
+    direct_fallbacks: Vec<(&'static str, u64)>,
 }
 
 async fn timed_run(
@@ -2011,7 +2132,13 @@ async fn timed_run(
         declare_typed_columns(store.as_ref(), fixture.config.shape).await?;
     }
     let limit = budget_limit(cfg);
-    let (state, router, budget) = gateway_state(store.clone(), ingest, limit);
+    let direct = if cfg.direct_decode {
+        DirectDecode::On
+    } else {
+        DirectDecode::Off
+    };
+    let (state, router, budget, normalize_metrics) =
+        gateway_state(store.clone(), ingest, limit, direct, cfg.pinned_writer);
     let app = ravel_server::otlp_http::router(state);
     let next = Arc::new(AtomicUsize::new(0));
     let failures = Arc::new(AtomicUsize::new(0));
@@ -2072,6 +2199,7 @@ async fn timed_run(
         })
         .collect();
     let stage_clock = stage_clock_totals(&router);
+    let (direct_requests, direct_fallbacks) = direct_decode_counters(&normalize_metrics);
     if cfg.hooks.lose_one_commit {
         lose_one_commit(store.as_ref(), fixture.config.shards).await?;
     }
@@ -2088,6 +2216,8 @@ async fn timed_run(
         budget_sheds: budget.shed_total(),
         stage_clock,
         flush_phases,
+        direct_requests,
+        direct_fallbacks,
     })
 }
 
@@ -2159,6 +2289,7 @@ async fn readback(store: &dyn ObjectStoreBackend, shards: u32) -> anyhow::Result
         shards_with_data: 0,
         hash_cpu_ns: 0,
         hashed_lines: 0,
+        object_hashes: vec![Vec::new(); shards as usize],
     };
     let mut all_streams = HashSet::new();
     for shard in 0..shards {
@@ -2193,6 +2324,7 @@ async fn readback(store: &dyn ObjectStoreBackend, shards: u32) -> anyhow::Result
                     record.object_key
                 );
             }
+            out.object_hashes[shard as usize].push(*hash.as_bytes());
             let dirs = RlogReader::decode_directories(&data, &RlogConfig::default())
                 .map_err(|e| anyhow!("directories of {}: {e:?}", record.object_key))?;
             for entry in dirs.stream_dir().entries() {
@@ -2200,6 +2332,7 @@ async fn readback(store: &dyn ObjectStoreBackend, shards: u32) -> anyhow::Result
             }
         }
         out.streams_per_shard[shard as usize] = shard_streams.len();
+        out.object_hashes[shard as usize].sort_unstable();
         all_streams.extend(shard_streams);
     }
     out.streams = all_streams.len();
@@ -2729,7 +2862,227 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
             f.resource_attr_counts, b.resource_attrs
         ),
     );
+    let expected_direct = if r.direct_decode {
+        r.requests as u64
+    } else {
+        0
+    };
+    push(
+        "direct_requests_match_mode",
+        r.direct_requests == expected_direct,
+        format!(
+            "{} direct-path requests, expected {expected_direct} (direct decode {})",
+            r.direct_requests,
+            if r.direct_decode { "on" } else { "off" }
+        ),
+    );
+    let nonzero: Vec<String> = r
+        .direct_fallbacks
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(reason, n)| format!("{reason} {n}"))
+        .collect();
+    push(
+        "direct_fallbacks_zero",
+        nonzero.is_empty(),
+        if nonzero.is_empty() {
+            format!("0 fallbacks over {} reasons", r.direct_fallbacks.len())
+        } else {
+            format!("fallbacks: {}", nonzero.join(", "))
+        },
+    );
     out
+}
+
+// ---------------------------------------------------------------------------
+// Paired direct-decode comparison
+// ---------------------------------------------------------------------------
+
+/// The one-minute load average from `/proc/loadavg`.
+pub fn load1() -> Option<f64> {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The one-minute load average above which a paired round waits: half of the
+/// host's CPUs.
+pub fn load_ceiling() -> f64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get()) as f64 / 2.0
+}
+
+/// The median of `values`; `None` when empty.
+pub fn median_of(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(sorted[n / 2]),
+        _ => Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2.0),
+    }
+}
+
+/// Process CPU per line of the two arms of a paired run, round by round.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairedSummary {
+    pub rounds: usize,
+    pub off_median: f64,
+    pub on_median: f64,
+    /// Off minus on within each round: median, min and max over the rounds.
+    pub saving_median: f64,
+    pub saving_min: f64,
+    pub saving_max: f64,
+    /// Off minus on as a percentage of that round's off figure, median.
+    pub saving_pct_median: f64,
+}
+
+/// `None` unless both arms have the same, non-zero number of rounds.
+pub fn paired_summary(off: &[f64], on: &[f64]) -> Option<PairedSummary> {
+    if off.is_empty() || off.len() != on.len() {
+        return None;
+    }
+    let saving: Vec<f64> = off.iter().zip(on).map(|(a, b)| a - b).collect();
+    let pct: Vec<f64> = off
+        .iter()
+        .zip(&saving)
+        .map(|(a, s)| s / a * 100.0)
+        .collect();
+    Some(PairedSummary {
+        rounds: off.len(),
+        off_median: median_of(off)?,
+        on_median: median_of(on)?,
+        saving_median: median_of(&saving)?,
+        saving_min: saving.iter().copied().fold(f64::INFINITY, f64::min),
+        saving_max: saving.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        saving_pct_median: median_of(&pct)?,
+    })
+}
+
+/// Data objects whose bytes one run stored and the other did not, by blake3
+/// hash, per shard: the size of the two runs' symmetric difference.
+pub fn object_hash_mismatches(a: &RunReport, b: &RunReport) -> u64 {
+    let shards = a.object_hashes.len().max(b.object_hashes.len());
+    let empty = Vec::new();
+    let mut mismatches = 0u64;
+    for shard in 0..shards {
+        let mut x = a.object_hashes.get(shard).unwrap_or(&empty).clone();
+        let mut y = b.object_hashes.get(shard).unwrap_or(&empty).clone();
+        x.sort_unstable();
+        y.sort_unstable();
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() && j < y.len() {
+            match x[i].cmp(&y[j]) {
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    mismatches += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    mismatches += 1;
+                    j += 1;
+                }
+            }
+        }
+        mismatches += (x.len() - i + y.len() - j) as u64;
+    }
+    mismatches
+}
+
+/// The figures the paired mode reports, each once, by the name `--expect`
+/// takes.
+pub const PAIRED_FIGURES: [&str; 8] = [
+    "off_cpu_us_per_line",
+    "on_cpu_us_per_line",
+    "saving_us_per_line",
+    "saving_min_us_per_line",
+    "saving_max_us_per_line",
+    "saving_pct",
+    "object_hash_mismatches",
+    "objects_compared",
+];
+
+/// Bands the paired mode checks whatever `--expect` says: the two arms'
+/// objects are byte-equal, and there was at least one object to compare.
+pub const PAIRED_BUILT_IN_BANDS: [(&str, (f64, f64)); 2] = [
+    ("object_hash_mismatches", (0.0, 0.0)),
+    ("objects_compared", (1.0, f64::INFINITY)),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Figure {
+    pub name: String,
+    pub value: f64,
+}
+
+/// The paired mode's figures, in `PAIRED_FIGURES` order. `objects_compared`
+/// is the off arm's object count in the byte-equality run.
+pub fn paired_figures(
+    s: &PairedSummary,
+    hash_mismatches: u64,
+    objects_compared: u64,
+) -> Vec<Figure> {
+    let values = [
+        s.off_median,
+        s.on_median,
+        s.saving_median,
+        s.saving_min,
+        s.saving_max,
+        s.saving_pct_median,
+        hash_mismatches as f64,
+        objects_compared as f64,
+    ];
+    PAIRED_FIGURES
+        .iter()
+        .zip(values)
+        .map(|(name, value)| Figure {
+            name: name.to_string(),
+            value,
+        })
+        .collect()
+}
+
+/// One band applied to the figure of its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FigureCheck {
+    pub figure: String,
+    pub band: (f64, f64),
+    /// How many figures of that name were reported.
+    pub present: usize,
+    pub value: Option<f64>,
+    pub ok: bool,
+}
+
+/// Every band against the figure of its name: present exactly once and
+/// inside the band, ends included.
+pub fn figure_band_checks(figures: &[Figure], bands: &[(String, (f64, f64))]) -> Vec<FigureCheck> {
+    bands
+        .iter()
+        .map(|(name, (lo, hi))| {
+            let hits: Vec<f64> = figures
+                .iter()
+                .filter(|f| &f.name == name)
+                .map(|f| f.value)
+                .collect();
+            let value = match hits.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            };
+            FigureCheck {
+                figure: name.clone(),
+                band: (*lo, *hi),
+                present: hits.len(),
+                value,
+                ok: value.is_some_and(|v| v >= *lo && v <= *hi),
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2781,6 +3134,9 @@ pub fn report_json(r: &RunReport) -> Value {
         "largest_stage": r.largest_stage().map(|s| s.name),
         "loadavg_before": r.loadavg_before,
         "loadavg_after": r.loadavg_after,
+        "direct_decode": r.direct_decode,
+        "direct_requests": r.direct_requests,
+        "direct_fallbacks": r.direct_fallbacks.iter().map(|(reason, n)| (reason.to_string(), json!(n))).collect::<serde_json::Map<_, _>>(),
         "stages": r.stages.iter().map(stage_json).collect::<Vec<_>>(),
         "accounts": accounts(r).iter().map(account_json).collect::<Vec<_>>(),
         "checks": checks(r).iter().map(|c| json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
@@ -2823,6 +3179,25 @@ pub fn report_table(r: &RunReport) -> String {
             .map_or_else(|| "unlimited".to_string(), |n| format!("{n} bytes")),
         r.budget_peak_bytes,
         r.budget_sheds
+    );
+    let nonzero: Vec<String> = r
+        .direct_fallbacks
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(reason, n)| format!("{reason} {n}"))
+        .collect();
+    let _ = writeln!(
+        s,
+        "direct decode {} | direct-path requests {} of {} | fallbacks {} ({})",
+        if r.direct_decode { "on" } else { "off" },
+        r.direct_requests,
+        r.requests,
+        r.direct_fallbacks_total(),
+        if nonzero.is_empty() {
+            "every reason 0".to_string()
+        } else {
+            nonzero.join(", ")
+        }
     );
     let _ = writeln!(
         s,

@@ -22,6 +22,10 @@ use logs_ingest_cpu::{
     StageFigure, account_table, accounts, cpu_band_flags_note, cpu_band_model_note,
     cpu_model_from_cpuinfo, inside_band,
 };
+use logs_ingest_cpu::{
+    PAIRED_BUILT_IN_BANDS, PAIRED_FIGURES, PinnedWriter, figure_band_checks,
+    object_hash_mismatches, paired_figures, paired_summary,
+};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
 use ravel_logseg::LogStreamId;
@@ -291,6 +295,224 @@ fn target_bytes_override_moves_rows_per_object() {
         "ratio {ratio}: {} objects at T, {} at 2T",
         at_t.objects_written,
         at_2t.objects_written
+    );
+}
+
+fn direct(cfg: RunConfig) -> RunConfig {
+    RunConfig {
+        direct_decode: true,
+        ..cfg
+    }
+}
+
+/// One client, buffered, the age flush out of reach, the writer pinned: the
+/// object cut depends on the records alone, so two arms that store the same
+/// records in the same order store the same object bytes.
+fn hash_run(pinned: PinnedWriter) -> RunConfig {
+    RunConfig {
+        clients: 1,
+        max_flush_delay: Some(Duration::from_secs(600)),
+        pinned_writer: Some(pinned),
+        ..small_run(Mode::Buffered, TestHooks::default())
+    }
+}
+
+fn pinned_now() -> PinnedWriter {
+    PinnedWriter {
+        clock_ns: now_ns(),
+        rng_seed: 0x5224,
+    }
+}
+
+fn every_reason_rendered() -> usize {
+    ravel_server::logs_direct::FallbackReason::all().count()
+}
+
+#[test]
+fn direct_decode_run_passes_every_check() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(1), &builds).expect("fixture");
+    let buffered = small_run(Mode::Buffered, TestHooks::default());
+    let on = run(&fixture, &builds, &direct(buffered.clone())).expect("direct run");
+    let off = run(&fixture, &builds, &buffered).expect("row run");
+    assert_eq!(failed(&on), Vec::<&str>::new(), "{on:#?}");
+    assert_eq!(failed(&off), Vec::<&str>::new(), "{off:#?}");
+    assert!(on.direct_decode);
+    assert_eq!(on.lines_stored, 1_600);
+    assert_eq!(on.lines_stored, off.lines_stored);
+    assert_eq!(on.streams_stored, off.streams_stored);
+    assert_eq!(on.streams_per_shard, off.streams_per_shard);
+    assert_eq!(on.direct_requests, on.requests as u64);
+    assert_eq!(on.direct_requests, 8);
+    assert_eq!(on.direct_fallbacks_total(), 0);
+    assert_eq!(on.direct_fallbacks.len(), every_reason_rendered());
+
+    // Object bytes, one client, for both shapes. The cluster records carry
+    // their observed time, which the server otherwise stamps per request.
+    let observed_cluster = FixtureConfig {
+        observed_time: true,
+        ..small_cluster(1)
+    };
+    for config in [small(1), observed_cluster] {
+        let fixture = Fixture::build(&config, &builds).expect("fixture");
+        let pinned = pinned_now();
+        let on = run(&fixture, &builds, &direct(hash_run(pinned))).expect("direct hash run");
+        let off = run(&fixture, &builds, &hash_run(pinned)).expect("row hash run");
+        assert_eq!(failed(&on), Vec::<&str>::new(), "{on:#?}");
+        assert_eq!(failed(&off), Vec::<&str>::new(), "{off:#?}");
+        let objects: usize = off.object_hashes.iter().map(Vec::len).sum();
+        assert_eq!(objects as u64, off.objects_written);
+        assert!(objects > 0);
+        assert_eq!(
+            on.object_hashes,
+            off.object_hashes,
+            "{}",
+            config.shape.name()
+        );
+        assert_eq!(object_hash_mismatches(&on, &off), 0);
+    }
+}
+
+#[test]
+fn the_off_arm_reports_no_direct_requests_and_no_fallbacks() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(2), &builds).expect("fixture");
+    let off = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    assert!(!off.direct_decode);
+    assert_eq!(off.direct_requests, 0);
+    assert_eq!(off.direct_fallbacks_total(), 0);
+    assert_eq!(off.direct_fallbacks.len(), every_reason_rendered());
+    let by_name: HashMap<&str, bool> = checks(&off).iter().map(|c| (c.name, c.ok)).collect();
+    assert_eq!(by_name.get("direct_requests_match_mode"), Some(&true));
+    assert_eq!(by_name.get("direct_fallbacks_zero"), Some(&true));
+
+    // The off arm expects 0 direct requests: a report claiming some fails.
+    let claimed = RunReport {
+        direct_requests: 1,
+        ..off.clone()
+    };
+    assert_eq!(failed(&claimed), vec!["direct_requests_match_mode"]);
+}
+
+#[test]
+fn a_forced_fallback_is_counted_under_structured_value_and_fails_the_check() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(3), &builds).expect("fixture");
+    let hooks = TestHooks {
+        array_attribute_in_first_request: true,
+        ..TestHooks::default()
+    };
+    let on = run(&fixture, &builds, &direct(small_run(Mode::Buffered, hooks))).expect("run");
+    assert_eq!(on.direct_fallbacks_for("structured_value"), Some(1));
+    assert_eq!(on.direct_fallbacks_total(), 1);
+    assert_eq!(on.direct_requests, on.requests as u64 - 1);
+    // The row path stores the bailed request.
+    assert_eq!(on.lines_stored, on.lines_sent);
+    assert_eq!(
+        failed(&on),
+        vec!["direct_requests_match_mode", "direct_fallbacks_zero"]
+    );
+    let detail = checks(&on)
+        .into_iter()
+        .find(|c| c.name == "direct_fallbacks_zero")
+        .map(|c| c.detail)
+        .expect("check present");
+    assert_eq!(detail, "fallbacks: structured_value 1");
+}
+
+#[test]
+fn paired_summary_takes_the_median_and_spread_of_off_minus_on() {
+    let off = [17.0, 18.0, 16.0, 17.5, 20.0];
+    let on = [14.0, 15.5, 13.0, 14.0, 16.0];
+    // Savings 3.0, 2.5, 3.0, 3.5, 4.0.
+    let s = paired_summary(&off, &on).expect("summary");
+    assert_eq!(s.rounds, 5);
+    assert_eq!(s.off_median.to_bits(), 17.5f64.to_bits());
+    assert_eq!(s.on_median.to_bits(), 14.0f64.to_bits());
+    assert_eq!(s.saving_median.to_bits(), 3.0f64.to_bits());
+    assert_eq!(s.saving_min.to_bits(), 2.5f64.to_bits());
+    assert_eq!(s.saving_max.to_bits(), 4.0f64.to_bits());
+    // Percentages 17.65, 13.89, 18.75, 20.0, 20.0: median 18.75.
+    assert_eq!(s.saving_pct_median.to_bits(), 18.75f64.to_bits());
+    assert_eq!(paired_summary(&off, &on[..4]), None);
+    assert_eq!(paired_summary(&[], &[]), None);
+}
+
+#[test]
+fn a_figure_missing_repeated_or_outside_its_band_fails() {
+    let s = paired_summary(&[17.0], &[14.0]).expect("summary");
+    let figures = paired_figures(&s, 0, 40);
+    let names: Vec<&str> = figures.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, PAIRED_FIGURES.to_vec());
+    let band = |name: &str, lo: f64, hi: f64| (name.to_string(), (lo, hi));
+    let ok: Vec<bool> = figure_band_checks(
+        &figures,
+        &[
+            band("saving_us_per_line", 2.0, 3.5),
+            band("saving_us_per_line", 3.1, 3.5),
+            band("object_hash_mismatches", 0.0, 0.0),
+            band("objects_compared", 1.0, f64::INFINITY),
+        ],
+    )
+    .iter()
+    .map(|c| c.ok)
+    .collect();
+    assert_eq!(ok, vec![true, false, true, true]);
+
+    let mut repeated = figures.clone();
+    repeated.push(figures[2].clone());
+    let c = &figure_band_checks(&repeated, &[band("saving_us_per_line", 2.0, 3.5)])[0];
+    assert_eq!((c.present, c.value, c.ok), (2, None, false));
+    let c = &figure_band_checks(&figures[..2], &[band("saving_us_per_line", 2.0, 3.5)])[0];
+    assert_eq!((c.present, c.value, c.ok), (0, None, false));
+
+    let unequal = paired_figures(&s, 1, 40);
+    let built_in: Vec<(String, (f64, f64))> = PAIRED_BUILT_IN_BANDS
+        .iter()
+        .map(|(n, b)| (n.to_string(), *b))
+        .collect();
+    let ok: Vec<bool> = figure_band_checks(&unequal, &built_in)
+        .iter()
+        .map(|c| c.ok)
+        .collect();
+    assert_eq!(ok, vec![false, true]);
+    let none = paired_figures(&s, 0, 0);
+    let ok: Vec<bool> = figure_band_checks(&none, &built_in)
+        .iter()
+        .map(|c| c.ok)
+        .collect();
+    assert_eq!(ok, vec![true, false]);
+}
+
+#[test]
+fn object_hash_mismatches_counts_the_symmetric_difference_per_shard() {
+    let with = |hashes: Vec<Vec<u8>>| RunReport {
+        object_hashes: hashes
+            .into_iter()
+            .map(|shard| shard.into_iter().map(|b| [b; 32]).collect())
+            .collect(),
+        ..fixed_report()
+    };
+    let a = with(vec![vec![1, 2, 3], vec![4]]);
+    assert_eq!(object_hash_mismatches(&a, &a), 0);
+    assert_eq!(
+        object_hash_mismatches(&a, &with(vec![vec![3, 2, 1], vec![4]])),
+        0
+    );
+    assert_eq!(
+        object_hash_mismatches(&a, &with(vec![vec![1, 2, 9], vec![4]])),
+        2
+    );
+    assert_eq!(object_hash_mismatches(&a, &with(vec![vec![1, 2, 3]])), 1);
+    // The same object under another shard is a mismatch.
+    assert_eq!(
+        object_hash_mismatches(&a, &with(vec![vec![1, 2, 3, 4], vec![]])),
+        2
     );
 }
 
@@ -894,6 +1116,10 @@ fn fixed_report() -> RunReport {
         rows_per_object_band: (1.0, 1_000_000.0),
         loadavg_before: String::new(),
         loadavg_after: String::new(),
+        direct_decode: false,
+        direct_requests: 0,
+        direct_fallbacks: Vec::new(),
+        object_hashes: Vec::new(),
     }
 }
 
