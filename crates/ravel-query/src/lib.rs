@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod cache_correctness;
 mod config;
+pub mod count_index_read;
 mod dedup_order;
 mod diagnostic;
 pub mod distrib;
