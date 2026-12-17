@@ -700,7 +700,7 @@ impl PartStaging {
 /// the only column it decodes besides the fixed `ts` and `stream_ref`.
 fn decoded_block_bytes(rows: &[LogRecord]) -> u64 {
     let bodies: usize = rows.iter().map(|r| r.body.capacity()).sum();
-    (rows.len() * size_of::<LogRecord>() + bodies) as u64
+    (std::mem::size_of_val(rows) + bodies) as u64
 }
 
 impl TokenSink for PartStaging {
