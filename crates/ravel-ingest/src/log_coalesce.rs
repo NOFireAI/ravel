@@ -87,12 +87,14 @@ impl PieceTail {
     /// estimate is `est_bytes`, and merges the run once it passes a mark.
     /// Returns whether it merged. The merged batch is at or past a mark, so it
     /// is left alone from then on, as is a run whose merge is not made.
-    /// `metrics` counts the merge, or the rule that refused it.
+    /// `metrics`, when given, counts the merge, or the rule that refused it;
+    /// pieces handed back between shards pass none, as their first push
+    /// already counted them.
     pub(crate) fn pushed(
         &mut self,
         batches: &mut Vec<ColumnarLogBatch>,
         est_bytes: usize,
-        metrics: &LogIngestMetrics,
+        metrics: Option<&LogIngestMetrics>,
     ) -> bool {
         let Some(last) = batches.last() else {
             self.restart(0);
@@ -121,11 +123,15 @@ impl PieceTail {
             Ok((merged, inputs)) => {
                 batches.truncate(self.from);
                 batches.push(merged);
-                metrics.record_piece_merge(inputs);
+                if let Some(metrics) = metrics {
+                    metrics.record_piece_merge(inputs);
+                }
                 true
             }
             Err(NotMerged::Refused(reason)) => {
-                metrics.record_piece_merge_refused(reason);
+                if let Some(metrics) = metrics {
+                    metrics.record_piece_merge_refused(reason);
+                }
                 false
             }
             Err(NotMerged::Malformed) => false,
@@ -141,7 +147,11 @@ pub(crate) enum NotMerged {
     /// A merge rule refused the run.
     Refused(PieceMergeRefusal),
     /// An input's buffers disagree with each other or with its row count, or
-    /// a count overflowed. Not a rule, and not counted.
+    /// a count overflowed. Not a rule. The checks run in one pass over the
+    /// run, and a run is labelled by the first rule that refuses it, so a
+    /// malformed run that also trips a rule first (a dictionary in the same
+    /// batch, two blobs in an earlier one) is counted under that rule; a run
+    /// refused only for malformed input is not counted.
     Malformed,
 }
 
@@ -823,7 +833,7 @@ mod tests {
     ) -> bool {
         let est = est_columnar_bytes(&b);
         batches.push(b);
-        tail.pushed(batches, est, &LogIngestMetrics::default())
+        tail.pushed(batches, est, Some(&LogIngestMetrics::default()))
     }
 
     fn rows_of(batches: &[ColumnarLogBatch]) -> Vec<usize> {

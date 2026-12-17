@@ -899,9 +899,8 @@ impl LogTenantBuf {
         payload: FlushPayload,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
-        metrics: &LogIngestMetrics,
     ) -> Result<(), MergeRefusal> {
-        self.merge_hand_back(payload, metrics)?;
+        self.merge_hand_back(payload)?;
         self.charges.extend(charges);
         arrival.fold_into(
             &mut self.oldest_arrival_ns,
@@ -975,7 +974,7 @@ impl LogTenantBuf {
         arrival_ns: i64,
         metrics: &LogIngestMetrics,
     ) -> Result<usize, MergeRefusal> {
-        let bytes_added = self.merge_columnar_unstamped(batch, metrics)?;
+        let bytes_added = self.merge_columnar_unstamped(batch, Some(metrics))?;
         self.note_arrival(arrival_ns);
         Ok(bytes_added)
     }
@@ -983,12 +982,13 @@ impl LogTenantBuf {
     /// [`Self::merge_columnar`] without the arrival stamp, for handed-back
     /// batches. `batch` joins the run of small batches at the buffer's end,
     /// which is merged into one batch once it passes a mark ([`PieceTail`]);
-    /// the estimates are the sums over the batches either way. `metrics` counts
-    /// the merges made and refused.
+    /// the estimates are the sums over the batches either way. `metrics`, when
+    /// given, counts the merges made and refused: a submitted batch passes it,
+    /// a handed-back one none, as its first push already counted it.
     fn merge_columnar_unstamped(
         &mut self,
         batch: ColumnarLogBatch,
-        metrics: &LogIngestMetrics,
+        metrics: Option<&LogIngestMetrics>,
     ) -> Result<usize, MergeRefusal> {
         let bytes_added = est_columnar_bytes(&batch);
         let object_bytes_added = est_columnar_object_bytes(&batch);
@@ -1031,12 +1031,9 @@ impl LogTenantBuf {
     /// representation this buffer holds, as a write of their shape merges:
     /// rows into a columnar buffer are converted, and batches into a row
     /// buffer convert its rows, checked against every handed-back batch. A
-    /// refusal leaves the buffer as it was.
-    fn merge_hand_back(
-        &mut self,
-        payload: FlushPayload,
-        metrics: &LogIngestMetrics,
-    ) -> Result<(), MergeRefusal> {
+    /// refusal leaves the buffer as it was. Its merges and refusals are not
+    /// counted: the batches were counted when first submitted.
+    fn merge_hand_back(&mut self, payload: FlushPayload) -> Result<(), MergeRefusal> {
         match payload {
             FlushPayload::Rows(records) => {
                 self.merge_rows_unstamped(records.into())?;
@@ -1044,7 +1041,7 @@ impl LogTenantBuf {
             FlushPayload::Columnar(batches) => {
                 self.convert_buffered_rows(&batches)?;
                 for batch in batches {
-                    self.merge_columnar_unstamped(batch, metrics)?;
+                    self.merge_columnar_unstamped(batch, None)?;
                 }
             }
         }
@@ -2401,7 +2398,7 @@ impl LogShardActor {
         {
             buf.piece_tail.disabled = self.ctx.coalesce_disabled.get().is_some();
         }
-        if let Err(refusal) = buf.absorb(payload, charges, arrival, &self.metrics) {
+        if let Err(refusal) = buf.absorb(payload, charges, arrival) {
             self.metrics
                 .record_lines_refused_without_waiter(refusal.reason, lines);
             tracing::error!(
@@ -2604,7 +2601,7 @@ impl LogShardActor {
             // Every payload here is cut from one buffer, so all share its
             // shape and merge with no conversion: this refusal cannot fire.
             let lines = payload.row_count();
-            if let Err(refusal) = rest.absorb(payload, charges, arrival, &self.metrics) {
+            if let Err(refusal) = rest.absorb(payload, charges, arrival) {
                 self.metrics
                     .record_lines_refused_without_waiter(refusal.reason, lines);
                 tracing::error!(
@@ -6863,6 +6860,84 @@ mod tests {
         h.shutdown().await;
     }
 
+    /// Issue #5304: pieces handed back between shards were counted when first
+    /// submitted, so a hand-back adds nothing to the merge counters, while it
+    /// still merges exactly as a submit does. Tenant `dense` submits the nine
+    /// dense pieces (one refusal, copy cost) and tenant `merged` the first
+    /// eleven coalescing writes (one merge of eleven pieces). The same twenty
+    /// batches are then handed back to tenant `back` in one payload, as a
+    /// buffer holding a refused run and the pieces of a merged batch: the
+    /// snapshot is the same before and after, and the flush still pushes the
+    /// handed-back eleven as one 4,400-row batch and the nine dense pieces
+    /// alone.
+    #[tokio::test]
+    async fn a_hand_back_does_not_count_merges_again() {
+        use crate::log_metrics::PieceMergesSnapshot;
+        let dense = nine_pieces(|_, r| vec![("k".into(), AttrValue::Str(format!("v{r}")))]);
+        let mut merged = coalesce_writes();
+        merged.truncate(11);
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let mut acks = Vec::new();
+        for (tenant, writes) in [("dense", &dense), ("merged", &merged)] {
+            let tenant = TenantId::new(tenant);
+            for records in writes {
+                acks.push(send_piece(&h, &tenant, records, None).await);
+            }
+        }
+        let submitted = PieceMergesSnapshot {
+            merges: 1,
+            inputs: 11,
+            refused_dictionary: 0,
+            refused_two_blobs: 0,
+            refused_directory_bytes: 0,
+            refused_copy_cost: 1,
+        };
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        assert_eq!(h.metrics.snapshot().piece_merges, submitted);
+
+        let handed: Vec<ColumnarLogBatch> = dense
+            .iter()
+            .chain(&merged)
+            .map(|records| ColumnarLogBatch::try_from_rows(records).expect("a piece"))
+            .collect();
+        h.tx.send(LogShardMsg::HandBack {
+            tenant: TenantId::new("back"),
+            payload: FlushPayload::Columnar(handed),
+            charges: Vec::new(),
+            arrival: HandBackArrival {
+                oldest_arrival_ns: Some(BASE_NS),
+                min_ingest_ts_ns: Some(BASE_NS),
+                max_ingest_ts_ns: Some(BASE_NS),
+            },
+        })
+        .await
+        .expect("send hand-back");
+        flush_now(&h).await;
+        assert_eq!(
+            h.metrics.snapshot().piece_merges,
+            submitted,
+            "the hand-back counts no merge and no refusal"
+        );
+        let mut sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        sizes.sort_unstable();
+        let mut want = vec![500; 18];
+        want.extend([4_400, 4_400]);
+        want.sort_unstable();
+        assert_eq!(
+            sizes, want,
+            "the handed-back run merges as the submitted one"
+        );
+        h.shutdown().await;
+    }
+
     /// Issue #5285 probe: thread CPU per line of the shard buffer's merge of
     /// 500-row pieces plus the flush's encode (writer push and finish), with
     /// coalescing off and on, for 20,000 rows of ADR-2467's sparse shape at
@@ -6933,7 +7008,7 @@ mod tests {
             let mut buf = LogTenantBuf::default();
             buf.piece_tail.disabled = !coalesce;
             for piece in pieces {
-                buf.merge_columnar_unstamped(piece, &LogIngestMetrics::default())
+                buf.merge_columnar_unstamped(piece, Some(&LogIngestMetrics::default()))
                     .expect("merge");
             }
             let merged = thread_cpu_ns();
@@ -8956,11 +9031,8 @@ mod tests {
         let before = buf.est_bytes;
         let handed_batch = ColumnarLogBatch::try_from_rows(&handed).expect("the records convert");
         let handed_bytes = est_columnar_bytes(&handed_batch);
-        buf.merge_hand_back(
-            FlushPayload::Columnar(vec![handed_batch.clone()]),
-            &LogIngestMetrics::default(),
-        )
-        .expect("the handed-back batch agrees with the rows");
+        buf.merge_hand_back(FlushPayload::Columnar(vec![handed_batch.clone()]))
+            .expect("the handed-back batch agrees with the rows");
 
         let BufContent::Columnar(batches) = &buf.content else {
             panic!("the buffer now holds columnar batches");
@@ -9056,10 +9128,7 @@ mod tests {
         collider.ts_ns = 1_400;
         let handed = ColumnarLogBatch::try_from_rows(&[collider]).expect("one row converts");
         let refusal = buf
-            .merge_hand_back(
-                FlushPayload::Columnar(vec![handed]),
-                &LogIngestMetrics::default(),
-            )
+            .merge_hand_back(FlushPayload::Columnar(vec![handed]))
             .expect_err("stream a's blobs disagree across the two shapes");
         assert_eq!(
             refusal.reason,
@@ -9112,10 +9181,7 @@ mod tests {
         buf.merge_rows_unstamped(rows.into())
             .expect("rows into an empty buffer");
         let refusal = buf
-            .merge_hand_back(
-                FlushPayload::Columnar(Vec::new()),
-                &LogIngestMetrics::default(),
-            )
+            .merge_hand_back(FlushPayload::Columnar(Vec::new()))
             .expect_err("the rows disagree on stream a's blob");
         assert_eq!(
             refusal.reason,
