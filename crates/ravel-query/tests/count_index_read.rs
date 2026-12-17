@@ -2092,10 +2092,11 @@ async fn snapshot_input_set_hash_mismatch_is_corrupt() {
 /// The straddling A's SKIP_IDX is read whatever A's size; the threshold
 /// decides only how. At or below it (the default, and a threshold of exactly
 /// A's size) the read is one whole-object GET of A charged to the plan
-/// phase. One byte below A's size routes it ranged: a footer probe and a
-/// SKIP_IDX section read. Either way A's block 2 and B are counted, only
-/// A's block 1 is scanned, B and C cost no plan-phase GET, and the index
-/// reads are the same three.
+/// phase, whatever the probe length. One byte below A's size routes it
+/// ranged: the derived probe holds all of A, so one GET of A's size, and a
+/// 64-byte probe makes it three GETs of 367 bytes. Either way A's block 2
+/// and B are counted, only A's block 1 is scanned, B and C cost no
+/// plan-phase GET, and the index reads are the same three.
 #[tokio::test]
 async fn straddling_object_skip_idx_read_at_every_size() {
     let (store, o, now) = window_output(&IndexSpec::valid()).await;
@@ -2106,15 +2107,18 @@ async fn straddling_object_skip_idx_read_at_every_size() {
     let a_size = snapshot.segments[a].object_size;
     let fetcher = LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>);
     assert!(a_size <= fetcher.block_range_threshold());
-    // (threshold, plan-phase GETs, plan-phase bytes) per routing.
+    // (threshold, probe length, plan-phase GETs, plan-phase bytes).
     let cases = [
-        (None, 1, a_size),
-        (Some(a_size), 1, a_size),
-        (Some(a_size - 1), 0, 0),
+        (None, None, 1, a_size),
+        (Some(a_size), None, 1, a_size),
+        (Some(a_size), Some(64), 1, a_size),
+        (Some(a_size - 1), None, 1, a_size),
+        (Some(a_size - 1), Some(64), 3, 367),
     ];
-    for (threshold, gets, bytes) in cases {
+    for (threshold, suffix_len, gets, bytes) in cases {
         let opts = PlanOpts {
             threshold,
+            suffix_len,
             ..RANGED
         };
         let (p, phases) =
@@ -2126,7 +2130,7 @@ async fn straddling_object_skip_idx_read_at_every_size() {
         assert_eq!(
             (out.skip_idx_reads.gets, out.skip_idx_reads.bytes),
             (gets, bytes),
-            "{threshold:?} {out:?}"
+            "{threshold:?} {suffix_len:?} {out:?}"
         );
         assert_eq!(
             get_requests(&phases, QueryPhase::Plan),
