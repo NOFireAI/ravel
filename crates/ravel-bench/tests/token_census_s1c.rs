@@ -7,14 +7,21 @@
 use std::process::Command;
 
 use ravel_bench::token_census::count_index::ExpectRows;
+use bytes::Bytes;
 use ravel_bench::token_census::s1c::{
-    ExpectIndexed, S1cCell, S1cGeometry, S1cOutput, S1cResult, S1cSeed, exactness_mismatches,
-    run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
+    ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry,
+    S1cOutput, S1cOverrides, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS, SeededOutput,
+    exactness_mismatches, run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
+    seed_output,
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
 use ravel_codec::count_index::{CountStream, merge_scratch_bytes};
-use ravel_logseg::{AttrValue, LogRecord, ObjectIdentity, RlogConfig, RlogWriter};
+use ravel_logseg::footer::{SortBucketWidth, SortDescriptor, SortKeyColumn, SortKeyType};
+use ravel_logseg::key_index::KeyType;
+use ravel_logseg::{AttrValue, BloomScope, LogRecord, ObjectIdentity, RlogConfig, RlogWriter};
+use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_types::declared_stats::DeclaredStatType;
 use ravel_types::{TenantHash, TenantId};
 
 const HOUR: u32 = 495_000;
@@ -53,15 +60,41 @@ fn rows_holding(rows: std::ops::Range<u64>, every: u64) -> u64 {
     rows.filter(|n| n % every == 0).count() as u64
 }
 
-/// One RLOG object of rows `rows` over four streams, 64 rows to a block, so
-/// its blocks are not the blocks compaction writes.
-fn object(rows: std::ops::Range<u64>, hour: u32, seq: u64) -> Vec<u8> {
+/// Row `n` of a fixture: stream `n % streams`, at `n` µs into `hour`, with
+/// a string attribute `k` and an i64 attribute `status`.
+fn row(n: u64, hour: u32, streams: u64) -> LogRecord {
     use ravel_types::logstream::log_stream_id;
+    let resource = vec![(
+        "service.name".to_string(),
+        AttrValue::Str(format!("svc{}", n % streams)),
+    )];
+    let base = i64::from(hour) * NS_PER_HOUR;
+    LogRecord {
+        stream_id: log_stream_id(&resource, "s1c", "1", &[]),
+        stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "s1c", "1", &[]),
+        ts_ns: base + n as i64 * 1_000,
+        observed_ts_ns: base + n as i64 * 1_000,
+        severity_num: 9,
+        severity_text: "INFO".into(),
+        body: body(n),
+        trace_id: None,
+        span_id: None,
+        flags: 0,
+        attrs: vec![
+            ("k".to_string(), AttrValue::Str(format!("k{}", n % 5))),
+            ("status".to_string(), AttrValue::I64((n % 7) as i64)),
+        ],
+    }
+}
+
+/// One RLOG object of `rows`, 64 rows to a block, so its blocks are not the
+/// blocks compaction writes; `with` configures the writer.
+fn object_of(rows: Vec<LogRecord>, seq: u64, with: impl FnOnce(RlogWriter) -> RlogWriter) -> Vec<u8> {
     let cfg = RlogConfig {
         block_target_records: 64,
         ..RlogConfig::default()
     };
-    let mut w = RlogWriter::new(
+    let mut w = with(RlogWriter::new(
         cfg,
         ObjectIdentity {
             tenant_hash: tenant().0,
@@ -70,29 +103,33 @@ fn object(rows: std::ops::Range<u64>, hour: u32, seq: u64) -> Vec<u8> {
             writer_epoch: 1,
             writer_seq: seq,
         },
-    );
-    let base = i64::from(hour) * NS_PER_HOUR;
-    for n in rows {
-        let resource = vec![(
-            "service.name".to_string(),
-            AttrValue::Str(format!("svc{}", n % 4)),
-        )];
-        w.push(LogRecord {
-            stream_id: log_stream_id(&resource, "s1c", "1", &[]),
-            stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "s1c", "1", &[]),
-            ts_ns: base + n as i64 * 1_000,
-            observed_ts_ns: base + n as i64 * 1_000,
-            severity_num: 9,
-            severity_text: "INFO".into(),
-            body: body(n),
-            trace_id: None,
-            span_id: None,
-            flags: 0,
-            attrs: Vec::new(),
-        })
-        .expect("push");
+    ));
+    for r in rows {
+        w.push(r).expect("push");
     }
     w.finish().expect("finish")
+}
+
+/// One RLOG object of rows `rows` over four streams.
+fn object(rows: std::ops::Range<u64>, hour: u32, seq: u64) -> Vec<u8> {
+    object_of(rows.map(|n| row(n, hour, 4)).collect(), seq, |w| w)
+}
+
+/// `objects` as served objects keyed `prefix-<n>`, with no declared column.
+fn sources(prefix: &str, objects: Vec<Vec<u8>>) -> Vec<(S1cSource, Bytes)> {
+    objects
+        .into_iter()
+        .enumerate()
+        .map(|(n, b)| {
+            (
+                S1cSource {
+                    key: format!("{prefix}-{n}"),
+                    declared: Vec::new(),
+                },
+                Bytes::from(b),
+            )
+        })
+        .collect()
 }
 
 fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeometry {
@@ -104,8 +141,30 @@ fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeome
         memory_target_source: "test",
         stored_target_bytes,
         scratch_dir: dir,
-        seed_writers: 4,
         seed_input_rows: 1_000,
+        seed_spill_rows: SEED_SPILL_ROWS,
+        level2_workers: None,
+        overrides: S1cOverrides::default(),
+    }
+}
+
+/// The gates of a decision taken as a cell would be: 5 repeats, a cell
+/// named, every route admitted.
+fn gates<'a>(
+    expect_rows: &'a [ExpectRows],
+    expect_indexed: &'a [ExpectIndexed],
+    budget_bytes: u64,
+    server_parts: bool,
+) -> S1cGates<'a> {
+    S1cGates {
+        expect_rows,
+        expect_indexed,
+        budget_bytes,
+        server_parts,
+        repeat: 5,
+        cell: Some(S1cCellName::A),
+        expect_route: ExpectRoute::Any,
+        route_mismatches: Vec::new(),
     }
 }
 
@@ -131,15 +190,11 @@ async fn run(i: u64, g: &S1cGeometry, tokens: &[String], repeat: usize) -> (S1cO
         shard: 0,
         ingest_hour_bucket: HOUR + i as u32,
     };
-    let mut seed = S1cSeed::new(tenant(), key, g);
-    let mut live = 0;
-    for (n, obj) in output_objects(i).iter().enumerate() {
-        seed.add_object(&format!("source-{i}-{n}"), obj)
-            .await
-            .expect("seed");
-        live += obj.len() as u64;
-    }
-    let seeded = seed.finish().await.expect("seed finish");
+    let objects = sources(&format!("source-{i}"), output_objects(i));
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let seeded = seed_output(tenant(), key, g, &objects)
+        .await
+        .expect("seed");
     let out = run_output(&seeded, g, tokens, repeat)
         .await
         .expect("run output");
@@ -233,7 +288,7 @@ async fn s1c_exact_on_a_small_tenant() {
     assert_eq!(value(&figs, "s1c_unindexed_blocks"), 0.0);
     assert!(value(&figs, "s1c_ci_share") <= 0.02, "{figs:?}");
     assert!(value(&figs, "s1c_tracked_peak_max") <= (160u64 << 20) as f64);
-    let (lines, decision) = s1c_decide(&figs, &expects, &indexed, g.budget_bytes, false);
+    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, false));
     assert_eq!(decision, Some(Decision::Go), "{lines:#?}");
     assert_eq!(lines.last().map(String::as_str), Some("s1c_decide GO"));
 }
@@ -286,7 +341,7 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
         token: "error".into(),
         outputs: 1,
     }];
-    let (lines, _) = s1c_decide(&figs, &expects, &indexed, g.budget_bytes, false);
+    let (lines, _) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, false));
     assert!(
         lines.contains(
             &"ci_decide s1c.abandoned EXPERIMENTAL s1c_abandoned_outputs=1 \
@@ -303,7 +358,7 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
         ),
         "{lines:#?}"
     );
-    let (lines, decision) = s1c_decide(&figs, &expects, &indexed, g.budget_bytes, true);
+    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, true));
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
 }
 
@@ -349,7 +404,7 @@ async fn s1c_flags_a_mismatch() {
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
     assert_eq!(value(&figs, "s1c_exactness_mismatches"), 1.0);
-    let (lines, decision) = s1c_decide(&figs, &expects, &[], g.budget_bytes, false);
+    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &[], g.budget_bytes, false));
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
     assert!(
         lines.contains(
@@ -382,12 +437,12 @@ fn s1c_missing_figure_fails() {
     ] {
         let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
         assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
-        let (lines, decision) = s1c_decide(&missing, &expects, &[], 160 << 20, false);
+        let (lines, decision) = s1c_decide(&missing, &gates(&expects, &[], 160 << 20, false));
         assert_eq!(decision, None, "{gated}: {lines:#?}");
         let mut twice = full.clone();
         twice.push(full.iter().find(|f| f.name == gated).unwrap().clone());
         assert!(!s1c_complete(&twice, &toks, &expects), "{gated}");
-        let (_, decision) = s1c_decide(&twice, &expects, &[], 160 << 20, false);
+        let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, false));
         assert_eq!(decision, None, "{gated}");
     }
     // A reported-only figure missing still fails the run.
@@ -419,17 +474,48 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         .output()
         .expect("run token_census");
     let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{stdout}{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     let lines: Vec<&str> = stdout.lines().collect();
     let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
     assert_eq!(count("stamp "), 1, "{stdout}");
     assert_eq!(count("s1c_stamp geometry=server_parts "), 1, "{stdout}");
+    // Each output's line once, on stdout only.
     assert_eq!(count("s1c_output "), 3, "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains("s1c_output")).count(),
+        0,
+        "{stderr}"
+    );
+    assert_eq!(count("s1c_input_settings shard="), 3, "{stdout}");
+    // W2 not pinned: the warning once, and the stamp says where W2 came from.
+    assert_eq!(count("s1c_warning --level2-workers not given"), 1, "{stdout}");
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    for field in [
+        " level2_workers=derived ",
+        " w2_source=derived_on_census_host ",
+        " seed_input_cut=time ",
+        " seed_input_rows=65536 ",
+        " input_settings=copied_from_served_objects ",
+        " config_overrides=none ",
+        " expect_route=any ",
+        " cell=none",
+    ] {
+        assert!(stamp.contains(field), "{field}: {stamp}");
+    }
+    assert_eq!(
+        count("ci_decide s1c.cell EXPERIMENTAL cell=none "),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        count("ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row="),
+        1,
+        "{stdout}"
+    );
     let expects = vec![ExpectRows {
         token: "error".into(),
         rows: 4,
@@ -458,4 +544,331 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
     assert_eq!(report["complete"], true);
     assert_eq!(report["decision"], "STOP");
     assert_eq!(report["cell"]["outputs"].as_array().map(Vec::len), Some(3));
+}
+
+/// Streams in the ingest-shaped fixture: every one is active throughout the
+/// hour, interleaved row by row.
+const STREAMS: u64 = 32;
+const INTERLEAVED_ROWS: u64 = STREAMS * 1_000;
+
+/// The ingest-shaped output as compaction served it: two stream-sorted parts,
+/// the first holding streams 0..16 over the whole hour, the second 16..32.
+fn interleaved_parts() -> Vec<(S1cSource, Bytes)> {
+    let hour = HOUR;
+    let (low, high): (Vec<u64>, Vec<u64>) =
+        (0..INTERLEAVED_ROWS).partition(|n| n % STREAMS < STREAMS / 2);
+    sources(
+        "interleaved",
+        vec![
+            object_of(low.into_iter().map(|n| row(n, hour, STREAMS)).collect(), 1, |w| w),
+            object_of(
+                high.into_iter().map(|n| row(n, hour, STREAMS)).collect(),
+                2,
+                |w| w,
+            ),
+        ],
+    )
+}
+
+/// The compactor settings that let a 32,000-row output reach the route a
+/// census-sized one reaches at the defaults: a read ceiling that forces the
+/// cursor merge, no decoded-row floor, and ranges of 4,000 records.
+fn two_level_geometry(name: &str, level2_workers: Option<usize>) -> S1cGeometry {
+    let mut g = geometry(name, 1 << 20, 160 << 20);
+    g.level2_workers = level2_workers;
+    g.overrides = S1cOverrides {
+        merge_resident_ceiling_bytes: Some(4 << 20),
+        geometry_floor_decoded_rows: Some(0),
+        rlog_range_records: Some(4_000),
+        level1_workers: Some(1),
+    };
+    g
+}
+
+async fn seed_interleaved(g: &S1cGeometry) -> SeededOutput {
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    seed_output(tenant(), key, g, &interleaved_parts())
+        .await
+        .expect("seed")
+}
+
+/// Inputs cut by ingest time from stream-sorted parts each hold all 32
+/// streams, as ingest flushes do, so the geometry check sees each stream's
+/// cursor decode every input's blocks and routes the output to two levels.
+/// Every input holds exactly 1,000 rows. Dealt round robin from the
+/// stream-sorted rows, an input would hold a few adjacent streams and the
+/// output would stay single-level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_time_cut_inputs_reach_the_two_level_route() {
+    let g = two_level_geometry("route", None);
+    let seeded = seed_interleaved(&g).await;
+    assert_eq!(seeded.rows, INTERLEAVED_ROWS);
+    assert_eq!(seeded.inputs, INTERLEAVED_ROWS / 1_000);
+    assert_eq!(seeded.input_rows_max, 1_000);
+    // Every seeded input spans every stream.
+    for meta in list_all(&seeded.store, "").await.expect("list") {
+        if !meta.key.ends_with(".rlog") {
+            continue;
+        }
+        let got = seeded
+            .store
+            .get(&meta.key, GetRange::Full)
+            .await
+            .expect("get");
+        let ftr = ravel_logseg::footer::open(&got.data).expect("footer");
+        assert_eq!(ftr.stream_count, STREAMS, "{}", meta.key);
+        assert_eq!(ftr.record_count, 1_000, "{}", meta.key);
+    }
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert!(out.line().contains(" route=two-level "), "{}", out.line());
+    assert_eq!(out.result, S1cResult::Indexed, "{}", out.line());
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    assert!(cell.route_mismatches(ExpectRoute::TwoLevel).is_empty());
+    assert_eq!(
+        cell.route_mismatches(ExpectRoute::Single),
+        vec![format!("0/{HOUR}=two-level")]
+    );
+    let stamp = cell.stamp_line(1, ExpectRoute::TwoLevel);
+    assert!(stamp.contains(" two_level_outputs=1 "), "{stamp}");
+    assert!(stamp.contains(" expect_route=two-level "), "{stamp}");
+}
+
+/// A pinned W2 is the level-2 worker count the compactor runs, one builder
+/// each, and the stamp says it came from the flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_pinned_level2_workers_reach_the_builders() {
+    let g = two_level_geometry("w2", Some(3));
+    let seeded = seed_interleaved(&g).await;
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert_eq!(out.builders, 3, "{}", out.line());
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    let stamp = cell.stamp_line(1, ExpectRoute::Any);
+    assert!(stamp.contains(" level2_workers=3 w2_source=flag "), "{stamp}");
+    assert!(stamp.contains(" builders_per_output=3 "), "{stamp}");
+}
+
+/// The run's process CPU of the index-on arm includes encoding the `.cidx`
+/// object, once per repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_cpu_includes_the_index_encode() {
+    let g = geometry("encode", STORED_TARGET, 160 << 20);
+    let (o, _) = run(0, &g, &tokens(), 2).await;
+    assert_eq!(o.result, S1cResult::Indexed, "{}", o.line());
+    assert_eq!(o.encode_cpu_s.len(), 2);
+    for (on, enc) in o.cpu_on_s.iter().zip(&o.encode_cpu_s) {
+        assert!(*enc > 0.0, "{:?}", o.encode_cpu_s);
+        assert!(on >= enc, "{:?} {:?}", o.cpu_on_s, o.encode_cpu_s);
+    }
+    assert!(o.index_bytes > 0);
+}
+
+fn clustered() -> SortDescriptor {
+    SortDescriptor {
+        bucket_width: SortBucketWidth::OneHour,
+        key_columns: vec![SortKeyColumn {
+            name: "k".into(),
+            ty: SortKeyType::Str,
+        }],
+    }
+}
+
+/// A served object written the way a tenant with settings compacts: `k`
+/// with a POSTINGS entry and a KEY_IDX field, a sort descriptor on `k` at
+/// generation 3, and a bloom over the text columns only.
+fn configured(rows: std::ops::Range<u64>, seq: u64, sort: Option<SortDescriptor>) -> Vec<u8> {
+    object_of(rows.map(|n| row(n, HOUR, 4)).collect(), seq, |w| {
+        w.with_indexed_fields(vec!["k".into()])
+            .with_key_index_fields(vec![("k".into(), KeyType::Str)])
+            .with_sort_descriptor(sort, 3)
+            .with_bloom_scope(BloomScope::Text)
+    })
+}
+
+/// What compaction learns from its inputs is read from the served objects
+/// and every seeded input is written with it: POSTINGS field, KEY_IDX field,
+/// sort descriptor and generation, bloom scope, and the declared column on
+/// each input's commit record. Written with the default settings, the inputs
+/// would carry none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_seeded_inputs_carry_the_served_settings() {
+    let g = geometry("settings", STORED_TARGET, 160 << 20);
+    let declared = vec![("status".to_string(), DeclaredStatType::I64)];
+    let objects: Vec<(S1cSource, Bytes)> = [configured(0..2_000, 1, Some(clustered())), configured(2_000..4_000, 2, Some(clustered()))]
+        .into_iter()
+        .enumerate()
+        .map(|(n, b)| {
+            (
+                S1cSource {
+                    key: format!("configured-{n}"),
+                    declared: declared.clone(),
+                },
+                Bytes::from(b),
+            )
+        })
+        .collect();
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let seeded = seed_output(tenant(), key, &g, &objects)
+        .await
+        .expect("seed");
+    let s = &seeded.settings;
+    assert_eq!(s.sort_descriptor, Some(clustered()));
+    assert_eq!(s.clustering_generation, 3);
+    assert_eq!(s.indexed_fields, vec!["k".to_string()]);
+    assert_eq!(s.key_index_fields, vec![("k".to_string(), KeyType::Str)]);
+    assert_eq!(s.bloom_scope, BloomScope::Text);
+    assert_eq!(s.declared, declared);
+
+    let (mut inputs, mut records) = (0, 0);
+    for meta in list_all(&seeded.store, "").await.expect("list") {
+        let got = seeded
+            .store
+            .get(&meta.key, GetRange::Full)
+            .await
+            .expect("get");
+        if meta.key.ends_with(".rlog") {
+            inputs += 1;
+            let ftr = ravel_logseg::footer::open(&got.data).expect("footer");
+            assert_eq!(ftr.sort_descriptor, Some(clustered()), "{}", meta.key);
+            assert_eq!(ftr.clustering_generation, 3, "{}", meta.key);
+            let fields = ravel_logseg::key_index::key_index_fields(&ftr, |r| {
+                Ok::<_, ravel_logseg::LogSegError>(
+                    got.data[r.start as usize..r.end as usize].to_vec(),
+                )
+            })
+            .expect("key_idx");
+            assert_eq!(fields, vec![("k".to_string(), KeyType::Str)]);
+        } else if let Ok(rec) = ravel_commit::record::decode(&got.data) {
+            records += 1;
+            let covered = ravel_commit::declared_stats::read_commit_record(&rec);
+            let names: Vec<&str> = covered.covered().iter().map(|c| c.name()).collect();
+            assert_eq!(names, ["status"], "{}", meta.key);
+        }
+    }
+    assert_eq!((inputs, records), (seeded.inputs, seeded.inputs));
+
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    let line = out.settings_line();
+    for field in [
+        " indexed_fields=k ",
+        " key_index_fields=k:Str ",
+        " declared_columns=status:I64 ",
+        " sort_descriptor=OneHour/k:Str ",
+        " clustering_generation=3 ",
+        " bloom_scope=text",
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+}
+
+/// Served objects of one output that disagree on the sort descriptor cannot
+/// be reproduced by one set of inputs: the seed refuses with the setting
+/// named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_refuses_a_setting_it_cannot_reproduce() {
+    let g = geometry("refuse", STORED_TARGET, 160 << 20);
+    let objects = sources(
+        "mixed",
+        vec![
+            configured(0..2_000, 1, Some(clustered())),
+            configured(2_000..4_000, 2, None),
+        ],
+    );
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let err = seed_output(tenant(), key, &g, &objects)
+        .await
+        .err()
+        .expect("refused");
+    match &err {
+        S1cError::Setting {
+            setting, object, ..
+        } => {
+            assert_eq!(*setting, "sort_descriptor");
+            assert_eq!(object, "mixed-1");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(err.to_string().contains("sort_descriptor"), "{err}");
+}
+
+/// --cell presets the registered rows: on the fixture tenant `--cell A`
+/// gates `error` and `payment` against A's totals, so the cell cannot go,
+/// and the stamp names the cell. Giving --cell with an expectation of its
+/// own is refused before anything runs.
+#[test]
+fn s1c_cell_presets_the_rows_and_refuses_overrides() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_cell_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--cell", "A"])
+        .args(["--level2-workers", "2", "--expect-route", "any"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    for prefix in [
+        "figure s1c_expect_rows.error ",
+        "figure s1c_expect_rows.payment ",
+        "figure s1c_error_outputs_indexed ",
+        "ci_decide s1c.expect_rows.error STOP s1c_expect_rows.error=4 (GO = 93638388,",
+        "ci_decide s1c.expect_rows.payment STOP ",
+        "ci_decide s1c.outputs_indexed.error EXPERIMENTAL ",
+        "ci_decide s1c.cell GO cell=A ",
+        "s1c_decide STOP",
+    ] {
+        assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
+    }
+    assert_eq!(count("s1c_warning"), 0, "{stdout}");
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    assert!(stamp.contains(" geometry=cli_parts "), "{stamp}");
+    assert!(stamp.contains(" level2_workers=2 w2_source=flag "), "{stamp}");
+    assert!(stamp.ends_with(" cell=A"), "{stamp}");
+
+    for extra in [
+        &["--expect-rows", "error=4"][..],
+        &["--expect-indexed", "error=1"][..],
+        &["--server-parts"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c", "--cell", "A2"])
+            .args(extra)
+            .output()
+            .expect("run token_census");
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot be used with"), "{extra:?}: {stderr}");
+    }
 }

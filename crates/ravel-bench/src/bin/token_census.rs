@@ -126,6 +126,35 @@ struct Args {
     /// STOP. Without it, the CLI geometry, where any abandonment is between.
     #[arg(long, requires = "s1c")]
     server_parts: bool,
+    /// With --s1c, one of ADR-5255's six cells (A, A2, C1, C2, D1, D2): sets
+    /// that cell's registered --expect-rows and --expect-indexed (A and A2)
+    /// and its part geometry (--server-parts for A2, C2 and D2), which then
+    /// cannot be given. Without --cell no run decides GO.
+    #[arg(
+        long,
+        value_parser = s1c::parse_cell,
+        requires = "s1c",
+        conflicts_with_all = ["expect_rows", "expect_indexed", "server_parts"]
+    )]
+    cell: Option<s1c::S1cCellPreset>,
+    /// With --s1c, the level-2 worker count W2 every two-level output runs
+    /// with: the production value for the cell's geometry. Without it, W2 is
+    /// derived on the census host, and a warning line says so.
+    #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
+    level2_workers: Option<u64>,
+    /// With --s1c, the route every output should take: single, two-level or
+    /// any. An output on another route makes the cell between, never STOP,
+    /// and is listed.
+    #[arg(long, requires = "s1c", value_parser = s1c::parse_expect_route)]
+    expect_route: Option<s1c::ExpectRoute>,
+    /// With --s1c, the rows of ingest-time order each seeded L0 input holds.
+    #[arg(
+        long,
+        requires = "s1c",
+        default_value_t = s1c::SEED_INPUT_ROWS as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    input_rows: u64,
     /// With --s1c, the directory the two-level merge writes its level-1 runs
     /// under (a per-process subdirectory is made in it).
     #[arg(long, requires = "s1c")]
@@ -575,13 +604,35 @@ async fn run_s1c(
         .clone()
         .unwrap_or_else(std::env::temp_dir)
         .join(format!("ravel-s1c-{}", std::process::id()));
-    let geometry = s1c::S1cGeometry::production(
-        args.server_parts,
+    // --cell conflicts with the flags it sets, so a cell's expectations are
+    // its preset's or none.
+    let (expect_rows, expect_indexed, server_parts) = match &args.cell {
+        Some(p) => (
+            p.expect_rows.clone(),
+            p.expect_indexed.clone(),
+            p.server_parts,
+        ),
+        None => (
+            args.expect_rows.clone(),
+            args.expect_indexed.clone(),
+            args.server_parts,
+        ),
+    };
+    let level2_workers = args
+        .level2_workers
+        .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
+        .transpose()?;
+    let mut geometry = s1c::S1cGeometry::production(
+        server_parts,
         ravel_maintain::detect_host_memory_total_bytes(),
         root.clone(),
+        level2_workers,
     );
+    geometry.seed_input_rows =
+        usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
+    let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
     let mut seen = std::collections::BTreeSet::new();
-    for e in &args.expect_indexed {
+    for e in &expect_indexed {
         if !seen.insert(&e.token) {
             return Err(format!(
                 "--expect-indexed names the token {:?} twice; name each token once",
@@ -589,10 +640,24 @@ async fn run_s1c(
             ));
         }
     }
-    let tokens = s1c::s1c_tokens(&args.terms, &args.expect_rows, &args.expect_indexed);
-    let keyed: Vec<(OutputKey, Vec<String>)> = outputs
+    let tokens = s1c::s1c_tokens(&args.terms, &expect_rows, &expect_indexed);
+    let keyed: Vec<(OutputKey, Vec<s1c::S1cSource>)> = outputs
         .iter()
-        .map(|(k, segs)| (*k, segs.iter().map(|s| s.data_object_key.clone()).collect()))
+        .map(|(k, segs)| {
+            let sources = segs
+                .iter()
+                .map(|s| s1c::S1cSource {
+                    key: s.data_object_key.clone(),
+                    declared: s
+                        .declared_column_stats
+                        .as_slice()
+                        .iter()
+                        .map(|d| (d.name().to_string(), d.declared_type()))
+                        .collect(),
+                })
+                .collect();
+            (*k, sources)
+        })
         .collect();
     let cell = s1c::run_cell(
         tenant,
@@ -610,7 +675,7 @@ async fn run_s1c(
     {
         eprintln!("note: scratch {} not removed: {e}", root.display());
     }
-    let cell = cell?;
+    let cell = cell.map_err(|e| e.to_string())?;
 
     let (git, arch, nproc, mem_total_kib) = token_census::host();
     let stamp = format!(
@@ -636,36 +701,50 @@ async fn run_s1c(
         },
     );
     println!("{stamp}");
-    let s1c_stamp = cell.stamp_line(args.repeat);
+    if let Some(w) = geometry.w2_warning() {
+        println!("{w}");
+    }
+    let s1c_stamp = format!(
+        "{} cell={}",
+        cell.stamp_line(args.repeat, expect_route),
+        args.cell
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |p| format!("{:?}", p.cell))
+    );
     println!("{s1c_stamp}");
     for o in &cell.outputs {
         println!("{}", o.line());
+        println!("{}", o.settings_line());
     }
-    let figs = s1c::s1c_figures(&cell, &tokens, &args.expect_rows);
+    let figs = s1c::s1c_figures(&cell, &tokens, &expect_rows);
     for f in &figs {
         println!("{}", figure_line(f));
     }
     for line in s1c::s1c_band_lines(geometry.budget_bytes) {
         println!("{line}");
     }
-    let (decide_lines, decision) = s1c::s1c_decide(
-        &figs,
-        &args.expect_rows,
-        &args.expect_indexed,
-        geometry.budget_bytes,
-        geometry.server_parts,
-    );
+    let gates = s1c::S1cGates {
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        budget_bytes: geometry.budget_bytes,
+        server_parts: geometry.server_parts,
+        repeat: args.repeat,
+        cell: args.cell.as_ref().map(|p| p.cell),
+        expect_route,
+        route_mismatches: cell.route_mismatches(expect_route),
+    };
+    let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
     for line in &decide_lines {
         println!("{line}");
     }
-    let ok = s1c::s1c_complete(&figs, &tokens, &args.expect_rows);
+    let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows);
     let report = S1cReport {
         stamp: &stamp,
         s1c_stamp: &s1c_stamp,
         cell: &cell,
         tokens: &tokens,
-        expect_rows: &args.expect_rows,
-        expect_indexed: &args.expect_indexed,
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
         figures: &figs,
         complete: ok,
         decision,

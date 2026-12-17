@@ -2,17 +2,32 @@
 //! 11): the shipping count-index builder in the census. Report-only: nothing
 //! in production calls this module, and nothing it builds leaves memory.
 //!
-//! Per compaction output the census groups, [`S1cSeed`] decodes the rows of
-//! the output's served objects and writes them as L0 inputs of the same
-//! `(shard, ingest_hour_bucket)` into a [`MemoryStore`]: rows are dealt round
-//! robin to [`S1cGeometry::seed_writers`] writers, each input closing at
-//! [`S1cGeometry::seed_input_rows`] rows, so every input spans the output's
-//! streams as ingest flushes do. [`run_output`] then compacts that bucket with
+//! Per compaction output the census groups, [`S1cSeed`] re-creates the L0
+//! inputs that output was compacted from and writes them into a
+//! [`MemoryStore`] under the same `(shard, ingest_hour_bucket)`:
+//!
+//! - **Cut by time.** The output's rows are ordered by ingest time (the row's
+//!   observed timestamp, which ingest sets to the receive time when the
+//!   client sends none; the event timestamp where it is zero) and an input
+//!   closes every [`S1cGeometry::seed_input_rows`] rows of that order. Each
+//!   input then spans every stream that was active in its window, as an
+//!   ingest flush does, so the compactor's geometry check sees the decode
+//!   amplification a production bucket shows and picks its route the same way.
+//! - **Written as the served objects were.** What compaction learns from its
+//!   inputs ([`InputSettings`]: POSTINGS fields, KEY_IDX fields, declared
+//!   columns, sort descriptor and clustering generation, bloom scope) is read
+//!   from the output's served objects, and every seeded input is written with
+//!   it. A setting that cannot be read or reproduced refuses the cell
+//!   ([`S1cError::Setting`]).
+//!
+//! [`run_output`] then compacts that bucket with
 //! `ravel_maintain::compact_bucket`, the code a server compaction runs, at the
 //! cell's [`S1cGeometry`]: `count_index_build` on at the builder budget, the
 //! stored-target probe and its reuse at the geometry's stored target, and the
-//! level-2 worker count the compactor derives itself. The scatter route is
-//! off, because it builds no index.
+//! level-2 worker count pinned to the production value
+//! ([`S1cGeometry::level2_workers`]) or, when none is given, derived on the
+//! census host and stamped so. The scatter route is off, because it builds no
+//! index.
 //!
 //! The reference is the unbounded census ([`super::CensusBuilder`]) over the
 //! parts that compaction published, read back in part order, so the builder
@@ -21,9 +36,11 @@
 //! census's: an abandoned builder's `total_blocks` counts only the blocks it
 //! committed before it gave up.
 //!
-//! The build CPU is process CPU around each compaction, the index-on run
-//! minus the index-off run of the same seeded inputs, paired per repeat.
+//! The build CPU is process CPU around each compaction, plus, for the index-on
+//! run, around encoding its `.cidx` object, minus the index-off run of the
+//! same seeded inputs, paired per repeat.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,8 +50,14 @@ use ravel_codec::didx::{CountIndexBinding, CountIndexMeta, CoveredObject, encode
 use ravel_codec::tokenizer::{TOKENIZER_ID as CODEC_TOKENIZER_ID, for_each_token_bytes};
 use ravel_commit::keys;
 use ravel_commit::record::{self, NewCommitRecord};
+use ravel_logseg::field_dir::FieldDir;
+use ravel_logseg::footer::{self, SortDescriptor, kind};
+use ravel_logseg::key_index::{self, KeyType};
+use ravel_logseg::postings::PostingsSection;
+use ravel_logseg::rlog_bloom::RlogBloomSection;
 use ravel_logseg::{
-    ColumnSelection, LogRecord, ObjectIdentity, Predicate, RlogConfig, RlogReader, RlogWriter,
+    AttrValue, BloomScope, ColumnSelection, FieldType, LogRecord, LogSegError, ObjectIdentity,
+    Predicate, RlogConfig, RlogReader, RlogWriter, read_section, stream_attr_pairs,
 };
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, CountIndexReport, CountIndexResult,
@@ -45,6 +68,8 @@ use ravel_maintain::{
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::commit::v1::CompactionRecord;
+use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, DeclaredStatValue};
+use ravel_types::logstream::LogStreamId;
 use ravel_types::{Signal, TenantHash};
 use serde::Serialize;
 use uuid::Uuid;
@@ -55,17 +80,23 @@ use super::count_index::{
 use super::{CensusBuilder, CensusConfig, Decision, Figure, OutputKey};
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
+/// The FIELD_DIR entry cap compaction decodes an input's directory under.
+const MAX_FIELD_DIR_ENTRIES: u64 = 1 << 20;
 
 /// The stored-size cap of the server-parts geometry: `--max-l1-part-bytes
 /// 5500000`, the cap A2, C2 and D2 were compacted at (ADR-5255, "How A2 was
 /// compacted").
 pub const SERVER_PART_BYTES: u64 = 5_500_000;
-/// Writers the seeded rows are dealt to, round robin.
-pub const SEED_WRITERS: usize = 16;
-/// Rows at which a seeded L0 input closes.
+/// Rows at which a seeded L0 input closes, by default (`--input-rows`).
 pub const SEED_INPUT_ROWS: usize = 65_536;
+/// Decoded rows the seeder holds for its open inputs before it encodes the
+/// largest of them aside, to bound its memory.
+pub const SEED_SPILL_ROWS: usize = 1 << 21;
 /// META's builder id on the encoded index whose bytes `s1c_ci_share` counts.
 pub const BUILDER_ID: &str = "ravel-bench-s1c";
+/// The repeat count below which the CPU row reports but does not decide
+/// (ADR-5255 decision 11: "median of 5").
+pub const S1C_CPU_MIN_REPEAT: usize = 5;
 
 /// Count index share at or under which a cell may go, and above which it
 /// stops (ADR-5255 decision 11, `5165.md:364`).
@@ -74,6 +105,79 @@ pub const S1C_STOP_SHARE: f64 = 0.04;
 /// Build CPU over the same encode without the sink, µs per row.
 pub const S1C_GO_CPU_US_PER_ROW: f64 = 2.5;
 pub const S1C_STOP_CPU_US_PER_ROW: f64 = 4.0;
+
+/// Why S1c could not run a cell.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum S1cError {
+    /// The seeded inputs cannot carry what compaction would learn from the
+    /// served objects: `setting` names it.
+    #[error(
+        "S1c refused: the seeded inputs cannot reproduce the served objects' {setting} \
+         ({object}: {detail})"
+    )]
+    Setting {
+        setting: &'static str,
+        object: String,
+        detail: String,
+    },
+    #[error("{0}")]
+    Run(String),
+}
+
+impl From<String> for S1cError {
+    fn from(e: String) -> Self {
+        S1cError::Run(e)
+    }
+}
+
+impl From<&str> for S1cError {
+    fn from(e: &str) -> Self {
+        S1cError::Run(e.to_string())
+    }
+}
+
+fn refuse(setting: &'static str, object: &str, detail: impl std::fmt::Display) -> S1cError {
+    S1cError::Setting {
+        setting,
+        object: object.to_string(),
+        detail: detail.to_string(),
+    }
+}
+
+/// Compactor settings a test sets so a small fixture reaches a route a
+/// census-sized output reaches at the defaults. A census run sets none, and
+/// the cell stamp prints them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct S1cOverrides {
+    pub merge_resident_ceiling_bytes: Option<u64>,
+    pub geometry_floor_decoded_rows: Option<u64>,
+    pub rlog_range_records: Option<u64>,
+    pub level1_workers: Option<usize>,
+}
+
+impl S1cOverrides {
+    /// `none`, or `name=value` pairs joined by commas.
+    pub fn stamp(&self) -> String {
+        let mut v = Vec::new();
+        if let Some(x) = self.merge_resident_ceiling_bytes {
+            v.push(format!("merge_resident_ceiling_bytes={x}"));
+        }
+        if let Some(x) = self.geometry_floor_decoded_rows {
+            v.push(format!("geometry_floor_decoded_rows={x}"));
+        }
+        if let Some(x) = self.rlog_range_records {
+            v.push(format!("rlog_range_records={x}"));
+        }
+        if let Some(x) = self.level1_workers {
+            v.push(format!("level1_workers={x}"));
+        }
+        if v.is_empty() {
+            "none".to_string()
+        } else {
+            v.join(",")
+        }
+    }
+}
 
 /// The compaction settings one cell runs at.
 #[derive(Clone, Debug, Serialize)]
@@ -92,8 +196,15 @@ pub struct S1cGeometry {
     pub stored_target_bytes: u64,
     /// The two-level merge's scratch root.
     pub scratch_dir: PathBuf,
-    pub seed_writers: usize,
+    /// Rows of ingest-time order each seeded input holds (`--input-rows`).
     pub seed_input_rows: usize,
+    /// [`SEED_SPILL_ROWS`], or lower in a test.
+    pub seed_spill_rows: usize,
+    /// `CompactorConfig::level2_workers`: `Some` pins `W2` to the production
+    /// value (`--level2-workers`); `None` leaves the compactor's derivation,
+    /// which reads the census host's cores, not the production host's.
+    pub level2_workers: Option<usize>,
+    pub overrides: S1cOverrides,
 }
 
 impl S1cGeometry {
@@ -102,12 +213,13 @@ impl S1cGeometry {
     /// RLOG memory target from `host_memory_total_bytes` less the overhead
     /// reserve, the merge cursor budget and the builder budget, and the
     /// stored target following it, or [`SERVER_PART_BYTES`] with
-    /// `server_parts`. The level-2 worker count is left to the compactor's own
-    /// derivation.
+    /// `server_parts`. `level2_workers` pins `W2`; `None` leaves it to the
+    /// compactor's own derivation.
     pub fn production(
         server_parts: bool,
         host_memory_total_bytes: Option<u64>,
         scratch_dir: PathBuf,
+        level2_workers: Option<usize>,
     ) -> Self {
         let budget = DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES;
         let base = CompactorConfig::default();
@@ -142,8 +254,10 @@ impl S1cGeometry {
             memory_target_source: target.source_name(),
             stored_target_bytes,
             scratch_dir,
-            seed_writers: SEED_WRITERS,
             seed_input_rows: SEED_INPUT_ROWS,
+            seed_spill_rows: SEED_SPILL_ROWS,
+            level2_workers,
+            overrides: S1cOverrides::default(),
         }
     }
 
@@ -156,6 +270,7 @@ impl S1cGeometry {
         ledger: &RequestLedger,
     ) -> CompactorConfig {
         let base = CompactorConfig::default();
+        let o = &self.overrides;
         CompactorConfig {
             merge_memory_tracker: Some(tracker.clone()),
             request_ledger: Some(ledger.clone()),
@@ -174,6 +289,15 @@ impl S1cGeometry {
             count_index_build: build,
             count_index_builder_budget_bytes: self.budget_bytes,
             count_index_report: build.then(|| report.clone()),
+            level2_workers: self.level2_workers,
+            merge_resident_ceiling_bytes: o
+                .merge_resident_ceiling_bytes
+                .or(base.merge_resident_ceiling_bytes),
+            geometry_floor_decoded_rows: o
+                .geometry_floor_decoded_rows
+                .unwrap_or(base.geometry_floor_decoded_rows),
+            rlog_range_records: o.rlog_range_records.unwrap_or(base.rlog_range_records),
+            level1_workers: o.level1_workers.or(base.level1_workers),
             ..base
         }
     }
@@ -184,6 +308,82 @@ impl S1cGeometry {
         } else {
             "cli_parts"
         }
+    }
+
+    /// `flag` when `W2` is pinned, `derived_on_census_host` otherwise.
+    pub fn w2_source(&self) -> &'static str {
+        if self.level2_workers.is_some() {
+            "flag"
+        } else {
+            "derived_on_census_host"
+        }
+    }
+
+    /// The warning a run without a pinned `W2` prints, once; `None` when
+    /// `W2` is pinned.
+    pub fn w2_warning(&self) -> Option<String> {
+        self.level2_workers.is_none().then(|| {
+            "s1c_warning --level2-workers not given: each two-level output's W2 is the \
+             compactor's derivation on this census host, not the production value \
+             (w2_source=derived_on_census_host)"
+                .to_string()
+        })
+    }
+}
+
+/// The route the compactor took for an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum S1cRoute {
+    Single,
+    TwoLevel,
+}
+
+impl S1cRoute {
+    pub fn name(self) -> &'static str {
+        match self {
+            S1cRoute::Single => "single",
+            S1cRoute::TwoLevel => "two-level",
+        }
+    }
+}
+
+/// `--expect-route`: the route every output of the cell should take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpectRoute {
+    Single,
+    TwoLevel,
+    Any,
+}
+
+impl ExpectRoute {
+    pub fn name(self) -> &'static str {
+        match self {
+            ExpectRoute::Single => "single",
+            ExpectRoute::TwoLevel => "two-level",
+            ExpectRoute::Any => "any",
+        }
+    }
+
+    pub fn admits(self, route: S1cRoute) -> bool {
+        match self {
+            ExpectRoute::Any => true,
+            ExpectRoute::Single => route == S1cRoute::Single,
+            ExpectRoute::TwoLevel => route == S1cRoute::TwoLevel,
+        }
+    }
+}
+
+/// Parses `single`, `two-level` or `any`.
+pub fn parse_expect_route(s: &str) -> Result<ExpectRoute, String> {
+    match s {
+        "single" => Ok(ExpectRoute::Single),
+        "two-level" => Ok(ExpectRoute::TwoLevel),
+        "any" => Ok(ExpectRoute::Any),
+        _ => Err(format!(
+            "--expect-route {s:?}: expected single, two-level or any"
+        )),
     }
 }
 
@@ -202,6 +402,82 @@ pub fn parse_expect_indexed(s: &str) -> Result<ExpectIndexed, String> {
         token: e.token,
         outputs: e.rows,
     })
+}
+
+/// One of the six S1b cells (ADR-5255, "What S1b measured").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum S1cCellName {
+    A,
+    A2,
+    C1,
+    C2,
+    D1,
+    D2,
+}
+
+/// What `--cell` sets: the ADR's registered totals and indexed-output counts
+/// for the cell, and its part geometry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct S1cCellPreset {
+    pub cell: S1cCellName,
+    pub expect_rows: Vec<ExpectRows>,
+    pub expect_indexed: Vec<ExpectIndexed>,
+    pub server_parts: bool,
+}
+
+/// `error`'s registered total on A and A2 (comment 7748510702).
+pub const CELL_A_ERROR_ROWS: u64 = 93_638_388;
+/// `payment`'s registered total on A and A2 (comment 7753702930).
+pub const CELL_A_PAYMENT_ROWS: u64 = 2_066_686;
+
+/// Parses a cell name, case-insensitively, into its preset. The ADR registers
+/// token totals and indexed-output counts for A and A2 only; C1, C2, D1 and
+/// D2 register exactness, which every cell gates, and their part geometry.
+pub fn parse_cell(s: &str) -> Result<S1cCellPreset, String> {
+    let cell = match s.to_ascii_uppercase().as_str() {
+        "A" => S1cCellName::A,
+        "A2" => S1cCellName::A2,
+        "C1" => S1cCellName::C1,
+        "C2" => S1cCellName::C2,
+        "D1" => S1cCellName::D1,
+        "D2" => S1cCellName::D2,
+        _ => return Err(format!("--cell {s:?}: expected A, A2, C1, C2, D1 or D2")),
+    };
+    Ok(cell_preset(cell))
+}
+
+/// The preset of `cell` (ADR-5255 decision 11 and the S1b table).
+pub fn cell_preset(cell: S1cCellName) -> S1cCellPreset {
+    let a_rows = || {
+        vec![
+            ExpectRows {
+                token: "error".into(),
+                rows: CELL_A_ERROR_ROWS,
+            },
+            ExpectRows {
+                token: "payment".into(),
+                rows: CELL_A_PAYMENT_ROWS,
+            },
+        ]
+    };
+    let error_in = |outputs| {
+        vec![ExpectIndexed {
+            token: "error".into(),
+            outputs,
+        }]
+    };
+    let (expect_rows, expect_indexed, server_parts) = match cell {
+        S1cCellName::A => (a_rows(), error_in(5), false),
+        S1cCellName::A2 => (a_rows(), error_in(8), true),
+        S1cCellName::C1 | S1cCellName::D1 => (Vec::new(), Vec::new(), false),
+        S1cCellName::C2 | S1cCellName::D2 => (Vec::new(), Vec::new(), true),
+    };
+    S1cCellPreset {
+        cell,
+        expect_rows,
+        expect_indexed,
+        server_parts,
+    }
 }
 
 /// The tokens S1c reports coverage for, in order and each once: the single
@@ -227,19 +503,387 @@ pub fn s1c_tokens(
     out
 }
 
-/// One output's rows written as L0 inputs into a fresh store.
+/// What compaction learns from its inputs, as one output's served objects
+/// carry it (`ravel_maintain::rlog`: `merged_indexed_fields`,
+/// `merged_key_index_fields`, `declared_columns_from_inputs`,
+/// `OutputClustering::from_inputs` and `read_bloom_scope`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputSettings {
+    /// POSTINGS field names, the union over the objects, sorted.
+    pub indexed_fields: Vec<String>,
+    /// KEY_IDX fields, the union over the objects, sorted by name.
+    pub key_index_fields: Vec<(String, KeyType)>,
+    /// Declared stamp-eligible columns, the union over the objects' records,
+    /// sorted by name.
+    pub declared: Vec<(String, DeclaredStatType)>,
+    pub sort_descriptor: Option<SortDescriptor>,
+    pub clustering_generation: u64,
+    pub bloom_scope: BloomScope,
+}
+
+fn list_or_none(v: &[String]) -> String {
+    if v.is_empty() {
+        "none".to_string()
+    } else {
+        v.join(",")
+    }
+}
+
+impl InputSettings {
+    /// `s1c_input_settings ...` fields, space-separated.
+    pub fn stamp(&self) -> String {
+        let key_idx: Vec<String> = self
+            .key_index_fields
+            .iter()
+            .map(|(n, t)| format!("{n}:{t:?}"))
+            .collect();
+        let declared: Vec<String> = self
+            .declared
+            .iter()
+            .map(|(n, t)| format!("{n}:{t:?}"))
+            .collect();
+        let sort = match &self.sort_descriptor {
+            None => "none".to_string(),
+            Some(d) => {
+                let cols: Vec<String> = d
+                    .key_columns
+                    .iter()
+                    .map(|c| format!("{}:{:?}", c.name, c.ty))
+                    .collect();
+                format!("{:?}/{}", d.bucket_width, cols.join(","))
+            }
+        };
+        let bloom = match &self.bloom_scope {
+            BloomScope::All => "all".to_string(),
+            BloomScope::Text => "text".to_string(),
+            BloomScope::Undeclared { declared } => format!("undeclared({})", declared.join(",")),
+        };
+        format!(
+            "indexed_fields={} key_index_fields={} declared_columns={} sort_descriptor={sort} \
+             clustering_generation={} bloom_scope={bloom}",
+            list_or_none(&self.indexed_fields),
+            list_or_none(&key_idx),
+            list_or_none(&declared),
+            self.clustering_generation,
+        )
+    }
+}
+
+/// [`InputSettings`] gathered object by object.
+#[derive(Default)]
+struct SettingsReader {
+    indexed: BTreeSet<String>,
+    key_index: BTreeMap<String, (KeyType, String)>,
+    declared: BTreeMap<String, (DeclaredStatType, String)>,
+    clustering: Option<(Option<SortDescriptor>, u64, String)>,
+    /// Per object with string columns: its string column names and those its
+    /// BLOOM leaves uncovered.
+    bloom: Vec<(Vec<String>, Vec<String>)>,
+}
+
+impl SettingsReader {
+    fn add(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        declared: &[(String, DeclaredStatType)],
+    ) -> Result<(), S1cError> {
+        let cfg = RlogConfig::default();
+        let ftr = footer::open(bytes).map_err(|e| refuse("footer", key, e))?;
+        let field_dir = match ftr.section(kind::FIELD_DIR) {
+            Some(desc) => {
+                let raw =
+                    read_section(bytes, desc, &cfg).map_err(|e| refuse("field_dir", key, e))?;
+                FieldDir::decode(&raw, MAX_FIELD_DIR_ENTRIES)
+                    .map_err(|e| refuse("field_dir", key, e))?
+            }
+            None => FieldDir::new(Vec::new()),
+        };
+        let field_dir = &field_dir;
+
+        match &self.clustering {
+            None => {
+                self.clustering = Some((
+                    ftr.sort_descriptor.clone(),
+                    ftr.clustering_generation,
+                    key.to_string(),
+                ));
+            }
+            Some((sort, generation, first)) => {
+                if *sort != ftr.sort_descriptor {
+                    return Err(refuse(
+                        "sort_descriptor",
+                        key,
+                        format!(
+                            "{:?} differs from {first}'s {sort:?}",
+                            ftr.sort_descriptor
+                        ),
+                    ));
+                }
+                if *generation != ftr.clustering_generation {
+                    return Err(refuse(
+                        "clustering_generation",
+                        key,
+                        format!(
+                            "{} differs from {first}'s {generation}",
+                            ftr.clustering_generation
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // POSTINGS: a field with an entry for the empty probe term is indexed
+        // (`input_indexed_fields`).
+        if let Some(desc) = ftr.section(kind::POSTINGS) {
+            let raw = read_section(bytes, desc, &cfg).map_err(|e| refuse("indexed_fields", key, e))?;
+            let section =
+                PostingsSection::parse(&raw).map_err(|e| refuse("indexed_fields", key, e))?;
+            for entry in field_dir.entries() {
+                if section
+                    .probe(entry.column_id, &[])
+                    .map_err(|e| refuse("indexed_fields", key, e))?
+                    .is_some()
+                {
+                    self.indexed.insert(entry.name.clone());
+                }
+            }
+        }
+
+        let fields = key_index::key_index_fields(&ftr, |r: std::ops::Range<u64>| {
+            let (s, e) = (usize::try_from(r.start), usize::try_from(r.end));
+            match (s, e) {
+                (Ok(s), Ok(e)) => bytes
+                    .get(s..e)
+                    .ok_or_else(|| LogSegError::Corrupted(format!("KEY_IDX range {r:?}"))),
+                _ => Err(LogSegError::Corrupted(format!("KEY_IDX range {r:?}"))),
+            }
+        })
+        .map_err(|e| refuse("key_index_fields", key, e))?;
+        for (name, ty) in fields {
+            match self.key_index.get(&name) {
+                Some((first, at)) if *first != ty => {
+                    return Err(refuse(
+                        "key_index_fields",
+                        key,
+                        format!("{name} is {ty:?} here and {first:?} in {at}"),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.key_index.insert(name, (ty, key.to_string()));
+                }
+            }
+        }
+
+        for (name, ty) in declared {
+            match self.declared.get(name) {
+                Some((first, at)) if first != ty => {
+                    return Err(refuse(
+                        "declared_columns",
+                        key,
+                        format!("{name} is {ty:?} here and {first:?} in {at}"),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.declared
+                        .insert(name.clone(), (*ty, key.to_string()));
+                }
+            }
+        }
+
+        // BLOOM's covered list, mapped to string column names
+        // (`read_bloom_scope`). An object with no string column cannot tell
+        // the scopes apart and adds nothing.
+        let strings: Vec<&ravel_logseg::field_dir::FieldEntry> = field_dir
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.ty, FieldType::Str))
+            .collect();
+        if !strings.is_empty() {
+            let desc = ftr
+                .section(kind::BLOOM)
+                .ok_or_else(|| refuse("bloom_scope", key, "no BLOOM section"))?;
+            let raw = read_section(bytes, desc, &cfg).map_err(|e| refuse("bloom_scope", key, e))?;
+            let parsed =
+                RlogBloomSection::parse(&raw, field_dir).map_err(|e| refuse("bloom_scope", key, e))?;
+            let names: Vec<String> = strings.iter().map(|e| e.name.clone()).collect();
+            let uncovered: Vec<String> = strings
+                .iter()
+                .filter(|e| !parsed.covers(e.column_id))
+                .map(|e| e.name.clone())
+                .collect();
+            self.bloom.push((names, uncovered));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> InputSettings {
+        let (sort_descriptor, clustering_generation) = self
+            .clustering
+            .map_or((None, 0), |(sort, generation, _)| (sort, generation));
+        let bloom_scope = if self.bloom.iter().all(|(_, u)| u.is_empty()) {
+            BloomScope::All
+        } else if self.bloom.iter().all(|(names, u)| names == u) {
+            BloomScope::Text
+        } else {
+            let declared: BTreeSet<String> = self
+                .bloom
+                .into_iter()
+                .flat_map(|(_, u)| u.into_iter())
+                .collect();
+            BloomScope::Undeclared {
+                declared: declared.into_iter().collect(),
+            }
+        };
+        InputSettings {
+            indexed_fields: self.indexed.into_iter().collect(),
+            key_index_fields: self
+                .key_index
+                .into_iter()
+                .map(|(n, (t, _))| (n, t))
+                .collect(),
+            declared: self
+                .declared
+                .into_iter()
+                .map(|(n, (t, _))| (n, t))
+                .collect(),
+            sort_descriptor,
+            clustering_generation,
+            bloom_scope,
+        }
+    }
+}
+
+/// The order seeded inputs are cut in: the row's observed timestamp, which
+/// ingest sets to the receive time when the client sends none, or the event
+/// timestamp where the observed one is zero.
+pub fn ingest_order_ts(r: &LogRecord) -> i64 {
+    if r.observed_ts_ns != 0 {
+        r.observed_ts_ns
+    } else {
+        r.ts_ns
+    }
+}
+
+/// Each declared column's statistics over `records`, as a commit record
+/// carries them: the record's own attribute of the declared type, else the
+/// stream's, else null. Compaction reads only the names and types from an
+/// input's record (`declared_columns_from_inputs`) and recomputes the values
+/// over its output rows.
+fn declared_stats(
+    records: &[LogRecord],
+    declared: &[(String, DeclaredStatType)],
+) -> Result<Vec<DeclaredColumnStat>, String> {
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut streams: BTreeMap<LogStreamId, Vec<(String, AttrValue)>> = BTreeMap::new();
+    for r in records {
+        if !streams.contains_key(&r.stream_id) {
+            let pairs = stream_attr_pairs(&r.stream_attrs).unwrap_or_default();
+            streams.insert(r.stream_id, pairs);
+        }
+    }
+    // Booleans order false before true, as i64 0 before 1.
+    let typed = |v: &AttrValue, ty: DeclaredStatType| match (v, ty) {
+        (AttrValue::I64(x), DeclaredStatType::I64) => Some(*x),
+        (AttrValue::Bool(b), DeclaredStatType::Bool) => Some(i64::from(*b)),
+        _ => None,
+    };
+    let value = |x: i64, ty: DeclaredStatType| match ty {
+        DeclaredStatType::I64 => DeclaredStatValue::I64(x),
+        DeclaredStatType::Bool => DeclaredStatValue::Bool(x != 0),
+    };
+    let mut out = Vec::with_capacity(declared.len());
+    for (name, ty) in declared {
+        let (mut min, mut max, mut nulls) = (None::<i64>, None::<i64>, 0u64);
+        for r in records {
+            let own = r
+                .attrs
+                .iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| typed(v, *ty));
+            let v = own.or_else(|| {
+                streams.get(&r.stream_id).and_then(|pairs| {
+                    pairs
+                        .iter()
+                        .find(|(k, v)| {
+                            k == name && !matches!(v, AttrValue::List(_) | AttrValue::Map(_))
+                        })
+                        .and_then(|(_, v)| typed(v, *ty))
+                })
+            });
+            match v {
+                Some(v) => {
+                    min = Some(min.map_or(v, |m| m.min(v)));
+                    max = Some(max.map_or(v, |m| m.max(v)));
+                }
+                None => nulls += 1,
+            }
+        }
+        let (min, max) = (min.map(|x| value(x, *ty)), max.map(|x| value(x, *ty)));
+        out.push(
+            DeclaredColumnStat::new(name.clone(), *ty, min, max, nulls)
+                .map_err(|e| format!("declared column {name}: {e}"))?,
+        );
+    }
+    Ok(out)
+}
+
+fn decode_rows(key: &str, bytes: &[u8], selection: &ColumnSelection) -> Result<Vec<LogRecord>, String> {
+    let cfg = RlogConfig::default();
+    let reader = RlogReader::new(bytes, &cfg).map_err(|e| format!("{key}: open: {e}"))?;
+    let mut scan = reader
+        .scan_blocks(&Predicate::And(Vec::new()), &[], selection)
+        .map_err(|e| format!("{key}: scan: {e}"))?;
+    let mut out = Vec::new();
+    while let Some(rows) = scan
+        .next_block(bytes)
+        .map_err(|e| format!("{key}: decode: {e}"))?
+    {
+        out.extend(rows);
+    }
+    Ok(out)
+}
+
+/// One output's rows written as L0 inputs into a fresh store, in two passes
+/// over the output's served objects: [`Self::scan_object`] reads each
+/// object's settings and its rows' ingest-time keys, [`Self::plan`] cuts that
+/// order into inputs of [`S1cGeometry::seed_input_rows`] rows, and
+/// [`Self::add_object`] routes each row, the objects in the same order, to
+/// its input. [`Self::finish`] writes the inputs.
 pub struct S1cSeed {
     tenant: TenantHash,
     output: OutputKey,
-    writers: usize,
     input_rows: usize,
+    spill_rows: usize,
     store: MemoryStore,
+    settings_reader: SettingsReader,
+    /// `(ingest_order_ts, ordinal)` of every row, in scan order; the ordinal
+    /// breaks ties so the cut is exact.
+    keys: Vec<(i64, u64)>,
+    scanned: Vec<String>,
+    ts_fallback_rows: u64,
+    plan: Option<SeedPlan>,
+    routed: usize,
+    ordinal: u64,
     pending: Vec<Vec<LogRecord>>,
-    deal: usize,
-    next_seq: u64,
+    pending_rows: usize,
+    spilled: Vec<Vec<Bytes>>,
+    spills: u64,
     rows: u64,
     source_objects: u64,
     source_bytes: u64,
+    next_seq: u64,
+}
+
+struct SeedPlan {
+    /// The first key of every input after the first.
+    cuts: Vec<(i64, u64)>,
+    rows: u64,
+    settings: InputSettings,
 }
 
 /// What [`S1cSeed::finish`] seeded.
@@ -249,63 +893,195 @@ pub struct SeededOutput {
     pub store: MemoryStore,
     pub rows: u64,
     pub inputs: u64,
+    /// The most rows any input holds.
+    pub input_rows_max: u64,
+    /// Rows ordered by their event timestamp, their observed one being zero.
+    pub ts_fallback_rows: u64,
+    /// Times the seeder encoded open inputs aside to bound its memory.
+    pub spills: u64,
+    pub settings: InputSettings,
     pub source_objects: u64,
     pub source_bytes: u64,
 }
 
 impl S1cSeed {
     pub fn new(tenant: TenantHash, output: OutputKey, geometry: &S1cGeometry) -> Self {
-        let writers = geometry.seed_writers.max(1);
         S1cSeed {
             tenant,
             output,
-            writers,
             input_rows: geometry.seed_input_rows.max(1),
+            spill_rows: geometry.seed_spill_rows.max(1),
             store: MemoryStore::new(),
-            pending: vec![Vec::new(); writers],
-            deal: 0,
-            next_seq: 1,
+            settings_reader: SettingsReader::default(),
+            keys: Vec::new(),
+            scanned: Vec::new(),
+            ts_fallback_rows: 0,
+            plan: None,
+            routed: 0,
+            ordinal: 0,
+            pending: Vec::new(),
+            pending_rows: 0,
+            spilled: Vec::new(),
+            spills: 0,
             rows: 0,
             source_objects: 0,
             source_bytes: 0,
+            next_seq: 1,
         }
     }
 
-    /// Decodes every row of one served object of the output and deals it to
-    /// the writers, writing each input that fills.
-    pub async fn add_object(&mut self, key: &str, bytes: &[u8]) -> Result<(), String> {
-        let cfg = RlogConfig::default();
-        let reader = RlogReader::new(bytes, &cfg).map_err(|e| format!("{key}: open: {e}"))?;
-        let mut scan = reader
-            .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
-            .map_err(|e| format!("{key}: scan: {e}"))?;
-        while let Some(rows) = scan
-            .next_block(bytes)
-            .map_err(|e| format!("{key}: decode: {e}"))?
-        {
-            for row in rows {
-                let w = self.deal % self.writers;
-                self.deal += 1;
-                self.rows += 1;
-                self.pending[w].push(row);
-                if self.pending[w].len() >= self.input_rows {
-                    let records = std::mem::take(&mut self.pending[w]);
-                    self.write_input(records).await?;
-                }
-            }
+    /// Pass 1 over one served object: what compaction would learn from it,
+    /// with `declared` the declared columns its record carries, and the
+    /// ingest-time key of each of its rows.
+    pub fn scan_object(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        declared: &[(String, DeclaredStatType)],
+    ) -> Result<(), S1cError> {
+        if self.plan.is_some() {
+            return Err("scan_object after plan".into());
         }
-        self.source_objects += 1;
-        self.source_bytes += bytes.len() as u64;
+        self.settings_reader.add(key, bytes, declared)?;
+        let selection = ColumnSelection::fixed_only().with_observed_ts();
+        for r in decode_rows(key, bytes, &selection)? {
+            if r.observed_ts_ns == 0 {
+                self.ts_fallback_rows += 1;
+            }
+            let ordinal = self.keys.len() as u64;
+            self.keys.push((ingest_order_ts(&r), ordinal));
+        }
+        self.scanned.push(key.to_string());
         Ok(())
     }
 
-    /// Writes every partly filled input.
-    pub async fn finish(mut self) -> Result<SeededOutput, String> {
-        for w in 0..self.writers {
-            let records = std::mem::take(&mut self.pending[w]);
-            if !records.is_empty() {
-                self.write_input(records).await?;
+    /// Cuts the scanned rows' ingest-time order into inputs and settles the
+    /// input settings.
+    pub fn plan(&mut self) -> Result<(), S1cError> {
+        if self.plan.is_some() {
+            return Err("plan twice".into());
+        }
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.sort_unstable();
+        let n = keys.len();
+        let inputs = n.div_ceil(self.input_rows);
+        let cuts: Vec<(i64, u64)> = (1..inputs)
+            .filter_map(|j| keys.get(j * self.input_rows).copied())
+            .collect();
+        drop(keys);
+        self.pending = vec![Vec::new(); inputs];
+        self.spilled = vec![Vec::new(); inputs];
+        let settings = std::mem::take(&mut self.settings_reader).finish();
+        self.plan = Some(SeedPlan {
+            cuts,
+            rows: n as u64,
+            settings,
+        });
+        Ok(())
+    }
+
+    /// Pass 2 over one served object, in [`Self::scan_object`]'s order: each
+    /// row goes to the input its ingest-time key falls in.
+    pub async fn add_object(&mut self, key: &str, bytes: &[u8]) -> Result<(), S1cError> {
+        let Some(plan) = self.plan.as_ref() else {
+            return Err("add_object before plan".into());
+        };
+        if self.scanned.get(self.routed).map(String::as_str) != Some(key) {
+            return Err(format!(
+                "add_object {key}: objects must be added in the order they were scanned"
+            )
+            .into());
+        }
+        for r in decode_rows(key, bytes, &ColumnSelection::all())? {
+            let k = (ingest_order_ts(&r), self.ordinal);
+            self.ordinal += 1;
+            let input = plan.cuts.partition_point(|c| *c <= k);
+            let slot = self
+                .pending
+                .get_mut(input)
+                .ok_or_else(|| format!("{key}: row past the planned inputs"))?;
+            slot.push(r);
+            self.pending_rows += 1;
+            self.rows += 1;
+        }
+        self.routed += 1;
+        self.source_objects += 1;
+        self.source_bytes += bytes.len() as u64;
+        if self.pending_rows > self.spill_rows {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    /// Encodes the largest open inputs aside until at most half the spill
+    /// threshold of rows is held decoded.
+    fn spill(&mut self) -> Result<(), String> {
+        let mut order: Vec<usize> = (0..self.pending.len()).collect();
+        order.sort_by_key(|i| std::cmp::Reverse(self.pending[*i].len()));
+        for i in order {
+            if self.pending_rows <= self.spill_rows / 2 {
+                break;
             }
+            let records = std::mem::take(&mut self.pending[i]);
+            if records.is_empty() {
+                continue;
+            }
+            self.pending_rows -= records.len();
+            let mut w = RlogWriter::new(
+                RlogConfig::default(),
+                ObjectIdentity {
+                    tenant_hash: self.tenant.0,
+                    shard: self.output.shard,
+                    writer_id: [0x5c; 16],
+                    writer_epoch: 1,
+                    writer_seq: self.spills + 1,
+                },
+            );
+            for r in records {
+                w.push(r).map_err(|e| format!("spill: push: {e}"))?;
+            }
+            let bytes = w.finish().map_err(|e| format!("spill: finish: {e}"))?;
+            self.spilled[i].push(Bytes::from(bytes));
+            self.spills += 1;
+        }
+        Ok(())
+    }
+
+    /// Writes every input, in ingest-time order.
+    pub async fn finish(mut self) -> Result<SeededOutput, S1cError> {
+        let Some(plan) = self.plan.take() else {
+            return Err("finish before plan".into());
+        };
+        if self.routed != self.scanned.len() || self.ordinal != plan.rows {
+            return Err(format!(
+                "seed of shard {} hour {}: {} objects and {} rows scanned, {} and {} routed",
+                self.output.shard,
+                self.output.ingest_hour_bucket,
+                self.scanned.len(),
+                plan.rows,
+                self.routed,
+                self.ordinal
+            )
+            .into());
+        }
+        let mut input_rows_max = 0u64;
+        let pending = std::mem::take(&mut self.pending);
+        let spilled = std::mem::take(&mut self.spilled);
+        for (i, (rows, chunks)) in pending.into_iter().zip(spilled).enumerate() {
+            let mut records = Vec::new();
+            for (n, chunk) in chunks.iter().enumerate() {
+                records.extend(decode_rows(
+                    &format!("spill {i}.{n}"),
+                    chunk,
+                    &ColumnSelection::all(),
+                )?);
+            }
+            records.extend(rows);
+            if records.is_empty() {
+                continue;
+            }
+            input_rows_max = input_rows_max.max(records.len() as u64);
+            self.write_input(records, &plan.settings).await?;
         }
         Ok(SeededOutput {
             tenant: self.tenant,
@@ -313,12 +1089,20 @@ impl S1cSeed {
             store: self.store,
             rows: self.rows,
             inputs: self.next_seq - 1,
+            input_rows_max,
+            ts_fallback_rows: self.ts_fallback_rows,
+            spills: self.spills,
+            settings: plan.settings,
             source_objects: self.source_objects,
             source_bytes: self.source_bytes,
         })
     }
 
-    async fn write_input(&mut self, records: Vec<LogRecord>) -> Result<(), String> {
+    async fn write_input(
+        &mut self,
+        records: Vec<LogRecord>,
+        settings: &InputSettings,
+    ) -> Result<(), S1cError> {
         let seq = self.next_seq;
         self.next_seq += 1;
         let writer_id =
@@ -343,21 +1127,30 @@ impl S1cSeed {
             streams.insert(r.stream_id);
         }
         let rows = records.len() as u64;
-        let mut w = RlogWriter::new(RlogConfig::default(), identity);
+        let stats = declared_stats(&records, &settings.declared)
+            .map_err(|e| refuse("declared_columns", &format!("seed input {seq}"), e))?;
+        let mut w = RlogWriter::new(RlogConfig::default(), identity)
+            .with_indexed_fields(settings.indexed_fields.clone())
+            .with_key_index_fields(settings.key_index_fields.clone())
+            .with_sort_descriptor(
+                settings.sort_descriptor.clone(),
+                settings.clustering_generation,
+            )
+            .with_bloom_scope(settings.bloom_scope.clone());
         for r in records {
             w.push(r)
-                .map_err(|e| format!("seed input {seq}: push: {e}"))?;
+                .map_err(|e| refuse("input_writer", &format!("seed input {seq}"), e))?;
         }
         let bytes = w
             .finish()
-            .map_err(|e| format!("seed input {seq}: finish: {e}"))?;
+            .map_err(|e| refuse("input_writer", &format!("seed input {seq}"), e))?;
         let version = u32::from(
             ravel_logseg::footer::trailer_version(&bytes)
                 .map_err(|e| format!("seed input {seq}: trailer: {e}"))?,
         );
         let content_hash = *blake3::hash(&bytes).as_bytes();
         let ingest_ns = i64::from(hour) * NS_PER_HOUR + i64::try_from(seq).unwrap_or(0) * 1_000;
-        let rec = record::build(NewCommitRecord {
+        let mut rec = record::build(NewCommitRecord {
             tenant_hash: self.tenant,
             signal: Signal::Logs,
             shard,
@@ -377,6 +1170,7 @@ impl S1cSeed {
             ingest_hour_bucket: hour,
         })
         .map_err(|e| format!("seed input {seq}: commit record: {e}"))?;
+        ravel_commit::declared_stats::stamp_commit_record(&mut rec, &stats);
         let data_key = keys::data_key(
             &self.tenant,
             Signal::Logs,
@@ -407,6 +1201,32 @@ impl S1cSeed {
             .map_err(|e| format!("put {commit_key}: {e}"))?;
         Ok(())
     }
+}
+
+/// One served object of an output: its key and the declared columns its
+/// record carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct S1cSource {
+    pub key: String,
+    pub declared: Vec<(String, DeclaredStatType)>,
+}
+
+/// Seeds one output from `objects` already in memory, both passes.
+pub async fn seed_output(
+    tenant: TenantHash,
+    output: OutputKey,
+    geometry: &S1cGeometry,
+    objects: &[(S1cSource, Bytes)],
+) -> Result<SeededOutput, S1cError> {
+    let mut seed = S1cSeed::new(tenant, output, geometry);
+    for (src, bytes) in objects {
+        seed.scan_object(&src.key, bytes, &src.declared)?;
+    }
+    seed.plan()?;
+    for (src, bytes) in objects {
+        seed.add_object(&src.key, bytes).await?;
+    }
+    seed.finish().await
 }
 
 /// What the builder came to for one output, from its [`CountIndexResult`].
@@ -451,6 +1271,10 @@ pub struct S1cOutput {
     pub output: OutputKey,
     pub source_objects: u64,
     pub inputs: u64,
+    pub input_rows_max: u64,
+    pub ts_fallback_rows: u64,
+    /// The seeded inputs' settings ([`InputSettings::stamp`]).
+    pub input_settings: String,
     /// Rows and blocks of the published parts, from the census.
     pub rows: u64,
     pub blocks: u64,
@@ -462,6 +1286,10 @@ pub struct S1cOutput {
     pub probe_closed_parts: u64,
     pub memory_closed_parts: u64,
     pub probes_run: u64,
+    /// The ranges the output's parts were cut into: the two-level merge's
+    /// count, or, when larger, the runs of consecutive part indexes.
+    pub ranges: u64,
+    pub route: S1cRoute,
     /// Zero for a single-level merge.
     pub level1_groups: u64,
     /// The level-2 workers the compactor ran, each with its own builder; 1
@@ -488,9 +1316,13 @@ pub struct S1cOutput {
     /// Parts whose restaging the share refused; their peak is a lower bound.
     pub staged_capped_parts: u64,
     pub terms: Vec<S1cTerm>,
-    /// Process CPU of each repeat's index-on and index-off compaction.
+    /// Process CPU of each repeat's index-on run (its compaction and its
+    /// index encode) and index-off compaction.
     pub cpu_on_s: Vec<f64>,
     pub cpu_off_s: Vec<f64>,
+    /// The index encode's part of each `cpu_on_s`; 0 for a repeat whose
+    /// index was abandoned or not built.
+    pub encode_cpu_s: Vec<f64>,
     #[serde(skip)]
     pub index: Option<CountIndexOutput>,
     #[serde(skip)]
@@ -515,8 +1347,9 @@ impl S1cOutput {
     /// `s1c_output ...`: the per-output table row.
     pub fn line(&self) -> String {
         format!(
-            "s1c_output shard={} hour={} source_objects={} inputs={} rows={} blocks={} parts={} \
-             probe_closed_parts={} memory_closed_parts={} probes_run={} level1_groups={} \
+            "s1c_output shard={} hour={} source_objects={} inputs={} input_rows_max={} \
+             ts_fallback_rows={} rows={} blocks={} parts={} probe_closed_parts={} \
+             memory_closed_parts={} probes_run={} ranges={} route={} level1_groups={} \
              builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
              merge_peak_bytes={} mismatches={} index_bytes={} peak_staged_bytes={} \
@@ -525,12 +1358,16 @@ impl S1cOutput {
             self.output.ingest_hour_bucket,
             self.source_objects,
             self.inputs,
+            self.input_rows_max,
+            self.ts_fallback_rows,
             self.rows,
             self.blocks,
             self.parts,
             self.probe_closed_parts,
             self.memory_closed_parts,
             self.probes_run,
+            self.ranges,
+            self.route.name(),
             self.level1_groups,
             self.builders,
             self.result.label(),
@@ -546,6 +1383,14 @@ impl S1cOutput {
             self.index_bytes,
             self.peak_staged_bytes,
             self.staged_capped_parts,
+        )
+    }
+
+    /// `s1c_input_settings ...`: what the output's seeded inputs carried.
+    pub fn settings_line(&self) -> String {
+        format!(
+            "s1c_input_settings shard={} hour={} {}",
+            self.output.shard, self.output.ingest_hour_bucket, self.input_settings
         )
     }
 }
@@ -611,7 +1456,11 @@ fn process_cpu_s() -> f64 {
 
 struct Compacted {
     store: MemoryStore,
+    /// The compaction's process CPU plus, index on, the index encode's.
     cpu_s: f64,
+    encode_cpu_s: f64,
+    /// The encoded index's length; `None` when none was built.
+    index_bytes: Option<u64>,
     results: Vec<CountIndexResult>,
     tracker: MergeMemoryTracker,
     ledger: RequestLedger,
@@ -634,17 +1483,35 @@ async fn compact_once(
     let outcome = compact_bucket(&store, &clock, &config, &bucket)
         .await
         .map_err(|e| format!("compact shard {} hour {hour}: {e}", seeded.output.shard))?;
-    let cpu_s = process_cpu_s() - t0;
+    let mut cpu_s = process_cpu_s() - t0;
     if !matches!(outcome, CompactionOutcome::Compacted { .. }) {
         return Err(format!(
             "compact shard {} hour {hour}: {outcome:?}",
             seeded.output.shard
         ));
     }
+    let results = report.take_outputs();
+    // Production encodes the index object it publishes, so the index-on run
+    // pays for the encode. What the encode is given (the record's binding and
+    // the parts' hashes and block counts) production already holds; it is
+    // gathered here outside the clock.
+    let (mut encode_cpu_s, mut index_bytes) = (0.0, None);
+    if let [CountIndexResult::Built(built)] = results.as_slice()
+        && built.abandoned.is_none()
+    {
+        let (rec, covered) = covered_objects(&store, seeded).await?;
+        let t1 = process_cpu_s();
+        let len = encode_index(&rec, &covered, built, geometry)?;
+        encode_cpu_s = process_cpu_s() - t1;
+        cpu_s += encode_cpu_s;
+        index_bytes = Some(len);
+    }
     Ok(Compacted {
         store,
         cpu_s,
-        results: report.take_outputs(),
+        encode_cpu_s,
+        index_bytes,
+        results,
         tracker,
         ledger,
     })
@@ -684,6 +1551,32 @@ async fn compaction_record(
         .await
         .map_err(|e| format!("get {key}: {e}"))?;
     record::decode_compaction(&got.data).map_err(|e| format!("decode {key}: {e}"))
+}
+
+/// The compaction record and, in part order, each published part's content
+/// hash and block count: what the index object covers.
+async fn covered_objects(
+    store: &MemoryStore,
+    seeded: &SeededOutput,
+) -> Result<(CompactionRecord, Vec<CoveredObject>), String> {
+    let rec = compaction_record(store, seeded).await?;
+    let mut parts: Vec<_> = rec.parts.iter().collect();
+    parts.sort_by_key(|p| p.part_index);
+    let mut covered = Vec::with_capacity(parts.len());
+    for p in parts {
+        let key = keys::reconstruct_l1_part_key(&rec, p).map_err(|e| format!("part key: {e}"))?;
+        let got = store
+            .get(&key, GetRange::Full)
+            .await
+            .map_err(|e| format!("get {key}: {e}"))?;
+        let ftr = footer::open(&got.data).map_err(|e| format!("{key}: footer: {e}"))?;
+        covered.push(CoveredObject {
+            content_hash: *blake3::hash(&got.data).as_bytes(),
+            block_count: u32::try_from(ftr.block_count)
+                .map_err(|_| format!("{key}: block count past u32"))?,
+        });
+    }
+    Ok((rec, covered))
 }
 
 /// The largest staging one part takes: its rows staged into a builder of
@@ -741,6 +1634,7 @@ pub async fn run_output(
     }
     let mut cpu_on_s = Vec::with_capacity(repeat);
     let mut cpu_off_s = Vec::with_capacity(repeat);
+    let mut encode_cpu_s = Vec::with_capacity(repeat);
     let mut analysed: Option<S1cOutput> = None;
     for pass in 0..repeat {
         let order = if pass % 2 == 0 {
@@ -752,6 +1646,7 @@ pub async fn run_output(
             let run = compact_once(seeded, geometry, build).await?;
             if build {
                 cpu_on_s.push(run.cpu_s);
+                encode_cpu_s.push(run.encode_cpu_s);
                 // Analysed at once, so its store is dropped before the next
                 // compaction copies the inputs again.
                 if analysed.is_none() {
@@ -768,7 +1663,23 @@ pub async fn run_output(
     let mut out = analysed.ok_or("no index-on compaction ran")?;
     out.cpu_on_s = cpu_on_s;
     out.cpu_off_s = cpu_off_s;
+    out.encode_cpu_s = encode_cpu_s;
     Ok(out)
+}
+
+/// Runs of consecutive part indexes in `sorted`: each range numbers its parts
+/// from the start of its own window, so a gap starts a new range. Ranges whose
+/// windows abut read as one, so this is a lower bound.
+pub fn part_index_runs(sorted: &[u32]) -> u64 {
+    let mut runs = 0u64;
+    let mut prev: Option<u32> = None;
+    for &i in sorted {
+        if prev.is_none_or(|p| p.checked_add(1) != Some(i)) {
+            runs += 1;
+        }
+        prev = Some(i);
+    }
+    runs
 }
 
 /// The figures of one index-on compaction `run` against the census of the
@@ -796,7 +1707,6 @@ async fn analyse(
         .budget_bytes
         .max(ravel_codec::count_index::MIN_SHARE_BYTES);
     let (mut peak_staged, mut capped) = (0u64, 0u64);
-    let mut covered = Vec::with_capacity(parts.len());
     for p in &parts {
         let key = keys::reconstruct_l1_part_key(&rec, p).map_err(|e| format!("part key: {e}"))?;
         let got = run
@@ -808,7 +1718,6 @@ async fn analyse(
         let (peak, cap) = restage_part(&key, &got.data, share)?;
         peak_staged = peak_staged.max(peak);
         capped += u64::from(cap);
-        covered.push(*blake3::hash(&got.data).as_bytes());
     }
     let census = census_builder.finish()?;
     if census.rows != seeded.rows {
@@ -818,6 +1727,7 @@ async fn analyse(
         ));
     }
     let part_blocks: Vec<u32> = census.objects.iter().map(|o| o.blocks).collect();
+    let indexes: Vec<u32> = parts.iter().map(|p| p.part_index).collect();
 
     let [result] = run.results.as_slice() else {
         return Err(format!(
@@ -830,6 +1740,9 @@ async fn analyse(
         output: seeded.output,
         source_objects: seeded.source_objects,
         inputs: seeded.inputs,
+        input_rows_max: seeded.input_rows_max,
+        ts_fallback_rows: seeded.ts_fallback_rows,
+        input_settings: seeded.settings.stamp(),
         rows: census.rows,
         blocks: census.blocks,
         part_blocks,
@@ -837,6 +1750,12 @@ async fn analyse(
         probe_closed_parts: run.tracker.stored_target_flushes(),
         memory_closed_parts: run.tracker.memory_target_flushes(),
         probes_run: run.tracker.probes_run(),
+        ranges: report.level2_ranges.max(part_index_runs(&indexes)),
+        route: if report.level1_groups > 0 {
+            S1cRoute::TwoLevel
+        } else {
+            S1cRoute::Single
+        },
         level1_groups: report.level1_groups,
         builders: report.level2_workers.max(1),
         result: S1cResult::Indexed,
@@ -856,6 +1775,7 @@ async fn analyse(
         terms: Vec::new(),
         cpu_on_s: Vec::new(),
         cpu_off_s: Vec::new(),
+        encode_cpu_s: Vec::new(),
         index: None,
         census_passing: census.count_index.passing.clone(),
     };
@@ -883,8 +1803,9 @@ async fn analyse(
                 }
                 None => {
                     out.indexed_terms = built.terms.len() as u64;
-                    out.index_bytes =
-                        encoded_index_bytes(&rec, &covered, &out.part_blocks, built, geometry)?;
+                    out.index_bytes = run
+                        .index_bytes
+                        .ok_or("an indexed output's index was not encoded")?;
                     out.index = Some(built.clone());
                 }
             }
@@ -896,10 +1817,9 @@ async fn analyse(
 }
 
 /// The length of `built` encoded as the `.cidx` object of `rec`.
-fn encoded_index_bytes(
+fn encode_index(
     rec: &CompactionRecord,
-    covered: &[[u8; 32]],
-    part_blocks: &[u32],
+    objects: &[CoveredObject],
     built: &CountIndexOutput,
     geometry: &S1cGeometry,
 ) -> Result<u64, String> {
@@ -920,19 +1840,11 @@ fn encoded_index_bytes(
         ingest_hour: rec.ingest_hour_bucket,
         input_set_hash,
     };
-    let objects: Vec<CoveredObject> = covered
-        .iter()
-        .zip(part_blocks)
-        .map(|(h, b)| CoveredObject {
-            content_hash: *h,
-            block_count: *b,
-        })
-        .collect();
     let meta = CountIndexMeta {
         builder_budget_bytes: geometry.budget_bytes,
         builder_id: BUILDER_ID.to_string(),
     };
-    encode_count_index(&binding, &objects, built, &meta)
+    encode_count_index(&binding, objects, built, &meta)
         .map(|e| e.bytes.len() as u64)
         .map_err(|e| format!("encode the index: {e}"))
 }
@@ -1000,13 +1912,13 @@ impl S1cCell {
         v
     }
 
-    /// How the published parts closed: `probe` when every part but each
-    /// output's last closed on the stored-target probe, `memory_target` when
-    /// none did, `mixed` otherwise.
+    /// How the published parts closed: `probe` when every part but one per
+    /// range closed on the stored-target probe, `memory_target` when none
+    /// did, `mixed` otherwise.
     pub fn part_closing(&self) -> &'static str {
         let probe: u64 = self.outputs.iter().map(|o| o.probe_closed_parts).sum();
         let parts: u64 = self.outputs.iter().map(|o| o.parts).sum();
-        let ends = self.outputs.len() as u64;
+        let ends: u64 = self.outputs.iter().map(|o| o.ranges.max(1)).sum();
         if probe == 0 {
             "memory_target"
         } else if probe + ends >= parts {
@@ -1016,31 +1928,61 @@ impl S1cCell {
         }
     }
 
-    /// `s1c_stamp ...`: the geometry, worker counts and part-closing path.
-    pub fn stamp_line(&self, repeat: usize) -> String {
+    /// `shard/hour=route` of every output `expect` does not admit.
+    pub fn route_mismatches(&self, expect: ExpectRoute) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|o| !expect.admits(o.route))
+            .map(|o| {
+                format!(
+                    "{}/{}={}",
+                    o.output.shard,
+                    o.output.ingest_hour_bucket,
+                    o.route.name()
+                )
+            })
+            .collect()
+    }
+
+    /// `s1c_stamp ...`: the geometry, worker counts, routes and part-closing
+    /// path.
+    pub fn stamp_line(&self, repeat: usize, expect_route: ExpectRoute) -> String {
         let g = &self.geometry;
         let builders: Vec<String> = self.builder_counts().iter().map(u64::to_string).collect();
-        let two_level = self.outputs.iter().filter(|o| o.level1_groups > 0).count();
+        let two_level = self
+            .outputs
+            .iter()
+            .filter(|o| o.route == S1cRoute::TwoLevel)
+            .count();
         format!(
             "s1c_stamp geometry={} budget_bytes={} memory_target_bytes={} \
              memory_target_source={} stored_target_bytes={} scatter_route=off \
-             unit_concurrency=1 level2_workers=derived builders_per_output={} \
-             two_level_outputs={two_level} part_closing={} parts={} probe_closed_parts={} \
-             memory_closed_parts={} seed_writers={} seed_input_rows={} repeat={repeat} \
-             cpu_clock=process_cpu_index_on_minus_index_off_compaction \
+             unit_concurrency=1 level2_workers={} w2_source={} builders_per_output={} \
+             single_outputs={} two_level_outputs={two_level} expect_route={} part_closing={} \
+             parts={} ranges={} probe_closed_parts={} memory_closed_parts={} \
+             seed_input_cut=time seed_order=observed_ts_else_ts seed_input_rows={} \
+             seed_spill_rows={} input_settings=copied_from_served_objects \
+             config_overrides={} repeat={repeat} \
+             cpu_clock=process_cpu_index_on_compaction_and_index_encode_minus_index_off_compaction \
              peak_staged=restaged_published_parts",
             g.name(),
             g.budget_bytes,
             g.memory_target_bytes,
             g.memory_target_source,
             g.stored_target_bytes,
+            g.level2_workers
+                .map_or_else(|| "derived".to_string(), |w| w.to_string()),
+            g.w2_source(),
             if builders.is_empty() {
                 "none".to_string()
             } else {
                 builders.join(",")
             },
+            self.outputs.len() - two_level,
+            expect_route.name(),
             self.part_closing(),
             self.outputs.iter().map(|o| o.parts).sum::<u64>(),
+            self.outputs.iter().map(|o| o.ranges).sum::<u64>(),
             self.outputs
                 .iter()
                 .map(|o| o.probe_closed_parts)
@@ -1049,8 +1991,9 @@ impl S1cCell {
                 .iter()
                 .map(|o| o.memory_closed_parts)
                 .sum::<u64>(),
-            g.seed_writers,
             g.seed_input_rows,
+            g.seed_spill_rows,
+            g.overrides.stamp(),
         )
     }
 }
@@ -1071,6 +2014,7 @@ pub fn s1c_figure_names(tokens: &[String], expect_rows: &[ExpectRows]) -> Vec<St
     let mut v: Vec<String> = [
         "s1c_outputs",
         "s1c_outputs_indexed",
+        "s1c_two_level_outputs",
         "s1c_rows",
         "s1c_blocks",
         "s1c_live_bytes",
@@ -1127,6 +2071,14 @@ pub fn s1c_figures(cell: &S1cCell, tokens: &[String], expect_rows: &[ExpectRows]
     put(
         "s1c_outputs_indexed".into(),
         Some(outs.iter().filter(|o| o.indexed()).count() as f64),
+    );
+    put(
+        "s1c_two_level_outputs".into(),
+        Some(
+            outs.iter()
+                .filter(|o| o.route == S1cRoute::TwoLevel)
+                .count() as f64,
+        ),
     );
     put("s1c_rows".into(), Some(rows as f64));
     put("s1c_blocks".into(), Some(sum(|o| o.blocks) as f64));
@@ -1248,10 +2200,14 @@ pub fn s1c_band_lines(budget_bytes: u64) -> Vec<String> {
         format!("s1c_band s1c_ci_share GO <= {S1C_GO_SHARE} STOP > {S1C_STOP_SHARE}"),
         format!("s1c_band s1c_tracked_peak_max GO <= {budget_bytes} STOP > {budget_bytes}"),
         format!(
-            "s1c_band s1c_build_cpu_us_per_row GO <= {S1C_GO_CPU_US_PER_ROW} STOP > {S1C_STOP_CPU_US_PER_ROW}"
+            "s1c_band s1c_build_cpu_us_per_row GO <= {S1C_GO_CPU_US_PER_ROW} STOP > \
+             {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}"
         ),
         "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts, else any is between"
             .to_string(),
+        "s1c_band route GO every output on --expect-route, any other is between, no STOP"
+            .to_string(),
+        "s1c_band cell GO with --cell, between without it, no STOP".to_string(),
         "s1c_band s1c_evicted_terms s1c_filter_refusals s1c_peak_staged_bytes reported, no band"
             .to_string(),
     ]
@@ -1273,17 +2229,28 @@ fn shown(v: f64) -> String {
     }
 }
 
+/// What a cell is decided against, beside its figures.
+#[derive(Clone, Debug)]
+pub struct S1cGates<'a> {
+    pub expect_rows: &'a [ExpectRows],
+    pub expect_indexed: &'a [ExpectIndexed],
+    pub budget_bytes: u64,
+    pub server_parts: bool,
+    /// `--repeat`: the CPU row decides only at [`S1C_CPU_MIN_REPEAT`] or more.
+    pub repeat: usize,
+    /// `--cell`; `None` when the expectations came from the other flags.
+    pub cell: Option<S1cCellName>,
+    pub expect_route: ExpectRoute,
+    /// [`S1cCell::route_mismatches`] for `expect_route`.
+    pub route_mismatches: Vec<String>,
+}
+
 /// One `ci_decide s1c.<row>` line per gated row, then the cell's decision:
 /// GO only when every gated row is GO, STOP when any is STOP, EXPERIMENTAL
-/// otherwise; `None` when a gated figure is missing. A noisy CPU figure is
-/// neither GO nor STOP.
-pub fn s1c_decide(
-    figures: &[Figure],
-    expect_rows: &[ExpectRows],
-    expect_indexed: &[ExpectIndexed],
-    budget_bytes: u64,
-    server_parts: bool,
-) -> (Vec<String>, Option<Decision>) {
+/// otherwise; `None` when a gated figure is missing. A noisy CPU figure, or
+/// one taken over fewer than [`S1C_CPU_MIN_REPEAT`] repeats, is neither GO
+/// nor STOP.
+pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
     let mut row = |row: &str, name: &str, bands: &str, decide: &dyn Fn(f64) -> Decision| {
@@ -1324,7 +2291,7 @@ pub fn s1c_decide(
             }
         },
     );
-    for e in expect_rows {
+    for e in gates.expect_rows {
         let expected = e.rows as f64;
         row(
             &format!("expect_rows.{}", e.token),
@@ -1339,7 +2306,7 @@ pub fn s1c_decide(
             },
         );
     }
-    for e in expect_indexed {
+    for e in gates.expect_indexed {
         let want = e.outputs as f64;
         row(
             &format!("outputs_indexed.{}", e.token),
@@ -1360,19 +2327,31 @@ pub fn s1c_decide(
         &format!("GO <= {S1C_GO_SHARE}, STOP > {S1C_STOP_SHARE}"),
         &|v| decide_band(v, S1C_GO_SHARE, S1C_STOP_SHARE),
     );
-    let budget = budget_bytes as f64;
+    let budget = gates.budget_bytes as f64;
     row(
         "tracked_peak",
         "s1c_tracked_peak_max",
-        &format!("GO <= {budget_bytes}, STOP > {budget_bytes}"),
+        &format!("GO <= {0}, STOP > {0}", gates.budget_bytes),
         &move |v| decide_band(v, budget, budget),
     );
-    row(
-        "cpu",
-        "s1c_build_cpu_us_per_row",
-        &format!("GO <= {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}"),
-        &|v| decide_band(v, S1C_GO_CPU_US_PER_ROW, S1C_STOP_CPU_US_PER_ROW),
-    );
+    let decided = gates.repeat >= S1C_CPU_MIN_REPEAT;
+    let cpu_bands = if decided {
+        format!("GO <= {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}")
+    } else {
+        format!(
+            "repeat {} < {S1C_CPU_MIN_REPEAT}: reported, not decided; GO <= \
+             {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}",
+            gates.repeat
+        )
+    };
+    row("cpu", "s1c_build_cpu_us_per_row", &cpu_bands, &move |v| {
+        if decided {
+            decide_band(v, S1C_GO_CPU_US_PER_ROW, S1C_STOP_CPU_US_PER_ROW)
+        } else {
+            Decision::Experimental
+        }
+    });
+    let server_parts = gates.server_parts;
     row(
         "abandoned",
         "s1c_abandoned_outputs",
@@ -1391,6 +2370,42 @@ pub fn s1c_decide(
             }
         },
     );
+    if gates.expect_route != ExpectRoute::Any {
+        let n = gates.route_mismatches.len();
+        let d = if n == 0 {
+            Decision::Go
+        } else {
+            Decision::Experimental
+        };
+        let listed = if n == 0 {
+            String::new()
+        } else {
+            format!("; outputs off it: {}", gates.route_mismatches.join(","))
+        };
+        lines.push(format!(
+            "ci_decide s1c.route {} s1c_route_mismatches={n} (expected {}, any other is \
+             between{listed})",
+            decision_name(d),
+            gates.expect_route.name()
+        ));
+        decisions.push(Some(d));
+    }
+    match gates.cell {
+        Some(c) => {
+            lines.push(format!(
+                "ci_decide s1c.cell GO cell={c:?} (the ADR's registered expectations applied)"
+            ));
+            decisions.push(Some(Decision::Go));
+        }
+        None => {
+            lines.push(
+                "ci_decide s1c.cell EXPERIMENTAL cell=none (no --cell: the ADR's registered \
+                 expectations were not applied)"
+                    .to_string(),
+            );
+            decisions.push(Some(Decision::Experimental));
+        }
+    }
     let cell = if decisions.iter().any(Option::is_none) {
         None
     } else if decisions.contains(&Some(Decision::Stop)) {
@@ -1407,32 +2422,46 @@ pub fn s1c_decide(
     (lines, cell)
 }
 
-/// Runs S1c over `outputs`, each `(output, its objects' keys)`, fetching
-/// each object with `get` one at a time; one output's stores are dropped
-/// before the next output starts.
+/// Runs S1c over `outputs`, each `(output, its served objects)`, fetching
+/// each object with `get` one at a time, twice (once per seeding pass); one
+/// output's stores are dropped before the next output starts. Prints one
+/// progress line per output on stderr; the `s1c_output` lines are the
+/// caller's to print.
 pub async fn run_cell<F, Fut>(
     tenant: TenantHash,
-    outputs: &[(OutputKey, Vec<String>)],
+    outputs: &[(OutputKey, Vec<S1cSource>)],
     live_bytes: u64,
     geometry: &S1cGeometry,
     tokens: &[String],
     repeat: usize,
     mut get: F,
-) -> Result<S1cCell, String>
+) -> Result<S1cCell, S1cError>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = Result<Bytes, String>>,
 {
     let mut done = Vec::with_capacity(outputs.len());
-    for (key, objects) in outputs {
+    for (n, (key, objects)) in outputs.iter().enumerate() {
         let mut seed = S1cSeed::new(tenant, *key, geometry);
-        for object in objects {
-            let data = get(object.clone()).await?;
-            seed.add_object(object, &data).await?;
+        for src in objects {
+            let data = get(src.key.clone()).await?;
+            seed.scan_object(&src.key, &data, &src.declared)?;
+        }
+        seed.plan()?;
+        for src in objects {
+            let data = get(src.key.clone()).await?;
+            seed.add_object(&src.key, &data).await?;
         }
         let seeded = seed.finish().await?;
         let out = run_output(&seeded, geometry, tokens, repeat).await?;
-        eprintln!("{}", out.line());
+        eprintln!(
+            "s1c_progress output={}/{} shard={} hour={} route={}",
+            n + 1,
+            outputs.len(),
+            key.shard,
+            key.ingest_hour_bucket,
+            out.route.name()
+        );
         done.push(out);
     }
     Ok(S1cCell {
@@ -1465,6 +2494,33 @@ pub fn store_getter(
 mod tests {
     use super::*;
 
+    fn gates(repeat: usize) -> S1cGates<'static> {
+        S1cGates {
+            expect_rows: &[],
+            expect_indexed: &[],
+            budget_bytes: 160 << 20,
+            server_parts: true,
+            repeat,
+            cell: Some(S1cCellName::C2),
+            expect_route: ExpectRoute::Any,
+            route_mismatches: Vec::new(),
+        }
+    }
+
+    fn zero_figures(cpu: f64, noisy: bool) -> Vec<Figure> {
+        s1c_figure_names(&[], &[])
+            .iter()
+            .map(|n| {
+                let is_cpu = n == "s1c_build_cpu_us_per_row";
+                Figure {
+                    name: n.clone(),
+                    value: Some(if is_cpu { cpu } else { 0.0 }),
+                    noisy: is_cpu && noisy,
+                }
+            })
+            .collect()
+    }
+
     /// The CPU figure is the median of each repeat's index-on minus index-off
     /// CPU, per row: without the subtraction it would read 3.0 µs/row here.
     #[test]
@@ -1481,23 +2537,168 @@ mod tests {
     /// neither GO nor STOP.
     #[test]
     fn a_noisy_cpu_row_is_between() {
-        let names = s1c_figure_names(&[], &[]);
-        let figs: Vec<Figure> = names
-            .iter()
-            .map(|n| {
-                let cpu = n == "s1c_build_cpu_us_per_row";
-                Figure {
-                    name: n.clone(),
-                    value: Some(if cpu { -0.5 } else { 0.0 }),
-                    noisy: cpu,
-                }
-            })
-            .collect();
-        let (lines, d) = s1c_decide(&figs, &[], &[], 160 << 20, true);
+        let figs = zero_figures(-0.5, true);
+        let (lines, d) = s1c_decide(&figs, &gates(5));
         assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
         assert!(lines.iter().any(|l| {
             l.starts_with("ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row is noisy")
         }));
+    }
+
+    /// Under 5 repeats the CPU row reports its value but decides neither GO
+    /// nor STOP, whatever the value; at 5 it decides.
+    #[test]
+    fn the_cpu_row_decides_only_at_five_repeats() {
+        for (cpu, at_five) in [(1.0, Decision::Go), (9.0, Decision::Stop)] {
+            let figs = zero_figures(cpu, false);
+            let (lines, d) = s1c_decide(&figs, &gates(4));
+            assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+            assert!(
+                lines.iter().any(|l| l.starts_with(&format!(
+                    "ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row={} (repeat 4 < 5",
+                    shown(cpu)
+                ))),
+                "{lines:#?}"
+            );
+            let (lines, d) = s1c_decide(&figs, &gates(5));
+            assert_eq!(d, Some(at_five), "{lines:#?}");
+        }
+    }
+
+    /// Without --cell the cell row is between, so no run decides GO without
+    /// the ADR's expectations.
+    #[test]
+    fn no_cell_cannot_go() {
+        let figs = zero_figures(1.0, false);
+        let mut g = gates(5);
+        assert_eq!(s1c_decide(&figs, &g).1, Some(Decision::Go));
+        g.cell = None;
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(lines.contains(
+            &"ci_decide s1c.cell EXPERIMENTAL cell=none (no --cell: the ADR's registered \
+              expectations were not applied)"
+                .to_string()
+        ));
+    }
+
+    /// An output off --expect-route makes the cell between, never STOP, and
+    /// the line lists it.
+    #[test]
+    fn a_route_mismatch_is_between_and_listed() {
+        let figs = zero_figures(1.0, false);
+        let mut g = gates(5);
+        g.expect_route = ExpectRoute::TwoLevel;
+        g.route_mismatches = vec!["0/495000=single".to_string()];
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(lines.contains(
+            &"ci_decide s1c.route EXPERIMENTAL s1c_route_mismatches=1 (expected two-level, any \
+              other is between; outputs off it: 0/495000=single)"
+                .to_string()
+        ));
+        g.route_mismatches.clear();
+        assert_eq!(s1c_decide(&figs, &g).1, Some(Decision::Go));
+    }
+
+    /// --cell presets the registered totals, indexed outputs and part
+    /// geometry of each cell.
+    #[test]
+    fn cell_presets_carry_the_adr_rows() {
+        let a = parse_cell("a").unwrap();
+        assert_eq!(
+            a.expect_rows,
+            vec![
+                ExpectRows {
+                    token: "error".into(),
+                    rows: 93_638_388
+                },
+                ExpectRows {
+                    token: "payment".into(),
+                    rows: 2_066_686
+                },
+            ]
+        );
+        assert_eq!(
+            a.expect_indexed,
+            vec![ExpectIndexed {
+                token: "error".into(),
+                outputs: 5
+            }]
+        );
+        assert!(!a.server_parts);
+        let a2 = parse_cell("A2").unwrap();
+        assert_eq!(a2.expect_rows, a.expect_rows);
+        assert_eq!(a2.expect_indexed[0].outputs, 8);
+        assert!(a2.server_parts);
+        for (name, server) in [("C1", false), ("C2", true), ("D1", false), ("D2", true)] {
+            let p = parse_cell(name).unwrap();
+            assert_eq!(p.server_parts, server, "{name}");
+            assert!(p.expect_rows.is_empty() && p.expect_indexed.is_empty());
+        }
+        assert!(parse_cell("B").is_err());
+    }
+
+    fn out_with(parts: u64, probe: u64, ranges: u64) -> S1cOutput {
+        S1cOutput {
+            output: OutputKey {
+                shard: 0,
+                ingest_hour_bucket: 1,
+            },
+            source_objects: 0,
+            inputs: 0,
+            input_rows_max: 0,
+            ts_fallback_rows: 0,
+            input_settings: String::new(),
+            rows: 0,
+            blocks: 0,
+            part_blocks: Vec::new(),
+            parts,
+            probe_closed_parts: probe,
+            memory_closed_parts: 0,
+            probes_run: probe,
+            ranges,
+            route: S1cRoute::Single,
+            level1_groups: 0,
+            builders: 1,
+            result: S1cResult::Indexed,
+            abandoned_total_blocks: None,
+            indexed_terms: 0,
+            passing_terms: 0,
+            share_bytes: 0,
+            evictions: 0,
+            room_refusals: 0,
+            filter_refusals: 0,
+            tracked_peak_bytes: 0,
+            merge_peak_bytes: 0,
+            mismatches: 0,
+            index_bytes: 0,
+            peak_staged_bytes: 0,
+            staged_capped_parts: 0,
+            terms: Vec::new(),
+            cpu_on_s: Vec::new(),
+            cpu_off_s: Vec::new(),
+            encode_cpu_s: Vec::new(),
+            index: None,
+            census_passing: Vec::new(),
+        }
+    }
+
+    /// One end-of-range part per range is allowed: an output of 3 ranges
+    /// whose 7 parts are 4 probe-closed and 3 range ends is `probe`; one more
+    /// part that did not close on the probe is `mixed`.
+    #[test]
+    fn part_closing_allows_one_end_per_range() {
+        let cell = |outputs| S1cCell {
+            geometry: S1cGeometry::production(false, Some(32 << 30), std::env::temp_dir(), None),
+            live_bytes: 0,
+            outputs,
+        };
+        assert_eq!(cell(vec![out_with(7, 4, 3)]).part_closing(), "probe");
+        assert_eq!(cell(vec![out_with(8, 4, 3)]).part_closing(), "mixed");
+        assert_eq!(cell(vec![out_with(7, 0, 3)]).part_closing(), "memory_target");
+        assert_eq!(part_index_runs(&[0, 1, 2, 10, 11, 20]), 3);
+        assert_eq!(part_index_runs(&[]), 0);
     }
 
     #[test]
@@ -1530,13 +2731,13 @@ mod tests {
     #[test]
     fn the_server_parts_geometry_closes_on_the_probe_cap() {
         let dir = std::env::temp_dir();
-        let server = S1cGeometry::production(true, Some(32 << 30), dir.clone());
+        let server = S1cGeometry::production(true, Some(32 << 30), dir.clone(), None);
         assert_eq!(server.stored_target_bytes, SERVER_PART_BYTES);
         assert_eq!(
             server.budget_bytes,
             DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES
         );
-        let cli = S1cGeometry::production(false, Some(32 << 30), dir);
+        let cli = S1cGeometry::production(false, Some(32 << 30), dir, Some(3));
         assert_eq!(cli.stored_target_bytes, cli.memory_target_bytes);
         assert_eq!(cli.memory_target_source, "derived");
         let cfg = server.config(
@@ -1548,5 +2749,16 @@ mod tests {
         assert!(cfg.count_index_build && !cfg.rlog_scatter_route);
         assert_eq!(cfg.rlog_stored_target_bytes(), SERVER_PART_BYTES);
         assert_eq!(cfg.level2_workers, None);
+        assert_eq!(server.w2_source(), "derived_on_census_host");
+        assert!(server.w2_warning().is_some());
+        let cfg = cli.config(
+            true,
+            &CountIndexReport::new(),
+            &MergeMemoryTracker::new(),
+            &RequestLedger::new(),
+        );
+        assert_eq!(cfg.level2_workers, Some(3));
+        assert_eq!(cli.w2_source(), "flag");
+        assert_eq!(cli.w2_warning(), None);
     }
 }
