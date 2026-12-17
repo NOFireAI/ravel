@@ -15,6 +15,18 @@
 //! list, so the scan runs once over exactly the uncovered set and no block is
 //! both counted and read.
 //!
+//! An output is part of the statement only when the snapshot serves one of
+//! its level-1 segments whose bounds the window does not exclude
+//! ([`TsWindow::disjoint_span`], so a segment with inverted bounds keeps its
+//! output). The resolve collects whole ingest hours, so it can name outputs
+//! none of whose served segments can hold a row of the window, or whose
+//! segments it pruned. Such an output is never read (no `.cidx` GET, no
+//! SKIP_IDX GET, no reservation), adds nothing to the count, the scan list
+//! or the verify list, and gets no [`OutputReport`] or reason count. A
+//! segment of the same shard and hour that is not one of its level-1
+//! segments, such as a late L0, still reaches the scan list unless the
+//! window excludes it.
+//!
 //! The answer is `covered_rows`, plus the rows the scan list yields, plus the
 //! rows the verify list yields. Both lists are read with the statement's
 //! `has_word`, its window and the snapshot's pending erasure predicates: the
@@ -36,8 +48,10 @@
 //! reads [`PhaseAccounting::plan`]. Each output's own figures are in its
 //! [`OutputReport`]. The caller's [`CountIndexRequest::read_check`] runs after
 //! every one of those reads completes, and its first refusal stops the plan
-//! with [`CountIndexReadError::Refused`]: no read starts after it, and at most
-//! [`READ_CONCURRENCY`] reads already in flight finish.
+//! with [`CountIndexReadError::Refused`]: no read starts after it, and the
+//! reads already in flight, at most one per output of the
+//! [`READ_CONCURRENCY`] being read, are dropped with the plan's stream and so
+//! cancelled; a cancelled GET may already have reached the store.
 
 use std::collections::HashMap;
 use std::ops::{Bound, Range};

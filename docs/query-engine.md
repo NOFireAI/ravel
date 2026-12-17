@@ -276,7 +276,20 @@ filters `(13 s, 150 s]`, the plan answers 15 against the scan's 8; given
 reader never sees the scan's filter, so it cannot check the contract.
 
 One output is one (shard, ingest hour) group of served level-1 entries,
-from `SnapshotParts::count_index_groups`. For a group with a single
+from `SnapshotParts::count_index_groups`. An output is part of the
+statement only when the snapshot serves one of its level-1 segments whose
+event-time bounds the window does not exclude (`TsWindow::disjoint_span`;
+a segment whose `min_ts` is greater than its `max_ts` is never excluded).
+The resolve collects whole ingest hours, so it names outputs whose served
+segments all lie outside the window, or that it pruned to none. Such an
+output is never read: no `.cidx` GET, no SKIP_IDX GET and no reservation.
+It adds nothing to the count, the scan list or the verify list, and it has
+no `OutputReport` and no reason count, because it is not part of the
+statement. A segment of the same shard and hour that is not one of its
+level-1 segments, such as a late L0, still reaches the scan list unless
+the window excludes it (`outputs_outside_the_window_are_not_read`: of six
+indexed outputs, the one inside the window costs the plan's only two GETs;
+`inverted_bounds_keep_the_output`). For an output of the statement with a single
 reference the reader GETs the `.cidx` tail (the last 64 KiB, or the whole
 object when smaller), one more range only when `parse_tail` answers
 `NeedMore`, the DICT block that can hold the token, and the term's payload
@@ -356,8 +369,10 @@ decides its output; a failed SKIP_IDX read of a data object fails the call,
 as the scan of that object would. With a `read_check` on the request
 (`CountIndexRequest::read_check`), the reader runs it after every `.cidx`
 and SKIP_IDX read completes. Its first refusal fails the call with
-`CountIndexReadError::Refused`: no read starts after it, and reads already
-in flight, at most `READ_CONCURRENCY` (16) outputs' worth, finish
+`CountIndexReadError::Refused`: no read starts after it, and the reads
+already in flight, at most one for each of the `READ_CONCURRENCY` (16)
+outputs being read, are cancelled when the call returns and drops them; a
+cancelled GET may already have reached the store
 (`read_check_stops_the_plan`).
 
 With a `budget` on the request (`CountIndexRequest::budget`, a
@@ -416,9 +431,10 @@ back: it fails the statement attempt with the pool's error
 (`verify_block_reservation_refusal_fails_the_statement`). The statement's `max_s3_requests` and
 `max_bytes_scanned` are checked after every completed read, the reader's
 `.cidx` and SKIP_IDX reads included, and the first refusal fails the
-statement with the scan's typed error; no read starts after it, and reads
-already in flight finish: at most 16 `.cidx` or SKIP_IDX reads, or one
-verify or edge read per scan partition (`request_limit_stops_index_reads`,
+statement with the scan's typed error; no read starts after it, and the
+reads already in flight, at most 16 `.cidx` or SKIP_IDX reads, or one
+verify or edge read per scan partition, are cancelled when the run returns
+the error and drops them (`request_limit_stops_index_reads`,
 `request_limit_stops_verify_reads`, `request_limit_stops_edge_reads`).
 `EXPLAIN` shows the node as `CountIndexExec: has_word(body, "<word>"),
 token="<token>", ts_window=[<lower>, <upper>]` over the `LogsScanExec`.

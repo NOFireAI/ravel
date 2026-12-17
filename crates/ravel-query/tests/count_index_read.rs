@@ -2613,8 +2613,7 @@ fn first_hour() -> TsWindow {
 /// bounds is not part of the statement: no `.cidx` GET, no SKIP_IDX GET, no
 /// report. Of six indexed outputs, only `HOUR`'s is read, and the plan's GETs
 /// are exactly that output's: the tail and the DICT block, with
-/// `rows_total` answering it (before the skip, every out-of-window output
-/// added its own tail and DICT GETs). The late L0 of `HOUR + 3`, one of the
+/// `rows_total` answering it. The late L0 of `HOUR + 3`, one of the
 /// skipped output's hour but none of its objects, still reaches the scan
 /// list: r1, r2, r3 counted, `late error` scanned.
 #[tokio::test]
@@ -2623,6 +2622,8 @@ async fn outputs_outside_the_window_are_not_read() {
     assert_eq!(parts.count_index_groups(&snapshot).len(), MANY as usize);
     let window = first_hour();
     let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
     assert_eq!(p.outputs.len(), 1, "{p:?}");
     let out = &p.outputs[0];
     assert_eq!(out.ingest_hour, HOUR);
@@ -2646,8 +2647,6 @@ async fn outputs_outside_the_window_are_not_read() {
         "{p:?}"
     );
     assert!(p.verify.is_empty());
-    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
-    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
 }
 
 /// A forced level-1 segment of `HOUR + 4` inside the window makes that
@@ -2717,13 +2716,13 @@ async fn inverted_bounds_keep_the_output() {
     }
     let window = first_hour();
     let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
     assert_eq!(p.outputs.len(), 1, "{p:?}");
     assert_eq!(p.outputs[0].ingest_hour, HOUR);
     assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered);
     assert_eq!(p.outputs[0].covered_rows, 3, "{p:?}");
     assert_eq!(get_requests(&phases, QueryPhase::Plan).0, 2, "{p:?}");
-    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
-    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
 }
 
 /// Under a windowless `.dreq`, `(13 s, 150 s]` straddles A: its SKIP_IDX is

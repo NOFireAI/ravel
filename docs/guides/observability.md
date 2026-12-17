@@ -418,9 +418,11 @@ discriminate for this workload.
 ### Count-index reads (`ravel_logs_count_index_outputs_total`)
 
 Labels: `mode`, `signal="logs"` and `reason`. With `--count-index-reads`
-on, each `has_word` count the shortcut answers adds one per output (one
-(shard, ingest hour) group of compacted objects) under the reason that
-output took.
+on, each `has_word` count the shortcut answers adds one per output of the
+statement (one (shard, ingest hour) group of compacted objects with a
+served object the statement's `ts` window does not exclude) under the
+reason that output took. An output whose served objects all lie outside
+the window is not read and adds nothing.
 
 | Metric | Labels | HELP text |
 |---|---|---|

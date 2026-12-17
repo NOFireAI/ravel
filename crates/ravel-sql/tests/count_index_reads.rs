@@ -48,7 +48,10 @@ use ravel_proto::commit::v1::{
 };
 use ravel_query::count_index_read::{CountIndexOutcome, READ_CONCURRENCY};
 use ravel_query::{EngineConfig, LogSegmentFetcher, RequestLimit, SegmentFetcher};
-use ravel_sql::{SpanSegmentFetcher, SqlConfig, SqlError, SqlExecutor, SqlRequest, SqlStats};
+use ravel_sql::{
+    ErrorClass, MSG_CORRUPT, SpanSegmentFetcher, SqlConfig, SqlError, SqlExecutor, SqlRequest,
+    SqlStats,
+};
 use ravel_types::logstream::log_stream_id;
 use ravel_types::{Signal, TenantHash, TimeRange};
 use uuid::Uuid;
@@ -100,6 +103,8 @@ struct Row {
     resource: Option<(&'static str, &'static str)>,
     /// A scope attribute; the row's stream is then its own.
     scope: Option<(&'static str, &'static str)>,
+    /// The row's `stream_attrs` blob does not decode.
+    bad_stream_attrs: bool,
 }
 
 fn row(ts: i64, body: &str, user: &'static str) -> Row {
@@ -109,8 +114,13 @@ fn row(ts: i64, body: &str, user: &'static str) -> Row {
         user,
         resource: None,
         scope: None,
+        bad_stream_attrs: false,
     }
 }
+
+/// A `stream_attrs` blob the reader cannot decode: a resource entry count
+/// far past the bytes that follow it.
+const BAD_STREAM_ATTRS: [u8; 4] = [0xff, 0xff, 0xff, 0x7f];
 
 /// `row` with the resource attribute `host.name=host`.
 fn host_row(ts: i64, body: &str, host: &'static str) -> Row {
@@ -149,6 +159,9 @@ fn rlog_with(rows: &[Row], block: usize, group_blocks: usize) -> Vec<u8> {
             writer_seq: 1,
         },
     );
+    if rows.iter().any(|r| r.bad_stream_attrs) {
+        w = w.with_unchecked_stream_attrs();
+    }
     for r in rows {
         let attr = |(k, v): (&str, &str)| (k.to_string(), AttrValue::Str(v.to_string()));
         let resource: Vec<(String, AttrValue)> = std::iter::once(("service.name", "api"))
@@ -156,9 +169,20 @@ fn rlog_with(rows: &[Row], block: usize, group_blocks: usize) -> Vec<u8> {
             .map(attr)
             .collect();
         let scope: Vec<(String, AttrValue)> = r.scope.into_iter().map(attr).collect();
+        let (stream_id, stream_attrs) = if r.bad_stream_attrs {
+            (
+                log_stream_id(&resource, "bad", "1.0", &scope),
+                BAD_STREAM_ATTRS.to_vec(),
+            )
+        } else {
+            (
+                log_stream_id(&resource, "scope", "1.0", &scope),
+                stream_attrs_bytes(&resource, "scope", "1.0", &scope),
+            )
+        };
         w.push(LogRecord {
-            stream_id: log_stream_id(&resource, "scope", "1.0", &scope),
-            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &scope),
+            stream_id,
+            stream_attrs,
             ts_ns: r.ts,
             observed_ts_ns: r.ts,
             severity_num: 9,
@@ -1074,7 +1098,7 @@ async fn has_word_count_parity() {
         }
         outcomes.push((word.len(), want, on.count));
     }
-    // The figures the fixture dictates: `error` in five rows, each long
+    // The figures the fixture dictates: `error` in four rows, each long
     // word in one, `absent` in none.
     assert_eq!(outcomes[0], (5, CountIndexOutcome::Covered, 4));
     assert_eq!(outcomes[3], (6, CountIndexOutcome::Unindexed, 0));
@@ -1334,6 +1358,74 @@ async fn edge_blocks_apply_the_merged_view() {
     assert_eq!(s.edge_blocks_decoded, 1, "{s:?}");
     assert_eq!(s.verify_blocks_decoded, 0, "{s:?}");
     assert_eq!(s.covered_rows, 0, "{s:?}");
+}
+
+/// A row whose `stream_attrs` blob does not decode, in an output a pending
+/// windowless `.dreq` on a resource attribute overlaps: the verify read must
+/// decode the blob to apply the erasure, so the statement fails with the
+/// same error class and client message with the switch on as with it off,
+/// and no count is returned. Counting the output from its index would
+/// answer 3, the count both paths give with no `.dreq`.
+#[tokio::test]
+async fn undecodable_stream_attrs_fail_the_verify_like_the_scan() {
+    assert!(ravel_logseg::record::decode_stream_attrs(&BAD_STREAM_ATTRS).is_err());
+    let parts = || {
+        vec![
+            vec![
+                row(at(10), "r1 error", "u1"),
+                Row {
+                    bad_stream_attrs: true,
+                    ..row(at(11), "r2 error", "u1")
+                },
+            ],
+            vec![row(at(20), "r3 error", "u1")],
+        ]
+    };
+    let fx = fixture_groups(
+        &[Group::new(HOUR, parts(), 2)],
+        None,
+        &[dreq("host.name", "h2", (0, 0))],
+    )
+    .await;
+    let sql = has_word("error");
+    let req = request(&sql, fx.now, fx.whole(), false);
+    let mut errors = Vec::new();
+    for switch in [false, true] {
+        let executor = executor(&fx.store, switch);
+        let plan = executor
+            .explain(TENANT, &req)
+            .await
+            .expect("explain")
+            .plan_text;
+        assert_eq!(plan.contains("CountIndexExec"), switch, "{plan}");
+        fx.store.take();
+        let err = executor
+            .execute(TENANT, &req)
+            .await
+            .map(|o| count_of(&o, &sql))
+            .expect_err("the blob fails the statement");
+        // The scan's error crosses a partition exchange and arrives as
+        // `Shared`, carrying the class and message it was raised with; the
+        // client sees only those two.
+        errors.push((err.class(), err.client_message(), format!("{err:?}")));
+    }
+    assert_eq!(errors[0].0, errors[1].0, "{errors:?}");
+    assert_eq!(errors[0].1, errors[1].1, "{errors:?}");
+    assert_eq!(errors[0].0, ErrorClass::Internal, "{errors:?}");
+    assert_eq!(errors[0].1, MSG_CORRUPT, "{errors:?}");
+    assert!(
+        errors[1].2.contains("CorruptStreamAttrs"),
+        "the verify read's own decode failed: {errors:?}"
+    );
+
+    // With no `.dreq` nothing decodes the blob: the output is covered and
+    // its index counts the row, as the scan does.
+    let fx = fixture_groups(&[Group::new(HOUR, parts(), 2)], None, &[]).await;
+    let on = parity(&fx, &sql, fx.whole(), false).await;
+    assert_planned(&on);
+    assert_eq!(on.count, 3);
+    let s = on.shortcut();
+    assert_eq!(s.outputs_of(CountIndexOutcome::Covered), 1, "{s:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1862,9 +1954,9 @@ async fn missing_object_retries_the_shortcut() {
 }
 
 /// A window before every object: the resolve serves no segment. The folded
-/// group is still an output, whose index lists objects the snapshot does
-/// not serve, so it is covered with no row; the shortcut answers 0 and
-/// reads its tail and DICT block but no data object.
+/// group it collected has no served segment, so it is not part of the
+/// statement: the shortcut answers 0 with no output, no `.cidx` GET and no
+/// data object read.
 #[tokio::test]
 async fn zero_segments() {
     let fx = worked(None).await;
@@ -1877,11 +1969,75 @@ async fn zero_segments() {
     assert_eq!(on.stats.segments, 0, "{:?}", on.stats);
     assert_planned(&on);
     let s = on.shortcut();
-    assert_eq!(s.outputs_of(CountIndexOutcome::Covered), 1, "{s:?}");
+    assert_eq!(s.outputs.iter().map(|(_, n)| n).sum::<u64>(), 0, "{s:?}");
     assert_eq!(s.covered_rows, 0, "{s:?}");
     assert_eq!(s.scan_segments, 0, "{s:?}");
-    assert_eq!(on.cidx_gets() as u64, s.probe_get_requests, "{s:?}");
+    assert_eq!(s.probe_get_requests, 0, "{s:?}");
+    assert_eq!(on.cidx_gets(), 0, "{:?}", on.requests);
     assert!(on.data_gets().is_empty(), "{:?}", on.requests);
+}
+
+/// Forty indexed outputs, one per hour, and a `ts` range holding only the
+/// first hour's rows: the resolve collects every hour, but only the first
+/// output is read (its tail and DICT block, one request more than the
+/// scan's read of its data object). A request limit the switch-off scan
+/// fits in with that one to spare therefore holds the switch-on statement
+/// too, which reading the other 39 outputs' indexes would push 78 requests
+/// past it.
+#[tokio::test]
+async fn out_of_window_outputs_do_not_spend_the_request_limit() {
+    let groups: Vec<Group> = (0..40)
+        .map(|g| {
+            let hour = HOUR + g;
+            Group::new(
+                hour,
+                vec![vec![
+                    row(at_in(hour, 10), "error", "u1"),
+                    row(at_in(hour, 11), "error x", "u1"),
+                ]],
+                2,
+            )
+        })
+        .collect();
+    let fx = fixture_groups(&groups, None, &[]).await;
+    let sql = format!(
+        "{} AND ts BETWEEN to_timestamp_nanos({}) AND to_timestamp_nanos({})",
+        has_word("error"),
+        at(10),
+        at(11)
+    );
+    let on = parity(&fx, &sql, fx.whole(), false).await;
+    assert_eq!(on.count, 2);
+    assert_planned(&on);
+    let s = on.shortcut();
+    assert_eq!(s.outputs.iter().map(|(_, n)| n).sum::<u64>(), 1, "{s:?}");
+    assert_eq!(s.outputs_of(CountIndexOutcome::Covered), 1, "{s:?}");
+    assert_eq!(s.rows_total_outputs, 1, "{s:?}");
+    assert_eq!(s.probe_get_requests, 2, "{s:?}");
+    assert_eq!(on.cidx_gets(), 2, "{:?}", on.requests);
+
+    // The scan reads the first output's one data object; the shortcut reads
+    // its tail and DICT block instead, one request more, and nothing for the
+    // other 39 outputs.
+    fx.store.take();
+    let off = budget_executor(&fx.store, false, RequestLimit::Unlimited)
+        .execute(TENANT, &request(&sql, fx.now, fx.whole(), false))
+        .await
+        .expect("the scan");
+    let scan_reads = fx.store.take().iter().filter(|r| r.is_read()).count() as u64;
+    assert_eq!(off.accounting.total_s3_requests(), scan_reads);
+    let reads = unlimited_reads(&fx, &sql, fx.whole()).await;
+    assert_eq!(reads.len() as u64, scan_reads + 1, "{reads:?}");
+    let limit = scan_reads + 1;
+    for switch in [false, true] {
+        fx.store.take();
+        let outcome = budget_executor(&fx.store, switch, RequestLimit::Bounded(limit))
+            .execute(TENANT, &request(&sql, fx.now, fx.whole(), false))
+            .await
+            .unwrap_or_else(|e| panic!("switch {switch}, limit {limit}: {e:?}"));
+        assert_eq!(count_of(&outcome, &sql), 2, "switch {switch}");
+        assert_eq!(outcome.stats.count_index.is_some(), switch);
+    }
 }
 
 /// `ts >= 20 s AND ts < 10 s` selects nothing: 0, planned as today.
