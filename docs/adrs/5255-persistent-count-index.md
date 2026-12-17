@@ -562,7 +562,9 @@ and the container do not depend on S1c and proceed in parallel with it.
   `into_encoded` produces the bytes. At server-default part sizes the probe
   path is the common one.
   - Every encode of a final part, probe or not, stages its per-block counts
-    beside its bytes.
+    beside its bytes. (Since amended: a probe stages nothing, and the part
+    it closes has its counts read back from its bytes; see the probe
+    read-back amendment below.)
   - A probe that decides not to close discards its staging at once
     (`schedule_next_probe` re-probes a growing part), so at most one
     staging per open part is held.
@@ -1475,3 +1477,55 @@ states, and the operator order in decision 6's table is the only order the
 code accepts. Tests: `rewrite_record_2_needs_compaction_record_3` and
 `activate_family_checks_order_inside_cas` (#5270).
 
+## Amendment (2026-12-17): probes stage nothing; a probe-closed part is read back
+
+<!-- amendment-applies: sections="7. The builder inside compaction" pointer="probe read-back amendment" -->
+
+Decision 7 had every encode of a final part stage its counts, the
+stored-target probe included, and a probe that did not close the part drop
+its staging. On the S1c census with a 5.5 MB stored cap, that staging added
+43.9 and 75.6 microseconds of CPU per row on two LogHub tenants (2,443 and
+1,264 probe encodes per compaction), against 0.77 and 1.84 on the same
+tenants with no probe encodes (#5263 comment 7821059471). Decision 11's
+STOP band for build CPU is above 4 microseconds per row.
+
+What changes, under "Counts follow the bytes that are PUT":
+
+- A stored-target probe encodes with no sink and stages nothing.
+- When a probe's bytes close the part, those bytes are still the published
+  object, with no second encode. Its counts are staged by reading the bytes
+  back: each block in order, decoding `ts`, `stream_ref` and `body` only,
+  one block at a time, and handing each row's body tokens to the same
+  staging the writer's sink fills. A row still counts once per distinct
+  token. Test `read_back_counts_follow_probe_closed_parts`, on clustered
+  inputs whose parts the writer re-sorts by key, with one part closed by
+  its first probe and others after several, asserts that every term's count
+  in every block equals the scan of the published parts.
+- A part closed by a memory-target close, and the trailing part, stage
+  during the encode that produces their bytes, as before. Level-1 runs get
+  no sink, as before.
+- One staging is opened per published part. Test
+  `probes_stage_nothing_and_closing_probes_are_not_reencoded` asserts, on
+  a fixture with 27 probes over 5 parts, that `count_index_stagings` is the
+  part count and `count_index_published_encodes` is the probes plus one per
+  part no probe closed.
+
+Why read the bytes back instead of staging from the part's buffered
+records: the writer re-sorts a part by the output's clustering and cuts its
+blocks on an estimated byte size as well as a record count, inside the RLOG
+writer. The compactor cannot tell which records a block holds without
+re-implementing both, and a copy that drifted would put counts in the wrong
+blocks. The bytes that are PUT say it exactly.
+
+What it costs instead: a probe-closed part's bodies are tokenized twice,
+once by the probe's token bloom and once on read-back, and its body column
+is decompressed once more. That replaces one staging per probe with one
+read-back per probe-closed part. Its CPU per row is predicted, not
+measured; S1c re-measures it. "One tokenization" in decision 7 holds for
+parts closed by their own encode only.
+
+Memory: the read-back's decoded block, its records and their bodies, is
+charged to the builder's share as soon as it is decoded and released once
+its rows are staged; a share that cannot hold it abandons the index with
+`StagingOverflow`. The reader's decoded directories are not charged. A
+read-back reserves no value-cache memo, since no writer runs.

@@ -10,19 +10,19 @@
 //! once per published part, through a [`PartStaging`]. A part encoded to be
 //! closed (a memory-target close or the trailing part) stages through the
 //! RLOG writer's [`BodyTokenSink`] during that encode. A stored-target probe
-//! encodes with no sink, since most probes do not close the part; the probe
-//! that does close it has its bytes read back ([`stage_object`]), block by
-//! block, so the staged counts describe exactly the rows of each block of
-//! those bytes. When a part closes its staging is committed, in part-index
+//! encodes with no sink; a probe whose bytes close the part has them read
+//! back ([`stage_object`]), block by block, so the staged counts describe
+//! exactly the rows of each block of those bytes. When a part closes its staging is committed, in part-index
 //! order. At the end of the output the workers' builders merge, each worker's
 //! blocks placed at the ordinal of its first part ([`merge_output`]).
 //!
 //! Everything the index adds to a compaction is charged to the builder's
-//! share before it is allocated: the builder's table, filter and staged
-//! counts, the writer's value-cache memo of every encode in flight, each
-//! staging's row token buffers, the one block a read-back holds decoded, and
-//! the worker's part of the merge scratch. The read-back block is charged as
-//! soon as it is decoded, before any of its rows is staged.
+//! share: the builder's table, filter and staged counts, the writer's
+//! value-cache memo of every encode in flight, each staging's row token
+//! buffers, the one block a read-back holds decoded, and the worker's part of
+//! the merge scratch. Each is charged before it is allocated, except the
+//! read-back block, which is charged as soon as it is decoded and before any
+//! of its rows is staged; the reader's decoded directories are not charged.
 //! A charge that does not fit abandons the output's index. No failure of the
 //! index fails the compaction: a share too small to start reports
 //! `NotBuilt`, and every later fault abandons the index.
