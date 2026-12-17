@@ -5070,6 +5070,7 @@ dependencies = [
  "rand 0.10.2",
  "ravel-alerting",
  "ravel-catalog",
+ "ravel-codec",
  "ravel-commit",
  "ravel-cpu-gate",
  "ravel-fleet",

@@ -1,0 +1,606 @@
+//! The count-index builder inside compaction
+//! (docs/adrs/5255-persistent-count-index.md decisions 1 and 7).
+//!
+//! Only compaction of a logs output builds ([`plan_for`]); any other signal
+//! reports [`CountIndexResult::NotBuilt`]. Each sink that writes published L1
+//! parts holds one [`CountIndexWorker`]: a single-level merge one, and each
+//! level-2 range worker its own, with an equal share of
+//! [`CompactorConfig::count_index_builder_budget_bytes`] ([`workers`]).
+//! Level-1 runs hold none. Every encode of a final part, the stored-target
+//! probe included, stages its per-block body-token counts through a
+//! [`PartStaging`] passed to the RLOG writer as its [`BodyTokenSink`]. A
+//! staging whose encode is not the one PUT is dropped, which releases its
+//! reservation at once; when a part closes, the staging of the encode whose
+//! bytes are PUT is committed, in part-index order. At the end of the output
+//! the workers' builders merge, each worker's blocks placed at the ordinal of
+//! its first part ([`merge_output`]).
+//!
+//! Everything the index adds to a compaction is charged to the builder's
+//! share before it is allocated: the builder's table, filter and staged
+//! counts, the writer's value-cache memo of every encode in flight, each
+//! staging's row token buffers, and the worker's part of the merge scratch.
+//! A charge that does not fit abandons the output's index. No failure of the
+//! index fails the compaction: a share too small to start reports
+//! `NotBuilt`, and every later fault abandons the index.
+//!
+//! The result is held in memory only: nothing here encodes or PUTs an index
+//! object or sets a record field.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use ravel_codec::bloom::VALUE_MEMO_BYTES;
+use ravel_codec::count_index::{
+    AbandonCause, CountIndexBuilder, CountIndexError, CountIndexOutput, CountIndexStats,
+    StagedPart, WorkerResult, merge_scratch_bytes, merge_workers,
+};
+use ravel_codec::tokenizer::TOKENIZER_ID;
+use ravel_logseg::BodyTokenSink;
+use ravel_logseg::bloom::TokenSink;
+use ravel_types::Signal;
+
+use crate::CompactorConfig;
+
+/// [`CountIndexResult::NotBuilt`] reason: the scatter route writes the output
+/// and builds no index.
+pub const NOT_BUILT_SCATTER: &str = "scatter";
+/// [`CountIndexResult::NotBuilt`] reason: the output is not of the logs
+/// signal (decision 1).
+pub const NOT_BUILT_SIGNAL: &str = "signal_not_logs";
+/// [`CountIndexResult::NotBuilt`] reason: a builder's share of the budget is
+/// under the builder's minimum, or cannot hold its part of the merge scratch.
+pub const NOT_BUILT_SHARE_TOO_SMALL: &str = "share_too_small";
+
+/// What one compaction output's count index came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountIndexResult {
+    /// The builders ran over every published part. `abandoned` is set on an
+    /// output whose index was abandoned, which then holds no terms; an
+    /// abandoned builder stages no later part, so its `total_blocks` may count
+    /// only the blocks committed before.
+    Built(CountIndexOutput),
+    /// The output got no index and its parts carry no counts: `reason` is
+    /// [`NOT_BUILT_SCATTER`], [`NOT_BUILT_SIGNAL`] or
+    /// [`NOT_BUILT_SHARE_TOO_SMALL`].
+    NotBuilt { reason: &'static str },
+}
+
+/// Where compaction leaves each output's [`CountIndexResult`] and counts
+/// abandoned indexes, for tests and the census (#5263). Installed through
+/// [`CompactorConfig::count_index_report`]; clones share one report.
+#[derive(Clone, Debug, Default)]
+pub struct CountIndexReport {
+    inner: Arc<ReportInner>,
+}
+
+#[derive(Debug, Default)]
+struct ReportInner {
+    abandoned: AtomicU64,
+    outputs: Mutex<Vec<CountIndexResult>>,
+}
+
+impl CountIndexReport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `count_index_abandoned`: outputs whose index was abandoned.
+    pub fn count_index_abandoned(&self) -> u64 {
+        self.inner.abandoned.load(Ordering::Relaxed)
+    }
+
+    /// Every output's result recorded so far, oldest first, leaving none.
+    pub fn take_outputs(&self) -> Vec<CountIndexResult> {
+        std::mem::take(&mut *lock(&self.inner.outputs))
+    }
+
+    pub(crate) fn record(&self, result: CountIndexResult) {
+        if let CountIndexResult::Built(out) = &result
+            && out.abandoned.is_some()
+        {
+            self.inner.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+        lock(&self.inner.outputs).push(result);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a compaction output builds a count index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexPlan {
+    /// `count_index_build` is off: no builder runs and nothing is reported.
+    Off,
+    Build,
+    /// The build is on and this output gets none, for the reason given.
+    NotBuilt(&'static str),
+}
+
+/// The plan for a compaction output of `signal`: only logs outputs build
+/// (decision 1), and only with `count_index_build` on.
+pub(crate) fn plan_for(config: &CompactorConfig, signal: Signal) -> IndexPlan {
+    if !config.count_index_build {
+        IndexPlan::Off
+    } else if signal != Signal::Logs {
+        IndexPlan::NotBuilt(NOT_BUILT_SIGNAL)
+    } else {
+        IndexPlan::Build
+    }
+}
+
+/// The `count` workers an output's `plan` starts with, each with an equal
+/// share of `budget`, and the result to report for an output that starts
+/// none while the build is on.
+pub(crate) fn start(
+    plan: IndexPlan,
+    budget: u64,
+    count: usize,
+) -> (Vec<CountIndexWorker>, Option<CountIndexResult>) {
+    let not_built = |reason| Some(CountIndexResult::NotBuilt { reason });
+    match plan {
+        IndexPlan::Off => (Vec::new(), None),
+        IndexPlan::NotBuilt(reason) => (Vec::new(), not_built(reason)),
+        IndexPlan::Build => match workers(budget, count) {
+            Ok(ws) => (ws, None),
+            Err(reason) => (Vec::new(), not_built(reason)),
+        },
+    }
+}
+
+/// The output's result: `not_built` when [`start`] gave one, else the merge
+/// of `done` over the `published` part indexes, else `None` (the build is
+/// off).
+pub(crate) fn finish_output(
+    not_built: Option<CountIndexResult>,
+    done: Vec<WorkerDone>,
+    published: &[u32],
+) -> Option<CountIndexResult> {
+    if not_built.is_some() {
+        return not_built;
+    }
+    if done.is_empty() {
+        return None;
+    }
+    Some(CountIndexResult::Built(merge_output(done, published)))
+}
+
+/// `count` workers for one output, each with an equal share of `budget`, or
+/// the [`CountIndexResult::NotBuilt`] reason when a share is too small.
+pub(crate) fn workers(
+    budget: u64,
+    count: usize,
+) -> std::result::Result<Vec<CountIndexWorker>, &'static str> {
+    let count = count.max(1);
+    let share = budget / count as u64;
+    (0..count)
+        .map(|_| CountIndexWorker::new(share, count))
+        .collect()
+}
+
+struct WorkerState {
+    builder: CountIndexBuilder,
+    /// Each committed part's index and block count, in commit order.
+    parts: Vec<(u32, u64)>,
+    /// This worker's part of the merge scratch, reserved until the merge.
+    scratch: u64,
+}
+
+/// One sink's builder: a single-level merge's, or one level-2 range
+/// worker's.
+pub(crate) struct CountIndexWorker {
+    state: Arc<Mutex<WorkerState>>,
+}
+
+/// An encode's staging, shared with the encode task while it runs.
+pub(crate) type StagingSlot = Arc<Mutex<PartStaging>>;
+
+impl CountIndexWorker {
+    /// One of `workers` builders of an output, holding at most
+    /// `share_bytes`. Its part of the merge scratch,
+    /// `merge_scratch_bytes(workers)` split evenly, is reserved from the
+    /// share at once. A share under the builder's minimum, or one that
+    /// cannot hold that reservation, is [`NOT_BUILT_SHARE_TOO_SMALL`].
+    pub(crate) fn new(share_bytes: u64, workers: usize) -> std::result::Result<Self, &'static str> {
+        let mut builder = CountIndexBuilder::new(share_bytes, TOKENIZER_ID)
+            .map_err(|_| NOT_BUILT_SHARE_TOO_SMALL)?;
+        let workers = workers.max(1) as u64;
+        let scratch = merge_scratch_bytes(workers as usize).div_ceil(workers);
+        builder
+            .reserve_external(scratch)
+            .map_err(|_| NOT_BUILT_SHARE_TOO_SMALL)?;
+        Ok(CountIndexWorker {
+            state: Arc::new(Mutex::new(WorkerState {
+                builder,
+                parts: Vec::new(),
+                scratch,
+            })),
+        })
+    }
+
+    /// A staging for one encode of a final part, with the writer's value
+    /// memo for that encode reserved; `None` once the builder has abandoned
+    /// the index, or when that reservation abandons it, and the encode then
+    /// runs with no sink.
+    pub(crate) fn stage(&self) -> Option<StagingSlot> {
+        let mut state = lock(&self.state);
+        state.builder.reserve_external(VALUE_MEMO_BYTES).ok()?;
+        let staged = state.builder.stage_part();
+        drop(state);
+        Some(Arc::new(Mutex::new(PartStaging {
+            worker: Arc::clone(&self.state),
+            staged: Some(staged),
+            row: Vec::new(),
+            ends: Vec::new(),
+            in_row: false,
+            memo_charged: VALUE_MEMO_BYTES,
+            buffers_charged: 0,
+            buffers_refused: false,
+            error: None,
+        })))
+    }
+
+    /// Commits the staging of the encode whose bytes are PUT as part
+    /// `part_index`; its encode must have ended. A staging still held, or one
+    /// the builder refused, abandons the index
+    /// ([`AbandonCause::BuilderError`]); the compaction goes on either way.
+    pub(crate) fn commit(&self, slot: StagingSlot, part_index: u32) {
+        let Ok(staging) = Arc::try_unwrap(slot) else {
+            self.abandon(AbandonCause::BuilderError);
+            return;
+        };
+        let mut staging = staging.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let error = staging.error.take();
+        let staged = staging.staged.take();
+        staging.release_charges();
+        drop(staging);
+        let mut state = lock(&self.state);
+        let Some(staged) = staged else {
+            state.builder.abandon_with(AbandonCause::BuilderError);
+            return;
+        };
+        if error.is_some() {
+            let _ = state.builder.discard_staged(staged);
+            state.builder.abandon_with(AbandonCause::BuilderError);
+            return;
+        }
+        let blocks = staged.blocks();
+        match state.builder.commit_staged(staged) {
+            Ok(()) | Err(CountIndexError::Abandoned(_)) => {}
+            Err(_) => state.builder.abandon_with(AbandonCause::BuilderError),
+        }
+        state.parts.push((part_index, blocks));
+    }
+
+    fn abandon(&self, cause: AbandonCause) {
+        lock(&self.state).builder.abandon_with(cause);
+    }
+
+    /// Ends the worker once every staging is committed or dropped, releasing
+    /// its merge-scratch reservation for the merge to spend. A staging that
+    /// outlived its sink abandons the index.
+    pub(crate) fn finish(self) -> WorkerDone {
+        match Arc::try_unwrap(self.state) {
+            Ok(state) => {
+                let mut state = state.into_inner().unwrap_or_else(PoisonError::into_inner);
+                state.builder.release_external(state.scratch);
+                let blocks = state.parts.iter().map(|p| p.1).sum();
+                WorkerDone {
+                    worker: state.builder.finish_worker().ok(),
+                    parts: state.parts,
+                    blocks,
+                }
+            }
+            Err(shared) => {
+                let state = lock(&shared);
+                WorkerDone {
+                    worker: None,
+                    parts: state.parts.clone(),
+                    blocks: state.parts.iter().map(|p| p.1).sum(),
+                }
+            }
+        }
+    }
+}
+
+/// A finished worker and the parts it committed. `worker` is `None` for a
+/// worker that could not be ended, which abandons the output.
+pub(crate) struct WorkerDone {
+    worker: Option<WorkerResult>,
+    parts: Vec<(u32, u64)>,
+    blocks: u64,
+}
+
+/// An abandoned output with no workers to report on.
+fn abandoned_output(cause: AbandonCause, total_blocks: u64) -> CountIndexOutput {
+    CountIndexOutput {
+        total_blocks,
+        terms: Vec::new(),
+        stats: CountIndexStats {
+            tokenizer: TOKENIZER_ID,
+            share_bytes: 0,
+            evictions: 0,
+            room_refusals: 0,
+            filter_refusals: 0,
+            peak_accounted_bytes: 0,
+            merge_peak_bytes: 0,
+            merge_dropped: 0,
+            passing_terms: 0,
+        },
+        abandoned: Some(cause),
+    }
+}
+
+/// Why `done` cannot be placed in OBJECTS order: each worker must have
+/// committed its parts in ascending part index, as one run of the published
+/// parts that no other worker's part interrupts, and together the workers
+/// must have committed exactly the `published` parts.
+fn placement_fault(done: &[WorkerDone], published: &[u32]) -> Option<AbandonCause> {
+    if done
+        .iter()
+        .any(|d| d.parts.windows(2).any(|w| w[0].0 >= w[1].0))
+    {
+        return Some(AbandonCause::CommitOrder);
+    }
+    let mut all: Vec<(u32, usize)> = done
+        .iter()
+        .enumerate()
+        .flat_map(|(w, d)| d.parts.iter().map(move |p| (p.0, w)))
+        .collect();
+    all.sort_unstable();
+    let mut want = published.to_vec();
+    want.sort_unstable();
+    if !all.iter().map(|p| p.0).eq(want.iter().copied()) {
+        return Some(AbandonCause::CommitMismatch);
+    }
+    // Each worker's parts are contiguous in part order: its worker id appears
+    // in one run.
+    let mut seen = vec![false; done.len()];
+    let mut prev = None;
+    for &(_, w) in &all {
+        if prev != Some(w) {
+            if seen.get(w).copied().unwrap_or(true) {
+                return Some(AbandonCause::CommitOrder);
+            }
+            if let Some(s) = seen.get_mut(w) {
+                *s = true;
+            }
+            prev = Some(w);
+        }
+    }
+    None
+}
+
+/// Merges the workers of one output whose published parts are `published`
+/// (their part indexes, any order). Each worker's first block goes at the sum
+/// of the blocks of every part before its first part, which is where OBJECTS
+/// lists it; a worker that committed nothing goes at 0. Parts committed out
+/// of order or not as published ([`placement_fault`]), a worker that could
+/// not be ended, and a merge the codec refuses all abandon the output rather
+/// than fail the compaction.
+pub(crate) fn merge_output(done: Vec<WorkerDone>, published: &[u32]) -> CountIndexOutput {
+    let total_blocks: u64 = done.iter().map(|d| d.blocks).sum();
+    let abandoned_already = done
+        .iter()
+        .any(|d| d.worker.as_ref().is_some_and(WorkerResult::is_abandoned));
+    let fault = if done.iter().any(|d| d.worker.is_none()) {
+        Some(AbandonCause::BuilderError)
+    } else if abandoned_already {
+        None
+    } else {
+        placement_fault(&done, published)
+    };
+    let mut workers = Vec::with_capacity(done.len());
+    let mut ordinals = Vec::with_capacity(done.len());
+    if fault.is_some() || abandoned_already {
+        // The output is abandoned: any ordinals that tile the blocks do.
+        let mut next = 0;
+        for d in done {
+            let Some(mut w) = d.worker else {
+                return abandoned_output(fault.unwrap_or(AbandonCause::BuilderError), total_blocks);
+            };
+            if let Some(cause) = fault {
+                w.abandon_with(cause);
+            }
+            ordinals.push(next);
+            next += w.blocks();
+            workers.push(w);
+        }
+    } else {
+        let mut all: Vec<(u32, u64)> = done.iter().flat_map(|d| d.parts.iter().copied()).collect();
+        all.sort_unstable();
+        for d in done {
+            let ordinal = d.parts.iter().map(|p| p.0).min().map_or(0, |first| {
+                all.iter()
+                    .take_while(|p| p.0 < first)
+                    .map(|p| p.1)
+                    .sum::<u64>()
+            });
+            let Some(w) = d.worker else {
+                return abandoned_output(AbandonCause::BuilderError, total_blocks);
+            };
+            ordinals.push(ordinal);
+            workers.push(w);
+        }
+    }
+    let scratch = merge_scratch_bytes(workers.len());
+    merge_workers(workers, &ordinals, scratch)
+        .unwrap_or_else(|_| abandoned_output(AbandonCause::BuilderError, total_blocks))
+}
+
+/// One encode's per-block counts, staged in its worker's builder as the
+/// writer hands over each row's body tokens. Dropping it uncommitted
+/// releases its reservation.
+pub(crate) struct PartStaging {
+    worker: Arc<Mutex<WorkerState>>,
+    staged: Option<StagedPart>,
+    /// The open row's tokens back to back, and where each ends.
+    row: Vec<u8>,
+    ends: Vec<usize>,
+    in_row: bool,
+    /// The writer's value memo for this encode, reserved in the builder.
+    memo_charged: u64,
+    /// The capacity bytes of `row` and `ends`, reserved in the builder.
+    buffers_charged: u64,
+    /// Set when growing the row buffers was refused: the builder has
+    /// abandoned the index, and rows are staged with no tokens.
+    buffers_refused: bool,
+    /// The first builder error other than abandonment; staging stops there
+    /// and the commit abandons the index.
+    error: Option<CountIndexError>,
+}
+
+impl PartStaging {
+    fn stage(
+        &mut self,
+        f: impl FnOnce(
+            &mut CountIndexBuilder,
+            &mut StagedPart,
+        ) -> std::result::Result<(), CountIndexError>,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some(staged) = self.staged.as_mut() else {
+            return;
+        };
+        let r = f(&mut lock(&self.worker).builder, staged);
+        if let Err(e) = r
+            && !matches!(e, CountIndexError::Abandoned(_))
+        {
+            self.error = Some(e);
+        }
+    }
+
+    fn row_bytes(&self) -> u64 {
+        (self.row.capacity() + self.ends.capacity() * size_of::<usize>()) as u64
+    }
+
+    /// Makes room for `token_len` more bytes and one more end, reserving
+    /// each new allocation in full, with the old one still counted, before
+    /// it is made. False when the builder refused: the buffers are freed.
+    fn grow_row_buffers(&mut self, token_len: usize) -> bool {
+        fn target(len: usize, cap: usize, more: usize) -> Option<usize> {
+            let need = len.checked_add(more)?;
+            (need > cap).then(|| cap.saturating_mul(2).max(need).max(64))
+        }
+        let row = target(self.row.len(), self.row.capacity(), token_len);
+        let ends = target(self.ends.len(), self.ends.capacity(), 1);
+        if row.is_none() && ends.is_none() {
+            return true;
+        }
+        let new_bytes = row.unwrap_or(0) as u64 + (ends.unwrap_or(0) * size_of::<usize>()) as u64;
+        if lock(&self.worker)
+            .builder
+            .reserve_external(new_bytes)
+            .is_err()
+        {
+            self.refuse_buffers();
+            return false;
+        }
+        let grown = row.is_none_or(|cap| self.row.try_reserve_exact(cap - self.row.len()).is_ok())
+            && ends.is_none_or(|cap| self.ends.try_reserve_exact(cap - self.ends.len()).is_ok());
+        let held = self.buffers_charged + new_bytes;
+        let now = self.row_bytes();
+        let mut state = lock(&self.worker);
+        let settled = if !grown {
+            false
+        } else if now > held {
+            state.builder.reserve_external(now - held).is_ok()
+        } else {
+            state.builder.release_external(held - now);
+            true
+        };
+        drop(state);
+        if settled {
+            self.buffers_charged = now;
+            true
+        } else {
+            self.buffers_charged = held;
+            lock(&self.worker)
+                .builder
+                .abandon_with(AbandonCause::StagingOverflow);
+            self.refuse_buffers();
+            false
+        }
+    }
+
+    /// Frees the row buffers and releases their reservation; rows from here
+    /// on are staged with no tokens.
+    fn refuse_buffers(&mut self) {
+        self.buffers_refused = true;
+        self.row = Vec::new();
+        self.ends = Vec::new();
+        let charged = std::mem::take(&mut self.buffers_charged);
+        lock(&self.worker).builder.release_external(charged);
+    }
+
+    /// Frees the row buffers and releases them and the memo, for an encode
+    /// that has ended.
+    fn release_charges(&mut self) {
+        self.row = Vec::new();
+        self.ends = Vec::new();
+        let charged =
+            std::mem::take(&mut self.buffers_charged) + std::mem::take(&mut self.memo_charged);
+        lock(&self.worker).builder.release_external(charged);
+    }
+
+    fn close_row(&mut self) {
+        if !std::mem::replace(&mut self.in_row, false) {
+            return;
+        }
+        let row = std::mem::take(&mut self.row);
+        let ends = std::mem::take(&mut self.ends);
+        let mut start = 0;
+        let tokens = ends.iter().map(|&end| {
+            let t = row.get(start..end).unwrap_or_default();
+            start = end;
+            t
+        });
+        self.stage(|b, s| b.stage_row(s, tokens));
+        self.row = row;
+        self.row.clear();
+        self.ends = ends;
+        self.ends.clear();
+    }
+}
+
+impl TokenSink for PartStaging {
+    fn token(&mut self, token: &[u8]) {
+        if self.in_row && !self.buffers_refused && self.grow_row_buffers(token.len()) {
+            self.row.extend_from_slice(token);
+            self.ends.push(self.row.len());
+        }
+    }
+}
+
+impl BodyTokenSink for PartStaging {
+    fn begin_block(&mut self) {
+        self.close_row();
+        self.stage(|b, s| b.stage_begin_block(s));
+    }
+
+    fn begin_row(&mut self) {
+        self.close_row();
+        self.in_row = true;
+    }
+
+    fn end_block(&mut self) {
+        self.close_row();
+        self.stage(|b, s| b.stage_end_block(s));
+    }
+}
+
+impl Drop for PartStaging {
+    fn drop(&mut self) {
+        self.release_charges();
+        if let Some(staged) = self.staged.take() {
+            let _ = lock(&self.worker).builder.discard_staged(staged);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests;

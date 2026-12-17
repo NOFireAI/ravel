@@ -320,6 +320,8 @@ use crate::scratch_root::{EstablishedRoot, ScratchRoot};
 use crate::unit_cpu::UnitCpu;
 use ravel_cpu_gate::ReadSite;
 
+pub(crate) mod count_index;
+use count_index::{CountIndexResult, CountIndexWorker, IndexPlan, StagingSlot};
 mod scatter;
 mod scatter_build;
 mod scatter_emit;
@@ -555,7 +557,30 @@ impl SegmentCodec for RlogCodec {
             &mut |_| Ok(true),
         )
         .await?;
+        if let Some(result) = merged.count_index {
+            note_count_index(config, bucket, result);
+        }
         Ok(merged.parts)
+    }
+}
+
+/// Logs an abandoned count index and leaves the output's result in the
+/// installed report (ADR-5255 decision 7). The compaction itself goes on
+/// either way.
+fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: CountIndexResult) {
+    if let CountIndexResult::Built(out) = &result
+        && let Some(cause) = out.abandoned
+    {
+        tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            cause = %cause,
+            "count index abandoned for this compaction output; the output is published without it"
+        );
+    }
+    if let Some(report) = &config.count_index_report {
+        report.record(result);
     }
 }
 
@@ -1250,6 +1275,9 @@ pub(crate) struct MergeOutput {
     pub input_record_count: u64,
     /// Records the filter kept, so the ones actually pushed into a part.
     pub output_record_count: u64,
+    /// The output's count index, when compaction built one, or why it did not
+    /// when `count_index_build` asked for one; `None` otherwise.
+    pub count_index: Option<CountIndexResult>,
 }
 
 /// The shared k-way block-streaming merge: every input's records, in
@@ -1285,6 +1313,11 @@ pub(crate) struct MergeOutput {
 /// them. When compaction's part PUT answers `AlreadyExists`, the returned
 /// [`BuiltPart::put_already_existed`] flags it for the caller's post-publish
 /// HEAD verification, since a dropped-bytes part cannot be repaired from RAM.
+///
+/// This route runs with the geometry check off and builds no count index,
+/// whatever `count_index_build` says. The erasure rewrite and the force-2
+/// re-encode reach the merge through it, so they publish without one though
+/// ADR-5255 decision 7 lists them as builders; #5268 adds them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_catalogs(
     store: &dyn ObjectStoreBackend,
@@ -1502,6 +1535,15 @@ async fn merge_catalogs_with_geometry(
         )?),
         RangeCut::Off => None,
     };
+    // Only compaction asks for the D0 refusal, and only compaction of a logs
+    // output builds a count index (ADR-5255 decisions 1 and 7). The erasure
+    // rewrite and the force-2 re-encode reach this merge through
+    // `merge_catalogs` with the check off and build none, though decision 7
+    // lists them; #5268 adds them.
+    let index_plan = match geometry {
+        GeometryCheck::Refuse(_) => count_index::plan_for(config, bucket.signal),
+        GeometryCheck::Off => IndexPlan::Off,
+    };
     // Only a bucket the D0 refusal would stop merges in two levels, and only
     // when the process has scratch to hold the runs (ADR-3853 D0, D1); every
     // other plan runs single-level as before. Only compaction asks for the
@@ -1529,9 +1571,16 @@ async fn merge_catalogs_with_geometry(
                 stream_ids: &stream_ids,
                 range_cut,
             };
-            if let scatter::ScatterOutcome::Built(merged) =
+            if let scatter::ScatterOutcome::Built(mut merged) =
                 scatter::scatter_merge(&unit, &output).await?
             {
+                merged.count_index = match index_plan {
+                    IndexPlan::Off => None,
+                    IndexPlan::Build => Some(CountIndexResult::NotBuilt {
+                        reason: count_index::NOT_BUILT_SCATTER,
+                    }),
+                    IndexPlan::NotBuilt(reason) => Some(CountIndexResult::NotBuilt { reason }),
+                };
                 return Ok(merged);
             }
         }
@@ -1554,9 +1603,12 @@ async fn merge_catalogs_with_geometry(
             &stream_ids,
             width_ns,
             output,
+            index_plan,
         )
         .await;
     }
+    let (index_workers, not_built) =
+        count_index::start(index_plan, config.count_index_builder_budget_bytes, 1);
     let mut sink = PartSink {
         store,
         bucket,
@@ -1581,6 +1633,7 @@ async fn merge_catalogs_with_geometry(
         stored_target: config.rlog_stored_target_bytes(),
         range,
         stop: None,
+        count_index: index_workers.into_iter().next(),
     };
     let mut counts = RecordCounts::default();
     merge_planned(
@@ -1594,11 +1647,20 @@ async fn merge_catalogs_with_geometry(
         &mut counts,
     )
     .await?;
-    let parts = sink.finish().await?;
+    let parts = sink.finish_parts().await?;
+    let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
+    let done = sink
+        .count_index
+        .take()
+        .map(CountIndexWorker::finish)
+        .into_iter()
+        .collect();
+    let count_index = count_index::finish_output(not_built, done, &published);
     Ok(MergeOutput {
         parts,
         input_record_count: counts.input,
         output_record_count: counts.output,
+        count_index,
     })
 }
 
@@ -2954,7 +3016,10 @@ impl ObjectStoreBackend for ScratchMeter {
 /// ([`RangeWindows`]), so every `W2` publishes the same parts. One range
 /// worker keeps up to `E` part builders in flight
 /// ([`level2_encode_builders`]); several encode inline (D3). Only
-/// compaction reaches this, and it keeps every record.
+/// compaction reaches this, and it keeps every record. `index_plan` is the
+/// output's count-index plan: each range worker builds with an equal share of
+/// the budget when it is [`IndexPlan::Build`].
+#[allow(clippy::too_many_arguments)]
 async fn two_level_merge(
     target: &TwoLevelTarget<'_>,
     scratch_root: &ScratchRoot,
@@ -2962,6 +3027,7 @@ async fn two_level_merge(
     stream_ids: &[LogStreamId],
     width_ns: i64,
     output: OutputSpec,
+    index_plan: IndexPlan,
 ) -> Result<MergeOutput> {
     let config = target.config;
     let inputs = catalogs.len();
@@ -3095,7 +3161,7 @@ async fn two_level_merge(
         free,
     };
     let merged = merge_in_unit(
-        target, catalogs, stream_ids, width_ns, output, &meter, &layout,
+        target, catalogs, stream_ids, width_ns, output, &meter, &layout, index_plan,
     )
     .await;
     // The free figure of an out-of-space refusal is read while the unit's runs
@@ -3734,6 +3800,8 @@ async fn level1_worker_groups(
             stored_target: u64::MAX,
             range: None,
             stop: None,
+            // A run is scratch, not a published part.
+            count_index: None,
         };
         let mut counts = RecordCounts::per_stream(group_streams.len());
         merge_planned(
@@ -4131,7 +4199,8 @@ struct Level2Work<'a> {
 /// pass to the next, across the worker's range boundaries too
 /// ([`PassCarry`]). `builders` keeps D3's encode pipeline; `None` encodes
 /// each closed part inline. The stop token is checked before each range and
-/// before each part PUT.
+/// before each part PUT. `count_index` is the worker's count-index builder,
+/// when the output builds one.
 async fn level2_worker_ranges(
     work: &Level2Work<'_>,
     assigned: std::ops::Range<usize>,
@@ -4139,7 +4208,8 @@ async fn level2_worker_ranges(
     plan: &MergePlan,
     output: OutputSpec,
     builders: Option<usize>,
-) -> Result<(Vec<BuiltPart>, RecordCounts)> {
+    count_index: Option<CountIndexWorker>,
+) -> Result<Level2Output> {
     let streams = level2_streams(work.ranges, &assigned);
     let base = streams.start;
     let stream_ids = &work.stream_ids[streams];
@@ -4185,6 +4255,7 @@ async fn level2_worker_ranges(
         stored_target: config.rlog_stored_target_bytes(),
         range: Some(cutter),
         stop: Some(work.stop),
+        count_index,
     };
     let mut counts = RecordCounts::default();
     let mut keep_all = |_: &LogRecord| -> Result<bool> { Ok(true) };
@@ -4277,7 +4348,9 @@ async fn level2_worker_ranges(
             "level-2 worker cut {cut} ranges from its records, assigned {assigned_count}"
         )));
     }
-    Ok((sink.finish().await?, counts))
+    let parts = sink.finish_parts().await?;
+    let index = sink.count_index.take().map(CountIndexWorker::finish);
+    Ok((parts, counts, index))
 }
 
 /// What every level-2 range worker of one two-level merge shares, owned so
@@ -4302,8 +4375,8 @@ struct Level2Shared {
 
 /// One level-2 range worker task: `worker` of `workers`, merging its
 /// contiguous share of the ranges ([`level2_assignment`]) under `config` and
-/// `plan`. An error stops every worker through the shared token and yields
-/// `None`.
+/// `plan`, building into `count_index` when given. An error stops every
+/// worker through the shared token and yields `None`.
 async fn level2_worker(
     shared: Arc<Level2Shared>,
     worker: usize,
@@ -4311,7 +4384,8 @@ async fn level2_worker(
     config: CompactorConfig,
     plan: MergePlan,
     output: OutputSpec,
-) -> Option<(Vec<BuiltPart>, RecordCounts)> {
+    count_index: Option<CountIndexWorker>,
+) -> Option<Level2Output> {
     let work = Level2Work {
         store: &shared.store,
         runs_store: &shared.runs_store,
@@ -4328,7 +4402,7 @@ async fn level2_worker(
         stop: &shared.stop,
     };
     let assigned = level2_assignment(shared.ranges.len(), workers, worker);
-    match level2_worker_ranges(&work, assigned, &config, &plan, output, None).await {
+    match level2_worker_ranges(&work, assigned, &config, &plan, output, None, count_index).await {
         Ok(done) => Some(done),
         Err(e) => {
             shared.stop.fail(e);
@@ -4341,13 +4415,18 @@ async fn level2_worker(
 /// dropped before they end.
 struct Level2Tasks(Vec<tokio::task::JoinHandle<Option<Level2Output>>>);
 
-/// One range worker's parts and the record counts it merged.
-type Level2Output = (Vec<BuiltPart>, RecordCounts);
+/// One range worker's parts, the record counts it merged, and its finished
+/// count-index builder when the index is built.
+type Level2Output = (
+    Vec<BuiltPart>,
+    RecordCounts,
+    Option<count_index::WorkerDone>,
+);
 
 impl Level2Tasks {
     /// Every worker's result. A worker task that panicked resumes the panic
     /// here, on the unit's task.
-    async fn join(&mut self, stop: &LevelStop) -> Vec<Option<(Vec<BuiltPart>, RecordCounts)>> {
+    async fn join(&mut self, stop: &LevelStop) -> Vec<Option<Level2Output>> {
         futures::future::join_all(self.0.iter_mut().map(|task| async move {
             match task.await {
                 Ok(done) => done,
@@ -4374,6 +4453,7 @@ impl Drop for Level2Tasks {
 
 /// Both levels of [`two_level_merge`], with the runs written through the
 /// unit's scratch `meter`.
+#[allow(clippy::too_many_arguments)]
 async fn merge_in_unit(
     target: &TwoLevelTarget<'_>,
     catalogs: &Arc<[RlogInputCatalog]>,
@@ -4382,6 +4462,7 @@ async fn merge_in_unit(
     output: OutputSpec,
     meter: &ScratchMeter,
     layout: &TwoLevelLayout,
+    index_plan: IndexPlan,
 ) -> Result<MergeOutput> {
     let config = target.config;
     let inputs = catalogs.len();
@@ -4665,6 +4746,14 @@ async fn merge_in_unit(
             ..config.clone()
         })
         .collect();
+    // Each range worker's builder gets an equal share of the merge's
+    // count-index budget (ADR-5255 decision 7).
+    let (index_workers, not_built) = count_index::start(
+        index_plan,
+        config.count_index_builder_budget_bytes,
+        level2_workers,
+    );
+    let mut index_workers = index_workers.into_iter();
     let stop = Arc::new(LevelStop::new(2));
     let done = if level2_workers == 1 {
         let work = Level2Work {
@@ -4694,6 +4783,7 @@ async fn merge_in_unit(
             plan,
             output,
             Some(builders),
+            index_workers.next(),
         )
         .await;
         if let Some(t) = tracker {
@@ -4741,6 +4831,7 @@ async fn merge_in_unit(
                             worker_config,
                             plan,
                             output,
+                            index_workers.next(),
                         )
                         .with_current_subscriber(),
                     )
@@ -4766,9 +4857,11 @@ async fn merge_in_unit(
     };
     let mut level2 = RecordCounts::default();
     let mut parts: Vec<BuiltPart> = Vec::new();
-    for (worker_parts, counts) in done {
+    let mut indexes = Vec::new();
+    for (worker_parts, counts, index) in done {
         level2.absorb(&counts)?;
         parts.extend(worker_parts);
+        indexes.extend(index);
     }
     parts.sort_by_key(|p| p.part.part_index);
     if level2.input != level1.output {
@@ -4777,10 +4870,13 @@ async fn merge_in_unit(
             level2.input, level1.output
         )));
     }
+    let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
+    let count_index = count_index::finish_output(not_built, indexes, &published);
     Ok(MergeOutput {
         parts,
         input_record_count: level1.input,
         output_record_count: level2.output,
+        count_index,
     })
 }
 
@@ -6153,6 +6249,12 @@ struct PartSink<'a> {
     /// The level-2 stop token of a range worker, checked before every part
     /// PUT; `None` everywhere else.
     stop: Option<&'a LevelStop>,
+    /// The count-index builder every encode of a published part stages into
+    /// (docs/adrs/5255-persistent-count-index.md decision 7); `None` with
+    /// `count_index_build` off, on a level-1 run, on every merge that is not
+    /// compaction of a logs output, and when the share was too small to start
+    /// a builder.
+    count_index: Option<CountIndexWorker>,
 }
 
 /// One level of a two-level merge, for the ledger's per-level pass and decode
@@ -6215,6 +6317,9 @@ struct PartLanding<'a> {
     /// The unit's CPU budget, which the part's read-back takes a permit of;
     /// `None` outside the scatter build stage.
     cpu: Option<&'a UnitCpu>,
+    /// The builder a part's staged counts commit into once its encode ends;
+    /// `None` where no count index is built.
+    count_index: Option<&'a CountIndexWorker>,
 }
 
 impl PartLanding<'_> {
@@ -6242,6 +6347,9 @@ impl PartLanding<'_> {
 
     async fn put(&self, part: PendingPart) -> Result<BuiltPart> {
         let (object, stats) = part.encoded.wait().await?;
+        if let (Some(worker), Some(slot)) = (self.count_index, part.staging) {
+            worker.commit(slot, part.part_index);
+        }
         finalize_part(
             self.store,
             self.bucket,
@@ -6272,7 +6380,14 @@ struct PendingPart {
     /// The builder's record bytes, charged as writer bytes in flight until
     /// the part is PUT.
     charged: u64,
+    /// The counts the encode producing these bytes stages; `None` where no
+    /// count index is built.
+    staging: Option<StagingSlot>,
 }
+
+/// A stored-target probe's bytes, reused as the closing object, and the
+/// counts that probe staged.
+type PreEncoded = ((Vec<u8>, WriteStats), Option<StagingSlot>);
 
 /// A closed part's encoded object and stats, or the task producing them.
 enum PendingEncode {
@@ -6338,7 +6453,7 @@ impl PartSink<'_> {
         // reached the target, carried to `flush` so the closing object is
         // encoded once, not re-encoded (the probe already produced the exact
         // bytes for this `part_index` and `input_set_hash`).
-        let mut stored_close: Option<(Vec<u8>, WriteStats)> = None;
+        let mut stored_close: Option<PreEncoded> = None;
         if let Some(cutter) = self.range.as_mut() {
             cutter.push();
         }
@@ -6367,8 +6482,11 @@ impl PartSink<'_> {
                     t.set_probe_bytes(part.estimate);
                 }
                 // The probe encode runs on the read gate (ADR-1702), sized by
-                // the part's stored-size estimate.
-                let probe_job = part.encode_clone_job(*self.input_set_hash, self.part_index);
+                // the part's stored-size estimate. Its counts are staged
+                // beside its bytes (ADR-5255 decision 7).
+                let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
+                let probe_job =
+                    part.encode_clone_job(*self.input_set_hash, self.part_index, staging.clone());
                 let probe = self
                     .config
                     .read_gate
@@ -6389,8 +6507,10 @@ impl PartSink<'_> {
                 let (object, stats) = probe?;
                 let encoded = object.len() as u64;
                 if encoded >= stored_target {
-                    stored_close = Some((object, stats));
+                    stored_close = Some(((object, stats), staging));
                 } else {
+                    // A probe that does not close discards its staging now.
+                    drop(staging);
                     part.schedule_next_probe(encoded, stored_target);
                 }
             }
@@ -6416,8 +6536,11 @@ impl PartSink<'_> {
     /// `pre_encoded` reuses the bytes a stored-target probe already produced for
     /// this part; `None` (a memory-target close or the trailing part) encodes
     /// the part here, consuming its records so no clone is made on the common
-    /// path.
-    async fn flush(&mut self, pre_encoded: Option<(Vec<u8>, WriteStats)>) -> Result<()> {
+    /// path. The counts committed for the part are those staged by the encode
+    /// whose bytes are PUT: the probe's staging with its bytes, else the
+    /// closing encode's (ADR-5255 decision 7, "Counts follow the bytes that
+    /// are PUT").
+    async fn flush(&mut self, pre_encoded: Option<PreEncoded>) -> Result<()> {
         // The `if let` (rather than an `unwrap`/`expect`) keeps the critical
         // path free of a panic path; a `None` here is a no-op, not a lie.
         if let Some(mut builder) = self.current.take() {
@@ -6432,16 +6555,20 @@ impl PartSink<'_> {
             let declared_accum = std::mem::take(&mut builder.declared_accum);
             if self.run.is_some() {
                 let encoded = match pre_encoded {
-                    Some(enc) => PendingEncode::Ready(enc),
-                    None => PendingEncode::Task(self.spawn_encode(builder)),
+                    Some((enc, _)) => PendingEncode::Ready(enc),
+                    None => PendingEncode::Task(self.spawn_encode(builder, None)),
                 };
                 return self.put_run_part(encoded).await;
             }
             if self.pipeline.is_some() {
                 let charged = builder.estimate;
-                let encoded = match pre_encoded {
-                    Some(enc) => PendingEncode::Ready(enc),
-                    None => PendingEncode::Task(self.spawn_encode(builder)),
+                let (encoded, staging) = match pre_encoded {
+                    Some((enc, staging)) => (PendingEncode::Ready(enc), staging),
+                    None => {
+                        let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
+                        let task = self.spawn_encode(builder, staging.clone());
+                        (PendingEncode::Task(task), staging)
+                    }
                 };
                 let part = PendingPart {
                     encoded,
@@ -6450,25 +6577,33 @@ impl PartSink<'_> {
                     last_stream_id,
                     declared_accum,
                     charged,
+                    staging,
                 };
                 return self.queue_part(part).await;
             }
-            let (object, stats) = match pre_encoded {
-                Some(enc) => enc,
+            let ((object, stats), staging) = match pre_encoded {
+                Some(pre) => pre,
                 // The closing encode runs on the read gate (ADR-1702) as one
                 // job owning the builder, sized by its stored-size estimate.
                 None => {
                     let input_set_hash = *self.input_set_hash;
                     let part_index = self.part_index;
                     let size = builder.stored_estimate;
-                    self.config
+                    let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
+                    let job_staging = staging.clone();
+                    let encoded = self
+                        .config
                         .read_gate
                         .run(ReadSite::Compaction, size, move || {
-                            builder.into_encoded(&input_set_hash, part_index)
+                            builder.into_encoded(&input_set_hash, part_index, job_staging)
                         })
-                        .await??
+                        .await??;
+                    (encoded, staging)
                 }
             };
+            if let (Some(worker), Some(slot)) = (self.count_index.as_ref(), staging) {
+                worker.commit(slot, self.part_index);
+            }
             let built = finalize_part(
                 self.store,
                 self.bucket,
@@ -6545,6 +6680,7 @@ impl PartSink<'_> {
     fn spawn_encode(
         &self,
         builder: PartBuilder,
+        staging: Option<StagingSlot>,
     ) -> tokio::task::JoinHandle<Result<(Vec<u8>, WriteStats)>> {
         let gate = self.config.read_gate.clone();
         let input_set_hash = *self.input_set_hash;
@@ -6558,7 +6694,7 @@ impl PartSink<'_> {
                 probe.hold().await;
             }
             gate.run(ReadSite::Compaction, size, move || {
-                builder.into_encoded(&input_set_hash, part_index)
+                builder.into_encoded(&input_set_hash, part_index, staging)
             })
             .await?
         })
@@ -6634,6 +6770,7 @@ impl PartSink<'_> {
             tracker: self.tracker,
             stop: self.stop,
             cpu: None,
+            count_index: self.count_index.as_ref(),
         };
         let built = landing.land(part).await?;
         self.parts.push(built);
@@ -6642,8 +6779,9 @@ impl PartSink<'_> {
 
     /// Close the trailing part and yield every part built, in part-index order.
     /// A sink cutting ranges must have pushed exactly the records its cutter
-    /// owes: the windows were drawn from that count.
-    async fn finish(mut self) -> Result<Vec<BuiltPart>> {
+    /// owes: the windows were drawn from that count. The sink's count-index
+    /// worker, every part committed, stays for the caller to take.
+    async fn finish_parts(&mut self) -> Result<Vec<BuiltPart>> {
         if let Some(cutter) = &self.range
             && cutter.emitted != cutter.end
         {
@@ -6664,6 +6802,12 @@ impl PartSink<'_> {
             self.land_oldest().await?;
         }
         Ok(std::mem::take(&mut self.parts))
+    }
+
+    /// [`Self::finish_parts`] for a sink building no count index.
+    #[cfg(test)]
+    async fn finish(mut self) -> Result<Vec<BuiltPart>> {
+        self.finish_parts().await
     }
 
     /// Close a level-1 sink's trailing part and yield its run's scratch keys,
@@ -7386,10 +7530,14 @@ impl PartBuilder {
     /// the caller reuses the job's bytes as the closing object (they are
     /// byte-identical to what [`Self::into_encoded`] would produce for the same
     /// `part_index`, the encode being deterministic).
+    ///
+    /// `staging`, when given, receives the encode's per-block body-token
+    /// counts (docs/adrs/5255-persistent-count-index.md decision 7).
     fn encode_clone_job(
         &self,
         input_set_hash: [u8; 32],
         part_index: u32,
+        staging: Option<StagingSlot>,
     ) -> impl FnOnce() -> Result<(Vec<u8>, WriteStats)> + Send + 'static {
         let identity = self.identity;
         let indexed_fields = self.indexed_fields.clone();
@@ -7404,16 +7552,18 @@ impl PartBuilder {
                 &writer,
                 records,
             )?;
-            Ok(w.finish_compacted_with_stats(1, input_set_hash.to_vec(), part_index)?)
+            Self::finish_part(w, &input_set_hash, part_index, staging)
         }
     }
 
     /// Encode this part, consuming the builder (no clone). Used to close a part
-    /// on the memory split target, or the trailing part.
+    /// on the memory split target, or the trailing part. `staging` is as for
+    /// [`Self::encode_clone_job`].
     fn into_encoded(
         self,
         input_set_hash: &[u8; 32],
         part_index: u32,
+        staging: Option<StagingSlot>,
     ) -> Result<(Vec<u8>, WriteStats)> {
         let PartBuilder {
             identity,
@@ -7430,7 +7580,24 @@ impl PartBuilder {
             &writer,
             records,
         )?;
-        Ok(w.finish_compacted_with_stats(1, input_set_hash.to_vec(), part_index)?)
+        Self::finish_part(w, input_set_hash, part_index, staging)
+    }
+
+    /// The L1 part encode both of the above end in, handing the body tokens
+    /// to `staging` when there is one.
+    fn finish_part(
+        w: RlogWriter,
+        input_set_hash: &[u8; 32],
+        part_index: u32,
+        staging: Option<StagingSlot>,
+    ) -> Result<(Vec<u8>, WriteStats)> {
+        let Some(slot) = staging else {
+            return Ok(w.finish_compacted_with_stats(1, input_set_hash.to_vec(), part_index)?);
+        };
+        let mut sink = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(w.finish_compacted_with_token_sink(1, input_set_hash.to_vec(), part_index, &mut *sink)?)
     }
 
     /// Schedule the next stored-target probe after one found the part still
@@ -16751,6 +16918,7 @@ mod tests {
         use crate::clock::Clock;
         use crate::{ClaimParticipant, MergeLiveBytes, RequestLedger, RunRequestReport};
 
+        mod count_index;
         mod heap_merge;
         mod scatter_differential;
 

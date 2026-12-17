@@ -20,7 +20,7 @@ use crate::block::{
     BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, BorrowedBlockInput, CellRef,
     ColumnPlan, FastMap, PageChoice, PageEncodeExecutor, RunCell,
 };
-use crate::bloom::BloomBuilder;
+use crate::bloom::{BloomBuilder, TokenSink};
 use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn, StrColumnDict};
 use crate::encoding::Enc;
 use crate::error::LogSegError;
@@ -159,6 +159,23 @@ pub struct RlogWriter {
     /// Set by [`RlogWriter::with_str_cell_rewrite`].
     #[cfg(test)]
     str_cell_rewrite: Option<StrCellRewrite>,
+}
+
+/// Receives the body column's word tokens for a count index
+/// (docs/adrs/5255-persistent-count-index.md decision 7, "One tokenization,
+/// counts before dedup"), through [`RlogWriter::finish_compacted_with_token_sink`].
+///
+/// For each block of the object, in block order: `begin_block`, then for each
+/// of the block's rows `begin_row` followed by that row's body tokens through
+/// [`TokenSink::token`], then `end_block`. A row's tokens come in tokenizer
+/// order with repeats, except on a value front-cache hit, where they are the
+/// distinct tokens memoized for the cached value
+/// ([`BloomBuilder::insert_text_sink`]). With token blooms off the writer
+/// tokenizes each body once for the sink alone.
+pub trait BodyTokenSink: TokenSink {
+    fn begin_block(&mut self);
+    fn begin_row(&mut self);
+    fn end_block(&mut self);
 }
 
 /// Which string columns BLOOM covers (ADR-2135 decision 5). A column outside
@@ -866,6 +883,30 @@ impl RlogWriter {
         encoder: BlockEncoder<'_>,
         timing: SectionTiming,
     ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        self.build_with_sink(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            encoder,
+            timing,
+            None,
+        )
+    }
+
+    /// [`Self::build`], handing each row's body tokens to `sink` when one is
+    /// given ([`BodyTokenSink`]).
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_sink(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+        layout: Layout,
+        encoder: BlockEncoder<'_>,
+        timing: SectionTiming,
+        sink: Option<&mut dyn BodyTokenSink>,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         // A config whose dynamic-column budget could assign an id past the
         // decoder's cap writes objects that cannot be read back. Refuse it here,
         // before any column is assigned, against the same shared cap the decoder
@@ -887,9 +928,18 @@ impl RlogWriter {
                 cluster,
                 encoder,
                 timing,
+                sink,
             );
         }
-        self.build_object(level, input_set_hash, part_index, layout, cluster, encoder)
+        self.build_object(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            cluster,
+            encoder,
+            sink,
+        )
     }
 
     /// Produces the whole object as an L1 compacted part, stamping the caller's
@@ -936,6 +986,29 @@ impl RlogWriter {
         .map(|(bytes, stats, _)| (bytes, stats))
     }
 
+    /// [`RlogWriter::finish_compacted_with_stats`] that hands every row's body
+    /// tokens to `sink` ([`BodyTokenSink`]). The object's bytes are those of
+    /// `finish_compacted_with_stats`.
+    pub fn finish_compacted_with_token_sink(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+        sink: &mut dyn BodyTokenSink,
+    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
+        let layout = self.layout();
+        self.build_with_sink(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            BlockEncoder::Inline,
+            SectionTiming::unread(),
+            Some(sink),
+        )
+        .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
     /// Like [`RlogWriter::finish_compacted_with_stats`], plus what the encode
     /// cost ([`EncodeStats`]): its wall time split by section, which a
     /// columnar writer times here in every build, and its blooms' staging
@@ -975,6 +1048,7 @@ impl RlogWriter {
     /// two are the footer's compaction-identity fields; every section is built
     /// identically, so identical records plus identical identity yield
     /// byte-identical output regardless of which entry point was used.
+    #[allow(clippy::too_many_arguments)]
     fn build_object(
         self,
         level: u32,
@@ -983,6 +1057,7 @@ impl RlogWriter {
         layout: Layout,
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
+        mut sink: Option<&mut dyn BodyTokenSink>,
     ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         if self.records.is_empty() {
             return Err(LogSegError::LimitExceeded("empty object".into()));
@@ -1404,9 +1479,29 @@ impl RlogWriter {
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
-            if self.token_blooms {
+            if let Some(s) = sink.as_deref_mut() {
+                s.begin_block();
+            }
+            if self.token_blooms || sink.is_some() {
                 for row in block_rows {
-                    builder.insert_text_str(COL_BODY, &row.body, EXACT_BLOOM_MAX);
+                    let body = row.body.as_str();
+                    match (self.token_blooms, sink.as_deref_mut()) {
+                        (true, None) => builder.insert_text_str(COL_BODY, body, EXACT_BLOOM_MAX),
+                        (true, Some(s)) => {
+                            s.begin_row();
+                            builder.insert_text_str_sink(COL_BODY, body, EXACT_BLOOM_MAX, s);
+                        }
+                        // No bloom to share the tokenization with: tokenize
+                        // the body once for the sink alone.
+                        (false, Some(s)) => {
+                            s.begin_row();
+                            crate::tokenizer::for_each_token(body, |tok| s.token(tok));
+                        }
+                        (false, None) => {}
+                    }
+                    if !self.token_blooms {
+                        continue;
+                    }
                     builder.insert_text_str(COL_SEVERITY_TEXT, &row.severity_text, EXACT_BLOOM_MAX);
                     for (cid, v) in &row.columns {
                         if let ColumnValue::Str(bytes) = v
@@ -1416,6 +1511,9 @@ impl RlogWriter {
                         }
                     }
                 }
+            }
+            if let Some(s) = sink.as_deref_mut() {
+                s.end_block();
             }
             bloom_probe::record(&builder);
             bloom_staging.add_block(builder.staging_counts());
@@ -1695,6 +1793,7 @@ impl RlogWriter {
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
         timing: SectionTiming,
+        mut sink: Option<&mut dyn BodyTokenSink>,
     ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         let mut clock = SectionClock::start(timing);
         let run_batches = &self.batches;
@@ -2784,11 +2883,32 @@ impl RlogWriter {
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
-            if self.token_blooms {
+            if let Some(s) = sink.as_deref_mut() {
+                s.begin_block();
+            }
+            if self.token_blooms || sink.is_some() {
                 for &g in block_rows {
-                    insert_text(&mut builder, COL_BODY, g_body[g]);
-                    insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
+                    let body = g_body[g];
+                    match (self.token_blooms, sink.as_deref_mut()) {
+                        (true, None) => insert_text(&mut builder, COL_BODY, body),
+                        (true, Some(s)) => {
+                            s.begin_row();
+                            insert_text_sink(&mut builder, COL_BODY, body, s);
+                        }
+                        // No bloom to share the tokenization with: tokenize
+                        // the body once for the sink alone.
+                        (false, Some(s)) => {
+                            s.begin_row();
+                            crate::tokenizer::for_each_token_bytes(body, |tok| s.token(tok));
+                        }
+                        (false, None) => {}
+                    }
+                    if self.token_blooms {
+                        insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
+                    }
                 }
+            }
+            if self.token_blooms {
                 // String-column bloom from the block's borrowed cells, fed
                 // column by column in block row order. The builder stages a
                 // set of distinct keys, so this sets the same bits as the row
@@ -2853,6 +2973,9 @@ impl RlogWriter {
                         }
                     }
                 }
+            }
+            if let Some(s) = sink.as_deref_mut() {
+                s.end_block();
             }
             bloom_probe::record(&builder);
             bloom_staging.add_block(builder.staging_counts());
@@ -4461,6 +4584,24 @@ fn insert_text(builder: &mut BloomBuilder, column_id: u32, bytes: &[u8]) {
         builder.insert_text(column_id, bytes, EXACT_BLOOM_MAX);
     } else {
         crate::tokenizer::for_each_token_bytes(bytes, |tok| builder.insert(column_id, tok));
+    }
+}
+
+/// [`insert_text`] that also hands each token to `sink`, before the builder's
+/// caches see it ([`BloomBuilder::insert_text_sink`]).
+fn insert_text_sink(
+    builder: &mut BloomBuilder,
+    column_id: u32,
+    bytes: &[u8],
+    sink: &mut dyn BodyTokenSink,
+) {
+    if bytes.len() <= EXACT_BLOOM_MAX {
+        builder.insert_text_sink(column_id, bytes, EXACT_BLOOM_MAX, sink);
+    } else {
+        crate::tokenizer::for_each_token_bytes(bytes, |tok| {
+            sink.token(tok);
+            builder.insert(column_id, tok);
+        });
     }
 }
 
