@@ -1532,3 +1532,196 @@ async fn no_refold_no_done() {
     assert_eq!(erasure_tick(mem.as_ref(), past + 4 * NS_PER_HOUR).await, 1);
     assert!(mem.head(&done_key).await.is_ok());
 }
+
+// --- ADR-5255 decision 8: the count index as a carrier -----------------------
+
+/// The compaction record of [`OLD_HOUR`]'s bucket and its key, after
+/// [`compact_bucket`] published it.
+async fn old_hour_compaction_record(
+    store: &dyn ObjectStoreBackend,
+) -> (String, ravel_proto::commit::v1::CompactionRecord) {
+    let b = old_bucket_for(Signal::Metrics);
+    let prefix =
+        keys::commit_shard_hour_prefix(&b.tenant_hash, b.signal, b.shard, b.ingest_hour_bucket)
+            .unwrap();
+    let mut found = Vec::new();
+    for meta in list_all(store, &prefix).await.unwrap() {
+        if matches!(
+            keys::partition_bucket_entry(&meta.key),
+            Ok(BucketEntry::CompactionRecord(_))
+        ) {
+            let record = ravel_commit::record::decode_compaction(&get_full(store, &meta.key).await)
+                .expect("compaction record");
+            found.push((meta.key, record));
+        }
+    }
+    assert_eq!(found.len(), 1, "one compaction record in the old hour");
+    found.remove(0)
+}
+
+/// Compact [`OLD_HOUR`], then give its record field 12, as a build with the
+/// count-index writer on would have published it, and PUT the index it names.
+/// Field 12 is outside the `input_set_hash` preimage, so the record keeps its
+/// key. Returns the record's `input_set_hash` and the index key.
+async fn compact_old_hour_with_index(
+    store: &dyn ObjectStoreBackend,
+    clock: &FixedClock,
+) -> (Vec<u8>, String) {
+    let outcome = compact_bucket(store, clock, &cfg(), &old_bucket_for(Signal::Metrics))
+        .await
+        .expect("compaction");
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { .. }),
+        "{outcome:?}"
+    );
+    let (key, mut record) = old_hour_compaction_record(store).await;
+    record.count_index = Some(ravel_proto::commit::v1::CountIndexRef {
+        kind: 1,
+        container_version: 1,
+        blake3: vec![0x5A; 32],
+        size: 64,
+    });
+    ravel_commit::record::stamp_compaction_format_version(&mut record);
+    assert_eq!(
+        record.format_version,
+        ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION
+    );
+    assert_eq!(keys::compaction_record_key_for(&record).unwrap(), key);
+    store
+        .put(
+            &key,
+            ravel_commit::record::encode_compaction(&record),
+            PutOptions::default(),
+        )
+        .await
+        .expect("republish the record with field 12");
+    let index_key = ravel_codec::didx::cidx_key(
+        &tenant_hash().0,
+        Signal::Metrics.key_prefix(),
+        SHARD,
+        OLD_HOUR,
+        record.input_set_hash.as_slice().try_into().unwrap(),
+        &[0x5A; 32],
+    )
+    .unwrap();
+    store
+        .put(&index_key, vec![0u8; 64].into(), PutOptions::default())
+        .await
+        .expect("put the index");
+    (record.input_set_hash, index_key)
+}
+
+/// The `input_set_hash` of every count-index reference the current metrics
+/// HEAD's part headers carry.
+async fn head_index_refs(store: &dyn ObjectStoreBackend) -> Vec<Vec<u8>> {
+    let head = read_head(store, Signal::Metrics).await;
+    let limits = ravel_catalog::PartLimits {
+        max_snapshot_part_bytes: ravel_catalog::DEFAULT_MAX_SNAPSHOT_PART_BYTES,
+    };
+    let mut out = Vec::new();
+    for part_ref in &head.parts {
+        let bytes = get_full(store, &part_ref.key).await;
+        let part = ravel_catalog::decode_part(bytes.as_ref(), &limits).expect("part decodes");
+        out.extend(
+            part.header
+                .count_indexes
+                .iter()
+                .map(|r| r.input_set_hash.clone()),
+        );
+    }
+    out
+}
+
+/// A fold names the compaction record's index in the part header. A rewrite
+/// supersedes the record, and a fold of a newer hour leaves the old hour
+/// unreconciled, so the header still names the index. The refold of the hour
+/// drops the superseded record's entries and the reference with them, while
+/// the index object itself is still in the store.
+///
+/// Rules out a fold that carries a header reference past the record's
+/// supersession (the refold would keep it), which would leave rule 1's entry
+/// check passing while HEAD still names a carrier of erased data.
+#[tokio::test]
+async fn refold_drops_superseded_index_ref() {
+    let signal = Signal::Metrics;
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    seed_two_hours(mem.as_ref(), signal).await;
+    let (input_set_hash, index_key) = compact_old_hour_with_index(mem.as_ref(), &clock).await;
+    fold_head(&mem, signal, created, 1, None).await;
+    assert_eq!(
+        head_index_refs(mem.as_ref()).await,
+        vec![input_set_hash.clone()]
+    );
+
+    let request = pending_in(signal, request_id_n(0), victim(signal));
+    run_rewrite_in(
+        mem.as_ref(),
+        &clock,
+        &old_bucket_for(signal),
+        std::slice::from_ref(&request),
+    )
+    .await;
+    fold_head(&mem, signal, created + 3 * NS_PER_HOUR, 2, None).await;
+    assert_eq!(
+        head_index_refs(mem.as_ref()).await,
+        vec![input_set_hash.clone()],
+        "a fold that does not re-list the hour carries the reference"
+    );
+
+    let report = refold(&mem, signal, created + 6 * NS_PER_HOUR, 3, &[OLD_HOUR]).await;
+    assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+    assert_eq!(head_index_refs(mem.as_ref()).await, Vec::<Vec<u8>>::new());
+    assert!(mem.head(&index_key).await.is_ok(), "the index object stays");
+}
+
+/// [`no_refold_no_done`] over a compacted hour whose record names a count
+/// index: no `.done` until the refold, exactly one after it, and the old
+/// index object is still in the store when it is written (ADR-4747 rule 2:
+/// completion does not wait for physical deletion).
+///
+/// Rules out a completion that waits for the index delete (no `.done` while
+/// the index object is present) and one that writes `.done` before the
+/// refold drops the entries and the reference.
+#[tokio::test]
+async fn done_needs_refold_not_index_delete() {
+    let signal = Signal::Metrics;
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    seed_two_hours(mem.as_ref(), signal).await;
+    let (input_set_hash, index_key) = compact_old_hour_with_index(mem.as_ref(), &clock).await;
+    let mut request = pending_in(signal, request_id_n(0), victim(signal));
+    request.request.created_unix_ns = created;
+    put_dreq(mem.as_ref(), &request).await;
+    fold_head(&mem, signal, created, 1, None).await;
+    assert_eq!(head_index_refs(mem.as_ref()).await, vec![input_set_hash]);
+
+    assert_eq!(
+        erasure_tick(mem.as_ref(), created).await,
+        0,
+        "the ack hour is open"
+    );
+    assert_eq!(
+        rewrite_record_keys(mem.as_ref(), &old_bucket_for(signal))
+            .await
+            .len(),
+        1,
+        "the first tick rewrote the old hour"
+    );
+    let past = created + CompactorConfig::default().protection_horizon_ns + NS_PER_HOUR;
+    assert_eq!(erasure_tick(mem.as_ref(), past).await, 0, "no refold yet");
+    let done_key = keys::erasure_completion_key(&tenant_hash(), signal, request_id_n(0)).unwrap();
+    assert!(mem.head(&done_key).await.is_err());
+
+    let report = refold(&mem, signal, past + NS_PER_HOUR, 2, &[OLD_HOUR]).await;
+    assert_eq!(report.refold_hours_reconciled, 1, "{report:?}");
+    assert_eq!(head_index_refs(mem.as_ref()).await, Vec::<Vec<u8>>::new());
+    assert_eq!(erasure_tick(mem.as_ref(), past + 2 * NS_PER_HOUR).await, 1);
+    assert!(mem.head(&done_key).await.is_ok());
+    assert!(
+        mem.head(&index_key).await.is_ok(),
+        "the superseded record's index is still in the store"
+    );
+}
