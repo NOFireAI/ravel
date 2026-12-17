@@ -591,6 +591,9 @@ version = "0.38.0"
 dependencies = [
  "blake3",
  "crc32c",
+ "hex",
+ "prost",
+ "ravel-proto",
  "thiserror",
  "zstd",
 ]
