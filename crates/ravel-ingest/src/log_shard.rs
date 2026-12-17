@@ -2536,9 +2536,11 @@ impl LogShardActor {
                     // This refusal cannot happen: every buffered batch is a write
                     // the router's `validate()` accepted, or a partition of one,
                     // a piece `submit_pieces` accepted (its `check_pieces` runs
-                    // the full `validate()` too), or a conversion
-                    // `try_from_rows` built, and a partition of a valid batch
-                    // validates. `validate()` covers a strict superset of what
+                    // the full `validate()` too), a conversion `try_from_rows`
+                    // built, or a merge of such batches (`merge_batches`, whose
+                    // output is the batch `append` builds from them and so
+                    // validates), and a partition of a valid batch validates.
+                    // `validate()` covers a strict superset of what
                     // `partition_columnar` refuses on (column lengths, stream
                     // refs, cell counts). A refusal is a bug, dropped loudly as
                     // a hand-back that cannot merge is below.
