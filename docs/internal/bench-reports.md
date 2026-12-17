@@ -1298,7 +1298,12 @@ in memory. Per output (`token_census::s1c`):
   (`s1c_time_cut_inputs_reach_the_two_level_route`). When an object leaves
   more than 2,097,152 decoded rows held, the seeder encodes its largest open
   inputs aside, and the inputs it writes are byte-identical to an unspilled
-  seed's (`s1c_spilled_inputs_are_the_unspilled_inputs`).
+  seed's (`s1c_spilled_inputs_are_the_unspilled_inputs`). A row whose key
+  falls outside the output's ingest hour, as when a loader set the observed
+  time to a historical event time, and a row keyed by its event timestamp
+  are each counted. Inputs cut over such rows are cut by event time, not
+  ingest order, so the order row below questions the run
+  (`out_of_hour_rows_make_order_experimental`).
 - The inputs are written with what compaction learns from its inputs, read
   from the served objects: the POSTINGS field names, the KEY_IDX fields, the
   declared columns their records carry (stamped on each input's commit
@@ -1348,13 +1353,14 @@ compactor override (`config_overrides=none` on a census run), the cell, and
 how parts closed. That is `probe` when every part but one per range closed on
 the stored-target probe, `memory_target` when none did, and `mixed`
 otherwise (`s1c::tests::part_closing_allows_one_end_per_range`). The
-`s1c_output` line holds the output's `route` (`single` or `two-level`) and
-`ranges`. The figure lines, each printed exactly once
+`s1c_output` line holds the output's `route` (`single` or `two-level`),
+`ranges`, `ts_fallback_rows` and `out_of_hour_rows`. The figure lines, each printed exactly once
 (`s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop`):
 `s1c_outputs`, `s1c_outputs_indexed`, `s1c_two_level_outputs`, `s1c_rows`,
 `s1c_blocks`,
 `s1c_live_bytes`, `s1c_index_bytes`, `s1c_exactness_mismatches`,
-`s1c_expect_rows.<token>` per `--expect-rows`, then per coverage token
+`s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` (each summed over
+outputs), `s1c_expect_rows.<token>` per `--expect-rows`, then per coverage token
 `s1c_<token>_outputs_indexed`, `s1c_<token>_rows_indexed` and
 `s1c_<token>_rows_scanned`, then `s1c_ci_share`, `s1c_tracked_peak_max`,
 `s1c_merge_peak_max`, `s1c_build_cpu_us_per_row`, `s1c_evicted_terms`,
@@ -1378,12 +1384,21 @@ The gated rows (`s1c::s1c_decide`):
 | `s1c_tracked_peak_max` | at most the budget | above it |
 | `s1c_build_cpu_us_per_row` | at most 2.5, at `--repeat` 5 or more | above 4, at `--repeat` 5 or more; below 5 repeats, or a negative value, is between |
 | `s1c_abandoned_outputs` | 0 | any with `--server-parts`; otherwise any is between |
-| `route`, with `--expect-route single` or `two-level` | every output on it | none; an output off it is between and listed |
+| `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
+| `w2` | `--level2-workers` given | none; without it W2 was derived on the census host and the row is between |
+| `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
 | `cell` | `--cell` given | none; without `--cell` it is between |
 
 The CPU row's 5-repeat floor is `s1c::tests::the_cpu_row_decides_only_at_five_repeats`,
 the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
-and the cell row `s1c::tests::no_cell_cannot_go`.
+an unchecked route `s1c::tests::route_any_cannot_go`, the w2 row
+`s1c::tests::no_pinned_w2_cannot_go`, the order band
+`s1c::tests::order_band_is_one_per_mille_of_each_output`, and the cell row
+`s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
+`--level2-workers`, and `--expect-route single` or `two-level`. The order
+row questions the measurement, not the index, so it never stops a cell. The
+`--fixture` tenant's hour-1 outputs hold rows whose observed times lie
+outside hour 1, so its order row is between.
 
 `--cell A|A2|C1|C2|D1|D2` sets what ADR-5255 registers for that cell. A and A2
 get `--expect-rows error=93638388` and `payment=2066686`. A gets
