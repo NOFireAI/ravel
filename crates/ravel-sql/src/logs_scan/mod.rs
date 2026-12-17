@@ -450,6 +450,7 @@ use crate::scan_budget::ScanBudget;
 use ravel_logseg::record::canonical_value_bytes;
 
 mod batch;
+mod count_index;
 mod limit_hint;
 mod partition_topk;
 mod plan;
@@ -467,6 +468,7 @@ use threshold::*;
 
 #[doc(hidden)]
 pub use batch::values_memo_build;
+pub(crate) use count_index::{CountIndexAnswer, CountIndexShape, outcome_names};
 pub(crate) use limit_hint::LogsLimitHint;
 pub(crate) use partition_topk::LogsPartitionTopK;
 pub(crate) use threshold::ConfirmTopKThreshold;
@@ -1670,6 +1672,21 @@ pub struct LogsScanExec {
     /// shared with its siblings, so partition 0 of two scans in one statement
     /// are two partitions.
     refetch_scan: u64,
+    /// The whole resolved snapshot and the parts the same resolve returned,
+    /// for the count-index shortcut ([`crate::count_index`]); set by the
+    /// provider only when `SqlConfig::count_index_reads` is on.
+    count_index: Option<Arc<CountIndexSource>>,
+}
+
+/// What the count-index reader needs beyond a logs scan's own fields: the
+/// unpruned snapshot the provider resolved (validity runs on unpruned
+/// groups, ADR-5255 decision 9), the [`SnapshotParts`] the same resolve
+/// returned (a value rebuilt with `SnapshotParts::new` carries no references)
+/// and the store the `.cidx` objects are read from.
+pub(crate) struct CountIndexSource {
+    pub(crate) snapshot: Arc<ravel_catalog::Snapshot>,
+    pub(crate) parts: SnapshotParts,
+    pub(crate) store: Arc<dyn ravel_object_store::ObjectStoreBackend>,
 }
 
 /// The next [`LogsScanExec::refetch_scan`].
@@ -2657,6 +2674,7 @@ impl LogsScanExec {
             budget: self.budget.clone(),
             key_index_route: self.key_index_route.clone(),
             refetch_scan: self.refetch_scan,
+            count_index: self.count_index.clone(),
         }
     }
 
@@ -2844,6 +2862,7 @@ impl LogsScanExec {
             reversed: Arc::new(std::sync::OnceLock::new()),
             key_index_route: None,
             refetch_scan: NEXT_REFETCH_SCAN.fetch_add(1, Ordering::Relaxed),
+            count_index: None,
         })
     }
 

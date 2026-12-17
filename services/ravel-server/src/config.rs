@@ -2865,6 +2865,19 @@ pub struct SqlArgs {
     #[arg(long, env = "RAVEL_SQL_SCAN_DECODE_INLINE")]
     pub sql_scan_decode_inline: bool,
 
+    /// Answer `SELECT count(*) FROM logs WHERE has_word(body, '<word>')`,
+    /// alone or ANDed with a `ts` range, from the count index (ADR-5255
+    /// decisions 9 and 12): outputs the index covers are counted from it,
+    /// reading the block index and edge blocks of objects that straddle the
+    /// `ts` window; outputs with a pending erasure read their in-window
+    /// blocks that hold the word and apply the erasure; every other output
+    /// falls back to the scan. Answers equal the scan's. Off by default,
+    /// which plans every statement as before. Meaningful only in a build
+    /// with the `sql` feature; inert
+    /// otherwise.
+    #[arg(long, env = "RAVEL_COUNT_INDEX_READS")]
+    pub count_index_reads: bool,
+
     /// Bounded ephemeral SQL spill (ADR-0954, amended by issue #2416). `auto`
     /// (default) spills an exactness-eligible query that exceeds its memory
     /// pool to the first configured source: the
@@ -5251,6 +5264,10 @@ pub struct QueryBudgets {
     /// their blocks inline rather than on the read CPU gate (issue #2795).
     /// Reaches [`crate::query::build_sql_state_with_parquet`]. Default `false`.
     pub sql_scan_decode_inline: bool,
+    /// `--count-index-reads`: plan eligible `has_word` counts over the count
+    /// index (ADR-5255 decision 12). Reaches
+    /// `ravel_sql::SqlConfig::count_index_reads`. Default `false`.
+    pub count_index_reads: bool,
     /// `--cache-bulk-scan-min-bytes`: the read-bytes threshold at or above
     /// which a filtered `logs` statement sent as SQL text reads as a bulk
     /// scan once its last successful execution read that much (ADR-3072's
@@ -5380,6 +5397,7 @@ impl Default for QueryBudgets {
             sql_parallel_final_aggregation: true,
             sql_bucketed_final_aggregation: false,
             sql_scan_decode_inline: false,
+            count_index_reads: false,
             sql_cache_bulk_scan_min_bytes: None,
             logs_block_range_threshold: None,
             logs_request_cost_bytes: None,
@@ -9524,6 +9542,7 @@ impl Cli {
             sql_parallel_final_aggregation: self.sql.sql_parallel_final_aggregation,
             sql_bucketed_final_aggregation: self.sql.sql_bucketed_final_aggregation,
             sql_scan_decode_inline: self.sql.sql_scan_decode_inline,
+            count_index_reads: self.sql.count_index_reads,
             sql_cache_bulk_scan_min_bytes: self.cache.cache_bulk_scan_min_bytes,
             logs_block_range_threshold: self.query.logs_block_range_threshold,
             logs_request_cost_bytes: self.query.logs_request_cost_bytes,
