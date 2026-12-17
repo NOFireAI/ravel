@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4ee19fb37e4030bf176f701d7e18ff4700143816aff62eaeeba7369ba543e430 # shrinks to streams = [[0, 5, 115, 99, 111, 112, 101, 0, 0]], rows = [(0, [("s", I64(0))]), (0, [("s", Bool(false))])], declared = [("s", 2)], emit = false, chunk = 1
+cc 971796f92845afdfee1ff2206301d0d0079c5e9a8a60bdba797298eb1b2f211d # shrinks to streams = [[0, 5, 115, 99, 111, 112, 101, 0, 0]], rows = [(0, [("b", I64(-9223372036854775808)), ("b", I64(0))]), (0, [])], declared = [("b", 2)], emit = false, chunk = 1

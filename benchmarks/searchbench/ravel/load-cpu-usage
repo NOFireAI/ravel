@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Cumulative user+system CPU seconds of the running ravel-server, from
+# /proc/<pid>/stat. The driver reads it before and after ./load (with
+# SEARCHBENCH_CPU=on) and adds the difference to the CPU of ./load's own
+# processes, which already covers every ravel-cli step the load runs; this
+# reports the one Ravel process the load uses outside that tree, the server
+# that answers the load's verification queries. Prints nothing when no server
+# runs, which the driver records as no reading.
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_STATE_DIR
+#
+# ./load restarts the server after declaring the typed columns; before that
+# restart it adds the retiring server's CPU to server-cpu-carry in the state
+# directory, and the reading is the live server's CPU plus that carry. The
+# carry is read before that server is stopped, so the CPU it spends shutting
+# down is not counted.
+# --live-only prints the live server's CPU alone.
+pid="$(sb_server_pid)"
+[ -n "$pid" ] || exit 0
+stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || exit 0
+hz="$(getconf CLK_TCK)"
+carry=0
+if [ "${1:-}" != --live-only ] && [ -f "$RAVEL_SB_STATE_DIR/server-cpu-carry" ]; then
+  carry="$(cat "$RAVEL_SB_STATE_DIR/server-cpu-carry")"
+fi
+# Fields after the parenthesised command name: utime and stime are the 12th
+# and 13th of them (fields 14 and 15 of the whole line).
+printf '%s\n' "${stat##*) }" | awk -v hz="$hz" -v carry="$carry" '{ printf "%.3f\n", ($12 + $13) / hz + carry }'

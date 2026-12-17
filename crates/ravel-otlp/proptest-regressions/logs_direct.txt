@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e30f1a6450d79c3e6920f94b6538ce174b29f5a5683af957a34f986eca76ea79 # shrinks to (req, shards) = (ExportLogsServiceRequest { resource_logs: [ResourceLogs { resource: None, scope_logs: [ScopeLogs { scope: Some(InstrumentationScope { name: "", version: "", attributes: [KeyValue { key: "a", value: Some(AnyValue { value: Some(StringValue("")) }), key_strindex: 0 }], dropped_attributes_count: 0 }), log_records: [LogRecord { time_unix_nano: 0, observed_time_unix_nano: 0, severity_number: Unspecified, severity_text: "", body: None, attributes: [], dropped_attributes_count: 0, flags: 0, trace_id: [], span_id: [], event_name: "" }], schema_url: "" }, ScopeLogs { scope: Some(InstrumentationScope { name: "", version: "", attributes: [], dropped_attributes_count: 0 }), log_records: [LogRecord { time_unix_nano: 0, observed_time_unix_nano: 0, severity_number: Unspecified, severity_text: "", body: None, attributes: [], dropped_attributes_count: 0, flags: 0, trace_id: [], span_id: [], event_name: "" }], schema_url: "" }], schema_url: "" }] }, 1), cuts = []

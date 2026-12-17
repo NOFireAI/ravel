@@ -1,0 +1,32 @@
+[package]
+name = "ravel-codec-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# cargo-fuzz requires the fuzz project to be its own workspace root so the
+# nightly/sanitizer build flags do not leak into the main workspace. An empty
+# [workspace] table detaches it from the parent workspace at crates/*.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# Seals a raw payload so the payload grammar is reached past its crc. Pinned to
+# the main workspace's version.
+crc32c = "0.6"
+
+# The .cidx decode path takes untrusted byte slices only, so no `arbitrary`
+# split is needed; the target derives the declared object size from a fixed
+# prefix of the fuzz buffer.
+[dependencies.ravel-codec]
+path = ".."
+
+[[bin]]
+name = "decode_cidx"
+path = "fuzz_targets/decode_cidx.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,120 @@
+[package]
+name = "ravel-logseg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Per-block bloom-construction timing (issue #1516; ADR-0104 decision 1 for the
+# feature-gated monotonic seam, decision 2 for the `bloom` stage itself). Off
+# by default: with it off, `WriteStats` carries no bloom timing field and no
+# `Instant` is read in the block-write loop, except by a columnar write asked
+# for its section times (`RlogWriter::finish_compacted_with_encode_stats`),
+# which reads them with or without the feature. On, `RlogWriter` measures
+# each block's `BloomBuilder` insert-plus-`finish` window and reports the
+# per-object sum and block count
+# through `WriteStats::bloom_total_ns` and `WriteStats::bloom_blocks` for
+# `ravel-ingest` to fold into its `LogStage::Bloom` accumulator. Enabled
+# transitively by `ravel-ingest/stage-timing`.
+#
+# With it on, a columnar build's section clock also laps the writer thread's
+# CPU clock (`ClockId::ThreadCPUTime` through rustix,
+# `stage_cpu::thread_cpu_ns`) at the same boundaries as its wall `Instant`:
+# `EncodeStats::sections` stays wall time and `EncodeStats::sections_cpu` is
+# the writer thread's CPU time. Each `PageEncodeJob` measures its own thread
+# CPU; a job that ran on a thread other than the writer's is counted in
+# `EncodeStats::page_jobs_off_thread` and `page_jobs_off_thread_cpu_ns`,
+# which lie outside every section. `RlogWriter::finish_with_encode_stats` and
+# `finish_with_encode_stats_on` return these figures for an L0 object.
+stage-timing = ["dep:rustix"]
+# Test-only (issue #2548): adds `RlogWriter::with_unchecked_stream_attrs`, which
+# lets a test store a `stream_attrs` blob the reader cannot decode so the
+# reader's refusal can be exercised. Off by default; only dev-dependencies may
+# enable it, never a production crate.
+test-support = []
+# Test-only (ADR-4233 decision 9, issue #4242): adds the drill version, v5's
+# bytes under trailer version 6, widens the reader window to {6, 5} and lets
+# `WriteVersion::new(6)` succeed, so compatibility tests run against two real
+# versions. Off by default; scripts/guards/check-release-profile.sh refuses it
+# in the published-image build and in any default or non-dev feature set.
+format-drill = []
+
+[dependencies]
+bytes = { workspace = true }
+ravel-cache = { workspace = true }
+ravel-codec = { workspace = true }
+ravel-memory = { workspace = true }
+ravel-proto = { workspace = true }
+ravel-types = { workspace = true }
+thiserror = { workspace = true }
+zstd = { workspace = true }
+crc32c = { workspace = true }
+blake3 = { workspace = true }
+prost = { workspace = true }
+tracing = { workspace = true }
+memchr = { workspace = true }
+foldhash = { workspace = true }
+# Body regex and LIKE matching (ADR-5086 decision 4). regex-syntax is the
+# parser regex already builds on (0.8.11 in Cargo.lock); the reader parses the
+# same pattern with it to find the literals every match must contain.
+regex = { workspace = true }
+regex-syntax = { workspace = true }
+# Thread CPU clock for the `stage-timing` encode sections; compiled only with
+# that feature.
+rustix = { workspace = true, optional = true, features = ["time"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+# Peak-live-bytes measurement for the columnar writer memory test. Pinned to
+# the same 0.1.10 the ravel-sql/ravel-otlp allocation tests already use; the
+# workspace forbids `unsafe_code`, so a hand-rolled counting allocator will not
+# compile and the instrumented global allocator this crate provides is used
+# instead (issue #682).
+stats_alloc = "0.1.10"
+
+[lints]
+workspace = true
+
+[lib]
+# Only the criterion `[[bench]]` targets below understand `cargo bench`'s
+# `--quick` flag; leaving the lib's own `bench = true` default would make
+# `cargo bench -p ravel-logseg -- --quick` also run its unit tests under the
+# plain libtest harness, which rejects that flag (mirrors ravel-bench).
+bench = false
+
+[[bench]]
+name = "logseg_encode"
+harness = false
+
+[[bench]]
+name = "logseg_scan"
+harness = false
+
+[[bench]]
+name = "wide_gather"
+harness = false
+
+[[bench]]
+name = "contains_kernel"
+harness = false
+
+[[bench]]
+name = "body_kernel"
+harness = false
+
+[[bench]]
+name = "word_kernel"
+harness = false
+
+# Not a criterion target: it times the pre- and post-#1135 stamp itself so it
+# can fail when the speedup it prints leaves its band. It ignores the flags the
+# criterion targets take rather than rejecting them.
+[[bench]]
+name = "stamp_declared"
+harness = false
+
+[[bench]]
+name = "page_decode"
+harness = false

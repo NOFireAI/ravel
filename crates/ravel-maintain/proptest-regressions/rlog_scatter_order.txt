@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d038cf488b4c7eee846a82dc782163dff8e0f14a6e130a05e6a3bff153d9483 # shrinks to (inputs, frags, quantum) = ([Input { ts: [0, 0] }], [Frag { input: 0, ts: [], rows: [] }, Frag { input: 0, ts: [0, 0], rows: [0, 1] }], 1), budget = 6
+cc ce353faa23bd6d9b072165751759a88d58de8883aaad3653d9948f091296f68e # shrinks to (inputs, frags, quantum) = ([Input { ts: [18] }, Input { ts: [-4, 1, 3, 6, 7, 8, 10, 15, 16, 17, 18, 18, 18, 18] }], [Frag { input: 1, ts: [-4, 1, 3, 6, 7, 8, 10, 15, 16, 17, 18, 18, 18, 18], rows: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] }, Frag { input: 1, ts: [], rows: [] }, Frag { input: 0, ts: [18], rows: [0] }, Frag { input: 1, ts: [], rows: [] }], 1)

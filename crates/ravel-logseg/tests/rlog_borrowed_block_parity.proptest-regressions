@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ee81d2092e16eec61e1db3734d79bce18c6c412a394caca8c35284fd4a42da75 # shrinks to records = [LogRecord { stream_id: LogStreamId([51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51]), stream_attrs: [1, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 5, 115, 118, 99, 45, 48, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1700000000000000000, observed_ts_ns: 1700000000000000000, severity_num: 1, severity_text: "INFO", body: "line 0 of stream 0", trace_id: Some([0, 0, 0, 0, 0, 0, 0, 0, 23, 151, 156, 254, 54, 42, 0, 0]), span_id: Some([0, 0, 0, 0, 0, 0, 0, 0]), flags: 0, attrs: [] }, LogRecord { stream_id: LogStreamId([51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51]), stream_attrs: [1, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 5, 115, 118, 99, 45, 48, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1700000000000000000, observed_ts_ns: 1700000000000000001, severity_num: 1, severity_text: "INFO", body: "line 1 of stream 0", trace_id: Some([0, 0, 0, 0, 0, 0, 0, 0, 23, 151, 156, 254, 54, 42, 0, 1]), span_id: None, flags: 0, attrs: [("lat", F64(-0.0))] }], target = 2, dict_every = 0

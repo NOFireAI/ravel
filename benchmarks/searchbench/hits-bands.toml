@@ -1,0 +1,20 @@
+# Allowed ratio of Ravel's hits to the reference's, per searchbench statement,
+# read by check-hits. Ratio = Ravel / reference.
+#
+# [default] applies to every statement without a section of its own, and it is
+# exact: min_ratio = max_ratio = 1 is an integer equality, never a float
+# tolerance. A statement gets its own [QN] section (N without a leading zero,
+# as the driver's result log numbers it) only for a known, explained
+# difference, and the section must carry a one-line reason:
+#
+#   [Q27]
+#   min_ratio = 0.999
+#   max_ratio = 1.0
+#   reason = "<the tokenizer difference, stated so a reader can check it>"
+#
+# No statement has its own band yet: no tokenizer difference between Ravel's
+# translation and a reference has been measured.
+
+[default]
+min_ratio = 1
+max_ratio = 1

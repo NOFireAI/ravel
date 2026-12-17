@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ebd2cc50a3831b755346508f09b545a52ddc093e790b4349dad230ca39edf493 # shrinks to objects = [["Key"]], rows_per_block = 1, shape = Like { pattern: 2, ci: true, negated: false }
+cc 92afc4a42ac8c3969849633c4e4b82b7a0a9287ef18f53fb5dd90156074401ee # shrinks to objects = [["ab "]], rows_per_block = 1, shape = Like { pattern: 4, ci: false, negated: false }

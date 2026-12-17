@@ -1,0 +1,52 @@
+[package]
+name = "ravel-antithesis-catalog-driver"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Antithesis driver for Ravel's catalog fold, compaction and sweep"
+license = "Apache-2.0"
+
+# Its own workspace, like the ingest-durability driver: the repository's
+# workspace never builds this crate.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "driver"
+path = "src/main.rs"
+
+[features]
+# The reshard-ownership profile's driver (src/reshard.rs), built as a second
+# binary, driver-reshard; antithesis/reshard-ownership/README.md says why.
+reshard = []
+
+[[bin]]
+name = "s3-proxy"
+path = "src/bin/s3_proxy.rs"
+
+[dependencies]
+# The acked-record model and the OTLP/SQL client.
+ravel-antithesis-driver = { path = "../../ingest-durability/driver" }
+antithesis_sdk = "0.4"
+antithesis-instrumentation = "0.1"
+hegeltest = { version = "0.52", features = ["static-engine"] }
+serde_json = "1"
+# The provisioning record the shard ceiling is read from; the version the
+# ingest-durability driver already builds.
+prost = "0.14"
+# The on-demand fold route the fold race posts to; the version and features
+# the ingest-durability driver already builds.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+# The seed file `ravel-cli load` reads. The versions the repository's own
+# Cargo.lock pins.
+arrow-array = "59"
+arrow-schema = "59"
+parquet = { version = "59", default-features = false, features = ["arrow"] }
+# The s3-proxy's open-file limit check: a safe getrlimit, at the version
+# Cargo.lock already holds through hegeltest.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
+[profile.release]
+debug = 1

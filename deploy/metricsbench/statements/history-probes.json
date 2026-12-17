@@ -1,0 +1,33 @@
+{
+  "description": "The history read-back's three count probes and its series-listing metric names (#4802), as crates/ravel-bench/src/metrics_ingest.rs builds them for profile history (seed 927000933). run.sh --readback-kept refuses any selector holding FILL.",
+  "probes": {
+    "samples.0": {
+      "class": "float",
+      "selector": "{__name__=\"metricsbench_gauge_cpu_percent\",instance=\"metricsbench-instance-0\",job=\"metricsbench-api\",region=\"eu-west-1\"}",
+      "sums_into": "sample_count",
+      "basis": "ReadbackPlan::observe (metrics_ingest.rs:3575-3612) keeps, per payload class, the series of the first point of that class the replay sends; float_probes (3629-3638) takes the scalar probe then the staleness-marker probe, deduplicated, as samples.0 and samples.1, and promql_selector (3710-3719) writes the labels. The first scalar point generate_step (metrics_gen.rs:586-698) emits is metricsbench_gauge_cpu_percent of instance 0, whose job and region labels_for (747-774) derives from family_instances (metrics_workload.rs:354-371)."
+    },
+    "samples.1": {
+      "class": "float",
+      "selector": "{__name__=\"metricsbench_gauge_cpu_percent\",instance=\"metricsbench-instance-40\",job=\"metricsbench-db\",region=\"us-east-1\"}",
+      "sums_into": "sample_count",
+      "basis": "The staleness-marker probe ReadbackPlan::observe keeps: the series of the first staleness marker the replay sends. A gauge emits a marker where fires (metrics_gen.rs:974-976) is true; replaying fires, splitmix64 and mix (62-76) with seed 927000933 over generate_step's order gives instance 40, which labels_for (747-774) places in job metricsbench-db and region us-east-1. Its scalar samples count in sample_count with samples.0's (float_probes, metrics_ingest.rs:3629-3638)."
+    },
+    "histogram_samples": {
+      "class": "native-histogram",
+      "selector": "{__name__=\"metricsbench_latency_native\",instance=\"metricsbench-instance-0\",job=\"metricsbench-api\"}",
+      "sums_into": "histogram_sample_count",
+      "basis": "The first native-histogram series ReadbackPlan::observe (metrics_ingest.rs:3575-3612) keeps: metricsbench_latency_native of instance 0, which carries no region label (labels_for, metrics_gen.rs:747-774)."
+    }
+  },
+  "series_listing_metrics": [
+    "metricsbench_build_info",
+    "metricsbench_gauge_cpu_percent",
+    "metricsbench_latency_native",
+    "metricsbench_request_duration_seconds_bucket",
+    "metricsbench_request_duration_seconds_count",
+    "metricsbench_request_duration_seconds_sum",
+    "metricsbench_requests_total"
+  ],
+  "series_listing_basis": "The read-back's series listing (metrics_ingest.rs:4836-4843): match[] {__name__=~\"<names>\"} over the metric names the generator emits, a BTreeSet so sorted, from the oldest window start to the newest window end."
+}

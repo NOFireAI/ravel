@@ -1,0 +1,432 @@
+# The figures judge asserts for a searchbench kit run, per dataset. Each band
+# is [min, max], inclusive. A figure a dataset has no band for is printed as
+# REPORT and not judged. judge refuses a band naming a figure it does not
+# emit, and an unknown key.
+#
+# A [shape.<dataset>] table names the statements pre-registered to take the
+# threshold route (ADR-5173) and what the plan-shape rule needs. The
+# [topk.<dataset>.<cold|hot>.<Qnn|all>] tables band one statement's figures on
+# a kind of try, and [topk.<dataset>.every_try.<figure>] one figure on every
+# try of every such statement. A topk table with an `assumption` is reported
+# and never failed.
+
+[meta]
+# Statements the driver runs, in each round's result JSON and results log.
+expected_statements = 92
+# The driver's per-try cap. A timed-out try counts as this many seconds.
+timeout_s = 60
+# The common set the geomeans run over, as inclusive tag ranges.
+common_set = ["Q01-Q12", "Q14-Q21", "Q25-Q32", "Q54-Q58", "Q60-Q83"]
+common_count = 57
+# A hot try whose data bytes (S3 wire bytes less the resolve phase's, the plan
+# and probe phases' tail-section bytes and the keyIndex phase's bytes) fall
+# below this fraction of its cold try's is a cache leak.
+leak_ratio = 0.9
+# The most the hot tries' bytes of one exempt phase (plan tail, probe tail,
+# keyIndex) over the common set may be, as a fraction of the cold tries' same
+# phase (ADR-5087 decision 4 as amended). judge refuses a band for any
+# hot_tail_section_ratio_<phase> whose max exceeds it.
+tail_cache_ratio = 0.05
+
+[stats]
+# Keys of one line of the adapter's stats.jsonl: the statement's tag (Q01..Q92;
+# "tag" matches by tag, any other key by statement text), the summed S3 GET
+# requests and S3 GET wire bytes of that call, and the resolve phase's share of
+# those bytes, which the leak check leaves out (ADR-4991 decision 3), and the
+# plan phase's tail-section share, which the leak check also leaves out and
+# hot_tail_section_ratio_plan sums (ADR-5087 decision 4), the probe phase's
+# tail-section share, which the leak check leaves out and
+# hot_tail_section_ratio_probe sums (issue #5121), and the keyIndex phase's
+# share, which the leak check leaves out and hot_tail_section_ratio_keyindex
+# sums (issue #5132). A line with no tail_bytes_key, probe_tail_bytes_key or
+# keyindex_bytes_key counts 0 bytes for it.
+#
+# gets_key counts store GET calls. http_gets_key is the same calls plus the
+# HTTP requests the server counted beyond one per call (ADR-5171 decision 5).
+# A line from a server that does not report it carries no such key, and judge
+# then prints cold_s3_http_gets_common as missing: no default stands in for
+# it. No band is set for that figure here.
+query_key = "tag"
+gets_key = "s3GetRequests"
+http_gets_key = "s3GetHttpRequests"
+bytes_key = "s3GetWireBytes"
+resolve_bytes_key = "resolveS3GetWireBytes"
+tail_bytes_key = "planTailSectionWireBytes"
+probe_tail_bytes_key = "probeTailSectionWireBytes"
+keyindex_bytes_key = "keyIndexS3GetWireBytes"
+# The threshold route's figures (ADR-5173 decision 6), each written by the
+# adapter only when the response carries it. A line without one has no such
+# figure: judge never reads it as 0. segments_skipped_key and
+# blocks_before_fetch_key decide the leak check's scan-byte exemption
+# (ADR-5087 decision 4, threshold-scan text) and scan_bytes_key is what it
+# leaves out: the scan entry's GET wire bytes as transferred, which hold the
+# probe phase's tail-section bytes. unit_bytes_key and unplanned_bytes_key are
+# the parts of those bytes that the opens of planned units under a confirmed
+# TopK and the opens of unplanned objects issued, with unit_gets_key the store
+# GET calls of the first. plan_whole_bytes_key is the plan entry's
+# whole-object wire bytes. rows_key is the rows the call returned.
+segments_skipped_key = "segmentsSkippedByThreshold"
+blocks_before_fetch_key = "blocksSkippedBeforeFetch"
+scan_bytes_key = "scanS3GetWireBytes"
+units_fetched_key = "thresholdUnitsFetched"
+units_decoded_key = "thresholdUnitsDecoded"
+unit_bytes_key = "thresholdUnitWireBytes"
+unit_gets_key = "thresholdUnitGetRequests"
+unplanned_bytes_key = "unplannedWireBytes"
+unplanned_segments_key = "unplannedSegmentsOpened"
+plan_whole_bytes_key = "planWholeObjectWireBytes"
+rows_key = "rows"
+
+[band.otel_logs_1m.rows_loaded]
+min = 1000000
+max = 1000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1m.unsupported]
+min = 26
+max = 26
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1m.errored]
+min = 0
+max = 0
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1m.answered]
+# On 1M rows every supported statement answers well inside the cap; a smoke run
+# where they time out is a broken configuration, not a result.
+min = 66
+max = 66
+source = "predicted: the 66 supported statements of ADR-4991 decision 6, all answered on 1M rows (PR #4997 review)"
+
+[band.otel_logs_1m.timeouts]
+min = 0
+max = 0
+source = "predicted: no 60 s cap reached on 1M rows (PR #4997 review)"
+
+[band.otel_logs_100m.rows_loaded]
+min = 100000000
+max = 100000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.unsupported]
+min = 26
+max = 26
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.errored]
+min = 0
+max = 0
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_100m.answered]
+min = 60
+max = 66
+source = "predicted: at most 6 of the 66 supported statements reach the 60 s cap on 100M rows (PR #4997 review)"
+
+[band.otel_logs_1b.rows_loaded]
+min = 1000000000
+max = 1000000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.data_size_bytes]
+min = 20000000000
+max = 90000000000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.load_time_s]
+min = 3000
+max = 12000
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.load_cpu_s]
+min = 2500
+max = 20000
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584), predicted"
+
+[band.otel_logs_1b.answered]
+min = 30
+max = 66
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584), predicted"
+
+[band.otel_logs_1b.unsupported]
+min = 26
+max = 26
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.errored]
+min = 0
+max = 0
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.timeouts]
+min = 0
+max = 36
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584): 66 supported less the answered minimum of 30, predicted 23"
+
+[band.otel_logs_1b.cold_geomean_s]
+min = 2
+max = 60
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.hot_over_cold]
+min = 0.6
+max = 1.05
+source = "#4991 pre-registration, predicted"
+
+[band.otel_logs_1b.cold_s3_gets_common]
+min = 10000
+max = 1000000
+source = "#4994 1B pre-registration revised from the 100M run (issuecomment-7539428584), predicted"
+
+[band.otel_logs_1b.cold_s3_gets_missing]
+min = 0
+max = 0
+source = "ADR-4991 decision 7: every answered statement reports its S3 figures"
+
+[band.otel_logs_1b.hot_cache_leaks]
+min = 0
+max = 0
+source = "ADR-4991 decision 3: a leaked hot try is not a valid hot figure"
+
+[band.otel_logs_1b.leak_unchecked]
+min = 0
+max = 24
+source = "ADR-4991 LIMIT leak-check amendment: Q76-Q83 are the 8 statements with a LIMIT and no ORDER BY, at most once each in each of 3 rounds"
+
+[band.otel_logs_1b.hot_tail_section_ratio_plan]
+min = 0
+max = 0.05
+source = "ADR-5087 decision 4 as amended 2026-12-14 (per-phase ratio, issue #5132), predicted"
+
+[band.otel_logs_1b.hot_tail_section_ratio_probe]
+min = 0
+max = 0.05
+source = "ADR-5087 decision 4 as amended 2026-12-14 (per-phase ratio, issue #5132; probe tail sections, issue #5121), predicted"
+
+[band.otel_logs_1b.hot_tail_section_ratio_keyindex]
+min = 0
+max = 0.05
+source = "ADR-5087 decision 4 as amended 2026-12-14 (keyIndex bytes exempt, per-phase ratio, issue #5132), predicted"
+
+[band.otel_logs_1b.leak_scan_exempt]
+min = 0
+max = 24
+source = "ADR-5087 decision 4, threshold-scan text (ADR-5173): Q68-Q75 are the 8 ts-ordered TopK statements that skip units before their fetch, at most once each in each of 3 rounds, predicted"
+
+[band.otel_logs_1b.shape_failures]
+min = 0
+max = 0
+source = "ADR-5173 decision 6, plan-shape rule: no try of a threshold-route statement outside a budget, predicted"
+
+# The plan-shape rule of ADR-5173 decision 6. `statements` are the dataset's
+# threshold-route statements: a confirmed ts TopK on a server with a read
+# cache. The kit cannot read that from a response (/api/v1/sql returns no
+# explain line), so they are named here, and judge takes each one's direction
+# from its text. `partitions` is P, the server's --sql-partition-count: a
+# statement may fetch and then wholly exclude at most 2 x P units.
+#
+# largest_row_group_bytes is the per-unit budget of the descending unit-wire
+# rule and is a fact about the loaded tenant, so it is not set here. T6 stamps
+# it, with the footprint precondition it comes from, before the first
+# statement runs:
+#
+#   largest_row_group_bytes = <bytes of the tenant's largest row group>
+#
+# Without it judge fails a 1B run, naming the key: the budget would otherwise
+# go unevaluated on every try. The ADR's mean row group (3,387,437 bytes) is
+# not a stand-in: a budget at the mean rejects every unit above it.
+[shape.otel_logs_1b]
+statements = ["Q68-Q75"]
+partitions = 32
+source = "ADR-5173 decision 6: Q68-Q75 are the eight ORDER BY ts DESC LIMIT 100 statements of the measured run (issue #5173 comment 7718192079), P = 32"
+
+# ADR-5173, "Expected figures for the re-measure": the cold and the hot table,
+# one [topk.<dataset>.<cold|hot>.<tag>] table a row. Each figure is [min, max],
+# inclusive, in bytes, requests and seconds; the ADR prints GB of 10^9 bytes.
+# A column the ADR gives no lower band for has min 0. cold rows are read on
+# each round's first try and hot rows on every later try; wall_s is the first
+# try and the faster later try. Every band is predicted, for stage A only.
+#
+# Q74's row is an assumption and not a band, in both tables (`assumption`):
+# judge prints it as ASSUMED and does not fail a run on it. The `all` rows sum
+# the eight, Q74's assumed cells among them, so judge reports them the same
+# way for as long as a row they sum is assumed.
+#
+# T6 replaces, before it measures: the Q68, Q72 and Q73 rows and the hot
+# wall_s column from the baseline run's lines, the 2.02 GB unplanned term from
+# the catalog's sum, and Q74's row from the first stage-A run.
+#
+# Three rows of the ADR's third table are the shape rule above and have no
+# table here: units fetched less decoded (0 to 2 x P = 64), unit GET requests
+# (at most 2 x units fetched) and the plan entry's whole-object bytes (0).
+# Two more are on the explain line only, which the kit cannot read, and stay
+# with T6: fast_path_rejected_topk_threshold and Q74's overlap depth. The
+# tie-aware row comparison against the baseline is kit/compare-rows.
+
+[topk.otel_logs_1b.cold.Q68]
+units_fetched = [0, 550]
+unit_wire_bytes = [0, 1110000000]
+wire_less_unplanned_bytes = [0, 1110000000]
+wire_bytes = [0, 1110000000]
+http_gets = [0, 218]
+wall_s = [0, 1.25]
+source = "predicted, ADR-5173 cold table: 486 + 64 units; unit wire 550 x 3.387 MB = 1.86 GB, capped at today's wire; wire and HTTP GETs banded at today's from above. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q69]
+units_fetched = [0, 368]
+unit_wire_bytes = [0, 1250000000]
+wire_less_unplanned_bytes = [0, 1630000000]
+wire_bytes = [370000000, 3650000000]
+http_gets = [289, 1346]
+wall_s = [0, 3.99]
+source = "predicted, ADR-5173 cold table: 304 + 64 units; unit wire 368 x 3.387 MB; wire less unplanned 0.37 + 1.25 + 0.01; wire 0.37 to 1.63 + 2.02; HTTP GETs 289 to 1 + 288 + 736 + 321. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q70]
+units_fetched = [0, 199]
+unit_wire_bytes = [0, 670000000]
+wire_less_unplanned_bytes = [0, 1050000000]
+wire_bytes = [370000000, 3070000000]
+http_gets = [289, 1008]
+wall_s = [0, 2.58]
+source = "predicted, ADR-5173 cold table: 135 + 64 units; unit wire 199 x 3.387 MB; wire less unplanned 0.37 + 0.67 + 0.01; wire 0.37 to 1.05 + 2.02; HTTP GETs 289 to 1 + 288 + 398 + 321. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q71]
+units_fetched = [0, 161]
+unit_wire_bytes = [0, 550000000]
+wire_less_unplanned_bytes = [0, 930000000]
+wire_bytes = [370000000, 2130000000]
+http_gets = [289, 932]
+wall_s = [0, 1.84]
+source = "predicted, ADR-5173 cold table: 97 + 64 units; unit wire 161 x 3.387 MB; wire less unplanned 0.37 + 0.55 + 0.01; wire 0.37 to today's 2.13 (0.93 + 2.02 = 2.95, capped); HTTP GETs 289 to 1 + 288 + 322 + 321. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q72]
+units_fetched = [0, 160]
+unit_wire_bytes = [0, 540000000]
+wire_less_unplanned_bytes = [0, 910000000]
+wire_bytes = [0, 910000000]
+http_gets = [0, 222]
+wall_s = [0, 0.94]
+source = "predicted, ADR-5173 cold table: 96 + 64 units; unit wire 160 x 3.387 MB; wire and HTTP GETs banded at today's from above. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q73]
+units_fetched = [0, 152]
+unit_wire_bytes = [0, 510000000]
+wire_less_unplanned_bytes = [0, 560000000]
+wire_bytes = [0, 560000000]
+http_gets = [0, 267]
+wall_s = [0, 1.03]
+source = "predicted, ADR-5173 cold table: 88 + 64 units; unit wire 152 x 3.387 MB; wire and HTTP GETs banded at today's from above. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q74]
+units_fetched = [0, 505]
+unit_wire_bytes = [0, 1710000000]
+wire_less_unplanned_bytes = [0, 1810000000]
+wire_bytes = [40000000, 3830000000]
+http_gets = [289, 1908]
+wall_s = [0, 4.29]
+assumption = "the units derivation does not hold for Q74: today it opens whole segments in visit order and has no planned units, so its 441 decoded blocks were measured under another order and another timing of the bound; T6 replaces this row with bands from the first stage-A run"
+source = "predicted, ADR-5173 cold table: 441 + 64 units; unit wire 505 x 3.387 MB; wire less unplanned 0.09 + 1.71 + 0.01; wire 0.04 to 1.81 + 2.02; HTTP GETs 289 to 1 + 576 + 1,010 + 321; wall 3.03 + 1.26. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.Q75]
+units_fetched = [0, 195]
+unit_wire_bytes = [0, 660000000]
+wire_less_unplanned_bytes = [0, 1040000000]
+wire_bytes = [370000000, 3060000000]
+http_gets = [289, 1000]
+wall_s = [0, 2.79]
+source = "predicted, ADR-5173 cold table: 131 + 64 units; unit wire 195 x 3.387 MB; wire less unplanned 0.37 + 0.66 + 0.01; wire 0.37 to 1.04 + 2.02; HTTP GETs 289 to 1 + 288 + 390 + 321. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.cold.all]
+units_fetched = [0, 2290]
+unit_wire_bytes = [0, 7000000000]
+wire_less_unplanned_bytes = [0, 9040000000]
+wire_bytes = [0, 18320000000]
+http_gets = [0, 6901]
+wall_s = [0, 18.71]
+source = "predicted, ADR-5173 cold table: the eight rows' upper bounds, summed. Today's figures: issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.hot.Q68]
+units_fetched = [0, 550]
+wire_less_unplanned_bytes = [0, 1110000000]
+wire_bytes = [0, 1110000000]
+http_gets = [0, 218]
+wall_s = [0, 1.22]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: the cold bands, its plan is not among the inputs; wall 0.48 + 0.666 x 1.11"
+
+[topk.otel_logs_1b.hot.Q69]
+units_fetched = [0, 368]
+wire_less_unplanned_bytes = [0, 1290000000]
+wire_bytes = [0, 3310000000]
+http_gets = [0, 1114]
+wall_s = [0, 2.68]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: wire less unplanned 0.03 + 1.25 + 0.01; wire 1.29 + 2.02; HTTP GETs 1 + 56 + 736 + 321; wall 0.48 + 0.666 x 3.31"
+
+[topk.otel_logs_1b.hot.Q70]
+units_fetched = [0, 199]
+wire_less_unplanned_bytes = [0, 710000000]
+wire_bytes = [0, 2730000000]
+http_gets = [0, 776]
+wall_s = [0, 2.30]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: wire less unplanned 0.03 + 0.67 + 0.01; wire 0.71 + 2.02; HTTP GETs 1 + 56 + 398 + 321; wall 0.48 + 0.666 x 2.73"
+
+[topk.otel_logs_1b.hot.Q71]
+units_fetched = [0, 161]
+wire_less_unplanned_bytes = [0, 590000000]
+wire_bytes = [0, 2130000000]
+http_gets = [0, 700]
+wall_s = [0, 1.90]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: wire less unplanned 0.03 + 0.55 + 0.01; wire capped at today's cold 2.13 (0.59 + 2.02 = 2.61); HTTP GETs 1 + 56 + 322 + 321; wall 0.48 + 0.666 x 2.13"
+
+[topk.otel_logs_1b.hot.Q72]
+units_fetched = [0, 160]
+wire_less_unplanned_bytes = [0, 910000000]
+wire_bytes = [0, 910000000]
+http_gets = [0, 222]
+wall_s = [0, 1.09]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: the cold bands, its plan is not among the inputs; wall 0.48 + 0.666 x 0.91"
+
+[topk.otel_logs_1b.hot.Q73]
+units_fetched = [0, 152]
+wire_less_unplanned_bytes = [0, 560000000]
+wire_bytes = [0, 560000000]
+http_gets = [0, 267]
+wall_s = [0, 0.85]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: the cold bands, its plan is not among the inputs; wall 0.48 + 0.666 x 0.56"
+
+[topk.otel_logs_1b.hot.Q74]
+units_fetched = [0, 505]
+wire_less_unplanned_bytes = [0, 1740000000]
+wire_bytes = [0, 3760000000]
+http_gets = [0, 1388]
+wall_s = [0, 2.98]
+assumption = "the units derivation does not hold for Q74: today it opens whole segments in visit order and has no planned units, so its 441 decoded blocks were measured under another order and another timing of the bound; T6 replaces this row with bands from the first stage-A run"
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: wire less unplanned 0.02 + 1.71 + 0.01; wire 1.74 + 2.02; HTTP GETs 1 + 56 + 1,010 + 321; wall 0.48 + 0.666 x 3.76"
+
+[topk.otel_logs_1b.hot.Q75]
+units_fetched = [0, 195]
+wire_less_unplanned_bytes = [0, 700000000]
+wire_bytes = [0, 2720000000]
+http_gets = [0, 768]
+wall_s = [0, 2.29]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: wire less unplanned 0.03 + 0.66 + 0.01; wire 0.70 + 2.02; HTTP GETs 1 + 56 + 390 + 321; wall 0.48 + 0.666 x 2.72"
+
+[topk.otel_logs_1b.hot.all]
+units_fetched = [0, 2290]
+wire_less_unplanned_bytes = [0, 7610000000]
+wire_bytes = [0, 17230000000]
+http_gets = [0, 5453]
+wall_s = [0, 15.31]
+source = "predicted from issue #5173 comment 7718192079, ADR-5173 hot table: the eight rows' upper bounds, summed"
+
+# The rows of the ADR's third table that a stats line carries and the shape
+# rule does not read, asserted on every try of each of the eight.
+[topk.otel_logs_1b.every_try.unplanned_segments_opened]
+min = 0
+max = 107
+source = "predicted, ADR-5173: the 107 objects at or under the plan bound, issue #5173 comment 7718192079"
+
+[topk.otel_logs_1b.every_try.rows]
+min = 100
+max = 100
+source = "predicted, ADR-5173: every statement is LIMIT 100"

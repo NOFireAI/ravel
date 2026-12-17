@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8834bb73489a9d6a0413e1008bbe29b75b095a50601e14af7866bc7ee80f549d # shrinks to a = [], b = [LogRecord { stream_id: LogStreamId([51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51]), stream_attrs: [1, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 5, 115, 118, 99, 45, 48, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1699999200000000000, observed_ts_ns: 1699999200000000001, severity_num: 1, severity_text: "INFO", body: "", trace_id: Some([23, 151, 156, 67, 242, 114, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0]), span_id: None, flags: 0, attrs: [("code", I64(0))] }, LogRecord { stream_id: LogStreamId([51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51, 51]), stream_attrs: [1, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 5, 115, 118, 99, 45, 48, 5, 115, 99, 111, 112, 101, 3, 49, 46, 48, 0], ts_ns: 1699999200000000000, observed_ts_ns: 1699999200000000001, severity_num: 1, severity_text: "INFO", body: "", trace_id: Some([23, 151, 156, 67, 242, 114, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0]), span_id: None, flags: 0, attrs: [("code", I64(1))] }], shapes = (0, 2), seed = 0

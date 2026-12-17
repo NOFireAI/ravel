@@ -1,0 +1,23 @@
+# The read-only kept-bucket mode's collector (collector.yml): OTLP gRPC in on
+# 4317, the batch processor with its defaults, and every span batch out as one
+# JSON line to /out/spans.jsonl, run.sh's <out-dir>/collector.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  batch: {}
+
+exporters:
+  file:
+    path: /out/spans.jsonl
+    format: json
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [file]

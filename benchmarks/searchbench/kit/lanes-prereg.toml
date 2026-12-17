@@ -1,0 +1,53 @@
+# The pre-registered figures for a lane session (lanes.sh and lanes-judge).
+# Every number below comes from the plan on issue 5194 (NOFireAI/ravel#5194):
+# the cells, the tries, the classification ratios, the tolerances, the RSS
+# bound, and each statement's baseline wire bytes and cold seconds. Post this
+# table on the issue before the session runs.
+
+# Cells are GET permits, then SQL partitions (issue 5194).
+cells = ["32/32", "64/64", "64/32", "32/64"]
+statements = ["Q74", "Q01", "Q05"]
+tries = 3
+
+# The cell every ratio divides by, the cell raising both knobs, and the two
+# single-knob cells (issue 5194).
+baseline_cell = "32/32"
+both_cell = "64/64"
+permits_cell = "64/32"
+partitions_cell = "32/64"
+
+# The top-k statement and the count statement the verdict reads (issue 5194).
+topk_tag = "Q74"
+count_tag = "Q01"
+
+# Ratio of median received rates to the baseline cell's (issue 5194): at least
+# rise_ratio, with the cell's lowest try above the baseline's highest, is a
+# RISE; flat_low to flat_high is FLAT; anything else is INCONCLUSIVE.
+rise_ratio = 1.15
+flat_low = 0.93
+flat_high = 1.07
+
+# Relative tolerances (issue 5194): bytes_tolerance bounds both the baseline
+# cell's wire bytes against its figure below and another cell's median wire
+# bytes against the baseline cell's; wall_tolerance and rate_tolerance bound
+# the baseline cell's median wall and median rate against the figures below.
+bytes_tolerance = 0.05
+wall_tolerance = 0.20
+rate_tolerance = 0.20
+
+# VmHWM of the server in every try must stay under this fraction of MemTotal
+# (issue 5194).
+max_rss_fraction = 0.50
+
+# Per statement (issue 5194): baseline wire bytes and cold seconds.
+[statements.Q74]
+wire_bytes = 7.20e9
+cold_s = 4.56
+
+[statements.Q01]
+wire_bytes = 5.88e9
+cold_s = 6.04
+
+[statements.Q05]
+wire_bytes = 2.07e9
+cold_s = 1.85
