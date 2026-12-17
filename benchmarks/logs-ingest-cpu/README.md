@@ -20,7 +20,9 @@ The shipped `--logs-direct-decode` path, paired against the row path in
 this bench (issue #5224), is in
 [direct-decode-paired-2026-12-17.md](direct-decode-paired-2026-12-17.md).
 The per-shape CPU bands' measurement is in
-[band-2026-12-16.md](band-2026-12-16.md).
+[band-2026-12-16.md](band-2026-12-16.md). The split of process CPU by task,
+with the `cpu_tasks` remainder band's measurement, is in
+[cpu-partition.md](cpu-partition.md).
 
 ## Running it
 
@@ -72,6 +74,7 @@ CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_prof
 | `--target-bytes N` | server default (8 MiB) | `IngestConfig::target_bytes` of the log router; refused (exit 2) unless `--rows-per-object-band` is also given, because the default bands are stated against 8 MiB |
 | `--max-ingest-buffer-bytes N` | unlimited | ceiling of the ingest byte budget shared by the three routers and the gateway state; 0 leaves it unlimited. It also sets each shard's buffer memory backstop, `max(min(N / 8, 64 MiB), target bytes)` (`buffer_memory_backstop_bytes`, `crates/ravel-ingest/src/config.rs`), so a value under 512 MiB lowers the backstop below 64 MiB and buffers seal on memory before the object estimate. Unlimited resolves to the 64 MiB cap, not to no backstop. The resolved value is reported as `backstop_bytes` |
 | `--replay-requests N` | 200 | requests the request-side replay times |
+| `--cpu-remainder-band LO,HI` | per shape: 0,0.5 cluster, 0,0.5 grouped (µs per line) | band for `cpu_tasks_remainder_in_band`; LO above HI is refused (exit 2). The shape bands were measured on an AMD EPYC 7R13 Processor; on another model, or an unreadable one, a stage-timing run prints a note saying so |
 | `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped. The bands are stated for the default flags on an AMD EPYC 9R14; with `--gzip`, `--declare-typed-columns`, the stage-timing feature or another or unreadable CPU model the bench prints a note saying so, and a healthy run may fail |
 | `--direct-decode` | off | build the gateway state with the server's `--logs-direct-decode` on: `NormalizeRejectMetrics::with_logs_direct_decode(DirectDecode::On)`, as `ravel_server::start` builds it, so `POST /v1/logs` walks each request straight into columnar pieces (ADR-5213) |
 | `--paired` | off | run the direct-decode comparison instead of `--reps` repetitions, see Paired direct-decode comparison; refused with `--direct-decode` or `--reps` |
@@ -178,7 +181,7 @@ stored are the sum of their `sample_count`, objects written are their count,
 and streams are the distinct stream ids in the STREAM_DIR of every committed
 data object, per shard and in total.
 
-Each stage row names its source and clock:
+Each stage row names its source and clock. There are 40 rows, in this order:
 
 | Stage | Source | Clock |
 |---|---|---|
@@ -186,35 +189,66 @@ Each stage row names its source and clock:
 | `projection` | bench replay: `project_log_resolved_label_bytes` | thread CPU |
 | `normalize` | bench replay: `normalize_logs_projected` | thread CPU |
 | `stream_admission` | bench replay: `check_stream_creation_rate` and `admit_streams` | thread CPU |
+| `handler_poll_cpu` | bench poll clock: thread CPU read before and after every poll of each request future (`app.oneshot`), summed over all client tasks; samples are polls; needs no feature | thread CPU |
 | `admit` | stage clock `LogStage::Admit` | wall |
 | `route` | stage clock `LogStage::Route`, channel-send wait included | wall |
-| `buffer_merge` | stage clock `LogStage::Merge`; the typed attribute column statistics fold is no longer inside it | wall |
-| `declared_stats_fold` | not read by the bench; the path times it at flush under `LogStage::DeclaredStatFold` | |
+| `buffer_merge` | stage clock `LogStage::Merge`; the typed attribute column statistics fold is not inside it | wall |
+| `buffer_merge_cpu` | in-place CPU clock `LogCpuStage::Merge`, nested in `shard_actor_cpu` | thread CPU |
+| `declared_stats_fold` | stage clock `LogStage::DeclaredStatFold`; zero samples without typed attribute columns | wall |
+| `declared_stats_fold_cpu` | in-place CPU clock `LogCpuStage::DeclaredStatFold`, nested in `encode_job_cpu`; zero samples without typed attribute columns | thread CPU |
 | `flush_permit_wait` | flush-phase histogram `PermitWait` | wall |
 | `flush_resolve` | flush-phase histogram `Resolve` | wall |
-| `flush_batch_build` | not available | |
-| `encode` | stage clock `LogStage::Encode`: batch build and RLOG writer, content hash excluded | wall |
+| `encode` | stage clock `LogStage::Encode`: batch build and RLOG writer, content hash and declared-stats fold excluded | wall |
 | `encode_bloom` | stage clock `LogStage::Bloom`, nested inside `encode` | wall |
-| `encode_writer_sections` | not available | |
 | `flush_encode_phase` | flush-phase histogram `Encode`: write-gate wait, encode and content hash | wall |
 | `content_hash` | bench replay: blake3 over each stored data object | thread CPU |
+| `content_hash_cpu` | in-place CPU clock `LogCpuStage::ContentHash`, nested in `encode_job_cpu` | thread CPU |
 | `put` | flush-phase histogram `DataPut` | wall |
+| `put_cpu` | in-place CPU clock `LogCpuStage::Put`, nested in `flush_task_cpu` | thread CPU |
 | `commit_build` | flush-phase histogram `CommitBuild` | wall |
+| `commit_build_cpu` | in-place CPU clock `LogCpuStage::CommitBuild`, nested in `flush_task_cpu` | thread CPU |
 | `commit_publish` | flush-phase histogram `CommitPublish` | wall |
+| `commit_publish_cpu` | in-place CPU clock `LogCpuStage::CommitPublish`, nested in `flush_task_cpu` | thread CPU |
 | `flush_total` | flush-phase histogram `Total`, the envelope of every flush phase | wall |
+| `shard_actor_cpu` | in-place CPU clock `LogCpuStage::ShardActor`: every poll of the shard actor | thread CPU |
+| `flush_task_cpu` | in-place CPU clock `LogCpuStage::FlushTask`: every poll of a flush task, the encode job carved out | thread CPU |
+| `encode_job_cpu` | in-place CPU clock `LogCpuStage::EncodeJob`: the encode job closure, content hash included | thread CPU |
+| `page_tasks_cpu` | in-place CPU clock `LogCpuStage::PageTasks`: page encode jobs that ran off the encode job's thread; samples are jobs; zero samples when fewer than two write permits exist, when no flush input reaches the write gate's inline floor, or when no page task wins a job from the flush thread | thread CPU |
+| `encode_row_sort_cpu` | in-place CPU clock `LogCpuStage::RowSort`, nested in `encode_job_cpu` | thread CPU |
+| `encode_pivot_cpu` | in-place CPU clock `LogCpuStage::Pivot`, nested in `encode_job_cpu`, row sort excluded | thread CPU |
+| `enc_sort_group_cpu`, `enc_column_build_cpu`, `enc_page_encode_cpu`, `enc_group_layout_cpu`, `enc_section_zstd_cpu`, `enc_bloom_cpu`, `enc_postings_cpu`, `enc_skip_key_idx_cpu`, `enc_framing_cpu` | in-place CPU clock, the writer thread's nine sections (`LogCpuStage::EncSortGroup` to `EncFraming`), each nested in `encode_job_cpu`; one row each | thread CPU |
 
-Stage-clock rows need `--features stage-timing` and read n/a without it.
+The rows `flush_batch_build` and `encode_writer_sections`, which read not
+available before, are gone: the in-place rows measure what they could not.
+
+`in-place CPU clock (stage-timing)` rows come from
+`LogIngestRouter::stage_timings().cpu_snapshot()` and need `--features
+stage-timing`; they read n/a without it, and so does the wall stage clock
+(`admit`, `route`, `buffer_merge`, `declared_stats_fold`, `encode`,
+`encode_bloom`). `handler_poll_cpu` and the replay rows need no feature.
 Replay rows run after the timed window on one thread, over the first
 `--replay-requests` requests (`request_decode` to `stream_admission`) or over
 every stored object (`content_hash`), and divide by the lines they covered.
 Every other row divides by lines sent. Wall-clock rows sum durations across
 concurrent tasks, so they count waiting as well as work; `flush_encode_phase`
 and `encode` overlap, `encode_bloom` sits inside `encode`, and `flush_total`
-contains every flush row, so the rows do not add up to the CPU total.
+contains every flush row, so the rows do not add up to the CPU total. The
+thread-CPU rows are different: the five task rows partition process CPU (see
+the `cpu_tasks` account), and every other in-place CPU row is a breakdown of
+one of them.
+
+The caller of `run` can pass `RunConfig::probe`, a `WindowProbe`, whose
+`start` runs just before the first process CPU read of the timed window and
+whose `end` runs just after the last, so a profiler started and stopped there
+covers the same span as process CPU. `RunConfig::write_permits` and
+`write_inline_floor_bytes` override the write gate the run builds; the tests
+use them to make page tasks possible at a small size; a run can still see
+none, because a page task gets a job only if it wins one from the flush
+thread.
 
 ### Accounts
 
-After the stage rows, each repetition prints two accounts, and the JSON
+After the stage rows, each repetition prints five accounts, and the JSON
 carries them under `accounts`. Each sums a fixed list of rows that share one
 clock and compares the sum with a total on a comparable clock. Rows are
 rounded to whole ns per line before they are summed, so the printed figures
@@ -224,12 +258,24 @@ add up exactly; the remainder is the total minus the sum.
 |---|---|---|---|
 | `cpu` | `request_decode`, `projection`, `normalize`, `stream_admission`, `content_hash` | thread CPU | process CPU per line |
 | `flush_wall` | `flush_permit_wait`, `flush_resolve`, `flush_encode_phase`, `put`, `commit_build`, `commit_publish` | wall | `flush_total` |
+| `cpu_tasks` | `handler_poll_cpu`, `shard_actor_cpu`, `flush_task_cpu`, `encode_job_cpu`, `page_tasks_cpu` | thread CPU | process CPU per line |
+| `encode_job` | `encode_row_sort_cpu`, `encode_pivot_cpu`, `declared_stats_fold_cpu`, the nine `enc_*_cpu` section rows, `content_hash_cpu` | thread CPU | `encode_job_cpu` |
+| `handler` | `request_decode`, `projection`, `normalize`, `stream_admission` | thread CPU | `handler_poll_cpu` |
 
-No wall-clock row enters the `cpu` account. The stage-clock rows (`admit`,
-`route`, `buffer_merge`, `encode`, `encode_bloom`) are in neither account:
-they are wall time, so they cannot be subtracted from a CPU total, and no
-clock measures a wall total over the same tasks. `encode` and `encode_bloom`
-run inside `flush_encode_phase`, which the `flush_wall` account covers.
+No wall-clock row enters a thread-CPU account. The stage-clock wall rows
+(`admit`, `route`, `buffer_merge`, `declared_stats_fold`, `encode`,
+`encode_bloom`) are in no account: they are wall time, so they cannot be
+subtracted from a CPU total. `encode` and `encode_bloom` run inside
+`flush_encode_phase`, which the `flush_wall` account covers.
+
+The `cpu_tasks` remainder is process CPU that no task row reads. The
+`encode_job` remainder is the encode job's own code outside its nested rows
+(writer construction and the push of each batch). The `handler` remainder is
+handler CPU the replay does not repeat. The `cpu_tasks` and `encode_job`
+accounts read the in-place CPU clock: in a build without stage-timing they are
+printed, with their rows read as missing, marked `not evaluated`, and carry
+no reconciliation problem. [cpu-partition.md](cpu-partition.md) has the
+measured figures.
 
 The check `stage_accounts_reconcile` fails when a named row is missing or has no
 figure, when a row's clock differs from its account's, or when the printed
@@ -252,24 +298,24 @@ in the same server state keep `IngestConfig::default()`.
 
 ### Hooks the ingest path does not have
 
-These rows read n/a, or are replayed rather than measured in place, because
-the code exposes no clock for them:
+These rows are replayed rather than measured in place, or are not a clock
+reading at all, because the code exposes no clock for them:
 
 - Request decode, gzip inflate, projection, normalize and stream admission
   run in ravel-server's handler with no stage clock; the bench replays them.
-- The typed attribute column statistics fold runs at flush, under its own
-  stage clock `LogStage::DeclaredStatFold`, and only for a tenant with a
-  typed attribute column. The bench does not read that clock yet and prints
-  the row as not available; compare runs with and without
-  `--declare-typed-columns` until it does.
-- The flush batch build runs inside `LogStage::Encode` with no clock of its
-  own.
-- The ingest path finishes the writer with `finish_with_stats`, which returns
-  no per-section encode split; only the compaction path's
-  `finish_compacted_with_sections` does.
-- The content hash runs inside the flush-phase `Encode` future and outside
-  `LogStage::Encode`, with no clock of its own; the bench replays it.
-- Every in-place clock is wall time, not CPU time.
+  The handler's own CPU is read in place, by the bench's poll clock
+  (`handler_poll_cpu`), and the `handler` account shows how much of it the
+  replay rows cover.
+- The content hash has an in-place CPU row, `content_hash_cpu`, inside
+  `encode_job_cpu`; the replay row `content_hash` stays beside it.
+- The poll clock reads only the polling thread. Work a request future hands
+  to another task or thread is read by that task's own row, or by none: the
+  `cpu_tasks` remainder is what no row reads.
+- With a write gate, the encode job runs on a blocking-pool thread, and its
+  page jobs run on others; `page_tasks_cpu` reads only the page jobs that ran
+  off the encode job's thread, and only their time inside the job.
+- The in-place CPU rows are thread CPU. The wall stage-clock rows (`admit`
+  to `encode_bloom`) are wall time.
 
 ## Checks
 
@@ -282,7 +328,12 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
 - the router has 4 shards and all 4 hold committed data;
 - no fixture was built inside the timed window;
 - every stage row above appears exactly once, and every row that has a
-  source has samples;
+  source has samples. `declared_stats_fold` and `declared_stats_fold_cpu`
+  may read zero samples without `--declare-typed-columns`, and
+  `page_tasks_cpu` may read zero samples (the `cpu_tasks` check below reports
+  it as not evaluated). With `--direct-decode`, `encode_row_sort_cpu` and
+  `encode_pivot_cpu` may also read zero samples, because the encode job
+  receives columnar pieces and runs no row pivot;
 - rows per object are within the band. Each shape's default band is stated
   for the default flush settings from the size trigger's own estimate,
   which counts the record's stream attribute blob once per record plus body
@@ -305,6 +356,34 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   bails on; the test `a_forced_fallback_is_counted_under_structured_value_and_fails_the_check`
   sends one request with an array attribute value and pins that it counts
   under `structured_value` and fails this check.
+- `cpu_tasks_remainder_in_band`: the five rows of the `cpu_tasks` account are
+  all present, the four besides `page_tasks_cpu` with samples, their sum does not exceed process CPU, and the
+  remainder is inside the shape's band, 0 to 0.5 µs per line for both shapes
+  (source: [cpu-partition.md](cpu-partition.md), three repetitions per
+  shape on an AMD EPYC 7R13 Processor, min times 0.88 rounded down and max
+  times 1.12 rounded up to a 0.5 µs step). `--cpu-remainder-band LO,HI`
+  replaces the band. The check reports `not evaluated` and does not fail when
+  the build lacks stage-timing, when the shape has no band and no flag gave
+  one, or when the run could not have produced a page task: fewer than two
+  write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), a
+  buffer memory backstop below the write gate's inline floor (a small
+  `--max-ingest-buffer-bytes`), a `--target-bytes` below the floor (size
+  triggered flushes all encode inline), or a set `--flush-delay-ms` (an
+  age-sealed flush may stay under the floor). The detail names the reason.
+  A page task takes a job only if it wins one from the flush thread, which
+  drains the same queue, so a healthy run can leave `page_tasks_cpu` empty.
+  The bench reads no count of split flushes or page jobs, so a present
+  `page_tasks_cpu` row with no samples, and no other gap, is also `not
+  evaluated`, with the detail `page_tasks_cpu has no samples: no page task
+  won a job from the flush thread`. A row missing from the report, another
+  task row without samples, a sum above process CPU, or a remainder outside
+  the band still fails the check;
+- `encode_job_rows_within_parent`: the 13 rows of the `encode_job` account are
+  present and their sum does not exceed `encode_job_cpu`. It reports `not
+  evaluated`, and does not fail, in a build without stage-timing.
+
+A check that was not evaluated prints `n/e` in the text table and
+`"evaluated": false` in the JSON, with the reason in its detail.
 
 Process CPU per line has an expected band per shape, stated for the default
 flags: 15.5 to 20.5 µs for cluster and 6.5 to 9 µs for grouped. Their source
