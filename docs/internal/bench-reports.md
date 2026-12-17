@@ -1327,6 +1327,23 @@ in memory. Per output (`token_census::s1c`):
   it. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
   on the stored-target probe and its bytes are reused
   (`s1c::tests::the_server_parts_geometry_closes_on_the_probe_cap`).
+  `--default-server-parts` takes the RLOG memory target, the stored target
+  and the other part-closing settings (the shared part cap, the RSPAN
+  memory target, the merge resident ceiling, the run memory target, the
+  range records, the geometry floor, the zstd level and the unit
+  concurrency) from ravel-server's own startup resolution with default
+  flags (`s1c::derive_default_server_parts`), on a host whose memory is
+  `--server-host-memory-bytes`, or the census host's `MemTotal` without
+  it. The server shares its memory budget, less the merge cursor budget,
+  over `--maintain-unit-concurrency` (4) merges and floors the target at
+  256 MiB, where the CLI geometry derives for one merge. On a 32 GiB host
+  the server's target is 335,544,320 bytes, and the CLI's differs
+  (`default_server_geometry_is_the_servers_derivation`). The stored target
+  equals the memory target, so parts close on the memory target and no
+  probe runs (`default_server_parts_close_on_the_memory_target`, where the
+  same output at `--server-parts` runs probes). `--default-server-parts`
+  cannot be given with `--server-parts`, and `--server-host-memory-bytes`
+  is refused without it.
 - Every S1c compaction runs with `min_compaction_inputs` 1, below the
   production default of 2 (`DEFAULT_MIN_COMPACTION_INPUTS`), and the stamp
   says `min_compaction_inputs=1`
@@ -1359,7 +1376,12 @@ geometry, budget, memory and stored targets, `level2_workers` and
 `w2_source`, the level-2 workers each output ran, the outputs on each route,
 `--expect-route`, the seeding (`seed_input_cut=time`, `--input-rows`), any
 compactor override (`config_overrides=none` on a census run), the cell, and
-how parts closed. That is `probe` when every part but one per range closed on
+how parts closed. `unit_concurrency` is 1 on the CLI and server-parts
+geometries and the server's on the default-server one, whose stamp also
+carries `server_host_memory_bytes`, `server_host_memory_source` (`flag` or
+`census_host`), the server's memory target with its source and bound, its
+stored target and the other settings it derived
+(`default_server_parts_flag_stamps_the_server_derivation`). That is `probe` when every part but one per range closed on
 the stored-target probe, `memory_target` when none did, and `mixed`
 otherwise (`s1c::tests::part_closing_allows_one_end_per_range`). The
 `s1c_output` line holds the output's `route` (`single` or `two-level`),
@@ -1397,7 +1419,8 @@ The gated rows (`s1c::s1c_decide`):
 | `s1c_ci_share` | at most 2.0 % | above 4.0 % |
 | `s1c_tracked_peak_max` | at most the budget | above it |
 | `s1c_build_cpu_us_per_row` | at most 2.5, at `--repeat` 5 or more | above 4, at `--repeat` 5 or more; below 5 repeats, or a negative value, is between |
-| `s1c_abandoned_outputs` | 0 | any with `--server-parts`; otherwise any is between |
+| `s1c_abandoned_outputs` | 0 | any with `--server-parts` or `--default-server-parts`; otherwise any is between |
+| `part_closing`, with `--default-server-parts` only: per output, probes run, probe-closed and memory-closed parts | no probe run, no probe-closed part, and every part but the last of each range closed on the memory target, so a single-level cell's memory-closed parts are its parts less its outputs | anything else, or no output; the line lists each output as `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N` |
 | `not_built`: `s1c_not_built_outputs` | 0 | none; any output whose builder reported NotBuilt is between and listed as `shard/hour=reason` |
 | `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
 | `w2` | `--level2-workers` given | none; without it W2 was derived on the census host and the row is between |
@@ -1409,21 +1432,27 @@ the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
 an unchecked route `s1c::tests::route_any_cannot_go`, the not_built row
 `s1c::tests::all_not_built_cannot_go`, the w2 row
 `s1c::tests::no_pinned_w2_cannot_go`, the order band
-`s1c::tests::order_band_is_one_per_mille_of_each_output`, and the cell row
-`s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
+`s1c::tests::order_band_is_one_per_mille_of_each_output`, the part-closing
+row `s1c::tests::part_closing_row_goes_only_on_memory_closed_parts`, and the
+cell row `s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
 `--level2-workers`, `--expect-route single` or `two-level`, and no output
 reported NotBuilt. The order
 row questions the measurement, not the index, so it never stops a cell. The
 `--fixture` tenant's hour-1 outputs hold rows whose observed times lie
 outside hour 1, so its order row is between.
 
-`--cell A|A2|C1|C2|D1|D2` sets what ADR-5255 registers for that cell. A and A2
-get `--expect-rows error=93638388` and `payment=2066686`. A gets
-`--expect-indexed error=5` and A2 `error=8`. A2, C2 and D2 get
-`--server-parts`. The ADR registers no token totals for C1, C2, D1 or D2, so
-their rows are exactness and the bands above. `--cell` cannot be given with
-`--expect-rows`, `--expect-indexed` or `--server-parts`
+`--cell A|A2|A3|C1|C2|C3|D1|D2|D3` sets what ADR-5255 registers for that
+cell. A, A2 and A3 get `--expect-rows error=93638388` and `payment=2066686`.
+A gets `--expect-indexed error=5`, and A2 and A3 `error=8`. A2, C2 and D2 get
+`--server-parts`, and A3, C3 and D3, the same tenants and expectations as
+A2, C2 and D2, get `--default-server-parts` (ADR-5255, default-server cells
+amendment); `--server-host-memory-bytes` may be given with them. The ADR
+registers no token totals for C1, C2, C3, D1, D2 or D3, so their rows are
+exactness and the bands above. `--cell` cannot be given with
+`--expect-rows`, `--expect-indexed`, `--server-parts` or
+`--default-server-parts`
 (`s1c_cell_presets_the_rows_and_refuses_overrides`,
+`cell_a3_runs_at_the_default_server_geometry`,
 `s1c::tests::cell_presets_carry_the_adr_rows`).
 
 The cell is GO when every gated row is GO, STOP when any is STOP, and

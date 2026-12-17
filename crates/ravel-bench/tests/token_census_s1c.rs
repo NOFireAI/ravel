@@ -10,9 +10,9 @@ use bytes::Bytes;
 use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
     ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
-    S1cOverrides, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS, SeededOutput,
-    exactness_mismatches, run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
-    seed_output,
+    S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
+    SeededOutput, exactness_mismatches, part_closing_row, run_output, s1c_complete, s1c_decide,
+    s1c_figure_names, s1c_figures, seed_output,
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
@@ -139,7 +139,7 @@ fn sources(prefix: &str, objects: Vec<Vec<u8>>) -> Vec<(S1cSource, Bytes)> {
 fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeometry {
     let dir = std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()));
     S1cGeometry {
-        server_parts: false,
+        parts: S1cParts::Cli,
         budget_bytes,
         memory_target_bytes: 256 << 20,
         memory_target_source: "test",
@@ -159,13 +159,14 @@ fn gates<'a>(
     expect_rows: &'a [ExpectRows],
     expect_indexed: &'a [ExpectIndexed],
     budget_bytes: u64,
-    server_parts: bool,
+    parts: S1cPartsKind,
 ) -> S1cGates<'a> {
     S1cGates {
         expect_rows,
         expect_indexed,
         budget_bytes,
-        server_parts,
+        parts,
+        part_closings: Vec::new(),
         repeat: 5,
         cell: Some(S1cCellName::A),
         expect_route: ExpectRoute::Single,
@@ -296,7 +297,7 @@ async fn s1c_exact_on_a_small_tenant() {
     assert!(value(&figs, "s1c_tracked_peak_max") <= (160u64 << 20) as f64);
     assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 0.0);
     assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
-    let mut cell_gates = gates(&expects, &indexed, g.budget_bytes, false);
+    let mut cell_gates = gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Cli);
     cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
     cell_gates.order_offenders = cell.order_offenders();
     let (lines, decision) = s1c_decide(&figs, &cell_gates);
@@ -375,7 +376,7 @@ async fn out_of_hour_rows_make_order_experimental() {
         cell.order_offenders(),
         vec![format!("0/{HOUR}=3000:0/4000")]
     );
-    let mut cell_gates = gates(&expects, &[], g.budget_bytes, false);
+    let mut cell_gates = gates(&expects, &[], g.budget_bytes, S1cPartsKind::Cli);
     cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
     cell_gates.order_offenders = cell.order_offenders();
     let (lines, decision) = s1c_decide(&figs, &cell_gates);
@@ -446,7 +447,10 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
         token: "error".into(),
         outputs: 1,
     }];
-    let (lines, _) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, false));
+    let (lines, _) = s1c_decide(
+        &figs,
+        &gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Cli),
+    );
     assert!(
         lines.contains(
             &"ci_decide s1c.abandoned EXPERIMENTAL s1c_abandoned_outputs=1 \
@@ -463,7 +467,10 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
         ),
         "{lines:#?}"
     );
-    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, true));
+    let (lines, decision) = s1c_decide(
+        &figs,
+        &gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Server),
+    );
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
 }
 
@@ -509,7 +516,10 @@ async fn s1c_flags_a_mismatch() {
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
     assert_eq!(value(&figs, "s1c_exactness_mismatches"), 1.0);
-    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &[], g.budget_bytes, false));
+    let (lines, decision) = s1c_decide(
+        &figs,
+        &gates(&expects, &[], g.budget_bytes, S1cPartsKind::Cli),
+    );
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
     assert!(
         lines.contains(
@@ -542,12 +552,15 @@ fn s1c_missing_figure_fails() {
     ] {
         let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
         assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
-        let (lines, decision) = s1c_decide(&missing, &gates(&expects, &[], 160 << 20, false));
+        let (lines, decision) = s1c_decide(
+            &missing,
+            &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli),
+        );
         assert_eq!(decision, None, "{gated}: {lines:#?}");
         let mut twice = full.clone();
         twice.push(full.iter().find(|f| f.name == gated).unwrap().clone());
         assert!(!s1c_complete(&twice, &toks, &expects), "{gated}");
-        let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, false));
+        let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli));
         assert_eq!(decision, None, "{gated}");
     }
     // A reported-only figure missing still fails the run.
@@ -1090,6 +1103,7 @@ fn s1c_cell_presets_the_rows_and_refuses_overrides() {
         &["--expect-rows", "error=4"][..],
         &["--expect-indexed", "error=1"][..],
         &["--server-parts"][..],
+        &["--default-server-parts"][..],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
             .args(["--fixture", "--s1c", "--cell", "A2"])
@@ -1102,5 +1116,336 @@ fn s1c_cell_presets_the_rows_and_refuses_overrides() {
             stderr.contains("cannot be used with"),
             "{extra:?}: {stderr}"
         );
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+/// The memory target ravel-server resolves at startup with default flags on
+/// a host whose `MemTotal` is `host_memory_bytes`, by the server's own
+/// functions, and the unit concurrency it shares that target over.
+fn server_memory_target(host_memory_bytes: u64) -> (u64, usize) {
+    use clap::Parser;
+    let cli = ravel_server::Cli::try_parse_from(["ravel-server"]).expect("default flags");
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let performance = cli
+        .resolve_performance(ravel_server::config::HostProfile::new(
+            cores,
+            Some(host_memory_bytes),
+            Some(host_memory_bytes),
+            None,
+            None,
+            None,
+        ))
+        .expect("performance defaults");
+    let target = cli
+        .resolve_l1_part_memory_target(
+            &performance,
+            ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION,
+            ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+        )
+        .expect("memory target");
+    (target.bytes, cli.maintain_unit_concurrency.max(1))
+}
+
+/// The default-server geometry's memory target is the server's own
+/// derivation for the host size, shared over the server's unit concurrency
+/// (4), with the stored target equal to it; `S1cGeometry::production`, which
+/// derives for one merge at a time, gives a different target on the same
+/// host. On a 32 GiB host the server's is 10 GiB of budget over 8 and 4
+/// merges, 320 MiB.
+#[test]
+fn default_server_geometry_is_the_servers_derivation() {
+    let dir = std::env::temp_dir();
+    for host in [32 * GIB, 64 * GIB] {
+        let g =
+            S1cGeometry::default_server(Some(host), "flag", dir.clone(), None).expect("derives");
+        let (server_target, server_units) = server_memory_target(host);
+        assert_eq!(g.memory_target_bytes, server_target, "{host}");
+        assert_eq!(g.stored_target_bytes, server_target, "{host}");
+        assert_eq!(g.unit_concurrency(), server_units, "{host}");
+        assert_eq!(server_units, 4);
+        assert_eq!(g.name(), "default_server_parts");
+        let cli = S1cGeometry::production(false, Some(host), dir.clone(), None);
+        assert_ne!(cli.memory_target_bytes, g.memory_target_bytes, "{host}");
+        let server_parts = S1cGeometry::production(true, Some(host), dir.clone(), None);
+        assert_ne!(server_parts.stored_target_bytes, g.stored_target_bytes);
+    }
+    let g32 = S1cGeometry::default_server(Some(32 * GIB), "flag", dir, None).expect("derives");
+    assert_eq!(g32.memory_target_bytes, 335_544_320);
+}
+
+/// Rows of the padded fixture, each carrying a 1 MiB byte attribute, so an
+/// output's decoded rows pass the server's smallest derived memory target
+/// (its 256 MiB floor) twice.
+const PADDED_ROWS: u64 = 600;
+const PAD_BYTES: usize = 1 << 20;
+
+fn padded_objects() -> Vec<(S1cSource, Bytes)> {
+    let row = |n: u64| {
+        let mut r = row(n, HOUR, 4);
+        r.attrs
+            .push(("pad".to_string(), AttrValue::Bytes(vec![0; PAD_BYTES])));
+        r
+    };
+    sources(
+        "padded",
+        (0..3u64)
+            .map(|k| {
+                let rows = (k * PADDED_ROWS / 3..(k + 1) * PADDED_ROWS / 3).map(row);
+                object_of(rows.collect(), k + 1, |w| {
+                    w.with_bloom_scope(BloomScope::Text)
+                })
+            })
+            .collect(),
+    )
+}
+
+async fn padded_run(g: &S1cGeometry) -> S1cCell {
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let objects = padded_objects();
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let seeded = seed_output(tenant(), key, g, &objects).await.expect("seed");
+    drop(objects);
+    let out = run_output(&seeded, g, &tokens(), 1)
+        .await
+        .expect("run output");
+    S1cCell {
+        geometry: g.clone(),
+        live_bytes: live,
+        outputs: vec![out],
+    }
+}
+
+fn padded_geometry(mut g: S1cGeometry) -> S1cGeometry {
+    g.seed_input_rows = 200;
+    g.seed_spill_rows = 64;
+    g
+}
+
+/// A census run at `--default-server-parts` on a 16 GiB host, where the
+/// server's derived memory target is its 256 MiB floor: the padded output's
+/// parts close on the memory target, every one but the last, and no
+/// stored-target probe runs, so the part-closing row is GO. The same output
+/// at `--server-parts` runs probes, and the row is STOP there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_server_parts_close_on_the_memory_target() {
+    let host = 16 * GIB;
+    let dir = |name: &str| {
+        std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()))
+    };
+    let g = padded_geometry(
+        S1cGeometry::default_server(Some(host), "flag", dir("default-server"), None)
+            .expect("derives"),
+    );
+    assert_eq!(g.memory_target_bytes, server_memory_target(host).0);
+    assert_eq!(g.memory_target_bytes, 256 << 20);
+    let cell = padded_run(&g).await;
+    let o = &cell.outputs[0];
+    assert_eq!(o.rows, PADDED_ROWS, "{}", o.line());
+    assert_eq!(o.mismatches, 0, "{}", o.line());
+    assert!(o.parts >= 3, "{}", o.line());
+    assert_eq!(o.probes_run, 0, "{}", o.line());
+    assert_eq!(o.probe_closed_parts, 0, "{}", o.line());
+    assert_eq!(o.memory_closed_parts, o.parts - 1, "{}", o.line());
+    let closings = cell.part_closings();
+    let (line, d) = part_closing_row(&closings);
+    assert_eq!(d, Decision::Go, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
+             memory_closed_parts={} parts={} outputs=1 ranges=1 ",
+            o.parts - 1,
+            o.parts
+        )),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!(
+            "by output: 0/{HOUR}=parts:{},memory:{},probe:0,end:1,probes:0,ranges:1)",
+            o.parts,
+            o.parts - 1
+        )),
+        "{line}"
+    );
+    let stamp = cell.stamp_line(1, ExpectRoute::Any);
+    for field in [
+        " geometry=default_server_parts ".to_string(),
+        format!(" memory_target_bytes={} ", 256u64 << 20),
+        format!(" stored_target_bytes={} ", 256u64 << 20),
+        " unit_concurrency=4 ".to_string(),
+        format!(" server_host_memory_bytes={host} server_host_memory_source=flag "),
+        " probe_closed_parts=0 ".to_string(),
+    ] {
+        assert!(stamp.contains(&field), "{field}: {stamp}");
+    }
+    let _ = std::fs::remove_dir_all(dir("default-server"));
+
+    let server = padded_geometry(S1cGeometry::production(
+        true,
+        Some(host),
+        dir("server-parts"),
+        None,
+    ));
+    let cell = padded_run(&server).await;
+    let o = &cell.outputs[0];
+    assert!(o.probes_run > 0, "{}", o.line());
+    let (line, d) = part_closing_row(&cell.part_closings());
+    assert_eq!(d, Decision::Stop, "{line}");
+    let _ = std::fs::remove_dir_all(dir("server-parts"));
+}
+
+/// The binary at `--default-server-parts --server-host-memory-bytes`: the
+/// stamp names the geometry, the host memory, the server's derived memory
+/// target and stored target and its unit concurrency; the band and the
+/// part-closing row are printed once, GO on the fixture tenant, whose
+/// outputs are one part each. The flag conflicts with `--server-parts` and
+/// with a cell, and the host size without the geometry is refused.
+#[test]
+fn default_server_parts_flag_stamps_the_server_derivation() {
+    let host = 32 * GIB;
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_ds_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args([
+            "--fixture",
+            "--s1c",
+            "--repeat",
+            "1",
+            "--default-server-parts",
+        ])
+        .args(["--server-host-memory-bytes", &host.to_string()])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    let (target, units) = server_memory_target(host);
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    assert_eq!(
+        count("s1c_stamp geometry=default_server_parts "),
+        1,
+        "{stdout}"
+    );
+    for field in [
+        format!(" memory_target_bytes={target} memory_target_source=derived "),
+        format!(" stored_target_bytes={target} "),
+        format!(" unit_concurrency={units} "),
+        format!(" server_host_memory_bytes={host} server_host_memory_source=flag "),
+        format!(" server_unit_concurrency={units} server_memory_target_bytes={target} "),
+        format!(" server_stored_target_bytes={target} "),
+    ] {
+        assert!(stamp.contains(&field), "{field}: {stamp}");
+    }
+    assert_eq!(count("s1c_band part_closing GO "), 1, "{stdout}");
+    assert_eq!(
+        count(
+            "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
+             memory_closed_parts=0 parts=3 outputs=3 ranges=3 "
+        ),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        count("s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or"),
+        1,
+        "{stdout}"
+    );
+
+    // No part-closing row on the other geometries.
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--server-parts"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(!stdout.contains("part_closing GO"), "{stdout}");
+    assert!(!stdout.contains("s1c.part_closing"), "{stdout}");
+
+    for (args, want) in [
+        (
+            &["--default-server-parts", "--server-parts"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--cell", "A3", "--default-server-parts"][..],
+            "cannot be used with",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c"])
+            .args(args)
+            .output()
+            .expect("run token_census");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1"])
+        .args(["--server-host-memory-bytes", &host.to_string()])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--server-host-memory-bytes applies only to --default-server-parts"),
+        "{stderr}"
+    );
+}
+
+/// `--cell A3` runs A2's expectations at the default-server geometry: the
+/// stamp names it and the cell, and the part-closing row is gated.
+#[test]
+fn cell_a3_runs_at_the_default_server_geometry() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_a3_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--cell", "A3"])
+        .args(["--server-host-memory-bytes", &(32 * GIB).to_string()])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    assert!(stamp.contains(" geometry=default_server_parts "), "{stamp}");
+    assert!(stamp.ends_with(" cell=A3"), "{stamp}");
+    for prefix in [
+        "ci_decide s1c.expect_rows.error STOP s1c_expect_rows.error=4 (GO = 93638388,",
+        "ci_decide s1c.abandoned GO s1c_abandoned_outputs=0 (GO 0, STOP any (server parts))",
+        "ci_decide s1c.part_closing GO ",
+        "ci_decide s1c.cell GO cell=A3 ",
+    ] {
+        assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
     }
 }

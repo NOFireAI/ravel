@@ -126,15 +126,33 @@ struct Args {
     /// STOP. Without it, the CLI geometry, where any abandonment is between.
     #[arg(long, requires = "s1c")]
     server_parts: bool,
-    /// With --s1c, one of ADR-5255's six cells (A, A2, C1, C2, D1, D2): sets
-    /// that cell's registered --expect-rows and --expect-indexed (A and A2)
-    /// and its part geometry (--server-parts for A2, C2 and D2), which then
-    /// cannot be given. Without --cell no run decides GO.
+    /// With --s1c, the default-server geometry: the RLOG memory target, the
+    /// stored target and the other part-closing settings ravel-server derives
+    /// at startup with default flags, on a host of --server-host-memory-bytes
+    /// (the census host's memory without it). The stored target equals the
+    /// memory target, so no stored-target probe runs, and any abandoned output
+    /// is STOP.
+    #[arg(long, requires = "s1c", conflicts_with = "server_parts")]
+    default_server_parts: bool,
+    /// With --default-server-parts, the host memory in bytes the server
+    /// derivation is given as MemTotal.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_memory_bytes: Option<u64>,
+    /// With --s1c, one of ADR-5255's cells (A, A2, A3, C1, C2, C3, D1, D2,
+    /// D3): sets that cell's registered --expect-rows and --expect-indexed (A,
+    /// A2 and A3) and its part geometry (--server-parts for A2, C2 and D2,
+    /// --default-server-parts for A3, C3 and D3), which then cannot be given.
+    /// Without --cell no run decides GO.
     #[arg(
         long,
         value_parser = s1c::parse_cell,
         requires = "s1c",
-        conflicts_with_all = ["expect_rows", "expect_indexed", "server_parts"]
+        conflicts_with_all = [
+            "expect_rows",
+            "expect_indexed",
+            "server_parts",
+            "default_server_parts"
+        ]
     )]
     cell: Option<s1c::S1cCellPreset>,
     /// With --s1c, the level-2 worker count W2 every two-level output runs
@@ -606,28 +624,49 @@ async fn run_s1c(
         .join(format!("ravel-s1c-{}", std::process::id()));
     // --cell conflicts with the flags it sets, so a cell's expectations are
     // its preset's or none.
-    let (expect_rows, expect_indexed, server_parts) = match &args.cell {
-        Some(p) => (
-            p.expect_rows.clone(),
-            p.expect_indexed.clone(),
-            p.server_parts,
-        ),
+    let (expect_rows, expect_indexed, parts) = match &args.cell {
+        Some(p) => (p.expect_rows.clone(), p.expect_indexed.clone(), p.parts),
         None => (
             args.expect_rows.clone(),
             args.expect_indexed.clone(),
-            args.server_parts,
+            if args.default_server_parts {
+                s1c::S1cPartsKind::DefaultServer
+            } else if args.server_parts {
+                s1c::S1cPartsKind::Server
+            } else {
+                s1c::S1cPartsKind::Cli
+            },
         ),
     };
+    if args.server_host_memory_bytes.is_some() && parts != s1c::S1cPartsKind::DefaultServer {
+        return Err(
+            "--server-host-memory-bytes applies only to --default-server-parts or a cell \
+             that sets it (A3, C3, D3)"
+                .to_string(),
+        );
+    }
     let level2_workers = args
         .level2_workers
         .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
         .transpose()?;
-    let mut geometry = s1c::S1cGeometry::production(
-        server_parts,
-        ravel_maintain::detect_host_memory_total_bytes(),
-        root.clone(),
-        level2_workers,
-    );
+    let mut geometry = match parts {
+        s1c::S1cPartsKind::DefaultServer => {
+            let (host_memory, source) = match args.server_host_memory_bytes {
+                Some(b) => (Some(b), "flag"),
+                None => (
+                    ravel_maintain::detect_host_memory_total_bytes(),
+                    "census_host",
+                ),
+            };
+            s1c::S1cGeometry::default_server(host_memory, source, root.clone(), level2_workers)?
+        }
+        s1c::S1cPartsKind::Server | s1c::S1cPartsKind::Cli => s1c::S1cGeometry::production(
+            parts == s1c::S1cPartsKind::Server,
+            ravel_maintain::detect_host_memory_total_bytes(),
+            root.clone(),
+            level2_workers,
+        ),
+    };
     geometry.seed_input_rows =
         usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
     let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
@@ -720,14 +759,15 @@ async fn run_s1c(
     for f in &figs {
         println!("{}", figure_line(f));
     }
-    for line in s1c::s1c_band_lines(geometry.budget_bytes) {
+    for line in s1c::s1c_band_lines(geometry.budget_bytes, parts) {
         println!("{line}");
     }
     let gates = s1c::S1cGates {
         expect_rows: &expect_rows,
         expect_indexed: &expect_indexed,
         budget_bytes: geometry.budget_bytes,
-        server_parts: geometry.server_parts,
+        parts,
+        part_closings: cell.part_closings(),
         repeat: args.repeat,
         cell: args.cell.as_ref().map(|p| p.cell),
         expect_route,
