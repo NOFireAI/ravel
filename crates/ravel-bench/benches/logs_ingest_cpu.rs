@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 use logs_ingest_cpu::{
     Fixture, FixtureBuilds, FixtureConfig, Mode, PAIRED_BUILT_IN_BANDS, PAIRED_FIGURES,
     PinnedWriter, RequestShape, RunConfig, RunReport, checks, cpu_band_flags_note,
-    cpu_band_model_note, figure_band_checks, host_cpu_model, inside_band, load_ceiling, load1,
-    loadavg, now_ns, object_hash_mismatches, paired_figures, paired_summary, report_json,
-    report_table, run,
+    cpu_band_model_note, cpu_remainder_band_model_note, figure_band_checks, host_cpu_model,
+    inside_band, load_ceiling, load1, loadavg, now_ns, object_hash_mismatches, paired_figures,
+    paired_summary, report_json, report_table, run,
 };
 
 #[cfg(not(target_env = "msvc"))]
@@ -37,7 +37,7 @@ const USAGE: &str = "logs_ingest_cpu [--shape cluster|grouped] [--lines N] [--cl
 [--reps N] [--seed N] [--gzip] [--declare-typed-columns] [--flush-delay-ms N] \
 [--mode strict|buffered] [--rows-per-object-band LO,HI] [--replay-requests N] \
 [--target-bytes N] [--max-ingest-buffer-bytes N] [--enforce-cpu-band] [--direct-decode] \
-[--paired [--rounds N] [--expect FIGURE=LO,HI]...]";
+[--cpu-remainder-band LO,HI] [--paired [--rounds N] [--expect FIGURE=LO,HI]...]";
 
 /// Fewest rounds the paired summary takes.
 const MIN_PAIRED_ROUNDS: usize = 5;
@@ -117,6 +117,17 @@ fn parse_args() -> Result<Args, String> {
                 args.run.rows_per_object_band = (parse(lo)?, parse(hi)?);
                 band_given = true;
             }
+            "--cpu-remainder-band" => {
+                let v = value("--cpu-remainder-band")?;
+                let (lo, hi) = v
+                    .split_once(',')
+                    .ok_or_else(|| format!("band {v} is not LO,HI"))?;
+                let (lo, hi): (f64, f64) = (parse(lo)?, parse(hi)?);
+                if lo > hi {
+                    return Err(format!("band {v} has LO above HI"));
+                }
+                args.run.cpu_remainder_band = Some((lo, hi));
+            }
             "--target-bytes" => args.run.target_bytes = Some(parse(&value("--target-bytes")?)?),
             "--max-ingest-buffer-bytes" => {
                 args.run.max_ingest_buffer_bytes =
@@ -185,6 +196,14 @@ fn parse_args() -> Result<Args, String> {
     if let Some(note) = cpu_band_model_note(
         args.shape,
         args.enforce_cpu_band,
+        host_cpu_model().as_deref(),
+    ) {
+        eprintln!("{note}");
+    }
+    if let Some(note) = cpu_remainder_band_model_note(
+        args.shape,
+        args.run.cpu_remainder_band.is_some(),
+        cfg!(feature = "stage-timing"),
         host_cpu_model().as_deref(),
     ) {
         eprintln!("{note}");
