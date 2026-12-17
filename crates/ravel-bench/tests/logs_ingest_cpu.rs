@@ -965,6 +965,7 @@ fn fixed_report() -> RunReport {
         gzip: false,
         declare_typed_columns: false,
         max_flush_delay_ms: 2_000,
+        flush_delay_set: false,
         target_bytes: DEFAULT_TARGET_BYTES as usize,
         budget_limit_bytes: None,
         backstop_bytes: 64 << 20,
@@ -1306,9 +1307,10 @@ fn an_empty_page_task_row_fails_only_when_page_tasks_were_possible() {
         "{c:?}"
     );
 
-    // The floor equal to the backstop still lets a full buffer split.
+    // A floor equal to the backstop and the target still lets a full buffer split.
     let mut at_floor = possible.clone();
     at_floor.write_inline_floor_bytes = at_floor.backstop_bytes as u64;
+    at_floor.target_bytes = at_floor.backstop_bytes;
     let c = cpu_tasks_check(&at_floor);
     assert!(c.evaluated && !c.ok, "{c:?}");
 
@@ -1338,6 +1340,66 @@ fn an_empty_page_task_row_fails_only_when_page_tasks_were_possible() {
          1048576 bytes, so every flush encodes inline"
     );
     assert_eq!(failed(&small), Vec::<&str>::new());
+
+    // A target under the floor seals every flush under it.
+    let mut target = possible.clone();
+    target.target_bytes = (1 << 20) - 1;
+    let c = cpu_tasks_check(&target);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: target bytes 1048575 is below the write gate inline floor \
+         1048576 bytes, so every flush encodes inline"
+    );
+    assert_eq!(failed(&target), Vec::<&str>::new());
+    target.target_bytes = 1 << 20;
+    assert!(cpu_tasks_check(&target).evaluated);
+
+    // A set flush delay lets the age trigger seal small buffers.
+    let mut delay = possible.clone();
+    delay.flush_delay_set = true;
+    delay.max_flush_delay_ms = 50;
+    let c = cpu_tasks_check(&delay);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: --flush-delay-ms 50 is set, and age-sealed flushes may stay under \
+         the write gate inline floor 1048576 bytes"
+    );
+    assert_eq!(failed(&delay), Vec::<&str>::new());
+}
+
+/// `largest_stage` ranks the stages and trailers earlier reports ranked, not
+/// the task envelopes and nested CPU rows a later report added.
+#[test]
+fn largest_stage_ignores_cpu_envelope_and_nested_rows() {
+    let mut report = fixed_report();
+    let real = report
+        .stages
+        .iter()
+        .filter(|s| {
+            !matches!(s.name, "encode_bloom" | "flush_total")
+                && !s.name.ends_with("_cpu")
+                && s.us_per_line().is_some()
+        })
+        .max_by(|a, b| a.us_per_line().partial_cmp(&b.us_per_line()).expect("cmp"))
+        .map(|s| s.name)
+        .expect("a real stage");
+    let top = report
+        .stages
+        .iter()
+        .filter_map(|s| s.total_ns)
+        .max()
+        .expect("total");
+    for name in ["handler_poll_cpu", "encode_job_cpu", "enc_framing_cpu"] {
+        let s = report
+            .stages
+            .iter_mut()
+            .find(|s| s.name == name)
+            .expect(name);
+        s.total_ns = Some(top * 2);
+    }
+    assert_eq!(report.largest_stage().expect("largest").name, real);
 }
 
 /// `stage_figures` orders its rows without removing any: a row emitted twice

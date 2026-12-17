@@ -338,12 +338,12 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   replaces the band. The check reports `not evaluated` and does not fail when
   the build lacks stage-timing, when the shape has no band and no flag gave
   one, or when the run could not have produced a page task: fewer than two
-  write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), or a
+  write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), a
   buffer memory backstop below the write gate's inline floor (a small
-  `--max-ingest-buffer-bytes`). The detail names the reason. Otherwise an
-  empty `page_tasks_cpu` row fails the check. A `--target-bytes` that keeps
-  objects small does not by itself lower the backstop, so such a run is still
-  held to the row;
+  `--max-ingest-buffer-bytes`), a `--target-bytes` below the floor (the size
+  trigger seals at it, so every flush encodes inline), or a set
+  `--flush-delay-ms` (age-sealed flushes may stay under the floor). The detail
+  names the reason. Otherwise an empty `page_tasks_cpu` row fails the check;
 - `encode_job_rows_within_parent`: the 13 rows of the `encode_job` account are
   present and their sum does not exceed `encode_job_cpu`. It reports `not
   evaluated`, and does not fail, in a build without stage-timing.
