@@ -1790,6 +1790,43 @@ async fn reservation_refusal_falls_back_to_the_scan() {
     assert_eq!(on.cidx_gets(), 0, "{:?}", on.requests);
 }
 
+/// A pool refusal while a verify block's decoded rows are reserved does not
+/// fall back to the scan: the `.cidx` reads fit the pool, the block's rows do
+/// not, and the statement fails with the block reservation's error.
+#[tokio::test]
+async fn verify_block_reservation_refusal_fails_the_statement() {
+    let body = format!("error {}", "b".repeat(4_096));
+    let rows: Vec<Row> = (0..8)
+        .map(|i| row(at(10 + i), &body, if i == 0 { "u2" } else { "u1" }))
+        .collect();
+    let fx = fixture(&[rows], 8, None, None, Some(("u2", (0, 0)))).await;
+    let executor = executor_with(
+        &fx.store,
+        SqlConfig {
+            max_query_bytes: 16 * 1024,
+            count_index_reads: true,
+            ..SqlConfig::default()
+        },
+    );
+    let req = request(&has_word("error"), fx.now, fx.whole(), false);
+    fx.store.take();
+    let err = executor
+        .execute(TENANT, &req)
+        .await
+        .expect_err("the verify block's rows exceed the pool");
+    let requests = fx.store.take();
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(r, Req::Get(key, _) if key.ends_with(".cidx"))),
+        "the index was read before the block: {requests:?}"
+    );
+    assert!(
+        err.to_string().contains("logs count-index block"),
+        "the block reservation refused: {err}"
+    );
+}
+
 /// A `NotFound` on the first data-object GET, a verify read: the statement
 /// re-resolves once and retries, and the retry runs the shortcut again and
 /// answers as the scan does.

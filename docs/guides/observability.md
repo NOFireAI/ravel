@@ -426,11 +426,16 @@ output took.
 |---|---|---|
 | `ravel_logs_count_index_outputs_total` | `mode`, `signal`, `reason` (`missing`, `corrupt`, `stale`, `overlapping`, `incompatible`, `unindexed`, `erasure_pending`, `covered`, `not_collected`, `reservation_refused`) | Count-index outputs of has_word counts, by outcome: covered answered from the index, erasure_pending verified against bodies, any other reason fell back to the scan. |
 
-`covered` outputs read no body page; `erasure_pending` outputs read the
-blocks a pending erasure could touch; every other reason is a fallback to
-the scan for that output. A rising `stale` or `missing` share means the
-indexes lag compaction; `reservation_refused` means the statement's memory
-pool refused an index read. One statement's figures come back in the
+A `covered` output reads no body page when none of its objects straddles
+the statement's `ts` window. A straddling object's SKIP_IDX is read, as a
+whole-object GET when the object is at or below the block-range threshold,
+and its edge blocks are read and decoded. `erasure_pending` outputs read
+every block inside the window whose count for the word is non-zero, and
+drop the rows the pending erasures erase over the merged resource, scope
+and record view. Every other reason is a fallback to the scan for that
+output. A rising `stale` or `missing` share means the indexes lag
+compaction; `reservation_refused` means the statement's memory pool
+refused a `.cidx` read. One statement's figures come back in the
 response's `stats.countIndex` ([query engine
 reference](../query-engine.md)). The test
 `q01_zero_body_pages_through_sql_handler` asserts the counter on `/metrics`

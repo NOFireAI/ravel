@@ -344,15 +344,21 @@ segments, level-1 segments of no group, and every segment of an output
 that is not covered or verified are on the scan list unless wholly outside
 the window. The answer is `covered_rows` plus the scan list and the verify
 list each read with the statement's `has_word` and window and the
-snapshot's pending erasure predicates: the scan list (late L0, outputs
-that are missing, corrupt, stale and so on, edge blocks) is read by the
-existing scan, which applies the pending predicates to every row it
-decodes, and the verify list the same way.
+snapshot's pending erasure predicates, applied as the scan applies them:
+the fetcher's per-record pre-filter, then the authoritative exclusion over
+the merged resource, scope and record view (ADR-0064 decision 2). The
+per-record filter alone keeps a row whose erasure subject is named only in
+a resource or scope attribute.
 
 The `.cidx` reads charge the `probe` phase and the SKIP_IDX reads the
 `plan` phase of the caller's `PhaseAccounting`. A failed `.cidx` read
 decides its output; a failed SKIP_IDX read of a data object fails the call,
-as the scan of that object would.
+as the scan of that object would. With a `read_check` on the request
+(`CountIndexRequest::read_check`), the reader runs it after every `.cidx`
+and SKIP_IDX read completes. Its first refusal fails the call with
+`CountIndexReadError::Refused`: no read starts after it, and reads already
+in flight, at most `READ_CONCURRENCY` (16) outputs' worth, finish
+(`read_check_stops_the_plan`).
 
 With a `budget` on the request (`CountIndexRequest::budget`, a
 `LeafDecodeBudget`), every `.cidx` read reserves its bytes before its GET
@@ -388,14 +394,39 @@ bound and, with `row_window`, the request window's row filter; an open
 bound `ts < x` reaches the scan as `x - 1`. The window is therefore the
 scan's row filter by construction. The node then reads the scan list with
 the scan itself, restricted to those segments, and the edge and verify
-blocks with the scan's fetch, both under the pending erasure predicates.
-Each verify item's open compares the object's SKIP_IDX block count with
-`listed_blocks`; on a difference that output's verified rows are dropped
-and every one of its segments is scanned whole. The answer is
-`covered_rows` plus those three reads. The reads reserve through the
-statement's DataFusion memory pool, so a refusal falls back to the scan.
+blocks with the scan's fetch, opening each object with only those blocks
+(`LogSegmentFetcher::scan_accounted_with_tenant_blocks`): above the
+block-range threshold the ranged read fetches only their pages
+(`edge_read_fetches_only_edge_blocks`); at or below it the object is read
+whole, as every open of it is. Every block read drops the rows the pending
+erasure predicates erase over the merged view, as the scan does
+(`resource_and_scope_erasures_apply_to_verify_reads`,
+`edge_blocks_apply_the_merged_view`). Each verify item's open compares the
+object's real SKIP_IDX block count, which the block subset does not
+change, with `listed_blocks`; on a difference that output's verified rows
+are dropped and every one of its segments is scanned whole
+(`verify_subset_open_keeps_the_real_block_count`). The answer is
+`covered_rows` plus those three reads.
+
+The `.cidx` reads reserve through the statement's DataFusion memory pool,
+so a refusal there makes the output `reservation_refused` and it is scanned
+(`reservation_refusal_falls_back_to_the_scan`). A refusal while a verify
+or edge block's decoded rows are reserved in the same pool does not fall
+back: it fails the statement attempt with the pool's error
+(`verify_block_reservation_refusal_fails_the_statement`). The statement's `max_s3_requests` and
+`max_bytes_scanned` are checked after every completed read, the reader's
+`.cidx` and SKIP_IDX reads included, and the first refusal fails the
+statement with the scan's typed error; no read starts after it, and reads
+already in flight finish: at most 16 `.cidx` or SKIP_IDX reads, or one
+verify or edge read per scan partition (`request_limit_stops_index_reads`,
+`request_limit_stops_verify_reads`, `request_limit_stops_edge_reads`).
 `EXPLAIN` shows the node as `CountIndexExec: has_word(body, "<word>"),
 token="<token>", ts_window=[<lower>, <upper>]` over the `LogsScanExec`.
+
+The shortcut runs on statements the executor resolves itself, such as
+`POST /api/v1/sql`. A Flight SQL `DoGet` plans from its ticket's pinned
+snapshots, which carry no resolve parts, so it plans today's scan with the
+switch on too (`flight_sql_count_with_the_switch_on_plans_the_scan`).
 
 A statement that ran the node reports `stats.countIndex` on `POST
 /api/v1/sql`: `outputs` (every reason, zeros included), `coveredRows`,

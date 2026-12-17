@@ -120,6 +120,15 @@ impl ReadStop<'_> {
     }
 }
 
+/// Where one output's reads are charged, and the plan's stop.
+struct OutputReads<'r, 's> {
+    /// The `.cidx` reads, in the probe phase.
+    index: &'r QueryAccounting,
+    /// The SKIP_IDX reads, in the plan phase.
+    skip: &'r QueryAccounting,
+    stop: &'r ReadStop<'s>,
+}
+
 /// The one token a `has_word` argument must yield for the index to answer
 /// it (decision 9, eligible shape): what [`tokens`] makes of the word, so a
 /// word that folds or truncates to one token is eligible.
@@ -709,17 +718,12 @@ async fn decide_output(
     };
     let index_accounting = req.phases.probe().child();
     let skip_accounting = req.phases.plan().child();
-    let result = read_output(
-        req,
-        group,
-        reference,
-        segments,
-        tokenizer_ok,
-        &index_accounting,
-        &skip_accounting,
+    let reads = OutputReads {
+        index: &index_accounting,
+        skip: &skip_accounting,
         stop,
-    )
-    .await;
+    };
+    let result = read_output(req, group, reference, segments, tokenizer_ok, reads).await;
     if stop.stopped() {
         return Err(CountIndexReadError::Refused);
     }
@@ -780,10 +784,13 @@ async fn read_output(
     reference: &CountIndexCatalogRef,
     segments: &[usize],
     tokenizer_ok: bool,
-    index_accounting: &QueryAccounting,
-    skip_accounting: &QueryAccounting,
-    stop: &ReadStop<'_>,
+    reads: OutputReads<'_, '_>,
 ) -> Result<Result<Decision, Refusal>, CountIndexReadError> {
+    let OutputReads {
+        index: index_accounting,
+        skip: skip_accounting,
+        stop,
+    } = reads;
     // Decision 4 (b) from the reference itself: nothing to read.
     let kind_known = u8::try_from(reference.kind).is_ok_and(|k| k == COUNT_INDEX_KIND);
     let version_known =

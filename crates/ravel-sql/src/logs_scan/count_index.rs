@@ -407,8 +407,9 @@ impl LogsScanExec {
             decoded: 0,
             mismatch: true,
         };
-        // The catalog summary proved the segment outside the window: no
-        // block is read, and nothing is checked against `listed`.
+        // The catalog summary proved the segment outside the window, so no
+        // block is read. A verify item disagrees with that proof, and its
+        // output is voided and scanned whole.
         let Some(mut scan) = opened else {
             return Ok(if listed.is_some() {
                 mismatch

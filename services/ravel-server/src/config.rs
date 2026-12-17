@@ -2867,10 +2867,13 @@ pub struct SqlArgs {
 
     /// Answer `SELECT count(*) FROM logs WHERE has_word(body, '<word>')`,
     /// alone or ANDed with a `ts` range, from the count index (ADR-5255
-    /// decisions 9 and 12): outputs the index covers are counted without
-    /// reading a body page, and every other output falls back to the scan.
-    /// Answers equal the scan's. Off by default, which plans every statement
-    /// as before. Meaningful only in a build with the `sql` feature; inert
+    /// decisions 9 and 12): outputs the index covers are counted from it,
+    /// reading the block index and edge blocks of objects that straddle the
+    /// `ts` window; outputs with a pending erasure read their in-window
+    /// blocks that hold the word and apply the erasure; every other output
+    /// falls back to the scan. Answers equal the scan's. Off by default,
+    /// which plans every statement as before. Meaningful only in a build
+    /// with the `sql` feature; inert
     /// otherwise.
     #[arg(long, env = "RAVEL_COUNT_INDEX_READS")]
     pub count_index_reads: bool,
