@@ -209,6 +209,7 @@ async fn a_sort_or_aggregate_budget_error_keeps_its_type() {
         // Issue #913: the per-segment timeline off, as on the shipped default.
         segment_timing: false,
         aggregate_reserve_ahead: ravel_sql::AggregateReserveAhead::DEFAULT,
+        count_index_reads: false,
     };
     let fixture = Fixture::build(
         Arc::new(MemoryStore::new()),
@@ -302,6 +303,7 @@ async fn a_high_cardinality_aggregation_over_budget_is_resources_exhausted() {
         // Issue #913: the per-segment timeline off, as on the shipped default.
         segment_timing: false,
         aggregate_reserve_ahead: ravel_sql::AggregateReserveAhead::DEFAULT,
+        count_index_reads: false,
     };
     let fixture = Fixture::build(
         Arc::new(MemoryStore::new()),
@@ -407,6 +409,7 @@ async fn a_high_cardinality_aggregation_is_refused_by_the_aggregate_not_the_scan
         // Issue #913: the per-segment timeline off, as on the shipped default.
         segment_timing: false,
         aggregate_reserve_ahead: ravel_sql::AggregateReserveAhead::DEFAULT,
+        count_index_reads: false,
     };
     let fixture = Fixture::build(
         Arc::new(MemoryStore::new()),
@@ -526,6 +529,7 @@ async fn a_large_order_by_over_budget_is_resources_exhausted() {
         // Issue #913: the per-segment timeline off, as on the shipped default.
         segment_timing: false,
         aggregate_reserve_ahead: ravel_sql::AggregateReserveAhead::DEFAULT,
+        count_index_reads: false,
     };
     let fixture = Fixture::build(
         Arc::new(MemoryStore::new()),

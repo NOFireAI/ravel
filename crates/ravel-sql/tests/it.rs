@@ -34,6 +34,8 @@ mod bucketed_final_aggregate;
 mod ceiling_breach;
 #[path = "compact_slices.rs"]
 mod compact_slices;
+#[path = "count_index_reads.rs"]
+mod count_index_reads;
 #[path = "deadline.rs"]
 mod deadline;
 #[path = "declared_str_function_results.rs"]

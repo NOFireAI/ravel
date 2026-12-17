@@ -665,6 +665,16 @@ impl Resolved {
         LaneParts {
             spans: take(TargetSignal::Spans),
             logs: take(TargetSignal::Logs),
+            logs_count_index: None,
+        }
+    }
+
+    /// The logs lane's parts for the count-index shortcut only, taken out
+    /// for an explain, which routes nothing through them.
+    fn take_count_index_parts(&mut self) -> LaneParts {
+        LaneParts {
+            logs_count_index: self.take_lane_parts().logs,
+            ..LaneParts::default()
         }
     }
 
@@ -802,6 +812,10 @@ enum SpillAttempt {
 struct LaneParts {
     spans: Option<SnapshotParts>,
     logs: Option<SnapshotParts>,
+    /// The logs lane's parts for the count-index shortcut alone, when `logs`
+    /// is not given: an explain routes nothing, but plans the shortcut an
+    /// execution would run, which issues no GET until it runs.
+    logs_count_index: Option<SnapshotParts>,
 }
 
 /// One SQL request, fully resolved from its transport.
@@ -2961,7 +2975,7 @@ impl SqlExecutor {
         // right after resolve returns, so `explain` gets that enforcement
         // for free here without ever reaching the segment-fetch loop in
         // scan.rs (which it never runs: explain fetches no segment).
-        let resolved = self
+        let mut resolved = self
             .resolve_admitted(
                 tenant_hash,
                 // A deliberate narrowing: explain does not carry a principal's
@@ -2981,6 +2995,7 @@ impl SqlExecutor {
         let target = resolved.target;
         let unbounded_components =
             unbounded_lane_components(&resolved.lanes, resolved.parquet.is_some());
+        let lane_parts = resolved.take_count_index_parts();
         let (lanes, parquet) = resolved.into_snapshots();
 
         let planned = self
@@ -3005,8 +3020,10 @@ impl SqlExecutor {
                     capabilities: SqlCapabilities::default(),
                     // An explain builds the physical plan, where the spans
                     // router would read leaves; it issues no GET, so it
-                    // routes nothing and shows tier 1's plan.
-                    lane_parts: LaneParts::default(),
+                    // routes nothing and shows tier 1's plan. The logs
+                    // parts reach the count-index shortcut alone, which
+                    // reads nothing until it runs.
+                    lane_parts,
                     // The plan an execution runs first; a spill retry runs
                     // only after that plan's memory refusal.
                     spill: SpillAttempt::First,
@@ -4106,6 +4123,7 @@ impl SqlExecutor {
         let LaneParts {
             spans: mut span_parts,
             logs: mut log_parts,
+            logs_count_index: mut count_index_parts,
         } = extras.lane_parts;
         let mut session_tables = Vec::with_capacity(lanes.len());
         if let Some((resolution, tables)) = parquet_tables {
@@ -4222,22 +4240,21 @@ impl SqlExecutor {
                         // Without parts (a resolve whose parts charge was
                         // refused) neither the router nor the count-index
                         // shortcut plans, and every scan runs as it would.
+                        // The shortcut plans over this resolve's own parts,
+                        // never a rebuilt set, which carries no index.
+                        let shortcut_parts = log_parts.clone().or_else(|| count_index_parts.take());
+                        let provider = match shortcut_parts {
+                            Some(parts) if config.count_index_reads => provider
+                                .with_count_index_reads(
+                                    parts,
+                                    Arc::clone(self.log_fetcher.store()),
+                                ),
+                            _ => provider,
+                        };
                         let provider = match log_parts.take() {
-                            Some(parts) => {
-                                let provider = if config.count_index_reads {
-                                    provider.with_count_index_reads(
-                                        parts.clone(),
-                                        Arc::clone(self.log_fetcher.store()),
-                                    )
-                                } else {
-                                    provider
-                                };
-                                provider
-                                    .with_key_index_route(Arc::clone(&self.catalog), parts)
-                                    .with_key_index_max_probed_parts(
-                                        self.key_index_max_probed_parts,
-                                    )
-                            }
+                            Some(parts) => provider
+                                .with_key_index_route(Arc::clone(&self.catalog), parts)
+                                .with_key_index_max_probed_parts(self.key_index_max_probed_parts),
                             None => provider,
                         };
                         SessionTable::Logs(Arc::new(provider))
