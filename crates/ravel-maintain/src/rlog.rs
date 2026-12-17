@@ -1313,6 +1313,11 @@ pub(crate) struct MergeOutput {
 /// them. When compaction's part PUT answers `AlreadyExists`, the returned
 /// [`BuiltPart::put_already_existed`] flags it for the caller's post-publish
 /// HEAD verification, since a dropped-bytes part cannot be repaired from RAM.
+///
+/// This route runs with the geometry check off and builds no count index,
+/// whatever `count_index_build` says. The erasure rewrite and the force-2
+/// re-encode reach the merge through it, so they publish without one though
+/// ADR-5255 decision 7 lists them as builders; #5268 adds them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_catalogs(
     store: &dyn ObjectStoreBackend,

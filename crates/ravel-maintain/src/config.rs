@@ -1267,9 +1267,11 @@ pub const DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
 
 /// `memory_budget_bytes` (the [`merge_memory_budget_bytes`] figure) less the
 /// count-index builder budget of every concurrent merge, floored at zero, when
-/// `count_index_build` is on; unchanged when it is off. This is the budget
-/// [`derive_l1_part_memory_target`] divides once the index is built
-/// (docs/adrs/5255-persistent-count-index.md decision 7, "Memory budget").
+/// `count_index_build` is on; unchanged when it is off. ADR-5255 decision 7
+/// ("Memory budget") deducts the builder budget before the part memory target
+/// is derived. This function computes that figure, and nothing calls it yet:
+/// the writer task (#5268) calls it from the binary that derives the part
+/// target, before [`derive_l1_part_memory_target`] divides it.
 ///
 /// At the defaults, `ravel-server` on a 30 GiB host at
 /// `--maintain-unit-concurrency` 4 has 8 GiB, less `4 * 160 MiB = 640 MiB`, so
@@ -2447,21 +2449,31 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
-    /// Whether RLOG compaction builds a count index over each output's body
-    /// tokens while it encodes the parts (docs/adrs/5255-persistent-count-index.md
-    /// decision 7). The single-level merge and the two-level merge's level 2
-    /// build it; the scatter route does not and reports
-    /// [`crate::CountIndexResult::NotBuilt`]. The result is left in
+    /// Whether RLOG compaction of a logs output builds a count index over its
+    /// body tokens while it encodes the parts
+    /// (docs/adrs/5255-persistent-count-index.md decisions 1 and 7). The
+    /// single-level merge and the two-level merge's level 2 build it. Each of
+    /// these reports [`crate::CountIndexResult::NotBuilt`] instead: an output
+    /// of any other signal (the query-audit shard), the scatter route, and a
+    /// per-worker share of [`Self::count_index_builder_budget_bytes`] too
+    /// small to start a builder. The erasure rewrite and the force-2
+    /// re-encode build none and report nothing (#5268 adds them). No failure
+    /// of the index fails the compaction. The result is left in
     /// [`Self::count_index_report`] and nothing is encoded or PUT. With it
     /// off no builder, sink or staging exists. Default `false`, and no binary
     /// sets it.
     pub count_index_build: bool,
-    /// The bytes one concurrent merge's count-index builders may hold
-    /// together: the tables, the evicted-term filters and the staged counts
-    /// of open encodes. A two-level merge's level-2 workers each get an equal
-    /// share. Default [`DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES`], 160 MiB;
-    /// [`deduct_count_index_budget`] takes it out of the merge memory budget
-    /// before the part memory target is derived. Read only when
+    /// The bytes one concurrent merge's count index may hold: the builders'
+    /// tables, evicted-term filters and staged counts, the value-cache memo
+    /// of each encode in flight, each staging's row token buffers, and the
+    /// merge scratch that ends the output. Each is reserved from a builder's
+    /// share before it is allocated, and one that does not fit abandons the
+    /// index. A two-level merge's level-2 workers each get an equal share.
+    /// Default [`DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES`], 160 MiB. ADR-5255
+    /// takes it out of the merge memory budget before the part memory target
+    /// is derived; [`deduct_count_index_budget`] computes that figure, and
+    /// nothing calls it yet (the writer task, #5268, calls it from the binary
+    /// that derives the part target). Read only when
     /// [`Self::count_index_build`] is on.
     pub count_index_builder_budget_bytes: u64,
     /// Where compaction records each output's count-index result and the

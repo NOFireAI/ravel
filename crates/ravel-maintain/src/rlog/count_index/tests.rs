@@ -48,9 +48,7 @@ fn row(slot: &StagingSlot, tokens: &[Vec<u8>]) {
 fn a_full_share_holds_staging_memo_and_merge_scratch() {
     let share: u64 = 4 << 20;
     let worker = CountIndexWorker::new(share, 1).expect("worker");
-    let mut stagings: Vec<StagingSlot> = (0..3)
-        .map(|_| worker.stage().expect("staging"))
-        .collect();
+    let mut stagings: Vec<StagingSlot> = (0..3).map(|_| worker.stage().expect("staging")).collect();
     let (mut most, mut at_most) = (0u64, (0u64, 0u64, 0u64));
     let mut part = 0u32;
     let mut check = |stagings: &[StagingSlot]| {
@@ -77,7 +75,8 @@ fn a_full_share_holds_staging_memo_and_merge_scratch() {
             for r in 0..8u32 {
                 // One long token grows the row buffers; the rest are fresh
                 // terms that fill the table once committed.
-                let mut tokens = vec![format!("{:x>1$}", r, 64 + 32 * (blk as usize % 9)).into_bytes()];
+                let mut tokens =
+                    vec![format!("{:x>1$}", r, 64 + 32 * (blk as usize % 9)).into_bytes()];
                 tokens.extend((0..12u32).map(|i| format!("w{k}b{blk}r{r}i{i}").into_bytes()));
                 tokens.push(b"common".to_vec());
                 row(slot, &tokens);
@@ -152,7 +151,9 @@ fn a_share_that_overflows_abandons_within_the_share() {
     lock(&slot).begin_block();
     let mut n = 0u32;
     while !lock(&worker.state).builder.is_abandoned() {
-        let tokens: Vec<Vec<u8>> = (0..16).map(|i| format!("{n:0>40}{i}").into_bytes()).collect();
+        let tokens: Vec<Vec<u8>> = (0..16)
+            .map(|i| format!("{n:0>40}{i}").into_bytes())
+            .collect();
         row(&slot, &tokens);
         let h = held(&worker, std::slice::from_ref(&slot), 1);
         assert!(h <= share, "{h} B held of a {share} B share");
@@ -160,7 +161,10 @@ fn a_share_that_overflows_abandons_within_the_share() {
         assert!(n < 1_000_000, "never abandoned");
     }
     lock(&slot).end_block();
-    assert!(worker.stage().is_none(), "an abandoned worker stages nothing");
+    assert!(
+        worker.stage().is_none(),
+        "an abandoned worker stages nothing"
+    );
     worker.commit(slot, 0);
     let out = merge_output(vec![worker.finish()], &[0]);
     assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
@@ -261,8 +265,14 @@ fn a_share_too_small_starts_no_worker() {
         Ok(_) => None,
         Err(reason) => Some(reason),
     };
-    assert_eq!(small(MIN_SHARE_BYTES - 1, 1), Some(NOT_BUILT_SHARE_TOO_SMALL));
-    assert_eq!(small(2 * MIN_SHARE_BYTES - 2, 2), Some(NOT_BUILT_SHARE_TOO_SMALL));
+    assert_eq!(
+        small(MIN_SHARE_BYTES - 1, 1),
+        Some(NOT_BUILT_SHARE_TOO_SMALL)
+    );
+    assert_eq!(
+        small(2 * MIN_SHARE_BYTES - 2, 2),
+        Some(NOT_BUILT_SHARE_TOO_SMALL)
+    );
     // At the minimum the share takes the builder but not the scratch.
     assert!(merge_scratch_bytes(1) > MIN_SHARE_BYTES);
     assert_eq!(small(MIN_SHARE_BYTES, 1), Some(NOT_BUILT_SHARE_TOO_SMALL));
