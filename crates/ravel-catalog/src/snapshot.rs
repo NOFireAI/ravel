@@ -236,40 +236,47 @@ pub struct SnapshotParts {
     /// (`Recent`) or token-resolved one.
     pub origin: Vec<Option<SegmentPartOrigin>>,
     /// The count-index references and unpruned level-1 groups of the loaded
-    /// parts (ADR-5255 decision 9 steps 1 and 2), read from the part headers
-    /// the resolve already fetched. Empty for a value built with
-    /// [`SnapshotParts::new`].
-    count_indexes: CountIndexCarriage,
+    /// parts (ADR-5255 decisions 1 and 9 steps 1 and 2), read from the part
+    /// headers a logs resolve already fetched. Collected for no hour in a
+    /// value built with [`SnapshotParts::new`] or returned by a resolve of
+    /// another signal. Shared by clones, as the charge is.
+    count_indexes: Arc<CountIndexCarriage>,
     charge: Option<Arc<ravel_memory::Reservation>>,
 }
 
 impl SnapshotParts {
+    /// Handles and origins with no count-index carriage: every group
+    /// [`Self::count_index_groups`] returns for this value is
+    /// [`CountIndexClaim::NotCollected`](crate::CountIndexClaim::NotCollected).
+    /// A caller that reads count-index claims uses the value the resolve
+    /// returned, not one rebuilt with this, even over the same handles.
     pub fn new(parts: Vec<SnapshotPartHandle>, origin: Vec<Option<SegmentPartOrigin>>) -> Self {
         SnapshotParts {
             parts,
             origin,
-            count_indexes: CountIndexCarriage::default(),
+            count_indexes: Arc::default(),
             charge: None,
         }
     }
 
     /// This value with `carriage` as its count-index references and groups.
-    pub fn with_count_indexes(mut self, carriage: CountIndexCarriage) -> Self {
-        self.count_indexes = carriage;
+    pub(crate) fn with_count_indexes(mut self, carriage: CountIndexCarriage) -> Self {
+        self.count_indexes = Arc::new(carriage);
         self
     }
 
-    /// The count-index references of the loaded parts, without those of a
-    /// retired hour or of an hour the resolve did not serve from the parts.
+    /// The count-index references of the loaded parts for the hours the
+    /// resolve collected: none of a retired hour, of an hour the resolve did
+    /// not serve from the parts, or of a resolve of a signal other than logs.
     pub fn count_index_refs(&self) -> &[ravel_proto::catalog::v1::CountIndexCatalogRef] {
-        &self.count_indexes.refs
+        self.count_indexes.refs()
     }
 
     /// The (shard, ingest hour) groups of the level-1 entries `snapshot`
-    /// serves, each with its unpruned content hashes and the reference that
-    /// claims it ([`count_index_groups`]). `snapshot` is the one the same
-    /// resolve returned beside this value.
-    pub fn count_index_groups(&self, snapshot: &Snapshot) -> Vec<CountIndexGroup> {
+    /// serves, each with its unpruned folded content hashes and the claim
+    /// for it ([`CountIndexGroup`]). `snapshot` is the one the same resolve
+    /// returned beside this value.
+    pub fn count_index_groups<'a>(&'a self, snapshot: &Snapshot) -> Vec<CountIndexGroup<'a>> {
         count_index_groups(&self.count_indexes, snapshot)
     }
 

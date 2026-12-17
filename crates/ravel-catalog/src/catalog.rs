@@ -3204,8 +3204,11 @@ impl Catalog {
                     )?;
                     if want_parts {
                         part_handles = window.part_handles();
-                        count_indexes =
-                            window.count_index_carriage(window_start_hour, snapshot_end_hour)?;
+                        // ADR-5255 decision 1: count indexes serve logs only.
+                        if signal == Signal::Logs {
+                            count_indexes = window
+                                .count_index_carriage(window_start_hour, snapshot_end_hour)?;
+                        }
                     }
                     // `segments` is empty before this call (the first
                     // population in this branch), so every key it holds
