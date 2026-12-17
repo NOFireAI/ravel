@@ -646,13 +646,15 @@ fn whole_range(now: i64) -> TimeRange {
     }
 }
 
-/// How a test plans: the fetcher's block-range threshold and the
-/// process-start tokenizer check's result.
+/// How a test plans: the fetcher's block-range threshold and suffix probe,
+/// and the process-start tokenizer check's result.
 #[derive(Clone, Copy)]
 struct PlanOpts {
     /// `None` keeps the fetcher's default.
     threshold: Option<u64>,
     tokenizer_ok: bool,
+    /// The suffix probe's length; `None` keeps the per-object derivation.
+    suffix_len: Option<u64>,
 }
 
 /// Every fixture object is far below the default threshold, so the tests
@@ -660,6 +662,7 @@ struct PlanOpts {
 const RANGED: PlanOpts = PlanOpts {
     threshold: Some(0),
     tokenizer_ok: true,
+    suffix_len: None,
 };
 
 async fn plan_on(
@@ -673,6 +676,9 @@ async fn plan_on(
     let mut fetcher = LogSegmentFetcher::new(store.clone());
     if let Some(threshold) = opts.threshold {
         fetcher = fetcher.with_block_range_threshold(threshold);
+    }
+    if let Some(n) = opts.suffix_len {
+        fetcher = fetcher.with_suffix_len(n);
     }
     let phases = PhaseAccounting::new();
     let token = QueryToken::from_word(word).expect("one token");
@@ -2065,6 +2071,7 @@ async fn small_straddling_object_is_scanned_whole() {
     let default = PlanOpts {
         threshold: None,
         tokenizer_ok: true,
+        suffix_len: None,
     };
     let (p, phases) = plan_on(
         store.clone(),
@@ -2111,15 +2118,23 @@ async fn skip_idx_version_refusal_is_settled() {
         ),
         ..IndexSpec::valid()
     };
-    let (store, _, now) = output_of(rows, Some(stamped), Some(&spec), false).await;
+    let (store, _, now) = output_of(rows, Some(stamped.clone()), Some(&spec), false).await;
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    // A probe narrower than A: the refusal comes from bytes that do not hold
+    // the whole object, so only the content-hash re-read can settle it.
+    let probe = 64;
+    assert!(stamped[0].len() as u64 > probe);
+    let narrow = PlanOpts {
+        suffix_len: Some(probe),
+        ..RANGED
+    };
     let (p, _) = plan_on(
         store.clone(),
         &snapshot,
         &parts,
         "error",
         straddle(),
-        RANGED,
+        narrow,
     )
     .await;
     let err = p.expect_err("A's version is refused");
@@ -2232,6 +2247,7 @@ async fn tokenizer_mismatch_at_process_start() {
     let mismatch = PlanOpts {
         threshold: Some(0),
         tokenizer_ok: false,
+        suffix_len: None,
     };
     let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", all, mismatch).await;
     let p = p.expect("plan");
@@ -2626,6 +2642,7 @@ async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
     let opts = PlanOpts {
         threshold: if case.ranged { Some(0) } else { None },
         tokenizer_ok: true,
+        suffix_len: None,
     };
     let (p, _) = plan_on(store.clone(), &snapshot, &parts, word, window, opts).await;
     let p = p.expect("plan");
