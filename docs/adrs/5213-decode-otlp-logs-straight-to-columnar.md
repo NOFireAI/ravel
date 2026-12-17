@@ -4,7 +4,9 @@ Status: Accepted (2026-12-15). Epic #5213, under #3853. The number is the
 epic issue number. This ADR changes no persistent format and no object byte.
 It changes how the server turns an OTLP/HTTP log request into shard buffer
 content. It amends ADR-3492, ADR-2708 decision 2, ADR-0069, ADR-0109
-decisions 5 and 7, and ADR-2467. Code references are to main at `455bf2a76`.
+decisions 5 and 7, and ADR-2467. Code references are to main at `455bf2a76`,
+except the services/ravel-server ones in "Today's path" and decisions 2 and
+5, which the server wiring amendment re-points to the code after #5223.
 
 Stage 0 was pre-registered on #5213 (comments 7732045184 and 7732742407)
 and reported in comment 7734732453.
@@ -30,10 +32,11 @@ So the node stores 126,000 to 129,500 lines/s (140,000 less the shed).
 ### Today's path
 
 Prost decodes an OTLP/HTTP log request into a message tree
-(services/ravel-server/src/otlp_http.rs:357). The handler walks the tree for
-the label projection and normalizes it into one row per record
-(services/ravel-server/src/logs_ingest.rs:455-465). The router groups the
-rows by shard. The flush rebuilds them into a columnar batch
+(services/ravel-server/src/otlp_http.rs:434, in `decode_logs_request`). The
+handler walks the tree for the label projection and normalizes it into one
+row per record (services/ravel-server/src/logs_ingest.rs:575-578, in
+`write_rows`). Both server citations are re-pointed by the server wiring
+amendment. The router groups the rows by shard. The flush rebuilds them into a columnar batch
 (`flush_rows_batch`, crates/ravel-ingest/src/log_shard.rs:469-479). Each
 string is copied at decode and again in the rebuild.
 
@@ -159,7 +162,8 @@ flowchart TB
    400s and 429s come from code both paths share. The walker bails on:
    - malformed or truncated wire, a wire-type mismatch, a repeated singular
      field, invalid UTF-8 in a `string` field (so prost's 400 text stays the
-     answer, otlp_http.rs:357-364);
+     answer, otlp_http.rs:433-443, `decode_logs_request`, re-pointed by the
+     server wiring amendment);
    - anything normalization rejects or converts: a limit (the projected
      label total included), future skew, a missing value, a structured body;
    - array or kvlist values, a non-string body;
@@ -189,8 +193,10 @@ flowchart TB
 
    Stream admission runs once per request, after the walk. Rows of a stream
    the active-stream cap rejects are filtered out of the pieces and counted
-   as partial success, as rows are today (logs_ingest.rs:494-502). Admission
-   produces that partial success on both paths.
+   as partial success, as rows are today (logs_ingest.rs:549-553, the cap in
+   `admit_streams`, and 606-608, the filter in `write_rows`; re-pointed by
+   the server wiring amendment). Admission produces that partial success on
+   both paths.
 6. **Mixed shapes convert.** A buffer that holds one shape and receives the
    other converts the row side into a columnar batch, in both directions,
    as `merge_hand_back` (log_shard.rs:792-812) does today:
@@ -308,7 +314,8 @@ flowchart TB
   walk, before that charge. The replacing bound: a request's pieces hold at
   most its wire bytes, plus 4 bytes per cell, plus the per-column overhead
   the distinct-column cap bounds. An over-limit request bails, and the prost
-  path refuses it as today.
+  path refuses it as today. That bound leaves terms out; the server wiring
+  amendment below states it in full.
 - **Uncharged piece overhead.** A piece's column headers and validity
   bitmaps are not in the buffered charge, which equals the row path's
   estimate by contract (ADR-0109 decision 6). The distinct-column cap bounds
@@ -423,3 +430,106 @@ That run is T4's (#5222) re-run, at 1,024-row pieces and no column cap.
 The walker hands one piece per shard per request, and the distinct-column
 cap is T5's to pick. T5 re-runs the pieces arm at the cap it picks, and
 brings the K = 1,000 shape under the row flush or records why it cannot.
+
+## Amendment (2026-12-16): the server wiring amendment (#5223)
+
+<!-- amendment-applies: sections="Today's path|Decision|Consequences" pointer="server wiring amendment" -->
+
+T5 wires the walker into `POST /v1/logs` behind `--logs-direct-decode`, off
+by default. docs/ingest.md, "Direct decode of OTLP/HTTP logs", gives the
+steps and the fallbacks. This amendment records what the wiring settled.
+The change moved the server code that "Today's path" and decisions 2 and 5
+cite, so those citations now give its lines after this change. Every other
+code reference here is still to `455bf2a76`.
+
+**Order of effects.** Decision 5's order holds. A gzip body's inflate charge
+is held through the walk and released before the projection charge is taken
+(`export_logs` in services/ravel-server/src/otlp_http.rs). Then come the
+projection charge on the walker's total, stream admission once over
+`Walked::candidate_streams()`, the release of the projection charge, and
+`submit_pieces` with the request's pending-ack permit
+(`handle_export_logs_walked` in logs_ingest.rs). The prelude the row path
+runs before its projection charge comes first on the direct path too, before
+the projection charge: the clock floor, the idempotency key, the recovery
+manifest, the provisioning record and the marker lookup. On a shard-count
+mismatch the row path reuses that admission result rather than admitting the
+streams again. A gzip body is inflated again for it. Test
+`a_shard_count_moved_before_submit_falls_back_to_the_same_objects` pins both
+points. It fails when the inflate charge is held past the projection charge
+(`peak_bytes`) and when the fallback admits again (the admission usage
+counts each stream twice).
+
+**The wire body.** A walked request keeps its wire body (an identity body,
+or a gzip body's compressed bytes) only while a fallback may decode it
+again. `handle_export_logs_walked` drops it once `submit_pieces` takes the
+pieces, before the request releases its in-flight permit and waits for its
+strict ack. A request written as pieces therefore holds no body while it
+waits on its ack, so term 2 of docs/ingest.md's memory bound (in-flight
+decode overhead, bounded by `--max-inflight-ingest-requests` times the
+per-request body) still ends at enqueue with the flag on. Test
+`a_request_body_is_freed_before_the_strict_ack_wait` pins this for an
+identity and a gzip body. It fails when the body is held into the ack wait.
+A fallback gets the body back with the permit and the admission result, and
+decodes it before its row write, as the row path does.
+
+**The column cap.** The walker builds each piece under `max_columns` =
+1000, the writer's `max_dynamic_columns` (`RlogConfig::default()`, which
+`flush_rlog_config` in crates/ravel-ingest/src/log_shard.rs keeps; pinned by
+test `counters_count_per_reason` in services/ravel-server/src/logs_direct.rs).
+The walk bails only on a piece of more than `max_columns` distinct columns
+(crates/ravel-otlp/src/logs_direct.rs, `BailReason::ColumnCap`). At
+K = 1,000 the cap does not engage, so the pieces arm at this cap is the arm
+the sparse-shape baseline amendment above measured, and its 4.1% miss at
+20,000 rows stands. This change makes no change to the piece layout that
+could close it. At K = 10,000 the walk bails and the request takes the row
+path.
+
+**The memory bound, in full.** The bound under "Memory before the
+projection charge" leaves out terms. Measured by logical size (the lengths
+of their buffers), a request's pieces hold:
+
+- at most the request's wire bytes, for the strings and ids they copy from
+  the wire;
+- fixed cells per record: `ROW_BYTES` per record (the two timestamps, the
+  severity number, flags, the `severity_text` and `body` offsets, the stream
+  reference, the record's residual list header, and its two id validity
+  bits rounded up to two bytes);
+- 4 bytes per dynamic-column cell, and `RESIDUAL_CELL_BYTES` per residual
+  cell, a `(name, type)` repeated within one record;
+- per piece 8 bytes, and per column `size_of::<DynColumn>()` plus 4 bytes
+  plus one validity byte per 8 rows of its piece, the overhead the column
+  cap bounds;
+- per stream 40 bytes plus its preimage. Every preimage is charged to the
+  projection, so the projection limit bounds the preimages, and a request
+  past that limit bails.
+
+Test `pieces_hold_at_most_the_documented_bound` in ravel-otlp pins this from
+one record to thousands. During the walk the walker also holds one preimage
+per `ScopeLogs`, each charged to the projection, and a scratch buffer as long
+as the longest message that straddles a chunk boundary. Until
+`ColumnarCellAppender::finish`, the piece buffers carry `Vec` growth slack
+past their lengths, so their capacity is not bounded by the list above; a
+small piece's capacity can be several times its length. `finish` shrinks
+each piece's buffers to their lengths
+(crates/ravel-logseg/src/columnar_append.rs, `batch.shrink_to_fit()`,
+#5246), so the pieces that reach the projection charge carry no growth
+slack.
+
+The bound replaces ADR-2708 decision 2 for the direct path.
+`label_charge_allocations` (services/ravel-server/tests) covers the direct
+path with a request of 2,000 records that share one stream blob. It pins
+two things below a sixteenth of the 6,328,000-byte projection: what the walk
+leaves held, and what a shed on the projection charge allocates. That shed
+also admits no stream. One run measured 181,680 bytes held and a 100-byte
+shed. The same walk allocated and freed 7,178,821 bytes along the way,
+rebuilding the stream preimage per resource.
+
+**Counters.** Each fallback counts on
+`ravel_ingest_logs_direct_decode_fallbacks_total{reason}`. The `reason`
+labels are the walker's `BailReason` labels plus `shard_count_mismatch` and
+`piece_filter`. `piece_filter` counts a piece that cannot be rebuilt after
+the active-stream cap removes rows from it. The rows kept are a subset of a
+piece the walker built, so no request is known to reach this reason. A
+request written as pieces counts on
+`ravel_ingest_logs_direct_decode_requests_total`. Decision 6's refused lines
+render as `ravel_ingest_lines_refused_without_waiter_total{signal,reason}`.

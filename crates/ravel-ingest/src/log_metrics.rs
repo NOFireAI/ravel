@@ -111,7 +111,8 @@ pub struct LogIngestMetrics {
     /// write, or records another shard handed back. A strict write refused at
     /// merge is answered with the error and not counted here. Read through
     /// the snapshot's `lines_refused_without_waiter` field, which
-    /// `ravel-server` does not export yet.
+    /// `ravel-server` renders on `/metrics` as
+    /// `ravel_ingest_lines_refused_without_waiter_total` (#5223).
     lines_refused_without_waiter: [AtomicU64; LinesRefusedReason::ALL.len()],
     /// Flushes abandoned because the input could not be turned into a durable
     /// object at all: the RLOG build, data-key derivation, or commit-record

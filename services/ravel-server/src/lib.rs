@@ -65,6 +65,7 @@ pub mod ingest_mode;
 pub mod ipcrypt;
 pub mod lifecycle_refresh;
 mod listen;
+pub mod logs_direct;
 pub mod logs_ingest;
 pub mod maintain;
 pub mod maintain_scratch;
@@ -2692,6 +2693,7 @@ pub async fn start_with_ipcrypt(
         cache,
         heartbeat,
         ipcrypt,
+        logs_direct::DirectDecode::Off,
         startup_retry::StartupRetry::disabled(),
     )
     .await?;
@@ -2718,6 +2720,7 @@ pub async fn start_with_heartbeat(
         cache,
         heartbeat,
         ipcrypt::IpcryptPolicy::disabled(),
+        logs_direct::DirectDecode::Off,
         startup_retry::StartupRetry::disabled(),
     )
     .await
@@ -2753,6 +2756,11 @@ fn spawn_decoded_cache_sweeper(cache: &Arc<ravel_logseg::decoded_cache::DecodedC
 /// fails with a transient store error is retried under `startup_retry`, the
 /// policy the binary's other startup store reads share (issue #4325); the
 /// other `start` variants pass [`startup_retry::StartupRetry::disabled`].
+///
+/// `logs_direct_decode` is `--logs-direct-decode`: whether `POST /v1/logs`
+/// walks a request straight into columnar pieces ([`logs_direct`]). The other
+/// `start` variants pass [`logs_direct::DirectDecode::Off`], the flag's
+/// default.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_with_heartbeat_and_ipcrypt(
     mut config: ServerConfig,
@@ -2762,6 +2770,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     cache: Option<ravel_query::ReadCache>,
     heartbeat: health_listener::Heartbeat,
     ipcrypt: Arc<ipcrypt::IpcryptPolicy>,
+    logs_direct_decode: logs_direct::DirectDecode,
     startup_retry: startup_retry::StartupRetry,
 ) -> anyhow::Result<Running> {
     validate_idle_flush_byte_floor(&config)?;
@@ -3178,8 +3187,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // ingest surface (OTLP HTTP and gRPC, OTAP, both listeners) and read at
     // scrape time. Sharing the instance is what makes the `skew` and
     // `structural` reasons transport-independent.
-    let normalize_reject_metrics =
-        Arc::new(normalize_reject_metrics::NormalizeRejectMetrics::new());
+    let normalize_reject_metrics = Arc::new(
+        normalize_reject_metrics::NormalizeRejectMetrics::with_logs_direct_decode(
+            logs_direct_decode,
+        ),
+    );
 
     // Per-query cost aggregator (ADR-0044 section 4): one per
     // process, shared with every query handler below and read at scrape time by

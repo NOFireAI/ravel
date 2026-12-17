@@ -651,5 +651,9 @@ prost keep D2 as written.
   walker's distinct-column cap bounds. The walked bytes are themselves
   capped as today: `MAX_REQUEST_BODY_BYTES` (16 MiB) for an identity body
   and `MAX_DECOMPRESSED_OTLP_BODY_BYTES` (64 MiB) for an inflated gzip body
-  (ADR-0069, 2026-09-07 amendment). ADR-5213's task T5 owns the
-  test of this bound; `label_charge_allocations` pins today's order.
+  (ADR-0069, 2026-09-07 amendment). Test
+  `pieces_hold_at_most_the_documented_bound` (crates/ravel-otlp) pins this
+  bound. Test `a_shed_projection_allocates_nothing_near_the_label_bytes`
+  (services/ravel-server/tests/label_charge_allocations.rs) pins both
+  orders: the row path's charge before normalization, and the direct path's
+  charge after the walk.
