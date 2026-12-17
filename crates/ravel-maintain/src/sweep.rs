@@ -50,7 +50,11 @@
 //!    parts: a future compaction over the same sealed, content-addressed input
 //!    set will republish the identical keys and name them. The exact branch
 //!    condition is re-verified with a fresh strongly consistent LIST
-//!    immediately before each delete.
+//!    immediately before each delete. A count index under the shard's `cidx/`
+//!    prefix (ADR-5255 decision 8) follows the same rule, named by a
+//!    compaction or rewrite record's field 12 rather than its part list; rule
+//!    2 deletes a superseded record's index with that record's parts, and
+//!    retention deletes every key under a tombstoned bucket's `cidx/` prefix.
 //! 4. **Idempotency marker sweep** (ADR-0051 §5): a `t/<tenant_hash>/<signal>/
 //!    idem/` marker (logs and spans only, ravel-ingest's post-flush dedup
 //!    cache) whose `<ingest_hour>` -- encoded in the key name itself, not read
@@ -222,7 +226,7 @@ pub struct SweepReport {
     pub quarantine_reaped: usize,
     /// Rule 2: superseded L0 commit records deleted.
     pub superseded_records_deleted: usize,
-    /// Rule 2: superseded L0 data objects deleted.
+    /// Rule 2: superseded L0 data objects, L1 parts and count indexes deleted.
     pub superseded_data_deleted: usize,
     /// Rule 2: deletes the store refused this pass
     /// ([`SupersededSweepOutcome::deletes_refused`]). The refusing chain keeps
@@ -262,7 +266,8 @@ pub struct SweepReport {
     /// ([`SupersededSweepOutcome::chain_groups_held_by_legal_hold`]); feeds
     /// `ravel_maintain_superseded_groups_held_by_legal_hold_total`.
     pub superseded_groups_held_by_legal_hold: usize,
-    /// Rule 3: unreferenced `l1/` part objects deleted.
+    /// Rule 3: unreferenced `l1/` part objects and `cidx/` count indexes
+    /// deleted.
     pub unreferenced_parts_deleted: usize,
     /// Bytes of the objects [`Self::quarantine_reaped`] deleted this pass, from
     /// each reaped object's listed [`ObjectMeta::size`]. Known without an extra
@@ -270,14 +275,16 @@ pub struct SweepReport {
     /// `ravel_maintain_bytes_reclaimed_total`.
     pub quarantine_reaped_bytes: u64,
     /// Bytes of the objects [`Self::unreferenced_parts_deleted`] deleted this
-    /// pass, from each part's listed [`ObjectMeta::size`]. Known without an
-    /// extra request because rule 3 already listed the `l1/` prefix; feeds
+    /// pass, from each object's listed [`ObjectMeta::size`]. Known without an
+    /// extra request because rule 3 already listed the `l1/` and `cidx/`
+    /// prefixes; feeds
     /// `ravel_maintain_bytes_reclaimed_total`.
     pub unreferenced_parts_bytes: u64,
     /// Bytes of the objects [`Self::superseded_data_deleted`] deleted: each L0
     /// data object at its commit record's `object_size`, charged on the pass
     /// that deletes it, and each superseded L1 part at the `object_size` its
-    /// compaction or rewrite record carries, charged on the pass that deletes
+    /// compaction or rewrite record carries (a superseded count index at the
+    /// `size` the record's field 12 carries), charged on the pass that deletes
     /// that record. A part delete that finds nothing still succeeds, so a part
     /// charged on its own delete would be charged again by the next pass
     /// whenever the record naming it was refused. Rule 2 already read those
@@ -1142,8 +1149,8 @@ pub struct SupersededSweepOutcome {
     /// Superseded commit, compaction, and rewrite records deleted (or, under
     /// `dry_run`, that would have been).
     pub records_deleted: usize,
-    /// Superseded data objects and L1 parts deleted (or, under `dry_run`, that
-    /// would have been).
+    /// Superseded data objects, L1 parts and count indexes deleted (or, under
+    /// `dry_run`, that would have been).
     pub data_deleted: usize,
     /// Objects (records plus data) held this pass because the live catalog HEAD
     /// snapshot still names them: a query over that hour would fail closed if
@@ -3826,13 +3833,13 @@ pub async fn sweep_unreferenced_parts(
 
 /// Shared implementation behind [`sweep_unreferenced_parts`] (whole-shard,
 /// `hours: None`) and [`sweep_shard_zoned`] (hour-scoped, `hours: Some(_)`).
-/// When scoped, both the commit-prefix listing that builds the reference map
-/// and the `l1/` listing are restricted to `hours`: an interior bucket this
-/// tick's zone recomputation skipped is never listed by either.
+/// When scoped, the commit-prefix listing that builds the reference map and the
+/// `l1/` and `cidx/` listings are restricted to `hours`: an interior bucket this
+/// tick's zone recomputation skipped is never listed by any of them.
 ///
-/// Returns the count of deleted parts and their total bytes, summed from each
-/// part's listed [`ObjectMeta::size`] (no extra request; the size comes from the
-/// `l1/` LIST this pass already issues).
+/// Returns the count of deleted parts and count indexes and their total bytes,
+/// summed from each object's listed [`ObjectMeta::size`] (no extra request; the
+/// size comes from the `l1/` and `cidx/` LISTs this pass already issues).
 #[allow(clippy::too_many_arguments)]
 async fn sweep_unreferenced_parts_impl(
     store: &dyn ObjectStoreBackend,

@@ -193,3 +193,6 @@ pub(crate) fn parse_cidx_hour(shard_prefix: &str, key: &str) -> Option<u32> {
         |s: &str| s.len() == 16 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     (hex16(a) && hex16(b) && suffix == CIDX_KEY_SUFFIX).then_some(hour)
 }
+
+#[cfg(test)]
+mod tests;

@@ -350,6 +350,21 @@ impl SnapshotReachability {
         Self::default()
     }
 
+    /// A cache already holding `head` and the decoded `parts` it names, so a
+    /// test can gate against a part shape `decode_part` would refuse to build
+    /// from bytes.
+    #[cfg(test)]
+    pub(crate) fn preloaded(head: SnapshotHead, parts: Vec<(String, DecodedPart)>) -> Self {
+        Self {
+            head: Some(HeadLoad::Present(Box::new(head))),
+            parts: parts
+                .into_iter()
+                .map(|(key, part)| (key, Some(Arc::new(part))))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// Decodes HEAD, and hashes and decodes each snapshot part, on `gate`
     /// under the `reachability` site (ADR-1702). Each job owns the fetched
     /// bytes. The default runs both inline.
