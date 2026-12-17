@@ -189,6 +189,8 @@ pub use rlog::count_index::{
     CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL,
     NOT_BUILT_SIGNAL,
 };
+#[doc(hidden)]
+pub use rlog::count_index::{ReadBackOutcome, ReadBackProbe, count_index_read_back_probe};
 pub use rspan_codec::SpanCodec;
 pub use scan::{
     DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, MAX_MEMO_SNAPSHOT_BYTES, MAX_MEMO_SNAPSHOT_ENTRIES,

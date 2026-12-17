@@ -6547,13 +6547,52 @@ impl PartSink<'_> {
                         .and_then(CountIndexWorker::stage_read_back);
                     let object = match staging.clone() {
                         Some(slot) => {
-                            self.config
+                            // The object is held through the gate wait and the
+                            // read-back, so it stays in the probe term until
+                            // the read-back ends.
+                            if let Some(t) = self.tracker {
+                                t.set_probe_bytes(encoded);
+                            }
+                            #[cfg(test)]
+                            let corrupt = self
+                                .config
+                                .count_index_report
+                                .as_ref()
+                                .is_some_and(count_index::CountIndexReport::corrupts_read_back);
+                            let read = self
+                                .config
                                 .read_gate
                                 .run(ReadSite::Compaction, part.stored_estimate, move || {
-                                    count_index::stage_object(&slot, &object);
-                                    object
+                                    #[cfg(test)]
+                                    let corrupted =
+                                        corrupt.then(|| count_index::corrupted_copy(&object));
+                                    #[cfg(test)]
+                                    let bytes: &[u8] = corrupted.as_deref().unwrap_or(&object);
+                                    #[cfg(not(test))]
+                                    let bytes: &[u8] = &object;
+                                    let read = count_index::stage_object(&slot, bytes);
+                                    (object, read)
                                 })
-                                .await?
+                                .await;
+                            if let Some(t) = self.tracker {
+                                t.set_probe_bytes(0);
+                            }
+                            let (object, read) = read?;
+                            if let Err(e) = read {
+                                tracing::warn!(
+                                    tenant_hash = %self.bucket.tenant_hash.to_hex(),
+                                    signal = ?self.bucket.signal,
+                                    shard = self.bucket.shard,
+                                    ingest_hour_bucket = self.bucket.ingest_hour_bucket,
+                                    input_set_hash = %hex::encode(self.input_set_hash),
+                                    part_index = self.part_index,
+                                    error = %e,
+                                    "count-index read-back of a probe-closed part failed to \
+                                     decode; the output's index is abandoned and the part \
+                                     is published"
+                                );
+                            }
+                            object
                         }
                         None => object,
                     };

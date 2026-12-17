@@ -19,11 +19,10 @@
 //! Everything the index adds to a compaction is charged to the builder's
 //! share: the builder's table, filter and staged counts, the writer's
 //! value-cache memo of every encode in flight, each staging's row token
-//! buffers, the one block a read-back holds decoded, and the worker's part of
-//! the merge scratch. Each is charged before it is allocated, except the
-//! read-back block, which is charged as soon as it is decoded and before any
-//! of its rows is staged; the reader's decoded directories are not charged.
-//! A charge that does not fit abandons the output's index. No failure of the
+//! buffers, an upper bound on the one block a read-back decodes at a time,
+//! and the worker's part of the merge scratch. Each is charged before it is
+//! allocated; the reader's decoded directories are not charged. A charge that
+//! does not fit abandons the output's index. No failure of the
 //! index fails the compaction: a share too small to start reports
 //! `NotBuilt`, and every later fault abandons the index.
 //!
@@ -41,8 +40,12 @@ use ravel_codec::count_index::{
 use ravel_codec::tokenizer::TOKENIZER_ID;
 use ravel_logseg::bloom::TokenSink;
 use ravel_logseg::columns::ColumnSelection;
-use ravel_logseg::tokenizer::for_each_token;
-use ravel_logseg::{BodyTokenSink, LogRecord, Predicate, RlogConfig, RlogReader};
+use ravel_logseg::page_dir::PageLoc;
+use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, FIRST_DYNAMIC_COL};
+use ravel_logseg::tokenizer::for_each_token_bytes;
+use ravel_logseg::{
+    BodyTokenSink, LogSegError, Predicate, RlogConfig, RlogReader, SegmentDirectories,
+};
 use ravel_types::Signal;
 
 use crate::CompactorConfig;
@@ -87,6 +90,10 @@ struct ReportInner {
     outputs: Mutex<Vec<CountIndexResult>>,
     #[cfg(test)]
     part_probes: Mutex<Vec<PartProbes>>,
+    /// Hands each read-back a corrupted copy of the probe's bytes; the bytes
+    /// PUT are the probe's own.
+    #[cfg(test)]
+    corrupt_read_back: std::sync::atomic::AtomicBool,
 }
 
 impl CountIndexReport {
@@ -127,6 +134,16 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn note_part_probes(&self, part: PartProbes) {
         lock(&self.inner.part_probes).push(part);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_read_backs(&self) {
+        self.inner.corrupt_read_back.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupts_read_back(&self) -> bool {
+        self.inner.corrupt_read_back.load(Ordering::Relaxed)
     }
 
     /// Every output's result recorded so far, oldest first, leaving none.
@@ -507,15 +524,248 @@ pub(crate) fn merge_output(done: Vec<WorkerDone>, published: &[u32]) -> CountInd
 
 /// Stages the per-block body-token counts of `object`, an encoded RLOG part,
 /// into `slot`: for each block in order, each row's body tokens, as the
-/// writer's [`BodyTokenSink`] hands them over. A part that cannot be read
-/// back, or whose scan does not yield every block, leaves the staging empty,
-/// and its commit abandons the index; a block the builder's share cannot
-/// hold abandons it with [`AbandonCause::StagingOverflow`].
-pub(crate) fn stage_object(slot: &StagingSlot, object: &[u8]) {
+/// writer's [`BodyTokenSink`] hands them over ([`read_back_into`]). Each
+/// block's decode is reserved in the builder before it runs; a block the
+/// share cannot hold abandons the index with
+/// [`AbandonCause::StagingOverflow`] and is not decoded. A part that cannot be
+/// read back leaves the staging empty, so its commit abandons the index, and
+/// the error is returned for the caller to log.
+pub(crate) fn stage_object(
+    slot: &StagingSlot,
+    object: &[u8],
+) -> std::result::Result<ReadBackOutcome, LogSegError> {
     let mut staging = lock(slot);
-    if staging.read_back(object).is_err() {
+    let mut charge = WorkerCharge(Arc::clone(&staging.worker));
+    let read = read_back_into(object, &mut *staging, &mut charge);
+    if read.is_err() {
         staging.discard();
     }
+    read
+}
+
+/// Bytes the decode of one `ts` or `stream_ref` cell may hold, presence
+/// included: the `Option<i64>` width, which bounds a plain `i64` and its bit.
+const READ_BACK_I64_CELL_BYTES: u64 = 16;
+
+/// The decoded `i64` columns a read-back selects: `ts` and `stream_ref`.
+const READ_BACK_I64_COLUMNS: u64 = 2;
+
+/// Bytes the decoded body column may hold per row beside its payload: a plain
+/// page's offset and presence bit, or a dictionary page's id, with margin.
+const READ_BACK_BODY_ROW_BYTES: u64 = 40;
+
+/// The decode's surviving-row position, one `usize` per row.
+const READ_BACK_SURVIVOR_BYTES: u64 = 8;
+
+/// Bytes a dictionary page may decode to, per byte of it before compression:
+/// the decompressed page, an owned `Vec<u8>` per entry (24 B and its bytes)
+/// and the [`ravel_logseg::DictValues`] built from them, a text copy
+/// included. Every entry costs at least its length byte, so at most one entry
+/// per page byte, which this prices.
+const READ_BACK_DICT_BYTES_PER_PAGE_BYTE: u64 = 40;
+
+/// The decoder's five per-kind slot vectors over the fixed column ids, each
+/// slot at most 48 B, grown to at most twice the id width (the
+/// `block_decode_ceiling_bytes` spine term at `FIRST_DYNAMIC_COL`).
+const READ_BACK_SLOT_SPINE_BYTES: u64 = 48 * FIRST_DYNAMIC_COL as u64 * 5 * 2;
+
+/// The column ids a read-back decodes.
+const READ_BACK_COLUMNS: [u32; 3] = [COL_TS, COL_STREAM_REF, COL_BODY];
+
+/// The upper bound [`read_back_into`] reserves for decoding whole-object
+/// block `block`, from the object's directories alone, and the part of it the
+/// scan keeps once the block is dropped (its row group's dictionaries).
+///
+/// Every page of a selected column is decompressed into its own buffer before
+/// any column is decoded, so the bound holds each such page twice (the buffer
+/// and the decoded payload copied from it), the per-row terms of the decoded
+/// columns and the survivor list, each dictionary page at
+/// [`READ_BACK_DICT_BYTES_PER_PAGE_BYTE`], and the slot spine.
+fn read_back_block_bound(
+    dirs: &SegmentDirectories,
+    block: usize,
+) -> std::result::Result<(u64, u64), LogSegError> {
+    let missing = || LogSegError::Corrupted(format!("count-index read-back: no block {block}"));
+    let rows = u64::from(dirs.skip_index().l0.get(block).ok_or_else(missing)?.record_count);
+    let index = u32::try_from(block).map_err(|_| missing())?;
+    let page_dir = dirs.page_dir();
+    let selected = |p: &&PageLoc| READ_BACK_COLUMNS.contains(&p.desc.column_id);
+    let pages: u64 = page_dir
+        .block_pages(index)
+        .ok_or_else(missing)?
+        .iter()
+        .filter(selected)
+        .map(|p| p.desc.uncomp_len)
+        .fold(0, u64::saturating_add);
+    let dicts: u64 = page_dir
+        .block_dict_pages(index)
+        .ok_or_else(missing)?
+        .iter()
+        .filter(selected)
+        .map(|p| p.desc.uncomp_len)
+        .fold(0, u64::saturating_add);
+    let dict_bytes = dicts.saturating_mul(READ_BACK_DICT_BYTES_PER_PAGE_BYTE);
+    let per_row = READ_BACK_I64_CELL_BYTES * READ_BACK_I64_COLUMNS
+        + READ_BACK_BODY_ROW_BYTES
+        + READ_BACK_SURVIVOR_BYTES;
+    let bound = rows
+        .saturating_mul(per_row)
+        .saturating_add(pages.saturating_mul(2))
+        .saturating_add(dict_bytes)
+        .saturating_add(READ_BACK_SLOT_SPINE_BYTES);
+    Ok((bound, dict_bytes))
+}
+
+/// What one read-back did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadBackOutcome {
+    /// Blocks decoded and staged.
+    pub blocks_decoded: u64,
+    /// The most the read-back held reserved at once.
+    pub peak_reserved: u64,
+    /// Whether a block's reservation was refused: the builder abandoned the
+    /// index, and that block and every later one were not decoded.
+    pub refused: bool,
+}
+
+/// Where a read-back reserves each block's decode before running it.
+trait BlockCharge {
+    /// Reserves `bytes` more; false when refused.
+    fn reserve(&mut self, bytes: u64) -> bool;
+    fn release(&mut self, bytes: u64);
+}
+
+/// A worker's builder, whose refusal abandons the index with
+/// [`AbandonCause::StagingOverflow`].
+struct WorkerCharge(Arc<Mutex<WorkerState>>);
+
+impl BlockCharge for WorkerCharge {
+    fn reserve(&mut self, bytes: u64) -> bool {
+        lock(&self.0).builder.reserve_external(bytes).is_ok()
+    }
+
+    fn release(&mut self, bytes: u64) {
+        lock(&self.0).builder.release_external(bytes);
+    }
+}
+
+/// Hands `sink` the body tokens of every row of `object`, an encoded RLOG
+/// part, block by block, exactly as the writer's [`BodyTokenSink`] did when
+/// it encoded the part: the same tokenizer over each body's stored bytes, a
+/// body that is not UTF-8 giving no token as the writer's byte path does, and
+/// an empty or missing body none. It decodes `ts`, `stream_ref` and `body`
+/// only, through [`ravel_logseg::BlockScan::next_row_block`], which rebuilds no record,
+/// and holds one decoded block at a time. Each block's
+/// [`read_back_block_bound`] is reserved from `charge` before the block is
+/// decoded; a refusal stops the read-back there with nothing more decoded.
+fn read_back_into(
+    object: &[u8],
+    sink: &mut dyn BodyTokenSink,
+    charge: &mut dyn BlockCharge,
+) -> std::result::Result<ReadBackOutcome, LogSegError> {
+    let mut outcome = ReadBackOutcome::default();
+    let mut held = 0u64;
+    let read = read_blocks(object, sink, charge, &mut held, &mut outcome);
+    charge.release(held);
+    read.map(|()| outcome)
+}
+
+fn read_blocks(
+    object: &[u8],
+    sink: &mut dyn BodyTokenSink,
+    charge: &mut dyn BlockCharge,
+    held: &mut u64,
+    outcome: &mut ReadBackOutcome,
+) -> std::result::Result<(), LogSegError> {
+    let reader = RlogReader::new(object, &RlogConfig::default())?;
+    let dirs = reader.directories();
+    let mut scan = reader.scan_blocks(
+        &Predicate::And(Vec::new()),
+        &[],
+        &ColumnSelection::fixed_only().with_body(),
+    )?;
+    let blocks = u64::from(scan.stats().blocks_total);
+    while let Some(index) = scan.next_block_index() {
+        let (bound, kept) = read_back_block_bound(&dirs, index)?;
+        if bound > *held {
+            if !charge.reserve(bound - *held) {
+                outcome.refused = true;
+                return Ok(());
+            }
+            *held = bound;
+        }
+        outcome.peak_reserved = outcome.peak_reserved.max(*held);
+        let Some(block) = scan.next_row_block(object)? else {
+            break;
+        };
+        outcome.blocks_decoded += 1;
+        let view = block.view();
+        sink.begin_block();
+        for i in 0..view.surviving_count() {
+            sink.begin_row();
+            for_each_token_bytes(view.body(i).unwrap_or_default(), |t| sink.token(t));
+        }
+        sink.end_block();
+        drop(block);
+        if *held > kept {
+            charge.release(*held - kept);
+            *held = kept;
+        }
+    }
+    if outcome.blocks_decoded != blocks {
+        return Err(LogSegError::Corrupted(format!(
+            "count-index read-back scanned {} of {blocks} blocks",
+            outcome.blocks_decoded
+        )));
+    }
+    Ok(())
+}
+
+/// `object` with the last byte of its last row group's body chunk flipped, so
+/// the read-back fails on that block's page checksum after staging the blocks
+/// before it.
+#[cfg(test)]
+pub(crate) fn corrupted_copy(object: &[u8]) -> Vec<u8> {
+    let mut bad = object.to_vec();
+    let at = RlogReader::new(object, &RlogConfig::default())
+        .ok()
+        .and_then(|r| {
+            let last = r.row_group_count().checked_sub(1)?;
+            let (offset, len) = r.column_chunk_range(last, COL_BODY)?;
+            usize::try_from(offset + len).ok()?.checked_sub(1)
+        });
+    if let Some(byte) = at.and_then(|at| bad.get_mut(at)) {
+        *byte ^= 0xff;
+    }
+    bad
+}
+
+/// What [`count_index_read_back_probe`] measured.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadBackProbe {
+    pub outcome: ReadBackOutcome,
+    /// Whether the builder abandoned the index.
+    pub abandoned: bool,
+}
+
+/// Test support for the read-back memory test, which needs its own
+/// instrumented-allocator binary: reads `object` back into a fresh staging of
+/// a one-worker builder with `share_bytes`, as a probe-closed part's counts
+/// are, and commits it.
+#[doc(hidden)]
+pub fn count_index_read_back_probe(
+    object: &[u8],
+    share_bytes: u64,
+) -> std::result::Result<ReadBackProbe, String> {
+    let worker = CountIndexWorker::new(share_bytes, 1).map_err(str::to_string)?;
+    let slot = worker
+        .stage_read_back()
+        .ok_or_else(|| "no staging".to_string())?;
+    let outcome = stage_object(&slot, object).map_err(|e| e.to_string())?;
+    worker.commit(slot, 0);
+    let abandoned = lock(&worker.state).builder.is_abandoned();
+    Ok(ReadBackProbe { outcome, abandoned })
 }
 
 /// One published part's per-block counts, staged in its worker's builder as
@@ -635,40 +885,6 @@ impl PartStaging {
         lock(&self.worker).builder.release_external(charged);
     }
 
-    /// Stages every block of `object`, holding one decoded block at a time.
-    fn read_back(&mut self, object: &[u8]) -> std::result::Result<(), ravel_logseg::LogSegError> {
-        let reader = RlogReader::new(object, &RlogConfig::default())?;
-        let mut scan = reader.scan_blocks(
-            &Predicate::And(Vec::new()),
-            &[],
-            &ColumnSelection::fixed_only().with_body(),
-        )?;
-        let blocks = u64::from(scan.stats().blocks_total);
-        let mut read = 0u64;
-        while let Some(rows) = scan.next_block(object)? {
-            read += 1;
-            let held = decoded_block_bytes(&rows);
-            if lock(&self.worker).builder.reserve_external(held).is_err() {
-                // The builder abandoned the index; nothing more is staged.
-                return Ok(());
-            }
-            self.begin_block();
-            for r in &rows {
-                self.begin_row();
-                for_each_token(&r.body, |t| self.token(t));
-            }
-            self.end_block();
-            drop(rows);
-            lock(&self.worker).builder.release_external(held);
-        }
-        if read != blocks {
-            return Err(ravel_logseg::LogSegError::Corrupted(format!(
-                "count-index read-back scanned {read} of {blocks} blocks"
-            )));
-        }
-        Ok(())
-    }
-
     /// Drops the staged counts, so the commit abandons the index.
     fn discard(&mut self) {
         if let Some(staged) = self.staged.take() {
@@ -694,13 +910,6 @@ impl PartStaging {
         self.ends = ends;
         self.ends.clear();
     }
-}
-
-/// The heap a decoded read-back block holds: its records and their bodies,
-/// the only column it decodes besides the fixed `ts` and `stream_ref`.
-fn decoded_block_bytes(rows: &[LogRecord]) -> u64 {
-    let bodies: usize = rows.iter().map(|r| r.body.capacity()).sum();
-    (std::mem::size_of_val(rows) + bodies) as u64
 }
 
 impl TokenSink for PartStaging {
