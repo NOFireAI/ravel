@@ -5,15 +5,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::sync::{Mutex, PoisonError};
 
 use ravel_logseg::FieldSel;
 use ravel_query::count_index_read::{
-    CountIndexOutcome, CountIndexPlan, CountIndexRequest, OutcomeCounts, QueryToken, ReadFigures,
-    ScanBlocks, TsWindow, plan_count_index_read,
+    CountIndexOutcome, CountIndexPlan, CountIndexReadError, CountIndexRequest, OutcomeCounts,
+    QueryToken, ReadFigures, ReadRefused, ScanBlocks, TsWindow, plan_count_index_read,
 };
 use ravel_query::key_index_route::{BudgetRefused, LeafDecodeBudget, LeafDecodeGuard};
 
 use super::*;
+use crate::rlog_attrs::retain_unerased;
 
 /// A scan the shortcut may replace: its one `has_word(body, w)` token, the
 /// window its rows are filtered by, and the resolve's own snapshot and
@@ -177,9 +179,14 @@ impl LogsScanExec {
     /// and parts, the verify list and the edge blocks read here, and every
     /// segment the plan leaves to the scan read by this scan restricted to
     /// them. Every read applies this scan's filter and the pending erasure
-    /// predicates. A verify item whose object's real block count differs from
+    /// predicates, over the merged resource, scope and record view as the
+    /// scan does. A verify item whose object's real block count differs from
     /// the one OBJECTS states voids its output's verify items, and every
     /// segment of that output not already scanned whole is scanned whole.
+    ///
+    /// The statement's byte and request budgets are checked after every
+    /// completed read, the reader's included, and the first refusal fails
+    /// the statement with the scan's typed error; no read starts after it.
     pub(crate) async fn count_from_index(
         &self,
         shape: &CountIndexShape,
@@ -187,7 +194,17 @@ impl LogsScanExec {
     ) -> DFResult<CountIndexAnswer> {
         let budget = PoolIndexBudget(Arc::clone(context.memory_pool()));
         let source = &shape.source;
-        let plan = plan_count_index_read(&CountIndexRequest {
+        let refusal: Mutex<Option<SqlError>> = Mutex::new(None);
+        let read_check = || {
+            self.budget.check().map_err(|e| {
+                refusal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(e);
+                ReadRefused
+            })
+        };
+        let planned = plan_count_index_read(&CountIndexRequest {
             store: source.store.as_ref(),
             fetcher: &self.fetcher,
             tenant: self.tenant_hash,
@@ -197,9 +214,25 @@ impl LogsScanExec {
             window: shape.window,
             phases: &self.phase_accounting,
             budget: Some(&budget),
+            read_check: Some(&read_check),
         })
-        .await
-        .map_err(SqlError::from)?;
+        .await;
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(CountIndexReadError::Fetch(e)) => return Err(SqlError::from(e).into()),
+            Err(CountIndexReadError::Refused) => {
+                let refused = refusal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                return Err(match refused {
+                    Some(e) => e.into(),
+                    None => DataFusionError::Internal(
+                        "count-index read check refused with no recorded error".into(),
+                    ),
+                });
+            }
+        };
         self.budget.check()?;
         self.answer_plan(&plan, &source.snapshot.segments, context)
             .await
@@ -230,24 +263,29 @@ impl LogsScanExec {
         // The verify list: each item's open checks the object's real block
         // count against OBJECTS' before its rows are trusted.
         // Indices, not borrowed items, so the future stays `Send` for the
-        // node's `'static` stream (rust-lang/rust#64552).
-        let verified: Vec<DFResult<BlockRead>> = futures::stream::iter(0..plan.verify.len())
-            .map(|i| {
-                let item = &plan.verify[i];
-                self.read_blocks(
-                    &segments[item.segment],
-                    &item.blocks,
-                    Some(item.listed_blocks),
-                    &query,
-                    &pool,
-                )
-            })
-            .buffered(concurrency)
-            .collect()
-            .await;
+        // node's `'static` stream (rust-lang/rust#64552). The first error
+        // returns and drops the stream, so no read starts after it.
         let mut verify_rows: BTreeMap<usize, u64> = BTreeMap::new();
         let mut void: BTreeSet<usize> = BTreeSet::new();
-        for (item, read) in plan.verify.iter().zip(verified) {
+        let mut verified = futures::stream::iter(0..plan.verify.len())
+            .map(|i| {
+                let item = &plan.verify[i];
+                let (query, pool) = (&query, &pool);
+                async move {
+                    let read = self
+                        .read_blocks(
+                            &segments[item.segment],
+                            &item.blocks,
+                            Some(item.listed_blocks),
+                            query,
+                            pool,
+                        )
+                        .await;
+                    (item, read)
+                }
+            })
+            .buffer_unordered(concurrency);
+        while let Some((item, read)) = verified.next().await {
             let read = read?;
             answer.verify_blocks_decoded += read.decoded;
             if read.mismatch {
@@ -255,6 +293,7 @@ impl LogsScanExec {
             }
             *verify_rows.entry(item.output).or_default() += read.rows;
         }
+        drop(verified);
         answer.voided_outputs = void.len() as u64;
         let verified_rows: u64 = verify_rows
             .iter()
@@ -285,7 +324,7 @@ impl LogsScanExec {
             })
             .map(|(i, _)| i)
             .collect();
-        let edge_reads: Vec<DFResult<BlockRead>> = futures::stream::iter(edges)
+        let mut edge_reads = futures::stream::iter(edges)
             .map(|i| {
                 let item = &plan.scan[i];
                 let blocks = match &item.blocks {
@@ -294,15 +333,14 @@ impl LogsScanExec {
                 };
                 self.read_blocks(&segments[item.segment], blocks, None, &query, &pool)
             })
-            .buffered(concurrency)
-            .collect()
-            .await;
+            .buffer_unordered(concurrency);
         let mut edge_rows = 0u64;
-        for read in edge_reads {
+        while let Some(read) = edge_reads.next().await {
             let read = read?;
             answer.edge_blocks_decoded += read.decoded;
             edge_rows += read.rows;
         }
+        drop(edge_reads);
 
         let whole: Vec<SegmentRef> = whole.iter().map(|&i| segments[i].clone()).collect();
         answer.scan_segments = whole.len() as u64;
@@ -335,11 +373,13 @@ impl LogsScanExec {
         Ok(rows)
     }
 
-    /// Opens `seg` with this scan's fetch and decodes only `blocks` (SKIP_IDX
-    /// level-0 indices, ascending), counting the rows the filter and the
-    /// pending erasure predicates keep. With `listed`, the object's real
-    /// block count is compared first, and a difference returns a mismatch
-    /// with nothing decoded.
+    /// Opens `seg` with this scan's fetch, fetching only `blocks`' pages
+    /// (SKIP_IDX level-0 indices, ascending), and decodes only `blocks`,
+    /// counting the rows the filter and the pending erasure predicates keep:
+    /// the fetcher's per-record pre-filter, then the merged-view exclusion
+    /// the scan applies ([`retain_unerased`]). With `listed`, the object's
+    /// real block count, which the block subset does not change, is compared
+    /// first, and a difference returns a mismatch with nothing decoded.
     async fn read_blocks(
         &self,
         seg: &SegmentRef,
@@ -351,11 +391,12 @@ impl LogsScanExec {
         refuse_unreadable_version(seg)?;
         let opened = self
             .fetcher
-            .scan_accounted_with_tenant(
+            .scan_accounted_with_tenant_blocks(
                 seg,
                 self.tenant_hash,
                 query,
                 &self.columns,
+                blocks,
                 self.phase_accounting.scan(),
             )
             .await
@@ -393,10 +434,11 @@ impl LogsScanExec {
                 scan.skip_next_block();
                 continue;
             }
-            let Some(records) = scan.next_block_on_gate().await.map_err(SqlError::from)? else {
+            let Some(mut records) = scan.next_block_on_gate().await.map_err(SqlError::from)? else {
                 break;
             };
             reservation.try_resize(records_memory(&records))?;
+            retain_unerased(&mut records, &self.erasure)?;
             read.decoded += 1;
             read.rows = read.rows.saturating_add(records.len() as u64);
             self.budget.check()?;

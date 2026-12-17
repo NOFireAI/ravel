@@ -4242,14 +4242,19 @@ impl SqlExecutor {
                         // shortcut plans, and every scan runs as it would.
                         // The shortcut plans over this resolve's own parts,
                         // never a rebuilt set, which carries no index.
-                        let shortcut_parts = log_parts.clone().or_else(|| count_index_parts.take());
+                        // The switch is tested first, so with it off no
+                        // parts are cloned.
+                        let shortcut_parts = if config.count_index_reads {
+                            log_parts.clone().or_else(|| count_index_parts.take())
+                        } else {
+                            None
+                        };
                         let provider = match shortcut_parts {
-                            Some(parts) if config.count_index_reads => provider
-                                .with_count_index_reads(
-                                    parts,
-                                    Arc::clone(self.log_fetcher.store()),
-                                ),
-                            _ => provider,
+                            Some(parts) => provider.with_count_index_reads(
+                                parts,
+                                Arc::clone(self.log_fetcher.store()),
+                            ),
+                            None => provider,
                         };
                         let provider = match log_parts.take() {
                             Some(parts) => provider

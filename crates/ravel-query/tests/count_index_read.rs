@@ -40,10 +40,13 @@ use ravel_proto::commit::v1::{
     ErasurePredicateMatcher, ErasureRequest, RewriteDrop, RewriteRecord,
 };
 use ravel_query::count_index_read::{
-    CountIndexOutcome, CountIndexPlan, CountIndexRequest, QueryToken, ScanBlocks, TsWindow,
-    plan_count_index_read, plan_count_index_read_with_tokenizer_check,
+    CountIndexOutcome, CountIndexPlan, CountIndexReadError, CountIndexRequest, QueryToken,
+    ReadCheck, ScanBlocks, TsWindow, plan_count_index_read,
+    plan_count_index_read_with_tokenizer_check,
 };
-use ravel_query::erasure::{retain_log_records, snapshot_pending_erasure_predicates};
+use ravel_query::erasure::{
+    retain_log_records, retain_unerased_log_records, snapshot_pending_erasure_predicates,
+};
 use ravel_query::key_index_route::{BudgetRefused, LeafDecodeBudget, LeafDecodeGuard};
 use ravel_query::{LogFetchError, LogSegmentFetcher, PhaseAccounting, QueryPhase};
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
@@ -81,6 +84,11 @@ struct Row {
     /// A `part` attribute no query or erasure predicate reads, so two
     /// objects of otherwise equal rows differ in bytes.
     part: Option<usize>,
+    /// A resource attribute beside `service.name=api`, which makes the row's
+    /// stream its own.
+    resource: Option<(&'static str, &'static str)>,
+    /// A scope attribute, which makes the row's stream its own.
+    scope: Option<(&'static str, &'static str)>,
 }
 
 fn row(ts: i64, body: &str, user: &'static str) -> Row {
@@ -89,16 +97,63 @@ fn row(ts: i64, body: &str, user: &'static str) -> Row {
         body: body.to_string(),
         user,
         part: None,
+        resource: None,
+        scope: None,
+    }
+}
+
+/// Where a `.dreq`'s subject is named: the record attribute `user=u2`, the
+/// resource attribute `host.name=h2`, or the scope attribute `scope.tag=s2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subject {
+    Record,
+    Resource,
+    Scope,
+}
+
+impl Subject {
+    const ALL: [Subject; 3] = [Subject::Record, Subject::Resource, Subject::Scope];
+
+    /// The `.dreq` matcher.
+    fn matcher(self) -> (&'static str, &'static str) {
+        match self {
+            Subject::Record => ("user", "u2"),
+            Subject::Resource => ("host.name", "h2"),
+            Subject::Scope => ("scope.tag", "s2"),
+        }
+    }
+
+    /// A row the `.dreq` erases (in its window): `user=u2`, or `user=u1`
+    /// with the subject in the resource or scope attributes.
+    fn erased_row(self, ts: i64, body: &str) -> Row {
+        let (key, value) = self.matcher();
+        match self {
+            Subject::Record => row(ts, body, "u2"),
+            Subject::Resource => Row {
+                resource: Some((key, value)),
+                ..row(ts, body, "u1")
+            },
+            Subject::Scope => Row {
+                scope: Some((key, value)),
+                ..row(ts, body, "u1")
+            },
+        }
+    }
+
+    /// Whether `r` carries this subject in any of the three places.
+    fn names(self, r: &Row) -> bool {
+        let m = Some(self.matcher());
+        match self {
+            Subject::Record => r.user == "u2",
+            Subject::Resource => r.resource == m,
+            Subject::Scope => r.scope == m,
+        }
     }
 }
 
 /// One RLOG object of `rows` (sorted by `ts`, one stream), cutting a block
 /// every `block` records.
 fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
-    let resource = vec![(
-        "service.name".to_string(),
-        AttrValue::Str("api".to_string()),
-    )];
     let mut w = RlogWriter::new(
         RlogConfig {
             block_target_records: block,
@@ -113,9 +168,15 @@ fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
         },
     );
     for r in rows {
+        let attr = |(k, v): (&str, &str)| (k.to_string(), AttrValue::Str(v.to_string()));
+        let resource: Vec<(String, AttrValue)> = std::iter::once(("service.name", "api"))
+            .chain(r.resource)
+            .map(attr)
+            .collect();
+        let scope: Vec<(String, AttrValue)> = r.scope.into_iter().map(attr).collect();
         w.push(LogRecord {
-            stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
-            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            stream_id: log_stream_id(&resource, "scope", "1.0", &scope),
+            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &scope),
             ts_ns: r.ts,
             observed_ts_ns: r.ts,
             severity_num: 9,
@@ -574,6 +635,17 @@ async fn publish_dreq(
     user: &str,
     window: (i64, i64),
 ) -> String {
+    publish_dreq_on(store, request_id, ("user", user), window).await
+}
+
+/// Publishes a `.dreq` for rows whose merged attributes hold `matcher`, over
+/// `[start, end)` (`(0, 0)` is windowless). Returns its key.
+async fn publish_dreq_on(
+    store: &MemoryStore,
+    request_id: &str,
+    matcher: (&str, &str),
+    window: (i64, i64),
+) -> String {
     let request = ErasureRequest {
         format_version: 1,
         tenant_hash: TENANT.0.to_vec(),
@@ -581,8 +653,8 @@ async fn publish_dreq(
         request_id: request_id.to_string(),
         created_unix_ns: created(),
         predicate: vec![ErasurePredicateMatcher {
-            key: "user".into(),
-            value: user.into(),
+            key: matcher.0.into(),
+            value: matcher.1.into(),
         }],
         window_start_ns: window.0,
         window_end_ns: window.1,
@@ -667,6 +739,8 @@ struct PlanOpts {
     suffix_len: Option<u64>,
     /// The memory budget the reads reserve through; `None` reserves nothing.
     budget: Option<&'static dyn LeafDecodeBudget>,
+    /// The read check run after every completed read; `None` checks nothing.
+    read_check: Option<&'static dyn ReadCheck>,
 }
 
 /// Every fixture object is far below the default threshold, under which
@@ -677,6 +751,7 @@ const RANGED: PlanOpts = PlanOpts {
     tokenizer_ok: true,
     suffix_len: None,
     budget: None,
+    read_check: None,
 };
 
 async fn plan_on(
@@ -686,7 +761,7 @@ async fn plan_on(
     word: &str,
     window: TsWindow,
     opts: PlanOpts,
-) -> (Result<CountIndexPlan, LogFetchError>, PhaseAccounting) {
+) -> (Result<CountIndexPlan, CountIndexReadError>, PhaseAccounting) {
     let mut fetcher = LogSegmentFetcher::new(store.clone());
     if let Some(threshold) = opts.threshold {
         fetcher = fetcher.with_block_range_threshold(threshold);
@@ -706,6 +781,7 @@ async fn plan_on(
         window,
         phases: &phases,
         budget: opts.budget,
+        read_check: opts.read_check,
     };
     let plan = if opts.tokenizer_ok {
         plan_count_index_read(&req).await
@@ -744,7 +820,9 @@ fn admits(window: TsWindow, ts: i64) -> bool {
 }
 
 /// Rows of `segment` in `blocks` (all when `None`) inside `window` whose body
-/// holds `token`, after the snapshot's pending erasure predicates.
+/// holds `token`, after the snapshot's pending erasure predicates: the
+/// fetcher's per-record pre-filter, then the authoritative merged resource,
+/// scope and record view (ADR-0064 decision 2), as every reader applies them.
 async fn count_rows(
     store: &MemoryStore,
     snapshot: &Snapshot,
@@ -766,6 +844,7 @@ async fn count_rows(
             continue;
         }
         retain_log_records(&mut rows, &predicates);
+        retain_unerased_log_records(&mut rows, &predicates).expect("stream attributes");
         n += rows
             .iter()
             .filter(|r| admits(window, r.ts_ns) && distinct_tokens(&r.body).contains(token))
@@ -1736,6 +1815,58 @@ async fn outcomes(store: &Arc<MemoryStore>, now: i64) -> Vec<(u32, CountIndexOut
         .collect()
 }
 
+/// The read check runs after every completed `.cidx` read: admitting, it
+/// sees each of them; refusing after the `n`-th, the plan fails with
+/// `Refused` and the store saw at most `n` plus `READ_CONCURRENCY` reads,
+/// so no output starts reading after the refusal.
+#[tokio::test]
+async fn read_check_stops_the_plan() {
+    use ravel_query::count_index_read::{READ_CONCURRENCY, ReadRefused};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (store, now) = two_outputs(None).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(20) + NS_PER_HOUR),
+    };
+
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    fn admit() -> Result<(), ReadRefused> {
+        SEEN.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    let opts = PlanOpts {
+        read_check: Some(&admit),
+        ..RANGED
+    };
+    let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    let p = p.expect("plan");
+    let (index_gets, _) = get_requests(&phases, QueryPhase::Probe);
+    let (skip_gets, _) = get_requests(&phases, QueryPhase::Plan);
+    assert!(index_gets >= 4, "both outputs read a tail and more: {p:?}");
+    assert!(skip_gets >= 1, "a straddling object's SKIP_IDX: {p:?}");
+    assert_eq!(SEEN.load(Ordering::Relaxed), index_gets + skip_gets);
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    fn refuse_first() -> Result<(), ReadRefused> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        Err(ReadRefused)
+    }
+    let opts = PlanOpts {
+        read_check: Some(&refuse_first),
+        ..RANGED
+    };
+    let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    assert!(matches!(p, Err(CountIndexReadError::Refused)), "{p:?}");
+    let gets =
+        get_requests(&phases, QueryPhase::Probe).0 + get_requests(&phases, QueryPhase::Plan).0;
+    assert!(gets >= 1);
+    assert!(gets <= 1 + READ_CONCURRENCY as u64, "{gets}");
+    assert!(gets < SEEN.load(Ordering::Relaxed), "{gets}");
+    assert_eq!(CALLS.load(Ordering::Relaxed), gets);
+}
+
 #[tokio::test]
 async fn windowless_dreq_refuses_every_output() {
     let (store, now) = two_outputs(Some((0, 0))).await;
@@ -2207,7 +2338,7 @@ async fn skip_idx_version_refusal_is_settled() {
     .await;
     let err = p.expect_err("A's version is refused");
     assert!(
-        matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
+        matches!(err, CountIndexReadError::Fetch(LogFetchError::UnsupportedVersion { version: v, .. }) if v == u32::from(version)),
         "{err:?}"
     );
 
@@ -2228,7 +2359,7 @@ async fn skip_idx_version_refusal_is_settled() {
     .await;
     let err = p.expect_err("A's version is refused when read whole");
     assert!(
-        matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
+        matches!(err, CountIndexReadError::Fetch(LogFetchError::UnsupportedVersion { version: v, .. }) if v == u32::from(version)),
         "{err:?}"
     );
 }
@@ -2322,7 +2453,10 @@ async fn get_failure_at_each_read_step() {
     .await;
     let err = p.expect_err("a failed SKIP_IDX read fails the plan");
     assert!(fault.fault_count(Op::Get, FaultKind::Permanent) >= 1);
-    assert!(matches!(err, LogFetchError::Store { .. }), "{err:?}");
+    assert!(
+        matches!(err, CountIndexReadError::Fetch(LogFetchError::Store { .. })),
+        "{err:?}"
+    );
 }
 
 /// The process-start check finds this build's tokenizer tables differ from
@@ -2585,6 +2719,9 @@ struct Case {
     late: Option<Vec<usize>>,
     /// 0 and 1 none, 2 windowless, 3 windowed.
     dreq: u8,
+    /// Where the `.dreq`'s subject is named, and so where an erased row
+    /// carries it.
+    subject: Subject,
     /// (row pick for the start, length in seconds).
     dreq_window: (usize, i64),
     /// (0 unbounded, 1 closed, 2 open; row pick; seconds added, -1 to 1):
@@ -2626,7 +2763,7 @@ fn case() -> impl Strategy<Value = Case> {
         prop::collection::vec(group_case(), 1..4),
         prop::option::weighted(0.3, group_case()),
         prop::option::of(prop::collection::vec(0usize..4, 1..3)),
-        0u8..4,
+        (0u8..4, prop::sample::select(Subject::ALL.to_vec())),
         (any::<usize>(), 1i64..60),
         bound.clone(),
         bound,
@@ -2635,11 +2772,23 @@ fn case() -> impl Strategy<Value = Case> {
         any::<bool>(),
     )
         .prop_map(
-            |(folded, listed, late, dreq, dreq_window, lower, upper, prune, word, ranged)| Case {
+            |(
+                folded,
+                listed,
+                late,
+                (dreq, subject),
+                dreq_window,
+                lower,
+                upper,
+                prune,
+                word,
+                ranged,
+            )| Case {
                 folded,
                 listed,
                 late,
                 dreq,
+                subject,
                 dreq_window,
                 lower,
                 upper,
@@ -2698,6 +2847,7 @@ async fn publish_group(
     ts: &mut i64,
     seq: &mut u64,
     word: &str,
+    subject: Subject,
     published: &mut Published,
 ) -> GroupPublished {
     // `published` only grows, and by more than this group's parts, so
@@ -2713,9 +2863,14 @@ async fn publish_group(
             rows.iter()
                 .map(|(step, words, erased)| {
                     *ts += step;
+                    let r = if *erased {
+                        subject.erased_row(at(*ts), &body(words))
+                    } else {
+                        row(at(*ts), &body(words), "u1")
+                    };
                     Row {
                         part: Some(base + i),
-                        ..row(at(*ts), &body(words), if *erased { "u2" } else { "u1" })
+                        ..r
                     }
                 })
                 .collect()
@@ -2875,6 +3030,7 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
             &mut ts,
             &mut seq,
             word,
+            case.subject,
             &mut published,
         )
         .await;
@@ -2892,13 +3048,14 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
             &mut ts,
             &mut seq,
             word,
+            case.subject,
             &mut published,
         )
         .await;
     }
     if let Some(words) = &case.late {
         ts += 1;
-        let late = vec![row(at(ts), &body(words), "u2")];
+        let late = vec![case.subject.erased_row(at(ts), &body(words))];
         publish_l0(&store, seq, HOUR, created() + 1_000, &late).await;
         published.push((*blake3::hash(&rlog(&late, 3)).as_bytes(), late));
     }
@@ -2912,13 +3069,13 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     let dreq = match case.dreq {
         0 | 1 => None,
         2 => {
-            publish_dreq(&store, E, "u2", (0, 0)).await;
+            publish_dreq_on(&store, E, case.subject.matcher(), (0, 0)).await;
             Some(None)
         }
         _ => {
             let start = pick(case.dreq_window.0);
             let end = start + case.dreq_window.1 * NS_PER_SEC;
-            publish_dreq(&store, E, "u2", (start, end)).await;
+            publish_dreq_on(&store, E, case.subject.matcher(), (start, end)).await;
             Some(Some((start, end)))
         }
     };
@@ -3048,8 +3205,8 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     // under the window and the `.dreq` checked here.
     let erased = |r: &Row| match dreq {
         None => false,
-        Some(None) => r.user == "u2",
-        Some(Some((start, end))) => r.user == "u2" && start <= r.ts && r.ts < end,
+        Some(None) => case.subject.names(r),
+        Some(Some((start, end))) => case.subject.names(r) && start <= r.ts && r.ts < end,
     };
     let mut oracle = 0u64;
     for s in &snapshot.segments {
@@ -3136,12 +3293,28 @@ fn count_index_exact_against_scan() {
     let mix: std::sync::Mutex<BTreeMap<&'static str, u64>> = Default::default();
     let result = runner.run(&case(), |case| {
         let ranged = case.ranged;
+        let erasing = match case.dreq {
+            2 => Some((case.subject, "windowless")),
+            3 => Some((case.subject, "windowed")),
+            _ => None,
+        };
         let (outcomes, miscounts) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(run_case(case));
         let mut mix = mix.lock().expect("mix");
+        if let Some((subject, form)) = erasing {
+            let name = match (subject, form) {
+                (Subject::Record, "windowless") => "erasure_record_windowless",
+                (Subject::Record, _) => "erasure_record_windowed",
+                (Subject::Resource, "windowless") => "erasure_resource_windowless",
+                (Subject::Resource, _) => "erasure_resource_windowed",
+                (Subject::Scope, "windowless") => "erasure_scope_windowless",
+                (Subject::Scope, _) => "erasure_scope_windowed",
+            };
+            *mix.entry(name).or_default() += 1;
+        }
         for m in miscounts {
             *mix.entry(m.name()).or_default() += 1;
             if m == MiscountResult::Corrupt && !ranged {
@@ -3168,6 +3341,20 @@ fn count_index_exact_against_scan() {
             mix.get(o.name()).copied().unwrap_or(0) > 0,
             "{} never occurred: {mix:?}",
             o.name()
+        );
+    }
+    // A `.dreq` naming its subject in each place, windowed and windowless.
+    for name in [
+        "erasure_record_windowless",
+        "erasure_record_windowed",
+        "erasure_resource_windowless",
+        "erasure_resource_windowed",
+        "erasure_scope_windowless",
+        "erasure_scope_windowed",
+    ] {
+        assert!(
+            mix.get(name).copied().unwrap_or(0) > 0,
+            "{name} never occurred: {mix:?}"
         );
     }
     // The default-threshold refusal is too rare per run to assert here; the
@@ -3198,6 +3385,7 @@ fn identical_part_rows_publish_distinct_objects() {
         listed: None,
         late: None,
         dreq: 0,
+        subject: Subject::Record,
         dreq_window: (0, 1),
         lower: (0, 0, 0),
         upper: (0, 0, 0),
