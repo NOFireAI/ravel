@@ -55,6 +55,8 @@
 //!    compaction or rewrite record's field 12 rather than its part list; rule
 //!    2 deletes a superseded record's index with that record's parts, and
 //!    retention deletes every key under a tombstoned bucket's `cidx/` prefix.
+//!    Count indexes exist for logs only (ADR-5255 decision 1), so this rule
+//!    lists `cidx/` on the logs signal and no other.
 //! 4. **Idempotency marker sweep** (ADR-0051 §5): a `t/<tenant_hash>/<signal>/
 //!    idem/` marker (logs and spans only, ravel-ingest's post-flush dedup
 //!    cache) whose `<ingest_hour>` -- encoded in the key name itself, not read
@@ -136,6 +138,7 @@ use crate::clock::Clock;
 use crate::config::{CompactorConfig, NS_PER_HOUR};
 use crate::count_index_gc::{
     cidx_bucket_prefix, cidx_shard_prefix, compaction_index, parse_cidx_hour, rewrite_index,
+    signal_carries_count_indexes,
 };
 use crate::error::{MaintainError, Result};
 use crate::legal_hold::{Admit, DeleteBatch};
@@ -5214,7 +5217,8 @@ async fn list_l1_scoped(
 }
 
 /// List a shard's count-index objects (ADR-5255 decision 8), scoped exactly
-/// as [`list_l1_scoped`] scopes the parts beside them.
+/// as [`list_l1_scoped`] scopes the parts beside them. A signal that carries
+/// no count indexes issues no LIST.
 async fn list_cidx_scoped(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
@@ -5222,6 +5226,9 @@ async fn list_cidx_scoped(
     shard: u32,
     hours: Option<&[u32]>,
 ) -> Result<Vec<ObjectMeta>> {
+    if !signal_carries_count_indexes(signal) {
+        return Ok(Vec::new());
+    }
     match hours {
         None => Ok(list_all(store, &cidx_shard_prefix(tenant, signal, shard)?).await?),
         Some(hs) => {

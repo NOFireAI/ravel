@@ -64,10 +64,12 @@ fn cfg() -> CompactorConfig {
     }
 }
 
-/// A store wrapper that records every delete the inner store accepted.
+/// A store wrapper that records every delete the inner store accepted and
+/// the prefix of every LIST page request.
 struct DeleteLog<S> {
     inner: S,
     deleted: Mutex<Vec<String>>,
+    listed: Mutex<Vec<String>>,
 }
 
 impl<S> DeleteLog<S> {
@@ -75,7 +77,13 @@ impl<S> DeleteLog<S> {
         Self {
             inner,
             deleted: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The LIST prefixes requested since the last call, in order.
+    fn take_lists(&self) -> Vec<String> {
+        std::mem::take(&mut *self.listed.lock().unwrap())
     }
 
     /// The keys deleted since the last call, less unnamed-since markers
@@ -112,10 +120,12 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for DeleteLog<S> {
         prefix: &str,
         page: Option<PageToken>,
     ) -> std::result::Result<ListPage, StoreError> {
+        self.listed.lock().unwrap().push(prefix.to_string());
         self.inner.list(prefix, page).await
     }
 
     async fn list_delimited(&self, prefix: &str) -> std::result::Result<DelimitedList, StoreError> {
+        self.listed.lock().unwrap().push(prefix.to_string());
         self.inner.list_delimited(prefix).await
     }
 
@@ -306,10 +316,18 @@ async fn put_rewrite_over(store: &dyn ObjectStoreBackend, below: &str) -> Publis
 }
 
 async fn put_tombstone(store: &dyn ObjectStoreBackend, hour: u32) -> (Bucket, String) {
+    put_tombstone_for(store, SIGNAL, hour).await
+}
+
+async fn put_tombstone_for(
+    store: &dyn ObjectStoreBackend,
+    signal: Signal,
+    hour: u32,
+) -> (Bucket, String) {
     let tombstone = RetentionTombstone {
         format_version: 1,
         tenant_hash: tenant().0.to_vec(),
-        signal: ravel_commit::signal::to_proto(SIGNAL) as i32,
+        signal: ravel_commit::signal::to_proto(signal) as i32,
         shard: SHARD,
         ingest_hour_bucket: hour,
         retired_at_ns: RETIRED_AT_NS,
@@ -325,7 +343,7 @@ async fn put_tombstone(store: &dyn ObjectStoreBackend, hour: u32) -> (Bucket, St
         )
         .await
         .expect("seed tombstone");
-    (Bucket::new(tenant(), SIGNAL, SHARD, hour), key)
+    (Bucket::new(tenant(), signal, SHARD, hour), key)
 }
 
 /// One retention evaluation of `bucket` past its protection horizon.
@@ -1010,6 +1028,79 @@ async fn shard_hold_blocks_orphan_index_delete() {
     assert_eq!(store.take(), BTreeSet::new());
     for key in [&part, &index] {
         assert!(present(&store, key).await, "{key} kept");
+    }
+}
+
+// --- Signals ----------------------------------------------------------------
+
+/// Count indexes exist for logs only (ADR-5255 decision 1). On every other
+/// signal, a retention pass that sweeps a tombstoned bucket, an unreferenced
+/// sweep of the whole shard and a zoned shard pass issue no LIST under
+/// `cidx/`. The same passes on logs do list it, which shows the store
+/// wrapper sees those LISTs: retention twice (the physical sweep and the
+/// verifying emptiness check), the shard sweep and the zoned pass once each.
+///
+/// Rules out a delete path that lists `cidx/` on every signal (every non-logs
+/// row counts 1 or 2 where it wants 0) and one that skips the LIST on logs
+/// too (the logs row counts 0).
+#[tokio::test]
+async fn only_the_logs_signal_lists_cidx() {
+    let cidx_lists = |lists: Vec<String>| lists.iter().filter(|p| p.contains("/cidx/")).count();
+    for signal in [
+        Signal::Logs,
+        Signal::Metrics,
+        Signal::Spans,
+        Signal::Profiles,
+        Signal::Alerts,
+        Signal::Audit,
+    ] {
+        let store = DeleteLog::new(MemoryStore::new());
+        let (bucket, tombstone) = put_tombstone_for(&store, signal, HOUR).await;
+        store.take_lists();
+
+        let outcome = retention_pass(&mut SnapshotReachability::new(), &store, &NoLeases, &bucket)
+            .await
+            .expect("retention");
+        assert_eq!(outcome, RetentionOutcome::Swept, "{signal:?}");
+        assert_eq!(store.take(), set(&[&tombstone]), "{signal:?}");
+        let retention = store.take_lists();
+        assert!(!retention.is_empty(), "{signal:?}");
+
+        let clock = FixedClock::new(past_unreferenced_gate());
+        sweep_unreferenced_parts(&store, &clock, &cfg(), &NoLeases, &tenant(), signal, SHARD)
+            .await
+            .expect("unreferenced sweep");
+        let unreferenced = store.take_lists();
+        assert!(!unreferenced.is_empty(), "{signal:?}");
+
+        crate::sweep::sweep_shard_zoned(
+            &store,
+            &clock,
+            &cfg(),
+            &NoLeases,
+            &tenant(),
+            signal,
+            SHARD,
+            &[HOUR],
+        )
+        .await
+        .expect("zoned sweep");
+        let zoned = store.take_lists();
+
+        let want = if signal == Signal::Logs {
+            (2, 1, 1)
+        } else {
+            (0, 0, 0)
+        };
+        assert_eq!(
+            (
+                cidx_lists(retention),
+                cidx_lists(unreferenced),
+                cidx_lists(zoned)
+            ),
+            want,
+            "{signal:?}"
+        );
     }
 }
 
