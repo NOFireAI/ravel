@@ -25,6 +25,8 @@
 //! [`LogIngestMetrics`] counts each merge made and the pieces it folded, and
 //! each run past a mark whose merge a rule refused, by [`PieceMergeRefusal`]:
 //! a dictionary, a stream with two blobs, directory bytes, or copy cost.
+//! It counts submitted pieces only: pieces handed back between shards were
+//! counted when submitted and merge again uncounted.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

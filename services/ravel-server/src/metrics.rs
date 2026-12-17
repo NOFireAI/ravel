@@ -1829,7 +1829,7 @@ fn render_log_piece_merge_families(
         out,
         MERGES,
         "Merges a log shard buffer made of a run of small columnar pieces that reached a \
-         coalesce mark, by signal.",
+         coalesce mark, by signal. Pieces handed back between shards are not counted again.",
         "counter",
     );
     for (signal, merges) in &with_merges {
@@ -1865,7 +1865,9 @@ fn render_log_piece_merge_families(
          dictionaries), two_blobs (two pieces give one stream id different attribute blobs), \
          directory_bytes (the merged batch would hold more column directory and bitmap bytes \
          than the pieces) or copy_cost (the merge would copy more rows and cells per removed \
-         column instance than the copy budget). A run that never reaches a mark is not counted.",
+         column instance than the copy budget). A run that never reaches a mark is not counted, \
+         nor a run refused only for malformed input. Pieces handed back between shards are not \
+         counted again.",
         "counter",
     );
     for (signal, merges) in &with_merges {
@@ -13466,8 +13468,17 @@ mod tests {
         }
         assert!(
             help("ravel_ingest_log_piece_merges_refused_total")
-                .contains("A run that never reaches a mark is not counted."),
+                .contains("A run that never reaches a mark is not counted"),
         );
+        for name in [
+            "ravel_ingest_log_piece_merges_total",
+            "ravel_ingest_log_piece_merges_refused_total",
+        ] {
+            assert!(
+                help(name).contains("Pieces handed back between shards are not counted again."),
+                "{name}"
+            );
+        }
     }
 
     /// The dynamic-column budget family (ADR-0100 decision 1) renders its three
