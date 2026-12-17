@@ -457,6 +457,45 @@ mod tests {
         assert_eq!(rows.len(), 2, "both audit records survive compaction");
     }
 
+    /// ADR-5255 decision 1, logs only: the query-audit shard compacts through
+    /// the RLOG codec, and with `count_index_build` on its output builds no
+    /// count index. The report says why, nothing is abandoned, and the
+    /// compaction publishes both records.
+    #[tokio::test]
+    async fn audit_output_builds_no_index() {
+        let store = MemoryStore::new();
+        let tenant = tenant();
+        let hour: u32 = 4_000;
+        let base = i64::from(hour) * NS_PER_HOUR;
+        seed_audit(&store, &tenant, base + 10, "SELECT 1").await;
+        seed_audit(&store, &tenant, base + 20, "SELECT 2").await;
+        let clock = FixedClock::new(base + 5 * NS_PER_HOUR);
+        let bucket = Bucket::new(tenant, Signal::Audit, QUERY_AUDIT_SHARD, hour);
+        let report = crate::CountIndexReport::new();
+        let config = CompactorConfig {
+            count_index_build: true,
+            count_index_report: Some(report.clone()),
+            ..CompactorConfig::default()
+        };
+        let outcome = compact_bucket(&store, &clock, &config, &bucket)
+            .await
+            .expect("audit compaction");
+        assert!(
+            matches!(outcome, CompactionOutcome::Compacted { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            report.take_outputs(),
+            vec![crate::CountIndexResult::NotBuilt {
+                reason: crate::NOT_BUILT_SIGNAL
+            }]
+        );
+        assert_eq!(report.count_index_abandoned(), 0);
+        let (_, parts) = read_output(&store, &tenant, hour).await;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(decode_rlog(&parts[0]).len(), 2);
+    }
+
     /// Compaction is refused on the legal-hold shard (shard 0): the fold reads
     /// L0 records only, so compacting them would silently drop holds. This pins
     /// the guard in `compact_bucket`.

@@ -184,7 +184,10 @@ pub use retention::{
 };
 pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite_and_publish};
 pub use rlog::RlogCodec;
-pub use rlog::count_index::{CountIndexReport, CountIndexResult};
+pub use rlog::count_index::{
+    CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL,
+    NOT_BUILT_SIGNAL,
+};
 pub use rspan_codec::SpanCodec;
 pub use scan::{
     DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, MAX_MEMO_SNAPSHOT_BYTES, MAX_MEMO_SNAPSHOT_ENTRIES,
