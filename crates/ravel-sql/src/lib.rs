@@ -63,6 +63,7 @@ mod compute_time;
 mod config;
 pub mod conformance;
 mod cost;
+mod count_index;
 #[cfg(test)]
 mod cross_signal_tests;
 mod ddl;
@@ -246,6 +247,7 @@ pub use memory::{
     TenantDelegatingPool, TenantMemoryAccountant, plan_aggregate_profile, process_envelope_width,
     sql_memory_aggregate_envelope_bytes, sql_memory_held_bytes,
 };
+pub use count_index::{COUNT_INDEX_AGGREGATE_RULE, CountIndexAggregate, CountIndexExec, CountIndexStats};
 pub use metadata_agg::{METADATA_ONLY_AGGREGATE_RULE, MetadataOnlyAggregate, MetadataOnlyExec};
 pub use min_commit_token::{MinCommitToken, MinCommitTokenParseError};
 pub use output::QueryOutput;

@@ -468,8 +468,12 @@ async fn plan_with_tokenizer(
         }
     }
 
-    let decisions: Vec<Result<Decision, LogFetchError>> = futures::stream::iter(groups.iter())
-        .map(|group| {
+    // Indices, not `&CountIndexGroup` items: a closure over a borrowed item
+    // makes the future fail the `Send` check a caller's `'static` stream
+    // imposes (rust-lang/rust#64552).
+    let decisions: Vec<Result<Decision, LogFetchError>> = futures::stream::iter(0..groups.len())
+        .map(|g| {
+            let group = &groups[g];
             let segments = by_group
                 .get(&(group.shard, group.ingest_hour))
                 .map_or(&[][..], Vec::as_slice);

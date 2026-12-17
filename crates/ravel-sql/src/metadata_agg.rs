@@ -171,7 +171,7 @@ impl PhysicalOptimizerRule for MetadataOnlyAggregate {
 /// admitted here for exactly that reason: the standard two-stage `GROUP BY`
 /// plan hash-repartitions by the group key between the partial and final
 /// aggregate, and this rule has no expression to remap across it.
-fn shuffle_child(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+pub(crate) fn shuffle_child(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     if plan.fetch().is_some() {
         return None;
     }
@@ -221,7 +221,7 @@ fn classify_scan_chain(plan: &Arc<dyn ExecutionPlan>) -> Option<ScanChainStep> {
 /// candidate), `None` for anything else this rule does not attempt: a
 /// grouping set, a null-expr placeholder, more than one group column, or a
 /// group expression that is not a plain column reference.
-fn group_index(group_by: &physical_plan::aggregates::PhysicalGroupBy) -> Option<Option<usize>> {
+pub(crate) fn group_index(group_by: &physical_plan::aggregates::PhysicalGroupBy) -> Option<Option<usize>> {
     if group_by.has_grouping_set() || !group_by.null_expr().is_empty() {
         return None;
     }
@@ -254,7 +254,7 @@ enum StatsArg<C> {
 
 /// An aggregate call this module's [`MetadataOnlyAggregate`] can answer from
 /// the loaded column statistics.
-enum StatsAggregate<C> {
+pub(crate) enum StatsAggregate<C> {
     CountStar,
     /// `SUM(col + addend)`; `addend == 0` is the plain `SUM(col)`.
     Sum {
@@ -329,7 +329,7 @@ fn stats_aggregate<C>(
 ///
 /// The logical mirror of this rule's plan-shape conditions is
 /// [`logical_aggregate_answerable`]; a change to either belongs in both.
-fn classify_aggregate(
+pub(crate) fn classify_aggregate(
     agg: &physical_plan::aggregates::AggregateExec,
 ) -> Option<Vec<StatsAggregate<usize>>> {
     let aggr_exprs = agg.aggr_expr();

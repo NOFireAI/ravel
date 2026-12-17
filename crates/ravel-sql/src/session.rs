@@ -167,6 +167,7 @@ use crate::logs_scan::{ConfirmTopKThreshold, LogsLimitHint, LogsPartitionTopK};
 use crate::logs_udf::has_word_udf;
 use crate::map_field_planner::map_field_access_planner;
 use crate::memory::AggregateProfileRule;
+use crate::count_index::CountIndexAggregate;
 use crate::metadata_agg::MetadataOnlyAggregate;
 use crate::minmax::{total_order_max_udaf, total_order_min_udaf};
 use crate::parquet::ParquetSession;
@@ -997,6 +998,13 @@ fn build_session_inner(
         // shape it does not recognize is left on the existing row path. See
         // `crate::attrs_per_key`.
         .with_physical_optimizer_rule(Arc::new(AttrsPerKeyProjection));
+    // ADR-5255 decisions 9 and 10: answer an eligible logs `has_word` count
+    // from the count index. After `MetadataOnlyAggregate`, for the same
+    // aggregation split, and before every rule that wraps the final
+    // aggregate. Not installed with the switch off. See `crate::count_index`.
+    if config.count_index_reads {
+        builder = builder.with_physical_optimizer_rule(Arc::new(CountIndexAggregate));
+    }
     // ADR-0774: split a wide `logs` TopK into a narrow scan carrying row refs
     // and a `k`-row block fetch. Appended after `DictionaryGroupKeysAsViews`
     // for the same reason that one is appended after the defaults: it must see
