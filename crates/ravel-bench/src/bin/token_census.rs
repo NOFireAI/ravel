@@ -26,6 +26,13 @@
 //! the stop bound and `build_cpu_us_per_row` is noisy), every count index
 //! count compared equal and every `--expect-rows` total equals its term's
 //! indexed plus unindexed rows, 1 otherwise or on any error.
+//!
+//! `--s1c` runs S1c (issue #5263, ADR-5255 decision 11) instead, over the same
+//! served outputs: `ravel_bench::token_census::s1c` describes it. It prints a
+//! stamp, an `s1c_stamp` line, an `s1c_output` line per output, its figures,
+//! bands, a `ci_decide` line per gated row and an `s1c_decide` line. It is
+//! report-only: exit 0 whatever the decision, 1 on an error or a figure
+//! missing or printed twice.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,7 +43,7 @@ use ravel_bench::token_census::count_index::{
 };
 use ravel_bench::token_census::{
     self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
-    RowSetClass, complete, figure_line, figures, gate, query_tokens,
+    RowSetClass, complete, figure_line, figures, gate, query_tokens, s1c,
 };
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
@@ -103,6 +110,55 @@ struct Args {
     /// the token must also be given as --term.
     #[arg(long = "expect-rows", value_parser = count_index::parse_expect_rows)]
     expect_rows: Vec<ExpectRows>,
+    /// Run S1c (ADR-5255 decision 11) instead of the census: each output's
+    /// rows re-compacted with the shipping count-index builder on, compared
+    /// with the census of the parts it published. --repeat is the number of
+    /// index-on and index-off compaction pairs the CPU figure is the median
+    /// of.
+    #[arg(long)]
+    s1c: bool,
+    /// With --s1c, TOKEN=N (repeatable): the outputs that must index TOKEN for
+    /// its coverage row to go; fewer is between.
+    #[arg(long = "expect-indexed", value_parser = s1c::parse_expect_indexed, requires = "s1c")]
+    expect_indexed: Vec<s1c::ExpectIndexed>,
+    /// With --s1c, the server-parts geometry: parts close on the
+    /// stored-target probe at 5,500,000 bytes, and any abandoned output is
+    /// STOP. Without it, the CLI geometry, where any abandonment is between.
+    #[arg(long, requires = "s1c")]
+    server_parts: bool,
+    /// With --s1c, one of ADR-5255's six cells (A, A2, C1, C2, D1, D2): sets
+    /// that cell's registered --expect-rows and --expect-indexed (A and A2)
+    /// and its part geometry (--server-parts for A2, C2 and D2), which then
+    /// cannot be given. Without --cell no run decides GO.
+    #[arg(
+        long,
+        value_parser = s1c::parse_cell,
+        requires = "s1c",
+        conflicts_with_all = ["expect_rows", "expect_indexed", "server_parts"]
+    )]
+    cell: Option<s1c::S1cCellPreset>,
+    /// With --s1c, the level-2 worker count W2 every two-level output runs
+    /// with: the production value for the cell's geometry. Without it, W2 is
+    /// derived on the census host, and a warning line says so.
+    #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
+    level2_workers: Option<u64>,
+    /// With --s1c, the route every output should take: single, two-level or
+    /// any. An output on another route makes the cell between, never STOP,
+    /// and is listed.
+    #[arg(long, requires = "s1c", value_parser = s1c::parse_expect_route)]
+    expect_route: Option<s1c::ExpectRoute>,
+    /// With --s1c, the rows of ingest-time order each seeded L0 input holds.
+    #[arg(
+        long,
+        requires = "s1c",
+        default_value_t = s1c::SEED_INPUT_ROWS as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    input_rows: u64,
+    /// With --s1c, the directory the two-level merge writes its level-1 runs
+    /// under (a per-process subdirectory is made in it).
+    #[arg(long, requires = "s1c")]
+    s1c_scratch_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -177,10 +233,17 @@ const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, t
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    // S1c runs compaction, whose level-2 workers and encodes run as tasks.
+    let rt = if args.s1c {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    let rt = match rt {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: runtime: {e}");
@@ -275,6 +338,9 @@ async fn run(args: &Args) -> Result<bool, String> {
         largest.0,
         largest.1
     );
+    if args.s1c {
+        return run_s1c(args, store, tenant, &served, &outputs).await;
+    }
 
     // Sides: decode only, decode and tokenize, base index, and, with row
     // sets on, the index with row sets.
@@ -506,6 +572,192 @@ async fn run(args: &Args) -> Result<bool, String> {
         );
     }
     Ok(ok && refused.is_none() && ci_exact)
+}
+
+#[derive(Serialize)]
+struct S1cReport<'a> {
+    stamp: &'a str,
+    s1c_stamp: &'a str,
+    cell: &'a s1c::S1cCell,
+    tokens: &'a [String],
+    expect_rows: &'a [ExpectRows],
+    expect_indexed: &'a [s1c::ExpectIndexed],
+    figures: &'a [Figure],
+    complete: bool,
+    decision: Option<token_census::Decision>,
+    decide_lines: &'a [String],
+}
+
+/// S1c over the served outputs: one stamp line, the cell's S1c stamp, one
+/// `s1c_output` line per output, one `figure` line per figure, the bands, a
+/// `ci_decide` line per gated row and the cell's `s1c_decide` line. True
+/// when every figure is present exactly once, whatever the decision.
+async fn run_s1c(
+    args: &Args,
+    store: Arc<dyn ObjectStoreBackend>,
+    tenant: TenantHash,
+    served: &Served,
+    outputs: &[(OutputKey, Vec<&SegmentRef>)],
+) -> Result<bool, String> {
+    let root = args
+        .s1c_scratch_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("ravel-s1c-{}", std::process::id()));
+    // --cell conflicts with the flags it sets, so a cell's expectations are
+    // its preset's or none.
+    let (expect_rows, expect_indexed, server_parts) = match &args.cell {
+        Some(p) => (
+            p.expect_rows.clone(),
+            p.expect_indexed.clone(),
+            p.server_parts,
+        ),
+        None => (
+            args.expect_rows.clone(),
+            args.expect_indexed.clone(),
+            args.server_parts,
+        ),
+    };
+    let level2_workers = args
+        .level2_workers
+        .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
+        .transpose()?;
+    let mut geometry = s1c::S1cGeometry::production(
+        server_parts,
+        ravel_maintain::detect_host_memory_total_bytes(),
+        root.clone(),
+        level2_workers,
+    );
+    geometry.seed_input_rows =
+        usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
+    let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &expect_indexed {
+        if !seen.insert(&e.token) {
+            return Err(format!(
+                "--expect-indexed names the token {:?} twice; name each token once",
+                e.token
+            ));
+        }
+    }
+    let tokens = s1c::s1c_tokens(&args.terms, &expect_rows, &expect_indexed);
+    let keyed: Vec<(OutputKey, Vec<s1c::S1cSource>)> = outputs
+        .iter()
+        .map(|(k, segs)| {
+            let sources = segs
+                .iter()
+                .map(|s| s1c::S1cSource {
+                    key: s.data_object_key.clone(),
+                    declared: s
+                        .declared_column_stats
+                        .as_slice()
+                        .iter()
+                        .map(|d| (d.name().to_string(), d.declared_type()))
+                        .collect(),
+                })
+                .collect();
+            (*k, sources)
+        })
+        .collect();
+    let cell = s1c::run_cell(
+        tenant,
+        &keyed,
+        served.live_bytes(),
+        &geometry,
+        &tokens,
+        args.repeat,
+        s1c::store_getter(store),
+    )
+    .await;
+    // The scratch root is a cache; a failed removal is reported, not fatal.
+    if let Err(e) = std::fs::remove_dir_all(&root)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("note: scratch {} not removed: {e}", root.display());
+    }
+    let cell = cell.map_err(|e| e.to_string())?;
+
+    let (git, arch, nproc, mem_total_kib) = token_census::host();
+    let stamp = format!(
+        "stamp git={git} arch={arch} nproc={nproc} mem_total_kib={mem_total_kib} tenant={} \
+         shard_count={} shard_generations={} shard_source={} watermark_hour={} \
+         pending_erasure={} objects={} objects_l0={} objects_l1={} live_bytes={} groups={} \
+         profile={}",
+        tenant.to_hex(),
+        served.shard_count,
+        served.shard_generations,
+        served.shard_source.name(),
+        opt(served.watermark_hour),
+        served.pending_erasure,
+        served.segments.len(),
+        served.objects_l0,
+        served.objects_l1,
+        served.live_bytes(),
+        outputs.len(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+    );
+    println!("{stamp}");
+    if let Some(w) = geometry.w2_warning() {
+        println!("{w}");
+    }
+    let s1c_stamp = format!(
+        "{} cell={}",
+        cell.stamp_line(args.repeat, expect_route),
+        args.cell
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |p| format!("{:?}", p.cell))
+    );
+    println!("{s1c_stamp}");
+    for o in &cell.outputs {
+        println!("{}", o.line());
+        println!("{}", o.settings_line());
+    }
+    let figs = s1c::s1c_figures(&cell, &tokens, &expect_rows);
+    for f in &figs {
+        println!("{}", figure_line(f));
+    }
+    for line in s1c::s1c_band_lines(geometry.budget_bytes) {
+        println!("{line}");
+    }
+    let gates = s1c::S1cGates {
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        budget_bytes: geometry.budget_bytes,
+        server_parts: geometry.server_parts,
+        repeat: args.repeat,
+        cell: args.cell.as_ref().map(|p| p.cell),
+        expect_route,
+        route_mismatches: cell.route_mismatches(expect_route),
+        level2_workers: geometry.level2_workers,
+        order_offenders: cell.order_offenders(),
+    };
+    let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
+    for line in &decide_lines {
+        println!("{line}");
+    }
+    let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows);
+    let report = S1cReport {
+        stamp: &stamp,
+        s1c_stamp: &s1c_stamp,
+        cell: &cell,
+        tokens: &tokens,
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        figures: &figs,
+        complete: ok,
+        decision,
+        decide_lines: &decide_lines,
+    };
+    let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
+    std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
+    if !ok {
+        println!("incomplete: a figure is missing or repeated");
+    }
+    Ok(ok)
 }
 
 /// Resets the process's resident high-water mark to its current resident

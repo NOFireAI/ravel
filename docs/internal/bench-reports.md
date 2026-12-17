@@ -1280,6 +1280,152 @@ RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> \
 token_census --fixture --decide    # the built-in fixture tenant
 ```
 
+### S1c: the shipping count-index builder (issue #5263, ADR-5255 decision 11)
+
+`--s1c` runs S1c instead of the census passes, over the same served outputs.
+Report-only: the tenant's store is only read, and the builder's output stays
+in memory. Per output (`token_census::s1c`):
+
+- The output's L0 inputs are re-created by time, as ingest flushes cut them.
+  The output's served objects are read twice. The first pass keys every row
+  by its observed timestamp (ingest sets it to the receive time when the
+  client sends none), or by its event timestamp where the observed one is
+  zero. The keyed order is then cut into inputs of `--input-rows` rows,
+  65,536 by default. The second pass routes each row to its input, so each
+  input spans every stream active in its window. On a fixture of 32 streams
+  interleaved in time and served as two stream-sorted parts, every input
+  holds all 32 streams and the compactor takes the two-level route
+  (`s1c_time_cut_inputs_reach_the_two_level_route`). When an object leaves
+  more than 2,097,152 decoded rows held, the seeder encodes its largest open
+  inputs aside, and the inputs it writes are byte-identical to an unspilled
+  seed's (`s1c_spilled_inputs_are_the_unspilled_inputs`). A row whose key
+  falls outside the output's ingest hour, as when a loader set the observed
+  time to a historical event time, and a row keyed by its event timestamp
+  are each counted. Inputs cut over such rows are cut by event time, not
+  ingest order, so the order row below questions the run
+  (`out_of_hour_rows_make_order_experimental`).
+- The inputs are written with what compaction learns from its inputs, read
+  from the served objects: the POSTINGS field names, the KEY_IDX fields, the
+  declared columns their records carry (stamped on each input's commit
+  record), the sort descriptor and clustering generation, and the bloom
+  scope. Objects of one output that disagree on the sort descriptor, the
+  clustering generation, a KEY_IDX field's type or a declared column's type
+  cannot be reproduced by one set of inputs, and the run is refused with
+  the setting named. So is a section that cannot be read, or an input the
+  writer refuses (`s1c_seeded_inputs_carry_the_served_settings`,
+  `s1c_refuses_a_setting_it_cannot_reproduce`). One `s1c_input_settings`
+  line per output prints what was copied.
+- `ravel_maintain::compact_bucket` compacts that bucket with
+  `count_index_build` on, the default 160 MiB budget and the scatter route
+  off (it builds no index). `--level2-workers N` pins the level-2 worker
+  count W2 to the production value, and each two-level output's builders are
+  that count (`s1c_pinned_level2_workers_reach_the_builders`). Without it W2
+  is the compactor's derivation on the census host. A `s1c_warning` line then
+  says so, and the stamp reads `w2_source=derived_on_census_host`. The CLI
+  geometry takes the RLOG memory target `ravel-cli maintain` derives from
+  host memory, net of the builder budget, with the stored target following
+  it. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
+  on the stored-target probe and its bytes are reused
+  (`s1c::tests::the_server_parts_geometry_closes_on_the_probe_cap`).
+- The parts that compaction published are read back in part order and
+  censused without a bound. Every indexed term's block count, `rows_total`
+  and per-block counts are compared with that census
+  (`s1c::exactness_mismatches`, `s1c_flags_a_mismatch`).
+- An abandoned or not-built output counts as not indexed in every coverage
+  row: its rows are scanned rows and its blocks the census's, never the
+  abandoned builder's `total_blocks`
+  (`s1c_counts_an_abandoned_output_as_not_indexed`).
+- `--repeat` pairs of compactions, index on and index off, are timed with
+  process CPU. The index-on arm also times encoding the output's `.cidx`
+  object, as production will encode it (`s1c_cpu_includes_the_index_encode`).
+  The CPU figure is the median of the per-pair differences, per row
+  (`s1c::tests::build_cpu_subtracts_the_index_off_compaction`).
+
+It prints the stamp, at most one `s1c_warning` line, an `s1c_stamp` line,
+then per output one `s1c_output` line and one `s1c_input_settings` line, the
+figures, the bands, one `ci_decide s1c.<row>` line per gated row and one
+`s1c_decide` line. Each `s1c_output` line is printed once, on stdout; stderr
+carries one `s1c_progress` line per output. The `s1c_stamp` line holds the
+geometry, budget, memory and stored targets, `level2_workers` and
+`w2_source`, the level-2 workers each output ran, the outputs on each route,
+`--expect-route`, the seeding (`seed_input_cut=time`, `--input-rows`), any
+compactor override (`config_overrides=none` on a census run), the cell, and
+how parts closed. That is `probe` when every part but one per range closed on
+the stored-target probe, `memory_target` when none did, and `mixed`
+otherwise (`s1c::tests::part_closing_allows_one_end_per_range`). The
+`s1c_output` line holds the output's `route` (`single` or `two-level`),
+`ranges`, `ts_fallback_rows` and `out_of_hour_rows`. The figure lines, each printed exactly once
+(`s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop`):
+`s1c_outputs`, `s1c_outputs_indexed`, `s1c_two_level_outputs`, `s1c_rows`,
+`s1c_blocks`,
+`s1c_live_bytes`, `s1c_index_bytes`, `s1c_exactness_mismatches`,
+`s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` (each summed over
+outputs), `s1c_expect_rows.<token>` per `--expect-rows`, then per coverage token
+`s1c_<token>_outputs_indexed`, `s1c_<token>_rows_indexed` and
+`s1c_<token>_rows_scanned`, then `s1c_ci_share`, `s1c_tracked_peak_max`,
+`s1c_merge_peak_max`, `s1c_build_cpu_us_per_row`, `s1c_evicted_terms`,
+`s1c_room_refusals`, `s1c_filter_refusals`, `s1c_abandoned_outputs`,
+`s1c_not_built_outputs`, `s1c_unindexed_blocks` and `s1c_peak_staged_bytes`.
+The coverage tokens are the single-token `--term` values, then any token an
+`--expect-rows` or `--expect-indexed` names that no `--term` did.
+`s1c_index_bytes` is each indexed output's builder output encoded as its
+`.cidx` object. `s1c_peak_staged_bytes` is the largest staging any published
+part takes, restaged from its rows; parts whose restaging the share refused
+are counted in the `s1c_output` line's `staged_capped_parts`.
+
+The gated rows (`s1c::s1c_decide`):
+
+| Row | GO | STOP |
+|---|---|---|
+| `s1c_exactness_mismatches` | 0 | any |
+| `s1c_expect_rows.<token>` | equal to `--expect-rows` | any difference |
+| `s1c_<token>_outputs_indexed`, per `--expect-indexed` | at least N; fewer is between | none |
+| `s1c_ci_share` | at most 2.0 % | above 4.0 % |
+| `s1c_tracked_peak_max` | at most the budget | above it |
+| `s1c_build_cpu_us_per_row` | at most 2.5, at `--repeat` 5 or more | above 4, at `--repeat` 5 or more; below 5 repeats, or a negative value, is between |
+| `s1c_abandoned_outputs` | 0 | any with `--server-parts`; otherwise any is between |
+| `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
+| `w2` | `--level2-workers` given | none; without it W2 was derived on the census host and the row is between |
+| `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
+| `cell` | `--cell` given | none; without `--cell` it is between |
+
+The CPU row's 5-repeat floor is `s1c::tests::the_cpu_row_decides_only_at_five_repeats`,
+the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
+an unchecked route `s1c::tests::route_any_cannot_go`, the w2 row
+`s1c::tests::no_pinned_w2_cannot_go`, the order band
+`s1c::tests::order_band_is_one_per_mille_of_each_output`, and the cell row
+`s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
+`--level2-workers`, and `--expect-route single` or `two-level`. The order
+row questions the measurement, not the index, so it never stops a cell. The
+`--fixture` tenant's hour-1 outputs hold rows whose observed times lie
+outside hour 1, so its order row is between.
+
+`--cell A|A2|C1|C2|D1|D2` sets what ADR-5255 registers for that cell. A and A2
+get `--expect-rows error=93638388` and `payment=2066686`. A gets
+`--expect-indexed error=5` and A2 `error=8`. A2, C2 and D2 get
+`--server-parts`. The ADR registers no token totals for C1, C2, D1 or D2, so
+their rows are exactness and the bands above. `--cell` cannot be given with
+`--expect-rows`, `--expect-indexed` or `--server-parts`
+(`s1c_cell_presets_the_rows_and_refuses_overrides`,
+`s1c::tests::cell_presets_carry_the_adr_rows`).
+
+The cell is GO when every gated row is GO, STOP when any is STOP, and
+EXPERIMENTAL otherwise. The exit code is 0 whatever the decision, and 1 on an
+error or a figure missing or printed twice (`s1c_missing_figure_fails`). The
+JSON report holds the stamps, every output's row, the figures and the
+decision lines.
+
+```sh
+RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> --s1c --repeat 5 \
+    --cell A --level2-workers <W2> --expect-route two-level \
+    --term error --out s1c-a.json
+token_census --fixture --s1c --term error --expect-rows error=4
+```
+
+`<W2>` is the level-2 worker count production compaction runs for that
+cell's geometry, read from its request ledger's `level2_workers`; the census
+host's derivation is not it.
+
 ## Selective investigations (benchmarks/investigations)
 
 Issue #3699 (ADR-3692 decision 8, T1). Not a `ravel-bench` report: a box
