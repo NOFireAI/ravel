@@ -6,19 +6,23 @@
 //! parts holds one [`CountIndexWorker`]: a single-level merge one, and each
 //! level-2 range worker its own, with an equal share of
 //! [`CompactorConfig::count_index_builder_budget_bytes`] ([`workers`]).
-//! Level-1 runs hold none. Every encode of a final part, the stored-target
-//! probe included, stages its per-block body-token counts through a
-//! [`PartStaging`] passed to the RLOG writer as its [`BodyTokenSink`]. A
-//! staging whose encode is not the one PUT is dropped, which releases its
-//! reservation at once; when a part closes, the staging of the encode whose
-//! bytes are PUT is committed, in part-index order. At the end of the output
-//! the workers' builders merge, each worker's blocks placed at the ordinal of
-//! its first part ([`merge_output`]).
+//! Level-1 runs hold none. Counts are staged only for the bytes that are PUT,
+//! once per published part, through a [`PartStaging`]. A part encoded to be
+//! closed (a memory-target close or the trailing part) stages through the
+//! RLOG writer's [`BodyTokenSink`] during that encode. A stored-target probe
+//! encodes with no sink; a probe whose bytes close the part has them read
+//! back ([`stage_object`]), block by block, so the staged counts describe
+//! exactly the rows of each block of those bytes. When a part closes its staging is committed, in part-index
+//! order. At the end of the output the workers' builders merge, each worker's
+//! blocks placed at the ordinal of its first part ([`merge_output`]).
 //!
 //! Everything the index adds to a compaction is charged to the builder's
-//! share before it is allocated: the builder's table, filter and staged
-//! counts, the writer's value-cache memo of every encode in flight, each
-//! staging's row token buffers, and the worker's part of the merge scratch.
+//! share: the builder's table, filter and staged counts, the writer's
+//! value-cache memo of every encode in flight, each staging's row token
+//! buffers, the one block a read-back holds decoded, and the worker's part of
+//! the merge scratch. Each is charged before it is allocated, except the
+//! read-back block, which is charged as soon as it is decoded and before any
+//! of its rows is staged; the reader's decoded directories are not charged.
 //! A charge that does not fit abandons the output's index. No failure of the
 //! index fails the compaction: a share too small to start reports
 //! `NotBuilt`, and every later fault abandons the index.
@@ -35,8 +39,10 @@ use ravel_codec::count_index::{
     StagedPart, WorkerResult, merge_scratch_bytes, merge_workers,
 };
 use ravel_codec::tokenizer::TOKENIZER_ID;
-use ravel_logseg::BodyTokenSink;
 use ravel_logseg::bloom::TokenSink;
+use ravel_logseg::columns::ColumnSelection;
+use ravel_logseg::tokenizer::for_each_token;
+use ravel_logseg::{BodyTokenSink, LogRecord, Predicate, RlogConfig, RlogReader};
 use ravel_types::Signal;
 
 use crate::CompactorConfig;
@@ -76,7 +82,11 @@ pub struct CountIndexReport {
 #[derive(Debug, Default)]
 struct ReportInner {
     abandoned: AtomicU64,
+    stagings: AtomicU64,
+    published_encodes: AtomicU64,
     outputs: Mutex<Vec<CountIndexResult>>,
+    #[cfg(test)]
+    part_probes: Mutex<Vec<PartProbes>>,
 }
 
 impl CountIndexReport {
@@ -87,6 +97,36 @@ impl CountIndexReport {
     /// `count_index_abandoned`: outputs whose index was abandoned.
     pub fn count_index_abandoned(&self) -> u64 {
         self.inner.abandoned.load(Ordering::Relaxed)
+    }
+
+    /// `count_index_stagings`: stagings opened by every builder, one per
+    /// published part while the index is not abandoned. A staging is opened
+    /// for the bytes a part is PUT with, never for a stored-target probe that
+    /// leaves the part open.
+    pub fn count_index_stagings(&self) -> u64 {
+        self.inner.stagings.load(Ordering::Relaxed)
+    }
+
+    /// `count_index_published_encodes`: RLOG encodes run for published parts
+    /// by a sink that builds an index, stored-target probes included. A part
+    /// closed by a probe reuses the probe's bytes and is not encoded again.
+    pub fn count_index_published_encodes(&self) -> u64 {
+        self.inner.published_encodes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_published_encode(&self) {
+        self.inner.published_encodes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Each published part's stored-target probes, in close order.
+    #[cfg(test)]
+    pub(crate) fn part_probes(&self) -> Vec<PartProbes> {
+        lock(&self.inner.part_probes).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_part_probes(&self, part: PartProbes) {
+        lock(&self.inner.part_probes).push(part);
     }
 
     /// Every output's result recorded so far, oldest first, leaving none.
@@ -102,6 +142,16 @@ impl CountIndexReport {
         }
         lock(&self.inner.outputs).push(result);
     }
+}
+
+/// One published part's stored-target probes: how many ran on it, and
+/// whether the last of them closed it (its bytes are the part's).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartProbes {
+    pub(crate) part_index: u32,
+    pub(crate) probes: u64,
+    pub(crate) probe_closed: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,19 +181,28 @@ pub(crate) fn plan_for(config: &CompactorConfig, signal: Signal) -> IndexPlan {
 }
 
 /// The `count` workers an output's `plan` starts with, each with an equal
-/// share of `budget`, and the result to report for an output that starts
-/// none while the build is on.
+/// share of `budget` and counting its stagings into `report`, and the result
+/// to report for an output that starts none while the build is on.
 pub(crate) fn start(
     plan: IndexPlan,
     budget: u64,
     count: usize,
+    report: Option<&CountIndexReport>,
 ) -> (Vec<CountIndexWorker>, Option<CountIndexResult>) {
     let not_built = |reason| Some(CountIndexResult::NotBuilt { reason });
     match plan {
         IndexPlan::Off => (Vec::new(), None),
         IndexPlan::NotBuilt(reason) => (Vec::new(), not_built(reason)),
         IndexPlan::Build => match workers(budget, count) {
-            Ok(ws) => (ws, None),
+            Ok(ws) => (
+                ws.into_iter()
+                    .map(|mut w| {
+                        w.report = report.cloned();
+                        w
+                    })
+                    .collect(),
+                None,
+            ),
             Err(reason) => (Vec::new(), not_built(reason)),
         },
     }
@@ -191,6 +250,8 @@ struct WorkerState {
 /// worker's.
 pub(crate) struct CountIndexWorker {
     state: Arc<Mutex<WorkerState>>,
+    /// Where each staging opened is counted.
+    report: Option<CountIndexReport>,
 }
 
 /// An encode's staging, shared with the encode task while it runs.
@@ -216,25 +277,40 @@ impl CountIndexWorker {
                 parts: Vec::new(),
                 scratch,
             })),
+            report: None,
         })
     }
 
-    /// A staging for one encode of a final part, with the writer's value
+    /// A staging for the encode that closes a part, with the writer's value
     /// memo for that encode reserved; `None` once the builder has abandoned
     /// the index, or when that reservation abandons it, and the encode then
     /// runs with no sink.
     pub(crate) fn stage(&self) -> Option<StagingSlot> {
+        self.open_staging(VALUE_MEMO_BYTES)
+    }
+
+    /// A staging for a part closed by a stored-target probe, filled from the
+    /// probe's bytes by [`stage_object`]. No writer memo is reserved: no
+    /// encode runs with it.
+    pub(crate) fn stage_read_back(&self) -> Option<StagingSlot> {
+        self.open_staging(0)
+    }
+
+    fn open_staging(&self, memo: u64) -> Option<StagingSlot> {
         let mut state = lock(&self.state);
-        state.builder.reserve_external(VALUE_MEMO_BYTES).ok()?;
+        state.builder.reserve_external(memo).ok()?;
         let staged = state.builder.stage_part();
         drop(state);
+        if let Some(report) = &self.report {
+            report.inner.stagings.fetch_add(1, Ordering::Relaxed);
+        }
         Some(Arc::new(Mutex::new(PartStaging {
             worker: Arc::clone(&self.state),
             staged: Some(staged),
             row: Vec::new(),
             ends: Vec::new(),
             in_row: false,
-            memo_charged: VALUE_MEMO_BYTES,
+            memo_charged: memo,
             buffers_charged: 0,
             buffers_refused: false,
             error: None,
@@ -429,9 +505,22 @@ pub(crate) fn merge_output(done: Vec<WorkerDone>, published: &[u32]) -> CountInd
         .unwrap_or_else(|_| abandoned_output(AbandonCause::BuilderError, total_blocks))
 }
 
-/// One encode's per-block counts, staged in its worker's builder as the
-/// writer hands over each row's body tokens. Dropping it uncommitted
-/// releases its reservation.
+/// Stages the per-block body-token counts of `object`, an encoded RLOG part,
+/// into `slot`: for each block in order, each row's body tokens, as the
+/// writer's [`BodyTokenSink`] hands them over. A part that cannot be read
+/// back, or whose scan does not yield every block, leaves the staging empty,
+/// and its commit abandons the index; a block the builder's share cannot
+/// hold abandons it with [`AbandonCause::StagingOverflow`].
+pub(crate) fn stage_object(slot: &StagingSlot, object: &[u8]) {
+    let mut staging = lock(slot);
+    if staging.read_back(object).is_err() {
+        staging.discard();
+    }
+}
+
+/// One published part's per-block counts, staged in its worker's builder as
+/// the writer hands over each row's body tokens, or as [`stage_object`] reads
+/// them back. Dropping it uncommitted releases its reservation.
 pub(crate) struct PartStaging {
     worker: Arc<Mutex<WorkerState>>,
     staged: Option<StagedPart>,
@@ -546,6 +635,47 @@ impl PartStaging {
         lock(&self.worker).builder.release_external(charged);
     }
 
+    /// Stages every block of `object`, holding one decoded block at a time.
+    fn read_back(&mut self, object: &[u8]) -> std::result::Result<(), ravel_logseg::LogSegError> {
+        let reader = RlogReader::new(object, &RlogConfig::default())?;
+        let mut scan = reader.scan_blocks(
+            &Predicate::And(Vec::new()),
+            &[],
+            &ColumnSelection::fixed_only().with_body(),
+        )?;
+        let blocks = u64::from(scan.stats().blocks_total);
+        let mut read = 0u64;
+        while let Some(rows) = scan.next_block(object)? {
+            read += 1;
+            let held = decoded_block_bytes(&rows);
+            if lock(&self.worker).builder.reserve_external(held).is_err() {
+                // The builder abandoned the index; nothing more is staged.
+                return Ok(());
+            }
+            self.begin_block();
+            for r in &rows {
+                self.begin_row();
+                for_each_token(&r.body, |t| self.token(t));
+            }
+            self.end_block();
+            drop(rows);
+            lock(&self.worker).builder.release_external(held);
+        }
+        if read != blocks {
+            return Err(ravel_logseg::LogSegError::Corrupted(format!(
+                "count-index read-back scanned {read} of {blocks} blocks"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Drops the staged counts, so the commit abandons the index.
+    fn discard(&mut self) {
+        if let Some(staged) = self.staged.take() {
+            let _ = lock(&self.worker).builder.discard_staged(staged);
+        }
+    }
+
     fn close_row(&mut self) {
         if !std::mem::replace(&mut self.in_row, false) {
             return;
@@ -564,6 +694,13 @@ impl PartStaging {
         self.ends = ends;
         self.ends.clear();
     }
+}
+
+/// The heap a decoded read-back block holds: its records and their bodies,
+/// the only column it decodes besides the fixed `ts` and `stream_ref`.
+fn decoded_block_bytes(rows: &[LogRecord]) -> u64 {
+    let bodies: usize = rows.iter().map(|r| r.body.capacity()).sum();
+    (std::mem::size_of_val(rows) + bodies) as u64
 }
 
 impl TokenSink for PartStaging {

@@ -258,6 +258,200 @@ async fn counts_follow_put_bytes_on_a_single_level_merge() {
     assert_counts_follow_the_scan(&built(&report), &scanned_counts(&store).await);
 }
 
+/// The records per block the stored-cap fixture's parts are written with, so
+/// each part holds several blocks.
+const PROBE_PART_BLOCK: usize = 32;
+
+/// The stored cap of the stored-cap fixture.
+const PROBE_CAP: u64 = 24 << 10;
+
+/// The stored-cap fixture: 2 inputs of 4 streams, 900 records per stream per
+/// input, whose bodies repeat a handful of words and compress far below the
+/// payload proxy, so a part of them closes only after several probes. Every
+/// record carries a key `k` of `a`, `b` or `c`, which its body names too, and
+/// every input is clustered on it within one day, so the writer re-sorts each
+/// part by key and its blocks do not hold the records in the order the merge
+/// buffered them. Input 0 also carries one record of key `a` with 96 KiB of
+/// random 4-character words in the stream with the lowest id, which the merge
+/// emits first, after that stream's first 32 records of key `a` in input 0.
+/// Those 32 keep the proxy under [`PROBE_CAP`], and the one record takes the
+/// proxy past it with bytes that barely compress, so the first part closes on
+/// its first probe.
+fn probe_inputs() -> Vec<L0Input> {
+    const ALNUM: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const PRELUDE: i64 = 32;
+    let first = (0..4u32)
+        .min_by_key(|s| stream_ident(*s).0)
+        .expect("streams");
+    let mut seed = 0x5268_u64;
+    let mut word = move || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (0..4)
+            .map(|b| char::from(ALNUM[((z >> (b * 8)) % 62) as usize]))
+            .collect::<String>()
+    };
+    let giant = (0..(96 << 10) / 5)
+        .map(|_| word())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ts = |k: i64, i: i64| 1_000 + k * 4 + i;
+    let key = |k: i64| {
+        vec![(
+            "k".to_string(),
+            AttrValue::Str(["a", "b", "c"][(k % 3) as usize].to_string()),
+        )]
+    };
+    (0..2i64)
+        .map(|i| {
+            let mut records: Vec<LogRecord> = (0..4u32)
+                .flat_map(|s| (0..900i64).map(move |k| (s, k)))
+                .map(|(s, k)| {
+                    let body = format!(
+                        "error code {} key {} retry {}",
+                        k % 5,
+                        ["a", "b", "c"][(k % 3) as usize],
+                        i
+                    );
+                    record(s, ts(k, i), &body, key(k))
+                })
+                .collect();
+            if i == 0 {
+                // Key `a` holds every third record, so this one sorts after
+                // the stream's first `PRELUDE` records of key `a`.
+                records.push(record(first, ts(3 * PRELUDE, 0) - 1, &giant, key(0)));
+            }
+            L0Input {
+                records,
+                cfg: stream_blocked_cfg(300),
+                clustering: Some((keyed_on_k(footer::SortBucketWidth::OneDay), 1)),
+            }
+        })
+        .collect()
+}
+
+/// Compacts the stored-cap fixture in one level with the index built, the
+/// part memory target far above `stored_cap` so only the stored cap closes
+/// parts before the trailing one, and every part written in blocks of
+/// [`PROBE_PART_BLOCK`] records.
+async fn compact_probe_fixture(
+    stored_cap: Option<u64>,
+    build: bool,
+) -> (CompactionOutcome, Run, ProbeStore, CountIndexReport) {
+    let report = CountIndexReport::new();
+    let config = CompactorConfig {
+        count_index_build: build,
+        count_index_report: Some(report.clone()),
+        rlog_l1_part_memory_target_bytes: Some(64 << 20),
+        rlog_max_l1_part_bytes: stored_cap,
+        ..two_level_config(64 << 20, crate::RLOG_RUN_MEMORY_TARGET_BYTES, None)
+    };
+    let store = ProbeStore::new();
+    seed_inputs(&store, &probe_inputs()).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let (outcome, run) = compact_logged(&store, &config).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    let outcome = outcome.expect("compact");
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(run.report.level1_groups, 0, "single level");
+    (outcome, run, store, report)
+}
+
+/// Each published part's block count, in part order.
+async fn blocks_per_part(store: &dyn ObjectStoreBackend) -> Vec<u64> {
+    let (_, parts) = read_output(store).await;
+    parts
+        .iter()
+        .map(|part| {
+            let reader = RlogReader::new(part, &RlogConfig::default()).expect("open part");
+            let scan = reader
+                .scan_blocks(
+                    &Predicate::And(Vec::new()),
+                    &[],
+                    &ColumnSelection::fixed_only(),
+                )
+                .expect("scan");
+            u64::from(scan.stats().blocks_total)
+        })
+        .collect()
+}
+
+/// Decision 7, "Counts follow the bytes that are PUT", with a stored cap
+/// below the part memory target: every part but the trailing one closes on a
+/// stored-target probe whose bytes are PUT, one of them on its first probe
+/// and others after several, and each holds several blocks. The index equals
+/// a scan of the published parts term by term and block by block, and the
+/// parts are the bytes the same merge publishes with the index off.
+#[tokio::test]
+async fn read_back_counts_follow_probe_closed_parts() {
+    let (_, run, store, report) = compact_probe_fixture(Some(PROBE_CAP), true).await;
+    let (rec, _) = read_output(&store).await;
+    let n = rec.parts.len();
+    assert!(n >= 4, "{n} parts");
+    let probes = report.part_probes();
+    assert_eq!(
+        probes.iter().map(|p| p.part_index).collect::<Vec<_>>(),
+        (0..n as u32).collect::<Vec<_>>(),
+        "every part closed once, in order"
+    );
+    let probe_closed: Vec<_> = probes.iter().filter(|p| p.probe_closed).collect();
+    assert_eq!(
+        probe_closed.len() as u64,
+        run.tracker.stored_target_flushes()
+    );
+    assert!(probe_closed.len() + 1 >= n, "{probes:?}");
+    assert!(
+        probe_closed.iter().any(|p| p.probes == 1),
+        "a part closed by its first probe: {probes:?}"
+    );
+    assert!(
+        probe_closed.iter().any(|p| p.probes >= 5),
+        "a part closed after several probes: {probes:?}"
+    );
+    let blocks = blocks_per_part(&store).await;
+    for p in &probe_closed {
+        assert!(blocks[p.part_index as usize] >= 2, "{blocks:?}");
+    }
+
+    let out = built(&report);
+    assert_counts_follow_the_scan(&out, &scanned_counts(&store).await);
+    assert_eq!(report.count_index_abandoned(), 0);
+
+    let (_, _, off_store, _) = compact_probe_fixture(Some(PROBE_CAP), false).await;
+    assert!(
+        output_of(&off_store).await == output_of(&store).await,
+        "index on and off publish the same parts"
+    );
+}
+
+/// Decision 7: a stored-target probe that leaves its part open stages
+/// nothing, and a part a probe closes is not encoded again. On the stored-cap
+/// fixture, where probes outnumber parts at least 5 to 1, the builder opens
+/// exactly one staging per published part, and the encodes run for published
+/// parts are the probes plus one per part no probe closed.
+#[tokio::test]
+async fn probes_stage_nothing_and_closing_probes_are_not_reencoded() {
+    let (_, run, store, report) = compact_probe_fixture(Some(PROBE_CAP), true).await;
+    let (rec, _) = read_output(&store).await;
+    let parts = rec.parts.len() as u64;
+    let probes = run.tracker.probes_run();
+    let probe_closed = run.tracker.stored_target_flushes();
+    assert!(probes >= 5 * parts, "{probes} probes for {parts} parts");
+    assert_eq!(report.count_index_stagings(), parts, "one staging per part");
+    assert_eq!(
+        report.count_index_published_encodes(),
+        probes + (parts - probe_closed),
+        "{probes} probes, {probe_closed} of {parts} parts closed by one"
+    );
+    assert_eq!(built(&report).abandoned, None);
+}
+
 /// Decision 7, "When a share fills": a builder share that holds its filter,
 /// its part of the merge scratch and the value memos of its encodes, but not
 /// one part's staged counts, abandons the output's index. The compaction
