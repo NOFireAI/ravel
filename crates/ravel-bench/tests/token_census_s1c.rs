@@ -16,7 +16,7 @@ use ravel_bench::token_census::s1c::{
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
-use ravel_codec::count_index::{CountStream, merge_scratch_bytes};
+use ravel_codec::count_index::{CountStream, MIN_SHARE_BYTES, merge_scratch_bytes};
 use ravel_logseg::footer::{SortBucketWidth, SortDescriptor, SortKeyColumn, SortKeyType};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::{AttrValue, BloomScope, LogRecord, ObjectIdentity, RlogConfig, RlogWriter};
@@ -172,6 +172,7 @@ fn gates<'a>(
         route_mismatches: Vec::new(),
         level2_workers: Some(2),
         order_offenders: Vec::new(),
+        not_built: Vec::new(),
     }
 }
 
@@ -609,6 +610,7 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         " seed_input_rows=65536 ",
         " input_settings=copied_from_served_objects ",
         " config_overrides=none ",
+        " min_compaction_inputs=1 ",
         " expect_route=any ",
         " cell=none",
     ] {
@@ -654,6 +656,8 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         "ci_decide s1c.tracked_peak GO ",
         "ci_decide s1c.cpu ",
         "ci_decide s1c.abandoned GO ",
+        "ci_decide s1c.not_built GO s1c_not_built_outputs=0 ",
+        "s1c_band s1c_not_built_outputs ",
         // The fixture tenant's rows carry observed times in hour 0 and sit in
         // hour-1 outputs: every one is ordered outside its output's hour.
         "ci_decide s1c.order EXPERIMENTAL s1c_order_out_of_hour_rows=5 s1c_order_fallback_rows=0 ",
@@ -801,6 +805,7 @@ async fn s1c_time_cut_inputs_reach_the_two_level_route() {
     );
     let stamp = cell.stamp_line(1, ExpectRoute::TwoLevel);
     assert!(stamp.contains(" two_level_outputs=1 "), "{stamp}");
+    assert!(stamp.contains(" min_compaction_inputs=1 "), "{stamp}");
     assert!(stamp.contains(" expect_route=two-level "), "{stamp}");
 }
 
@@ -840,6 +845,34 @@ async fn s1c_pinned_level2_workers_reach_the_builders() {
     assert!(
         stamp.contains(&format!(" builders_per_output={pin} ")),
         "{stamp}"
+    );
+}
+
+/// Each published part of a two-level output is restaged at the builder
+/// share its level-2 worker had, the merge budget over W2, not the whole
+/// budget: with W2 pinned to 2, `restage_share_bytes` is half the budget.
+/// The budget is chosen so that half of it still clears the builder's
+/// minimum, where a whole-budget restage would read twice as large.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_two_level_parts_restage_at_the_worker_share() {
+    let g = two_level_geometry("restage-share", Some(2));
+    assert!(g.budget_bytes / 2 > MIN_SHARE_BYTES);
+    let seeded = seed_interleaved(&g).await;
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert_eq!(out.builders, 2, "{}", out.line());
+    assert_eq!(
+        out.restage_share_bytes,
+        g.budget_bytes / 2,
+        "{}",
+        out.line()
+    );
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    assert!(
+        out.line()
+            .ends_with(&format!(" restage_share_bytes={}", g.budget_bytes / 2)),
+        "{}",
+        out.line()
     );
 }
 
