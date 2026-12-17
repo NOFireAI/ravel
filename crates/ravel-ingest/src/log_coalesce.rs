@@ -21,6 +21,10 @@
 //! [`COALESCE_COPY_PER_COLUMN`] rows and cells per column instance it removes
 //! (pieces of few, dense columns, where the copy costs more CPU than the
 //! encode saves).
+//!
+//! [`LogIngestMetrics`] counts each merge made and the pieces it folded, and
+//! each run past a mark whose merge a rule refused, by [`PieceMergeRefusal`]:
+//! a dictionary, a stream with two blobs, directory bytes, or copy cost.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -29,6 +33,8 @@ use ravel_logseg::{
     Bitmap, BytesCells, ColumnarLogBatch, DynCells, DynColumn, FieldType, VarBytes,
 };
 use ravel_types::logstream::LogStreamId;
+
+use crate::log_metrics::{LogIngestMetrics, PieceMergeRefusal};
 
 /// Rows of small batches at the end of a shard buffer at which they are merged
 /// into one. A batch of this many rows or more is never merged.
@@ -81,7 +87,13 @@ impl PieceTail {
     /// estimate is `est_bytes`, and merges the run once it passes a mark.
     /// Returns whether it merged. The merged batch is at or past a mark, so it
     /// is left alone from then on, as is a run whose merge is not made.
-    pub(crate) fn pushed(&mut self, batches: &mut Vec<ColumnarLogBatch>, est_bytes: usize) -> bool {
+    /// `metrics` counts the merge, or the rule that refused it.
+    pub(crate) fn pushed(
+        &mut self,
+        batches: &mut Vec<ColumnarLogBatch>,
+        est_bytes: usize,
+        metrics: &LogIngestMetrics,
+    ) -> bool {
         let Some(last) = batches.last() else {
             self.restart(0);
             return false;
@@ -100,17 +112,37 @@ impl PieceTail {
             self.restart(batches.len());
             return false;
         }
-        let merged = match batches.get(self.from..).and_then(merge_batches) {
-            Some(merged) => {
+        let outcome = batches
+            .get(self.from..)
+            .map_or(Err(NotMerged::Malformed), |run| {
+                merge_batches(run).map(|merged| (merged, run.len()))
+            });
+        let merged = match outcome {
+            Ok((merged, inputs)) => {
                 batches.truncate(self.from);
                 batches.push(merged);
+                metrics.record_piece_merge(inputs);
                 true
             }
-            None => false,
+            Err(NotMerged::Refused(reason)) => {
+                metrics.record_piece_merge_refused(reason);
+                false
+            }
+            Err(NotMerged::Malformed) => false,
         };
         self.restart(batches.len());
         merged
     }
+}
+
+/// Why [`merge_batches`] left a run as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotMerged {
+    /// A merge rule refused the run.
+    Refused(PieceMergeRefusal),
+    /// An input's buffers disagree with each other or with its row count, or
+    /// a count overflowed. Not a rule, and not counted.
+    Malformed,
 }
 
 /// Bytes one dynamic column of a batch holds besides its cells and validity
@@ -154,13 +186,14 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// The plan for `batches`, or `None` when they are not merged: a batch
-    /// with a dictionary, a stream id with two different blobs, a merge that
-    /// would hold more directory and bitmap bytes than its inputs or copy
-    /// more than [`COALESCE_COPY_PER_COLUMN`] rows and cells per column
-    /// instance it removes, or a batch whose buffers disagree with its row
-    /// count.
-    fn of(batches: &'a [ColumnarLogBatch]) -> Option<Self> {
+    /// The plan for `batches`, or why they are not merged: a batch with a
+    /// dictionary, a stream id with two different blobs, a merge that would
+    /// hold more directory and bitmap bytes than its inputs or copy more than
+    /// [`COALESCE_COPY_PER_COLUMN`] rows and cells per column instance it
+    /// removes, each a [`NotMerged::Refused`], or a batch whose buffers
+    /// disagree with its row count, [`NotMerged::Malformed`].
+    fn of(batches: &'a [ColumnarLogBatch]) -> Result<Self, NotMerged> {
+        use NotMerged::{Malformed, Refused};
         let mut plan = Plan {
             rows: 0,
             severity_text_bytes: 0,
@@ -191,13 +224,13 @@ impl<'a> Plan<'a> {
                 b.stream_refs.len(),
                 b.residual_attrs.len(),
             ];
-            if !b.dyn_col_dicts.is_empty()
-                || per_row.iter().any(|&len| len != n)
-                || b.stream_ids.len() != b.stream_attrs.len()
-            {
-                return None;
+            if !b.dyn_col_dicts.is_empty() {
+                return Err(Refused(PieceMergeRefusal::Dictionary));
             }
-            plan.rows = plan.rows.checked_add(n)?;
+            if per_row.iter().any(|&len| len != n) || b.stream_ids.len() != b.stream_attrs.len() {
+                return Err(Malformed);
+            }
+            plan.rows = plan.rows.checked_add(n).ok_or(Malformed)?;
             plan.severity_text_bytes += b.severity_text.data().len();
             plan.body_bytes += b.body.data().len();
             plan.trace_id_bytes += b.trace_id.len();
@@ -207,14 +240,18 @@ impl<'a> Plan<'a> {
             for (s, (id, blob)) in b.stream_ids.iter().zip(&b.stream_attrs).enumerate() {
                 let merged = match stream_index.entry(*id) {
                     Entry::Occupied(e) => {
-                        let (fi, fs) = *plan.streams.get(*e.get() as usize)?;
-                        if batches.get(fi)?.stream_attrs.get(fs)? != blob {
-                            return None;
+                        let (fi, fs) = *plan.streams.get(*e.get() as usize).ok_or(Malformed)?;
+                        let first = batches
+                            .get(fi)
+                            .and_then(|f| f.stream_attrs.get(fs))
+                            .ok_or(Malformed)?;
+                        if first != blob {
+                            return Err(Refused(PieceMergeRefusal::TwoBlobs));
                         }
                         *e.get()
                     }
                     Entry::Vacant(e) => {
-                        let merged = u32::try_from(plan.streams.len()).ok()?;
+                        let merged = u32::try_from(plan.streams.len()).map_err(|_| Malformed)?;
                         plan.streams.push((i, s));
                         *e.insert(merged)
                     }
@@ -226,7 +263,7 @@ impl<'a> Plan<'a> {
             let mut columns = Vec::with_capacity(b.dyn_columns.len());
             for c in &b.dyn_columns {
                 if c.validity.len() != n || c.cells.field_type() != c.field_type {
-                    return None;
+                    return Err(Malformed);
                 }
                 input_directory_bytes = input_directory_bytes
                     .saturating_add(column_overhead(&c.name, c.field_type))
@@ -244,9 +281,9 @@ impl<'a> Plan<'a> {
                         });
                         plan.columns.len() - 1
                     });
-                let planned = plan.columns.get_mut(k)?;
+                let planned = plan.columns.get_mut(k).ok_or(Malformed)?;
                 if planned.last_input == i {
-                    return None;
+                    return Err(Malformed);
                 }
                 planned.last_input = i;
                 planned.cells += c.cells.len();
@@ -270,13 +307,13 @@ impl<'a> Plan<'a> {
             .map(|c| column_overhead(c.name, c.field_type) + plan.rows.div_ceil(8))
             .fold(0usize, usize::saturating_add);
         if merged_directory_bytes > input_directory_bytes {
-            return None;
+            return Err(Refused(PieceMergeRefusal::DirectoryBytes));
         }
         let removed = column_instances.saturating_sub(plan.columns.len());
         if removed.saturating_mul(COALESCE_COPY_PER_COLUMN) < cells.saturating_add(plan.rows) {
-            return None;
+            return Err(Refused(PieceMergeRefusal::CopyCost));
         }
-        Some(plan)
+        Ok(plan)
     }
 }
 
@@ -287,10 +324,16 @@ impl<'a> Plan<'a> {
 /// from it as from the batches pushed one by one. Every buffer is allocated at
 /// its final size.
 ///
-/// `None`, with nothing changed, when the batches are not merged (see
+/// Why not, with nothing changed, when the batches are not merged (see
 /// [`Plan::of`]) or one is malformed where it is read.
-pub(crate) fn merge_batches(batches: &[ColumnarLogBatch]) -> Option<ColumnarLogBatch> {
+pub(crate) fn merge_batches(batches: &[ColumnarLogBatch]) -> Result<ColumnarLogBatch, NotMerged> {
     let plan = Plan::of(batches)?;
+    build(batches, &plan).ok_or(NotMerged::Malformed)
+}
+
+/// The batch [`merge_batches`] makes from `batches` by `plan`; `None` where an
+/// input is malformed.
+fn build(batches: &[ColumnarLogBatch], plan: &Plan<'_>) -> Option<ColumnarLogBatch> {
     let rows = plan.rows;
     let mut out = ColumnarLogBatch::new();
     out.num_rows = rows;

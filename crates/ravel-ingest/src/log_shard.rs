@@ -899,8 +899,9 @@ impl LogTenantBuf {
         payload: FlushPayload,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
+        metrics: &LogIngestMetrics,
     ) -> Result<(), MergeRefusal> {
-        self.merge_hand_back(payload)?;
+        self.merge_hand_back(payload, metrics)?;
         self.charges.extend(charges);
         arrival.fold_into(
             &mut self.oldest_arrival_ns,
@@ -972,8 +973,9 @@ impl LogTenantBuf {
         &mut self,
         batch: ColumnarLogBatch,
         arrival_ns: i64,
+        metrics: &LogIngestMetrics,
     ) -> Result<usize, MergeRefusal> {
-        let bytes_added = self.merge_columnar_unstamped(batch)?;
+        let bytes_added = self.merge_columnar_unstamped(batch, metrics)?;
         self.note_arrival(arrival_ns);
         Ok(bytes_added)
     }
@@ -981,8 +983,13 @@ impl LogTenantBuf {
     /// [`Self::merge_columnar`] without the arrival stamp, for handed-back
     /// batches. `batch` joins the run of small batches at the buffer's end,
     /// which is merged into one batch once it passes a mark ([`PieceTail`]);
-    /// the estimates are the sums over the batches either way.
-    fn merge_columnar_unstamped(&mut self, batch: ColumnarLogBatch) -> Result<usize, MergeRefusal> {
+    /// the estimates are the sums over the batches either way. `metrics` counts
+    /// the merges made and refused.
+    fn merge_columnar_unstamped(
+        &mut self,
+        batch: ColumnarLogBatch,
+        metrics: &LogIngestMetrics,
+    ) -> Result<usize, MergeRefusal> {
         let bytes_added = est_columnar_bytes(&batch);
         let object_bytes_added = est_columnar_object_bytes(&batch);
         match &mut self.content {
@@ -1000,7 +1007,7 @@ impl LogTenantBuf {
             }
         }
         if let BufContent::Columnar(batches) = &mut self.content {
-            self.piece_tail.pushed(batches, bytes_added);
+            self.piece_tail.pushed(batches, bytes_added, metrics);
         }
         self.est_bytes += bytes_added;
         self.flush_est_bytes += object_bytes_added;
@@ -1025,7 +1032,11 @@ impl LogTenantBuf {
     /// rows into a columnar buffer are converted, and batches into a row
     /// buffer convert its rows, checked against every handed-back batch. A
     /// refusal leaves the buffer as it was.
-    fn merge_hand_back(&mut self, payload: FlushPayload) -> Result<(), MergeRefusal> {
+    fn merge_hand_back(
+        &mut self,
+        payload: FlushPayload,
+        metrics: &LogIngestMetrics,
+    ) -> Result<(), MergeRefusal> {
         match payload {
             FlushPayload::Rows(records) => {
                 self.merge_rows_unstamped(records.into())?;
@@ -1033,7 +1044,7 @@ impl LogTenantBuf {
             FlushPayload::Columnar(batches) => {
                 self.convert_buffered_rows(&batches)?;
                 for batch in batches {
-                    self.merge_columnar_unstamped(batch)?;
+                    self.merge_columnar_unstamped(batch, metrics)?;
                 }
             }
         }
@@ -2390,7 +2401,7 @@ impl LogShardActor {
         {
             buf.piece_tail.disabled = self.ctx.coalesce_disabled.get().is_some();
         }
-        if let Err(refusal) = buf.absorb(payload, charges, arrival) {
+        if let Err(refusal) = buf.absorb(payload, charges, arrival, &self.metrics) {
             self.metrics
                 .record_lines_refused_without_waiter(refusal.reason, lines);
             tracing::error!(
@@ -2591,7 +2602,7 @@ impl LogShardActor {
             // Every payload here is cut from one buffer, so all share its
             // shape and merge with no conversion: this refusal cannot fire.
             let lines = payload.row_count();
-            if let Err(refusal) = rest.absorb(payload, charges, arrival) {
+            if let Err(refusal) = rest.absorb(payload, charges, arrival, &self.metrics) {
                 self.metrics
                     .record_lines_refused_without_waiter(refusal.reason, lines);
                 tracing::error!(
@@ -2742,7 +2753,7 @@ impl LogShardActor {
         let merge_cpu = merge_timings.cpu_now();
         #[cfg(all(test, feature = "stage-timing"))]
         merge_timings.on_cpu_stage(LogCpuStage::Merge);
-        let bytes_added = match buf.merge_columnar(batch, arrival_ns) {
+        let bytes_added = match buf.merge_columnar(batch, arrival_ns, &self.metrics) {
             Ok(bytes_added) => bytes_added,
             Err(refusal) => {
                 // A columnar write into a row buffer whose conversion refused
