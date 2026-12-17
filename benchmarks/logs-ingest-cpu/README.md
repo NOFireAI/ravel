@@ -361,8 +361,16 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   remainder is inside the shape's band, 0 to 0.5 µs per line for both shapes
   (source: [cpu-partition.md](cpu-partition.md), three repetitions per
   shape on an AMD EPYC 7R13 Processor, min times 0.88 rounded down and max
-  times 1.12 rounded up to a 0.5 µs step). `--cpu-remainder-band LO,HI`
-  replaces the band. The check reports `not evaluated` and does not fail when
+  times 1.12 rounded up to a 0.5 µs step). The bands were measured with
+  strict mode, 32 clients, 2,000,000 lines, seed `0x4956`, no `--gzip`, no
+  `--declare-typed-columns`, no `--direct-decode`, and no flush or write gate
+  override (`--flush-delay-ms`, `--target-bytes`, `--max-ingest-buffer-bytes`,
+  write permits, write inline floor); repetitions are not part of it. A run
+  that differs in any of these reports the check `not evaluated`, and the
+  detail names every setting that differs, because the remainder is runtime
+  and scheduler CPU that no task row reads and it moves with them.
+  `--cpu-remainder-band LO,HI` replaces the band and is evaluated whatever
+  else the run changed. The check reports `not evaluated` and does not fail when
   the build lacks stage-timing, when the shape has no band and no flag gave
   one, or when the run could not have produced a page task: fewer than two
   write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), a

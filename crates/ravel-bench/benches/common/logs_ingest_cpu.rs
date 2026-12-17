@@ -2227,6 +2227,17 @@ pub struct RunReport {
     /// The `cpu_tasks` remainder band in µs per line: the run's override, else
     /// the shape's; `None` leaves the check not evaluated.
     pub cpu_remainder_band: Option<(f64, f64)>,
+    /// Whether `--cpu-remainder-band` set `cpu_remainder_band`, as opposed to
+    /// the shape's own band.
+    pub cpu_remainder_band_given: bool,
+    /// The fixture's seed.
+    pub seed: u64,
+    /// Whether the run overrode `target_bytes` (`--target-bytes`).
+    pub target_bytes_set: bool,
+    /// Whether the run overrode the write gate's permit count.
+    pub write_permits_set: bool,
+    /// Whether the run overrode the write gate's inline floor.
+    pub write_inline_floor_set: bool,
     pub rows_per_object_band: (f64, f64),
     pub loadavg_before: String,
     pub loadavg_after: String,
@@ -2351,6 +2362,11 @@ pub fn run(
         cpu_remainder_band: cfg
             .cpu_remainder_band
             .or(fixture.config.bands.cpu_remainder_us_per_line),
+        cpu_remainder_band_given: cfg.cpu_remainder_band.is_some(),
+        seed: fixture.config.seed,
+        target_bytes_set: cfg.target_bytes.is_some(),
+        write_permits_set: cfg.write_permits.is_some(),
+        write_inline_floor_set: cfg.write_inline_floor_bytes.is_some(),
         rows_per_object_band: cfg.rows_per_object_band,
         loadavg_before,
         loadavg_after,
@@ -3446,6 +3462,70 @@ fn page_tasks_impossible(r: &RunReport) -> Option<String> {
     None
 }
 
+/// The configuration the shape remainder bands were measured under
+/// (cpu-partition.md): strict mode, 32 clients, 2,000,000 lines, seed 0x4956.
+const MEASURED_CLIENTS: usize = 32;
+const MEASURED_LINES: u64 = 2_000_000;
+const MEASURED_SEED: u64 = 0x4956;
+
+/// Why the shape's `cpu_tasks` remainder band does not apply to this run,
+/// when it does not. The remainder is runtime and scheduler CPU that no task
+/// row reads, so it moves with the client count, the run's length, the
+/// request encoding and every flush or write gate setting; the band was
+/// measured with none of them changed. Every differing setting is named in
+/// one reason. Repetitions are exempt: they change the sample count, not the
+/// work of one run. A band set with `--cpu-remainder-band` is the caller's
+/// choice for their run, so it is never waived here. A `--paired` run's arms
+/// are the measured configuration with `--direct-decode` off and on, so the
+/// `direct_decode` setting covers its on arm.
+fn cpu_remainder_band_unmeasured(r: &RunReport) -> Option<String> {
+    if r.cpu_remainder_band_given {
+        return None;
+    }
+    let mut differs = Vec::new();
+    if r.mode != Mode::Strict {
+        differs.push(format!("mode {} (measured: strict)", r.mode.name()));
+    }
+    if r.clients != MEASURED_CLIENTS {
+        differs.push(format!(
+            "{} clients (measured: {MEASURED_CLIENTS})",
+            r.clients
+        ));
+    }
+    if r.lines_sent != MEASURED_LINES {
+        differs.push(format!(
+            "{} lines (measured: {MEASURED_LINES})",
+            r.lines_sent
+        ));
+    }
+    if r.seed != MEASURED_SEED {
+        differs.push(format!("seed {:#x} (measured: {MEASURED_SEED:#x})", r.seed));
+    }
+    for (set, name) in [
+        (r.gzip, "--gzip"),
+        (r.declare_typed_columns, "--declare-typed-columns"),
+        (r.direct_decode, "--direct-decode"),
+        (r.flush_delay_set, "--flush-delay-ms"),
+        (r.target_bytes_set, "--target-bytes"),
+        (r.budget_limit_bytes.is_some(), "--max-ingest-buffer-bytes"),
+        (r.write_permits_set, "a write permit override"),
+        (r.write_inline_floor_set, "a write inline floor override"),
+    ] {
+        if set {
+            differs.push(format!("{name} (measured: unset)"));
+        }
+    }
+    if differs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the shape's remainder band was measured with strict mode, {MEASURED_CLIENTS} \
+         clients, {MEASURED_LINES} lines, seed {MEASURED_SEED:#x} and no other flag; this run \
+         differs in {}",
+        differs.join(", ")
+    ))
+}
+
 /// The five task rows partition process CPU: each must be measured with
 /// samples, the rows must not sum above process CPU, and what they leave
 /// must fall in the shape's band.
@@ -3470,6 +3550,9 @@ fn cpu_tasks_check(r: &RunReport) -> Check {
             format!("no remainder band is set for the {} shape", r.shape.name()),
         );
     };
+    if let Some(why) = cpu_remainder_band_unmeasured(r) {
+        return not_evaluated(NAME, why);
+    }
     if let Some(why) = page_tasks_impossible(r) {
         return not_evaluated(NAME, why);
     }
