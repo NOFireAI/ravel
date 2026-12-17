@@ -852,14 +852,15 @@ async fn windowed_count_parity() {
         end_ns: hi,
     };
     for (stmt, window, row_window, want) in [
+        // The window from the request alone, as a row filter: A's rows
+        // 14..=18 s and B's first row. The statement has no `ts` bound.
+        (sql.as_str(), request_window, true, 6),
         // A's rows 14..=18 s and all of B.
         (between.as_str(), fx.whole(), false, 8),
         (between.as_str(), fx.whole(), true, 8),
         // A's rows 14..=18 s and B's first row.
         (half_open.as_str(), fx.whole(), false, 6),
         (half_open.as_str(), fx.whole(), true, 6),
-        // The same window from the request: as a row filter, the same 6.
-        (sql.as_str(), request_window, true, 6),
     ] {
         let on = parity(&fx, stmt, window, row_window).await;
         assert_planned(&on);
