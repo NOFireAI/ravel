@@ -2259,6 +2259,34 @@ enum InspectCommand {
         #[arg(long)]
         entries: bool,
     },
+    /// Read a count-index object (`.cidx`, ADR-5255) through the ranged
+    /// reader path: one tail read, then the range the parse asks for. Prints
+    /// the container version, kind and grammar version, the binding header,
+    /// the OBJECTS list, META, the term count and every ranged read issued.
+    /// Exit codes: 0 done; 1 an I/O, store or other error; 2 a usage error;
+    /// 3 corrupt (a crc32c or grammar check failed, typed reason printed);
+    /// 4 incompatible (a container version, kind, grammar version, binding
+    /// kind, column, token class or tokenizer this build does not read); 5
+    /// the whole object's blake3 differs from `--expect-blake3`.
+    Cidx {
+        /// Local file path or object store key.
+        key: String,
+        /// Look this term up, as its exact bytes, and print its df,
+        /// rows_total and per-block row counts, or "not indexed".
+        #[arg(long, value_name = "WORD")]
+        term: Option<String>,
+        /// Read the rest of the object, report every section crc32c and run
+        /// every whole-object check (each DICT block and payload).
+        #[arg(long)]
+        verify: bool,
+        /// With `--verify`, the whole object's expected blake3 (64 hex
+        /// digits), as a reference carries it.
+        #[arg(long, value_name = "HEX", requires = "verify", value_parser = ravel_cli::cidx::parse_blake3)]
+        expect_blake3: Option<[u8; 32]>,
+        /// Print the report as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -4007,6 +4035,46 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 leaves.push((key, bytes));
             }
             catalog::inspect_kidx(&leaves, entries)
+        }
+        Command::Inspect {
+            command:
+                InspectCommand::Cidx {
+                    key,
+                    term,
+                    verify,
+                    expect_blake3,
+                    json,
+                },
+        } => {
+            let source = ravel_cli::cidx::CidxSource::resolve(&cli.store, &key)?;
+            let opts = ravel_cli::cidx::CidxInspectOptions {
+                term,
+                verify,
+                expect_blake3,
+            };
+            match ravel_cli::cidx::inspect_cidx(&source, &opts).await {
+                Ok(report) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!("{}", ravel_cli::cidx::render_text(&report));
+                    }
+                    let code = ravel_cli::cidx::exit_code_for(&report);
+                    if code != 0 {
+                        if let Some(err) = report.verify.as_ref().and_then(|v| v.error.as_ref()) {
+                            eprintln!("error: {err}");
+                        } else {
+                            eprintln!("error: blake3 differs from --expect-blake3");
+                        }
+                        std::process::exit(code);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(err.exit_code());
+                }
+            }
         }
         Command::Catalog {
             command:

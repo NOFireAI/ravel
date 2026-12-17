@@ -739,6 +739,68 @@ field, the command also checks that their slices tile the whole `key8`
 range and agree on the uncovered entries. A truncated, corrupt or
 disagreeing leaf fails with the specific reason and prints no report.
 
+## `inspect cidx`
+
+The command reads a count-index object (`.cidx`) the way a query
+reader does: one read of the object's last 64 KiB, then any earlier range
+the parse asks for, as when OBJECTS does not fit in that read.
+
+```sh
+ravel-cli inspect cidx --term error \
+  "t/1111.../l/cidx/0003/20260910T09/2222....d37a....cidx"
+```
+
+```
+object_size: 499
+container_version: 1
+kind: 1
+grammar_version: 1
+tenant_hash: 11111111111111111111111111111111
+signal: 2
+shard: 3
+ingest_hour: 496953
+input_set_hash: 2222222222222222222222222222222222222222222222222222222222222222
+binding_kind: 1
+column_id: body
+token_class: 1
+tokenizer_id: rules=1 tables=3424b0933bf5263e3b45f4e83bb19fea
+objects: 2
+  object content_hash=71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb block_count=2
+  object content_hash=1a0d12016999e47689dae5744d2b8c1903faf7ca2886a658150083100ef2c8ee block_count=2
+total_blocks: 4
+rule: CI(1/16, 4096)
+builder_budget_bytes: 1048576
+builder_id: inspect-test
+term_count: 4
+dict_blocks: 1
+read: tail [0, 499)
+term "error": df=2 rows_total=5
+  block=0 rows=2
+  block=2 rows=3
+```
+
+- The `read:` lines list every ranged read the command issued, in order:
+  `tail`, then `need_more` when the parse asked for more, then the
+  `dict_block` and `payload` reads `--term` needs and the `head` read
+  `--verify` needs. A range the reads already hold is not read again.
+- `--term WORD` looks up the exact bytes given, with no tokenization. The
+  block numbers count over every covered object's blocks in OBJECTS order.
+  A term the index does not hold prints `term "WORD": not indexed`.
+- `--verify` reads the rest of the object, prints its blake3 and one
+  `crc32c` line per checked range (trailer, header, directory and the five
+  sections), then decodes every DICT block and payload. `--expect-blake3 HEX`
+  compares the blake3 with the one a reference carries.
+- `--json` prints the same report as one JSON object.
+- The command checks the header's binding against the header itself, so it
+  does not check that the object belongs to the tenant, shard or hour its
+  key names.
+
+Exit codes: 0 done, 1 any other error (I/O, store), 2 a usage error, 3 a corrupt
+object (the typed reason names the section), 4 an incompatible one (a
+container version, kind, grammar version, binding kind, column, token class
+or tokenizer this build does not read), and 5 a blake3 that differs from
+`--expect-blake3`.
+
 ## `idem inspect`
 
 The command shows what an idempotency marker says.

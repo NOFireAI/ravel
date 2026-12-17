@@ -76,6 +76,9 @@ ravel-agents-core = { workspace = true }
 ravel-agents-store = { workspace = true }
 ravel-agents-client = { workspace = true }
 ravel-proto = { workspace = true }
+# `inspect cidx` reads count-index objects through `ravel_codec::didx`'s
+# ranged reader. Workspace path crate, already a dev-dependency here.
+ravel-codec = { workspace = true }
 ravel-object-store = { workspace = true }
 ravel-segment = { workspace = true }
 ravel-logseg = { workspace = true }

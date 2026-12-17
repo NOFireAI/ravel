@@ -209,6 +209,18 @@ Verify per-part key-index leaves (`.kidx`, ADR-2707 decision 4): decode every bu
 | `--entries` |  |  | Also print every entry: its bucket, key8, entry ordinal and block list; for a posting leaf, its bucket, key8 and values |
 | `<KEYS>` |  |  | Local file paths or object store keys |
 
+### inspect cidx
+
+Read a count-index object (`.cidx`, ADR-5255) through the ranged reader path: one tail read, then the range the parse asks for. Prints the container version, kind and grammar version, the binding header, the OBJECTS list, META, the term count and every ranged read issued. Exit codes: 0 done; 1 an I/O, store or other error; 2 a usage error; 3 corrupt (a crc32c or grammar check failed, typed reason printed); 4 incompatible (a container version, kind, grammar version, binding kind, column, token class or tokenizer this build does not read); 5 the whole object's blake3 differs from `--expect-blake3`
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--expect-blake3` |  |  | With `--verify`, the whole object's expected blake3 (64 hex digits), as a reference carries it |
+| `--json` |  |  | Print the report as one JSON object |
+| `--term` |  |  | Look this term up, as its exact bytes, and print its df, rows_total and per-block row counts, or "not indexed" |
+| `--verify` |  |  | Read the rest of the object, report every section crc32c and run every whole-object check (each DICT block and payload) |
+| `<KEY>` |  |  | Local file path or object store key |
+
 ## maintain
 
 Run and inspect maintenance: compaction, sweep, retention, version audit
