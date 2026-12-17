@@ -8,6 +8,7 @@
 pub mod agents;
 pub mod backlog;
 pub mod catalog;
+pub mod cidx;
 pub mod cli_profiling;
 pub mod compact_cost;
 pub mod compat;
