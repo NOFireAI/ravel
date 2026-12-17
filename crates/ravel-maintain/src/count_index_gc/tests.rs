@@ -7,7 +7,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -878,6 +878,139 @@ async fn legal_hold_blocks_index_delete() {
     assert_eq!(deleted, 1);
     assert_eq!(store.take(), set(&[&orphan_part]));
     assert!(present(&store, &orphan_index).await);
+}
+
+/// A compaction record in `HOUR` naming part 0, plus an orphan `l1/` part
+/// and an orphan count index in the same shard-hour, all written at store
+/// time 0, so past the unreferenced-part age gate. Returns the two orphans.
+async fn put_shard_hour_orphans(store: &dyn ObjectStoreBackend) -> (String, String) {
+    let record = compaction(0x95, &[0], Some(0xA5));
+    put_compaction(store, &record).await;
+    let orphan_part = keys::reconstruct_l1_part_key(
+        &record,
+        &CompactionPart {
+            part_index: 9,
+            content_hash: vec![0x9A; 32],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    put_bytes(store, &orphan_part).await;
+    let orphan_index = index_key(&[0x96; 32], 0xA6);
+    put_bytes(store, &orphan_index).await;
+    (orphan_part, orphan_index)
+}
+
+/// One full shard pass past the age gate; returns rule 3's delete counters.
+async fn rule3_counters(store: &dyn ObjectStoreBackend, lease: &dyn LeaseCheck) -> (usize, u64) {
+    let report = crate::sweep::sweep_shard(
+        store,
+        &FixedClock::new(past_unreferenced_gate()),
+        &cfg(),
+        lease,
+        &tenant(),
+        SIGNAL,
+        SHARD,
+    )
+    .await
+    .expect("sweep");
+    (
+        report.unreferenced_parts_deleted,
+        report.unreferenced_parts_bytes,
+    )
+}
+
+/// PUT one legal-hold set record per scope, as `ravel-cli hold` writes them.
+async fn put_holds(store: &dyn ObjectStoreBackend, scopes: &[String]) {
+    for (i, scope) in scopes.iter().enumerate() {
+        crate::legal_hold::write_hold_set(
+            store,
+            &tenant(),
+            Uuid::from_u128(0x5266_0000 + i as u128),
+            1 + i as i64,
+            scope,
+            "shard hold",
+        )
+        .await
+        .expect("hold");
+    }
+}
+
+/// A shard hold in the form every hold written today has, the three prefixes
+/// `l0/`, `c/` and `l1/` and no `cidx/` prefix. Rule 3 deletes neither the
+/// orphan part nor the orphan index beside it: the index is held through its
+/// `l1/` sibling prefix.
+///
+/// The unheld control deletes both, so the fixture is collectable. Rules out
+/// a rule 3 that judges the index by its own key only (the index is deleted,
+/// counters (1, 6)); one that checks the sibling against the pass snapshot
+/// but not in the delete batch's hold re-read (the empty-snapshot case
+/// deletes the index); and one that checks the shard-level `l1/` prefix
+/// instead of the hour's (the hour hold case deletes the index).
+#[tokio::test]
+async fn shard_hold_blocks_orphan_index_delete() {
+    use crate::legal_hold::{HoldSource, LegalHoldCheck, shard_hold_scopes};
+
+    let object = OBJECT.len() as u64;
+    let shard_scopes = shard_hold_scopes(&tenant(), SIGNAL, SHARD).unwrap();
+    assert!(
+        shard_scopes.iter().all(|s| !s.contains("/cidx/")),
+        "{shard_scopes:?}"
+    );
+
+    // Control: no hold, both orphans go.
+    let store = DeleteLog::new(MemoryStore::new());
+    let (part, index) = put_shard_hour_orphans(&store).await;
+    assert_eq!(rule3_counters(&store, &NoLeases).await, (2, 2 * object));
+    assert_eq!(store.take(), set(&[&part, &index]));
+
+    // The shard hold, read by the pass snapshot and by the batch re-read.
+    let store = DeleteLog::new(MemoryStore::new());
+    put_holds(&store, &shard_scopes).await;
+    let (part, index) = put_shard_hour_orphans(&store).await;
+    let lease = LegalHoldCheck::refresh(&store, &tenant())
+        .await
+        .expect("refresh");
+    assert_eq!(lease.active_prefixes().len(), 3);
+    assert_eq!(rule3_counters(&store, &lease).await, (0, 0));
+    assert_eq!(store.take(), BTreeSet::new());
+    for key in [&part, &index] {
+        assert!(present(&store, key).await, "{key} kept");
+    }
+
+    // The same hold, durable before the batch re-read but absent from the
+    // pass snapshot: the batch's own read must hold the index.
+    let store = DeleteLog::new(MemoryStore::new());
+    put_holds(&store, &shard_scopes).await;
+    let (part, index) = put_shard_hour_orphans(&store).await;
+    let source = Arc::new(HoldSource::new(tenant()));
+    let lease = LegalHoldCheck::empty_with_source(Arc::clone(&source));
+    assert_eq!(rule3_counters(&store, &lease).await, (0, 0));
+    assert_eq!(source.reread_failures(), 0);
+    assert_eq!(store.take(), BTreeSet::new());
+    for key in [&part, &index] {
+        assert!(present(&store, key).await, "{key} kept");
+    }
+
+    // A hold on the hour's `l1/` prefix alone also holds that hour's index.
+    let store = DeleteLog::new(MemoryStore::new());
+    let l1_hour = format!(
+        "t/{}/{}/{}/{SHARD:04}/{}/",
+        tenant().to_hex(),
+        SIGNAL.key_prefix(),
+        keys::L1_DIR,
+        keys::ingest_hour_string(HOUR)
+    );
+    put_holds(&store, &[l1_hour]).await;
+    let (part, index) = put_shard_hour_orphans(&store).await;
+    let lease = LegalHoldCheck::refresh(&store, &tenant())
+        .await
+        .expect("refresh");
+    assert_eq!(rule3_counters(&store, &lease).await, (0, 0));
+    assert_eq!(store.take(), BTreeSet::new());
+    for key in [&part, &index] {
+        assert!(present(&store, key).await, "{key} kept");
+    }
 }
 
 // --- Keys -------------------------------------------------------------------

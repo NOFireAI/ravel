@@ -3856,17 +3856,23 @@ async fn sweep_unreferenced_parts_impl(
     let (referenced, tombstoned) =
         bucket_reference_map_scoped(store, tenant, signal, shard, hours).await?;
 
-    let mut candidates: Vec<(ObjectMeta, u32)> = Vec::new();
+    // Each candidate carries the l1/ hour prefix beside it when it is a count
+    // index: a shard hold written as l0/, c/ and l1/ prefixes names no cidx/
+    // prefix, so an index is held when either its own key or that sibling is.
+    let mut candidates: Vec<(ObjectMeta, u32, Option<String>)> = Vec::new();
     for meta in list_l1_scoped(store, tenant, signal, shard, hours).await? {
         let bucket = keys::parse_l1_part_key(&meta.key)?.ingest_hour_bucket;
-        candidates.push((meta, bucket));
+        candidates.push((meta, bucket, None));
     }
     // Count indexes (ADR-5255 decision 8) follow the same rule as the parts
     // beside them: a record names the key or it is unreferenced.
     let cidx_prefix = cidx_shard_prefix(tenant, signal, shard)?;
     for meta in list_cidx_scoped(store, tenant, signal, shard, hours).await? {
         match parse_cidx_hour(&cidx_prefix, &meta.key) {
-            Some(bucket) => candidates.push((meta, bucket)),
+            Some(bucket) => {
+                let l1_sibling = l1_hour_prefix(tenant, signal, shard, bucket)?;
+                candidates.push((meta, bucket, Some(l1_sibling)));
+            }
             None => tracing::warn!(
                 key = %meta.key,
                 "unreferenced part sweep: a key under cidx/ is not a count index key; \
@@ -3878,14 +3884,17 @@ async fn sweep_unreferenced_parts_impl(
     let mut deleted_bytes = 0u64;
     // The pass's part and index deletes are one delete batch (#4501).
     let mut batch = DeleteBatch::new(lease, tenant, "unreferenced part sweep");
-    for (meta, bucket) in candidates {
+    for (meta, bucket, l1_sibling) in candidates {
         let Some(branch) = classify_part(&meta.key, bucket, &referenced, &tombstoned) else {
             continue;
         };
         if object_age_ns(now, &meta) <= gate {
             continue;
         }
-        if lease.is_protected(&meta.key) {
+        let judged: Vec<&str> = std::iter::once(meta.key.as_str())
+            .chain(l1_sibling.as_deref())
+            .collect();
+        if judged.iter().any(|k| lease.is_protected(k)) {
             continue;
         }
         // Re-verify the exact branch condition immediately before the delete,
@@ -3900,13 +3909,13 @@ async fn sweep_unreferenced_parts_impl(
         if classify_part(&meta.key, bucket, &fresh_ref, &fresh_tomb) != Some(branch) {
             continue;
         }
-        match batch.admit(store, &[meta.key.as_str()]).await {
+        match batch.admit(store, &judged).await {
             Admit::Delete => {}
             Admit::Held => continue,
             Admit::ReadFailed => break,
         }
         if !config.dry_run {
-            batch.assert_delete(&[meta.key.as_str()]);
+            batch.assert_delete(&judged);
             store.delete(&meta.key).await?;
         }
         deleted += 1;
