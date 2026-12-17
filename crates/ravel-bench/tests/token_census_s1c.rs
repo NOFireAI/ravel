@@ -36,10 +36,10 @@ fn mix(mut z: u64) -> u64 {
 /// eight tokens no other row holds.
 fn body(n: u64) -> String {
     let mut b = String::new();
-    if n % 3 == 0 {
+    if n.is_multiple_of(3) {
         b.push_str("error ");
     }
-    if n % 7 == 0 {
+    if n.is_multiple_of(7) {
         b.push_str("payment ");
     }
     b.push_str("request");
