@@ -38,6 +38,8 @@ use ravel_server::ipcrypt::IpcryptPolicy;
 use ravel_types::TenantId;
 
 const SHARDS: u32 = 4;
+#[cfg(feature = "stage-timing")]
+const MEASURED_SEED_FOR_TEST: u64 = 0x4956;
 const STREAMS: usize = 40;
 
 /// The grouped shape, small: 8 requests of 10 streams x 20 records.
@@ -1221,6 +1223,11 @@ fn fixed_report() -> RunReport {
         stages,
         stage_timing: true,
         cpu_remainder_band: Some(FIXED_REMAINDER_BAND),
+        cpu_remainder_band_given: true,
+        seed: 0x4956,
+        target_bytes_set: false,
+        write_permits_set: false,
+        write_inline_floor_set: false,
         rows_per_object_band: (1.0, 1_000_000.0),
         loadavg_before: String::new(),
         loadavg_after: String::new(),
@@ -2329,4 +2336,297 @@ fn resource_attributes_repeated_per_record_fail_the_resource_logs_check() {
     )
     .expect("run");
     assert_eq!(failed(&report), vec!["one_resource_logs_per_stream"]);
+}
+
+/// The fixed report as the measured run of cpu-partition.md produced it: the
+/// shape's own band, 32 clients, 2,000,000 lines, seed 0x4956, strict mode,
+/// every override unset. Each figure scales the fixed report's 1,000 lines
+/// by 2,000, so the per-line figures are unchanged.
+fn measured_report() -> RunReport {
+    const SCALE: u64 = 2_000;
+    let mut r = fixed_report();
+    for s in &mut r.stages {
+        s.total_ns = s.total_ns.map(|t| t * SCALE);
+        s.basis_lines *= SCALE;
+    }
+    r.process_cpu_ns *= SCALE;
+    r.lines_sent = FIXED_LINES * SCALE;
+    r.clients = 32;
+    r.cpu_remainder_band = Some(CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE);
+    r.cpu_remainder_band_given = false;
+    r
+}
+
+/// The default run with a remainder of 1.33 µs per line, over the shape's
+/// 0.5 µs ceiling, is evaluated and fails: the waiver does not swallow it.
+#[test]
+fn the_measured_configuration_still_fails_an_out_of_band_remainder() {
+    let r = measured_report();
+    assert_eq!(r.lines_sent, 2_000_000);
+    let c = cpu_tasks_check(&r);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "remainder 1.330 µs/line, band [0, 0.5]: remainder outside [0, 0.5]"
+    );
+}
+
+/// Each setting that differs from the measured run, alone, leaves the check
+/// not evaluated and names that setting.
+#[test]
+fn each_setting_off_the_measured_configuration_leaves_the_remainder_band_not_evaluated() {
+    type Change = fn(&mut RunReport);
+    let cases: [(&str, Change, &str); 12] = [
+        ("clients", |r| r.clients = 256, "256 clients (measured: 32)"),
+        (
+            "lines",
+            |r| r.lines_sent = 100_000,
+            "100000 lines (measured: 2000000)",
+        ),
+        ("seed", |r| r.seed = 7, "seed 0x7 (measured: 0x4956)"),
+        (
+            "mode",
+            |r| r.mode = Mode::Buffered,
+            "mode buffered (measured: strict)",
+        ),
+        ("gzip", |r| r.gzip = true, "--gzip (measured: unset)"),
+        (
+            "declare typed columns",
+            |r| r.declare_typed_columns = true,
+            "--declare-typed-columns (measured: unset)",
+        ),
+        (
+            "direct decode",
+            |r| r.direct_decode = true,
+            "--direct-decode (measured: unset)",
+        ),
+        (
+            "flush delay",
+            |r| r.flush_delay_set = true,
+            "--flush-delay-ms (measured: unset)",
+        ),
+        (
+            "target bytes",
+            |r| r.target_bytes_set = true,
+            "--target-bytes (measured: unset)",
+        ),
+        (
+            "ingest buffer bytes",
+            |r| r.budget_limit_bytes = Some(1 << 30),
+            "--max-ingest-buffer-bytes (measured: unset)",
+        ),
+        (
+            "write permits",
+            |r| r.write_permits_set = true,
+            "a write permit override (measured: unset)",
+        ),
+        (
+            "write inline floor",
+            |r| r.write_inline_floor_set = true,
+            "a write inline floor override (measured: unset)",
+        ),
+    ];
+    for (label, change, named) in cases {
+        let mut r = measured_report();
+        change(&mut r);
+        let c = cpu_tasks_check(&r);
+        assert!(!c.evaluated && c.ok, "{label}: {c:?}");
+        assert!(
+            c.detail
+                .contains("the shape's remainder band was measured with strict mode"),
+            "{label}: {c:?}"
+        );
+        assert!(c.detail.ends_with(named), "{label}: {c:?}");
+    }
+}
+
+/// Several differing settings are all named in the one reason.
+#[test]
+fn every_differing_setting_is_named_in_one_reason() {
+    let mut r = measured_report();
+    r.clients = 256;
+    r.gzip = true;
+    r.flush_delay_set = true;
+    let c = cpu_tasks_check(&r);
+    assert!(!c.evaluated, "{c:?}");
+    assert!(
+        c.detail.ends_with(
+            "differs in 256 clients (measured: 32), --gzip (measured: unset), \
+             --flush-delay-ms (measured: unset)"
+        ),
+        "{c:?}"
+    );
+}
+
+/// The waiver replaces only the band comparison: a run off the measured
+/// configuration still fails when its rows sum above process CPU or a task
+/// row is not available, and is not evaluated only when it is sound.
+#[test]
+fn a_waived_run_still_fails_the_band_independent_checks() {
+    let mut sound = measured_report();
+    sound.gzip = true;
+    let c = cpu_tasks_check(&sound);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(c.detail.ends_with("--gzip (measured: unset)"), "{c:?}");
+
+    let mut above = sound.clone();
+    above.process_cpu_ns /= 2;
+    let c = cpu_tasks_check(&above);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert!(c.detail.contains("above process CPU"), "{c:?}");
+    assert!(!c.detail.contains("remainder outside"), "{c:?}");
+
+    let mut unavailable = sound.clone();
+    let row = unavailable
+        .stages
+        .iter_mut()
+        .find(|s| s.name == "shard_actor_cpu")
+        .expect("row");
+    row.source = Source::NotAvailable("no thread clock");
+    let c = cpu_tasks_check(&unavailable);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert!(c.detail.contains("shard_actor_cpu not available"), "{c:?}");
+
+    let mut missing = sound;
+    missing.stages.retain(|s| s.name != "shard_actor_cpu");
+    let c = cpu_tasks_check(&missing);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert!(c.detail.contains("shard_actor_cpu missing"), "{c:?}");
+}
+
+/// When no page task could have run and the run is off the measured
+/// configuration too, the not-evaluated detail names both reasons.
+#[test]
+fn an_impossible_page_task_and_an_unmeasured_run_are_both_named() {
+    let mut r = measured_report();
+    r.gzip = true;
+    r.write_permits = 1;
+    let c = cpu_tasks_check(&r);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(c.detail.contains("1 write permit(s)"), "{c:?}");
+    assert!(c.detail.ends_with("--gzip (measured: unset)"), "{c:?}");
+}
+
+/// A band given with `--cpu-remainder-band` is evaluated whatever else the
+/// run changed.
+#[test]
+fn an_explicit_remainder_band_is_evaluated_off_the_measured_configuration() {
+    let mut r = measured_report();
+    r.clients = 256;
+    r.gzip = true;
+    r.cpu_remainder_band_given = true;
+    r.cpu_remainder_band = Some((0.0, 0.5));
+    let c = cpu_tasks_check(&r);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "remainder 1.330 µs/line, band [0, 0.5]: remainder outside [0, 0.5]"
+    );
+    r.cpu_remainder_band = Some((0.0, 2.0));
+    let c = cpu_tasks_check(&r);
+    assert!(c.evaluated && c.ok, "{c:?}");
+}
+
+/// A real `run()` with every setting at its default except the line and client
+/// counts waives the band for those two settings and no other, so a wrong
+/// wiring of an override flag into the report would show here.
+#[cfg(feature = "stage-timing")]
+#[test]
+fn a_default_run_names_only_its_line_and_client_counts_in_the_waiver() {
+    let builds = FixtureBuilds::default();
+    let mut config = small(MEASURED_SEED_FOR_TEST);
+    config.bands.cpu_remainder_us_per_line = Some((0.0, 0.5));
+    let fixture = Fixture::build(&config, &builds).expect("fixture");
+    let cfg = small_run(Mode::Strict, TestHooks::default());
+    assert_eq!(cfg.clients, 4);
+    let report = run(&fixture, &builds, &cfg).expect("run");
+    assert_eq!(report.lines_sent, 1_600);
+    let c = cpu_tasks_check(&report);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(
+        c.detail
+            .ends_with("differs in 4 clients (measured: 32), 1600 lines (measured: 2000000)"),
+        "{c:?}"
+    );
+}
+
+/// Records the process CPU clock at `start` and `end`, and how often each ran.
+#[derive(Debug, Default)]
+struct CpuProbe {
+    starts: std::sync::atomic::AtomicU32,
+    ends: std::sync::atomic::AtomicU32,
+    cpu_at_start_ns: std::sync::atomic::AtomicU64,
+    cpu_at_end_ns: std::sync::atomic::AtomicU64,
+    /// Call order: start stores 1, end stores 2 over it when start came first.
+    order: std::sync::atomic::AtomicU32,
+}
+
+/// CPU time one probe call burns on the calling thread, outside its window.
+const PROBE_BURN_NS: u64 = 5_000_000;
+
+fn thread_cpu_now_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// Busy-loops until the calling thread has used `PROBE_BURN_NS` of CPU.
+fn burn_thread_cpu() {
+    let from = thread_cpu_now_ns();
+    while thread_cpu_now_ns() - from < PROBE_BURN_NS {
+        std::hint::spin_loop();
+    }
+}
+
+fn process_cpu_now_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+impl logs_ingest_cpu::WindowProbe for CpuProbe {
+    fn start(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.starts.fetch_add(1, SeqCst);
+        self.order.store(1, SeqCst);
+        burn_thread_cpu();
+        self.cpu_at_start_ns.store(process_cpu_now_ns(), SeqCst);
+    }
+
+    fn end(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.ends.fetch_add(1, SeqCst);
+        let _ = self.order.compare_exchange(1, 2, SeqCst, SeqCst);
+        self.cpu_at_end_ns.store(process_cpu_now_ns(), SeqCst);
+        burn_thread_cpu();
+    }
+}
+
+/// The probe's `start` runs once, before the first process CPU read of the
+/// timed window, and `end` once, after the last. The probe reads the same
+/// clock itself: the window it sees, from its start to its end, must contain
+/// the report's process CPU figure, which is the difference of the two reads
+/// in `timed_run`. A `start` after the first read, or an `end` before the
+/// last, shrinks the probe's window under the report's figure. The probe
+/// burns `PROBE_BURN_NS` of thread CPU in `start` before its own read and in
+/// `end` after its own read, so either misplacement puts that burn inside the
+/// report's figure and outside the probe's window.
+#[test]
+fn the_window_probe_brackets_the_process_cpu_reads() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let probe = std::sync::Arc::new(CpuProbe::default());
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(31), &builds).expect("fixture");
+    let cfg = RunConfig {
+        probe: Some(probe.clone()),
+        ..small_run(Mode::Buffered, TestHooks::default())
+    };
+    let report = run(&fixture, &builds, &cfg).expect("run");
+    assert_eq!(probe.starts.load(SeqCst), 1);
+    assert_eq!(probe.ends.load(SeqCst), 1);
+    assert_eq!(probe.order.load(SeqCst), 2, "start did not run before end");
+    let window = probe.cpu_at_end_ns.load(SeqCst) - probe.cpu_at_start_ns.load(SeqCst);
+    assert!(
+        window >= report.process_cpu_ns,
+        "probe window {window} ns is shorter than the report's {} ns",
+        report.process_cpu_ns
+    );
 }
