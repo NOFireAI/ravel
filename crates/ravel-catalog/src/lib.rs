@@ -12,6 +12,7 @@ mod column_stats_build;
 mod column_stats_resolve;
 pub mod compat;
 mod config;
+mod count_index_groups;
 mod covering_postings;
 mod declared_stats;
 mod error;
@@ -79,6 +80,7 @@ pub use config::{
     RECORD_CACHES_PER_TENANT, RecordCacheBudget, derive_cache_capacity_per_tenant,
     derive_cache_capacity_per_tenant_within, derive_record_cache_process_max_bytes,
 };
+pub use count_index_groups::{CountIndexClaim, CountIndexGroup};
 pub use covering_postings::{LoadPostingsError, LoadedCoveringPostings, load_covering_postings};
 pub use declared_stats::{
     DeclaredColumnStats, fold_stamped_entries_total, fold_stamped_records_total,
