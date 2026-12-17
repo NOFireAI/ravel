@@ -1034,10 +1034,10 @@ async fn reencodable_bucket(store: &dyn ObjectStoreBackend) {
         .expect("stamp the record below target");
 }
 
-/// Force 2 writes a version 2 compaction record only when
-/// `compaction-record` is active at 2. At the baseline it is refused with a
-/// typed error before its claim and every PUT; once activated the same
-/// bucket re-encodes and its new record is version 2.
+/// Force 2 needs `compaction-record` active at 2 or more (at 3,
+/// `force2_runs_with_compaction_record_active_3`). At the baseline it is
+/// refused with a typed error before its claim and every PUT; once activated
+/// at 2 the same bucket re-encodes and its new record is version 2.
 #[tokio::test]
 async fn force2_needs_compaction_record_active_at_2() {
     let store = Arc::new(MemoryStore::new());
