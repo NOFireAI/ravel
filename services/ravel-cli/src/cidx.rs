@@ -215,6 +215,10 @@ pub struct CidxKeyCheck {
     /// The fields of [`KEY_FIELDS`] the key was compared on and matched;
     /// empty for a local file.
     pub checked: Vec<&'static str>,
+    /// The blake3 segment's mismatch, recorded only when `--verify` already
+    /// found the object corrupt; any other mismatch fails the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -584,7 +588,8 @@ fn fold_term(word: &str) -> Result<String, CidxInspectError> {
 /// Inspects one `.cidx` object. Every error a check of the codec raises is
 /// returned as [`CidxInspectError::Didx`]; a failed `--verify` returns the
 /// report with [`CidxVerify::error`] set, and [`exit_code_for`] gives its
-/// code.
+/// code. A key whose blake3 segment then differs keeps that report, with the
+/// mismatch in [`CidxKeyCheck::mismatch`].
 pub async fn inspect_cidx(
     source: &CidxSource,
     opts: &CidxInspectOptions,
@@ -622,11 +627,20 @@ pub async fn inspect_cidx(
         Some(n) => Some(top_terms(source, &mut held, &mut reads, &parsed, n).await?),
         None => None,
     };
+    let mut key_mismatch = None;
     let verify = if opts.verify {
         let (v, blake3) =
             verify(source, &mut held, &mut reads, &parsed, opts.expect_blake3).await?;
         if let Some(key) = source.key() {
-            checked = check_key(key, &parsed.header, Some(&blake3))?;
+            match check_key(key, &parsed.header, Some(&blake3)) {
+                Ok(c) => checked = c,
+                // A corrupt object's blake3 cannot match its key; the
+                // verify report stays the first cause.
+                Err(CidxInspectError::KeyMismatch(m)) if v.error.is_some() => {
+                    key_mismatch = Some(m);
+                }
+                Err(e) => return Err(e),
+            }
         }
         Some(v)
     } else {
@@ -655,6 +669,7 @@ pub async fn inspect_cidx(
         key_check: CidxKeyCheck {
             key: source.key().map(str::to_string),
             checked,
+            mismatch: key_mismatch,
         },
         objects: parsed
             .objects
@@ -885,7 +900,9 @@ pub fn render_text(r: &CidxReport) -> String {
                 "key_binding: matches the key on {}",
                 r.key_check.checked.join(", ")
             );
-            if !r.key_check.checked.contains(&"blake3") {
+            if r.key_check.mismatch.is_some() {
+                let _ = write!(o, "; blake3 differs, reported after verify");
+            } else if !r.key_check.checked.contains(&"blake3") {
                 let _ = write!(o, "; blake3 not checked without --verify");
             }
             let _ = writeln!(o);
@@ -965,6 +982,9 @@ pub fn render_text(r: &CidxReport) -> String {
                 let _ = writeln!(o, "verify: FAILED: {e}");
             }
             (None, None) => {}
+        }
+        if let Some(m) = &r.key_check.mismatch {
+            let _ = writeln!(o, "key_binding: MISMATCH: {m}");
         }
     }
     o

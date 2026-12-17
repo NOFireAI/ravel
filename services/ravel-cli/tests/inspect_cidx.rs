@@ -1112,3 +1112,122 @@ async fn inspect_cidx_store_returning_more_than_its_size_is_exit_1() {
         )
     );
 }
+
+/// Flips the first byte of the section of `kind`.
+fn corrupt_section(enc: &EncodedCountIndex, kind: u8) -> Vec<u8> {
+    let at = section(&parsed(&enc.bytes), kind).start as usize;
+    let mut bytes = enc.bytes.clone();
+    bytes[at] ^= 0x01;
+    bytes
+}
+
+/// A corrupt object stored under the key of its uncorrupted bytes: the
+/// blake3 segment cannot match, and `--verify` keeps its whole report, the
+/// typed section reason first and the key's blake3 mismatch second, in text
+/// and JSON, exit 3.
+#[tokio::test]
+async fn inspect_cidx_store_verify_keeps_corrupt_report() {
+    let enc = small();
+    let key = key_for(&BINDING, "l", &enc.blake3);
+    let sections = [
+        "trailer",
+        "header",
+        "directory",
+        "DICT",
+        "PAYLOAD",
+        "OBJECTS",
+        "SPARSE",
+        "META",
+    ];
+    for (name, kind) in [
+        ("PAYLOAD", section_kind::PAYLOAD),
+        ("DICT", section_kind::DICT),
+    ] {
+        let bytes = corrupt_section(&enc, kind);
+        let (_, source) = stored(&key, &bytes).await;
+        let opts = CidxInspectOptions {
+            verify: true,
+            ..Default::default()
+        };
+        let report = inspect_cidx(&source, &opts)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the report is kept, got {e}"));
+        assert_eq!(
+            ravel_cli::cidx::exit_code_for(&report),
+            EXIT_CORRUPT,
+            "{name}"
+        );
+        let verify = report.verify.as_ref().expect("verify report");
+        let reason = verify.error.as_deref().expect("typed reason");
+        assert!(
+            reason.starts_with(&format!("corrupt derived index, {name}: ")),
+            "{name}: {reason}"
+        );
+        let blake3 = hex::encode(blake3::hash(&bytes).as_bytes());
+        assert_eq!(verify.blake3, blake3);
+        let mismatch = report.key_check.mismatch.as_deref().expect("key mismatch");
+        assert!(
+            mismatch.starts_with("segment blake3: key has "),
+            "{name}: {mismatch}"
+        );
+        assert!(!report.key_check.checked.contains(&"blake3"), "{name}");
+        assert_eq!(report.key_check.key.as_deref(), Some(key.as_str()));
+
+        let text = ravel_cli::cidx::render_text(&report);
+        for s in sections {
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(&format!("crc32c {s}: stored=")))
+                .unwrap_or_else(|| panic!("{name}: no crc32c {s} line in {text}"));
+            assert_eq!(line.ends_with(" MISMATCH"), s == name, "{name}: {line}");
+        }
+        let failed = text
+            .lines()
+            .position(|l| l == format!("verify: FAILED: {reason}"))
+            .unwrap_or_else(|| panic!("{name}: no verify line in {text}"));
+        let key_line = text
+            .lines()
+            .position(|l| l == format!("key_binding: MISMATCH: {mismatch}"))
+            .unwrap_or_else(|| panic!("{name}: no key mismatch line in {text}"));
+        assert!(failed < key_line, "{name}: {text}");
+        assert!(
+            text.contains("; blake3 differs, reported after verify\n"),
+            "{text}"
+        );
+
+        let v = serde_json::to_value(&report).expect("json");
+        assert_eq!(v["verify"]["error"], reason, "{v}");
+        assert_eq!(v["verify"]["blake3"], blake3);
+        let crcs = v["verify"]["crcs"].as_array().expect("crcs");
+        let got: Vec<(&str, bool)> = crcs
+            .iter()
+            .map(|c| (c["section"].as_str().unwrap(), c["ok"].as_bool().unwrap()))
+            .collect();
+        let want: Vec<(&str, bool)> = sections.iter().map(|s| (*s, *s != name)).collect();
+        assert_eq!(got, want, "{name}");
+        for (c, r) in crcs.iter().zip(&verify.crcs) {
+            assert_eq!(c["stored"], r.stored);
+            assert_eq!(c["computed"], r.computed);
+        }
+        assert_eq!(v["key_check"]["key"], key.as_str());
+        assert_eq!(v["key_check"]["mismatch"], mismatch);
+        assert_eq!(
+            v["key_check"]["checked"],
+            serde_json::json!(["tenant", "signal", "shard", "hour", "input_set_hash"])
+        );
+    }
+
+    // An intact object under a key with another blake3 still fails on the
+    // key alone: nothing else explains the difference.
+    let (_, source) = stored(&key_for(&BINDING, "l", &[0x33; 32]), &enc.bytes).await;
+    let err = inspect_cidx(
+        &source,
+        &CidxInspectOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("intact object, wrong blake3 segment");
+    assert_eq!(err.exit_code(), EXIT_CORRUPT);
+}
