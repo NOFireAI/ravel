@@ -300,13 +300,15 @@ A covered output whose listed objects are all served and wholly inside the
 window answers with the DICT entry's `rows_total`: two GETs, no payload.
 Otherwise each object wholly inside sums its ordinal range of the payload,
 and an object wholly outside adds nothing. An object straddling an edge
-reads its SKIP_IDX level 0 when it is above the fetcher's block-range
-threshold (`LogSegmentFetcher::fetch_skip_index_above_threshold`, which
-settles a trailer-version refusal against the content hash as every other
-open path does): blocks wholly inside are counted, blocks wholly outside
-add nothing, and edge blocks go to the scan list. At or below the
-threshold the scan reads the whole object in one GET anyway, so no
-SKIP_IDX is read and the straddling object is scanned whole. A span whose
+reads its SKIP_IDX level 0 whatever its size
+(`LogSegmentFetcher::fetch_skip_index_any_size`, which settles a
+trailer-version refusal against the content hash as every other open path
+does): blocks wholly inside are counted, blocks wholly outside add
+nothing, and edge blocks go to the scan list. The fetcher's block-range
+threshold decides only how SKIP_IDX is read, never whether: above it, a
+ranged read of the footer and SKIP_IDX; at or below it, a whole-object
+read (one GET under the default thresholds), with SKIP_IDX decoded from
+those bytes. Both charge the plan phase. A span whose
 stored `min_ts` is greater than its `max_ts`, a block's or a segment's, has
 no usable bounds: it is neither inside nor outside any window, so such a
 block is an edge block and such a segment straddles. A listed object the
@@ -355,16 +357,22 @@ and plan over the real resolve. They pin every row of decision 10's table
 with its GETs and bytes, one fixture per outcome, the straddling and edge
 block cases, the three `.dreq` placements, the stale index after a reaped
 `.dreq`, the `NeedMore` read, a SKIP_IDX block count that differs from
-OBJECTS on both the straddling and the wholly-inside verify path, an
-OBJECTS order that differs from the snapshot's, a skip entry with
-`min_ts > max_ts`, a snapshot `input_set_hash` that differs from the
-header's, the small-object and version-refusal SKIP_IDX cases, a GET
-failure at each read step, the tokenizer check failing at process start,
-and a token-resolved part. A property test over several groups, every
-outcome, pruned resolves, ties at block and window edges and pending
-erasure checks each output's reason against its fixture and the plan's
-answer against an oracle computed from the rows the test wrote, with the
-window check written out in the test.
+OBJECTS on both the straddling and the wholly-inside verify path (the
+straddling ones at the default threshold and at 0), an OBJECTS order that
+differs from the snapshot's, a skip entry with `min_ts > max_ts`, a
+snapshot `input_set_hash` that differs from the header's, the SKIP_IDX
+GETs and bytes of a straddling object read whole and read ranged, the
+version-refusal SKIP_IDX case, a GET failure at each read step, the
+tokenizer check failing at process start, and a token-resolved part. A
+property test over several groups, every outcome, pruned resolves, ties at
+block and window edges and pending erasure checks each output's reason
+against its fixture and the plan's answer against an oracle computed from
+the rows the test wrote, with the window check written out in the test.
+Its groups include OBJECTS block counts that move one block between two
+adjacent objects: when either of them straddles the window the output must
+be `corrupt`, and otherwise the answer must equal the oracle, except where
+one of the pair is counted wholly inside and the other is not counted,
+the unopened shape the paragraph above describes.
 
 ## Logs aggregates from exact per-object column statistics
 

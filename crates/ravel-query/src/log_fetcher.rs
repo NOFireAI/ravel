@@ -3518,32 +3518,62 @@ impl LogSegmentFetcher {
 
     /// SKIP_IDX of `seg_ref` alone, for a reader that wants the per-block
     /// bounds and counts and no block: the count-index reader
-    /// (`crate::count_index_read`).
+    /// (`crate::count_index_read`). Read at every object size, charged to the
+    /// plan phase on `accounting`.
     ///
-    /// `Ok(None)`, with no GET, when `seg_ref.object_size` is at or below
-    /// [`Self::block_range_threshold`]: that is the precondition
-    /// [`BlockRangeFetcher::fetch_skip_index`] documents, since it has no
-    /// whole-object crossover of its own. Above it, the read's refusal of an
+    /// Above [`Self::block_range_threshold`] it is the ranged read of the
+    /// footer and SKIP_IDX ([`BlockRangeFetcher::fetch_skip_index`]). At or
+    /// below it, where that ranged read's precondition does not hold, it is
+    /// a whole-object read through the funnel the scan's own whole-object
+    /// read uses (`whole_object_bytes`), with SKIP_IDX decoded from
+    /// those bytes. Either way a refusal of an
     /// out-of-window trailer version is settled against the content hash as
     /// on every other open path ([`Self::settle_version_refusal`]), so a
     /// genuine object of another version is
     /// [`LogFetchError::UnsupportedVersion`], not corruption.
-    pub async fn fetch_skip_index_above_threshold(
+    pub async fn fetch_skip_index_any_size(
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
         accounting: &QueryAccounting,
-    ) -> Result<Option<SkipIndex>, LogFetchError> {
-        if seg_ref.object_size <= self.block_range_threshold {
-            return Ok(None);
-        }
-        let result = self
-            .block_range
-            .fetch_skip_index(seg_ref, tenant_hash, accounting)
-            .await
-            .map(|(skip, _)| Some(skip));
+    ) -> Result<SkipIndex, LogFetchError> {
+        let result = if seg_ref.object_size > self.block_range_threshold {
+            self.block_range
+                .fetch_skip_index(seg_ref, tenant_hash, accounting)
+                .await
+                .map(|(skip, _)| skip)
+        } else {
+            self.skip_index_of_whole(seg_ref, tenant_hash, accounting)
+                .await
+        };
         self.settle_version_refusal(seg_ref, QueryPhase::Plan, accounting, result)
             .await
+    }
+
+    /// The at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
+    async fn skip_index_of_whole(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        accounting: &QueryAccounting,
+    ) -> Result<SkipIndex, LogFetchError> {
+        let key = seg_ref.data_object_key.as_str();
+        let bytes = self
+            .whole_object_bytes(seg_ref, tenant_hash, QueryPhase::Plan, accounting)
+            .await?;
+        let footer = footer::open_source(&bytes).map_err(|source| corrupt(key, source))?;
+        let desc = *footer
+            .section(kind::SKIP_IDX)
+            .ok_or_else(|| corrupt(key, LogSegError::Corrupted("missing SKIP_IDX".into())))?;
+        let stored = bytes
+            .read(desc.offset, desc.len)
+            .map_err(|source| corrupt(key, source))?;
+        let raw = self
+            .block_range
+            .decode_section_on_gate(key, &stored, &desc, accounting)
+            .await?;
+        SkipIndex::decode(&raw, MAX_BLOCKS).map_err(|source| corrupt(key, source))
     }
 
     /// The body of the public method of the same name, before
@@ -4132,7 +4162,9 @@ impl LogSegmentFetcher {
     /// [`tenant_bytes_with_footer`](Self::tenant_bytes_with_footer) and by the
     /// predicate-free full-window whole-segment path
     /// ([`scan_whole_accounted_with_tenant`](Self::scan_whole_accounted_with_tenant),
-    /// #693 part 3), which reads the whole object in one GET regardless of size.
+    /// #693 part 3), which reads the whole object in one GET regardless of size,
+    /// and by the at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
     ///
     /// `phase` is the [`QueryPhase`] the GET's WIRE bytes are charged to
     /// (#913). This read exists to obtain block data, so its caller passes
