@@ -24,11 +24,11 @@ use ravel_codec::didx::{
 };
 use ravel_codec::tokenizer::TOKENIZER_ID;
 use ravel_object_store::memory::MemoryStore;
-use ravel_proto::catalog::v1::DerivedIndexHeader;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
 };
+use ravel_proto::catalog::v1::DerivedIndexHeader;
 
 const BINDING: CountIndexBinding = CountIndexBinding {
     tenant_hash: [0x11; 16],
@@ -229,7 +229,9 @@ fn inspect_cidx_term_is_folded() {
             "{text}"
         );
         assert!(
-            text.contains("term \"error\": df=2 rows_total=5\n  block=0 rows=2\n  block=2 rows=3\n"),
+            text.contains(
+                "term \"error\": df=2 rows_total=5\n  block=0 rows=2\n  block=2 rows=3\n"
+            ),
             "{text}"
         );
     }
@@ -244,7 +246,10 @@ fn inspect_cidx_term_is_folded() {
     for (word, want) in [
         ("", "folds to no word"),
         ("!!!", "folds to no word"),
-        ("disk error", "folds to 2 words (\"disk\", \"error\"); give one"),
+        (
+            "disk error",
+            "folds to 2 words (\"disk\", \"error\"); give one",
+        ),
     ] {
         let out = run(&path, &["--term", word]);
         assert_eq!(out.status.code(), Some(2), "{word:?}: {}", stderr(&out));
@@ -270,7 +275,9 @@ fn inspect_cidx_term_of_65_bytes_is_cut_to_64() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("term {long:?}: df=1 rows_total=1\n  block=0 rows=1\n")),
+        text.contains(&format!(
+            "term {long:?}: df=1 rows_total=1\n  block=0 rows=1\n"
+        )),
         "{text}"
     );
 }
@@ -283,7 +290,10 @@ fn inspect_cidx_top_terms() {
     let out = run(&small_path, &["--top", "3"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
-    let at = text.lines().position(|l| l == "top_terms: 3").expect("top_terms");
+    let at = text
+        .lines()
+        .position(|l| l == "top_terms: 3")
+        .expect("top_terms");
     let lines: Vec<&str> = text.lines().skip(at + 1).take(4).collect();
     assert_eq!(
         lines,
@@ -400,7 +410,10 @@ fn inspect_cidx_corrupt_and_incompatible_exit_codes() {
     let v = json(&out);
     assert_eq!(v["exit_code"], EXIT_CORRUPT);
     assert!(
-        v["error"].as_str().unwrap().starts_with("corrupt derived index, PAYLOAD"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("corrupt derived index, PAYLOAD"),
         "{v}"
     );
     let out = run(&corrupt, &["--term", "a b", "--json"]);
@@ -542,7 +555,10 @@ fn inspect_cidx_json_matches_text() {
     assert_eq!(v["verify"]["blake3"], hex::encode(enc.blake3));
     assert_eq!(v["verify"]["crcs"].as_array().unwrap().len(), 8);
     assert_eq!(v["verify"]["entries_verified"], 4);
-    assert_eq!(v["key_check"], serde_json::json!({"key": null, "checked": []}));
+    assert_eq!(
+        v["key_check"],
+        serde_json::json!({"key": null, "checked": []})
+    );
     assert_eq!(v["term"]["df"], 2);
     assert_eq!(v["term"]["rows_total"], 5);
     assert_eq!(
@@ -925,6 +941,20 @@ async fn inspect_cidx_key_mismatch_names_the_segment() {
         );
     }
 
+    let key = key_for(&other(|b| b.tenant_hash[0] = 0x12), "l", &enc.blake3);
+    let (_, source) = stored(&key, &enc.bytes).await;
+    let err = inspect_cidx(&source, &CidxInspectOptions::default())
+        .await
+        .expect_err("tenant");
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "key does not match the header binding: segment tenant: key has \"12{}\", the header gives \"{}\"",
+            "11".repeat(15),
+            "11".repeat(16)
+        )
+    );
+
     // Without --verify the blake3 segment is not compared.
     let key = key_for(&BINDING, "l", &[0x33; 32]);
     let (_, source) = stored(&key, &enc.bytes).await;
@@ -944,11 +974,7 @@ async fn inspect_cidx_key_mismatch_names_the_segment() {
 
 /// Rewrites the header through `f`, appends `pad` bytes of an unknown
 /// protobuf field to it, and fixes `header_len` and the header crc32c.
-fn with_header(
-    bytes: &[u8],
-    f: impl FnOnce(&mut DerivedIndexHeader),
-    pad: usize,
-) -> Vec<u8> {
+fn with_header(bytes: &[u8], f: impl FnOnce(&mut DerivedIndexHeader), pad: usize) -> Vec<u8> {
     let n = bytes.len();
     let prefix_at = u64::from_le_bytes(bytes[n - 16..n - 8].try_into().unwrap()) as usize;
     let header_len =
@@ -960,7 +986,11 @@ fn with_header(
     let mut header = header.encode_to_vec();
     if pad > 0 {
         // Field 1000, length-delimited.
-        prost::encoding::encode_key(1000, prost::encoding::WireType::LengthDelimited, &mut header);
+        prost::encoding::encode_key(
+            1000,
+            prost::encoding::WireType::LengthDelimited,
+            &mut header,
+        );
         prost::encoding::encode_varint(pad as u64, &mut header);
         header.extend(std::iter::repeat_n(0x5a, pad));
     }
@@ -1040,7 +1070,11 @@ fn inspect_cidx_malformed_binding_says_what_is_wrong() {
             "corrupt derived index, header: header input_set_hash is 33 bytes, expected 32",
         ),
     ] {
-        let path = write(&dir, &format!("{name}.cidx"), &with_header(&small().bytes, f, 0));
+        let path = write(
+            &dir,
+            &format!("{name}.cidx"),
+            &with_header(&small().bytes, f, 0),
+        );
         let out = run(&path, &[]);
         assert_eq!(out.status.code(), Some(EXIT_CORRUPT), "{}", stderr(&out));
         let err = stderr(&out);

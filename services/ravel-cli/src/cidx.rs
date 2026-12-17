@@ -334,7 +334,8 @@ impl Held {
             if s >= e {
                 continue;
             }
-            let src = bytes.get(usize::try_from(s - start).ok()?..usize::try_from(e - start).ok()?)?;
+            let src =
+                bytes.get(usize::try_from(s - start).ok()?..usize::try_from(e - start).ok()?)?;
             out.get_mut(usize::try_from(s - r.start).ok()?..usize::try_from(e - r.start).ok()?)?
                 .copy_from_slice(src);
         }
@@ -443,19 +444,20 @@ async fn parse(
             Peek::Unread => (PLACEHOLDER_BINDING, None),
             Peek::Malformed(reason) => (PLACEHOLDER_BINDING, Some(reason)),
         };
-        let read = didx::parse_tail(&tail, object_size, &binding).map_err(|e| match (e, &malformed) {
-            (
-                DidxError::Corrupt {
-                    section: section @ didx::Section::Header,
-                    reason,
+        let read =
+            didx::parse_tail(&tail, object_size, &binding).map_err(|e| match (e, &malformed) {
+                (
+                    DidxError::Corrupt {
+                        section: section @ didx::Section::Header,
+                        reason,
+                    },
+                    Some(why),
+                ) if reason.ends_with("differs from the expected binding") => DidxError::Corrupt {
+                    section,
+                    reason: why.clone(),
                 },
-                Some(why),
-            ) if reason.ends_with("differs from the expected binding") => DidxError::Corrupt {
-                section,
-                reason: why.clone(),
-            },
-            (e, _) => e,
-        })?;
+                (e, _) => e,
+            })?;
         match read {
             TailRead::Parsed(p) => return Ok(p),
             TailRead::NeedMore(r) => {
@@ -507,11 +509,12 @@ fn check_key(
     blake3: Option<&[u8; 32]>,
 ) -> Result<Vec<&'static str>, CidxInspectError> {
     let mismatch = |m: String| CidxInspectError::KeyMismatch(m);
-    let tenant_hash: [u8; 16] = h
-        .tenant_hash
-        .as_slice()
-        .try_into()
-        .map_err(|_| mismatch(format!("header tenant_hash is {} bytes", h.tenant_hash.len())))?;
+    let tenant_hash: [u8; 16] = h.tenant_hash.as_slice().try_into().map_err(|_| {
+        mismatch(format!(
+            "header tenant_hash is {} bytes",
+            h.tenant_hash.len()
+        ))
+    })?;
     let input_set_hash: [u8; 32] = h.input_set_hash.as_slice().try_into().map_err(|_| {
         mismatch(format!(
             "header input_set_hash is {} bytes",
@@ -620,7 +623,8 @@ pub async fn inspect_cidx(
         None => None,
     };
     let verify = if opts.verify {
-        let (v, blake3) = verify(source, &mut held, &mut reads, &parsed, opts.expect_blake3).await?;
+        let (v, blake3) =
+            verify(source, &mut held, &mut reads, &parsed, opts.expect_blake3).await?;
         if let Some(key) = source.key() {
             checked = check_key(key, &parsed.header, Some(&blake3))?;
         }
@@ -876,7 +880,11 @@ pub fn render_text(r: &CidxReport) -> String {
             );
         }
         Some(_) => {
-            let _ = write!(o, "key_binding: matches the key on {}", r.key_check.checked.join(", "));
+            let _ = write!(
+                o,
+                "key_binding: matches the key on {}",
+                r.key_check.checked.join(", ")
+            );
             if !r.key_check.checked.contains(&"blake3") {
                 let _ = write!(o, "; blake3 not checked without --verify");
             }

@@ -211,13 +211,14 @@ Verify per-part key-index leaves (`.kidx`, ADR-2707 decision 4): decode every bu
 
 ### inspect cidx
 
-Read a count-index object (`.cidx`, ADR-5255) through the ranged reader path: one tail read, then the range the parse asks for. Prints the container version, kind and grammar version, the binding header, the OBJECTS list, META, the term count and every ranged read issued. Exit codes: 0 done; 1 an I/O, store or other error; 2 a usage error; 3 corrupt (a crc32c or grammar check failed, typed reason printed); 4 incompatible (a container version, kind, grammar version, binding kind, column, token class or tokenizer this build does not read); 5 the whole object's blake3 differs from `--expect-blake3`
+Read a count-index object (`.cidx`, ADR-5255) through the ranged reader path: one tail read, then the range the parse asks for. Prints the container version, kind and grammar version, the binding header, the OBJECTS list, META, the term count and every ranged read issued. For a store key, the key is rebuilt from the header's tenant, signal, shard, hour and input_set_hash and compared with the key given, segment by segment; with `--verify` the blake3 segment too, against the blake3 of the bytes read. A mismatch exits 3 naming the segment. A local file has no key: its binding is not checked against one, and the report says so. Exit codes: 0 done; 1 an I/O, store or other error; 2 a usage error; 3 corrupt (a crc32c or grammar check failed, or the header's binding differs from the key; typed reason printed); 4 incompatible (a container version, kind, grammar version, binding kind, column, token class or tokenizer this build does not read); 5 the whole object's blake3 differs from `--expect-blake3`. With `--json`, a failure with no report prints `{"error", "exit_code"}` instead
 
 | Flag | Environment variable | Default | Help |
 | --- | --- | --- | --- |
 | `--expect-blake3` |  |  | With `--verify`, the whole object's expected blake3 (64 hex digits), as a reference carries it |
 | `--json` |  |  | Print the report as one JSON object |
-| `--term` |  |  | Look this term up, as its exact bytes, and print its df, rows_total and per-block row counts, or "not indexed" |
+| `--term` |  |  | Fold this word with the tokenizer, as `has_word` folds its argument (lowercased, cut to 64 bytes), look the folded term up, and print its df, rows_total and per-block row counts, or "no entry for" the folded term. A word that folds to no token or to more than one is a usage error |
+| `--top` |  |  | Print the N terms with the highest df, ties by term bytes, with df and rows_total. Reads the whole DICT section |
 | `--verify` |  |  | Read the rest of the object, report every section crc32c and run every whole-object check (each DICT block and payload) |
 | `<KEY>` |  |  | Local file path or object store key |
 
