@@ -3158,7 +3158,12 @@ fn count_index_exact_against_scan() {
     }
     let mix = mix.into_inner().expect("mix");
     eprintln!("outcome mix: {mix:?}");
-    for o in CountIndexOutcome::ALL {
+    // The property plans with no budget; index_reads_reserve_through_the_budget
+    // pins the refusal.
+    for o in CountIndexOutcome::ALL
+        .into_iter()
+        .filter(|o| *o != CountIndexOutcome::ReservationRefused)
+    {
         assert!(
             mix.get(o.name()).copied().unwrap_or(0) > 0,
             "{} never occurred: {mix:?}",
