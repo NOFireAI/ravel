@@ -3516,6 +3516,36 @@ impl LogSegmentFetcher {
             .await
     }
 
+    /// SKIP_IDX of `seg_ref` alone, for a reader that wants the per-block
+    /// bounds and counts and no block: the count-index reader
+    /// (`crate::count_index_read`).
+    ///
+    /// `Ok(None)`, with no GET, when `seg_ref.object_size` is at or below
+    /// [`Self::block_range_threshold`]: that is the precondition
+    /// [`BlockRangeFetcher::fetch_skip_index`] documents, since it has no
+    /// whole-object crossover of its own. Above it, the read's refusal of an
+    /// out-of-window trailer version is settled against the content hash as
+    /// on every other open path ([`Self::settle_version_refusal`]), so a
+    /// genuine object of another version is
+    /// [`LogFetchError::UnsupportedVersion`], not corruption.
+    pub async fn fetch_skip_index_above_threshold(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        accounting: &QueryAccounting,
+    ) -> Result<Option<SkipIndex>, LogFetchError> {
+        if seg_ref.object_size <= self.block_range_threshold {
+            return Ok(None);
+        }
+        let result = self
+            .block_range
+            .fetch_skip_index(seg_ref, tenant_hash, accounting)
+            .await
+            .map(|(skip, _)| Some(skip));
+        self.settle_version_refusal(seg_ref, QueryPhase::Plan, accounting, result)
+            .await
+    }
+
     /// The body of the public method of the same name, before
     /// [`settle_version_refusal`](Self::settle_version_refusal).
     async fn plan_segment_block_stats_unsettled(
