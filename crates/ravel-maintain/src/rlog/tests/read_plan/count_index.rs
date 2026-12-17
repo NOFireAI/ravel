@@ -267,12 +267,16 @@ const PROBE_CAP: u64 = 24 << 10;
 
 /// The stored-cap fixture: 2 inputs of 4 streams, 900 records per stream per
 /// input, whose bodies repeat a handful of words and compress far below the
-/// payload proxy, so a part of them closes only after several probes. Input 0
-/// also carries one record of 96 KiB of random 4-character words in the
-/// stream with the lowest id, which the merge emits first, after its first 32
-/// records there. The 64 records before it keep the proxy under
-/// [`PROBE_CAP`], and that one record takes the proxy past it with bytes that
-/// barely compress, so the first part closes on its first probe.
+/// payload proxy, so a part of them closes only after several probes. Every
+/// record carries a key `k` of `a`, `b` or `c`, which its body names too, and
+/// every input is clustered on it within one day, so the writer re-sorts each
+/// part by key and its blocks do not hold the records in the order the merge
+/// buffered them. Input 0 also carries one record of key `a` with 96 KiB of
+/// random 4-character words in the stream with the lowest id, which the merge
+/// emits first, after that stream's first 32 records of key `a` in input 0.
+/// Those 32 keep the proxy under [`PROBE_CAP`], and the one record takes the
+/// proxy past it with bytes that barely compress, so the first part closes on
+/// its first probe.
 fn probe_inputs() -> Vec<L0Input> {
     const ALNUM: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const PRELUDE: i64 = 32;
@@ -295,27 +299,38 @@ fn probe_inputs() -> Vec<L0Input> {
         .collect::<Vec<_>>()
         .join(" ");
     let ts = |k: i64, i: i64| 1_000 + k * 4 + i;
-    let inputs: Vec<Vec<LogRecord>> = (0..2i64)
+    let key = |k: i64| {
+        vec![(
+            "k".to_string(),
+            AttrValue::Str(["a", "b", "c"][(k % 3) as usize].to_string()),
+        )]
+    };
+    (0..2i64)
         .map(|i| {
             let mut records: Vec<LogRecord> = (0..4u32)
                 .flat_map(|s| (0..900i64).map(move |k| (s, k)))
                 .map(|(s, k)| {
-                    let body = format!("error code {} user u{} retry {}", k % 5, k % 3, i);
-                    record(s, ts(k, i), &body, Vec::new())
+                    let body = format!(
+                        "error code {} key {} retry {}",
+                        k % 5,
+                        ["a", "b", "c"][(k % 3) as usize],
+                        i
+                    );
+                    record(s, ts(k, i), &body, key(k))
                 })
                 .collect();
             if i == 0 {
-                let at = records
-                    .iter()
-                    .position(|r| r.stream_id == stream_ident(first).0)
-                    .expect("first stream")
-                    + PRELUDE as usize;
-                records.insert(at, record(first, ts(PRELUDE, 0) - 1, &giant, Vec::new()));
+                // Key `a` holds every third record, so this one sorts after
+                // the stream's first `PRELUDE` records of key `a`.
+                records.push(record(first, ts(3 * PRELUDE, 0) - 1, &giant, key(0)));
             }
-            records
+            L0Input {
+                records,
+                cfg: stream_blocked_cfg(300),
+                clustering: Some((keyed_on_k(footer::SortBucketWidth::OneDay), 1)),
+            }
         })
-        .collect();
-    blocked(inputs, 300)
+        .collect()
 }
 
 /// Compacts the stored-cap fixture in one level with the index built, the
