@@ -1540,6 +1540,31 @@ with the reasons `stream_collision_within_rows`,
 `stream_collision_across_shapes` and `conversion_limit` (test
 `lines_refused_without_waiter_render_on_metrics`).
 
+A columnar shard buffer merges the small pieces at its end (ADR-5213's
+coalesced pieces amendment; the code is ravel-ingest's `log_coalesce.rs`
+and `log_shard.rs`). A small batch is one under 4,096 rows and under 4 MiB
+of buffered estimate (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES`,
+log_coalesce.rs:35 and :40). The buffer tracks the run of small batches at its end (`PieceTail`),
+and when a pushed batch takes a run of two or more batches to either mark,
+`merge_batches` replaces the run with one batch holding the same rows in
+the same order (log_coalesce.rs:84-113). The merge is skipped, and the run
+left as it is, when an input carries column dictionaries
+(log_coalesce.rs:194), when the run names one stream with two blobs
+(log_coalesce.rs:211), when the merged batch would hold more column
+directory and validity bitmap bytes than its inputs (log_coalesce.rs:272),
+or when it would copy more than 64 rows and cells per column instance it
+removes (`COALESCE_COPY_PER_COLUMN`, log_coalesce.rs:47 and :276). A row
+write to a columnar buffer starts a new run after the batches it converts
+to (log_shard.rs:955), as does a conversion of
+buffered rows (log_shard.rs:997 and :1017); a flush moves the buffer out,
+and the next write starts a new one. The merge sees only the buffer's
+batches (`PieceTail::pushed` takes the batch list, log_shard.rs:1003), so
+no merge touches the buffer's other fields (log_shard.rs:844-856): its
+waiters and byte charges stay one entry per write, and its oldest-arrival
+clock stays the reading of the earliest write it holds. Every waiter is
+answered by the flush that stores its rows, and every charge is refunded
+when that flush completes or fails.
+
 ## Span pipeline
 
 Spans run a third parallel pipeline on the same terms (ADR-0041):
