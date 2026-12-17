@@ -9,15 +9,29 @@
 //! claimed index (the tail, a [`TailRead::NeedMore`] when asked, the DICT
 //! block that can hold the token, then the payload only when per-block counts
 //! are needed), reads SKIP_IDX level 0 of each object that straddles a window
-//! edge, and only then decides each output's [`CountIndexOutcome`] once. An
-//! output is counted from the index, verified against bodies, or scanned
-//! whole; every segment of the snapshot that no output counts or verifies in
-//! full is on the scan list, so the scan runs once over exactly the
-//! uncovered set and no block is both counted and read.
+//! edge and is above the fetcher's block-range threshold, and only then
+//! decides each output's [`CountIndexOutcome`] once. An output is counted
+//! from the index, verified against bodies, or scanned whole; every segment
+//! of the snapshot that no output counts or verifies in full is on the scan
+//! list, so the scan runs once over exactly the uncovered set and no block is
+//! both counted and read.
 //!
-//! The answer is `covered_rows`, plus the rows the scan list yields under the
-//! statement's `has_word` and window, plus the rows the verify list yields
-//! under the same filter and the snapshot's pending erasure predicates.
+//! The answer is `covered_rows`, plus the rows the scan list yields, plus the
+//! rows the verify list yields. Both lists are read with the statement's
+//! `has_word`, its window and the snapshot's pending erasure predicates: the
+//! scan list (late L0, outputs that are missing, corrupt, stale and so on,
+//! edge blocks) is read by the existing scan, which applies those predicates
+//! to every row it decodes, and the verify list the same way.
+//!
+//! The window is a contract with the caller: it must be exactly the row
+//! filter the scan of the same statement applies (see
+//! [`CountIndexRequest::window`]). The reader never sees that filter, so it
+//! cannot check it.
+//!
+//! Ordinals follow OBJECTS' order and block counts (decision 4). The reader
+//! compares an object's OBJECTS block count with its SKIP_IDX where it reads
+//! SKIP_IDX, and hands the count to the caller on every [`VerifyItem`] for
+//! the caller to compare when it opens the object.
 //!
 //! Cost: the `.cidx` reads charge [`PhaseAccounting::probe`], the SKIP_IDX
 //! reads [`PhaseAccounting::plan`]. Each output's own figures are in its
@@ -39,6 +53,8 @@ use ravel_proto::catalog::v1::CountIndexCatalogRef;
 use ravel_proto::commit::v1::ErasureRequest;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::{Signal, TenantHash};
+
+use ravel_logseg::skip_index::SkipIndex;
 
 use crate::log_fetcher::{LogFetchError, LogSegmentFetcher};
 use crate::phase_accounting::PhaseAccounting;
@@ -70,6 +86,11 @@ impl QueryToken {
 
 /// The statement's event-time window with its bounds as written: `BETWEEN`
 /// is two [`Bound::Included`], `<` an [`Bound::Excluded`] upper bound.
+///
+/// A span whose `min_ts > max_ts` has no usable bounds (as
+/// `BlockScan::next_block_ts_bounds` documents for a block): it is neither
+/// contained in nor disjoint from any window, so the reader neither counts
+/// it whole nor drops it, and the scan reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TsWindow {
     pub lower: Bound<i64>,
@@ -105,14 +126,45 @@ impl TsWindow {
     }
 
     /// Whether every timestamp of `[min_ts, max_ts]` is inside the window.
+    /// `false` when `min_ts > max_ts`.
     pub fn contains_span(&self, min_ts: i64, max_ts: i64) -> bool {
-        self.above_lower(min_ts) && self.below_upper(max_ts)
+        min_ts <= max_ts && self.above_lower(min_ts) && self.below_upper(max_ts)
     }
 
-    /// Whether no timestamp of `[min_ts, max_ts]` is inside the window. An
-    /// empty span (`min_ts > max_ts`) is disjoint from every window.
+    /// Whether no timestamp of `[min_ts, max_ts]` is inside the window.
+    /// `false` when `min_ts > max_ts`.
     pub fn disjoint_span(&self, min_ts: i64, max_ts: i64) -> bool {
-        min_ts > max_ts || !self.above_lower(max_ts) || !self.below_upper(min_ts)
+        min_ts <= max_ts && (!self.above_lower(max_ts) || !self.below_upper(min_ts))
+    }
+
+    /// The rows both windows admit: per end, the tighter bound, and on equal
+    /// values the open one. This is how the statement's `ts` range and a
+    /// request window that filters rows combine into the window the reader
+    /// is given.
+    pub fn intersect(&self, other: &TsWindow) -> TsWindow {
+        TsWindow {
+            lower: tighter(self.lower, other.lower, |a, b| a > b),
+            upper: tighter(self.upper, other.upper, |a, b| a < b),
+        }
+    }
+}
+
+/// The tighter of two bounds on one end; `beyond(a, b)` is whether `a` is
+/// further inside the window than `b`.
+fn tighter(a: Bound<i64>, b: Bound<i64>, beyond: impl Fn(i64, i64) -> bool) -> Bound<i64> {
+    let value = |x: Bound<i64>| match x {
+        Bound::Included(v) | Bound::Excluded(v) => Some(v),
+        Bound::Unbounded => None,
+    };
+    match (value(a), value(b)) {
+        (None, _) => b,
+        (_, None) => a,
+        (Some(x), Some(y)) if beyond(x, y) => a,
+        (Some(x), Some(y)) if beyond(y, x) => b,
+        _ => match a {
+            Bound::Excluded(_) => a,
+            _ => b,
+        },
     }
 }
 
@@ -226,12 +278,26 @@ pub struct ScanItem {
 /// One segment of the erasure verify list: the blocks the index gives a
 /// non-zero count, read with the statement's filter and the snapshot's
 /// pending erasure predicates applied.
+///
+/// `blocks` are positions in the object's ordinal range, which OBJECTS'
+/// block counts define. The reader has compared `listed_blocks` with the
+/// object's SKIP_IDX only when it read that SKIP_IDX (an object straddling a
+/// window edge above the fetcher's block-range threshold). The caller opens
+/// the object to read `blocks`, and must compare its SKIP_IDX level-0 block
+/// count with `listed_blocks` there: on a difference the index is corrupt,
+/// and the caller reads none of `output`'s verify items, and instead scans
+/// every segment of `CountIndexPlan::outputs[output].segments` that is not
+/// already on the scan list, whole, with the same filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyItem {
     /// Index into `Snapshot::segments`.
     pub segment: usize,
     /// SKIP_IDX level-0 block indices, ascending.
     pub blocks: Vec<usize>,
+    /// The object's block count as OBJECTS states it.
+    pub listed_blocks: u64,
+    /// Index into `CountIndexPlan::outputs` of the output this item is for.
+    pub output: usize,
 }
 
 /// Store requests and wire bytes of one output's reads.
@@ -257,6 +323,9 @@ pub struct OutputReport {
     pub shard: u32,
     pub ingest_hour: u32,
     pub outcome: CountIndexOutcome,
+    /// Every level-1 segment the snapshot serves for this output, as indices
+    /// into `Snapshot::segments`, ascending.
+    pub segments: Vec<usize>,
     /// Rows counted from the index for this output; zero unless
     /// [`CountIndexOutcome::Covered`].
     pub covered_rows: u64,
@@ -300,6 +369,15 @@ pub struct CountIndexRequest<'a> {
     pub snapshot: &'a Snapshot,
     pub parts: &'a SnapshotParts,
     pub token: &'a QueryToken,
+    /// Exactly the event-time row filter the scan of the same statement
+    /// applies, with the same open and closed ends: the statement's `ts`
+    /// bounds, intersected ([`TsWindow::intersect`]) with the request's own
+    /// window when that window filters rows. The reader counts blocks and
+    /// objects this window contains whole, while the scan and the verify
+    /// read their rows under their own filter, so a window that differs from
+    /// the scan's in either direction, or at one end's open or closed form,
+    /// can give a count that is neither the scan's nor this window's. The
+    /// reader cannot check this: it never sees the scan's filter.
     pub window: TsWindow,
     pub phases: &'a PhaseAccounting,
 }
@@ -313,6 +391,18 @@ pub async fn plan_count_index_read(
     req: &CountIndexRequest<'_>,
 ) -> Result<CountIndexPlan, LogFetchError> {
     plan_with_tokenizer(req, tokenizer_id_matches_runtime()).await
+}
+
+/// [`plan_count_index_read`] with the process-start tokenizer check's result
+/// given: `false` makes every claimed index incompatible with no read. Test
+/// support only, for the mismatch a test process cannot produce.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub async fn plan_count_index_read_with_tokenizer_check(
+    req: &CountIndexRequest<'_>,
+    tokenizer_ok: bool,
+) -> Result<CountIndexPlan, LogFetchError> {
+    plan_with_tokenizer(req, tokenizer_ok).await
 }
 
 /// [`plan_count_index_read`] with the process-start tokenizer check given:
@@ -360,11 +450,16 @@ async fn plan_with_tokenizer(
             handled[i] = true;
         }
         scan.extend(d.scan);
-        verify.extend(d.verify);
+        let output = outputs.len();
+        verify.extend(d.verify.into_iter().map(|v| VerifyItem { output, ..v }));
         outputs.push(OutputReport {
             shard: group.shard,
             ingest_hour: group.ingest_hour,
             outcome: d.outcome,
+            segments: by_group
+                .get(&(group.shard, group.ingest_hour))
+                .cloned()
+                .unwrap_or_default(),
             covered_rows: d.covered_rows,
             used_rows_total: d.used_rows_total,
             index_reads: d.index_reads,
@@ -584,6 +679,24 @@ async fn read_output(
         return Ok(Err(Refusal::plain(CountIndexOutcome::Stale)));
     }
 
+    // Decision 4 (c) against the snapshot: the header's input_set_hash, which
+    // the codec matched to the reference's, is the one every served part of
+    // the group carries. After the stale check, so each of them is listed.
+    for &i in segments {
+        let s = &req.snapshot.segments[i];
+        if let SegmentLevel::L1 {
+            input_set_hash: served,
+            ..
+        } = s.level
+            && served != input_set_hash
+        {
+            return Ok(Err(Refusal::corrupt(format!(
+                "the snapshot's input_set_hash for {} is not the index header's",
+                s.data_object_key
+            ))));
+        }
+    }
+
     let Some(block) = parsed.dict_block_for(req.token.as_bytes()) else {
         return Ok(Err(Refusal::plain(CountIndexOutcome::Unindexed)));
     };
@@ -653,6 +766,32 @@ async fn read_output(
         Err(refusal) => return Ok(Err(refusal)),
     };
 
+    // SKIP_IDX of every straddling object the fetcher reads ranged, checked
+    // against OBJECTS before either path below uses the object's ordinals.
+    let mut skips: Vec<Option<SkipIndex>> = Vec::with_capacity(objects.placed.len());
+    for p in &objects.placed {
+        if p.place != Place::Straddling {
+            skips.push(None);
+            continue;
+        }
+        let seg_ref = &req.snapshot.segments[p.segment];
+        let skip = req
+            .fetcher
+            .fetch_skip_index_above_threshold(seg_ref, req.tenant, skip_accounting)
+            .await?;
+        if let Some(skip) = &skip {
+            let listed = p.ordinals.end - p.ordinals.start;
+            if skip.l0.len() as u64 != listed {
+                return Ok(Err(Refusal::corrupt(format!(
+                    "SKIP_IDX of {} holds {} blocks, OBJECTS {listed}",
+                    seg_ref.data_object_key,
+                    skip.l0.len()
+                ))));
+            }
+        }
+        skips.push(skip);
+    }
+
     if erasure_pending {
         for p in &objects.placed {
             if !matches!(p.place, Place::Inside | Place::Straddling) {
@@ -666,6 +805,8 @@ async fn read_output(
                 decision.verify.push(VerifyItem {
                     segment: p.segment,
                     blocks,
+                    listed_blocks: p.ordinals.end - p.ordinals.start,
+                    output: 0,
                 });
             }
         }
@@ -673,26 +814,21 @@ async fn read_output(
     }
 
     let mut rows = 0u64;
-    for p in &objects.placed {
+    for (p, skip) in objects.placed.iter().zip(&skips) {
         match p.place {
             Place::Inside => {
                 rows = rows.saturating_add(counts.in_range(&p.ordinals).map(|(_, r)| r).sum());
             }
             Place::Straddling => {
-                let seg_ref = &req.snapshot.segments[p.segment];
-                let (skip, _) = req
-                    .fetcher
-                    .block_range_fetcher()
-                    .fetch_skip_index(seg_ref, req.tenant, skip_accounting)
-                    .await?;
-                let listed = p.ordinals.end - p.ordinals.start;
-                if skip.l0.len() as u64 != listed {
-                    return Ok(Err(Refusal::corrupt(format!(
-                        "SKIP_IDX of {} holds {} blocks, OBJECTS {listed}",
-                        seg_ref.data_object_key,
-                        skip.l0.len()
-                    ))));
-                }
+                // At or below the threshold the scan reads the whole object
+                // in one GET anyway: no block of it is counted.
+                let Some(skip) = skip else {
+                    decision.scan.push(ScanItem {
+                        segment: p.segment,
+                        blocks: ScanBlocks::All,
+                    });
+                    continue;
+                };
                 let mut edge = Vec::new();
                 for (j, b) in skip.l0.iter().enumerate() {
                     if req.window.contains_span(b.min_ts, b.max_ts) {
@@ -855,9 +991,15 @@ fn place_objects(
     for &i in segments {
         let s = &req.snapshot.segments[i];
         by_hash.entry(s.content_hash).or_insert(i);
+        // A segment with no usable bounds may hold a row at any time.
+        let (min, max) = if s.min_event_ts_ns <= s.max_event_ts_ns {
+            (s.min_event_ts_ns, s.max_event_ts_ns)
+        } else {
+            (i64::MIN, i64::MAX)
+        };
         bounds = Some(match bounds {
-            None => (s.min_event_ts_ns, s.max_event_ts_ns),
-            Some((lo, hi)) => (lo.min(s.min_event_ts_ns), hi.max(s.max_event_ts_ns)),
+            None => (min, max),
+            Some((lo, hi)) => (lo.min(min), hi.max(max)),
         });
     }
     let mut whole_output_inside = true;
@@ -939,9 +1081,32 @@ mod tests {
         assert!(open.disjoint_span(20, 30));
         assert!(open.disjoint_span(0, 10));
         assert!(!open.disjoint_span(0, 11));
-        assert!(closed.disjoint_span(5, 4), "an empty span");
         assert!(TsWindow::UNBOUNDED.contains_span(i64::MIN, i64::MAX));
         assert!(closed.contains(10) && !open.contains(10));
+        // No usable bounds: neither contained nor disjoint, for any window.
+        for w in [closed, open, TsWindow::UNBOUNDED] {
+            for (min, max) in [(15, 12), (30, 0), (5, 4), (i64::MAX, i64::MIN)] {
+                assert!(!w.contains_span(min, max), "{w:?} {min} {max}");
+                assert!(!w.disjoint_span(min, max), "{w:?} {min} {max}");
+            }
+        }
+    }
+
+    #[test]
+    fn intersect_takes_the_tighter_end_and_open_on_ties() {
+        let w = |lower, upper| TsWindow { lower, upper };
+        use Bound::{Excluded as X, Included as I, Unbounded as U};
+        let cases = [
+            (w(U, U), w(I(10), X(20)), w(I(10), X(20))),
+            (w(I(10), I(20)), w(X(10), X(20)), w(X(10), X(20))),
+            (w(X(10), X(20)), w(I(10), I(20)), w(X(10), X(20))),
+            (w(I(12), I(30)), w(X(10), X(20)), w(I(12), X(20))),
+            (w(I(5), U), w(U, I(8)), w(I(5), I(8))),
+        ];
+        for (a, b, want) in cases {
+            assert_eq!(a.intersect(&b), want, "{a:?} {b:?}");
+            assert_eq!(b.intersect(&a), want, "{b:?} {a:?}");
+        }
     }
 
     #[test]
