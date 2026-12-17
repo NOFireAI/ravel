@@ -1866,6 +1866,7 @@ dependencies = [
  "prost",
  "ravel-alerting",
  "ravel-catalog",
+ "ravel-codec",
  "ravel-commit",
  "ravel-cpu-gate",
  "ravel-fleet",
