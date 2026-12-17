@@ -664,6 +664,9 @@ A count index lives at
 a sibling of `l1/`, and is named by the compaction or rewrite record that
 publishes it (record field 12). It is deleted by the rules that delete the
 output's parts, each extended to that one key; there is no rule of its own.
+Count indexes exist for the logs signal only (ADR-5255 decision 1), so every
+`cidx/` LIST below runs on the logs signal and on no other: alerts, audit,
+metrics, profiles and spans issue the requests they did before.
 
 - **Unreferenced.** The unreferenced-part rule lists `cidx/` beside `l1/`
   and deletes an index key no record in its bucket names, under the same
@@ -713,8 +716,8 @@ Deletion bounds (ADR-5255 decision 8, amending ADR-4747 decision (e)):
 No writer emits index objects or records with field 12 yet (ADR-5255
 decision 12 orders readers and protection first). The server's maintain
 loop and the `ravel-cli` maintain commands run these rules today, so on a
-store written by this build the `cidx/` prefixes are empty, the extra LISTs
-find nothing and no delete outcome changes; that changes once the writer
+store written by this build the logs `cidx/` prefixes are empty, the extra
+LISTs find nothing and no delete outcome changes; that changes once the writer
 lands.
 
 ## Retention sweep order
