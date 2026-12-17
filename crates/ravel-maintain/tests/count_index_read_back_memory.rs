@@ -40,6 +40,9 @@ fn soup(seed: u64, bytes: usize) -> String {
     out
 }
 
+/// Row `i`'s body.
+type BodyOf = Box<dyn Fn(usize) -> String>;
+
 /// A part of [`BLOCKS`] blocks of [`BLOCK_ROWS`] rows, four blocks per row
 /// group, whose row `i` has body `body(i)`.
 fn part(body: impl Fn(usize) -> String) -> Vec<u8> {
@@ -135,7 +138,7 @@ fn block_peaks(object: &[u8]) -> Vec<(usize, u64, u64)> {
 #[test]
 fn read_back_memory_stays_within_each_block_bound() {
     let shared: Vec<String> = (0..4).map(|v| soup(100 + v, BODY_BYTES)).collect();
-    let kinds: [(&str, Box<dyn Fn(usize) -> String>, (Enc, bool)); 3] = [
+    let kinds: [(&str, BodyOf, (Enc, bool)); 3] = [
         (
             "plain",
             Box::new(|i| soup(i as u64, BODY_BYTES)),
