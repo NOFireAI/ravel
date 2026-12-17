@@ -6591,6 +6591,12 @@ impl PartSink<'_> {
                                 t.set_probe_bytes(0);
                             }
                             let (object, read) = read?;
+                            #[cfg(test)]
+                            if let (Some(report), Ok(outcome)) =
+                                (self.config.count_index_report.as_ref(), &read)
+                            {
+                                report.note_read_back(*outcome);
+                            }
                             if let Err(e) = read {
                                 tracing::warn!(
                                     tenant_hash = %self.bucket.tenant_hash.to_hex(),

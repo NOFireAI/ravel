@@ -97,6 +97,9 @@ struct ReportInner {
     /// Each probe-closed part's writer oracle, once enabled.
     #[cfg(test)]
     oracle: Mutex<Option<Vec<PartOracle>>>,
+    /// Each read-back that decoded without error, in close order.
+    #[cfg(test)]
+    read_backs: Mutex<Vec<ReadBackOutcome>>,
 }
 
 impl CountIndexReport {
@@ -169,6 +172,16 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn oracle(&self) -> Vec<PartOracle> {
         lock(&self.inner.oracle).clone().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_read_back(&self, outcome: ReadBackOutcome) {
+        lock(&self.inner.read_backs).push(outcome);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_backs(&self) -> Vec<ReadBackOutcome> {
+        lock(&self.inner.read_backs).clone()
     }
 
     /// Every output's result recorded so far, oldest first, leaving none.
