@@ -28,6 +28,7 @@ use ravel_codec::tokenizer::{TOKENIZER_ID, TokenizerId, for_each_token};
 use ravel_commit::publish::{self, RetryPolicy};
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_commit::{erasure, keys, signal};
+use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     ColumnSelection, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter, stream_attrs_bytes,
@@ -1774,67 +1775,749 @@ async fn stale_index_rejected_after_dreq_reaped() {
 }
 
 // ---------------------------------------------------------------------------
+// Block counts, ordinals and bounds
+
+/// `(13 s, 150 s]`: straddles [`window_parts`]' A, holds B, misses C.
+fn straddle() -> TsWindow {
+    TsWindow {
+        lower: Bound::Excluded(at(13)),
+        upper: Bound::Included(at(150)),
+    }
+}
+
+/// One output of `parts` (encoded by `rlog` every 3 records unless
+/// `objects` gives the bytes) in `HOUR`, indexed by `spec`, folded, with a
+/// windowless `.dreq` for `u2` (no row of `parts`) when `dreq`.
+async fn output_of(
+    parts: Vec<Vec<Row>>,
+    objects: Option<Vec<Vec<u8>>>,
+    spec: Option<&IndexSpec>,
+    dreq: bool,
+) -> (Arc<MemoryStore>, Output, i64) {
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    let objects = objects.unwrap_or_else(|| parts.iter().map(|rows| rlog(rows, 3)).collect());
+    let o = publish_objects(&store, HOUR, &[&input], objects, &parts, spec, created()).await;
+    if dreq {
+        publish_dreq(&store, E, "u2", (0, 0)).await;
+    }
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    (store, o, now)
+}
+
+/// Blocks 3, 1, 1 with OBJECTS stating 2, 2, 1, under a windowless `.dreq`:
+/// A straddles the window, so the reader reads its SKIP_IDX before choosing
+/// the verify list, finds 3 blocks where OBJECTS says 2, and the output
+/// scans as corrupt. Choosing the verify list from OBJECTS alone reads A's
+/// blocks 0 and 1 and B's block 0 and answers 5.
+#[tokio::test]
+async fn erasure_straddling_block_count_mismatch_is_corrupt() {
+    let spec = IndexSpec {
+        block_counts: Some(vec![2, 2, 1]),
+        ..IndexSpec::valid()
+    };
+    let (store, _, now) = output_of(window_parts(), None, Some(&spec), true).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_eq!(snapshot.pending_erasure.len(), 1);
+    let (p, _) = plan(&store, &snapshot, &parts, "error", straddle()).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{p:?}");
+    assert!(
+        out.detail.as_deref().unwrap_or("").contains("SKIP_IDX"),
+        "{out:?}"
+    );
+    assert!(p.verify.is_empty());
+    assert_eq!(p.covered_rows, 0);
+    assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
+}
+
+/// The same index with A and B wholly inside `[10 s, 150 s]`: the reader
+/// reads no SKIP_IDX, and hands each verify item OBJECTS' block count. A's
+/// real 3 against its listed 2 voids the output for the caller, which scans
+/// it: 12. Reading the verify items as they stand misses A's block 2 and
+/// names a block of B that does not exist: 9.
+#[tokio::test]
+async fn erasure_inside_block_count_mismatch_is_handed_to_the_caller() {
+    let spec = IndexSpec {
+        block_counts: Some(vec![2, 2, 1]),
+        ..IndexSpec::valid()
+    };
+    let (store, o, now) = output_of(window_parts(), None, Some(&spec), true).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(150)),
+    };
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::ErasurePending);
+    assert_eq!(out.skip_idx_reads.gets, 0);
+    assert_eq!(get_requests(&phases, QueryPhase::Plan), (0, 0));
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let c = segment_of(&snapshot, &o.parts[2]);
+    let mut segments = vec![a, b, c];
+    segments.sort_unstable();
+    assert_eq!(out.segments, segments);
+    let mut want = vec![(a, vec![0, 1], 2, 0), (b, vec![0, 1], 2, 0)];
+    want.sort();
+    let got: Vec<(usize, Vec<usize>, u64, usize)> = p
+        .verify
+        .iter()
+        .map(|v| (v.segment, v.blocks.clone(), v.listed_blocks, v.output))
+        .collect();
+    assert_eq!(got, want);
+    let mut as_listed = 0;
+    for v in &p.verify {
+        as_listed += count_rows(
+            &store,
+            &snapshot,
+            v.segment,
+            Some(&v.blocks),
+            b"error",
+            window,
+        )
+        .await;
+    }
+    assert_eq!(as_listed, 9);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 12);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 12);
+}
+
+/// OBJECTS lists C, B, A, the reverse of the record's part order, which is
+/// the order the snapshot serves them in; B holds no `error`. `[100 s,
+/// 250 s]` holds B and C whole and misses A: the index's ordinals give B 0
+/// and C 3. Ordinals laid out in snapshot order would read A's real blocks
+/// 1 and 2 for B and C, 6.
+#[tokio::test]
+async fn ordinals_follow_objects_order() {
+    let mut rows = window_parts();
+    rows[1] = (0..3).map(|i| row(at(100 + i), "warn b", "u1")).collect();
+    let objects: Vec<Vec<u8>> = rows.iter().map(|r| rlog(r, 3)).collect();
+    let spec = IndexSpec {
+        listed: Some(objects.iter().rev().cloned().collect()),
+        ..IndexSpec::valid()
+    };
+    let (store, o, now) = output_of(rows, Some(objects), Some(&spec), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let c = segment_of(&snapshot, &o.parts[2]);
+    assert!(a < b && b < c, "the snapshot serves A, B, C in that order");
+    let window = TsWindow {
+        lower: Bound::Included(at(100)),
+        upper: Bound::Included(at(250)),
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Covered);
+    assert!(!out.used_rows_total);
+    assert_eq!(out.covered_rows, 3);
+    assert!(p.scan.iter().all(|s| ![a, b, c].contains(&s.segment)));
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 3);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 3);
+}
+
+/// The window contract, by example: the scan of the statement filters
+/// `(13 s, 150 s]`, 8 rows. A reader given no window counts all 15 from
+/// `rows_total`. Given `[16 s, 150 s]` where the scan filters `(16 s,
+/// 150 s]`, it counts A's block 2 (16 to 18 s) whole, 3 rows, where the
+/// scan admits 2.
+#[tokio::test]
+async fn window_must_be_the_scans_row_filter() {
+    let (store, _, now) = window_output(&IndexSpec::valid()).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let scan_filter = straddle();
+    assert_eq!(full_scan(&store, &snapshot, "error", scan_filter).await, 8);
+    let (p, _) = plan(&store, &snapshot, &parts, "error", TsWindow::UNBOUNDED).await;
+    assert!(p.outputs[0].used_rows_total);
+    assert_eq!(
+        execute(&store, &snapshot, &p, "error", scan_filter).await,
+        15
+    );
+
+    let scan_filter = TsWindow {
+        lower: Bound::Excluded(at(16)),
+        upper: Bound::Included(at(150)),
+    };
+    let given = TsWindow {
+        lower: Bound::Included(at(16)),
+        ..scan_filter
+    };
+    assert_eq!(full_scan(&store, &snapshot, "error", scan_filter).await, 5);
+    let (p, _) = plan(&store, &snapshot, &parts, "error", given).await;
+    assert_eq!(p.covered_rows, 6);
+    assert_eq!(
+        execute(&store, &snapshot, &p, "error", scan_filter).await,
+        6
+    );
+    let (p, _) = plan(&store, &snapshot, &parts, "error", scan_filter).await;
+    assert_eq!(
+        execute(&store, &snapshot, &p, "error", scan_filter).await,
+        5
+    );
+}
+
+/// `object` with SKIP_IDX level-0 entry `block`'s time bounds replaced: the
+/// section is rewritten raw before the footer and the footer resealed, so
+/// the object is well formed and only that entry is malformed.
+fn with_skip_bounds(object: &[u8], block: usize, min_ts: i64, max_ts: i64) -> Vec<u8> {
+    use ravel_logseg::footer::{self, COMP_NONE, TRAILER_LEN, kind};
+    let mut f = footer::open(object).expect("footer");
+    let version = footer::trailer_version(object).expect("version");
+    let desc = *f.section(kind::SKIP_IDX).expect("SKIP_IDX");
+    let stored = &object[desc.offset as usize..(desc.offset + desc.len) as usize];
+    let raw = ravel_logseg::decode_section(stored, &desc, &RlogConfig::default()).expect("decode");
+    let mut skip = SkipIndex::decode(&raw, u64::MAX).expect("skip");
+    skip.l0[block].min_ts = min_ts;
+    skip.l0[block].max_ts = max_ts;
+    let raw = skip.encode();
+    let trailer = &object[object.len() - TRAILER_LEN..];
+    let footer_len = u32::from_le_bytes(trailer[..4].try_into().unwrap()) as usize;
+    let mut out = object[..object.len() - TRAILER_LEN - footer_len].to_vec();
+    let offset = out.len() as u64;
+    out.extend_from_slice(&raw);
+    for s in f.sections.iter_mut().filter(|s| s.kind == kind::SKIP_IDX) {
+        s.offset = offset;
+        s.len = raw.len() as u64;
+        s.crc32c = crc32c::crc32c(&raw);
+        s.comp = COMP_NONE;
+        s.uncomp_len = raw.len() as u64;
+    }
+    footer::write_footer_and_trailer_versioned(&mut out, &f, version);
+    out
+}
+
+/// A's block 1 (13 to 15 s) with stored bounds `min_ts > max_ts` has no
+/// usable bounds: it is an edge block, scanned, never counted whole or
+/// dropped. `(17 s, 14 s)` would pass a containment test that reads the
+/// bounds as written (9), `(200 s, 0 s)` a disjointness test that calls an
+/// inverted span empty (6); the scan gives 8.
+#[tokio::test]
+async fn block_without_usable_bounds_is_an_edge_block() {
+    for (min, max) in [(at(17), at(14)), (at(200), at(0))] {
+        let rows = window_parts();
+        let mut objects: Vec<Vec<u8>> = rows.iter().map(|r| rlog(r, 3)).collect();
+        objects[0] = with_skip_bounds(&objects[0], 1, min, max);
+        let (store, o, now) =
+            output_of(rows, Some(objects), Some(&IndexSpec::valid()), false).await;
+        let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+        let (p, _) = plan(&store, &snapshot, &parts, "error", straddle()).await;
+        assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered, "{p:?}");
+        let a = segment_of(&snapshot, &o.parts[0]);
+        let edge: Vec<&ScanBlocks> = p
+            .scan
+            .iter()
+            .filter(|s| s.segment == a)
+            .map(|s| &s.blocks)
+            .collect();
+        assert_eq!(edge, vec![&ScanBlocks::Blocks(vec![1])], "{min} {max}");
+        assert_eq!(p.covered_rows, 6, "A's block 2 and B");
+        assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+        assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
+    }
+}
+
+/// Decision 4 (c): the snapshot's level-1 `input_set_hash` for a served
+/// part differs from the index header's (which equals the reference's):
+/// corrupt, decided from the tail with no DICT read, and scanned.
+#[tokio::test]
+async fn snapshot_input_set_hash_mismatch_is_corrupt() {
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let (mut snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let all = TsWindow::UNBOUNDED;
+    let (p, _) = plan(&store, &snapshot, &parts, "error", all).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered);
+    let p1 = segment_of(&snapshot, &o.parts[0]);
+    let SegmentLevel::L1 { part_index, .. } = snapshot.segments[p1].level else {
+        panic!("P1 is a level-1 part");
+    };
+    snapshot.segments[p1].level = SegmentLevel::L1 {
+        input_set_hash: [0x5a; 32],
+        part_index,
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", all).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Corrupt);
+    assert!(
+        out.detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("input_set_hash"),
+        "{out:?}"
+    );
+    assert_eq!(out.index_reads.gets, 1);
+    assert_eq!(execute(&store, &snapshot, &p, "error", all).await, 3);
+    assert_eq!(full_scan(&store, &snapshot, "error", all).await, 3);
+}
+
+/// At or below the fetcher's block-range threshold (every fixture object,
+/// under the default) the straddling A's SKIP_IDX is not read: A is scanned
+/// whole, nothing is charged to the plan phase, and B alone is counted.
+#[tokio::test]
+async fn small_straddling_object_is_scanned_whole() {
+    let (store, o, now) = window_output(&IndexSpec::valid()).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let fetcher = LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>);
+    assert!(snapshot.segments[a].object_size <= fetcher.block_range_threshold());
+    let default = PlanOpts {
+        threshold: None,
+        tokenizer_ok: true,
+    };
+    let (p, phases) = plan_on(
+        store.clone(),
+        &snapshot,
+        &parts,
+        "error",
+        straddle(),
+        default,
+    )
+    .await;
+    let p = p.expect("plan");
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Covered);
+    assert_eq!(out.skip_idx_reads.gets, 0);
+    assert_eq!(get_requests(&phases, QueryPhase::Plan), (0, 0));
+    assert!(
+        p.scan
+            .iter()
+            .any(|s| s.segment == a && s.blocks == ScanBlocks::All),
+        "{p:?}"
+    );
+    assert_eq!(p.covered_rows, 3, "B");
+    assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+}
+
+/// Above the threshold, a straddling object whose trailer names a version
+/// this build does not read, with bytes that match its content hash, fails
+/// the plan as `UnsupportedVersion`, as its scan would, not as corruption.
+#[tokio::test]
+async fn skip_idx_version_refusal_is_settled() {
+    let version = ravel_logseg::footer::VERSION + 1;
+    assert!(!ravel_logseg::footer::SUPPORTED_VERSIONS.contains(version));
+    let rows = window_parts();
+    let plain: Vec<Vec<u8>> = rows.iter().map(|r| rlog(r, 3)).collect();
+    let mut stamped = plain.clone();
+    ravel_logseg::footer::rewrite_trailer_version(&mut stamped[0], version).expect("stamp");
+    let spec = IndexSpec {
+        listed: Some(plain),
+        hashes: Some(
+            stamped
+                .iter()
+                .map(|o| *blake3::hash(o).as_bytes())
+                .collect(),
+        ),
+        ..IndexSpec::valid()
+    };
+    let (store, _, now) = output_of(rows, Some(stamped), Some(&spec), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let (p, _) = plan_on(
+        store.clone(),
+        &snapshot,
+        &parts,
+        "error",
+        straddle(),
+        RANGED,
+    )
+    .await;
+    let err = p.expect_err("A's version is refused");
+    assert!(
+        matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
+        "{err:?}"
+    );
+}
+
+/// Each read step's GET failing with something other than `NotFound`: an
+/// index read makes its output corrupt, with the store's words and the
+/// reads made so far; a SKIP_IDX read fails the plan, as the scan of that
+/// object would fail.
+#[tokio::test]
+async fn get_failure_at_each_read_step() {
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    };
+    let faulted = |store: &Arc<MemoryStore>, key: &str, nth: Option<u64>| {
+        let rule =
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into())).with_key_contains(key);
+        let rule = match nth {
+            Some(n) => rule.with_occurrence(Occurrence::Nth(n)),
+            None => rule,
+        };
+        Arc::new(FaultStore::new(
+            store.clone(),
+            FaultPlan::default().with_rule(rule),
+        ))
+    };
+    let all = TsWindow::UNBOUNDED;
+    let p1_only = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Excluded(at(20)),
+    };
+    // (step, window, nth GET of the index, reads made)
+    for (step, window, nth) in [("tail", all, 1), ("DICT", all, 2), ("payload", p1_only, 3)] {
+        let (store, _, now) = one_output(Some(&IndexSpec::valid()), false).await;
+        let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+        let fault = faulted(&store, ".cidx", Some(nth));
+        let (p, _) = plan_on(fault.clone(), &snapshot, &parts, "error", window, RANGED).await;
+        let p = p.expect("an index read decides its output");
+        assert_eq!(
+            fault.fault_count(Op::Get, FaultKind::Permanent),
+            1,
+            "{step}"
+        );
+        let out = &p.outputs[0];
+        assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{step}");
+        assert!(
+            out.detail.as_deref().unwrap_or("").contains("GET failed"),
+            "{step}: {out:?}"
+        );
+        assert_eq!(out.index_reads.gets, nth, "{step}");
+        assert_eq!(
+            execute(&store, &snapshot, &p, "error", window).await,
+            full_scan(&store, &snapshot, "error", window).await,
+            "{step}"
+        );
+    }
+
+    // The NeedMore read.
+    let spec = IndexSpec {
+        phantoms: 2_000,
+        ..IndexSpec::valid()
+    };
+    let (store, _, now) = one_output(Some(&spec), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let fault = faulted(&store, ".cidx", Some(2));
+    let (p, _) = plan_on(fault.clone(), &snapshot, &parts, "error", all, RANGED).await;
+    let p = p.expect("plan");
+    assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Corrupt);
+    assert!(
+        p.outputs[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("GET failed")
+    );
+    assert_eq!(p.outputs[0].index_reads.gets, 2);
+
+    // SKIP_IDX of the straddling A.
+    let (store, o, now) = window_output(&IndexSpec::valid()).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let a = &snapshot.segments[segment_of(&snapshot, &o.parts[0])].data_object_key;
+    let fault = faulted(&store, a, None);
+    let (p, _) = plan_on(
+        fault.clone(),
+        &snapshot,
+        &parts,
+        "error",
+        straddle(),
+        RANGED,
+    )
+    .await;
+    let err = p.expect_err("a failed SKIP_IDX read fails the plan");
+    assert!(fault.fault_count(Op::Get, FaultKind::Permanent) >= 1);
+    assert!(matches!(err, LogFetchError::Store { .. }), "{err:?}");
+}
+
+/// The process-start check finds this build's tokenizer tables differ from
+/// `TOKENIZER_ID`: every claimed index is incompatible with no read, and
+/// the output is scanned.
+#[tokio::test]
+async fn tokenizer_mismatch_at_process_start() {
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let all = TsWindow::UNBOUNDED;
+    let mismatch = PlanOpts {
+        threshold: Some(0),
+        tokenizer_ok: false,
+    };
+    let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", all, mismatch).await;
+    let p = p.expect("plan");
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Incompatible);
+    assert_eq!(p.outputs[0].index_reads.gets, 0);
+    assert_eq!(get_requests(&phases, QueryPhase::Probe), (0, 0));
+    for part in &o.parts {
+        let s = segment_of(&snapshot, part);
+        assert!(
+            p.scan
+                .iter()
+                .any(|i| i.segment == s && i.blocks == ScanBlocks::All)
+        );
+    }
+    assert_eq!(execute(&store, &snapshot, &p, "error", all).await, 3);
+}
+
+/// `Place::Forced`: OBJECTS lists P1, P2 and P3, the snapshot serves all
+/// three, but P3 does not come from the folded parts (a token-resolved part,
+/// added here by hand). P3 is scanned whole and not counted, so `rows_total`
+/// is not used and the index counts P1 and P2 only.
+#[tokio::test]
+async fn forced_object_is_scanned_not_counted() {
+    let p3_rows = vec![row(at(25), "p3 error", "u1")];
+    let p3 = rlog(&p3_rows, 2);
+    let objects = vec![rlog(&p1_rows(), 2), rlog(&p2_rows(), 2), p3.clone()];
+    let spec = IndexSpec {
+        listed: Some(objects),
+        ..IndexSpec::valid()
+    };
+    let (store, o, now) = one_output(Some(&spec), false).await;
+    let (mut snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let p1 = segment_of(&snapshot, &o.parts[0]);
+    let key = "t/forced/p3.rlog".to_string();
+    store
+        .put(&key, Bytes::from(p3.clone()), PutOptions::default())
+        .await
+        .expect("put P3");
+    let mut forced = snapshot.segments[p1].clone();
+    forced.data_object_key = key;
+    forced.content_hash = *blake3::hash(&p3).as_bytes();
+    forced.object_size = p3.len() as u64;
+    forced.min_event_ts_ns = at(25);
+    forced.max_event_ts_ns = at(25);
+    snapshot.segments.push(forced);
+    let p3_segment = snapshot.segments.len() - 1;
+    let groups = parts.count_index_groups(&snapshot);
+    assert_eq!(groups[0].other_hashes, vec![*blake3::hash(&p3).as_bytes()]);
+
+    let all = TsWindow::UNBOUNDED;
+    let (p, _) = plan(&store, &snapshot, &parts, "error", all).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Covered, "{p:?}");
+    assert!(!out.used_rows_total);
+    assert_eq!(out.covered_rows, 3, "P1 and P2");
+    assert!(
+        p.scan
+            .iter()
+            .any(|s| s.segment == p3_segment && s.blocks == ScanBlocks::All)
+    );
+    assert_eq!(execute(&store, &snapshot, &p, "error", all).await, 4);
+    assert_eq!(full_scan(&store, &snapshot, "error", all).await, 4);
+}
+
+// ---------------------------------------------------------------------------
 // The property
 
 const WORDS: [&str; 4] = ["error", "warn", "disk", "ERROR!"];
 
+/// How one group's index is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// No reference.
+    Missing,
+    /// Built from the group's own parts.
+    Valid,
+    /// Valid, with the query token left out of the vocabulary.
+    Unindexed,
+    /// OBJECTS lists an object the group does not serve.
+    Stale,
+    /// Stamped under another tokenizer identifier.
+    Incompatible,
+    /// One byte longer than the reference says.
+    Corrupt,
+    /// A second record in the bucket, with its own index.
+    Overlapping,
+}
+
+const KINDS: [Kind; 7] = [
+    Kind::Missing,
+    Kind::Valid,
+    Kind::Unindexed,
+    Kind::Stale,
+    Kind::Incompatible,
+    Kind::Corrupt,
+    Kind::Overlapping,
+];
+
+/// One row: seconds after the previous row (0 is a tie), word indexes, and
+/// whether its user is the one a `.dreq` erases.
+type RowCase = (i64, Vec<usize>, bool);
+
+#[derive(Debug, Clone)]
+struct GroupCase {
+    parts: Vec<Vec<RowCase>>,
+    block: usize,
+    kind: Kind,
+}
+
 #[derive(Debug, Clone)]
 struct Case {
-    /// Per part: per row, (seconds after the previous row, word indexes,
-    /// erased user).
-    parts: Vec<Vec<(i64, Vec<usize>, bool)>>,
-    block: usize,
-    /// 0 none, 1 valid without `error`, 2 stale, 3 incompatible, 4 and
-    /// above valid.
-    index: u8,
+    /// Folded groups, in ingest hours `HOUR`, `HOUR + 1`, and so on.
+    folded: Vec<GroupCase>,
+    /// A group in the hour above the watermark, served from a listing: its
+    /// index is valid and never collected.
+    listed: Option<GroupCase>,
     late: Option<Vec<usize>>,
     /// 0 and 1 none, 2 windowless, 3 windowed.
     dreq: u8,
-    dreq_window: (i64, i64),
-    lower: (u8, i64),
-    upper: (u8, i64),
+    /// (row pick for the start, length in seconds).
+    dreq_window: (usize, i64),
+    /// (0 unbounded, 1 closed, 2 open; row pick; seconds added, -1 to 1):
+    /// bounds land on row timestamps or next to them.
+    lower: (u8, usize, i64),
+    upper: (u8, usize, i64),
+    /// A resolve range between two picked rows, pruning the parts outside
+    /// it, in place of the whole range.
+    prune: Option<(usize, usize)>,
     word: usize,
+    /// Every object routed ranged (threshold 0), or the default threshold,
+    /// under which every fixture object is read whole.
+    ranged: bool,
 }
 
-fn case() -> impl Strategy<Value = Case> {
+fn group_case() -> impl Strategy<Value = GroupCase> {
     let row = (
-        1i64..20,
+        0i64..4,
         prop::collection::vec(0usize..4, 1..4),
         any::<bool>(),
     );
     (
-        prop::collection::vec(prop::collection::vec(row, 1..9), 1..4),
-        1usize..5,
-        0u8..8,
+        prop::collection::vec(prop::collection::vec(row, 1..7), 1..4),
+        1usize..4,
+        prop::sample::select(KINDS.to_vec()),
+    )
+        .prop_map(|(parts, block, kind)| GroupCase { parts, block, kind })
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let bound = (0u8..3, any::<usize>(), -1i64..2);
+    (
+        prop::collection::vec(group_case(), 1..4),
+        prop::option::weighted(0.3, group_case()),
         prop::option::of(prop::collection::vec(0usize..4, 1..3)),
         0u8..4,
-        (0i64..200, 1i64..100),
-        // Bounds land among the rows (5 s to about 250 s) most of the time.
-        (0u8..3, 0i64..160),
-        (0u8..3, 20i64..220),
+        (any::<usize>(), 1i64..60),
+        bound.clone(),
+        bound,
+        prop::option::weighted(0.25, (any::<usize>(), any::<usize>())),
         0usize..2,
+        any::<bool>(),
     )
         .prop_map(
-            |(parts, block, index, late, dreq, dreq_window, lower, upper, word)| Case {
-                parts,
-                block,
-                index,
+            |(folded, listed, late, dreq, dreq_window, lower, upper, prune, word, ranged)| Case {
+                folded,
+                listed,
                 late,
                 dreq,
                 dreq_window,
                 lower,
                 upper,
+                prune,
                 word,
+                ranged,
             },
         )
 }
 
-fn bound(kind: u8, secs: i64) -> Bound<i64> {
-    match kind {
-        0 => Bound::Unbounded,
-        1 => Bound::Included(at(secs)),
-        _ => Bound::Excluded(at(secs)),
+/// Every object a case published: its content hash and its rows.
+type Published = Vec<([u8; 32], Vec<Row>)>;
+
+/// Publishes `group` in `hour` with its rows from `*ts` on, and its index by
+/// kind. Returns the record's part objects.
+#[allow(clippy::too_many_arguments)]
+async fn publish_group(
+    store: &MemoryStore,
+    hour: u32,
+    group: &GroupCase,
+    kind: Kind,
+    created: i64,
+    ts: &mut i64,
+    seq: &mut u64,
+    word: &str,
+    published: &mut Published,
+) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<Row>> = group
+        .parts
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|(step, words, erased)| {
+                    *ts += step;
+                    row(at(*ts), &body(words), if *erased { "u2" } else { "u1" })
+                })
+                .collect()
+        })
+        .collect();
+    let input_rows = vec![row(at(1), "input", "u1")];
+    let input = publish_l0(store, *seq, hour, created, &input_rows).await;
+    *seq += 1;
+    published.push((*blake3::hash(&rlog(&input_rows, 3)).as_bytes(), input_rows));
+    let objects: Vec<Vec<u8>> = parts.iter().map(|r| rlog(r, group.block)).collect();
+    let spec = match kind {
+        Kind::Missing => None,
+        Kind::Valid | Kind::Corrupt | Kind::Overlapping => Some(IndexSpec::valid()),
+        Kind::Unindexed => Some(IndexSpec::without(word)),
+        Kind::Stale => Some(IndexSpec {
+            listed: Some(vec![rlog(&[row(at(3), "error phantom", "u1")], 2)]),
+            ..IndexSpec::valid()
+        }),
+        Kind::Incompatible => Some(IndexSpec {
+            tokenizer: TokenizerId {
+                rules: TOKENIZER_ID.rules + 1,
+                ..TOKENIZER_ID
+            },
+            ..IndexSpec::valid()
+        }),
+    };
+    let out = publish_objects(
+        store,
+        hour,
+        &[&input],
+        objects.clone(),
+        &parts,
+        spec.as_ref(),
+        created + 1_000,
+    )
+    .await;
+    for (object, rows) in objects.iter().zip(parts) {
+        published.push((*blake3::hash(object).as_bytes(), rows));
     }
+    if kind == Kind::Corrupt {
+        let index = out.index.as_ref().expect("index");
+        let mut bytes = index.bytes.clone();
+        bytes.push(0);
+        store
+            .put(&index.key, Bytes::from(bytes), PutOptions::default())
+            .await
+            .expect("put corrupt index");
+    }
+    if kind == Kind::Overlapping {
+        *ts += 1;
+        let extra = vec![row(at(*ts), "error warn extra", "u1")];
+        let other_rows = vec![row(at(2), "other", "u1")];
+        let other = publish_l0(store, *seq, hour, created, &other_rows).await;
+        *seq += 1;
+        published.push((*blake3::hash(&rlog(&other_rows, 3)).as_bytes(), other_rows));
+        let object = rlog(&extra, 2);
+        published.push((*blake3::hash(&object).as_bytes(), extra.clone()));
+        publish_objects(
+            store,
+            hour,
+            &[&other],
+            vec![object],
+            &[extra],
+            Some(&IndexSpec::valid()),
+            created + 1_000,
+        )
+        .await;
+    }
+    objects
+}
+
+/// Whether the builder's CI(1/16) rule keeps `token` over `objects`.
+fn in_vocabulary(objects: &[Vec<u8>], token: &[u8]) -> bool {
+    let (mut blocks, mut df) = (0u64, 0u64);
+    for object in objects {
+        for (_, rows) in blocks_of(object) {
+            blocks += 1;
+            df += u64::from(
+                rows.iter()
+                    .any(|r| distinct_tokens(&r.body).contains(token)),
+            );
+        }
+    }
+    df > 0 && df * CI_DIVISOR > blocks
 }
 
 fn body(words: &[usize]) -> String {
@@ -1845,104 +2528,234 @@ fn body(words: &[usize]) -> String {
         .join(" ")
 }
 
-async fn run_case(case: Case) {
+/// Runs one case and returns every output's outcome.
+async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
     let store = Arc::new(MemoryStore::new());
-    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
-    let mut ts = 5;
-    let parts: Vec<Vec<Row>> = case
-        .parts
-        .iter()
-        .map(|rows| {
-            rows.iter()
-                .map(|(step, words, erased)| {
-                    ts += step;
-                    row(at(ts), &body(words), if *erased { "u2" } else { "u1" })
-                })
-                .collect()
-        })
-        .collect();
-    let spec = match case.index {
-        0 => None,
-        1 => Some(IndexSpec::without("error")),
-        2 => Some(IndexSpec {
-            listed: Some(vec![rlog(&[row(at(3), "error phantom", "u1")], 2)]),
-            ..IndexSpec::valid()
-        }),
-        3 => Some(IndexSpec {
-            tokenizer: TokenizerId {
-                rules: 9,
-                ..TOKENIZER_ID
-            },
-            ..IndexSpec::valid()
-        }),
-        _ => Some(IndexSpec::valid()),
-    };
-    publish_compaction(&store, HOUR, &[&input], &parts, case.block, spec.as_ref()).await;
-    if let Some(words) = &case.late {
-        publish_l0(
+    let word = ["error", "warn"][case.word];
+    let token = QueryToken::from_word(word).expect("one token");
+    let mut published: Published = Vec::new();
+    let mut ts = 5i64;
+    let mut seq = 1u64;
+    // The fold publishes its tail object in `last` and seals every hour
+    // through it; `last + 1` is above the watermark.
+    let last = HOUR + case.folded.len() as u32;
+    let mut groups: BTreeMap<u32, (Kind, Vec<Vec<u8>>)> = BTreeMap::new();
+    for (g, group) in case.folded.iter().enumerate() {
+        let hour = HOUR + g as u32;
+        let created = created() + i64::from(hour - HOUR) * NS_PER_HOUR;
+        let objects = publish_group(
             &store,
-            2,
-            HOUR,
-            created() + 1_000,
-            &[row(at(ts + 1), &body(words), "u2")],
+            hour,
+            group,
+            group.kind,
+            created,
+            &mut ts,
+            &mut seq,
+            word,
+            &mut published,
+        )
+        .await;
+        groups.insert(hour, (group.kind, objects));
+    }
+    if let Some(group) = &case.listed {
+        let hour = last + 1;
+        let created = i64::from(hour) * NS_PER_HOUR + 10 * 60 * NS_PER_SEC;
+        publish_group(
+            &store,
+            hour,
+            group,
+            Kind::Valid,
+            created,
+            &mut ts,
+            &mut seq,
+            word,
+            &mut published,
         )
         .await;
     }
-    match case.dreq {
-        0 | 1 => {}
+    if let Some(words) = &case.late {
+        ts += 1;
+        let late = vec![row(at(ts), &body(words), "u2")];
+        publish_l0(&store, seq, HOUR, created() + 1_000, &late).await;
+        published.push((*blake3::hash(&rlog(&late, 3)).as_bytes(), late));
+    }
+    let mut all_ts: Vec<i64> = published
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|r| r.ts))
+        .filter(|&t| t >= at(5))
+        .collect();
+    all_ts.sort_unstable();
+    let pick = |i: usize| all_ts[i % all_ts.len()];
+    let dreq = match case.dreq {
+        0 | 1 => None,
         2 => {
             publish_dreq(&store, E, "u2", (0, 0)).await;
+            Some(None)
         }
         _ => {
-            let (start, len) = case.dreq_window;
-            publish_dreq(&store, E, "u2", (at(start), at(start + len))).await;
+            let start = pick(case.dreq_window.0);
+            let end = start + case.dreq_window.1 * NS_PER_SEC;
+            publish_dreq(&store, E, "u2", (start, end)).await;
+            Some(Some((start, end)))
+        }
+    };
+    let tail = vec![row(
+        i64::from(last) * NS_PER_HOUR + NS_PER_SEC,
+        "tail row",
+        "t",
+    )];
+    published.push((*blake3::hash(&rlog(&tail, 3)).as_bytes(), tail));
+    let now = fold_through(&store, last, 90).await;
+    let range = match case.prune {
+        None => whole_range(now),
+        Some((a, b)) => TimeRange {
+            start_ns: pick(a).min(pick(b)),
+            end_ns: pick(a).max(pick(b)) + 1,
+        },
+    };
+    let (snapshot, parts) = resolve(&store, range, now).await;
+    let edge = |(kind, i, secs): (u8, usize, i64)| match kind {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(pick(i) + secs * NS_PER_SEC),
+        _ => Bound::Excluded(pick(i) + secs * NS_PER_SEC),
+    };
+    let window = TsWindow {
+        lower: edge(case.lower),
+        upper: edge(case.upper),
+    };
+    let opts = PlanOpts {
+        threshold: if case.ranged { Some(0) } else { None },
+        tokenizer_ok: true,
+    };
+    let (p, _) = plan_on(store.clone(), &snapshot, &parts, word, window, opts).await;
+    let p = p.expect("plan");
+
+    // One output per hour the snapshot serves a level-1 part of, each with
+    // the reason its index's construction dictates.
+    let served_l1 = |hour: u32| {
+        snapshot.segments.iter().filter(move |s| {
+            s.ingest_hour_bucket == hour && matches!(s.level, SegmentLevel::L1 { .. })
+        })
+    };
+    let hours: BTreeSet<u32> = snapshot
+        .segments
+        .iter()
+        .filter(|s| matches!(s.level, SegmentLevel::L1 { .. }))
+        .map(|s| s.ingest_hour_bucket)
+        .collect();
+    let reported: BTreeSet<u32> = p.outputs.iter().map(|o| o.ingest_hour).collect();
+    assert!(reported.is_superset(&hours), "{case:?}\n{p:?}");
+    for out in &p.outputs {
+        // A folded group whose parts the resolve pruned is still a group.
+        if !hours.contains(&out.ingest_hour) {
+            assert!(groups.contains_key(&out.ingest_hour), "{case:?}\n{p:?}");
+            assert!(out.segments.is_empty(), "{case:?}\n{p:?}");
         }
     }
-    let now = fold_through(&store, HOUR + 1, 90).await;
-    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
-    let window = TsWindow {
-        lower: bound(case.lower.0, case.lower.1),
-        upper: bound(case.upper.0, case.upper.1),
+    for out in &p.outputs {
+        let want = match groups.get(&out.ingest_hour) {
+            None => CountIndexOutcome::NotCollected,
+            Some((Kind::Missing, _)) => CountIndexOutcome::Missing,
+            Some((Kind::Stale, _)) => CountIndexOutcome::Stale,
+            Some((Kind::Incompatible, _)) => CountIndexOutcome::Incompatible,
+            Some((Kind::Corrupt, _)) => CountIndexOutcome::Corrupt,
+            Some((Kind::Overlapping, _)) => CountIndexOutcome::Overlapping,
+            Some((Kind::Unindexed, _)) => CountIndexOutcome::Unindexed,
+            Some((Kind::Valid, objects)) => {
+                let (min, max) = served_l1(out.ingest_hour)
+                    .fold((i64::MAX, i64::MIN), |(lo, hi), s| {
+                        (lo.min(s.min_event_ts_ns), hi.max(s.max_event_ts_ns))
+                    });
+                if !in_vocabulary(objects, token.as_bytes()) {
+                    CountIndexOutcome::Unindexed
+                } else if snapshot
+                    .pending_erasure
+                    .iter()
+                    .any(|r| ravel_maintain::erasure_rewrite::bucket_may_overlap(min, max, r))
+                {
+                    CountIndexOutcome::ErasurePending
+                } else {
+                    CountIndexOutcome::Covered
+                }
+            }
+        };
+        assert_eq!(
+            out.outcome, want,
+            "hour {}\n{case:?}\n{p:?}",
+            out.ingest_hour
+        );
+    }
+
+    // The oracle: every served segment's rows, from what this case wrote,
+    // under the window and the `.dreq` checked here.
+    let erased = |r: &Row| match dreq {
+        None => false,
+        Some(None) => r.user == "u2",
+        Some(Some((start, end))) => r.user == "u2" && start <= r.ts && r.ts < end,
     };
-    let word = ["error", "warn"][case.word];
-    let (p, _) = plan(&store, &snapshot, &parts, word, window).await;
-    assert_eq!(p.outputs.len(), 1);
-    let outcome = p.outputs[0].outcome;
-    match case.index {
-        0 => assert_eq!(outcome, CountIndexOutcome::Missing),
-        1 if word == "error" => assert_eq!(outcome, CountIndexOutcome::Unindexed),
-        2 => assert_eq!(outcome, CountIndexOutcome::Stale),
-        3 => assert_eq!(outcome, CountIndexOutcome::Incompatible),
-        _ if outcome == CountIndexOutcome::Unindexed => {}
-        // A windowless request overlaps every output; none overlaps none.
-        _ if case.dreq == 2 => assert_eq!(outcome, CountIndexOutcome::ErasurePending),
-        _ if case.dreq < 2 => assert_eq!(outcome, CountIndexOutcome::Covered),
-        _ => assert!(matches!(
-            outcome,
-            CountIndexOutcome::Covered | CountIndexOutcome::ErasurePending
-        )),
+    let mut oracle = 0u64;
+    for s in &snapshot.segments {
+        let (_, rows) = published
+            .iter()
+            .find(|(h, _)| *h == s.content_hash)
+            .expect("every served segment was published here");
+        oracle += rows
+            .iter()
+            .filter(|r| {
+                admits(window, r.ts)
+                    && !erased(r)
+                    && distinct_tokens(&r.body).contains(token.as_bytes())
+            })
+            .count() as u64;
     }
     assert_eq!(
-        execute(&store, &snapshot, &p, word, window).await,
         full_scan(&store, &snapshot, word, window).await,
+        oracle,
+        "{case:?}"
+    );
+    assert_eq!(
+        execute(&store, &snapshot, &p, word, window).await,
+        oracle,
         "{case:?}\n{p:?}"
     );
+    p.outputs.iter().map(|o| o.outcome).collect()
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig {
+/// Random corpora over several groups, windows with ties at block and window
+/// edges, every outcome, pruned resolves and pending erasure: covered +
+/// scanned + verified equals the oracle, and each output's reason is the one
+/// its fixture dictates. Every outcome must occur in the run.
+#[test]
+fn count_index_exact_against_scan() {
+    use proptest::test_runner::{Config, TestRunner};
+    let mut runner = TestRunner::new(Config {
         cases: 256,
-        ..ProptestConfig::default()
-    })]
-
-    /// Random corpora, windows, index coverage and pending erasure:
-    /// covered + scanned + verified equals a full scan.
-    #[test]
-    fn count_index_exact_against_scan(case in case()) {
-        tokio::runtime::Builder::new_current_thread()
+        source_file: Some(file!()),
+        ..Config::default()
+    });
+    let mix: std::sync::Mutex<BTreeMap<&'static str, u64>> = Default::default();
+    let result = runner.run(&case(), |case| {
+        let outcomes = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(run_case(case));
+        let mut mix = mix.lock().expect("mix");
+        for o in outcomes {
+            *mix.entry(o.name()).or_default() += 1;
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    let mix = mix.into_inner().expect("mix");
+    eprintln!("outcome mix: {mix:?}");
+    for o in CountIndexOutcome::ALL {
+        assert!(
+            mix.get(o.name()).copied().unwrap_or(0) > 0,
+            "{} never occurred: {mix:?}",
+            o.name()
+        );
     }
 }
