@@ -4201,7 +4201,7 @@ fn render_ipcrypt_values_family(
 /// `ravel_ingest_logs_direct_decode_requests_total` and
 /// `ravel_ingest_logs_direct_decode_fallbacks_total` (ADR-5213), the second
 /// one sample per [`crate::logs_direct::FallbackReason`], zeros included.
-/// Rendered with the flag off too, where both stay at zero. No `tenant_hash`:
+/// Rendered under `--logs-direct-decode=false` too, where both stay at zero. No `tenant_hash`:
 /// the counters are process-wide.
 fn render_logs_direct_decode_families(
     out: &mut String,

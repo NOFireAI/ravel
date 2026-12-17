@@ -2693,7 +2693,7 @@ pub async fn start_with_ipcrypt(
         cache,
         heartbeat,
         ipcrypt,
-        logs_direct::DirectDecode::Off,
+        logs_direct::DirectDecode::On,
         startup_retry::StartupRetry::disabled(),
     )
     .await?;
@@ -2720,7 +2720,7 @@ pub async fn start_with_heartbeat(
         cache,
         heartbeat,
         ipcrypt::IpcryptPolicy::disabled(),
-        logs_direct::DirectDecode::Off,
+        logs_direct::DirectDecode::On,
         startup_retry::StartupRetry::disabled(),
     )
     .await
@@ -2759,7 +2759,7 @@ fn spawn_decoded_cache_sweeper(cache: &Arc<ravel_logseg::decoded_cache::DecodedC
 ///
 /// `logs_direct_decode` is `--logs-direct-decode`: whether `POST /v1/logs`
 /// walks a request straight into columnar pieces ([`logs_direct`]). The other
-/// `start` variants pass [`logs_direct::DirectDecode::Off`], the flag's
+/// `start` variants pass [`logs_direct::DirectDecode::On`], the flag's
 /// default.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_with_heartbeat_and_ipcrypt(

@@ -231,7 +231,8 @@ flowchart TB
    `--logs-direct-decode`), selects the direct path. It is off
    by default when T5 lands. T8 turns it on by default once T6's paired
    bench meets the registered saving and the T7 cluster run has measured
-   the path, flag off against flag on, on one image.
+   the path, flag off against flag on, on one image. T8 has done so: see
+   the default-on amendment below.
 9. **Expected effect.** On the bench host the saving is 2.67 µs/line for
    identity bodies, which the cluster benchmark sends, and 3.63 for gzip:
    17.7% and 20.9% of the decode-to-object stage (comment 7734732453).
@@ -440,7 +441,7 @@ the cap sends every request to the row path).
 <!-- amendment-applies: sections="Today's path|Decision|Consequences" pointer="server wiring amendment" -->
 
 T5 wires the walker into `POST /v1/logs` behind `--logs-direct-decode`, off
-by default. docs/ingest.md, "Direct decode of OTLP/HTTP logs", gives the
+by default (the default-on amendment below turns it on). docs/ingest.md, "Direct decode of OTLP/HTTP logs", gives the
 steps and the fallbacks. This amendment records what the wiring settled.
 The change moved the server code that "Today's path" and decisions 2 and 5
 cite, so those citations now give its lines after this change. Every other
@@ -610,3 +611,55 @@ The probe asserts the coalesced figure at or under the uncoalesced one
 plus 2%, and the objects equal. The ingest shape's pieces are not merged
 under the 64-cell rule, so its two arms do the same work and their
 difference is noise.
+
+## Amendment (2026-12-17): the default-on amendment (#5226)
+
+<!-- amendment-applies: sections="Decision" pointer="default-on amendment" -->
+
+T8 turns `--logs-direct-decode` on by default. A server started without
+the flag now writes `POST /v1/logs` on the direct path, and so does every
+`ravel_server::start` variant that takes no switch.
+`--logs-direct-decode=false` is the way back to the row path, and the bare
+flag still means on. Decision 8 set the gate: T6's paired bench meeting the
+registered saving and T7 measuring the path, flag off against flag on, on
+one image. Both are done. T8's task row asks for lower ingest vCPU per
+line, equal objects, and drops no higher than flag off. T7 measured the
+first and the third. Equal objects comes from T6's paired bench (PR 5301),
+not from the cluster run, which checked stored rows against accepted lines
+instead.
+
+**Evidence.** T7 ran at 140k lines/s on one n2d-standard-8 with compaction
+running:
+
+| Figure | Flag off | Flag on | Source |
+|---|---|---|---|
+| Lines dropped per hour | 8.8% to 10.6% in every compaction hour | 0 in every hour | T7 readout, issue 5225 |
+| Wall time of the four compaction units of a full ingest hour | 4,095 s, at 8.13 µs/row | 3,179 s and 3,197 s, at 6.31 and 6.34 µs/row | T7 readout, issue 5225 |
+| Server CPU before compaction | 3.91 vCPU | 2.76 vCPU (29.4% less) | T7 readout, issue 5225 |
+| Process CPU saving per line, cluster identity shape | n/a | 25.4% | T6, PR 5301 |
+
+Stored rows equalled accepted lines exactly on every arm, with 0
+direct-path fallbacks over 1,287,309 requests and 0 record-cache declines
+(T7 readout, issue 5225). Objects were byte-equal with the flag on and off
+(T6, PR 5301). The sparse-shape memory gate holds since the coalesced
+pieces amendment above (#5285).
+
+Two T7 figures missed their pre-registered bands (T7 readout, issue
+5225). Server CPU before compaction fell by 1.15 vCPU against a band of
+0.35 to 0.90. That band was set in absolute µs/line from the bench host;
+as a share of the flag-off arm the saving matches T6. Peak server RSS was
+6.42 GiB with the flag on and 5.99 GiB with it off, against a 6 GiB band.
+The band's 4.8 GiB baseline had no source, and the previous cluster run
+peaked at 5.44 to 6.52 GiB on the same series. The flag-on arm's RSS was
+still rising when its five-hour hold ended, so the run does not show
+where it levels off.
+
+**Tests.** `ravel_server::config::tests::logs_direct_decode_is_on_by_default`
+is T8's acceptance test. `bare_logs_direct_decode_flag_is_on` and
+`logs_direct_decode_false_turns_it_off` pin the two explicit forms.
+`http_export_round_trips_to_a_durable_rlog_object`
+(services/ravel-server/tests/log_ingest_e2e.rs) starts a server with no
+switch and counts its request on
+`ravel_ingest_logs_direct_decode_requests_total`, with every fallback
+reason at 0. `logs_direct_decode_on_and_off_agree_end_to_end` still runs
+both arms.
