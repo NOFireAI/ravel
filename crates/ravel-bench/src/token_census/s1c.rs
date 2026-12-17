@@ -105,6 +105,17 @@ pub const S1C_STOP_SHARE: f64 = 0.04;
 /// Build CPU over the same encode without the sink, µs per row.
 pub const S1C_GO_CPU_US_PER_ROW: f64 = 2.5;
 pub const S1C_STOP_CPU_US_PER_ROW: f64 = 4.0;
+/// Rows per thousand of an output whose input order is in doubt (ordered
+/// outside the output's ingest hour, or by event time), at or under which
+/// the order row may go; above it the cut is not ingest order and the cell
+/// is between.
+pub const S1C_ORDER_MAX_PER_MILLE: u64 = 1;
+
+/// True when `count` of an output's `rows` is at most
+/// [`S1C_ORDER_MAX_PER_MILLE`] per thousand of them.
+pub fn order_within(count: u64, rows: u64) -> bool {
+    u128::from(count) * 1_000 <= u128::from(rows) * u128::from(S1C_ORDER_MAX_PER_MILLE)
+}
 
 /// Why S1c could not run a cell.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -873,6 +884,7 @@ pub struct S1cSeed {
     keys: Vec<(i64, u64)>,
     scanned: Vec<String>,
     ts_fallback_rows: u64,
+    out_of_hour_rows: u64,
     plan: Option<SeedPlan>,
     routed: usize,
     ordinal: u64,
@@ -904,6 +916,9 @@ pub struct SeededOutput {
     pub input_rows_max: u64,
     /// Rows ordered by their event timestamp, their observed one being zero.
     pub ts_fallback_rows: u64,
+    /// Rows whose [`ingest_order_ts`] falls outside the output's ingest hour:
+    /// their observed time is not the time ingest received them.
+    pub out_of_hour_rows: u64,
     /// Times the seeder encoded open inputs aside to bound its memory.
     pub spills: u64,
     pub settings: InputSettings,
@@ -923,6 +938,7 @@ impl S1cSeed {
             keys: Vec::new(),
             scanned: Vec::new(),
             ts_fallback_rows: 0,
+            out_of_hour_rows: 0,
             plan: None,
             routed: 0,
             ordinal: 0,
@@ -951,12 +967,18 @@ impl S1cSeed {
         }
         self.settings_reader.add(key, bytes, declared)?;
         let selection = ColumnSelection::fixed_only().with_observed_ts();
+        let start = i64::from(self.output.ingest_hour_bucket) * NS_PER_HOUR;
+        let hour = start..start + NS_PER_HOUR;
         for r in decode_rows(key, bytes, &selection)? {
             if r.observed_ts_ns == 0 {
                 self.ts_fallback_rows += 1;
             }
+            let ts = ingest_order_ts(&r);
+            if !hour.contains(&ts) {
+                self.out_of_hour_rows += 1;
+            }
             let ordinal = self.keys.len() as u64;
-            self.keys.push((ingest_order_ts(&r), ordinal));
+            self.keys.push((ts, ordinal));
         }
         self.scanned.push(key.to_string());
         Ok(())
@@ -1098,6 +1120,7 @@ impl S1cSeed {
             inputs: self.next_seq - 1,
             input_rows_max,
             ts_fallback_rows: self.ts_fallback_rows,
+            out_of_hour_rows: self.out_of_hour_rows,
             spills: self.spills,
             settings: plan.settings,
             source_objects: self.source_objects,
@@ -1279,7 +1302,11 @@ pub struct S1cOutput {
     pub source_objects: u64,
     pub inputs: u64,
     pub input_rows_max: u64,
+    /// Rows the seed ordered by event time ([`SeededOutput::ts_fallback_rows`]).
     pub ts_fallback_rows: u64,
+    /// Rows the seed ordered outside the output's ingest hour
+    /// ([`SeededOutput::out_of_hour_rows`]).
+    pub out_of_hour_rows: u64,
     /// The seeded inputs' settings ([`InputSettings::stamp`]).
     pub input_settings: String,
     /// Rows and blocks of the published parts, from the census.
@@ -1356,7 +1383,7 @@ impl S1cOutput {
     pub fn line(&self) -> String {
         format!(
             "s1c_output shard={} hour={} source_objects={} inputs={} input_rows_max={} \
-             ts_fallback_rows={} rows={} blocks={} parts={} probe_closed_parts={} \
+             ts_fallback_rows={} out_of_hour_rows={} rows={} blocks={} parts={} probe_closed_parts={} \
              memory_closed_parts={} probes_run={} ranges={} route={} level1_groups={} \
              builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
@@ -1368,6 +1395,7 @@ impl S1cOutput {
             self.inputs,
             self.input_rows_max,
             self.ts_fallback_rows,
+            self.out_of_hour_rows,
             self.rows,
             self.blocks,
             self.parts,
@@ -1756,6 +1784,7 @@ async fn analyse(
         inputs: seeded.inputs,
         input_rows_max: seeded.input_rows_max,
         ts_fallback_rows: seeded.ts_fallback_rows,
+        out_of_hour_rows: seeded.out_of_hour_rows,
         input_settings: seeded.settings.stamp(),
         rows: census.rows,
         blocks: census.blocks,
@@ -1959,6 +1988,28 @@ impl S1cCell {
             .collect()
     }
 
+    /// `shard/hour=out_of_hour:fallback/rows` of every output where either
+    /// count is over [`S1C_ORDER_MAX_PER_MILLE`] per thousand of its rows.
+    pub fn order_offenders(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|o| {
+                !order_within(o.out_of_hour_rows, o.rows)
+                    || !order_within(o.ts_fallback_rows, o.rows)
+            })
+            .map(|o| {
+                format!(
+                    "{}/{}={}:{}/{}",
+                    o.output.shard,
+                    o.output.ingest_hour_bucket,
+                    o.out_of_hour_rows,
+                    o.ts_fallback_rows,
+                    o.rows
+                )
+            })
+            .collect()
+    }
+
     /// `s1c_stamp ...`: the geometry, worker counts, routes and part-closing
     /// path.
     pub fn stamp_line(&self, repeat: usize, expect_route: ExpectRoute) -> String {
@@ -2035,6 +2086,8 @@ pub fn s1c_figure_names(tokens: &[String], expect_rows: &[ExpectRows]) -> Vec<St
         "s1c_live_bytes",
         "s1c_index_bytes",
         "s1c_exactness_mismatches",
+        "s1c_order_out_of_hour_rows",
+        "s1c_order_fallback_rows",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -2102,6 +2155,14 @@ pub fn s1c_figures(cell: &S1cCell, tokens: &[String], expect_rows: &[ExpectRows]
     put(
         "s1c_exactness_mismatches".into(),
         Some(sum(|o| o.mismatches) as f64),
+    );
+    put(
+        "s1c_order_out_of_hour_rows".into(),
+        Some(sum(|o| o.out_of_hour_rows) as f64),
+    );
+    put(
+        "s1c_order_fallback_rows".into(),
+        Some(sum(|o| o.ts_fallback_rows) as f64),
     );
     let term_rows = |tok: &str| -> (u64, u64, u64) {
         let (mut outputs, mut indexed, mut scanned) = (0u64, 0u64, 0u64);
@@ -2220,8 +2281,16 @@ pub fn s1c_band_lines(budget_bytes: u64) -> Vec<String> {
         ),
         "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts, else any is between"
             .to_string(),
-        "s1c_band route GO every output on --expect-route, any other is between, no STOP"
+        "s1c_band route GO every output on --expect-route single or two-level, any other is \
+         between, --expect-route any (the default) is between, no STOP"
             .to_string(),
+        "s1c_band w2 GO with --level2-workers, between without it (W2 derived on the census \
+         host), no STOP"
+            .to_string(),
+        format!(
+            "s1c_band order s1c_order_out_of_hour_rows s1c_order_fallback_rows GO each <= \
+             {S1C_ORDER_MAX_PER_MILLE} per mille of every output's rows, above is between, no STOP"
+        ),
         "s1c_band cell GO with --cell, between without it, no STOP".to_string(),
         "s1c_band s1c_evicted_terms s1c_filter_refusals s1c_peak_staged_bytes reported, no band"
             .to_string(),
@@ -2258,13 +2327,20 @@ pub struct S1cGates<'a> {
     pub expect_route: ExpectRoute,
     /// [`S1cCell::route_mismatches`] for `expect_route`.
     pub route_mismatches: Vec<String>,
+    /// `--level2-workers`: `None` when each two-level output's `W2` was
+    /// derived on the census host.
+    pub level2_workers: Option<usize>,
+    /// [`S1cCell::order_offenders`].
+    pub order_offenders: Vec<String>,
 }
 
 /// One `ci_decide s1c.<row>` line per gated row, then the cell's decision:
 /// GO only when every gated row is GO, STOP when any is STOP, EXPERIMENTAL
 /// otherwise; `None` when a gated figure is missing. A noisy CPU figure, or
 /// one taken over fewer than [`S1C_CPU_MIN_REPEAT`] repeats, is neither GO
-/// nor STOP.
+/// nor STOP. A cell without a pinned `W2`, without a checked route
+/// (`--expect-route any`), or with an output whose input order is in doubt
+/// ([`S1cCell::order_offenders`]) is EXPERIMENTAL at best.
 pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
@@ -2385,7 +2461,79 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             }
         },
     );
-    if gates.expect_route != ExpectRoute::Any {
+    let order: Vec<Option<f64>> = ["s1c_order_out_of_hour_rows", "s1c_order_fallback_rows"]
+        .iter()
+        .map(|name| {
+            let mut hits = figures.iter().filter(|f| f.name == *name);
+            match (hits.next(), hits.next()) {
+                (Some(Figure { value: Some(v), .. }), None) => Some(*v),
+                _ => None,
+            }
+        })
+        .collect();
+    let order_bands = format!(
+        "GO each <= {S1C_ORDER_MAX_PER_MILLE} per mille of every output's rows, above is \
+         between, no STOP"
+    );
+    match order.as_slice() {
+        [Some(out_of_hour), Some(fallback)] => {
+            let n = gates.order_offenders.len();
+            let d = if n == 0 {
+                Decision::Go
+            } else {
+                Decision::Experimental
+            };
+            let listed = if n == 0 {
+                String::new()
+            } else {
+                format!(
+                    "; inputs cut by event time, not ingest order, in: {}",
+                    gates.order_offenders.join(",")
+                )
+            };
+            lines.push(format!(
+                "ci_decide s1c.order {} s1c_order_out_of_hour_rows={} \
+                 s1c_order_fallback_rows={} ({order_bands}{listed})",
+                decision_name(d),
+                shown(*out_of_hour),
+                shown(*fallback),
+            ));
+            decisions.push(Some(d));
+        }
+        _ => {
+            lines.push(
+                "ci_decide s1c.order missing: s1c_order_out_of_hour_rows or \
+                 s1c_order_fallback_rows absent or repeated"
+                    .to_string(),
+            );
+            decisions.push(None);
+        }
+    }
+    match gates.level2_workers {
+        Some(w) => {
+            lines.push(format!(
+                "ci_decide s1c.w2 GO level2_workers={w} w2_source=flag"
+            ));
+            decisions.push(Some(Decision::Go));
+        }
+        None => {
+            lines.push(
+                "ci_decide s1c.w2 EXPERIMENTAL w2_source=derived_on_census_host \
+                 (--level2-workers not given: a two-level output's W2 is not the production \
+                 value)"
+                    .to_string(),
+            );
+            decisions.push(Some(Decision::Experimental));
+        }
+    }
+    if gates.expect_route == ExpectRoute::Any {
+        lines.push(
+            "ci_decide s1c.route EXPERIMENTAL expect_route=any (--expect-route single or \
+             two-level not given: the route was not checked)"
+                .to_string(),
+        );
+        decisions.push(Some(Decision::Experimental));
+    } else {
         let n = gates.route_mismatches.len();
         let d = if n == 0 {
             Decision::Go
@@ -2517,8 +2665,10 @@ mod tests {
             server_parts: true,
             repeat,
             cell: Some(S1cCellName::C2),
-            expect_route: ExpectRoute::Any,
+            expect_route: ExpectRoute::Single,
             route_mismatches: Vec::new(),
+            level2_workers: Some(4),
+            order_offenders: Vec::new(),
         }
     }
 
@@ -2599,6 +2749,101 @@ mod tests {
         );
     }
 
+    /// Without --level2-workers the w2 row is between, so a cell whose
+    /// two-level outputs ran with a W2 derived on the census host cannot go;
+    /// pinned, the same figures go.
+    #[test]
+    fn no_pinned_w2_cannot_go() {
+        let figs = zero_figures(1.0, false);
+        let mut g = gates(5);
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Go), "{lines:#?}");
+        assert!(
+            lines.contains(&"ci_decide s1c.w2 GO level2_workers=4 w2_source=flag".to_string()),
+            "{lines:#?}"
+        );
+        g.level2_workers = None;
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(
+            lines.contains(
+                &"ci_decide s1c.w2 EXPERIMENTAL w2_source=derived_on_census_host \
+                  (--level2-workers not given: a two-level output's W2 is not the production \
+                  value)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+    }
+
+    /// --expect-route any checks no route: the route row is between, so the
+    /// cell cannot go; single or two-level with every output on it goes.
+    #[test]
+    fn route_any_cannot_go() {
+        let figs = zero_figures(1.0, false);
+        let mut g = gates(5);
+        for expect in [ExpectRoute::Single, ExpectRoute::TwoLevel] {
+            g.expect_route = expect;
+            assert_eq!(s1c_decide(&figs, &g).1, Some(Decision::Go), "{expect:?}");
+        }
+        g.expect_route = ExpectRoute::Any;
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(
+            lines.contains(
+                &"ci_decide s1c.route EXPERIMENTAL expect_route=any (--expect-route single or \
+                  two-level not given: the route was not checked)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+    }
+
+    /// The order band is per output: one row in a thousand goes, two do not,
+    /// whatever the other outputs hold; an offender makes the cell between,
+    /// never STOP.
+    #[test]
+    fn order_band_is_one_per_mille_of_each_output() {
+        assert!(order_within(0, 0));
+        assert!(order_within(1, 1_000));
+        assert!(!order_within(2, 1_000));
+        assert!(!order_within(1, 999));
+        let mut a = out_with(1, 0, 1);
+        a.rows = 1_000;
+        a.out_of_hour_rows = 1;
+        let mut b = out_with(1, 0, 1);
+        b.rows = 1_000;
+        b.ts_fallback_rows = 1;
+        let mut cell = S1cCell {
+            geometry: S1cGeometry::production(false, None, PathBuf::from("/nonexistent"), None),
+            live_bytes: 1,
+            outputs: vec![a, b],
+        };
+        assert!(cell.order_offenders().is_empty());
+        cell.outputs[1].ts_fallback_rows = 2;
+        assert_eq!(cell.order_offenders(), vec!["0/1=0:2/1000".to_string()]);
+        let mut figs = zero_figures(1.0, false);
+        for f in &mut figs {
+            if f.name == "s1c_order_fallback_rows" {
+                f.value = Some(3.0);
+            }
+        }
+        let mut g = gates(5);
+        g.order_offenders = cell.order_offenders();
+        let (lines, d) = s1c_decide(&figs, &g);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(
+            lines.contains(
+                &"ci_decide s1c.order EXPERIMENTAL s1c_order_out_of_hour_rows=0 \
+                  s1c_order_fallback_rows=3 (GO each <= 1 per mille of every output's rows, \
+                  above is between, no STOP; inputs cut by event time, not ingest order, in: \
+                  0/1=0:2/1000)"
+                    .to_string()
+            ),
+            "{lines:#?}"
+        );
+    }
+
     /// An output off --expect-route makes the cell between, never STOP, and
     /// the line lists it.
     #[test]
@@ -2666,6 +2911,7 @@ mod tests {
             inputs: 0,
             input_rows_max: 0,
             ts_fallback_rows: 0,
+            out_of_hour_rows: 0,
             input_settings: String::new(),
             rows: 0,
             blocks: 0,
