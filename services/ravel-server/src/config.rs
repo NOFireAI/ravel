@@ -3588,7 +3588,9 @@ pub struct IngestArgs {
 
     /// Decode OTLP/HTTP log requests (`POST /v1/logs`) straight into
     /// columnar pieces, one per shard, instead of a protobuf message tree and
-    /// normalized rows (ADR-5213). Off by default. The request's bytes are
+    /// normalized rows (ADR-5213). On by default; pass
+    /// `--logs-direct-decode=false` to write every request on the row path.
+    /// The bare flag means `true`. The request's bytes are
     /// walked once: an identity body as one slice, a gzip body as its inflate
     /// chunks. A request the walk does not take is written on the row path
     /// from the same bytes: a malformed body (its 400 is prost's), any record
@@ -3600,7 +3602,13 @@ pub struct IngestArgs {
     /// request written as pieces on
     /// `ravel_ingest_logs_direct_decode_requests_total`. gRPC logs and every
     /// other signal are unchanged.
-    #[arg(long = "logs-direct-decode", default_value_t = false)]
+    #[arg(
+        long = "logs-direct-decode",
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
     pub logs_direct_decode: bool,
 }
 
@@ -20104,6 +20112,47 @@ mod tests {
         let mut argv = vec!["ravel-server"];
         argv.extend_from_slice(args);
         Cli::try_parse_from(argv).expect("flags parse")
+    }
+
+    /// ADR-5213 amendment (issue #5226): with no `--logs-direct-decode` on
+    /// the command line, `start` gets [`crate::logs_direct::DirectDecode::On`].
+    #[test]
+    fn logs_direct_decode_is_on_by_default() {
+        assert_eq!(
+            cli(&[]).logs_direct_decode(),
+            crate::logs_direct::DirectDecode::On
+        );
+    }
+
+    /// The bare flag and `=true` keep direct decode on.
+    #[test]
+    fn bare_logs_direct_decode_flag_is_on() {
+        for args in [
+            &["--logs-direct-decode"][..],
+            &["--logs-direct-decode=true"],
+        ] {
+            assert_eq!(
+                cli(args).logs_direct_decode(),
+                crate::logs_direct::DirectDecode::On,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// `--logs-direct-decode=false` (or with the value as its own argument)
+    /// is the operator's way back to the row path.
+    #[test]
+    fn logs_direct_decode_false_turns_it_off() {
+        for args in [
+            &["--logs-direct-decode=false"][..],
+            &["--logs-direct-decode", "false"],
+        ] {
+            assert_eq!(
+                cli(args).logs_direct_decode(),
+                crate::logs_direct::DirectDecode::Off,
+                "{args:?}"
+            );
+        }
     }
 
     /// `--sql-spill` parses `auto` (the default) and `off`, refuses every

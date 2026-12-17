@@ -121,7 +121,7 @@ pub struct TenantNormalizeRejects {
 }
 
 impl NormalizeRejectMetrics {
-    /// Direct decode off (`--logs-direct-decode` unset).
+    /// Direct decode on (`--logs-direct-decode` unset).
     pub fn new() -> Self {
         Self::default()
     }

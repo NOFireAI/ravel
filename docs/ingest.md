@@ -1452,8 +1452,9 @@ it either way (a commit token resolves to its commit record directly).
 
 ### Direct decode of OTLP/HTTP logs (`--logs-direct-decode`, ADR-5213)
 
-`--logs-direct-decode` (off by default) makes `POST /v1/logs` skip the
-protobuf message tree and the normalized rows. Its handler walks the request
+`--logs-direct-decode` (on by default since ADR-5213's default-on
+amendment; `--logs-direct-decode=false` turns it off) makes
+`POST /v1/logs` skip the protobuf message tree and the normalized rows. Its handler walks the request
 bytes once with `ravel_otlp::logs_direct::walk_logs` into one
 `ColumnarLogBatch` piece per shard, and the router takes the pieces through
 `LogIngestRouter::submit_pieces`. gRPC logs and every other signal keep the
@@ -1516,7 +1517,7 @@ Each fallback counts once on
 the walker's `BailReason::as_str` values plus `shard_count_mismatch` and
 `piece_filter`. A request whose pieces `submit_pieces` took counts on
 `ravel_ingest_logs_direct_decode_requests_total`. The `/metrics` handler
-renders both families whether the flag is set or not
+renders both families whether the flag is on or off
 (`render_logs_direct_decode_families` in metrics.rs), every reason
 included; test `direct_decode_fallbacks_render_per_reason_on_metrics` pins
 the per-reason values.

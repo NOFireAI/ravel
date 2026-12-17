@@ -28,11 +28,11 @@ use ravel_types::logstream::LogStreamId;
 use crate::logs_ingest::LogIngestState;
 
 /// Whether the OTLP/HTTP logs handler walks a request into pieces
-/// (`--logs-direct-decode`). Off unless set.
+/// (`--logs-direct-decode`). On unless set to `false`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectDecode {
-    #[default]
     Off,
+    #[default]
     On,
 }
 
@@ -104,7 +104,7 @@ pub struct LogsDirectDecode {
 
 impl Default for LogsDirectDecode {
     fn default() -> Self {
-        Self::new(DirectDecode::Off)
+        Self::new(DirectDecode::default())
     }
 }
 
@@ -554,7 +554,8 @@ mod tests {
         assert_eq!(direct.fallbacks(FallbackReason::PieceFilter), 0);
         assert_eq!(direct.direct_requests(), 1);
         assert!(direct.enabled());
-        assert!(!LogsDirectDecode::default().enabled());
+        assert!(LogsDirectDecode::default().enabled());
+        assert!(!LogsDirectDecode::new(DirectDecode::Off).enabled());
         assert_eq!(
             direct.max_columns(),
             1_000,
