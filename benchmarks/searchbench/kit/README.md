@@ -60,6 +60,15 @@ of the first rows of the corpus file as its own Parquet file, so the load's
 row check compares against the slice's own footer (1,000,000 or
 100,000,000 rows).
 
+Two optional `run.toml` keys tune the load's compaction:
+`compact_bucket_concurrency` (1 to 64, `--bucket-concurrency`) and
+`compact_cursor_budget_bytes` (1 to 1099511627776,
+`--merge-cursor-budget-bytes`, per bucket). Neither has a default: unset,
+`maintain compact-tenant` runs with its own. The box passes a key to the
+adapter only when the file sets it, and records both in `environment.json`
+(null when unset) and in `load.json`'s `compaction` object. The budget needs
+a `ravel_sha` that has the flag; `run.example.toml` gives the sizing rule.
+
 ```sh
 cp benchmarks/searchbench/kit/run.example.toml run-1m.toml   # fill it in
 benchmarks/searchbench/kit/launch.sh run-1m.toml --dry-run   # checks only

@@ -65,7 +65,8 @@ DEFAULTS = (
     ("repo_url", "https://github.com/NOFireAI/ravel.git"),
     ("server_extra_flags", []),
 )
-OPTIONAL = ("rounds", "subnet", "security_group", "key_name", "ami", "hits_reference")
+OPTIONAL = ("rounds", "subnet", "security_group", "key_name", "ami", "hits_reference",
+            "compact_bucket_concurrency", "compact_cursor_budget_bytes")
 LOCAL_ONLY = ("hits_reference",)
 
 _PATTERNS = {
@@ -124,6 +125,10 @@ def check_run(path):
         _int(where, "rounds", data["rounds"], 1, 10)
     if "max_hours" in data:
         _int(where, "max_hours", data["max_hours"], 1, 48)
+    if "compact_bucket_concurrency" in data:
+        _int(where, "compact_bucket_concurrency", data["compact_bucket_concurrency"], 1, 64)
+    if "compact_cursor_budget_bytes" in data:
+        _int(where, "compact_cursor_budget_bytes", data["compact_cursor_budget_bytes"], 1, 1099511627776)
     flags = data.get("server_extra_flags", [])
     if not isinstance(flags, list):
         raise Refusal("%s: server_extra_flags must be an array of strings" % where)
