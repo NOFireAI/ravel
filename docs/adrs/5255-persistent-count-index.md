@@ -1550,8 +1550,12 @@ builder's share an upper bound on what decoding and holding that block
 takes, computed from the object's directories alone: the block's row count
 from SKIP_IDX and the uncompressed lengths in PAGE_DIR of the pages of the
 three columns it decodes, each page counted twice (its decompressed buffer
-and the decoded payload), dictionary pages at 40 bytes per page byte, 80
-bytes per row and a fixed slot term. The reader frees a decoded block only
+and the decoded payload), dictionary pages, a row group's (tag 12) and a
+block's own (tag 7) alike, at 40 bytes per page byte, which holds whatever
+the block's row count since every entry takes at least one page byte, 72
+bytes per row, 8 bytes per row of the largest block read back so far (the
+reader keeps its surviving-rows list's capacity across blocks) and a fixed
+slot term. The reader frees a decoded block only
 inside the next decode, so the reservation is raised to the next block's
 bound before that decode, lowered to it once the block's rows are staged,
 and released when the read-back ends. A block whose bound does not fit abandons the index with
@@ -1561,10 +1565,12 @@ compaction still publishes the part
 (`a_read_back_block_too_large_for_the_share_abandons_and_publishes`). The
 read-back decodes through the reader's columnar exit, which rebuilds no
 record, so a stream's resource and scope bytes are not copied into each
-row. Test `read_back_memory_stays_within_share_and_block_bound`, on a part
-whose streams carry 4 KiB resource attributes, asserts that the read-back
-peaks within the share plus the largest bound it reserved, and that a
-row-form decode of the same blocks does not. The reader's decoded
+row. Test `read_back_memory_stays_within_each_block_bound` measures each
+block's decode and staging with nothing charged and asserts it peaks within
+the bound reserved for that block, on bodies stored plain, through a row
+group dictionary and through a block's own dictionary; test
+`a_small_block_after_a_large_one_keeps_the_survivor_peak_reserved` pins the
+survivor term after a larger block. The reader's decoded
 directories are not charged. A read-back reserves no value-cache memo,
 since no writer runs. The probe's encoded object stays in the run
 tracker's probe term until the read-back ends (asserted in
