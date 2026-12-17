@@ -6,11 +6,11 @@
 
 use std::process::Command;
 
-use ravel_bench::token_census::count_index::ExpectRows;
 use bytes::Bytes;
+use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
-    ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry,
-    S1cOutput, S1cOverrides, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS, SeededOutput,
+    ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
+    S1cOverrides, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS, SeededOutput,
     exactness_mismatches, run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
     seed_output,
 };
@@ -89,7 +89,11 @@ fn row(n: u64, hour: u32, streams: u64) -> LogRecord {
 
 /// One RLOG object of `rows`, 64 rows to a block, so its blocks are not the
 /// blocks compaction writes; `with` configures the writer.
-fn object_of(rows: Vec<LogRecord>, seq: u64, with: impl FnOnce(RlogWriter) -> RlogWriter) -> Vec<u8> {
+fn object_of(
+    rows: Vec<LogRecord>,
+    seq: u64,
+    with: impl FnOnce(RlogWriter) -> RlogWriter,
+) -> Vec<u8> {
     let cfg = RlogConfig {
         block_target_records: 64,
         ..RlogConfig::default()
@@ -192,9 +196,7 @@ async fn run(i: u64, g: &S1cGeometry, tokens: &[String], repeat: usize) -> (S1cO
     };
     let objects = sources(&format!("source-{i}"), output_objects(i));
     let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
-    let seeded = seed_output(tenant(), key, g, &objects)
-        .await
-        .expect("seed");
+    let seeded = seed_output(tenant(), key, g, &objects).await.expect("seed");
     let out = run_output(&seeded, g, tokens, repeat)
         .await
         .expect("run output");
@@ -489,7 +491,11 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
     );
     assert_eq!(count("s1c_input_settings shard="), 3, "{stdout}");
     // W2 not pinned: the warning once, and the stamp says where W2 came from.
-    assert_eq!(count("s1c_warning --level2-workers not given"), 1, "{stdout}");
+    assert_eq!(
+        count("s1c_warning --level2-workers not given"),
+        1,
+        "{stdout}"
+    );
     let stamp = lines
         .iter()
         .find(|l| l.starts_with("s1c_stamp "))
@@ -560,7 +566,11 @@ fn interleaved_parts() -> Vec<(S1cSource, Bytes)> {
     sources(
         "interleaved",
         vec![
-            object_of(low.into_iter().map(|n| row(n, hour, STREAMS)).collect(), 1, |w| w),
+            object_of(
+                low.into_iter().map(|n| row(n, hour, STREAMS)).collect(),
+                1,
+                |w| w,
+            ),
             object_of(
                 high.into_iter().map(|n| row(n, hour, STREAMS)).collect(),
                 2,
@@ -574,13 +584,15 @@ fn interleaved_parts() -> Vec<(S1cSource, Bytes)> {
 /// census-sized one reaches at the defaults: a read ceiling that forces the
 /// cursor merge, no decoded-row floor, and ranges of 4,000 records.
 fn two_level_geometry(name: &str, level2_workers: Option<usize>) -> S1cGeometry {
-    let mut g = geometry(name, 1 << 20, 160 << 20);
+    let mut g = geometry(name, 128 << 10, 160 << 20);
+    g.memory_target_bytes = 512 << 10;
     g.level2_workers = level2_workers;
     g.overrides = S1cOverrides {
-        merge_resident_ceiling_bytes: Some(4 << 20),
+        merge_resident_ceiling_bytes: Some(16 << 20),
         geometry_floor_decoded_rows: Some(0),
         rlog_range_records: Some(4_000),
         level1_workers: Some(1),
+        rlog_run_memory_target_bytes: Some(1 << 20),
     };
     g
 }
@@ -609,19 +621,22 @@ async fn s1c_time_cut_inputs_reach_the_two_level_route() {
     assert_eq!(seeded.inputs, INTERLEAVED_ROWS / 1_000);
     assert_eq!(seeded.input_rows_max, 1_000);
     // Every seeded input spans every stream.
+    let mut inputs = 0;
     for meta in list_all(&seeded.store, "").await.expect("list") {
-        if !meta.key.ends_with(".rlog") {
-            continue;
-        }
         let got = seeded
             .store
             .get(&meta.key, GetRange::Full)
             .await
             .expect("get");
-        let ftr = ravel_logseg::footer::open(&got.data).expect("footer");
+        // Commit records are not RLOG objects.
+        let Ok(ftr) = ravel_logseg::footer::open(&got.data) else {
+            continue;
+        };
+        inputs += 1;
         assert_eq!(ftr.stream_count, STREAMS, "{}", meta.key);
         assert_eq!(ftr.record_count, 1_000, "{}", meta.key);
     }
+    assert_eq!(inputs, seeded.inputs);
     let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
     assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
     assert!(out.line().contains(" route=two-level "), "{}", out.line());
@@ -643,14 +658,27 @@ async fn s1c_time_cut_inputs_reach_the_two_level_route() {
 }
 
 /// A pinned W2 is the level-2 worker count the compactor runs, one builder
-/// each, and the stamp says it came from the flag.
+/// each, and the stamp says it came from the flag. The pin is chosen to
+/// differ from what the compactor derives on this host, so a run that
+/// dropped the pin would show the derived count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s1c_pinned_level2_workers_reach_the_builders() {
-    let g = two_level_geometry("w2", Some(3));
-    let seeded = seed_interleaved(&g).await;
+    let derived_g = two_level_geometry("w2-derived", None);
+    let seeded = seed_interleaved(&derived_g).await;
+    let derived = run_output(&seeded, &derived_g, &tokens(), 1)
+        .await
+        .expect("run");
+    assert_eq!(derived.route, S1cRoute::TwoLevel, "{}", derived.line());
+    let pin = if derived.builders > 1 {
+        derived.builders - 1
+    } else {
+        2
+    };
+    let g = two_level_geometry("w2", Some(pin as usize));
     let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
     assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
-    assert_eq!(out.builders, 3, "{}", out.line());
+    assert_ne!(out.builders, derived.builders, "{}", out.line());
+    assert_eq!(out.builders, pin, "{}", out.line());
     assert_eq!(out.mismatches, 0, "{}", out.line());
     let cell = S1cCell {
         geometry: g.clone(),
@@ -658,21 +686,35 @@ async fn s1c_pinned_level2_workers_reach_the_builders() {
         outputs: vec![out],
     };
     let stamp = cell.stamp_line(1, ExpectRoute::Any);
-    assert!(stamp.contains(" level2_workers=3 w2_source=flag "), "{stamp}");
-    assert!(stamp.contains(" builders_per_output=3 "), "{stamp}");
+    assert!(
+        stamp.contains(&format!(" level2_workers={pin} w2_source=flag ")),
+        "{stamp}"
+    );
+    assert!(
+        stamp.contains(&format!(" builders_per_output={pin} ")),
+        "{stamp}"
+    );
 }
 
-/// The run's process CPU of the index-on arm includes encoding the `.cidx`
-/// object, once per repeat.
+/// Each repeat's index-on CPU, the figure the CPU row is taken from, is its
+/// compaction's process CPU plus encoding the `.cidx` object, which took a
+/// non-zero time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s1c_cpu_includes_the_index_encode() {
     let g = geometry("encode", STORED_TARGET, 160 << 20);
     let (o, _) = run(0, &g, &tokens(), 2).await;
     assert_eq!(o.result, S1cResult::Indexed, "{}", o.line());
+    assert_eq!(o.cpu_on_s.len(), 2);
+    assert_eq!(o.compaction_cpu_on_s.len(), 2);
     assert_eq!(o.encode_cpu_s.len(), 2);
-    for (on, enc) in o.cpu_on_s.iter().zip(&o.encode_cpu_s) {
-        assert!(*enc > 0.0, "{:?}", o.encode_cpu_s);
-        assert!(on >= enc, "{:?} {:?}", o.cpu_on_s, o.encode_cpu_s);
+    for r in 0..2 {
+        let (on, compaction, encode) = (o.cpu_on_s[r], o.compaction_cpu_on_s[r], o.encode_cpu_s[r]);
+        assert!(encode > 0.0, "{:?}", o.encode_cpu_s);
+        assert_eq!(
+            on.to_bits(),
+            (compaction + encode).to_bits(),
+            "{on} {compaction} {encode}"
+        );
     }
     assert!(o.index_bytes > 0);
 }
@@ -708,19 +750,22 @@ fn configured(rows: std::ops::Range<u64>, seq: u64, sort: Option<SortDescriptor>
 async fn s1c_seeded_inputs_carry_the_served_settings() {
     let g = geometry("settings", STORED_TARGET, 160 << 20);
     let declared = vec![("status".to_string(), DeclaredStatType::I64)];
-    let objects: Vec<(S1cSource, Bytes)> = [configured(0..2_000, 1, Some(clustered())), configured(2_000..4_000, 2, Some(clustered()))]
-        .into_iter()
-        .enumerate()
-        .map(|(n, b)| {
-            (
-                S1cSource {
-                    key: format!("configured-{n}"),
-                    declared: declared.clone(),
-                },
-                Bytes::from(b),
-            )
-        })
-        .collect();
+    let objects: Vec<(S1cSource, Bytes)> = [
+        configured(0..2_000, 1, Some(clustered())),
+        configured(2_000..4_000, 2, Some(clustered())),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, b)| {
+        (
+            S1cSource {
+                key: format!("configured-{n}"),
+                declared: declared.clone(),
+            },
+            Bytes::from(b),
+        )
+    })
+    .collect();
     let key = OutputKey {
         shard: 0,
         ingest_hour_bucket: HOUR,
@@ -743,9 +788,8 @@ async fn s1c_seeded_inputs_carry_the_served_settings() {
             .get(&meta.key, GetRange::Full)
             .await
             .expect("get");
-        if meta.key.ends_with(".rlog") {
+        if let Ok(ftr) = ravel_logseg::footer::open(&got.data) {
             inputs += 1;
-            let ftr = ravel_logseg::footer::open(&got.data).expect("footer");
             assert_eq!(ftr.sort_descriptor, Some(clustered()), "{}", meta.key);
             assert_eq!(ftr.clustering_generation, 3, "{}", meta.key);
             let fields = ravel_logseg::key_index::key_index_fields(&ftr, |r| {
@@ -854,7 +898,10 @@ fn s1c_cell_presets_the_rows_and_refuses_overrides() {
         .find(|l| l.starts_with("s1c_stamp "))
         .expect("s1c_stamp");
     assert!(stamp.contains(" geometry=cli_parts "), "{stamp}");
-    assert!(stamp.contains(" level2_workers=2 w2_source=flag "), "{stamp}");
+    assert!(
+        stamp.contains(" level2_workers=2 w2_source=flag "),
+        "{stamp}"
+    );
     assert!(stamp.ends_with(" cell=A"), "{stamp}");
 
     for extra in [
@@ -869,6 +916,9 @@ fn s1c_cell_presets_the_rows_and_refuses_overrides() {
             .expect("run token_census");
         assert_eq!(out.status.code(), Some(2), "{extra:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("cannot be used with"), "{extra:?}: {stderr}");
+        assert!(
+            stderr.contains("cannot be used with"),
+            "{extra:?}: {stderr}"
+        );
     }
 }

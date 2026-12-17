@@ -153,6 +153,7 @@ pub struct S1cOverrides {
     pub geometry_floor_decoded_rows: Option<u64>,
     pub rlog_range_records: Option<u64>,
     pub level1_workers: Option<usize>,
+    pub rlog_run_memory_target_bytes: Option<u64>,
 }
 
 impl S1cOverrides {
@@ -170,6 +171,9 @@ impl S1cOverrides {
         }
         if let Some(x) = self.level1_workers {
             v.push(format!("level1_workers={x}"));
+        }
+        if let Some(x) = self.rlog_run_memory_target_bytes {
+            v.push(format!("rlog_run_memory_target_bytes={x}"));
         }
         if v.is_empty() {
             "none".to_string()
@@ -298,6 +302,9 @@ impl S1cGeometry {
                 .unwrap_or(base.geometry_floor_decoded_rows),
             rlog_range_records: o.rlog_range_records.unwrap_or(base.rlog_range_records),
             level1_workers: o.level1_workers.or(base.level1_workers),
+            rlog_run_memory_target_bytes: o
+                .rlog_run_memory_target_bytes
+                .unwrap_or(base.rlog_run_memory_target_bytes),
             ..base
         }
     }
@@ -614,10 +621,7 @@ impl SettingsReader {
                     return Err(refuse(
                         "sort_descriptor",
                         key,
-                        format!(
-                            "{:?} differs from {first}'s {sort:?}",
-                            ftr.sort_descriptor
-                        ),
+                        format!("{:?} differs from {first}'s {sort:?}", ftr.sort_descriptor),
                     ));
                 }
                 if *generation != ftr.clustering_generation {
@@ -636,7 +640,8 @@ impl SettingsReader {
         // POSTINGS: a field with an entry for the empty probe term is indexed
         // (`input_indexed_fields`).
         if let Some(desc) = ftr.section(kind::POSTINGS) {
-            let raw = read_section(bytes, desc, &cfg).map_err(|e| refuse("indexed_fields", key, e))?;
+            let raw =
+                read_section(bytes, desc, &cfg).map_err(|e| refuse("indexed_fields", key, e))?;
             let section =
                 PostingsSection::parse(&raw).map_err(|e| refuse("indexed_fields", key, e))?;
             for entry in field_dir.entries() {
@@ -687,8 +692,7 @@ impl SettingsReader {
                 }
                 Some(_) => {}
                 None => {
-                    self.declared
-                        .insert(name.clone(), (*ty, key.to_string()));
+                    self.declared.insert(name.clone(), (*ty, key.to_string()));
                 }
             }
         }
@@ -706,8 +710,8 @@ impl SettingsReader {
                 .section(kind::BLOOM)
                 .ok_or_else(|| refuse("bloom_scope", key, "no BLOOM section"))?;
             let raw = read_section(bytes, desc, &cfg).map_err(|e| refuse("bloom_scope", key, e))?;
-            let parsed =
-                RlogBloomSection::parse(&raw, field_dir).map_err(|e| refuse("bloom_scope", key, e))?;
+            let parsed = RlogBloomSection::parse(&raw, field_dir)
+                .map_err(|e| refuse("bloom_scope", key, e))?;
             let names: Vec<String> = strings.iter().map(|e| e.name.clone()).collect();
             let uncovered: Vec<String> = strings
                 .iter()
@@ -832,7 +836,11 @@ fn declared_stats(
     Ok(out)
 }
 
-fn decode_rows(key: &str, bytes: &[u8], selection: &ColumnSelection) -> Result<Vec<LogRecord>, String> {
+fn decode_rows(
+    key: &str,
+    bytes: &[u8],
+    selection: &ColumnSelection,
+) -> Result<Vec<LogRecord>, String> {
     let cfg = RlogConfig::default();
     let reader = RlogReader::new(bytes, &cfg).map_err(|e| format!("{key}: open: {e}"))?;
     let mut scan = reader
@@ -1320,8 +1328,9 @@ pub struct S1cOutput {
     /// index encode) and index-off compaction.
     pub cpu_on_s: Vec<f64>,
     pub cpu_off_s: Vec<f64>,
-    /// The index encode's part of each `cpu_on_s`; 0 for a repeat whose
-    /// index was abandoned or not built.
+    /// Each `cpu_on_s` split: the compaction's part and the index encode's,
+    /// the latter 0 for a repeat whose index was abandoned or not built.
+    pub compaction_cpu_on_s: Vec<f64>,
     pub encode_cpu_s: Vec<f64>,
     #[serde(skip)]
     pub index: Option<CountIndexOutput>,
@@ -1458,6 +1467,7 @@ struct Compacted {
     store: MemoryStore,
     /// The compaction's process CPU plus, index on, the index encode's.
     cpu_s: f64,
+    compaction_cpu_s: f64,
     encode_cpu_s: f64,
     /// The encoded index's length; `None` when none was built.
     index_bytes: Option<u64>,
@@ -1483,7 +1493,8 @@ async fn compact_once(
     let outcome = compact_bucket(&store, &clock, &config, &bucket)
         .await
         .map_err(|e| format!("compact shard {} hour {hour}: {e}", seeded.output.shard))?;
-    let mut cpu_s = process_cpu_s() - t0;
+    let compaction_cpu_s = process_cpu_s() - t0;
+    let mut cpu_s = compaction_cpu_s;
     if !matches!(outcome, CompactionOutcome::Compacted { .. }) {
         return Err(format!(
             "compact shard {} hour {hour}: {outcome:?}",
@@ -1509,6 +1520,7 @@ async fn compact_once(
     Ok(Compacted {
         store,
         cpu_s,
+        compaction_cpu_s,
         encode_cpu_s,
         index_bytes,
         results,
@@ -1634,6 +1646,7 @@ pub async fn run_output(
     }
     let mut cpu_on_s = Vec::with_capacity(repeat);
     let mut cpu_off_s = Vec::with_capacity(repeat);
+    let mut compaction_cpu_on_s = Vec::with_capacity(repeat);
     let mut encode_cpu_s = Vec::with_capacity(repeat);
     let mut analysed: Option<S1cOutput> = None;
     for pass in 0..repeat {
@@ -1646,6 +1659,7 @@ pub async fn run_output(
             let run = compact_once(seeded, geometry, build).await?;
             if build {
                 cpu_on_s.push(run.cpu_s);
+                compaction_cpu_on_s.push(run.compaction_cpu_s);
                 encode_cpu_s.push(run.encode_cpu_s);
                 // Analysed at once, so its store is dropped before the next
                 // compaction copies the inputs again.
@@ -1663,6 +1677,7 @@ pub async fn run_output(
     let mut out = analysed.ok_or("no index-on compaction ran")?;
     out.cpu_on_s = cpu_on_s;
     out.cpu_off_s = cpu_off_s;
+    out.compaction_cpu_on_s = compaction_cpu_on_s;
     out.encode_cpu_s = encode_cpu_s;
     Ok(out)
 }
@@ -1775,6 +1790,7 @@ async fn analyse(
         terms: Vec::new(),
         cpu_on_s: Vec::new(),
         cpu_off_s: Vec::new(),
+        compaction_cpu_on_s: Vec::new(),
         encode_cpu_s: Vec::new(),
         index: None,
         census_passing: census.count_index.passing.clone(),
@@ -2575,11 +2591,13 @@ mod tests {
         g.cell = None;
         let (lines, d) = s1c_decide(&figs, &g);
         assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
-        assert!(lines.contains(
-            &"ci_decide s1c.cell EXPERIMENTAL cell=none (no --cell: the ADR's registered \
+        assert!(
+            lines.contains(
+                &"ci_decide s1c.cell EXPERIMENTAL cell=none (no --cell: the ADR's registered \
               expectations were not applied)"
-                .to_string()
-        ));
+                    .to_string()
+            )
+        );
     }
 
     /// An output off --expect-route makes the cell between, never STOP, and
@@ -2678,6 +2696,7 @@ mod tests {
             terms: Vec::new(),
             cpu_on_s: Vec::new(),
             cpu_off_s: Vec::new(),
+            compaction_cpu_on_s: Vec::new(),
             encode_cpu_s: Vec::new(),
             index: None,
             census_passing: Vec::new(),
@@ -2696,7 +2715,10 @@ mod tests {
         };
         assert_eq!(cell(vec![out_with(7, 4, 3)]).part_closing(), "probe");
         assert_eq!(cell(vec![out_with(8, 4, 3)]).part_closing(), "mixed");
-        assert_eq!(cell(vec![out_with(7, 0, 3)]).part_closing(), "memory_target");
+        assert_eq!(
+            cell(vec![out_with(7, 0, 3)]).part_closing(),
+            "memory_target"
+        );
         assert_eq!(part_index_runs(&[0, 1, 2, 10, 11, 20]), 3);
         assert_eq!(part_index_runs(&[]), 0);
     }
