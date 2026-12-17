@@ -11,16 +11,17 @@ use std::time::Duration;
 
 use logs_ingest_cpu::{
     APP_FIELDS, ATTRS_PER_LINE, BODY_MAX_BYTES, BODY_MIN_BYTES, CLUSTER_BANDS,
-    CLUSTER_BODY_MAX_BYTES, CLUSTER_BODY_MIN_BYTES, CONSTANT_FIELDS, CONSTANT_INT_FIELD, Check,
-    DEFAULT_TARGET_BYTES, ENUM_FIELDS, EXPECTED_STAGES, FIELD_POOL, Fixture, FixtureBuilds,
-    FixtureConfig, HIGH_FIELD_COUNT, HOST_FIELDS, Mode, RESOURCE_ATTRS, RequestShape, RunConfig,
-    RunReport, ShapeBands, TENANT, TestHooks, checks, now_ns, per_line_fields_of_each_kind, run,
+    CLUSTER_BODY_MAX_BYTES, CLUSTER_BODY_MIN_BYTES, CONSTANT_FIELDS, CONSTANT_INT_FIELD,
+    CPU_TASK_ROWS, Check, DEFAULT_TARGET_BYTES, ENCODE_JOB_ROWS, ENUM_FIELDS, EXPECTED_STAGES,
+    FIELD_POOL, Fixture, FixtureBuilds, FixtureConfig, HIGH_FIELD_COUNT, HOST_FIELDS, Mode,
+    RESOURCE_ATTRS, RequestShape, RunConfig, RunReport, ShapeBands, TENANT, TestHooks, checks,
+    now_ns, per_line_fields_of_each_kind, run,
 };
 use logs_ingest_cpu::{
     AccountRow, CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, CPU_BAND_MODEL,
     FixtureStats, GROUPED_EXPECTED_CPU_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source,
     StageFigure, account_table, accounts, cpu_band_flags_note, cpu_band_model_note,
-    cpu_model_from_cpuinfo, inside_band,
+    cpu_model_from_cpuinfo, inside_band, report_json, report_table,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -45,14 +46,19 @@ fn small(seed: u64) -> FixtureConfig {
             streams_per_request: (10, 10),
             records_per_resource_logs: (20.0, 21.0),
             resource_attrs: RESOURCE_ATTRS,
+            cpu_remainder_us_per_line: None,
         },
         ..FixtureConfig::grouped_shape(seed, 0, 0)
     }
 }
 
-/// The cluster shape at full request size and fleet, 3 requests.
+/// The cluster shape at full request size and fleet, 3 requests. The shape's
+/// `cpu_tasks` remainder band is stated for the full-size run, so it is left
+/// out here.
 fn cluster(seed: u64) -> FixtureConfig {
-    FixtureConfig::cluster_shape(seed, 6_000, now_ns() - 30 * 60 * 1_000_000_000)
+    let mut config = FixtureConfig::cluster_shape(seed, 6_000, now_ns() - 30 * 60 * 1_000_000_000);
+    config.bands.cpu_remainder_us_per_line = None;
+    config
 }
 
 /// The cluster shape, small: 10 hosts x 4 apps, 8 requests of 200 lines.
@@ -69,6 +75,7 @@ fn small_cluster(seed: u64) -> FixtureConfig {
             streams_per_request: (35, 40),
             records_per_resource_logs: (4.0, 6.0),
             resource_attrs: 2,
+            cpu_remainder_us_per_line: None,
         },
         ..cluster(seed)
     }
@@ -800,6 +807,9 @@ fn each_shape_checks_cpu_against_its_own_band() {
 
 const FIXED_LINES: u64 = 1_000;
 
+/// The `cpu_tasks` remainder band, in µs per line, of the fixed report.
+const FIXED_REMAINDER_BAND: (f64, f64) = (0.5, 3.0);
+
 /// A report with fixed stage figures, ns per line, on the sources the bench
 /// gives each row.
 fn fixed_report() -> RunReport {
@@ -822,6 +832,28 @@ fn fixed_report() -> RunReport {
             "commit_build" => 0,
             "commit_publish" => 236,
             "flush_total" => 19_491,
+            "handler_poll_cpu" => 6_200,
+            "shard_actor_cpu" => 2_000,
+            "flush_task_cpu" => 1_500,
+            "encode_job_cpu" => 21_000,
+            "page_tasks_cpu" => 1_200,
+            "buffer_merge_cpu" => 1_900,
+            "encode_row_sort_cpu" => 1_500,
+            "encode_pivot_cpu" => 2_500,
+            "declared_stats_fold" | "declared_stats_fold_cpu" => 0,
+            "content_hash_cpu" => 400,
+            "put_cpu" => 300,
+            "commit_build_cpu" => 40,
+            "commit_publish_cpu" => 80,
+            "enc_sort_group_cpu" => 900,
+            "enc_column_build_cpu" => 4_000,
+            "enc_page_encode_cpu" => 3_000,
+            "enc_group_layout_cpu" => 300,
+            "enc_section_zstd_cpu" => 1_800,
+            "enc_bloom_cpu" => 2_600,
+            "enc_postings_cpu" => 400,
+            "enc_skip_key_idx_cpu" => 100,
+            "enc_framing_cpu" => 200,
             _ => return None,
         })
     };
@@ -831,9 +863,14 @@ fn fixed_report() -> RunReport {
             let source = match name {
                 "request_decode" | "projection" | "normalize" | "stream_admission"
                 | "content_hash" => Source::Replay,
-                "admit" | "route" | "buffer_merge" | "encode" | "encode_bloom" => {
-                    Source::StageClock
-                }
+                "admit"
+                | "route"
+                | "buffer_merge"
+                | "declared_stats_fold"
+                | "encode"
+                | "encode_bloom" => Source::StageClock,
+                "handler_poll_cpu" => Source::HandlerPoll,
+                n if n.ends_with("_cpu") => Source::InPlaceCpu,
                 "flush_permit_wait" | "flush_resolve" | "flush_encode_phase" | "put"
                 | "commit_build" | "commit_publish" | "flush_total" => Source::FlushPhase,
                 _ => Source::NotAvailable("fixed"),
@@ -880,6 +917,7 @@ fn fixed_report() -> RunReport {
             streams_per_request: (1, 1),
             records_per_resource_logs: (1.0, 2_000.0),
             resource_attrs: 2,
+            cpu_remainder_us_per_line: Some(FIXED_REMAINDER_BAND),
         },
         streams_configured: 1,
         streams_stored: 1,
@@ -891,6 +929,8 @@ fn fixed_report() -> RunReport {
         wall_ns: 7_150 * FIXED_LINES,
         fixture_builds_in_timed_region: 0,
         stages,
+        stage_timing: true,
+        cpu_remainder_band: Some(FIXED_REMAINDER_BAND),
         rows_per_object_band: (1.0, 1_000_000.0),
         loadavg_before: String::new(),
         loadavg_after: String::new(),
@@ -923,9 +963,12 @@ fn printed_figures(table: &str) -> Vec<(String, i64)> {
 fn accounts_sum_exactly_the_rows_they_name_on_one_clock() {
     let report = fixed_report();
     let accts = accounts(&report);
-    assert_eq!(accts.len(), 2);
+    assert_eq!(accts.len(), 5);
     let cpu = &accts[0];
     let flush = &accts[1];
+    let tasks = &accts[2];
+    let encode_job = &accts[3];
+    let handler = &accts[4];
 
     assert_eq!(
         (cpu.name, cpu.row_clock, cpu.total_name),
@@ -969,6 +1012,57 @@ fn accounts_sum_exactly_the_rows_they_name_on_one_clock() {
     assert_eq!(flush.total_ns_per_line, 19_491);
     assert_eq!(flush.remainder_ns_per_line(), 93);
 
+    assert_eq!(
+        (tasks.name, tasks.row_clock, tasks.total_name),
+        ("cpu_tasks", "thread_cpu", "process_cpu")
+    );
+    assert_eq!(
+        tasks.rows,
+        vec![
+            row("handler_poll_cpu", "thread_cpu", 6_200),
+            row("shard_actor_cpu", "thread_cpu", 2_000),
+            row("flush_task_cpu", "thread_cpu", 1_500),
+            row("encode_job_cpu", "thread_cpu", 21_000),
+            row("page_tasks_cpu", "thread_cpu", 1_200),
+        ]
+    );
+    assert_eq!(tasks.sum_ns_per_line, 31_900);
+    assert_eq!(tasks.total_ns_per_line, 33_230);
+    assert_eq!(tasks.remainder_ns_per_line(), 1_330);
+
+    assert_eq!(
+        (
+            encode_job.name,
+            encode_job.row_clock,
+            encode_job.total_name,
+            encode_job.total_clock
+        ),
+        ("encode_job", "thread_cpu", "encode_job_cpu", "thread_cpu")
+    );
+    let encode_job_rows: Vec<&str> = encode_job.rows.iter().map(|r| r.name).collect();
+    assert_eq!(encode_job_rows, ENCODE_JOB_ROWS.to_vec());
+    assert_eq!(encode_job.rows.len(), 13);
+    assert_eq!(encode_job.sum_ns_per_line, 17_700);
+    assert_eq!(encode_job.total_ns_per_line, 21_000);
+    assert_eq!(encode_job.remainder_ns_per_line(), 3_300);
+
+    assert_eq!(
+        (handler.name, handler.row_clock, handler.total_name),
+        ("handler", "thread_cpu", "handler_poll_cpu")
+    );
+    assert_eq!(
+        handler.rows,
+        vec![
+            row("request_decode", "thread_cpu", 3_551),
+            row("projection", "thread_cpu", 208),
+            row("normalize", "thread_cpu", 2_270),
+            row("stream_admission", "thread_cpu", 134),
+        ]
+    );
+    assert_eq!(handler.sum_ns_per_line, 6_163);
+    assert_eq!(handler.total_ns_per_line, 6_200);
+    assert_eq!(handler.remainder_ns_per_line(), 37);
+
     for a in &accts {
         assert_eq!(a.problems(), Vec::<String>::new(), "{a:?}");
         let printed = printed_figures(&account_table(a));
@@ -980,6 +1074,12 @@ fn accounts_sum_exactly_the_rows_they_name_on_one_clock() {
                 .map(|(_, v)| *v)
                 .expect(label)
         };
+        assert!(
+            a.rows.iter().all(|r| r.clock == a.row_clock),
+            "{}: {:?}",
+            a.name,
+            a.rows
+        );
         assert_eq!(rows, labelled("sum"), "{}", a.name);
         assert_eq!(
             labelled(a.total_name) - labelled("sum"),
@@ -1015,6 +1115,322 @@ fn an_account_that_mixes_clocks_or_misstates_its_sum_fails() {
     assert_eq!(
         failed(&lacking),
         vec!["stage_figures_once", "stage_accounts_reconcile"]
+    );
+}
+
+/// The `cpu_tasks_remainder_in_band` check of `report`.
+fn cpu_tasks_check(report: &RunReport) -> Check {
+    checks(report)
+        .into_iter()
+        .find(|c| c.name == "cpu_tasks_remainder_in_band")
+        .expect("the check is always reported")
+}
+
+fn set_row(report: &mut RunReport, name: &str, ns_per_line: u64, samples: u64) {
+    let s = report
+        .stages
+        .iter_mut()
+        .find(|s| s.name == name)
+        .expect(name);
+    s.total_ns = Some(ns_per_line * FIXED_LINES);
+    s.samples = samples;
+}
+
+/// The check passes with the remainder inside the band and fails above it,
+/// below it, when the rows sum above process CPU, and when a task row is
+/// absent or has no samples. The band is wide enough that dropping
+/// `page_tasks_cpu` alone leaves the remainder inside it, so only the row
+/// check can catch that case, and a negative remainder is caught by neither
+/// bound's absence.
+#[test]
+fn cpu_tasks_account_fails_outside_its_remainder_band() {
+    let report = fixed_report();
+    let inside = cpu_tasks_check(&report);
+    assert!(inside.evaluated && inside.ok, "{inside:?}");
+    assert!(inside.detail.contains("remainder 1.330"), "{inside:?}");
+    assert_eq!(failed(&report), Vec::<&str>::new());
+
+    let mut above = report.clone();
+    above.process_cpu_ns += 2_000 * FIXED_LINES;
+    let c = cpu_tasks_check(&above);
+    assert!(
+        c.evaluated && !c.ok && c.detail.contains("remainder 3.330"),
+        "{c:?}"
+    );
+    assert_eq!(failed(&above), vec!["cpu_tasks_remainder_in_band"]);
+
+    let mut below = report.clone();
+    below.process_cpu_ns = 32_100 * FIXED_LINES;
+    let c = cpu_tasks_check(&below);
+    assert!(
+        c.evaluated && !c.ok && c.detail.contains("remainder 0.200"),
+        "{c:?}"
+    );
+    assert_eq!(failed(&below), vec!["cpu_tasks_remainder_in_band"]);
+
+    let mut over = report.clone();
+    over.process_cpu_ns = 30_000 * FIXED_LINES;
+    let c = cpu_tasks_check(&over);
+    assert!(
+        c.evaluated && !c.ok && c.detail.contains("remainder -1.900"),
+        "{c:?}"
+    );
+    assert!(c.detail.contains("above process CPU"), "{c:?}");
+    assert_eq!(failed(&over), vec!["cpu_tasks_remainder_in_band"]);
+
+    let mut absent = report.clone();
+    absent.stages.retain(|s| s.name != "page_tasks_cpu");
+    let c = cpu_tasks_check(&absent);
+    assert!(
+        !c.ok && c.detail.contains("page_tasks_cpu missing"),
+        "{c:?}"
+    );
+    assert!(
+        failed(&absent).contains(&"cpu_tasks_remainder_in_band"),
+        "{:?}",
+        checks(&absent)
+    );
+    let absent_remainder = accounts(&absent)[2].remainder_ns_per_line() as f64 / 1_000.0;
+    assert!(
+        (FIXED_REMAINDER_BAND.0..=FIXED_REMAINDER_BAND.1).contains(&absent_remainder),
+        "the band alone would pass the absent row: {absent_remainder}"
+    );
+
+    let mut empty = report.clone();
+    set_row(&mut empty, "page_tasks_cpu", 1_200, 0);
+    let c = cpu_tasks_check(&empty);
+    assert!(
+        !c.ok && c.detail.contains("page_tasks_cpu has no samples"),
+        "{c:?}"
+    );
+    assert_eq!(failed(&empty), vec!["cpu_tasks_remainder_in_band"]);
+
+    for name in [
+        "handler_poll_cpu",
+        "shard_actor_cpu",
+        "flush_task_cpu",
+        "encode_job_cpu",
+    ] {
+        let mut gone = report.clone();
+        gone.stages.retain(|s| s.name != name);
+        let c = cpu_tasks_check(&gone);
+        assert!(
+            !c.ok && c.detail.contains(&format!("{name} missing")),
+            "{c:?}"
+        );
+    }
+}
+
+/// A shape with no band, and a report from a build without stage-timing,
+/// leave both new checks not evaluated and passing.
+#[test]
+fn the_cpu_checks_are_not_evaluated_without_a_band_or_the_feature() {
+    let mut no_band = fixed_report();
+    no_band.cpu_remainder_band = None;
+    no_band.process_cpu_ns = 1;
+    let c = cpu_tasks_check(&no_band);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(
+        c.detail.starts_with("not evaluated: no remainder band"),
+        "{c:?}"
+    );
+
+    let mut off = fixed_report();
+    off.stage_timing = false;
+    off.process_cpu_ns = 1;
+    for name in [
+        "cpu_tasks_remainder_in_band",
+        "encode_job_rows_within_parent",
+    ] {
+        let c = checks(&off)
+            .into_iter()
+            .find(|c| c.name == name)
+            .expect(name);
+        assert!(!c.evaluated && c.ok, "{c:?}");
+        assert!(c.detail.contains("stage-timing"), "{c:?}");
+    }
+    let table = report_table(&off);
+    assert!(table.contains("n/e  cpu_tasks_remainder_in_band") || table.contains("n/e "));
+    let json = report_json(&off);
+    let listed = json["checks"].as_array().expect("checks");
+    for name in [
+        "cpu_tasks_remainder_in_band",
+        "encode_job_rows_within_parent",
+    ] {
+        let c = listed.iter().find(|c| c["name"] == name).expect(name);
+        assert_eq!(c["evaluated"], false);
+        assert!(
+            c["detail"]
+                .as_str()
+                .expect("detail")
+                .contains("not evaluated")
+        );
+    }
+}
+
+/// Rows nested in the encode job that sum above it fail the check.
+#[test]
+fn encode_job_rows_above_their_parent_fail() {
+    let report = fixed_report();
+    let find = |r: &RunReport| {
+        checks(r)
+            .into_iter()
+            .find(|c| c.name == "encode_job_rows_within_parent")
+            .expect("reported")
+    };
+    let c = find(&report);
+    assert!(c.evaluated && c.ok, "{c:?}");
+
+    let mut above = report.clone();
+    set_row(&mut above, "encode_job_cpu", 17_699, 1);
+    let c = find(&above);
+    assert!(
+        c.evaluated && !c.ok && c.detail.contains("above encode_job_cpu"),
+        "{c:?}"
+    );
+
+    let mut equal = report.clone();
+    set_row(&mut equal, "encode_job_cpu", 17_700, 1);
+    assert!(find(&equal).ok, "equal to the parent is within it");
+
+    let mut gone = report.clone();
+    gone.stages.retain(|s| s.name != "enc_bloom_cpu");
+    let c = find(&gone);
+    assert!(!c.ok && c.detail.contains("enc_bloom_cpu missing"), "{c:?}");
+}
+
+/// A wall-clock row among the `cpu_tasks` rows fails the account check.
+#[test]
+fn a_wall_row_in_cpu_tasks_fails_the_account_check() {
+    let mut report = fixed_report();
+    let s = report
+        .stages
+        .iter_mut()
+        .find(|s| s.name == "shard_actor_cpu")
+        .expect("row");
+    s.source = Source::FlushPhase;
+    assert_eq!(failed(&report), vec!["stage_accounts_reconcile"]);
+    let problems = accounts(&report)[2].problems();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("shard_actor_cpu has clock wall"),
+        "{problems:?}"
+    );
+}
+
+/// The five task rows of a stage-timing run, read from a real run: every one
+/// has samples and CPU, `page_tasks_cpu` included on a write gate with more
+/// than one permit and no inline floor, and the rows nest as the accounts say.
+#[cfg(feature = "stage-timing")]
+#[test]
+fn a_stage_timing_run_measures_every_task_row_and_partitions_cpu() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(14), &builds).expect("fixture");
+    let cfg = RunConfig {
+        write_permits: Some(8),
+        write_inline_floor_bytes: Some(1),
+        // No timing band at this size: the bounds only reject a negative
+        // remainder and keep the check evaluated.
+        cpu_remainder_band: Some((0.0, 1e9)),
+        ..small_run(Mode::Buffered, TestHooks::default())
+    };
+    // A page task takes a job only when it wins a race against the flush
+    // thread, so a run can see none; five runs make that vanishingly rare.
+    let mut report = None;
+    for _ in 0..5 {
+        let r = run(&fixture, &builds, &cfg).expect("run");
+        let page_tasks = r
+            .stages
+            .iter()
+            .find(|s| s.name == "page_tasks_cpu")
+            .expect("row");
+        let seen = page_tasks.samples > 0;
+        report = Some(r);
+        if seen {
+            break;
+        }
+    }
+    let report = report.expect("a run");
+    for name in CPU_TASK_ROWS {
+        let s = report.stages.iter().find(|s| s.name == name).expect(name);
+        assert!(s.samples > 0, "{name}: {s:?}");
+        assert_eq!(s.source.clock(), "thread_cpu", "{name}");
+        if name == "page_tasks_cpu" {
+            assert!(s.total_ns.expect("measured") > 0, "{name}: {s:?}");
+        }
+    }
+    let tasks = &accounts(&report)[2];
+    assert!(tasks.remainder_ns_per_line() >= 0, "{tasks:?}");
+    let job = &accounts(&report)[3];
+    assert!(job.sum_ns_per_line <= job.total_ns_per_line, "{job:?}");
+    assert_eq!(
+        job.sum_ns_per_line.min(1),
+        1,
+        "the nested rows are not all zero"
+    );
+    assert_eq!(
+        failed(&report),
+        Vec::<&str>::new(),
+        "{:#?}",
+        checks(&report)
+    );
+    let c = cpu_tasks_check(&report);
+    assert!(c.evaluated && c.ok, "{c:?}");
+    let table = report_table(&report);
+    for needle in [
+        "account cpu_tasks:",
+        "account encode_job:",
+        "account handler:",
+    ] {
+        assert!(table.contains(needle), "{needle}");
+    }
+    let json = report_json(&report);
+    assert_eq!(json["accounts"].as_array().expect("accounts").len(), 5);
+}
+
+/// Without the feature only the bench-side poll clock reads: the in-place
+/// rows are not available and the two checks are not evaluated.
+#[cfg(not(feature = "stage-timing"))]
+#[test]
+fn a_default_build_measures_the_handler_poll_clock_only() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(15), &builds).expect("fixture");
+    let report = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    let handler = report
+        .stages
+        .iter()
+        .find(|s| s.name == "handler_poll_cpu")
+        .expect("row");
+    assert!(
+        handler.samples >= 8,
+        "one poll per request at least: {handler:?}"
+    );
+    assert!(handler.us_per_line().is_some(), "{handler:?}");
+    for name in CPU_TASK_ROWS.iter().filter(|n| **n != "handler_poll_cpu") {
+        let s = report.stages.iter().find(|s| s.name == *name).expect(name);
+        assert!(matches!(s.source, Source::NotAvailable(_)), "{name}: {s:?}");
+    }
+    for name in [
+        "cpu_tasks_remainder_in_band",
+        "encode_job_rows_within_parent",
+    ] {
+        let c = checks(&report)
+            .into_iter()
+            .find(|c| c.name == name)
+            .expect(name);
+        assert!(!c.evaluated && c.ok, "{c:?}");
+        assert!(c.detail.contains("stage-timing"), "{c:?}");
+    }
+    assert_eq!(
+        failed(&report),
+        Vec::<&str>::new(),
+        "{:#?}",
+        checks(&report)
     );
 }
 
@@ -1336,7 +1752,13 @@ fn cluster_run_passes_every_check() {
         "{:#?}",
         checks(&report)
     );
-    assert_eq!(report.bands, CLUSTER_BANDS);
+    assert_eq!(
+        report.bands,
+        ShapeBands {
+            cpu_remainder_us_per_line: None,
+            ..CLUSTER_BANDS
+        }
+    );
     assert_eq!(report.lines_stored, 6_000);
     assert_eq!(report.streams_stored, fixture.stats.streams_present);
 }

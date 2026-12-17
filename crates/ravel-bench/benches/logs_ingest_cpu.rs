@@ -29,7 +29,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const USAGE: &str = "logs_ingest_cpu [--shape cluster|grouped] [--lines N] [--clients N] \
 [--reps N] [--seed N] [--gzip] [--declare-typed-columns] [--flush-delay-ms N] \
 [--mode strict|buffered] [--rows-per-object-band LO,HI] [--replay-requests N] \
-[--target-bytes N] [--max-ingest-buffer-bytes N] [--enforce-cpu-band]";
+[--target-bytes N] [--max-ingest-buffer-bytes N] [--enforce-cpu-band] \
+[--cpu-remainder-band LO,HI]";
 
 struct Args {
     shape: RequestShape,
@@ -89,6 +90,17 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or_else(|| format!("band {v} is not LO,HI"))?;
                 args.run.rows_per_object_band = (parse(lo)?, parse(hi)?);
                 band_given = true;
+            }
+            "--cpu-remainder-band" => {
+                let v = value("--cpu-remainder-band")?;
+                let (lo, hi) = v
+                    .split_once(',')
+                    .ok_or_else(|| format!("band {v} is not LO,HI"))?;
+                let (lo, hi): (f64, f64) = (parse(lo)?, parse(hi)?);
+                if lo > hi {
+                    return Err(format!("band {v} has LO above HI"));
+                }
+                args.run.cpu_remainder_band = Some((lo, hi));
             }
             "--target-bytes" => args.run.target_bytes = Some(parse(&value("--target-bytes")?)?),
             "--max-ingest-buffer-bytes" => {
