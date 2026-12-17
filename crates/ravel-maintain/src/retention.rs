@@ -56,7 +56,8 @@
 //!    LIST of the bucket's `cidx/` prefix finds, ADR-5255 decision 8), then
 //!    the tombstone last, and only after a verifying LIST shows the bucket's
 //!    commit prefix holds only the tombstone and its `l1/` and `cidx/`
-//!    prefixes are empty. Any residue leaves the
+//!    prefixes are empty. Count indexes exist for logs only (ADR-5255
+//!    decision 1), so only a logs bucket lists `cidx/`. Any residue leaves the
 //!    tombstone in place for the next pass (ADR-0019 decision 4). The rewrite
 //!    record is deleted with the other records for the same reason it is read
 //!    during expiry evaluation: without it the verifying LIST always found
@@ -92,7 +93,7 @@ use crate::compact::{
     ClaimAcquisition, ClaimedCompaction, compact_bucket_claimed_with_acquisition,
 };
 use crate::config::{CompactorConfig, RetentionConfig};
-use crate::count_index_gc::cidx_bucket_prefix;
+use crate::count_index_gc::{cidx_bucket_prefix, signal_carries_count_indexes};
 use crate::error::{MaintainError, Result};
 use crate::legal_hold::{Admit, DeleteBatch};
 use crate::reachability::{MarkerContext, MarkerPolicy, SnapshotGate};
@@ -838,11 +839,14 @@ async fn physical_sweep(
     // way, by a LIST of its `cidx/` prefix, so an index no record names, or
     // whose record a crashed pass already deleted, goes too. An index is a
     // derived object, not data, so the version hold below does not probe it.
-    let cidx_keys: Vec<String> = list_all(store, &cidx_bucket_prefix_of(bucket)?)
-        .await?
-        .into_iter()
-        .map(|meta| meta.key)
-        .collect();
+    let cidx_keys: Vec<String> = match cidx_bucket_prefix_of(bucket)? {
+        Some(prefix) => list_all(store, &prefix)
+            .await?
+            .into_iter()
+            .map(|meta| meta.key)
+            .collect(),
+        None => Vec::new(),
+    };
 
     // Legal-hold gate (ADR-0042 decision 2), all-or-nothing over the bucket and
     // ahead of every delete. `delete_all` below skips a protected key one key at
@@ -1239,7 +1243,8 @@ async fn delete_all(
 /// A fresh strongly consistent check that the bucket holds nothing but its
 /// tombstone: the commit prefix contains only the tombstone entry, and the
 /// `l1/` and `cidx/` prefixes for this bucket are empty (ADR-0019 decision
-/// 4's verifying LIST; ADR-5255 decision 8 for `cidx/`).
+/// 4's verifying LIST; ADR-5255 decision 8 for `cidx/`, listed for a logs
+/// bucket only).
 ///
 /// This enumerates by exclusion rather than by listing the shapes it expects,
 /// so it needs no change when a new record kind appears: anything
@@ -1286,7 +1291,9 @@ async fn bucket_is_empty_but_tombstone(
     if !l1_listing.objects.is_empty() {
         return Ok(false);
     }
-    let cidx_prefix = cidx_bucket_prefix_of(bucket)?;
+    let Some(cidx_prefix) = cidx_bucket_prefix_of(bucket)? else {
+        return Ok(true);
+    };
     let cidx_listing = list_all_reporting(store, &cidx_prefix).await?;
     if hold_unaddressable(bucket, &cidx_prefix, &cidx_listing.unaddressable) {
         return Ok(false);
@@ -1295,14 +1302,19 @@ async fn bucket_is_empty_but_tombstone(
 }
 
 /// `t/<tenant_hash_hex>/<signal>/cidx/<shard>/<ingest_hour>/`, the bucket's
-/// count indexes (ADR-5255 decision 8).
-fn cidx_bucket_prefix_of(bucket: &Bucket) -> Result<String> {
+/// count indexes (ADR-5255 decision 8), or `None` for a signal that carries
+/// none, whose bucket retention never lists under `cidx/`.
+fn cidx_bucket_prefix_of(bucket: &Bucket) -> Result<Option<String>> {
+    if !signal_carries_count_indexes(bucket.signal) {
+        return Ok(None);
+    }
     cidx_bucket_prefix(
         &bucket.tenant_hash,
         bucket.signal,
         bucket.shard,
         bucket.ingest_hour_bucket,
     )
+    .map(Some)
 }
 
 /// True when the listing of `prefix` skipped an unaddressable key, after
