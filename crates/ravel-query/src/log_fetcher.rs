@@ -4162,7 +4162,9 @@ impl LogSegmentFetcher {
     /// [`tenant_bytes_with_footer`](Self::tenant_bytes_with_footer) and by the
     /// predicate-free full-window whole-segment path
     /// ([`scan_whole_accounted_with_tenant`](Self::scan_whole_accounted_with_tenant),
-    /// #693 part 3), which reads the whole object in one GET regardless of size.
+    /// #693 part 3), which reads the whole object in one GET regardless of size,
+    /// and by the at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
     ///
     /// `phase` is the [`QueryPhase`] the GET's WIRE bytes are charged to
     /// (#913). This read exists to obtain block data, so its caller passes

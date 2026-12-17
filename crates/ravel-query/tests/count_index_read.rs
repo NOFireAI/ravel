@@ -124,7 +124,10 @@ fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
             span_id: None,
             flags: 0,
             attrs: std::iter::once(("user".to_string(), AttrValue::Str(r.user.to_string())))
-                .chain(r.part.map(|n| ("part".to_string(), AttrValue::Str(n.to_string()))))
+                .chain(
+                    r.part
+                        .map(|n| ("part".to_string(), AttrValue::Str(n.to_string()))),
+                )
                 .collect(),
         })
         .expect("push");
@@ -663,8 +666,9 @@ struct PlanOpts {
     suffix_len: Option<u64>,
 }
 
-/// Every fixture object is far below the default threshold, so the tests
-/// that read SKIP_IDX route every object ranged.
+/// Every fixture object is far below the default threshold, under which
+/// SKIP_IDX is read from a whole-object GET; threshold 0 routes every object
+/// ranged.
 const RANGED: PlanOpts = PlanOpts {
     threshold: Some(0),
     tokenizer_ok: true,
@@ -1599,8 +1603,8 @@ async fn skip_idx_block_count_mismatch_is_corrupt() {
     let (store, o, now) = window_output(&spec).await;
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
     let a = segment_of(&snapshot, &o.parts[0]);
-    let default_threshold =
-        LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>).block_range_threshold();
+    let default_threshold = LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>)
+        .block_range_threshold();
     assert!(snapshot.segments[a].object_size <= default_threshold);
     for threshold in [None, Some(0)] {
         let opts = PlanOpts {
@@ -1611,7 +1615,11 @@ async fn skip_idx_block_count_mismatch_is_corrupt() {
             plan_on(store.clone(), &snapshot, &parts, "error", straddle(), opts).await;
         let p = p.expect("plan");
         let out = &p.outputs[0];
-        assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{threshold:?} {p:?}");
+        assert_eq!(
+            out.outcome,
+            CountIndexOutcome::Corrupt,
+            "{threshold:?} {p:?}"
+        );
         assert!(
             out.detail.as_deref().unwrap_or("").contains("SKIP_IDX"),
             "{threshold:?} {out:?}"
@@ -1857,7 +1865,11 @@ async fn erasure_straddling_block_count_mismatch_is_corrupt() {
         let (p, _) = plan_on(store.clone(), &snapshot, &parts, "error", straddle(), opts).await;
         let p = p.expect("plan");
         let out = &p.outputs[0];
-        assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{threshold:?} {p:?}");
+        assert_eq!(
+            out.outcome,
+            CountIndexOutcome::Corrupt,
+            "{threshold:?} {p:?}"
+        );
         assert!(
             out.detail.as_deref().unwrap_or("").contains("SKIP_IDX"),
             "{out:?}"
@@ -2147,9 +2159,10 @@ async fn straddling_object_skip_idx_read_at_every_size() {
     assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
 }
 
-/// Above the threshold, a straddling object whose trailer names a version
-/// this build does not read, with bytes that match its content hash, fails
-/// the plan as `UnsupportedVersion`, as its scan would, not as corruption.
+/// A straddling object whose trailer names a version this build does not
+/// read, with bytes that match its content hash, fails the plan as
+/// `UnsupportedVersion`, as its scan would, not as corruption: read ranged
+/// above the threshold and read whole at or below it.
 #[tokio::test]
 async fn skip_idx_version_refusal_is_settled() {
     let version = ravel_logseg::footer::VERSION + 1;
@@ -2188,6 +2201,27 @@ async fn skip_idx_version_refusal_is_settled() {
     )
     .await;
     let err = p.expect_err("A's version is refused");
+    assert!(
+        matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
+        "{err:?}"
+    );
+
+    // At the default threshold A's SKIP_IDX comes from a whole-object read,
+    // and the refusal is settled against those bytes.
+    let default = PlanOpts {
+        threshold: None,
+        ..RANGED
+    };
+    let (p, _) = plan_on(
+        store.clone(),
+        &snapshot,
+        &parts,
+        "error",
+        straddle(),
+        default,
+    )
+    .await;
+    let err = p.expect_err("A's version is refused when read whole");
     assert!(
         matches!(err, LogFetchError::UnsupportedVersion { version: v, .. } if v == u32::from(version)),
         "{err:?}"
@@ -2504,10 +2538,7 @@ struct GroupPublished {
 /// `pick`-th feasible adjacent pair, or `None` when no object of two or more
 /// has a neighbour (a donor keeps at least one block).
 fn miscount(objects: &[Vec<u8>], pick: usize) -> Option<(usize, Vec<u32>)> {
-    let real: Vec<u32> = objects
-        .iter()
-        .map(|o| blocks_of(o).len() as u32)
-        .collect();
+    let real: Vec<u32> = objects.iter().map(|o| blocks_of(o).len() as u32).collect();
     let mut feasible = Vec::new();
     for k in 0..real.len().saturating_sub(1) {
         if real[k] >= 2 {
@@ -2864,9 +2895,8 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
                         miscounts.push(MiscountResult::Corrupt);
                         CountIndexOutcome::Corrupt
                     } else {
-                        let uncounted = |p: TestPlace| {
-                            matches!(p, TestPlace::Unserved | TestPlace::Outside)
-                        };
+                        let uncounted =
+                            |p: TestPlace| matches!(p, TestPlace::Unserved | TestPlace::Outside);
                         let unopened = counted
                             && ((pair[0] == TestPlace::Inside && uncounted(pair[1]))
                                 || (pair[1] == TestPlace::Inside && uncounted(pair[0])));
@@ -3018,4 +3048,37 @@ fn count_index_exact_against_scan() {
             "{name} never occurred: {mix:?}"
         );
     }
+}
+
+/// Two one-row parts with the same timestamp, words and user, the shape the
+/// property's generator can draw: the `part` tag keeps their objects
+/// distinct, so the index encodes and the case runs. Without it the two
+/// objects are byte-identical and `encode_count_index` refuses the repeated
+/// object hash.
+#[test]
+fn identical_part_rows_publish_distinct_objects() {
+    let same: Vec<RowCase> = vec![(0, vec![0], false)];
+    let case = Case {
+        folded: vec![GroupCase {
+            parts: vec![same.clone(), same],
+            block: 1,
+            kind: Kind::Valid,
+            miscount: 0,
+        }],
+        listed: None,
+        late: None,
+        dreq: 0,
+        dreq_window: (0, 1),
+        lower: (0, 0, 0),
+        upper: (0, 0, 0),
+        prune: None,
+        word: 0,
+        ranged: false,
+    };
+    let (outcomes, _) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(run_case(case));
+    assert_eq!(outcomes, vec![CountIndexOutcome::Covered]);
 }

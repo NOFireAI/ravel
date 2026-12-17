@@ -357,16 +357,22 @@ and plan over the real resolve. They pin every row of decision 10's table
 with its GETs and bytes, one fixture per outcome, the straddling and edge
 block cases, the three `.dreq` placements, the stale index after a reaped
 `.dreq`, the `NeedMore` read, a SKIP_IDX block count that differs from
-OBJECTS on both the straddling and the wholly-inside verify path, an
-OBJECTS order that differs from the snapshot's, a skip entry with
-`min_ts > max_ts`, a snapshot `input_set_hash` that differs from the
-header's, the small-object and version-refusal SKIP_IDX cases, a GET
-failure at each read step, the tokenizer check failing at process start,
-and a token-resolved part. A property test over several groups, every
-outcome, pruned resolves, ties at block and window edges and pending
-erasure checks each output's reason against its fixture and the plan's
-answer against an oracle computed from the rows the test wrote, with the
-window check written out in the test.
+OBJECTS on both the straddling and the wholly-inside verify path (the
+straddling ones at the default threshold and at 0), an OBJECTS order that
+differs from the snapshot's, a skip entry with `min_ts > max_ts`, a
+snapshot `input_set_hash` that differs from the header's, the SKIP_IDX
+GETs and bytes of a straddling object read whole and read ranged, the
+version-refusal SKIP_IDX case, a GET failure at each read step, the
+tokenizer check failing at process start, and a token-resolved part. A
+property test over several groups, every outcome, pruned resolves, ties at
+block and window edges and pending erasure checks each output's reason
+against its fixture and the plan's answer against an oracle computed from
+the rows the test wrote, with the window check written out in the test.
+Its groups include OBJECTS block counts that move one block between two
+adjacent objects: when either of them straddles the window the output must
+be `corrupt`, and otherwise the answer must equal the oracle, except where
+one of the pair is counted wholly inside and the other is not counted,
+the unopened shape the paragraph above describes.
 
 ## Logs aggregates from exact per-object column statistics
 

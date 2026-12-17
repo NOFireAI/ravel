@@ -821,7 +821,9 @@ async fn read_output(
             }
             Place::Straddling => {
                 let Some(skip) = skip else {
-                    return Ok(Err(Refusal::corrupt("a straddling object with no SKIP_IDX")));
+                    return Ok(Err(Refusal::corrupt(
+                        "a straddling object with no SKIP_IDX",
+                    )));
                 };
                 let mut edge = Vec::new();
                 for (j, b) in skip.l0.iter().enumerate() {
