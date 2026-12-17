@@ -153,7 +153,8 @@ fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeome
 }
 
 /// The gates of a decision taken as a cell would be: 5 repeats, a cell
-/// named, every route admitted.
+/// named, W2 pinned, every output expected single-level and on it, and no
+/// output's input order in doubt.
 fn gates<'a>(
     expect_rows: &'a [ExpectRows],
     expect_indexed: &'a [ExpectIndexed],
@@ -167,8 +168,10 @@ fn gates<'a>(
         server_parts,
         repeat: 5,
         cell: Some(S1cCellName::A),
-        expect_route: ExpectRoute::Any,
+        expect_route: ExpectRoute::Single,
         route_mismatches: Vec::new(),
+        level2_workers: Some(2),
+        order_offenders: Vec::new(),
     }
 }
 
@@ -290,9 +293,108 @@ async fn s1c_exact_on_a_small_tenant() {
     assert_eq!(value(&figs, "s1c_unindexed_blocks"), 0.0);
     assert!(value(&figs, "s1c_ci_share") <= 0.02, "{figs:?}");
     assert!(value(&figs, "s1c_tracked_peak_max") <= (160u64 << 20) as f64);
-    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, false));
+    assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 0.0);
+    assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
+    let mut cell_gates = gates(&expects, &indexed, g.budget_bytes, false);
+    cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
+    cell_gates.order_offenders = cell.order_offenders();
+    let (lines, decision) = s1c_decide(&figs, &cell_gates);
     assert_eq!(decision, Some(Decision::Go), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.order GO s1c_order_out_of_hour_rows=0 s1c_order_fallback_rows=0 \
+              (GO each <= 1 per mille of every output's rows, above is between, no STOP)"
+                .to_string()
+        ),
+        "{lines:#?}"
+    );
     assert_eq!(lines.last().map(String::as_str), Some("s1c_decide GO"));
+}
+
+/// An output whose rows carry an observed time a loader set to their
+/// historical event time, spread over four hours around the output's ingest
+/// hour: its inputs are cut by event time, not ingest order. The seed counts
+/// the 3,000 of 4,000 rows ordered outside the hour, the figure reports them,
+/// and the order row makes a cell that is otherwise GO between, not STOP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_hour_rows_make_order_experimental() {
+    let g = geometry("order", STORED_TARGET, 160 << 20);
+    let step = 4 * NS_PER_HOUR / ROWS_PER_OUTPUT as i64;
+    let start = (i64::from(HOUR) - 2) * NS_PER_HOUR;
+    let historical = |range: std::ops::Range<u64>| -> Vec<LogRecord> {
+        range
+            .map(|n| {
+                let mut r = row(n, HOUR, 4);
+                r.ts_ns = start + n as i64 * step;
+                r.observed_ts_ns = r.ts_ns;
+                r
+            })
+            .collect()
+    };
+    let half = ROWS_PER_OUTPUT / 2;
+    let objects = sources(
+        "historical",
+        vec![
+            object_of(historical(0..half), 1, |w| w),
+            object_of(historical(half..ROWS_PER_OUTPUT), 2, |w| w),
+        ],
+    );
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let seeded = seed_output(tenant(), key, &g, &objects)
+        .await
+        .expect("seed");
+    assert_eq!(seeded.out_of_hour_rows, 3_000);
+    assert_eq!(seeded.ts_fallback_rows, 0);
+    let toks = tokens();
+    let mut out = run_output(&seeded, &g, &toks, 1).await.expect("run");
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    assert!(
+        out.line()
+            .contains(" ts_fallback_rows=0 out_of_hour_rows=3000 "),
+        "{}",
+        out.line()
+    );
+    out.cpu_on_s = vec![1.0];
+    out.cpu_off_s = vec![1.0];
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: live,
+        outputs: vec![out],
+    };
+    let expects = expect_rows(1);
+    let figs = s1c_figures(&cell, &toks, &expects);
+    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
+    assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 3_000.0);
+    assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
+    assert_eq!(
+        cell.order_offenders(),
+        vec![format!("0/{HOUR}=3000:0/4000")]
+    );
+    let mut cell_gates = gates(&expects, &[], g.budget_bytes, false);
+    cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
+    cell_gates.order_offenders = cell.order_offenders();
+    let (lines, decision) = s1c_decide(&figs, &cell_gates);
+    assert_eq!(decision, Some(Decision::Experimental), "{lines:#?}");
+    assert!(
+        lines.contains(&format!(
+            "ci_decide s1c.order EXPERIMENTAL s1c_order_out_of_hour_rows=3000 \
+             s1c_order_fallback_rows=0 (GO each <= 1 per mille of every output's rows, above \
+             is between, no STOP; inputs cut by event time, not ingest order, in: \
+             0/{HOUR}=3000:0/4000)"
+        )),
+        "{lines:#?}"
+    );
+    // Every other row is GO: the order row alone keeps the cell from going.
+    let others: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("ci_decide ") && !l.starts_with("ci_decide s1c.order "))
+        .filter(|l| !l.contains(" GO "))
+        .collect();
+    assert!(others.is_empty(), "{lines:#?}");
 }
 
 /// A budget whose staging room fills on the first part abandons the
@@ -522,6 +624,17 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         1,
         "{stdout}"
     );
+    // No --level2-workers and no --expect-route: neither can go.
+    assert_eq!(
+        count("ci_decide s1c.w2 EXPERIMENTAL w2_source=derived_on_census_host "),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        count("ci_decide s1c.route EXPERIMENTAL expect_route=any "),
+        1,
+        "{stdout}"
+    );
     let expects = vec![ExpectRows {
         token: "error".into(),
         rows: 4,
@@ -541,6 +654,13 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         "ci_decide s1c.tracked_peak GO ",
         "ci_decide s1c.cpu ",
         "ci_decide s1c.abandoned GO ",
+        // The fixture tenant's rows carry observed times in hour 0 and sit in
+        // hour-1 outputs: every one is ordered outside its output's hour.
+        "ci_decide s1c.order EXPERIMENTAL s1c_order_out_of_hour_rows=5 s1c_order_fallback_rows=0 ",
+        "figure s1c_order_out_of_hour_rows 5",
+        "figure s1c_order_fallback_rows 0",
+        "s1c_band w2 ",
+        "s1c_band order ",
     ] {
         assert_eq!(count(row), 1, "{row}: {stdout}");
     }
@@ -915,6 +1035,8 @@ fn s1c_cell_presets_the_rows_and_refuses_overrides() {
         "ci_decide s1c.expect_rows.payment STOP ",
         "ci_decide s1c.outputs_indexed.error EXPERIMENTAL ",
         "ci_decide s1c.cell GO cell=A ",
+        "ci_decide s1c.w2 GO level2_workers=2 w2_source=flag",
+        "ci_decide s1c.route EXPERIMENTAL expect_route=any ",
         "s1c_decide STOP",
     ] {
         assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
