@@ -94,6 +94,9 @@ struct ReportInner {
     /// PUT are the probe's own.
     #[cfg(test)]
     corrupt_read_back: std::sync::atomic::AtomicBool,
+    /// Each probe-closed part's writer oracle, once enabled.
+    #[cfg(test)]
+    oracle: Mutex<Option<Vec<PartOracle>>>,
 }
 
 impl CountIndexReport {
@@ -144,6 +147,28 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn corrupts_read_back(&self) -> bool {
         self.inner.corrupt_read_back.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_oracle(&self) {
+        *lock(&self.inner.oracle) = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn oracle_enabled(&self) -> bool {
+        lock(&self.inner.oracle).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_oracle(&self, part: PartOracle) {
+        if let Some(parts) = lock(&self.inner.oracle).as_mut() {
+            parts.push(part);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn oracle(&self) -> Vec<PartOracle> {
+        lock(&self.inner.oracle).clone().unwrap_or_default()
     }
 
     /// Every output's result recorded so far, oldest first, leaving none.
@@ -573,8 +598,8 @@ const READ_BACK_SLOT_SPINE_BYTES: u64 = 48 * FIRST_DYNAMIC_COL as u64 * 5 * 2;
 const READ_BACK_COLUMNS: [u32; 3] = [COL_TS, COL_STREAM_REF, COL_BODY];
 
 /// The upper bound [`read_back_into`] reserves for decoding whole-object
-/// block `block`, from the object's directories alone, and the part of it the
-/// scan keeps once the block is dropped (its row group's dictionaries).
+/// block `block` and holding it, its row group's dictionaries included, from
+/// the object's directories alone.
 ///
 /// Every page of a selected column is decompressed into its own buffer before
 /// any column is decoded, so the bound holds each such page twice (the buffer
@@ -584,7 +609,7 @@ const READ_BACK_COLUMNS: [u32; 3] = [COL_TS, COL_STREAM_REF, COL_BODY];
 fn read_back_block_bound(
     dirs: &SegmentDirectories,
     block: usize,
-) -> std::result::Result<(u64, u64), LogSegError> {
+) -> std::result::Result<u64, LogSegError> {
     let missing = || LogSegError::Corrupted(format!("count-index read-back: no block {block}"));
     let rows = u64::from(dirs.skip_index().l0.get(block).ok_or_else(missing)?.record_count);
     let index = u32::try_from(block).map_err(|_| missing())?;
@@ -608,12 +633,11 @@ fn read_back_block_bound(
     let per_row = READ_BACK_I64_CELL_BYTES * READ_BACK_I64_COLUMNS
         + READ_BACK_BODY_ROW_BYTES
         + READ_BACK_SURVIVOR_BYTES;
-    let bound = rows
+    Ok(rows
         .saturating_mul(per_row)
         .saturating_add(pages.saturating_mul(2))
         .saturating_add(dict_bytes)
-        .saturating_add(READ_BACK_SLOT_SPINE_BYTES);
-    Ok((bound, dict_bytes))
+        .saturating_add(READ_BACK_SLOT_SPINE_BYTES))
 }
 
 /// What one read-back did.
@@ -654,8 +678,9 @@ impl BlockCharge for WorkerCharge {
 /// it encoded the part: the same tokenizer over each body's stored bytes, a
 /// body that is not UTF-8 giving no token as the writer's byte path does, and
 /// an empty or missing body none. It decodes `ts`, `stream_ref` and `body`
-/// only, through [`ravel_logseg::BlockScan::next_row_block`], which rebuilds no record,
-/// and holds one decoded block at a time. Each block's
+/// only, through [`ravel_logseg::BlockScan::next_block_columnar`], which
+/// rebuilds no record and validates no body, and holds one decoded block at a
+/// time. Each block's
 /// [`read_back_block_bound`] is reserved from `charge` before the block is
 /// decoded; a refusal stops the read-back there with nothing more decoded.
 fn read_back_into(
@@ -686,7 +711,9 @@ fn read_blocks(
     )?;
     let blocks = u64::from(scan.stats().blocks_total);
     while let Some(index) = scan.next_block_index() {
-        let (bound, kept) = read_back_block_bound(&dirs, index)?;
+        let bound = read_back_block_bound(&dirs, index)?;
+        // The cursor frees the previous block only inside the next decode,
+        // so the reservation grows before the decode and shrinks after it.
         if bound > *held {
             if !charge.reserve(bound - *held) {
                 outcome.refused = true;
@@ -695,21 +722,19 @@ fn read_blocks(
             *held = bound;
         }
         outcome.peak_reserved = outcome.peak_reserved.max(*held);
-        let Some(block) = scan.next_row_block(object)? else {
+        let Some(view) = scan.next_block_columnar(object)? else {
             break;
         };
         outcome.blocks_decoded += 1;
-        let view = block.view();
         sink.begin_block();
         for i in 0..view.surviving_count() {
             sink.begin_row();
             for_each_token_bytes(view.body(i).unwrap_or_default(), |t| sink.token(t));
         }
         sink.end_block();
-        drop(block);
-        if *held > kept {
-            charge.release(*held - kept);
-            *held = kept;
+        if *held > bound {
+            charge.release(*held - bound);
+            *held = bound;
         }
     }
     if outcome.blocks_decoded != blocks {
@@ -719,6 +744,87 @@ fn read_blocks(
         )));
     }
     Ok(())
+}
+
+/// Per block, its row count and each body token with the rows holding it, as
+/// a [`BodyTokenSink`] hands them over: what a staging commits.
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordedCounts {
+    pub(crate) blocks: Vec<(u64, std::collections::BTreeMap<Vec<u8>, u64>)>,
+    row: std::collections::BTreeSet<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl RecordedCounts {
+    fn close_row(&mut self) {
+        let row = std::mem::take(&mut self.row);
+        if let Some((_, block)) = self.blocks.last_mut() {
+            for t in row {
+                *block.entry(t).or_default() += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl TokenSink for RecordedCounts {
+    fn token(&mut self, token: &[u8]) {
+        self.row.insert(token.to_vec());
+    }
+}
+
+#[cfg(test)]
+impl BodyTokenSink for RecordedCounts {
+    fn begin_block(&mut self) {
+        self.blocks.push((0, Default::default()));
+    }
+
+    fn begin_row(&mut self) {
+        self.close_row();
+        if let Some((rows, _)) = self.blocks.last_mut() {
+            *rows += 1;
+        }
+    }
+
+    fn end_block(&mut self) {
+        self.close_row();
+    }
+}
+
+/// A charge that holds anything.
+#[cfg(test)]
+pub(crate) struct NoCharge;
+
+#[cfg(test)]
+impl BlockCharge for NoCharge {
+    fn reserve(&mut self, _: u64) -> bool {
+        true
+    }
+
+    fn release(&mut self, _: u64) {}
+}
+
+/// What [`read_back_into`] hands a sink for `object`, with nothing charged.
+#[cfg(test)]
+pub(crate) fn read_back_recorded(
+    object: &[u8],
+) -> std::result::Result<RecordedCounts, LogSegError> {
+    let mut counts = RecordedCounts::default();
+    read_back_into(object, &mut counts, &mut NoCharge)?;
+    Ok(counts)
+}
+
+/// One probe-closed part's counts twice: from the writer's sink over the
+/// part's records, and read back from the probe's bytes.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct PartOracle {
+    pub(crate) part_index: u32,
+    /// Whether the oracle encode produced the probe's bytes.
+    pub(crate) bytes_match: bool,
+    pub(crate) writer: RecordedCounts,
+    pub(crate) read_back: RecordedCounts,
 }
 
 /// `object` with the last byte of its last row group's body chunk flipped, so

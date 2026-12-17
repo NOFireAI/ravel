@@ -3,6 +3,11 @@
 //! when no worker starts.
 
 use ravel_codec::count_index::MIN_SHARE_BYTES;
+use ravel_logseg::{
+    AttrValue, ColumnarLogBatch, LogRecord, ObjectIdentity, RlogWriter, VarBytes,
+    records_rebuilt_on_this_thread, stream_attrs_bytes,
+};
+use ravel_types::logstream::log_stream_id;
 
 use super::*;
 
@@ -310,4 +315,299 @@ fn only_logs_outputs_build() {
         plan_for(&CompactorConfig::default(), Signal::Logs),
         IndexPlan::Off
     );
+}
+
+const HASH: [u8; 32] = [9; 32];
+
+fn record(stream: u32, ts: i64, body: &str) -> LogRecord {
+    let res = vec![(
+        "service.name".to_string(),
+        AttrValue::Str(format!("svc{stream}")),
+    )];
+    LogRecord {
+        stream_id: log_stream_id(&res, "scope", "1", &[]),
+        stream_attrs: stream_attrs_bytes(&res, "scope", "1", &[]),
+        ts_ns: ts,
+        observed_ts_ns: ts,
+        severity_num: 9,
+        severity_text: "INFO".into(),
+        body: body.into(),
+        trace_id: None,
+        span_id: None,
+        flags: 0,
+        attrs: Vec::new(),
+    }
+}
+
+/// A part writer cutting blocks of `block_records` rows, two blocks per row
+/// group, with token blooms on or off.
+fn part_writer(block_records: usize, blooms: bool) -> RlogWriter {
+    let cfg = RlogConfig {
+        block_target_records: block_records,
+        group_target_blocks: 2,
+        ..RlogConfig::default()
+    };
+    let w = RlogWriter::new(
+        cfg,
+        ObjectIdentity {
+            tenant_hash: [7; 16],
+            shard: 0,
+            writer_id: [1; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+    );
+    if blooms { w } else { w.without_token_blooms() }
+}
+
+/// Bodies of every shape the tokenizer treats apart: empty, punctuation only,
+/// multi-byte Unicode (with `İ`, whose lowercase grows), words past the
+/// 64-byte cap in one- and two-byte characters, repeats within a row, and a
+/// value repeated across rows, which the bloom's value cache replays.
+fn edge_body(i: usize) -> String {
+    match i % 9 {
+        0 => String::new(),
+        1 => "Grüße aus İstanbul, 東京 und Ελλάδα; naïve café".into(),
+        2 => format!("{} tail", "x".repeat(300)),
+        3 => format!("{}ü{} end", "é".repeat(40), "ß".repeat(40)),
+        4 | 5 => "error error ERROR disk full".into(),
+        6 => format!("req {} ok zzvalid", i % 4),
+        7 => "   ...   ".into(),
+        _ => format!("user{} logged in from 10.0.{}.{}", i % 5, i % 3, i % 7),
+    }
+}
+
+/// 120 rows of one stream: the first block's 7 bodies all empty, then
+/// [`edge_body`]s.
+fn edge_records() -> Vec<LogRecord> {
+    (0..120usize)
+        .map(|i| {
+            let body = if i < 7 { String::new() } else { edge_body(i) };
+            record(0, i as i64, &body)
+        })
+        .collect()
+}
+
+/// [`edge_records`] as a columnar batch whose every ninth body, from the
+/// eighth, is not UTF-8 (an invalid byte, then a truncated two-byte
+/// character), each holding the word `zzinvalid`.
+fn edge_batch() -> ColumnarLogBatch {
+    let records = edge_records();
+    let mut batch = ColumnarLogBatch::from_records(&records);
+    let mut body = VarBytes::new();
+    for (i, r) in records.iter().enumerate() {
+        match i % 9 {
+            8 if i % 2 == 0 => body.push(b"\xffzzinvalid word"),
+            8 => body.push(b"zzinvalid word \xc3"),
+            _ => body.push(r.body.as_bytes()),
+        }
+    }
+    batch.body = body;
+    batch
+}
+
+/// Stages the part `make` encodes twice into two builders, as a part closed
+/// by its own encode is (the writer's sink) and as a probe-closed part is
+/// (the probe's bytes, read back), and asserts both stage the same rows and
+/// tokens in every block and select the same counts. Returns what the writer
+/// handed its sink.
+fn assert_read_back_is_the_writer(make: &dyn Fn() -> RlogWriter, what: &str) -> RecordedCounts {
+    let mut written = RecordedCounts::default();
+    let (closed, _) = make()
+        .finish_compacted_with_token_sink(1, HASH.to_vec(), 0, &mut written)
+        .expect("encode with the sink");
+    let (probe, _) = make()
+        .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+        .expect("probe encode");
+    assert!(closed == probe, "{what}: the sink changes no byte");
+    let rebuilt = records_rebuilt_on_this_thread();
+    let read = read_back_recorded(&probe).expect("read back");
+    assert_eq!(
+        records_rebuilt_on_this_thread(),
+        rebuilt,
+        "{what}: the read-back rebuilds no record"
+    );
+    assert_eq!(read, written, "{what}: per block, rows and tokens");
+
+    let by_writer = CountIndexWorker::new(1 << 20, 1).expect("worker");
+    let slot = by_writer.stage().expect("staging");
+    make()
+        .finish_compacted_with_token_sink(1, HASH.to_vec(), 0, &mut *lock(&slot))
+        .expect("encode into the staging");
+    by_writer.commit(slot, 0);
+    let by_read = CountIndexWorker::new(1 << 20, 1).expect("worker");
+    let slot = by_read.stage_read_back().expect("staging");
+    let outcome = stage_object(&slot, &probe).expect("read back");
+    by_read.commit(slot, 0);
+    assert_eq!(outcome.blocks_decoded, written.blocks.len() as u64);
+    assert!(!outcome.refused);
+    let a = merge_output(vec![by_writer.finish()], &[0]);
+    let b = merge_output(vec![by_read.finish()], &[0]);
+    assert_eq!(b.abandoned, None, "{what}");
+    assert_eq!(a.abandoned, None, "{what}");
+    assert_eq!(a.total_blocks, written.blocks.len() as u64, "{what}");
+    assert_eq!((&a.terms, a.total_blocks), (&b.terms, b.total_blocks), "{what}");
+    assert!(!a.terms.is_empty(), "{what}");
+    written
+}
+
+fn count(counts: &RecordedCounts, term: &[u8]) -> u64 {
+    counts
+        .blocks
+        .iter()
+        .map(|(_, b)| b.get(term).copied().unwrap_or(0))
+        .sum()
+}
+
+/// Decision 7 as amended, the read-back: on a part whose bodies are empty,
+/// missing (a block whose every body is empty), punctuation only, multi-byte
+/// Unicode, longer than a token, repeated, or not UTF-8, the counts read back
+/// from the probe's bytes are what the writer's own sink staged while
+/// encoding the same rows, block by block, row by row and term by term, with
+/// token blooms on and off, on the row path and on the columnar path, and the
+/// builders fed each way select the same counts. A body that is not UTF-8
+/// stages a row with no token, as the writer's byte path does.
+#[test]
+fn read_back_stages_what_the_writer_sink_stages() {
+    for blooms in [true, false] {
+        let rows = || {
+            let mut w = part_writer(7, blooms);
+            for r in edge_records() {
+                w.push(r).expect("push");
+            }
+            w
+        };
+        let what = format!("rows, blooms {blooms}");
+        let written = assert_read_back_is_the_writer(&rows, &what);
+        assert!(written.blocks.len() >= 10, "{what}: {} blocks", written.blocks.len());
+        assert_eq!(
+            written.blocks.iter().map(|b| b.0).sum::<u64>(),
+            120,
+            "{what}: every row staged"
+        );
+        assert!(written.blocks[0].1.is_empty(), "{what}: the empty block");
+        assert_eq!(written.blocks[0].0, 7, "{what}");
+        for term in ["grüße", "istanbul", "東京", "ελλάδα", "naïve"] {
+            assert!(count(&written, term.as_bytes()) > 0, "{what}: {term}");
+        }
+        assert!(count(&written, "x".repeat(64).as_bytes()) > 0, "{what}");
+        assert_eq!(
+            count(&written, b"error"),
+            count(&written, b"disk"),
+            "{what}: a repeat counts once per row"
+        );
+
+        let columnar = || {
+            let mut w = part_writer(7, blooms);
+            w.push_columnar(edge_batch()).expect("push batch");
+            w
+        };
+        let what = format!("columnar, blooms {blooms}");
+        let written = assert_read_back_is_the_writer(&columnar, &what);
+        assert_eq!(written.blocks.iter().map(|b| b.0).sum::<u64>(), 120, "{what}");
+        assert_eq!(count(&written, b"zzinvalid"), 0, "{what}: no token");
+        assert!(count(&written, b"zzvalid") > 0, "{what}");
+    }
+}
+
+/// A body of `bytes` bytes of distinct, poorly compressing words.
+fn word_soup(seed: u64, bytes: usize) -> String {
+    let mut z = seed;
+    let mut out = String::with_capacity(bytes + 16);
+    while out.len() < bytes {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = z;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        out.push_str(&format!("{:x} ", x ^ (x >> 31)));
+    }
+    out
+}
+
+/// A worker's builder reserves nothing beyond its part of the merge scratch.
+fn assert_nothing_charged(worker: &CountIndexWorker) {
+    assert_eq!(
+        lock(&worker.state).builder.external_bytes(),
+        merge_scratch_bytes(1),
+        "only the merge scratch stays reserved"
+    );
+}
+
+/// Decision 7 as amended, "Memory": each read-back block's upper bound is
+/// reserved before the block is decoded. On a part whose blocks of small
+/// bodies fit the share and whose later block of one 4 MiB body cannot, the
+/// read-back stages the small blocks, decodes nothing of the large one,
+/// rebuilds no record, and abandons the index with `StagingOverflow`; once
+/// the part commits, the builder holds no reservation but its merge scratch.
+#[test]
+fn a_read_back_block_that_cannot_fit_is_refused_before_it_is_decoded() {
+    let mut w = part_writer(7, true);
+    for i in 0..21i64 {
+        let body = if i < 20 {
+            format!("small row {i} error")
+        } else {
+            word_soup(5268, 4 << 20)
+        };
+        w.push(record(0, i, &body)).expect("push");
+    }
+    let (object, _) = w
+        .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+        .expect("encode");
+    let share: u64 = 4 << 20;
+    let worker = CountIndexWorker::new(share, 1).expect("worker");
+    let slot = worker.stage_read_back().expect("staging");
+    let room = share - used(&worker);
+    let dirs = RlogReader::new(&object, &RlogConfig::default())
+        .expect("open")
+        .directories();
+    let blocks = dirs.skip_index().l0.len();
+    let bounds: Vec<u64> = (0..blocks)
+        .map(|b| read_back_block_bound(&dirs, b).expect("bound"))
+        .collect();
+    let fits = bounds.iter().take_while(|b| **b * 4 < room).count();
+    assert!(fits >= 2, "{bounds:?} against {room} B of room");
+    assert_eq!(fits + 1, blocks, "only the last block is large: {bounds:?}");
+    assert!(bounds[fits] > room, "{bounds:?} against {room} B of room");
+
+    let rebuilt = records_rebuilt_on_this_thread();
+    let outcome = stage_object(&slot, &object).expect("read back");
+    assert_eq!(records_rebuilt_on_this_thread(), rebuilt);
+    assert!(outcome.refused, "{outcome:?}");
+    assert_eq!(
+        outcome.blocks_decoded, fits as u64,
+        "the refused block is not decoded"
+    );
+    assert!(outcome.peak_reserved <= bounds.iter().take(fits).max().copied().unwrap_or(0));
+    assert!(lock(&worker.state).builder.is_abandoned());
+    worker.commit(slot, 0);
+    assert_nothing_charged(&worker);
+    let out = merge_output(vec![worker.finish()], &[0]);
+    assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
+    assert!(out.terms.is_empty());
+}
+
+/// A part whose bytes fail to decode on read-back leaves its staging empty:
+/// the error is returned, the commit abandons the index (`BuilderError`) and
+/// no reservation outlives it.
+#[test]
+fn a_read_back_decode_error_abandons_the_index() {
+    let mut w = part_writer(7, true);
+    for r in edge_records() {
+        w.push(r).expect("push");
+    }
+    let (object, _) = w
+        .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+        .expect("encode");
+    let bad = corrupted_copy(&object);
+    assert_eq!(bad.len(), object.len());
+    assert_eq!(bad.iter().zip(&object).filter(|(a, b)| a != b).count(), 1);
+    let worker = CountIndexWorker::new(1 << 20, 1).expect("worker");
+    let slot = worker.stage_read_back().expect("staging");
+    let err = stage_object(&slot, &bad).expect_err("a corrupt page");
+    assert!(err.to_string().contains("crc"), "{err}");
+    worker.commit(slot, 0);
+    assert_nothing_charged(&worker);
+    let out = merge_output(vec![worker.finish()], &[0]);
+    assert_eq!(out.abandoned, Some(AbandonCause::BuilderError));
+    assert!(out.terms.is_empty());
 }

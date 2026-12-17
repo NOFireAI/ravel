@@ -6559,6 +6559,19 @@ impl PartSink<'_> {
                                 .count_index_report
                                 .as_ref()
                                 .is_some_and(count_index::CountIndexReport::corrupts_read_back);
+                            #[cfg(test)]
+                            if let Some(report) = self
+                                .config
+                                .count_index_report
+                                .as_ref()
+                                .filter(|r| r.oracle_enabled())
+                            {
+                                report.note_oracle(part.writer_oracle(
+                                    self.input_set_hash,
+                                    self.part_index,
+                                    &object,
+                                )?);
+                            }
                             let read = self
                                 .config
                                 .read_gate
@@ -7656,6 +7669,33 @@ impl PartBuilder {
             )?;
             Self::finish_part(w, &input_set_hash, part_index, None)
         }
+    }
+
+    /// The writer's own sink over a clone of this part's records, encoded as
+    /// `part_index`, beside what the read-back hands a sink from `object`.
+    #[cfg(test)]
+    fn writer_oracle(
+        &self,
+        input_set_hash: &[u8; 32],
+        part_index: u32,
+        object: &[u8],
+    ) -> Result<count_index::PartOracle> {
+        let w = Self::build_writer(
+            &self.identity,
+            &self.indexed_fields,
+            &self.key_index_fields,
+            &self.writer,
+            self.records.clone(),
+        )?;
+        let mut writer = count_index::RecordedCounts::default();
+        let (bytes, _) =
+            w.finish_compacted_with_token_sink(1, input_set_hash.to_vec(), part_index, &mut writer)?;
+        Ok(count_index::PartOracle {
+            part_index,
+            bytes_match: bytes == object,
+            writer,
+            read_back: count_index::read_back_recorded(object)?,
+        })
     }
 
     /// Encode this part, consuming the builder (no clone). Used to close a part
