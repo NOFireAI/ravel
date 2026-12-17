@@ -88,7 +88,7 @@ pub use log_error::LogWriteError;
 pub use log_latency::{FlushPhase, LatencyHistogramSnapshot, LogLatencySnapshot, StrictAckPhase};
 pub use log_metrics::{
     FlushTriggerMix, LinesRefusedReason, LinesRefusedSnapshot, LogIngestMetrics,
-    LogIngestMetricsSnapshot,
+    LogIngestMetricsSnapshot, PieceMergeRefusal, PieceMergesSnapshot,
 };
 pub use log_router::{
     LogIndexedFields, LogIngestRouter, LogSubmitted, LogWriteReceipt, NoIndexedFields,
