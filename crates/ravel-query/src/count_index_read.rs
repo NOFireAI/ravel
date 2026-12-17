@@ -55,6 +55,7 @@ use ravel_types::{Signal, TenantHash};
 
 use ravel_logseg::skip_index::SkipIndex;
 
+use crate::key_index_route::{LeafDecodeBudget, LeafDecodeGuard};
 use crate::log_fetcher::{LogFetchError, LogSegmentFetcher};
 use crate::phase_accounting::PhaseAccounting;
 
@@ -199,11 +200,15 @@ pub enum CountIndexOutcome {
     /// unfolded or retired hour, or parts not the resolve's own). Nothing
     /// was checked; scanned.
     NotCollected,
+    /// The caller's memory budget ([`CountIndexRequest::budget`]) refused a
+    /// reservation for one of the output's `.cidx` reads before its GET.
+    /// Scanned.
+    ReservationRefused,
 }
 
 impl CountIndexOutcome {
     /// Every outcome, in [`OutcomeCounts`] order.
-    pub const ALL: [CountIndexOutcome; 9] = [
+    pub const ALL: [CountIndexOutcome; 10] = [
         CountIndexOutcome::Missing,
         CountIndexOutcome::Corrupt,
         CountIndexOutcome::Stale,
@@ -213,6 +218,7 @@ impl CountIndexOutcome {
         CountIndexOutcome::ErasurePending,
         CountIndexOutcome::Covered,
         CountIndexOutcome::NotCollected,
+        CountIndexOutcome::ReservationRefused,
     ];
 
     /// The reason label decision 9 names.
@@ -227,6 +233,7 @@ impl CountIndexOutcome {
             CountIndexOutcome::ErasurePending => "erasure_pending",
             CountIndexOutcome::Covered => "covered",
             CountIndexOutcome::NotCollected => "not_collected",
+            CountIndexOutcome::ReservationRefused => "reservation_refused",
         }
     }
 
@@ -237,7 +244,7 @@ impl CountIndexOutcome {
 
 /// Outputs per [`CountIndexOutcome`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OutcomeCounts([u64; 9]);
+pub struct OutcomeCounts([u64; 10]);
 
 impl OutcomeCounts {
     pub fn get(&self, outcome: CountIndexOutcome) -> u64 {
@@ -381,6 +388,42 @@ pub struct CountIndexRequest<'a> {
     /// reader cannot check this: it never sees the scan's filter.
     pub window: TsWindow,
     pub phases: &'a PhaseAccounting,
+    /// The statement's memory budget, reserved before each `.cidx` read for
+    /// the bytes that read holds: the tail, a `NeedMore` range (which the
+    /// codec caps at [`didx::MAX_NEED_MORE_BYTES`]) and the tail it is joined
+    /// to, the DICT block, and the payload with its decoded counts (the
+    /// payload capped by [`payload_cap`] of the output's block count). A
+    /// refusal makes the output [`CountIndexOutcome::ReservationRefused`],
+    /// scanned. `None` reserves nothing.
+    pub budget: Option<&'a dyn LeafDecodeBudget>,
+}
+
+/// The largest payload a term can have over `total_blocks` blocks: the
+/// larger of the two forms, each run of up to 128 counts at 64 bits a count
+/// plus its width byte, and the bitset form's leading bitmap.
+pub fn payload_cap(total_blocks: u64) -> u64 {
+    total_blocks
+        .div_ceil(8)
+        .saturating_add(total_blocks.div_ceil(128))
+        .saturating_add(total_blocks.saturating_mul(8))
+}
+
+/// Reserves `bytes` through `budget`, `Ok(None)` when there is no budget.
+fn reserve(
+    budget: Option<&dyn LeafDecodeBudget>,
+    bytes: u64,
+    what: &str,
+) -> Result<Option<LeafDecodeGuard>, Refusal> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    budget
+        .try_reserve(bytes)
+        .map(Some)
+        .map_err(|refused| Refusal {
+            outcome: CountIndexOutcome::ReservationRefused,
+            detail: Some(format!("{what}: {} bytes refused", refused.bytes)),
+        })
 }
 
 /// Plans one `has_word` count over `req.snapshot` (see the module docs).
@@ -669,7 +712,16 @@ async fn read_output(
         return Ok(Err(Refusal::corrupt("reference names an empty object")));
     }
 
-    let parsed = match read_tail(req.store, &key, size, &binding, index_accounting).await {
+    let (parsed, _tail_held) = match read_tail(
+        req.store,
+        &key,
+        size,
+        &binding,
+        req.budget,
+        index_accounting,
+    )
+    .await
+    {
         Ok(parsed) => parsed,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -700,6 +752,14 @@ async fn read_output(
 
     let Some(block) = parsed.dict_block_for(req.token.as_bytes()) else {
         return Ok(Err(Refusal::plain(CountIndexOutcome::Unindexed)));
+    };
+    let _dict_held = match reserve(
+        req.budget,
+        block.range.end.saturating_sub(block.range.start),
+        "DICT block",
+    ) {
+        Ok(held) => held,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let dict_bytes = match get_range(
         req.store,
@@ -739,9 +799,14 @@ async fn read_output(
     };
 
     // Forced objects are listed level-1 parts that are not folded: never
-    // covered, scanned whole.
+    // covered, scanned whole unless wholly outside the window.
     for p in &objects.placed {
-        if p.place == Place::Forced {
+        let s = &req.snapshot.segments[p.segment];
+        if p.place == Place::Forced
+            && !req
+                .window
+                .disjoint_span(s.min_event_ts_ns, s.max_event_ts_ns)
+        {
             decision.scan.push(ScanItem {
                 segment: p.segment,
                 blocks: ScanBlocks::All,
@@ -762,7 +827,16 @@ async fn read_output(
     if !needs_counts {
         return Ok(Ok(decision));
     }
-    let counts = match read_payload(req.store, &key, &parsed, &entry, index_accounting).await {
+    let counts = match read_payload(
+        req.store,
+        &key,
+        &parsed,
+        &entry,
+        req.budget,
+        index_accounting,
+    )
+    .await
+    {
         Ok(counts) => counts,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -793,13 +867,20 @@ async fn read_output(
     }
 
     if erasure_pending {
-        for p in &objects.placed {
+        for (p, skip) in objects.placed.iter().zip(&skips) {
             if !matches!(p.place, Place::Inside | Place::Straddling) {
                 continue;
             }
+            // A straddling object's SKIP_IDX is already read: a block wholly
+            // outside the window holds no row the verify would keep.
             let blocks: Vec<usize> = counts
                 .in_range(&p.ordinals)
                 .map(|(ordinal, _)| (ordinal - p.ordinals.start) as usize)
+                .filter(|&j| {
+                    skip.as_ref()
+                        .and_then(|s| s.l0.get(j))
+                        .is_none_or(|b| !req.window.disjoint_span(b.min_ts, b.max_ts))
+                })
                 .collect();
             if !blocks.is_empty() {
                 decision.verify.push(VerifyItem {
@@ -856,22 +937,23 @@ fn overlaps_pending(min: i64, max: i64, pending: &[ErasureRequest]) -> bool {
         .any(|request| ravel_maintain::erasure_rewrite::bucket_may_overlap(min, max, request))
 }
 
-/// Tail read, then the one `NeedMore` the codec may ask for.
+/// Tail read, then the one `NeedMore` the codec may ask for, each reserved
+/// through `budget` before its GET. The guards come back with the parsed
+/// tail, which holds what they reserve, for the caller to keep while it uses
+/// it.
 async fn read_tail(
     store: &dyn ObjectStoreBackend,
     key: &str,
     size: u64,
     binding: &CountIndexBinding,
+    budget: Option<&dyn LeafDecodeBudget>,
     accounting: &QueryAccounting,
-) -> Result<ParsedTail, Refusal> {
-    let got = get_range(
-        store,
-        key,
-        GetRange::Suffix(TAIL_READ_BYTES.min(size)),
-        accounting,
-    )
-    .await
-    .map_err(store_refusal)?;
+) -> Result<(ParsedTail, Vec<LeafDecodeGuard>), Refusal> {
+    let tail_len = TAIL_READ_BYTES.min(size);
+    let mut held: Vec<LeafDecodeGuard> = reserve(budget, tail_len, "tail")?.into_iter().collect();
+    let got = get_range(store, key, GetRange::Suffix(tail_len), accounting)
+        .await
+        .map_err(store_refusal)?;
     if got.total_size != size {
         return Err(Refusal::corrupt(format!(
             "object of {} bytes, the reference says {size}",
@@ -880,9 +962,17 @@ async fn read_tail(
     }
     let tail = got.data;
     let range = match didx::parse_tail(&tail, size, binding)? {
-        TailRead::Parsed(parsed) => return Ok(*parsed),
+        TailRead::Parsed(parsed) => return Ok((*parsed, held)),
         TailRead::NeedMore(range) => range,
     };
+    // `parse_tail` refuses a range over `MAX_NEED_MORE_BYTES`, so this
+    // reservation is bounded: the range, and the range joined to the tail.
+    let more_len = range.end.saturating_sub(range.start);
+    held.extend(reserve(
+        budget,
+        more_len.saturating_mul(2).saturating_add(tail.len() as u64),
+        "NeedMore",
+    )?);
     let more = get_range(
         store,
         key,
@@ -895,25 +985,29 @@ async fn read_tail(
     joined.extend_from_slice(&more.data);
     joined.extend_from_slice(&tail);
     match didx::parse_tail(&joined, size, binding)? {
-        TailRead::Parsed(parsed) => Ok(*parsed),
+        TailRead::Parsed(parsed) => Ok((*parsed, held)),
         TailRead::NeedMore(_) => Err(Refusal::corrupt("a second NeedMore")),
     }
 }
 
-/// A term's decoded per-block counts, ascending by ordinal.
-struct Counts(Vec<(u64, u64)>);
+/// A term's decoded per-block counts, ascending by ordinal, and the
+/// reservation that holds them.
+struct Counts {
+    pairs: Vec<(u64, u64)>,
+    _held: Option<LeafDecodeGuard>,
+}
 
 impl Counts {
     fn in_range(&self, r: &Range<u64>) -> impl Iterator<Item = (u64, u64)> + '_ {
-        let start = self.0.partition_point(|(b, _)| *b < r.start);
-        let end = self.0.partition_point(|(b, _)| *b < r.end);
-        self.0[start..end].iter().copied()
+        let start = self.pairs.partition_point(|(b, _)| *b < r.start);
+        let end = self.pairs.partition_point(|(b, _)| *b < r.end);
+        self.pairs[start..end].iter().copied()
     }
 
     fn at(&self, ordinal: u64) -> u64 {
-        self.0
+        self.pairs
             .binary_search_by_key(&ordinal, |(b, _)| *b)
-            .map_or(0, |i| self.0[i].1)
+            .map_or(0, |i| self.pairs[i].1)
     }
 }
 
@@ -922,12 +1016,28 @@ async fn read_payload(
     key: &str,
     parsed: &ParsedTail,
     entry: &DictEntry,
+    budget: Option<&dyn LeafDecodeBudget>,
     accounting: &QueryAccounting,
 ) -> Result<Counts, Refusal> {
     let range = parsed.payload_range(entry);
     if range.is_empty() {
         return Err(Refusal::corrupt("an empty payload"));
     }
+    let total_blocks = parsed.meta().total_blocks;
+    let cap = payload_cap(total_blocks);
+    if entry.payload_len > cap {
+        return Err(Refusal::corrupt(format!(
+            "a payload of {} bytes, at most {cap} over {total_blocks} blocks",
+            entry.payload_len
+        )));
+    }
+    // The payload's bytes, then its decoded `(block, rows)` pairs, at most
+    // one per block the entry's `df` names.
+    let decoded = entry
+        .df
+        .min(total_blocks)
+        .saturating_mul(std::mem::size_of::<(u64, u64)>() as u64);
+    let held = reserve(budget, entry.payload_len.saturating_add(decoded), "payload")?;
     let got = get_range(
         store,
         key,
@@ -941,7 +1051,7 @@ async fn read_payload(
         .iter()
         .collect::<Result<_, _>>()
         .map_err(|e| Refusal::corrupt(format!("PAYLOAD counts: {e}")))?;
-    Ok(Counts(pairs))
+    Ok(Counts { pairs, _held: held })
 }
 
 /// Where one listed object stands against the window.
@@ -1120,7 +1230,8 @@ mod tests {
                 "unindexed",
                 "erasure_pending",
                 "covered",
-                "not_collected"
+                "not_collected",
+                "reservation_refused"
             ]
         );
         for (i, o) in CountIndexOutcome::ALL.iter().enumerate() {
@@ -1130,7 +1241,10 @@ mod tests {
 
     #[test]
     fn counts_in_range_and_at() {
-        let c = Counts(vec![(0, 2), (2, 1), (5, 4)]);
+        let c = Counts {
+            pairs: vec![(0, 2), (2, 1), (5, 4)],
+            _held: None,
+        };
         assert_eq!(
             c.in_range(&(0..3)).collect::<Vec<_>>(),
             vec![(0, 2), (2, 1)]

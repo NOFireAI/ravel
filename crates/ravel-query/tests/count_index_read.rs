@@ -44,6 +44,7 @@ use ravel_query::count_index_read::{
     plan_count_index_read, plan_count_index_read_with_tokenizer_check,
 };
 use ravel_query::erasure::{retain_log_records, snapshot_pending_erasure_predicates};
+use ravel_query::key_index_route::{BudgetRefused, LeafDecodeBudget, LeafDecodeGuard};
 use ravel_query::{LogFetchError, LogSegmentFetcher, PhaseAccounting, QueryPhase};
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::logstream::{AttrValue, log_stream_id};
@@ -664,6 +665,8 @@ struct PlanOpts {
     tokenizer_ok: bool,
     /// The suffix probe's length; `None` keeps the per-object derivation.
     suffix_len: Option<u64>,
+    /// The memory budget the reads reserve through; `None` reserves nothing.
+    budget: Option<&'static dyn LeafDecodeBudget>,
 }
 
 /// Every fixture object is far below the default threshold, under which
@@ -673,6 +676,7 @@ const RANGED: PlanOpts = PlanOpts {
     threshold: Some(0),
     tokenizer_ok: true,
     suffix_len: None,
+    budget: None,
 };
 
 async fn plan_on(
@@ -701,6 +705,7 @@ async fn plan_on(
         token: &token,
         window,
         phases: &phases,
+        budget: opts.budget,
     };
     let plan = if opts.tokenizer_ok {
         plan_count_index_read(&req).await
@@ -2329,9 +2334,8 @@ async fn tokenizer_mismatch_at_process_start() {
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
     let all = TsWindow::UNBOUNDED;
     let mismatch = PlanOpts {
-        threshold: Some(0),
         tokenizer_ok: false,
-        suffix_len: None,
+        ..RANGED
     };
     let (p, phases) = plan_on(store.clone(), &snapshot, &parts, "error", all, mismatch).await;
     let p = p.expect("plan");
@@ -2394,6 +2398,130 @@ async fn forced_object_is_scanned_not_counted() {
     );
     assert_eq!(execute(&store, &snapshot, &p, "error", all).await, 4);
     assert_eq!(full_scan(&store, &snapshot, "error", all).await, 4);
+
+    // A window `[10 s, 20 s]` that misses P3 at 25 s: the forced object is
+    // wholly outside it and goes on no list. Scanning it anyway would read
+    // its object for no row.
+    let before_p3 = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(20)),
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", before_p3).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered, "{p:?}");
+    assert!(
+        p.scan.iter().all(|s| s.segment != p3_segment),
+        "a forced object outside the window is not scanned: {p:?}"
+    );
+    assert_eq!(execute(&store, &snapshot, &p, "error", before_p3).await, 3);
+    assert_eq!(full_scan(&store, &snapshot, "error", before_p3).await, 3);
+}
+
+/// Under a windowless `.dreq`, `(13 s, 150 s]` straddles A: its SKIP_IDX is
+/// read, block 0 (10..=12 s) is wholly outside, so A's verify item names
+/// blocks 1 and 2 only, B's names its one block, and C is on no list.
+/// Verifying every block with a non-zero count would decode A's block 0 for
+/// no row.
+#[tokio::test]
+async fn erasure_straddling_verify_blocks_follow_block_bounds() {
+    let (store, o, now) = output_of(window_parts(), None, Some(&IndexSpec::valid()), true).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let (p, _) = plan(&store, &snapshot, &parts, "error", straddle()).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::ErasurePending);
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let mut want = vec![(a, vec![1, 2]), (b, vec![0])];
+    want.sort();
+    let got: Vec<(usize, Vec<usize>)> = p
+        .verify
+        .iter()
+        .map(|v| (v.segment, v.blocks.clone()))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
+}
+
+/// A budget that records every reservation and refuses those over `limit`.
+struct RecordingBudget {
+    limit: u64,
+    asked: std::sync::Mutex<Vec<u64>>,
+}
+
+impl LeafDecodeBudget for RecordingBudget {
+    fn try_reserve(&self, bytes: u64) -> Result<LeafDecodeGuard, BudgetRefused> {
+        self.asked.lock().unwrap().push(bytes);
+        if bytes > self.limit {
+            return Err(BudgetRefused { bytes });
+        }
+        Ok(LeafDecodeGuard::new(()))
+    }
+}
+
+fn recording_budget(limit: u64) -> &'static RecordingBudget {
+    Box::leak(Box::new(RecordingBudget {
+        limit,
+        asked: std::sync::Mutex::new(Vec::new()),
+    }))
+}
+
+/// Every `.cidx` read reserves its bytes before its GET: the tail, the DICT
+/// block, then the payload and its decoded counts (two `(u64, u64)` pairs
+/// for `b0` and `b2`). A budget that refuses the tail makes the output
+/// `reservation_refused` with no index GET, and the answer is the scan's.
+#[tokio::test]
+async fn index_reads_reserve_through_the_budget() {
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let index = o.index.as_ref().expect("index");
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let (tail, dict, payload) = index_read_sizes(index, "error");
+    // `[10 s, 20 s]` holds P1 whole and P2 partly: the payload is read.
+    let window = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(20)),
+    };
+
+    let admits = recording_budget(u64::MAX);
+    let opts = PlanOpts {
+        budget: Some(admits),
+        ..RANGED
+    };
+    let (p, _) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    let p = p.expect("plan");
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered, "{p:?}");
+    assert_eq!(p.outputs[0].index_reads.gets, 3);
+    assert_eq!(
+        *admits.asked.lock().unwrap(),
+        vec![tail, dict, payload + 2 * 16]
+    );
+
+    let refuses = recording_budget(0);
+    let opts = PlanOpts {
+        budget: Some(refuses),
+        ..RANGED
+    };
+    let (p, _) = plan_on(store.clone(), &snapshot, &parts, "error", window, opts).await;
+    let p = p.expect("plan");
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::ReservationRefused, "{p:?}");
+    assert_eq!(out.index_reads.gets, 0);
+    assert_eq!(p.reasons.get(CountIndexOutcome::ReservationRefused), 1);
+    assert_eq!(*refuses.asked.lock().unwrap(), vec![tail]);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 3);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 3);
+}
+
+#[test]
+fn payload_cap_covers_both_forms() {
+    use ravel_query::count_index_read::payload_cap;
+    for total in [1u64, 7, 8, 127, 128, 129, 1_000, 4_096] {
+        let counts: Vec<(u64, u64)> = (0..total).map(|b| (b, u64::MAX / total)).collect();
+        let (_, bitset, dense) = didx::payload_form_for(&counts, total).expect("forms");
+        assert!(
+            bitset as u64 <= payload_cap(total),
+            "{total} bitset {bitset}"
+        );
+        assert!(dense as u64 <= payload_cap(total), "{total} dense {dense}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2820,8 +2948,7 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     };
     let opts = PlanOpts {
         threshold: if case.ranged { Some(0) } else { None },
-        tokenizer_ok: true,
-        suffix_len: None,
+        ..RANGED
     };
     let (p, _) = plan_on(store.clone(), &snapshot, &parts, word, window, opts).await;
     let p = p.expect("plan");
