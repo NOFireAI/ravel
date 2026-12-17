@@ -319,7 +319,9 @@ async fn the_scatter_route_reports_no_index() {
     assert_eq!((r.scatter_rows, r.level1_groups), (2_400, 0), "{r:?}");
     assert_eq!(
         report.take_outputs(),
-        vec![CountIndexResult::NotBuilt { route: "scatter" }]
+        vec![CountIndexResult::NotBuilt {
+            reason: crate::rlog::count_index::NOT_BUILT_SCATTER
+        }]
     );
     assert_eq!(report.count_index_abandoned(), 0);
 }

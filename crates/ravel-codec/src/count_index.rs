@@ -90,17 +90,30 @@ static NEXT_BUILDER_ID: AtomicU64 = AtomicU64::new(1);
 /// fills"). The output is published without the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbandonCause {
-    /// Staged counts left a builder no room after evicting every tracked term.
+    /// Staged counts, or bytes reserved through
+    /// [`CountIndexBuilder::reserve_external`], left a builder no room after
+    /// evicting every tracked term.
     StagingOverflow,
     /// The merge would have held more than its budget.
     MergeOverBudget,
+    /// A worker committed its parts out of ascending part order, so its blocks
+    /// would not sit where the output lists them.
+    CommitOrder,
+    /// The parts the workers committed are not the parts the output published.
+    CommitMismatch,
+    /// The builder refused a call its caller made; the caller dropped the index
+    /// rather than fail the output.
+    BuilderError,
 }
 
 impl fmt::Display for AbandonCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::StagingOverflow => "staged counts overflowed the builder's share",
+            Self::StagingOverflow => "staged or reserved bytes overflowed the builder's share",
             Self::MergeOverBudget => "the merge passed its budget",
+            Self::CommitOrder => "a worker committed its parts out of part order",
+            Self::CommitMismatch => "the committed parts are not the published parts",
+            Self::BuilderError => "the builder refused a call",
         })
     }
 }
@@ -621,7 +634,9 @@ impl StagedPart {
 /// calls: the evicted-term filter, the hash index, the entry slab, a `u32`
 /// of eviction scratch per slab slot, and each tracked term's bytes and
 /// closed-block count stream. `reserved_bytes()` is the bytes its staged
-/// parts hold. Each growth of either is checked against the share before it
+/// parts hold plus the bytes its caller reserved for memory the index adds
+/// elsewhere ([`reserve_external`](Self::reserve_external)). Each growth of
+/// either is checked against the share before it
 /// happens, with the old and new allocation both counted, and any call that
 /// leaves their sum above the share evicts before it returns; so
 /// `accounted_bytes() + reserved_bytes()` is at most the share after every
@@ -671,8 +686,10 @@ pub struct CountIndexBuilder {
     index: Vec<u32>,
     filter: EvictedFilter,
     heap_bytes: u64,
-    /// Bytes held by this builder's staged parts.
+    /// Bytes held by this builder's staged parts, plus `external`.
     reserved: u64,
+    /// Bytes reserved through [`Self::reserve_external`].
+    external: u64,
     blocks: u32,
     open: bool,
     rows_in_block: u32,
@@ -682,6 +699,8 @@ pub struct CountIndexBuilder {
     refusals: u64,
     peak: u64,
     abandoned: bool,
+    /// Why, once `abandoned` is set.
+    abandon_cause: AbandonCause,
 }
 
 impl CountIndexBuilder {
@@ -725,6 +744,7 @@ impl CountIndexBuilder {
             filter,
             heap_bytes: 0,
             reserved: 0,
+            external: 0,
             blocks: 0,
             open: false,
             rows_in_block: 0,
@@ -734,6 +754,7 @@ impl CountIndexBuilder {
             refusals: 0,
             peak: 0,
             abandoned: false,
+            abandon_cause: AbandonCause::StagingOverflow,
         };
         builder.note_peak(0);
         Ok(builder)
@@ -748,14 +769,60 @@ impl CountIndexBuilder {
         self.filter.bytes() + self.fixed_table_bytes() + self.heap_bytes
     }
 
-    /// Bytes this builder's outstanding staged parts hold.
+    /// Bytes this builder's outstanding staged parts hold, plus
+    /// [`Self::external_bytes`].
     pub fn reserved_bytes(&self) -> u64 {
         self.reserved
+    }
+
+    /// Bytes reserved through [`Self::reserve_external`] and not released.
+    pub fn external_bytes(&self) -> u64 {
+        self.external
     }
 
     /// Whether the builder has abandoned the output's index.
     pub fn is_abandoned(&self) -> bool {
         self.abandoned
+    }
+
+    /// Reserves `bytes` from the share for memory the index adds outside this
+    /// builder: a caller allocates it only after this returns `Ok`, and
+    /// releases it with [`Self::release_external`] once freed. The bytes
+    /// count as reserved, so `accounted_bytes() + reserved_bytes()` stays at
+    /// most the share. Making room may evict tracked terms. When it cannot,
+    /// the builder abandons the index as a staged part's overflow does and
+    /// nothing is reserved; an abandoned builder reserves nothing more.
+    pub fn reserve_external(&mut self, bytes: u64) -> Result<(), CountIndexError> {
+        if self.abandoned {
+            return Err(CountIndexError::Abandoned(self.abandon_cause));
+        }
+        if let Err(e) = self.make_staging_room(bytes) {
+            self.abandon();
+            return Err(e);
+        }
+        self.reserved += bytes;
+        self.external += bytes;
+        self.note_peak(0);
+        Ok(())
+    }
+
+    /// Releases bytes [`Self::reserve_external`] reserved, at most all of
+    /// them.
+    pub fn release_external(&mut self, bytes: u64) {
+        let bytes = bytes.min(self.external);
+        self.external -= bytes;
+        self.reserved = self.reserved.saturating_sub(bytes);
+    }
+
+    /// Abandons the output's index for `cause`, freeing the table and the
+    /// filter; a builder already abandoned keeps its first cause. Blocks and
+    /// rows are still counted, as after a staging overflow.
+    pub fn abandon_with(&mut self, cause: AbandonCause) {
+        if !self.abandoned {
+            self.abandon_cause = cause;
+        }
+        self.release();
+        self.abandoned = true;
     }
 
     /// Blocks begun so far.
@@ -1002,8 +1069,7 @@ impl CountIndexBuilder {
     }
 
     fn abandon(&mut self) {
-        self.release();
-        self.abandoned = true;
+        self.abandon_with(AbandonCause::StagingOverflow);
     }
 
     fn abandon_staged(&mut self, staged: &mut StagedPart) {
@@ -1550,6 +1616,17 @@ impl WorkerResult {
     pub fn held_bytes(&self) -> u64 {
         self.builder.used()
     }
+
+    /// Whether the worker's builder abandoned the index.
+    pub fn is_abandoned(&self) -> bool {
+        self.builder.is_abandoned()
+    }
+
+    /// [`CountIndexBuilder::abandon_with`] on the finished worker, for a
+    /// caller that finds its parts cannot be placed.
+    pub fn abandon_with(&mut self, cause: AbandonCause) {
+        self.builder.abandon_with(cause);
+    }
 }
 
 /// A term the merge may select: owned by the first worker (in block order)
@@ -1738,13 +1815,12 @@ pub fn merge_workers(
         }
         next += parts.get(i).map_or(0, WorkerResult::blocks);
     }
-    if parts.iter().any(|p| p.builder.abandoned) {
-        return Ok(abandoned(
-            AbandonCause::StagingOverflow,
-            &mut parts,
-            &meter,
-            stats,
-        ));
+    if let Some(cause) = parts
+        .iter()
+        .find(|p| p.builder.abandoned)
+        .map(|p| p.builder.abandon_cause)
+    {
+        return Ok(abandoned(cause, &mut parts, &meter, stats));
     }
 
     // Selection: every tracked term once, at its owner, with no allocation
@@ -3173,5 +3249,77 @@ mod tests {
         .unwrap();
         assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
         assert!(out.terms.is_empty());
+    }
+
+    /// An external reservation into a full builder evicts to make room and
+    /// counts as reserved; one that cannot fit abandons the builder and
+    /// reserves nothing, and an abandoned builder reserves nothing more.
+    #[test]
+    fn external_reservation_counts_against_the_share() {
+        let share = 256 * 1024;
+        let mut b = builder(share);
+        fill_to_share(&mut b, "full");
+        let evictions = b.evictions;
+        b.reserve_external(64 * 1024).unwrap();
+        assert!(b.evictions > evictions, "a full builder made room");
+        assert_eq!(b.external_bytes(), 64 * 1024);
+        assert_eq!(b.reserved_bytes(), 64 * 1024);
+        assert_within_share(&b, b.reserved_bytes());
+        for block in churn_corpus(10, 50) {
+            b.begin_block().unwrap();
+            for row in &block {
+                b.add_row(row).unwrap();
+                assert_within_share(&b, b.reserved_bytes());
+            }
+            b.end_block().unwrap();
+        }
+        assert_eq!(b.external_bytes(), 64 * 1024);
+        b.release_external(16 * 1024);
+        assert_eq!(b.external_bytes(), 48 * 1024);
+        assert_eq!(b.reserved_bytes(), 48 * 1024);
+
+        assert_eq!(
+            b.reserve_external(share),
+            Err(CountIndexError::Abandoned(AbandonCause::StagingOverflow))
+        );
+        assert!(b.is_abandoned());
+        assert_eq!(
+            b.external_bytes(),
+            48 * 1024,
+            "the refused bytes are not held"
+        );
+        assert_eq!(b.accounted_bytes(), 0);
+        assert_eq!(
+            b.reserve_external(1),
+            Err(CountIndexError::Abandoned(AbandonCause::StagingOverflow))
+        );
+        b.release_external(u64::MAX);
+        assert_eq!(b.reserved_bytes(), 0);
+    }
+
+    /// `abandon_with` abandons with its cause, which the merge reports; a
+    /// later overflow does not replace it.
+    #[test]
+    fn abandon_with_reports_its_cause() {
+        let tracked: Corpus = vec![vec![row(&["a", "b", "c"])]; 3];
+        let mut a = builder(1 << 16);
+        feed(&mut a, &tracked);
+        a.abandon_with(AbandonCause::CommitOrder);
+        assert!(a.is_abandoned());
+        assert_eq!(a.accounted_bytes(), 0);
+        a.abandon_with(AbandonCause::BuilderError);
+        assert_eq!(
+            a.reserve_external(1 << 20),
+            Err(CountIndexError::Abandoned(AbandonCause::CommitOrder))
+        );
+        let out = merge_workers(
+            vec![worker(1 << 16, &tracked), a.finish_worker().unwrap()],
+            &[0, 3],
+            merge_scratch_bytes(2),
+        )
+        .unwrap();
+        assert_eq!(out.abandoned, Some(AbandonCause::CommitOrder));
+        assert!(out.terms.is_empty());
+        assert_eq!(out.total_blocks, 6);
     }
 }

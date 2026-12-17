@@ -131,6 +131,53 @@ fn a_sink_less_overwrite_clears_the_slot_memo() {
     assert_eq!(distinct(&sink.rows[1]), expected(&other));
 }
 
+/// A builder no sink-taking call reaches never allocates the memo: sink-less
+/// values that fill every value-cache slot, hit each one again and overflow
+/// the cache leave its capacity at 0 after every call. The first sink-taking
+/// call then allocates exactly [`VALUE_MEMO_BYTES`].
+#[test]
+fn a_builder_with_no_sink_never_allocates_the_memo() {
+    let slots = 1usize << RECENT_VALUE_BITS;
+    let mut per_slot: Vec<Option<String>> = vec![None; slots];
+    let mut n = 0u32;
+    while per_slot.iter().any(Option::is_none) {
+        let v = format!("value {n}");
+        let i = recent_index(1, v.as_bytes(), RECENT_VALUE_BITS);
+        per_slot[i].get_or_insert(v);
+        n += 1;
+        assert!(n < 1_000_000, "no value for some slot");
+    }
+    let mut b = BloomBuilder::new(0);
+    for round in 0..2 {
+        for (i, v) in per_slot.iter().flatten().enumerate() {
+            if (i + round) % 2 == 0 {
+                b.insert_text(1, v.as_bytes(), EXACT_MAX);
+            } else {
+                b.insert_text_str(1, v, EXACT_MAX);
+            }
+            assert_eq!(b.memo.capacity(), 0, "slot {i}, round {round}");
+        }
+    }
+    assert_eq!(b.recent_values.len(), slots);
+    assert!(
+        per_slot
+            .iter()
+            .flatten()
+            .enumerate()
+            .all(|(i, v)| b.recent_values[i].holds(1, v.as_bytes())),
+        "every slot holds its value"
+    );
+    b.insert_text(1, &[b'w'; RECENT_MAX + 1], EXACT_MAX);
+    b.insert(1, b"key");
+    assert_eq!(b.memo.capacity(), 0);
+
+    let mut sink = Rows::default();
+    sink.rows.push(Vec::new());
+    b.insert_text_sink(1, b"first sink", EXACT_MAX, &mut sink);
+    assert_eq!(b.memo.capacity() as u64, VALUE_MEMO_BYTES);
+    assert_eq!(VALUE_MEMO_BYTES, 33_024);
+}
+
 fn value() -> impl Strategy<Value = String> {
     prop::collection::vec(
         prop_oneof![
