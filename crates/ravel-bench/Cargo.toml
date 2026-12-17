@@ -166,14 +166,16 @@ ravel-cache = { workspace = true, optional = true }
 # build exactly as the arrow/parquet lane above does.
 pprof = { version = "0.15", optional = true, features = ["flamegraph"] }
 
-# Gated behind `saturation` (off by default). The ADR-1702 task 11 saturation
-# bins start an in-process query server through `ravel_server::start_with_heartbeat`
-# and drive SQL against it, so they link ravel-server with its `sql` feature.
-# ravel-server is a workspace path crate not listed in
-# `[workspace.dependencies]`, so it is named by path here as ravel-cli's
-# dev-dependency names it. The gate crate supplies the default permit and
-# inline floor values the bins print. No new external crate.
-ravel-server = { path = "../../services/ravel-server", version = "0.38.1", optional = true, features = ["sql"] }
+# The S1c census's --default-server-parts geometry (issue #5263) derives its
+# part-closing settings by calling ravel-server's own startup resolution
+# (`Cli`, `resolve_performance`, `resolve_compactor_config`), so the default
+# build links ravel-server, without features. The ADR-1702 task 11 saturation
+# bins (`saturation`) add its `sql` feature to start an in-process query server
+# through `ravel_server::start_with_heartbeat`. ravel-server is a workspace
+# path crate not listed in `[workspace.dependencies]`, so it is named by path
+# here as ravel-cli's dev-dependency names it. The gate crate supplies the
+# default permit and inline floor values the bins print. No new external crate.
+ravel-server = { path = "../../services/ravel-server", version = "0.38.1" }
 ravel-cpu-gate = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 # Gated behind `walk-expiry`: the MCP budget clamp and segment-set digest.
@@ -255,7 +257,7 @@ flight-lane = ["sql-latency", "dep:arrow-flight", "dep:futures"]
 # The ADR-1702 task 11 saturation bins (`liveness_under_decode`,
 # `heartbeat_under_query_load`, issue #2670). Off by default: they link
 # ravel-server and its SQL surface. Advisory lanes, run by hand.
-saturation = ["dep:ravel-server", "dep:ravel-cpu-gate", "dep:anyhow", "dep:tikv-jemallocator"]
+saturation = ["ravel-server/sql", "dep:ravel-cpu-gate", "dep:anyhow", "dep:tikv-jemallocator"]
 # The pinned-walk expiry probe (`mcp_walk_expiry`, issue #3779 item 1). Off by
 # default: it links ravel-server with its `mcp` feature (which implies `sql`),
 # so the probe calls the query service the MCP adapter calls and the
@@ -264,8 +266,7 @@ saturation = ["dep:ravel-server", "dep:ravel-cpu-gate", "dep:anyhow", "dep:tikv-
 # entry allows). `ravel-mcp` supplies the budget clamp and the segment-set
 # digest the adapter uses. No new external crate.
 walk-expiry = [
-    "dep:ravel-server",
-    "ravel-server?/mcp",
+    "ravel-server/mcp",
     "dep:ravel-sql",
     "dep:ravel-mcp",
     "dep:anyhow",
@@ -280,8 +281,8 @@ proptest = { workspace = true }
 tempfile = { workspace = true }
 # The `ingest_write_gate_overhead` bench (issue #2669) drives the server's
 # OTLP-HTTP and Remote Write handlers in-process, gated and ungated by the
-# ADR-1702 write gate. ravel-server is named by path as the optional
-# `saturation` entry above names it, here without the `sql` feature; the
+# ADR-1702 write gate. ravel-server is named by path as the regular
+# entry above names it, here without the `sql` feature; the
 # others are workspace pins ravel-server already links. No new external crate.
 ravel-server = { path = "../../services/ravel-server", version = "0.38.1" }
 ravel-cpu-gate = { workspace = true }

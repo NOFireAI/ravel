@@ -203,13 +203,198 @@ impl S1cOverrides {
     }
 }
 
+/// Which part geometry a cell runs at, without its derived settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S1cPartsKind {
+    /// `ravel-cli maintain`'s: the memory target derived for one merge, with
+    /// the stored target equal to it.
+    Cli,
+    /// `--server-parts`: the stored target at [`SERVER_PART_BYTES`], below
+    /// the memory target, so parts close on the stored-target probe.
+    Server,
+    /// `--default-server-parts`: every part-closing setting a ravel-server
+    /// started with default flags derives ([`DefaultServerParts`]).
+    DefaultServer,
+}
+
+impl S1cPartsKind {
+    /// The stamp's `geometry=` value.
+    pub fn name(self) -> &'static str {
+        match self {
+            S1cPartsKind::Cli => "cli_parts",
+            S1cPartsKind::Server => "server_parts",
+            S1cPartsKind::DefaultServer => "default_server_parts",
+        }
+    }
+
+    /// Whether an abandoned output reads STOP: on both server geometries,
+    /// whose parts are a server's; between on the CLI's.
+    pub fn abandoned_is_stop(self) -> bool {
+        self != S1cPartsKind::Cli
+    }
+}
+
+/// The part-closing settings of a ravel-server started with default flags
+/// on a host of [`Self::host_memory_bytes`], as the server's own startup
+/// resolution derives them ([`derive_default_server_parts`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DefaultServerParts {
+    /// The host memory the server's `HostProfile` was given as `MemTotal`;
+    /// `None` when the census host's could not be read, where the server
+    /// falls back as it would.
+    pub host_memory_bytes: Option<u64>,
+    /// `flag` (`--server-host-memory-bytes`) or `census_host`.
+    pub host_memory_source: &'static str,
+    /// The cores the `HostProfile` was given: the census host's.
+    pub host_cores: usize,
+    /// `CompactorConfig::unit_concurrency`: `--maintain-unit-concurrency`'s
+    /// default, the concurrent merges the memory target is shared over.
+    pub unit_concurrency: usize,
+    /// `rlog_memory_target_bytes()` of the server's compactor configuration.
+    pub memory_target_bytes: u64,
+    /// The resolved target's source (`derived`, `fallback` or `flag`) and,
+    /// when derived, the bound that set it.
+    pub memory_target_source: &'static str,
+    pub memory_target_bound: &'static str,
+    /// `rlog_stored_target_bytes()`: equal to the memory target on a derived
+    /// or fallback target.
+    pub stored_target_bytes: u64,
+    pub max_l1_part_bytes: u64,
+    pub l1_part_memory_target_bytes: u64,
+    pub merge_resident_ceiling_bytes: Option<u64>,
+    pub rlog_run_memory_target_bytes: u64,
+    pub rlog_range_records: u64,
+    pub geometry_floor_decoded_rows: u64,
+    pub rlog_zstd_level: i32,
+}
+
+impl DefaultServerParts {
+    /// The stamp's default-server fields, space-separated.
+    pub fn stamp(&self) -> String {
+        format!(
+            "server_host_memory_bytes={} server_host_memory_source={} server_host_cores={} \
+             server_unit_concurrency={} server_memory_target_bytes={} \
+             server_memory_target_source={} server_memory_target_bound={} \
+             server_stored_target_bytes={} server_max_l1_part_bytes={} \
+             server_merge_resident_ceiling_bytes={} server_rlog_run_memory_target_bytes={} \
+             server_rlog_range_records={} server_geometry_floor_decoded_rows={} \
+             server_rlog_zstd_level={}",
+            self.host_memory_bytes
+                .map_or_else(|| "unknown".to_string(), |b| b.to_string()),
+            self.host_memory_source,
+            self.host_cores,
+            self.unit_concurrency,
+            self.memory_target_bytes,
+            self.memory_target_source,
+            self.memory_target_bound,
+            self.stored_target_bytes,
+            self.max_l1_part_bytes,
+            self.merge_resident_ceiling_bytes
+                .map_or_else(|| "none".to_string(), |b| b.to_string()),
+            self.rlog_run_memory_target_bytes,
+            self.rlog_range_records,
+            self.geometry_floor_decoded_rows,
+            self.rlog_zstd_level,
+        )
+    }
+}
+
+/// The part-closing settings `ravel-server` derives at startup with default
+/// flags on a host whose `MemTotal` is `host_memory_bytes` and whose cores
+/// are the census host's: its own `Cli` parse of no arguments, then
+/// `resolve_performance`, `resolve_gc_runtime` and `resolve_compactor_config`,
+/// the sequence its `main` runs. The host profile carries no cgroup limit and
+/// no `MemAvailable`, so the memory budget is derived from `MemTotal` alone
+/// and the result is a function of the host size.
+pub fn derive_default_server_parts(
+    host_memory_bytes: Option<u64>,
+    host_memory_source: &'static str,
+) -> Result<DefaultServerParts, String> {
+    use clap::Parser;
+    let cli = ravel_server::Cli::try_parse_from(["ravel-server"])
+        .map_err(|e| format!("ravel-server default flags: {e}"))?;
+    let host_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let host = ravel_server::config::HostProfile::new(
+        host_cores,
+        host_memory_bytes,
+        host_memory_bytes,
+        None,
+        None,
+        None,
+    );
+    let performance = cli
+        .resolve_performance(host)
+        .map_err(|e| format!("ravel-server performance defaults: {e:#}"))?;
+    let gc = cli
+        .resolve_gc_runtime(performance.query_deadline)
+        .map_err(|e| format!("ravel-server gc runtime: {e:#}"))?;
+    let config = cli
+        .resolve_compactor_config(&gc, &performance)
+        .map_err(|e| format!("ravel-server compactor config: {e:#}"))?;
+    let target = cli
+        .resolve_l1_part_memory_target(
+            &performance,
+            config.claim_lease_duration,
+            config.merge_cursor_budget_bytes,
+        )
+        .map_err(|e| format!("ravel-server memory target: {e:#}"))?;
+    if target.bytes != config.rlog_memory_target_bytes() {
+        return Err(format!(
+            "ravel-server memory target {} differs from its compactor configuration's {}",
+            target.bytes,
+            config.rlog_memory_target_bytes()
+        ));
+    }
+    Ok(DefaultServerParts {
+        host_memory_bytes,
+        host_memory_source,
+        host_cores,
+        unit_concurrency: config.unit_concurrency,
+        memory_target_bytes: config.rlog_memory_target_bytes(),
+        memory_target_source: target.source_name(),
+        memory_target_bound: target.bound_name().unwrap_or("none"),
+        stored_target_bytes: config.rlog_stored_target_bytes(),
+        max_l1_part_bytes: config.max_l1_part_bytes,
+        l1_part_memory_target_bytes: config.l1_part_memory_target_bytes,
+        merge_resident_ceiling_bytes: config.merge_resident_ceiling_bytes,
+        rlog_run_memory_target_bytes: config.rlog_run_memory_target_bytes,
+        rlog_range_records: config.rlog_range_records,
+        geometry_floor_decoded_rows: config.geometry_floor_decoded_rows,
+        rlog_zstd_level: config.rlog_zstd_level,
+    })
+}
+
+/// A cell's part geometry with what it derived.
+#[derive(Clone, Debug, Serialize)]
+pub enum S1cParts {
+    Cli,
+    Server,
+    DefaultServer(DefaultServerParts),
+}
+
+impl S1cParts {
+    pub fn kind(&self) -> S1cPartsKind {
+        match self {
+            S1cParts::Cli => S1cPartsKind::Cli,
+            S1cParts::Server => S1cPartsKind::Server,
+            S1cParts::DefaultServer(_) => S1cPartsKind::DefaultServer,
+        }
+    }
+
+    fn default_server(&self) -> Option<&DefaultServerParts> {
+        match self {
+            S1cParts::DefaultServer(d) => Some(d),
+            S1cParts::Cli | S1cParts::Server => None,
+        }
+    }
+}
+
 /// The compaction settings one cell runs at.
 #[derive(Clone, Debug, Serialize)]
 pub struct S1cGeometry {
-    /// The server-parts geometry: parts close on the stored-target probe at
-    /// [`SERVER_PART_BYTES`]. Otherwise the CLI's: the derived memory target,
-    /// which also sets the stored target to itself.
-    pub server_parts: bool,
+    /// The part geometry ([`S1cPartsKind`]).
+    pub parts: S1cParts,
     /// `count_index_builder_budget_bytes`.
     pub budget_bytes: u64,
     /// `rlog_l1_part_memory_target_bytes`.
@@ -272,7 +457,11 @@ impl S1cGeometry {
             config.rlog_stored_target_bytes()
         };
         S1cGeometry {
-            server_parts,
+            parts: if server_parts {
+                S1cParts::Server
+            } else {
+                S1cParts::Cli
+            },
             budget_bytes: budget,
             memory_target_bytes: config.rlog_memory_target_bytes(),
             memory_target_source: target.source_name(),
@@ -285,6 +474,31 @@ impl S1cGeometry {
         }
     }
 
+    /// The default-server geometry: the memory target, the stored target and
+    /// every other part-closing setting from [`derive_default_server_parts`]
+    /// for a host of `host_memory_bytes`, at the builder budget the other
+    /// geometries use. `level2_workers` pins `W2` as in [`Self::production`].
+    pub fn default_server(
+        host_memory_bytes: Option<u64>,
+        host_memory_source: &'static str,
+        scratch_dir: PathBuf,
+        level2_workers: Option<usize>,
+    ) -> Result<Self, String> {
+        let d = derive_default_server_parts(host_memory_bytes, host_memory_source)?;
+        Ok(S1cGeometry {
+            budget_bytes: DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
+            memory_target_bytes: d.memory_target_bytes,
+            memory_target_source: d.memory_target_source,
+            stored_target_bytes: d.stored_target_bytes,
+            parts: S1cParts::DefaultServer(d),
+            scratch_dir,
+            seed_input_rows: SEED_INPUT_ROWS,
+            seed_spill_rows: SEED_SPILL_ROWS,
+            level2_workers,
+            overrides: S1cOverrides::default(),
+        })
+    }
+
     /// The compactor configuration of one run, with the build on or off.
     pub fn config(
         &self,
@@ -295,6 +509,7 @@ impl S1cGeometry {
     ) -> CompactorConfig {
         let base = CompactorConfig::default();
         let o = &self.overrides;
+        let server = self.parts.default_server();
         CompactorConfig {
             merge_memory_tracker: Some(tracker.clone()),
             request_ledger: Some(ledger.clone()),
@@ -303,36 +518,52 @@ impl S1cGeometry {
             min_compaction_inputs: S1C_MIN_COMPACTION_INPUTS,
             rlog_l1_part_memory_target_bytes: Some(self.memory_target_bytes),
             rlog_max_l1_part_bytes: Some(self.stored_target_bytes),
-            max_l1_part_bytes: if self.server_parts {
-                self.stored_target_bytes
-            } else {
-                base.max_l1_part_bytes
+            max_l1_part_bytes: match &self.parts {
+                S1cParts::Server => self.stored_target_bytes,
+                S1cParts::DefaultServer(d) => d.max_l1_part_bytes,
+                S1cParts::Cli => base.max_l1_part_bytes,
             },
+            l1_part_memory_target_bytes: server.map_or(base.l1_part_memory_target_bytes, |d| {
+                d.l1_part_memory_target_bytes
+            }),
+            unit_concurrency: server.map_or(base.unit_concurrency, |d| d.unit_concurrency),
+            rlog_zstd_level: server.map_or(base.rlog_zstd_level, |d| d.rlog_zstd_level),
             count_index_build: build,
             count_index_builder_budget_bytes: self.budget_bytes,
             count_index_report: build.then(|| report.clone()),
             level2_workers: self.level2_workers,
-            merge_resident_ceiling_bytes: o
-                .merge_resident_ceiling_bytes
-                .or(base.merge_resident_ceiling_bytes),
-            geometry_floor_decoded_rows: o
-                .geometry_floor_decoded_rows
-                .unwrap_or(base.geometry_floor_decoded_rows),
-            rlog_range_records: o.rlog_range_records.unwrap_or(base.rlog_range_records),
+            merge_resident_ceiling_bytes: o.merge_resident_ceiling_bytes.or(match server {
+                Some(d) => d.merge_resident_ceiling_bytes,
+                None => base.merge_resident_ceiling_bytes,
+            }),
+            geometry_floor_decoded_rows: o.geometry_floor_decoded_rows.unwrap_or(
+                server.map_or(base.geometry_floor_decoded_rows, |d| {
+                    d.geometry_floor_decoded_rows
+                }),
+            ),
+            rlog_range_records: o
+                .rlog_range_records
+                .unwrap_or(server.map_or(base.rlog_range_records, |d| d.rlog_range_records)),
             level1_workers: o.level1_workers.or(base.level1_workers),
-            rlog_run_memory_target_bytes: o
-                .rlog_run_memory_target_bytes
-                .unwrap_or(base.rlog_run_memory_target_bytes),
+            rlog_run_memory_target_bytes: o.rlog_run_memory_target_bytes.unwrap_or(
+                server.map_or(base.rlog_run_memory_target_bytes, |d| {
+                    d.rlog_run_memory_target_bytes
+                }),
+            ),
             ..base
         }
     }
 
     pub fn name(&self) -> &'static str {
-        if self.server_parts {
-            "server_parts"
-        } else {
-            "cli_parts"
-        }
+        self.parts.kind().name()
+    }
+
+    /// The concurrent merges the stamp names: the server's unit concurrency
+    /// on the default-server geometry, 1 (one merge at a time) otherwise.
+    pub fn unit_concurrency(&self) -> usize {
+        self.parts
+            .default_server()
+            .map_or(1, |d| d.unit_concurrency)
     }
 
     /// `flag` when `W2` is pinned, `derived_on_census_host` otherwise.
@@ -429,15 +660,20 @@ pub fn parse_expect_indexed(s: &str) -> Result<ExpectIndexed, String> {
     })
 }
 
-/// One of the six S1b cells (ADR-5255, "What S1b measured").
+/// One of the six S1b cells (ADR-5255, "What S1b measured"), or one of the
+/// three default-server cells: A3, C3 and D3 are A2, C2 and D2 at
+/// `--default-server-parts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum S1cCellName {
     A,
     A2,
+    A3,
     C1,
     C2,
+    C3,
     D1,
     D2,
+    D3,
 }
 
 /// What `--cell` sets: the ADR's registered totals and indexed-output counts
@@ -447,7 +683,7 @@ pub struct S1cCellPreset {
     pub cell: S1cCellName,
     pub expect_rows: Vec<ExpectRows>,
     pub expect_indexed: Vec<ExpectIndexed>,
-    pub server_parts: bool,
+    pub parts: S1cPartsKind,
 }
 
 /// `error`'s registered total on A and A2 (comment 7748510702).
@@ -456,17 +692,25 @@ pub const CELL_A_ERROR_ROWS: u64 = 93_638_388;
 pub const CELL_A_PAYMENT_ROWS: u64 = 2_066_686;
 
 /// Parses a cell name, case-insensitively, into its preset. The ADR registers
-/// token totals and indexed-output counts for A and A2 only; C1, C2, D1 and
-/// D2 register exactness, which every cell gates, and their part geometry.
+/// token totals and indexed-output counts for A and A2 only (A3 carries A2's);
+/// C1, C2, D1 and D2 register exactness, which every cell gates, and their
+/// part geometry.
 pub fn parse_cell(s: &str) -> Result<S1cCellPreset, String> {
     let cell = match s.to_ascii_uppercase().as_str() {
         "A" => S1cCellName::A,
         "A2" => S1cCellName::A2,
+        "A3" => S1cCellName::A3,
         "C1" => S1cCellName::C1,
         "C2" => S1cCellName::C2,
+        "C3" => S1cCellName::C3,
         "D1" => S1cCellName::D1,
         "D2" => S1cCellName::D2,
-        _ => return Err(format!("--cell {s:?}: expected A, A2, C1, C2, D1 or D2")),
+        "D3" => S1cCellName::D3,
+        _ => {
+            return Err(format!(
+                "--cell {s:?}: expected A, A2, A3, C1, C2, C3, D1, D2 or D3"
+            ));
+        }
     };
     Ok(cell_preset(cell))
 }
@@ -491,17 +735,19 @@ pub fn cell_preset(cell: S1cCellName) -> S1cCellPreset {
             outputs,
         }]
     };
-    let (expect_rows, expect_indexed, server_parts) = match cell {
-        S1cCellName::A => (a_rows(), error_in(5), false),
-        S1cCellName::A2 => (a_rows(), error_in(8), true),
-        S1cCellName::C1 | S1cCellName::D1 => (Vec::new(), Vec::new(), false),
-        S1cCellName::C2 | S1cCellName::D2 => (Vec::new(), Vec::new(), true),
+    let (expect_rows, expect_indexed, parts) = match cell {
+        S1cCellName::A => (a_rows(), error_in(5), S1cPartsKind::Cli),
+        S1cCellName::A2 => (a_rows(), error_in(8), S1cPartsKind::Server),
+        S1cCellName::A3 => (a_rows(), error_in(8), S1cPartsKind::DefaultServer),
+        S1cCellName::C1 | S1cCellName::D1 => (Vec::new(), Vec::new(), S1cPartsKind::Cli),
+        S1cCellName::C2 | S1cCellName::D2 => (Vec::new(), Vec::new(), S1cPartsKind::Server),
+        S1cCellName::C3 | S1cCellName::D3 => (Vec::new(), Vec::new(), S1cPartsKind::DefaultServer),
     };
     S1cCellPreset {
         cell,
         expect_rows,
         expect_indexed,
-        server_parts,
+        parts,
     }
 }
 
@@ -2058,19 +2304,20 @@ impl S1cCell {
             "s1c_stamp geometry={} budget_bytes={} memory_target_bytes={} \
              memory_target_source={} stored_target_bytes={} scatter_route=off \
              min_compaction_inputs={S1C_MIN_COMPACTION_INPUTS} \
-             unit_concurrency=1 level2_workers={} w2_source={} builders_per_output={} \
+             unit_concurrency={} level2_workers={} w2_source={} builders_per_output={} \
              single_outputs={} two_level_outputs={two_level} expect_route={} part_closing={} \
              parts={} ranges={} probe_closed_parts={} memory_closed_parts={} \
              seed_input_cut=time seed_order=observed_ts_else_ts seed_input_rows={} \
              seed_spill_rows={} input_settings=copied_from_served_objects \
              config_overrides={} repeat={repeat} \
              cpu_clock=process_cpu_index_on_compaction_and_index_encode_minus_index_off_compaction \
-             peak_staged=restaged_published_parts",
+             peak_staged=restaged_published_parts{}",
             g.name(),
             g.budget_bytes,
             g.memory_target_bytes,
             g.memory_target_source,
             g.stored_target_bytes,
+            g.unit_concurrency(),
             g.level2_workers
                 .map_or_else(|| "derived".to_string(), |w| w.to_string()),
             g.w2_source(),
@@ -2095,6 +2342,65 @@ impl S1cCell {
             g.seed_input_rows,
             g.seed_spill_rows,
             g.overrides.stamp(),
+            g.parts
+                .default_server()
+                .map_or_else(String::new, |d| format!(" {}", d.stamp())),
+        )
+    }
+
+    /// How each output's parts closed, in output order.
+    pub fn part_closings(&self) -> Vec<S1cPartClosing> {
+        self.outputs
+            .iter()
+            .map(|o| S1cPartClosing {
+                output: format!("{}/{}", o.output.shard, o.output.ingest_hour_bucket),
+                parts: o.parts,
+                memory_closed_parts: o.memory_closed_parts,
+                probe_closed_parts: o.probe_closed_parts,
+                probes_run: o.probes_run,
+            })
+            .collect()
+    }
+}
+
+/// How one output's published parts closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct S1cPartClosing {
+    /// `shard/hour`.
+    pub output: String,
+    pub parts: u64,
+    pub memory_closed_parts: u64,
+    pub probe_closed_parts: u64,
+    pub probes_run: u64,
+}
+
+impl S1cPartClosing {
+    /// Parts that closed on neither target: the end of the output's input.
+    pub fn end_closed_parts(&self) -> u64 {
+        self.parts
+            .saturating_sub(self.memory_closed_parts)
+            .saturating_sub(self.probe_closed_parts)
+    }
+
+    /// True when the output's parts closed as a default server's do: no
+    /// probe ran, none closed on one, and every part but the last closed on
+    /// the memory target.
+    pub fn default_server_shaped(&self) -> bool {
+        self.probes_run == 0
+            && self.probe_closed_parts == 0
+            && self.memory_closed_parts == self.parts.saturating_sub(1)
+    }
+
+    /// `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R`.
+    pub fn label(&self) -> String {
+        format!(
+            "{}=parts:{},memory:{},probe:{},end:{},probes:{}",
+            self.output,
+            self.parts,
+            self.memory_closed_parts,
+            self.probe_closed_parts,
+            self.end_closed_parts(),
+            self.probes_run
         )
     }
 }
@@ -2301,9 +2607,10 @@ pub fn s1c_complete(figures: &[Figure], tokens: &[String], expect_rows: &[Expect
         })
 }
 
-/// The S1c bands, one line each.
-pub fn s1c_band_lines(budget_bytes: u64) -> Vec<String> {
-    vec![
+/// The S1c bands, one line each; the part-closing band only on the
+/// default-server geometry, the one row it gates.
+pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
+    let mut v = vec![
         "s1c_band s1c_exactness_mismatches GO 0 STOP any".to_string(),
         "s1c_band s1c_expect_rows GO equal STOP any difference".to_string(),
         "s1c_band s1c_<token>_outputs_indexed GO >= --expect-indexed, fewer is between, no STOP"
@@ -2314,7 +2621,8 @@ pub fn s1c_band_lines(budget_bytes: u64) -> Vec<String> {
             "s1c_band s1c_build_cpu_us_per_row GO <= {S1C_GO_CPU_US_PER_ROW} STOP > \
              {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}"
         ),
-        "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts, else any is between"
+        "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or \
+         --default-server-parts, else any is between"
             .to_string(),
         "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP".to_string(),
         "s1c_band route GO every output on --expect-route single or two-level, any other is \
@@ -2330,7 +2638,16 @@ pub fn s1c_band_lines(budget_bytes: u64) -> Vec<String> {
         "s1c_band cell GO with --cell, between without it, no STOP".to_string(),
         "s1c_band s1c_evicted_terms s1c_filter_refusals s1c_peak_staged_bytes reported, no band"
             .to_string(),
-    ]
+    ];
+    if parts == S1cPartsKind::DefaultServer {
+        v.push(
+            "s1c_band part_closing GO probes_run 0, probe_closed_parts 0 and \
+             memory_closed_parts = parts - 1 on every output (memory_closed_parts = parts - \
+             outputs), STOP otherwise"
+                .to_string(),
+        );
+    }
+    v
 }
 
 fn decision_name(d: Decision) -> &'static str {
@@ -2355,7 +2672,11 @@ pub struct S1cGates<'a> {
     pub expect_rows: &'a [ExpectRows],
     pub expect_indexed: &'a [ExpectIndexed],
     pub budget_bytes: u64,
-    pub server_parts: bool,
+    /// The cell's part geometry: an abandoned output is STOP on both server
+    /// geometries, and the default-server one gates [`Self::part_closings`].
+    pub parts: S1cPartsKind,
+    /// [`S1cCell::part_closings`]; read only on the default-server geometry.
+    pub part_closings: Vec<S1cPartClosing>,
     /// `--repeat`: the CPU row decides only at [`S1C_CPU_MIN_REPEAT`] or more.
     pub repeat: usize,
     /// `--cell`; `None` when the expectations came from the other flags.
@@ -2481,11 +2802,11 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             Decision::Experimental
         }
     });
-    let server_parts = gates.server_parts;
+    let abandoned_is_stop = gates.parts.abandoned_is_stop();
     row(
         "abandoned",
         "s1c_abandoned_outputs",
-        if server_parts {
+        if abandoned_is_stop {
             "GO 0, STOP any (server parts)"
         } else {
             "GO 0, any is between (CLI parts)"
@@ -2493,13 +2814,18 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
         &move |v| {
             if v == 0.0 {
                 Decision::Go
-            } else if server_parts {
+            } else if abandoned_is_stop {
                 Decision::Stop
             } else {
                 Decision::Experimental
             }
         },
     );
+    if gates.parts == S1cPartsKind::DefaultServer {
+        let (line, d) = part_closing_row(&gates.part_closings);
+        lines.push(line);
+        decisions.push(Some(d));
+    }
     let mut hits = figures.iter().filter(|f| f.name == "s1c_not_built_outputs");
     match (hits.next(), hits.next()) {
         (Some(Figure { value: Some(v), .. }), None) => {
@@ -2653,6 +2979,39 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
     (lines, cell)
 }
 
+/// The default-server geometry's `ci_decide s1c.part_closing` line: GO when
+/// at least one output ran and on every output no probe ran, no part closed
+/// on one, and every part but the last closed on the memory target, so the
+/// cell's memory-closed parts are its parts less its outputs; STOP otherwise.
+/// The line lists how each output's parts closed.
+pub fn part_closing_row(closings: &[S1cPartClosing]) -> (String, Decision) {
+    let sum = |f: fn(&S1cPartClosing) -> u64| closings.iter().map(f).sum::<u64>();
+    let parts = sum(|c| c.parts);
+    let memory = sum(|c| c.memory_closed_parts);
+    let probe = sum(|c| c.probe_closed_parts);
+    let probes = sum(|c| c.probes_run);
+    let outputs = closings.len() as u64;
+    let d = if !closings.is_empty() && closings.iter().all(S1cPartClosing::default_server_shaped) {
+        Decision::Go
+    } else {
+        Decision::Stop
+    };
+    let listed: Vec<String> = closings.iter().map(S1cPartClosing::label).collect();
+    let line = format!(
+        "ci_decide s1c.part_closing {} probes_run={probes} probe_closed_parts={probe} \
+         memory_closed_parts={memory} parts={parts} outputs={outputs} (GO probes_run 0, \
+         probe_closed_parts 0 and memory_closed_parts = parts - 1 on every output, STOP \
+         otherwise or with no output; by output: {})",
+        decision_name(d),
+        if listed.is_empty() {
+            "none".to_string()
+        } else {
+            listed.join(",")
+        }
+    );
+    (line, d)
+}
+
 /// Runs S1c over `outputs`, each `(output, its served objects)`, fetching
 /// each object with `get` one at a time, twice (once per seeding pass); one
 /// output's stores are dropped before the next output starts. Prints one
@@ -2730,7 +3089,8 @@ mod tests {
             expect_rows: &[],
             expect_indexed: &[],
             budget_bytes: 160 << 20,
-            server_parts: true,
+            parts: S1cPartsKind::Server,
+            part_closings: Vec::new(),
             repeat,
             cell: Some(S1cCellName::C2),
             expect_route: ExpectRoute::Single,
@@ -3008,14 +3368,26 @@ mod tests {
                 outputs: 5
             }]
         );
-        assert!(!a.server_parts);
+        assert_eq!(a.parts, S1cPartsKind::Cli);
         let a2 = parse_cell("A2").unwrap();
         assert_eq!(a2.expect_rows, a.expect_rows);
         assert_eq!(a2.expect_indexed[0].outputs, 8);
-        assert!(a2.server_parts);
-        for (name, server) in [("C1", false), ("C2", true), ("D1", false), ("D2", true)] {
+        assert_eq!(a2.parts, S1cPartsKind::Server);
+        let a3 = parse_cell("a3").unwrap();
+        assert_eq!(a3.cell, S1cCellName::A3);
+        assert_eq!(a3.expect_rows, a2.expect_rows);
+        assert_eq!(a3.expect_indexed, a2.expect_indexed);
+        assert_eq!(a3.parts, S1cPartsKind::DefaultServer);
+        for (name, parts) in [
+            ("C1", S1cPartsKind::Cli),
+            ("C2", S1cPartsKind::Server),
+            ("C3", S1cPartsKind::DefaultServer),
+            ("D1", S1cPartsKind::Cli),
+            ("D2", S1cPartsKind::Server),
+            ("D3", S1cPartsKind::DefaultServer),
+        ] {
             let p = parse_cell(name).unwrap();
-            assert_eq!(p.server_parts, server, "{name}");
+            assert_eq!(p.parts, parts, "{name}");
             assert!(p.expect_rows.is_empty() && p.expect_indexed.is_empty());
         }
         assert!(parse_cell("B").is_err());

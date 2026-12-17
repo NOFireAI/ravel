@@ -10,9 +10,9 @@ use bytes::Bytes;
 use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
     ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
-    S1cOverrides, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS, SeededOutput,
-    exactness_mismatches, run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
-    seed_output,
+    S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
+    SeededOutput, exactness_mismatches, run_output, s1c_complete, s1c_decide, s1c_figure_names,
+    s1c_figures, seed_output,
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
@@ -139,7 +139,7 @@ fn sources(prefix: &str, objects: Vec<Vec<u8>>) -> Vec<(S1cSource, Bytes)> {
 fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeometry {
     let dir = std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()));
     S1cGeometry {
-        server_parts: false,
+        parts: S1cParts::Cli,
         budget_bytes,
         memory_target_bytes: 256 << 20,
         memory_target_source: "test",
@@ -159,13 +159,14 @@ fn gates<'a>(
     expect_rows: &'a [ExpectRows],
     expect_indexed: &'a [ExpectIndexed],
     budget_bytes: u64,
-    server_parts: bool,
+    parts: S1cPartsKind,
 ) -> S1cGates<'a> {
     S1cGates {
         expect_rows,
         expect_indexed,
         budget_bytes,
-        server_parts,
+        parts,
+        part_closings: Vec::new(),
         repeat: 5,
         cell: Some(S1cCellName::A),
         expect_route: ExpectRoute::Single,
@@ -296,7 +297,7 @@ async fn s1c_exact_on_a_small_tenant() {
     assert!(value(&figs, "s1c_tracked_peak_max") <= (160u64 << 20) as f64);
     assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 0.0);
     assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
-    let mut cell_gates = gates(&expects, &indexed, g.budget_bytes, false);
+    let mut cell_gates = gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Cli);
     cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
     cell_gates.order_offenders = cell.order_offenders();
     let (lines, decision) = s1c_decide(&figs, &cell_gates);
@@ -375,7 +376,7 @@ async fn out_of_hour_rows_make_order_experimental() {
         cell.order_offenders(),
         vec![format!("0/{HOUR}=3000:0/4000")]
     );
-    let mut cell_gates = gates(&expects, &[], g.budget_bytes, false);
+    let mut cell_gates = gates(&expects, &[], g.budget_bytes, S1cPartsKind::Cli);
     cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
     cell_gates.order_offenders = cell.order_offenders();
     let (lines, decision) = s1c_decide(&figs, &cell_gates);
@@ -446,7 +447,10 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
         token: "error".into(),
         outputs: 1,
     }];
-    let (lines, _) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, false));
+    let (lines, _) = s1c_decide(
+        &figs,
+        &gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Cli),
+    );
     assert!(
         lines.contains(
             &"ci_decide s1c.abandoned EXPERIMENTAL s1c_abandoned_outputs=1 \
@@ -463,7 +467,10 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
         ),
         "{lines:#?}"
     );
-    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &indexed, g.budget_bytes, true));
+    let (lines, decision) = s1c_decide(
+        &figs,
+        &gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Server),
+    );
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
 }
 
@@ -509,7 +516,10 @@ async fn s1c_flags_a_mismatch() {
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
     assert_eq!(value(&figs, "s1c_exactness_mismatches"), 1.0);
-    let (lines, decision) = s1c_decide(&figs, &gates(&expects, &[], g.budget_bytes, false));
+    let (lines, decision) = s1c_decide(
+        &figs,
+        &gates(&expects, &[], g.budget_bytes, S1cPartsKind::Cli),
+    );
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
     assert!(
         lines.contains(
@@ -542,12 +552,15 @@ fn s1c_missing_figure_fails() {
     ] {
         let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
         assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
-        let (lines, decision) = s1c_decide(&missing, &gates(&expects, &[], 160 << 20, false));
+        let (lines, decision) = s1c_decide(
+            &missing,
+            &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli),
+        );
         assert_eq!(decision, None, "{gated}: {lines:#?}");
         let mut twice = full.clone();
         twice.push(full.iter().find(|f| f.name == gated).unwrap().clone());
         assert!(!s1c_complete(&twice, &toks, &expects), "{gated}");
-        let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, false));
+        let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli));
         assert_eq!(decision, None, "{gated}");
     }
     // A reported-only figure missing still fails the run.
