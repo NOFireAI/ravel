@@ -126,18 +126,35 @@ struct Args {
     /// STOP. Without it, the CLI geometry, where any abandonment is between.
     #[arg(long, requires = "s1c")]
     server_parts: bool,
-    /// With --s1c, the default-server geometry: the RLOG memory target, the
-    /// stored target and the other part-closing settings ravel-server derives
-    /// at startup with default flags, on a host of --server-host-memory-bytes
-    /// (the census host's memory without it). The stored target equals the
-    /// memory target, so no stored-target probe runs, and any abandoned output
-    /// is STOP.
+    /// With --s1c, the default-server geometry: the RLOG memory target
+    /// ravel-server derives at startup with default flags and the count-index
+    /// writer on, on the host the --server-host-* flags describe, with the
+    /// stored target equal to it; each output runs on the admission grant
+    /// that server gives a unit of its size while it ingests. The scatter
+    /// route stays off, unlike that server's. Any abandoned output is STOP.
     #[arg(long, requires = "s1c", conflicts_with = "server_parts")]
     default_server_parts: bool,
-    /// With --default-server-parts, the host memory in bytes the server
-    /// derivation is given as MemTotal.
+    /// With --default-server-parts, the server host's MemTotal in bytes; the
+    /// census host's without it.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-    server_host_memory_bytes: Option<u64>,
+    server_host_mem_total_bytes: Option<u64>,
+    /// With --default-server-parts, the server host's MemAvailable in bytes;
+    /// the census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_mem_available_bytes: Option<u64>,
+    /// With --default-server-parts, the server process's resident set at
+    /// startup in bytes; the census process's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_rss_bytes: Option<u64>,
+    /// With --default-server-parts, the server's cgroup memory limit in
+    /// bytes, or none for no finite limit; the census host's without it.
+    #[arg(long, value_parser = s1c::parse_cgroup_limit)]
+    server_host_cgroup_limit_bytes: Option<s1c::CgroupLimit>,
+    /// With --default-server-parts, the server host's usable cores, which
+    /// the CPU share, the admission grant and W1 and W2 derive from; the
+    /// census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_cores: Option<u64>,
     /// With --s1c, one of ADR-5255's cells (A, A2, A3, C1, C2, C3, D1, D2,
     /// D3): sets that cell's registered --expect-rows and --expect-indexed (A,
     /// A2 and A3) and its part geometry (--server-parts for A2, C2 and D2,
@@ -157,7 +174,9 @@ struct Args {
     cell: Option<s1c::S1cCellPreset>,
     /// With --s1c, the level-2 worker count W2 every two-level output runs
     /// with: the production value for the cell's geometry. Without it, W2 is
-    /// derived on the census host, and a warning line says so.
+    /// derived by the compactor: on --default-server-parts from each
+    /// output's server grant, otherwise on the census host's cores, and a
+    /// warning line says so.
     #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
     level2_workers: Option<u64>,
     /// With --s1c, the route every output should take: single, two-level or
@@ -606,6 +625,33 @@ struct S1cReport<'a> {
     decide_lines: &'a [String],
 }
 
+/// The server host the --server-host-* flags describe, each field the census
+/// host's own reading where its flag is not given.
+fn server_host(args: &Args) -> Result<s1c::ServerHost, String> {
+    let mut host = s1c::ServerHost::census_host();
+    if let Some(c) = args.server_host_cores {
+        host.cores = usize::try_from(c).map_err(|_| "--server-host-cores past usize")?;
+        host.flags.push("cores");
+    }
+    if let Some(b) = args.server_host_mem_total_bytes {
+        host.mem_total_bytes = Some(b);
+        host.flags.push("mem_total");
+    }
+    if let Some(b) = args.server_host_mem_available_bytes {
+        host.mem_available_bytes = Some(b);
+        host.flags.push("mem_available");
+    }
+    if let Some(b) = args.server_host_rss_bytes {
+        host.own_rss_bytes = Some(b);
+        host.flags.push("rss");
+    }
+    if let Some(s1c::CgroupLimit(limit)) = args.server_host_cgroup_limit_bytes {
+        host.cgroup_limit_bytes = limit;
+        host.flags.push("cgroup_limit");
+    }
+    Ok(host)
+}
+
 /// S1c over the served outputs: one stamp line, the cell's S1c stamp, one
 /// `s1c_output` line per output, one `figure` line per figure, the bands, a
 /// `ci_decide` line per gated row and the cell's `s1c_decide` line. True
@@ -638,28 +684,41 @@ async fn run_s1c(
             },
         ),
     };
-    if args.server_host_memory_bytes.is_some() && parts != s1c::S1cPartsKind::DefaultServer {
-        return Err(
-            "--server-host-memory-bytes applies only to --default-server-parts or a cell \
-             that sets it (A3, C3, D3)"
-                .to_string(),
-        );
+    let host_flags: Vec<&str> = [
+        (
+            args.server_host_mem_total_bytes.is_some(),
+            "--server-host-mem-total-bytes",
+        ),
+        (
+            args.server_host_mem_available_bytes.is_some(),
+            "--server-host-mem-available-bytes",
+        ),
+        (args.server_host_rss_bytes.is_some(), "--server-host-rss-bytes"),
+        (
+            args.server_host_cgroup_limit_bytes.is_some(),
+            "--server-host-cgroup-limit-bytes",
+        ),
+        (args.server_host_cores.is_some(), "--server-host-cores"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect();
+    if !host_flags.is_empty() && parts != s1c::S1cPartsKind::DefaultServer {
+        return Err(format!(
+            "{} applies only to --default-server-parts or a cell that sets it (A3, C3, D3)",
+            host_flags.join(", ")
+        ));
     }
     let level2_workers = args
         .level2_workers
         .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
         .transpose()?;
     let mut geometry = match parts {
-        s1c::S1cPartsKind::DefaultServer => {
-            let (host_memory, source) = match args.server_host_memory_bytes {
-                Some(b) => (Some(b), "flag"),
-                None => (
-                    ravel_maintain::detect_host_memory_total_bytes(),
-                    "census_host",
-                ),
-            };
-            s1c::S1cGeometry::default_server(host_memory, source, root.clone(), level2_workers)?
-        }
+        s1c::S1cPartsKind::DefaultServer => s1c::S1cGeometry::default_server(
+            server_host(args)?,
+            root.clone(),
+            level2_workers,
+        )?,
         s1c::S1cPartsKind::Server | s1c::S1cPartsKind::Cli => s1c::S1cGeometry::production(
             parts == s1c::S1cPartsKind::Server,
             ravel_maintain::detect_host_memory_total_bytes(),

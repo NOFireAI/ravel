@@ -25,9 +25,10 @@
 //! cell's [`S1cGeometry`]: `count_index_build` on at the builder budget, the
 //! stored-target probe and its reuse at the geometry's stored target, and the
 //! level-2 worker count pinned to the production value
-//! ([`S1cGeometry::level2_workers`]) or, when none is given, derived on the
-//! census host and stamped so. The scatter route is off, because it builds no
-//! index.
+//! ([`S1cGeometry::level2_workers`]) or, when none is given, derived by the
+//! compactor and stamped with where its cores came from. The scatter route is
+//! off, because it builds no index; a default server's is on
+//! ([`S1cPartsKind::DefaultServer`] names that divergence).
 //!
 //! The reference is the unbounded census ([`super::CensusBuilder`]) over the
 //! parts that compaction published, read back in part order, so the builder
@@ -59,12 +60,20 @@ use ravel_logseg::{
     AttrValue, BloomScope, ColumnSelection, FieldType, LogRecord, LogSegError, ObjectIdentity,
     Predicate, RlogConfig, RlogReader, RlogWriter, read_section, stream_attr_pairs,
 };
+use ravel_maintain::compact::{
+    AdmissionDecision, UnitPacing, decide_admission_under_plan, unit_estimate,
+};
+use ravel_maintain::cpu_share::{
+    CpuSharePolicy, DEFAULT_INGEST_IDLE, IngestActivity, UnitCpuPlan, plan_unit_cpu,
+};
+use ravel_maintain::rlog::{estimate_record, listing_level1_shape, scatter_route_available};
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, CountIndexReport, CountIndexResult,
-    DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, FixedClock, MergeMemoryTracker, RequestLedger,
-    ResolvedL1PartMemoryTarget, compact_bucket, deduct_count_index_budget,
-    host_memory_budget_bytes, merge_memory_budget_bytes,
+    DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, FixedClock, L1PartMemoryTargetSource,
+    MergeMemoryTracker, RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket,
+    deduct_count_index_budget, host_memory_budget_bytes, merge_memory_budget_bytes,
 };
+use ravel_server::config::HostProfile;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::commit::v1::CompactionRecord;
@@ -213,8 +222,13 @@ pub enum S1cPartsKind {
     /// `--server-parts`: the stored target at [`SERVER_PART_BYTES`], below
     /// the memory target, so parts close on the stored-target probe.
     Server,
-    /// `--default-server-parts`: every part-closing setting a ravel-server
-    /// started with default flags derives ([`DefaultServerParts`]).
+    /// `--default-server-parts`: the part targets a ravel-server started with
+    /// default flags and the count-index writer on derives, and the
+    /// admission grant it gives each unit ([`DefaultServerParts`]). Two
+    /// settings diverge from that server: the scatter route stays off, since
+    /// it builds no index (a default server sends a unit that fails the
+    /// geometry check to the route first and reports `NOT_BUILT_SCATTER` for
+    /// it), and the unit is compacted alone, with no other unit's grant held.
     DefaultServer,
 }
 
@@ -235,26 +249,127 @@ impl S1cPartsKind {
     }
 }
 
-/// The part-closing settings of a ravel-server started with default flags
-/// on a host of [`Self::host_memory_bytes`], as the server's own startup
-/// resolution derives them ([`derive_default_server_parts`]).
+/// The host the default-server derivation runs on, field for field the
+/// `HostProfile` ravel-server reads at startup. A field no
+/// `--server-host-*` flag sets is the census host's own reading
+/// ([`ServerHost::census_host`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ServerHost {
+    pub cores: usize,
+    /// `/proc/meminfo` `MemTotal`, not capped by the cgroup limit.
+    pub mem_total_bytes: Option<u64>,
+    /// `/proc/meminfo` `MemAvailable`.
+    pub mem_available_bytes: Option<u64>,
+    /// The server process's own resident set at startup.
+    pub own_rss_bytes: Option<u64>,
+    /// The cgroup memory limit; `None` for no finite limit.
+    pub cgroup_limit_bytes: Option<u64>,
+    /// The `--server-host-*` flags given, by field name (`cores`,
+    /// `mem_total`, `mem_available`, `rss`, `cgroup_limit`).
+    pub flags: Vec<&'static str>,
+}
+
+/// `--server-host-cgroup-limit-bytes`: a limit in bytes, or `none` for no
+/// finite limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CgroupLimit(pub Option<u64>);
+
+/// Parses `none` or a byte count of at least 1.
+pub fn parse_cgroup_limit(s: &str) -> Result<CgroupLimit, String> {
+    if s == "none" {
+        return Ok(CgroupLimit(None));
+    }
+    match s.parse::<u64>() {
+        Ok(b) if b > 0 => Ok(CgroupLimit(Some(b))),
+        _ => Err(format!(
+            "--server-host-cgroup-limit-bytes {s:?}: expected none or a byte count above 0"
+        )),
+    }
+}
+
+impl ServerHost {
+    /// The census host as ravel-server's `HostProfile::detect` reads it.
+    pub fn census_host() -> Self {
+        let h = HostProfile::detect();
+        ServerHost {
+            cores: h.cores,
+            mem_total_bytes: h.mem_total_raw_bytes,
+            mem_available_bytes: h.mem_available_bytes,
+            own_rss_bytes: h.own_rss_bytes,
+            cgroup_limit_bytes: h.cgroup_memory_limit_bytes,
+            flags: Vec::new(),
+        }
+    }
+
+    /// The profile ravel-server builds from these readings: its
+    /// `mem_total_bytes` is `MemTotal` capped by a finite cgroup limit, the
+    /// figure its detection gives, and the raw total is `MemTotal` itself.
+    pub fn profile(&self) -> HostProfile {
+        let capped = match (self.mem_total_bytes, self.cgroup_limit_bytes) {
+            (Some(total), Some(limit)) => Some(total.min(limit)),
+            (total, None) => total,
+            (None, limit) => limit,
+        };
+        HostProfile::new(
+            self.cores,
+            capped,
+            self.mem_total_bytes,
+            self.cgroup_limit_bytes,
+            self.mem_available_bytes,
+            self.own_rss_bytes,
+        )
+    }
+
+    /// The stamp's host fields, space-separated.
+    pub fn stamp(&self) -> String {
+        let shown = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |b| b.to_string());
+        format!(
+            "server_host_cores={} server_host_mem_total_bytes={} \
+             server_host_mem_available_bytes={} server_host_rss_bytes={} \
+             server_host_cgroup_limit_bytes={} server_host_flags={}",
+            self.cores,
+            shown(self.mem_total_bytes),
+            shown(self.mem_available_bytes),
+            shown(self.own_rss_bytes),
+            shown(self.cgroup_limit_bytes),
+            if self.flags.is_empty() {
+                "none_census_host".to_string()
+            } else {
+                self.flags.join(",")
+            },
+        )
+    }
+}
+
+/// The part targets and admission inputs of a ravel-server started with
+/// default flags and the count-index writer on, on [`Self::host`], as the
+/// server's own startup resolution derives them
+/// ([`derive_default_server_parts`]).
+#[derive(Clone, Debug, Serialize)]
 pub struct DefaultServerParts {
-    /// The host memory the server's `HostProfile` was given as `MemTotal`;
-    /// `None` when the census host's could not be read, where the server
-    /// falls back as it would.
-    pub host_memory_bytes: Option<u64>,
-    /// `flag` (`--server-host-memory-bytes`) or `census_host`.
-    pub host_memory_source: &'static str,
-    /// The cores the `HostProfile` was given: the census host's.
-    pub host_cores: usize,
+    pub host: ServerHost,
+    /// The server's `memory_budget_bytes` and its source (`derived-available`
+    /// on a host with `MemAvailable` and no cgroup limit).
+    pub memory_budget_bytes: u64,
+    pub memory_budget_source: &'static str,
     /// `CompactorConfig::unit_concurrency`: `--maintain-unit-concurrency`'s
-    /// default, the concurrent merges the memory target is shared over.
+    /// default, the concurrent merges the memory target is shared over and
+    /// the most units admission runs at once.
     pub unit_concurrency: usize,
-    /// `rlog_memory_target_bytes()` of the server's compactor configuration.
+    /// The memory target the server derives with the count-index writer off
+    /// (its `resolve_l1_part_memory_target`), and the bound that set it.
+    pub writer_off_target_bytes: u64,
+    pub writer_off_target_bound: &'static str,
+    /// The merge memory budget the writer-off target was derived from;
+    /// `None` when the target is a fallback or a flag.
+    pub merge_memory_budget_bytes: Option<u64>,
+    /// What `deduct_count_index_budget` took from that budget: the builder
+    /// budget times the unit concurrency (ADR-5255 decision 7).
+    pub count_index_deduction_bytes: u64,
+    /// The memory target with the writer on, derived from the merge memory
+    /// budget less the deduction, and its source and bound; the cell runs at
+    /// it.
     pub memory_target_bytes: u64,
-    /// The resolved target's source (`derived`, `fallback` or `flag`) and,
-    /// when derived, the bound that set it.
     pub memory_target_source: &'static str,
     pub memory_target_bound: &'static str,
     /// `rlog_stored_target_bytes()`: equal to the memory target on a derived
@@ -262,107 +377,284 @@ pub struct DefaultServerParts {
     pub stored_target_bytes: u64,
     pub max_l1_part_bytes: u64,
     pub l1_part_memory_target_bytes: u64,
-    pub merge_resident_ceiling_bytes: Option<u64>,
     pub rlog_run_memory_target_bytes: u64,
     pub rlog_range_records: u64,
     pub geometry_floor_decoded_rows: u64,
     pub rlog_zstd_level: i32,
+    /// The plan of a unit planned while the server ingests (the steady
+    /// state), from its CPU share policy on [`ServerHost::cores`].
+    #[serde(skip)]
+    pub steady_plan: UnitCpuPlan,
+    /// Whether the server's configuration has the scatter route available
+    /// (`scatter_route_available`), which admission reads.
+    pub scatter_route_available: bool,
+    /// `--maintain-unit-admission-fraction`.
+    pub admission_fraction: f64,
+    /// The server's compactor configuration with the writer-on target
+    /// applied, which admission prices a unit against.
+    #[serde(skip)]
+    pub config: Arc<CompactorConfig>,
 }
 
 impl DefaultServerParts {
     /// The stamp's default-server fields, space-separated.
     pub fn stamp(&self) -> String {
         format!(
-            "server_host_memory_bytes={} server_host_memory_source={} server_host_cores={} \
-             server_unit_concurrency={} server_memory_target_bytes={} \
-             server_memory_target_source={} server_memory_target_bound={} \
+            "{} server_memory_budget_bytes={} server_memory_budget_source={} \
+             server_unit_concurrency={} server_merge_memory_budget_bytes={} \
+             server_memory_target_writer_off_bytes={} server_memory_target_writer_off_bound={} \
+             server_count_index_deduction_bytes={} server_memory_target_writer_on_bytes={} \
+             server_memory_target_writer_on_bound={} server_memory_target_source={} \
              server_stored_target_bytes={} server_max_l1_part_bytes={} \
-             server_merge_resident_ceiling_bytes={} server_rlog_run_memory_target_bytes={} \
-             server_rlog_range_records={} server_geometry_floor_decoded_rows={} \
-             server_rlog_zstd_level={}",
-            self.host_memory_bytes
-                .map_or_else(|| "unknown".to_string(), |b| b.to_string()),
-            self.host_memory_source,
-            self.host_cores,
+             server_rlog_run_memory_target_bytes={} server_rlog_range_records={} \
+             server_geometry_floor_decoded_rows={} server_rlog_zstd_level={} \
+             server_plan_reason={} server_plan_cores={} server_usable_cores={} \
+             server_admission_fraction={} server_scatter_route_available={}",
+            self.host.stamp(),
+            self.memory_budget_bytes,
+            self.memory_budget_source,
             self.unit_concurrency,
+            self.merge_memory_budget_bytes
+                .map_or_else(|| "none".to_string(), |b| b.to_string()),
+            self.writer_off_target_bytes,
+            self.writer_off_target_bound,
+            self.count_index_deduction_bytes,
             self.memory_target_bytes,
-            self.memory_target_source,
             self.memory_target_bound,
+            self.memory_target_source,
             self.stored_target_bytes,
             self.max_l1_part_bytes,
-            self.merge_resident_ceiling_bytes
-                .map_or_else(|| "none".to_string(), |b| b.to_string()),
             self.rlog_run_memory_target_bytes,
             self.rlog_range_records,
             self.geometry_floor_decoded_rows,
             self.rlog_zstd_level,
+            self.steady_plan.reason.label(),
+            self.steady_plan.cores,
+            self.steady_plan.usable_cores,
+            self.admission_fraction,
+            self.scatter_route_available,
         )
     }
 }
 
-/// The part-closing settings `ravel-server` derives at startup with default
-/// flags on a host whose `MemTotal` is `host_memory_bytes` and whose cores
-/// are the census host's: its own `Cli` parse of no arguments, then
-/// `resolve_performance`, `resolve_gc_runtime` and `resolve_compactor_config`,
-/// the sequence its `main` runs. The host profile carries no cgroup limit and
-/// no `MemAvailable`, so the memory budget is derived from `MemTotal` alone
-/// and the result is a function of the host size.
-pub fn derive_default_server_parts(
-    host_memory_bytes: Option<u64>,
-    host_memory_source: &'static str,
-) -> Result<DefaultServerParts, String> {
+/// The part settings `ravel-server` derives at startup with default flags on
+/// `host`, with the count-index writer on: its own `Cli` parse of no
+/// arguments, then `resolve_performance` on `host`'s profile,
+/// `resolve_gc_runtime` and `resolve_compactor_config`, the sequence its
+/// `main` runs, which derives the writer-off memory target. The writer-on
+/// target is then derived as ADR-5255 decision 7 has the writer-on server
+/// derive it: the same merge memory budget, less `deduct_count_index_budget`
+/// of the builder budget over the unit concurrency, through
+/// `ResolvedL1PartMemoryTarget::resolve` and `apply_to`.
+pub fn derive_default_server_parts(host: ServerHost) -> Result<DefaultServerParts, String> {
     use clap::Parser;
     let cli = ravel_server::Cli::try_parse_from(["ravel-server"])
         .map_err(|e| format!("ravel-server default flags: {e}"))?;
-    let host_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let host = ravel_server::config::HostProfile::new(
-        host_cores,
-        host_memory_bytes,
-        host_memory_bytes,
-        None,
-        None,
-        None,
-    );
     let performance = cli
-        .resolve_performance(host)
+        .resolve_performance(host.profile())
         .map_err(|e| format!("ravel-server performance defaults: {e:#}"))?;
     let gc = cli
         .resolve_gc_runtime(performance.query_deadline)
         .map_err(|e| format!("ravel-server gc runtime: {e:#}"))?;
-    let config = cli
+    let mut config = cli
         .resolve_compactor_config(&gc, &performance)
         .map_err(|e| format!("ravel-server compactor config: {e:#}"))?;
-    let target = cli
+    let writer_off = cli
         .resolve_l1_part_memory_target(
             &performance,
             config.claim_lease_duration,
             config.merge_cursor_budget_bytes,
         )
         .map_err(|e| format!("ravel-server memory target: {e:#}"))?;
-    if target.bytes != config.rlog_memory_target_bytes() {
+    if writer_off.bytes != config.rlog_memory_target_bytes() {
         return Err(format!(
             "ravel-server memory target {} differs from its compactor configuration's {}",
-            target.bytes,
+            writer_off.bytes,
             config.rlog_memory_target_bytes()
         ));
     }
+    let (writer_on, merge_memory_budget_bytes, deduction) = match writer_off.source {
+        L1PartMemoryTargetSource::Derived {
+            memory_budget_bytes,
+            concurrent_merges,
+            claim_lease_duration,
+            ..
+        } => {
+            let budget = deduct_count_index_budget(
+                memory_budget_bytes,
+                true,
+                config.count_index_builder_budget_bytes,
+                concurrent_merges,
+            );
+            (
+                ResolvedL1PartMemoryTarget::resolve(
+                    None,
+                    Some(budget),
+                    concurrent_merges,
+                    claim_lease_duration,
+                ),
+                Some(memory_budget_bytes),
+                memory_budget_bytes.saturating_sub(budget),
+            )
+        }
+        // No derived budget to deduct from: the fallback and the flag stand.
+        L1PartMemoryTargetSource::Fallback | L1PartMemoryTargetSource::Flag => {
+            (writer_off, None, 0)
+        }
+    };
+    writer_on.apply_to(&mut config);
+    let steady_plan = plan_unit_cpu(cli.maintain_cpu_share_policy().as_ref(), host.cores);
+    if !cli.maintain_unit_admission {
+        return Err("ravel-server's default flags turned unit admission off".to_string());
+    }
     Ok(DefaultServerParts {
-        host_memory_bytes,
-        host_memory_source,
-        host_cores,
+        memory_budget_bytes: performance.memory_budget_bytes,
+        memory_budget_source: performance.sources.memory_budget_bytes,
         unit_concurrency: config.unit_concurrency,
+        writer_off_target_bytes: writer_off.bytes,
+        writer_off_target_bound: writer_off.bound_name().unwrap_or("none"),
+        merge_memory_budget_bytes,
+        count_index_deduction_bytes: deduction,
         memory_target_bytes: config.rlog_memory_target_bytes(),
-        memory_target_source: target.source_name(),
-        memory_target_bound: target.bound_name().unwrap_or("none"),
+        memory_target_source: writer_on.source_name(),
+        memory_target_bound: writer_on.bound_name().unwrap_or("none"),
         stored_target_bytes: config.rlog_stored_target_bytes(),
         max_l1_part_bytes: config.max_l1_part_bytes,
         l1_part_memory_target_bytes: config.l1_part_memory_target_bytes,
-        merge_resident_ceiling_bytes: config.merge_resident_ceiling_bytes,
         rlog_run_memory_target_bytes: config.rlog_run_memory_target_bytes,
         rlog_range_records: config.rlog_range_records,
         geometry_floor_decoded_rows: config.geometry_floor_decoded_rows,
         rlog_zstd_level: config.rlog_zstd_level,
+        steady_plan,
+        scatter_route_available: scatter_route_available(&config),
+        admission_fraction: cli.maintain_unit_admission_fraction,
+        config: Arc::new(config),
+        host,
     })
+}
+
+/// What admission grants one unit on the default-server geometry
+/// ([`server_grant`]): the plan it runs on, and the share of the merge
+/// budget and of the plan's cores it gets.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct S1cGrant {
+    /// The plan's reason: `share_route` for a unit held on the share for the
+    /// scatter route, `share` for one that fits a grant on the share,
+    /// `deadline_widening` for one widened past it.
+    pub reason: &'static str,
+    /// The cores the plan divides, and the usable cores it was planned on.
+    pub plan_cores: usize,
+    pub usable_cores: usize,
+    /// `k`: the unit runs as if `k` units shared the process; the run's
+    /// `unit_concurrency`.
+    pub unit_concurrency: usize,
+    /// `merge_cursor_budget_bytes / k`: the run's resident ceiling.
+    pub ceiling_bytes: u64,
+    /// `plan_cores / k`, at least 1: the cores `W1` and `W2` derive on.
+    pub core_share: usize,
+    /// Admitted although its estimate passes the limit at every grant.
+    pub forced: bool,
+    /// The estimate admission priced the grant at, and its limit.
+    pub estimate_secs: f64,
+    pub limit_secs: f64,
+}
+
+impl S1cGrant {
+    /// The stamp's grant fields, space-separated.
+    pub fn stamp(&self) -> String {
+        format!(
+            "grant_reason={} grant_plan_cores={} grant_usable_cores={} \
+             grant_unit_concurrency={} grant_ceiling_bytes={} grant_core_share={} \
+             grant_forced={} grant_estimate_secs={:.1} grant_limit_secs={:.1}",
+            self.reason,
+            self.plan_cores,
+            self.usable_cores,
+            self.unit_concurrency,
+            self.ceiling_bytes,
+            self.core_share,
+            self.forced,
+            self.estimate_secs,
+            self.limit_secs,
+        )
+    }
+}
+
+/// The grant ravel-server's admission gives a unit of `object_sizes` stored
+/// bytes and `input_records` rows planned in the steady state, with no other
+/// unit running: `decide_admission_under_plan` over the server's
+/// configuration ([`DefaultServerParts::config`]), its steady plan and its
+/// scatter route availability, pricing each grant with `unit_estimate` on
+/// the shape `listing_level1_shape` gives, as the server's own admission does
+/// for a unit with no learned shape. `level2_workers` pins `W2` in the
+/// pricing as it pins it in the run.
+pub fn server_grant(
+    d: &DefaultServerParts,
+    level2_workers: Option<usize>,
+    object_sizes: &[u64],
+    input_records: &[u64],
+) -> Result<S1cGrant, String> {
+    let config = CompactorConfig {
+        level2_workers,
+        ..(*d.config).clone()
+    };
+    let cpu = d.steady_plan;
+    let rows = input_records.iter().fold(0u64, |a, r| a.saturating_add(*r));
+    let shape = listing_level1_shape(&config, object_sizes, input_records);
+    let limit_secs = config.max_compaction_lifetime_ns as f64 / 1e9 * d.admission_fraction;
+    let decision = decide_admission_under_plan(
+        &[],
+        cpu.bound_units(config.unit_concurrency),
+        &cpu,
+        config.merge_cursor_budget_bytes,
+        limit_secs,
+        d.scatter_route_available,
+        |g| unit_estimate(&config, &shape, None, rows, g),
+    );
+    match decision {
+        AdmissionDecision::Admit {
+            grant,
+            estimate,
+            forced,
+            widened,
+        } => {
+            let plan = widened.map_or(cpu, |w| w.plan(&cpu));
+            Ok(S1cGrant {
+                reason: plan.reason.label(),
+                plan_cores: plan.cores,
+                usable_cores: plan.usable_cores,
+                unit_concurrency: grant.units,
+                ceiling_bytes: grant.ceiling,
+                core_share: grant.core_share,
+                forced,
+                estimate_secs: estimate.secs,
+                limit_secs,
+            })
+        }
+        AdmissionDecision::Defer { reason, .. } => Err(format!(
+            "ravel-server admission deferred a lone unit ({})",
+            reason.name()
+        )),
+    }
+}
+
+/// The pacing a default-server run is given so that the compactor plans it
+/// on `plan_cores` of the census host's `census_cores`: a CPU share of
+/// `plan_cores / census_cores` with ingest active, and no admission, so the
+/// run keeps the grant [`S1cGeometry::config`] wrote. The clocks are fixed
+/// at 0, before every run's start, so no deadline check fires.
+fn grant_pacing(plan_cores: usize, census_cores: usize) -> UnitPacing {
+    let clock: Arc<FixedClock> = Arc::new(FixedClock::new(0));
+    let fraction = plan_cores as f64 / census_cores.max(1) as f64;
+    UnitPacing::new(clock.clone()).with_cpu_share(CpuSharePolicy::new(
+        fraction,
+        DEFAULT_INGEST_IDLE,
+        Arc::new(IngestActivity::new(clock)),
+    ))
+}
+
+/// The census host's cores, as the compactor reads them.
+fn census_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
 /// A cell's part geometry with what it derived.
@@ -411,9 +703,14 @@ pub struct S1cGeometry {
     pub seed_spill_rows: usize,
     /// `CompactorConfig::level2_workers`: `Some` pins `W2` to the production
     /// value (`--level2-workers`); `None` leaves the compactor's derivation,
-    /// which reads the census host's cores, not the production host's.
+    /// which on the default-server geometry divides the grant's core share
+    /// and ceiling, and on the others the census host's cores.
     pub level2_workers: Option<usize>,
     pub overrides: S1cOverrides,
+    /// The admission grant of the output being run, on the default-server
+    /// geometry ([`Self::for_output`]); `None` on the cell's own geometry and
+    /// on the other geometries.
+    pub grant: Option<S1cGrant>,
 }
 
 impl S1cGeometry {
@@ -471,22 +768,23 @@ impl S1cGeometry {
             seed_spill_rows: SEED_SPILL_ROWS,
             level2_workers,
             overrides: S1cOverrides::default(),
+            grant: None,
         }
     }
 
-    /// The default-server geometry: the memory target, the stored target and
-    /// every other part-closing setting from [`derive_default_server_parts`]
-    /// for a host of `host_memory_bytes`, at the builder budget the other
-    /// geometries use. `level2_workers` pins `W2` as in [`Self::production`].
+    /// The default-server geometry: the writer-on memory target, the stored
+    /// target and the other part settings from [`derive_default_server_parts`]
+    /// for `host`, at the server's builder budget. Each output then runs on
+    /// the admission grant [`Self::for_output`] derives. `level2_workers`
+    /// pins `W2` as in [`Self::production`].
     pub fn default_server(
-        host_memory_bytes: Option<u64>,
-        host_memory_source: &'static str,
+        host: ServerHost,
         scratch_dir: PathBuf,
         level2_workers: Option<usize>,
     ) -> Result<Self, String> {
-        let d = derive_default_server_parts(host_memory_bytes, host_memory_source)?;
+        let d = derive_default_server_parts(host)?;
         Ok(S1cGeometry {
-            budget_bytes: DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
+            budget_bytes: d.config.count_index_builder_budget_bytes,
             memory_target_bytes: d.memory_target_bytes,
             memory_target_source: d.memory_target_source,
             stored_target_bytes: d.stored_target_bytes,
@@ -496,7 +794,49 @@ impl S1cGeometry {
             seed_spill_rows: SEED_SPILL_ROWS,
             level2_workers,
             overrides: S1cOverrides::default(),
+            grant: None,
         })
+    }
+
+    /// The geometry `seeded` runs at: on the default-server geometry, this
+    /// one with the grant [`server_grant`] gives its inputs; any other
+    /// geometry unchanged. Refused when the census host has fewer cores than
+    /// the grant's plan, or a share of them the CPU share policy cannot
+    /// express, since the merge would then derive its workers on other cores.
+    pub fn for_output(&self, seeded: &SeededOutput) -> Result<S1cGeometry, String> {
+        let Some(d) = self.parts.default_server() else {
+            return Ok(self.clone());
+        };
+        let grant = server_grant(
+            d,
+            self.level2_workers,
+            &seeded.input_object_sizes,
+            &seeded.input_records,
+        )?;
+        let census = census_cores();
+        let planned = grant_pacing(grant.plan_cores, census).plan_unit_cpu();
+        if planned.cores != grant.plan_cores {
+            return Err(format!(
+                "the server grant plans {} cores ({}); on this census host of {census} cores \
+                 the compactor would plan {}, so W1 and W2 would derive on other cores",
+                grant.plan_cores, grant.reason, planned.cores
+            ));
+        }
+        let mut g = self.clone();
+        g.grant = Some(grant);
+        Ok(g)
+    }
+
+    /// The core share a merge run with `config` divides into its workers on
+    /// this census host: `compact_bucket` plans the run's CPU from the
+    /// config's pacing, and the merge takes `unit_core_share` of the host's
+    /// cores under that plan.
+    pub fn run_core_share(config: &CompactorConfig) -> usize {
+        let run = CompactorConfig {
+            unit_cpu: config.unit_pacing.as_ref().map(|p| p.plan_unit_cpu()),
+            ..config.clone()
+        };
+        run.unit_core_share(census_cores())
     }
 
     /// The compactor configuration of one run, with the build on or off.
@@ -510,6 +850,9 @@ impl S1cGeometry {
         let base = CompactorConfig::default();
         let o = &self.overrides;
         let server = self.parts.default_server();
+        // The grant overwrites the server's configured concurrency and
+        // ceiling, as `compact_bucket` applies an admitted unit's grant.
+        let grant = self.grant.as_ref();
         CompactorConfig {
             merge_memory_tracker: Some(tracker.clone()),
             request_ledger: Some(ledger.clone()),
@@ -526,15 +869,22 @@ impl S1cGeometry {
             l1_part_memory_target_bytes: server.map_or(base.l1_part_memory_target_bytes, |d| {
                 d.l1_part_memory_target_bytes
             }),
-            unit_concurrency: server.map_or(base.unit_concurrency, |d| d.unit_concurrency),
+            unit_concurrency: match (grant, server) {
+                (Some(g), _) => g.unit_concurrency,
+                (None, Some(d)) => d.unit_concurrency,
+                (None, None) => base.unit_concurrency,
+            },
+            unit_pacing: grant
+                .map(|g| Arc::new(grant_pacing(g.plan_cores, census_cores()))),
             rlog_zstd_level: server.map_or(base.rlog_zstd_level, |d| d.rlog_zstd_level),
             count_index_build: build,
             count_index_builder_budget_bytes: self.budget_bytes,
             count_index_report: build.then(|| report.clone()),
             level2_workers: self.level2_workers,
-            merge_resident_ceiling_bytes: o.merge_resident_ceiling_bytes.or(match server {
-                Some(d) => d.merge_resident_ceiling_bytes,
-                None => base.merge_resident_ceiling_bytes,
+            merge_resident_ceiling_bytes: o.merge_resident_ceiling_bytes.or(match (grant, server) {
+                (Some(g), _) => Some(g.ceiling_bytes),
+                (None, Some(d)) => d.config.merge_resident_ceiling_bytes,
+                (None, None) => base.merge_resident_ceiling_bytes,
             }),
             geometry_floor_decoded_rows: o.geometry_floor_decoded_rows.unwrap_or(
                 server.map_or(base.geometry_floor_decoded_rows, |d| {
@@ -558,27 +908,24 @@ impl S1cGeometry {
         self.parts.kind().name()
     }
 
-    /// The concurrent merges the stamp names: the server's unit concurrency
-    /// on the default-server geometry, 1 (one merge at a time) otherwise.
-    pub fn unit_concurrency(&self) -> usize {
-        self.parts
-            .default_server()
-            .map_or(1, |d| d.unit_concurrency)
-    }
-
-    /// `flag` when `W2` is pinned, `derived_on_census_host` otherwise.
+    /// `flag` when `W2` is pinned; otherwise `derived_from_server_grant` on
+    /// the default-server geometry, where the compactor derives it from the
+    /// grant's ceiling and core share, and `derived_on_census_host` on the
+    /// others.
     pub fn w2_source(&self) -> &'static str {
         if self.level2_workers.is_some() {
             "flag"
+        } else if self.parts.kind() == S1cPartsKind::DefaultServer {
+            "derived_from_server_grant"
         } else {
             "derived_on_census_host"
         }
     }
 
-    /// The warning a run without a pinned `W2` prints, once; `None` when
-    /// `W2` is pinned.
+    /// The warning a run whose `W2` is derived on the census host prints,
+    /// once; `None` otherwise.
     pub fn w2_warning(&self) -> Option<String> {
-        self.level2_workers.is_none().then(|| {
+        (self.w2_source() == "derived_on_census_host").then(|| {
             "s1c_warning --level2-workers not given: each two-level output's W2 is the \
              compactor's derivation on this census host, not the production value \
              (w2_source=derived_on_census_host)"
@@ -1149,6 +1496,8 @@ pub struct S1cSeed {
     source_objects: u64,
     source_bytes: u64,
     next_seq: u64,
+    input_object_sizes: Vec<u64>,
+    input_records: Vec<u64>,
 }
 
 struct SeedPlan {
@@ -1177,6 +1526,10 @@ pub struct SeededOutput {
     pub settings: InputSettings,
     pub source_objects: u64,
     pub source_bytes: u64,
+    /// Each written input's object size and rows, as its commit record
+    /// carries them: what admission prices the unit by.
+    pub input_object_sizes: Vec<u64>,
+    pub input_records: Vec<u64>,
 }
 
 impl S1cSeed {
@@ -1203,6 +1556,8 @@ impl S1cSeed {
             source_objects: 0,
             source_bytes: 0,
             next_seq: 1,
+            input_object_sizes: Vec::new(),
+            input_records: Vec::new(),
         }
     }
 
@@ -1378,6 +1733,8 @@ impl S1cSeed {
             settings: plan.settings,
             source_objects: self.source_objects,
             source_bytes: self.source_bytes,
+            input_object_sizes: self.input_object_sizes,
+            input_records: self.input_records,
         })
     }
 
@@ -1453,6 +1810,8 @@ impl S1cSeed {
             ingest_hour_bucket: hour,
         })
         .map_err(|e| format!("seed input {seq}: commit record: {e}"))?;
+        self.input_object_sizes.push(rec.object_size);
+        self.input_records.push(rec.sample_count);
         ravel_commit::declared_stats::stamp_commit_record(&mut rec, &stats);
         let data_key = keys::data_key(
             &self.tenant,
@@ -1568,10 +1927,12 @@ pub struct S1cOutput {
     /// Each published part's block count, in part order.
     pub part_blocks: Vec<u32>,
     pub parts: u64,
-    /// Parts closed by the stored-target probe (its bytes reused) and by the
-    /// memory target; the rest close at the end of a range.
-    pub probe_closed_parts: u64,
+    /// How each published part closed ([`PartClose`]), counted over the
+    /// published parts only; level-1 scratch runs are not parts.
     pub memory_closed_parts: u64,
+    pub probe_closed_parts: u64,
+    pub end_closed_parts: u64,
+    /// Exact-encode probes the merge ran, whether or not one closed a part.
     pub probes_run: u64,
     /// The ranges the output's parts were cut into: the two-level merge's
     /// count, or, when larger, the runs of consecutive part indexes.
@@ -1613,6 +1974,8 @@ pub struct S1cOutput {
     /// the latter 0 for a repeat whose index was abandoned or not built.
     pub compaction_cpu_on_s: Vec<f64>,
     pub encode_cpu_s: Vec<f64>,
+    /// The admission grant the output ran on (default-server geometry).
+    pub grant: Option<S1cGrant>,
     #[serde(skip)]
     pub index: Option<CountIndexOutput>,
     #[serde(skip)]
@@ -1638,12 +2001,13 @@ impl S1cOutput {
     pub fn line(&self) -> String {
         format!(
             "s1c_output shard={} hour={} source_objects={} inputs={} input_rows_max={} \
-             ts_fallback_rows={} out_of_hour_rows={} rows={} blocks={} parts={} probe_closed_parts={} \
-             memory_closed_parts={} probes_run={} ranges={} route={} level1_groups={} \
+             ts_fallback_rows={} out_of_hour_rows={} rows={} blocks={} parts={} \
+             memory_closed_parts={} probe_closed_parts={} end_closed_parts={} probes_run={} \
+             ranges={} route={} level1_groups={} \
              builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
              merge_peak_bytes={} mismatches={} index_bytes={} peak_staged_bytes={} \
-             staged_capped_parts={} restage_share_bytes={}",
+             staged_capped_parts={} restage_share_bytes={}{}",
             self.output.shard,
             self.output.ingest_hour_bucket,
             self.source_objects,
@@ -1654,8 +2018,9 @@ impl S1cOutput {
             self.rows,
             self.blocks,
             self.parts,
-            self.probe_closed_parts,
             self.memory_closed_parts,
+            self.probe_closed_parts,
+            self.end_closed_parts,
             self.probes_run,
             self.ranges,
             self.route.name(),
@@ -1675,6 +2040,9 @@ impl S1cOutput {
             self.peak_staged_bytes,
             self.staged_capped_parts,
             self.restage_share_bytes,
+            self.grant
+                .as_ref()
+                .map_or_else(String::new, |g| format!(" {}", g.stamp())),
         )
     }
 
@@ -1936,6 +2304,7 @@ pub async fn run_output(
     if repeat == 0 {
         return Err("--repeat must be at least 1".into());
     }
+    let geometry = &geometry.for_output(seeded)?;
     let mut cpu_on_s = Vec::with_capacity(repeat);
     let mut cpu_off_s = Vec::with_capacity(repeat);
     let mut compaction_cpu_on_s = Vec::with_capacity(repeat);
@@ -1989,6 +2358,95 @@ pub fn part_index_runs(sorted: &[u32]) -> u64 {
     runs
 }
 
+/// How one published part closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartClose {
+    /// Its decoded-heap estimate reached the memory target.
+    MemoryTarget,
+    /// A stored-target probe's encode reached the stored target.
+    StoredProbe,
+    /// The end of its range or of the merge's input.
+    End,
+}
+
+/// How a published part of `object_bytes` holding `records` closed, read
+/// back from the part. The merge adds each record's `estimate_record` to the
+/// part's estimate and closes the part on the record that brings it to
+/// `memory_target`, before any probe, so a part whose records sum to the
+/// target or more closed on it. Otherwise a part of `stored_target` bytes or
+/// more closed on a probe, whose encode is the published object; any other
+/// part closed at the end of its range or input. A part that reached the
+/// stored target at its range's end with no probe run reads as probe-closed;
+/// [`PartCloses::check`] refuses that against the merge's own counters.
+pub fn part_close(
+    records: &[LogRecord],
+    object_bytes: u64,
+    memory_target: u64,
+    stored_target: u64,
+) -> PartClose {
+    let estimate = records
+        .iter()
+        .map(estimate_record)
+        .fold(0u64, u64::saturating_add);
+    if estimate >= memory_target {
+        PartClose::MemoryTarget
+    } else if object_bytes >= stored_target {
+        PartClose::StoredProbe
+    } else {
+        PartClose::End
+    }
+}
+
+/// [`PartClose`] counted over one output's published parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartCloses {
+    pub memory: u64,
+    pub probe: u64,
+    pub end: u64,
+}
+
+impl PartCloses {
+    pub fn add(&mut self, close: PartClose) {
+        match close {
+            PartClose::MemoryTarget => self.memory += 1,
+            PartClose::StoredProbe => self.probe += 1,
+            PartClose::End => self.end += 1,
+        }
+    }
+
+    /// The counts against the merge's own: every probe close is a published
+    /// part's, so the probe count is the tracker's; every memory close on the
+    /// single-level route is too, while a two-level merge's tracker also
+    /// counts its level-1 runs, so there the published count is at most the
+    /// tracker's.
+    pub fn check(&self, tracker: &MergeMemoryTracker, two_level: bool) -> Result<(), String> {
+        let (memory, probe) = (
+            tracker.memory_target_flushes(),
+            tracker.stored_target_flushes(),
+        );
+        let memory_ok = if two_level {
+            self.memory <= memory
+        } else {
+            self.memory == memory
+        };
+        if probe != self.probe || !memory_ok {
+            return Err(format!(
+                "the published parts read back {} memory-closed and {} probe-closed, the merge \
+                 counted {memory} memory-target and {probe} stored-target closes ({})",
+                self.memory,
+                self.probe,
+                if two_level {
+                    "two-level, level-1 runs included"
+                } else {
+                    "single-level"
+                }
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The figures of one index-on compaction `run` against the census of the
 /// parts it published; the CPU vectors are left empty.
 async fn analyse(
@@ -2014,6 +2472,7 @@ async fn analyse(
     let builders = report.level2_workers.max(1);
     let share = restage_share(geometry.budget_bytes, builders);
     let (mut peak_staged, mut capped) = (0u64, 0u64);
+    let mut closes = PartCloses::default();
     for p in &parts {
         let key = keys::reconstruct_l1_part_key(&rec, p).map_err(|e| format!("part key: {e}"))?;
         let got = run
@@ -2025,7 +2484,16 @@ async fn analyse(
         let (peak, cap) = restage_part(&key, &got.data, share)?;
         peak_staged = peak_staged.max(peak);
         capped += u64::from(cap);
+        let records = decode_rows(&key, &got.data, &ColumnSelection::all())?;
+        closes.add(part_close(
+            &records,
+            got.data.len() as u64,
+            geometry.memory_target_bytes,
+            geometry.stored_target_bytes,
+        ));
     }
+    let two_level = report.level1_groups > 0;
+    closes.check(&run.tracker, two_level)?;
     let census = census_builder.finish()?;
     if census.rows != seeded.rows {
         return Err(format!(
@@ -2054,11 +2522,12 @@ async fn analyse(
         blocks: census.blocks,
         part_blocks,
         parts: parts.len() as u64,
-        probe_closed_parts: run.tracker.stored_target_flushes(),
-        memory_closed_parts: run.tracker.memory_target_flushes(),
+        memory_closed_parts: closes.memory,
+        probe_closed_parts: closes.probe,
+        end_closed_parts: closes.end,
         probes_run: run.tracker.probes_run(),
         ranges: report.level2_ranges.max(part_index_runs(&indexes)),
-        route: if report.level1_groups > 0 {
+        route: if two_level {
             S1cRoute::TwoLevel
         } else {
             S1cRoute::Single
@@ -2085,6 +2554,7 @@ async fn analyse(
         cpu_off_s: Vec::new(),
         compaction_cpu_on_s: Vec::new(),
         encode_cpu_s: Vec::new(),
+        grant: geometry.grant.clone(),
         index: None,
         census_passing: census.count_index.passing.clone(),
     };
@@ -2221,19 +2691,18 @@ impl S1cCell {
         v
     }
 
-    /// How the published parts closed: `probe` when every part but one per
-    /// range closed on the stored-target probe, `memory_target` when none
-    /// did, `mixed` otherwise.
+    /// How the published parts that did not end a range or input closed:
+    /// `memory_target` when none closed on a probe, `probe` when none closed
+    /// on the memory target, `mixed` when both occur, `end_only` when every
+    /// part ended its range or input.
     pub fn part_closing(&self) -> &'static str {
         let probe: u64 = self.outputs.iter().map(|o| o.probe_closed_parts).sum();
-        let parts: u64 = self.outputs.iter().map(|o| o.parts).sum();
-        let ends: u64 = self.outputs.iter().map(|o| o.ranges.max(1)).sum();
-        if probe == 0 {
-            "memory_target"
-        } else if probe + ends >= parts {
-            "probe"
-        } else {
-            "mixed"
+        let memory: u64 = self.outputs.iter().map(|o| o.memory_closed_parts).sum();
+        match (memory, probe) {
+            (0, 0) => "end_only",
+            (_, 0) => "memory_target",
+            (0, _) => "probe",
+            _ => "mixed",
         }
     }
 
@@ -2302,11 +2771,12 @@ impl S1cCell {
             .count();
         format!(
             "s1c_stamp geometry={} budget_bytes={} memory_target_bytes={} \
-             memory_target_source={} stored_target_bytes={} scatter_route=off \
+             memory_target_source={} stored_target_bytes={} scatter_route={} \
              min_compaction_inputs={S1C_MIN_COMPACTION_INPUTS} \
              unit_concurrency={} level2_workers={} w2_source={} builders_per_output={} \
              single_outputs={} two_level_outputs={two_level} expect_route={} part_closing={} \
-             parts={} ranges={} probe_closed_parts={} memory_closed_parts={} \
+             parts={} ranges={} memory_closed_parts={} probe_closed_parts={} \
+             end_closed_parts={} probes_run={} \
              seed_input_cut=time seed_order=observed_ts_else_ts seed_input_rows={} \
              seed_spill_rows={} input_settings=copied_from_served_objects \
              config_overrides={} repeat={repeat} \
@@ -2317,7 +2787,16 @@ impl S1cCell {
             g.memory_target_bytes,
             g.memory_target_source,
             g.stored_target_bytes,
-            g.unit_concurrency(),
+            if g.parts.kind() == S1cPartsKind::DefaultServer {
+                "off_divergent_from_server"
+            } else {
+                "off"
+            },
+            if g.parts.kind() == S1cPartsKind::DefaultServer {
+                self.distinct_grant(|gr| gr.unit_concurrency.to_string())
+            } else {
+                "1".to_string()
+            },
             g.level2_workers
                 .map_or_else(|| "derived".to_string(), |w| w.to_string()),
             g.w2_source(),
@@ -2333,19 +2812,47 @@ impl S1cCell {
             self.outputs.iter().map(|o| o.ranges).sum::<u64>(),
             self.outputs
                 .iter()
-                .map(|o| o.probe_closed_parts)
+                .map(|o| o.memory_closed_parts)
                 .sum::<u64>(),
             self.outputs
                 .iter()
-                .map(|o| o.memory_closed_parts)
+                .map(|o| o.probe_closed_parts)
                 .sum::<u64>(),
+            self.outputs.iter().map(|o| o.end_closed_parts).sum::<u64>(),
+            self.outputs.iter().map(|o| o.probes_run).sum::<u64>(),
             g.seed_input_rows,
             g.seed_spill_rows,
             g.overrides.stamp(),
-            g.parts
-                .default_server()
-                .map_or_else(String::new, |d| format!(" {}", d.stamp())),
+            g.parts.default_server().map_or_else(String::new, |d| format!(
+                " {} grant_reason={} grant_plan_cores={} grant_usable_cores={} \
+                 grant_unit_concurrency={} grant_ceiling_bytes={} grant_core_share={} \
+                 grant_forced={}",
+                d.stamp(),
+                self.distinct_grant(|gr| gr.reason.to_string()),
+                self.distinct_grant(|gr| gr.plan_cores.to_string()),
+                self.distinct_grant(|gr| gr.usable_cores.to_string()),
+                self.distinct_grant(|gr| gr.unit_concurrency.to_string()),
+                self.distinct_grant(|gr| gr.ceiling_bytes.to_string()),
+                self.distinct_grant(|gr| gr.core_share.to_string()),
+                self.distinct_grant(|gr| gr.forced.to_string()),
+            )),
         )
+    }
+
+    /// One grant field over the outputs: its distinct values in output order,
+    /// joined by commas; `none` when no output ran on a grant.
+    fn distinct_grant(&self, field: impl Fn(&S1cGrant) -> String) -> String {
+        let mut seen: Vec<String> = Vec::new();
+        for v in self.outputs.iter().filter_map(|o| o.grant.as_ref()).map(field) {
+            if !seen.contains(&v) {
+                seen.push(v);
+            }
+        }
+        if seen.is_empty() {
+            "none".to_string()
+        } else {
+            seen.join(",")
+        }
     }
 
     /// How each output's parts closed, in output order.
@@ -2357,14 +2864,15 @@ impl S1cCell {
                 parts: o.parts,
                 memory_closed_parts: o.memory_closed_parts,
                 probe_closed_parts: o.probe_closed_parts,
+                end_closed_parts: o.end_closed_parts,
                 probes_run: o.probes_run,
-                ranges: o.ranges.max(1),
+                ranges: o.ranges,
             })
             .collect()
     }
 }
 
-/// How one output's published parts closed.
+/// How one output's published parts closed ([`PartClose`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct S1cPartClosing {
     /// `shard/hour`.
@@ -2372,28 +2880,18 @@ pub struct S1cPartClosing {
     pub parts: u64,
     pub memory_closed_parts: u64,
     pub probe_closed_parts: u64,
+    pub end_closed_parts: u64,
+    /// Reported, not gated: a probe that does not close a part changes no
+    /// published part.
     pub probes_run: u64,
-    /// [`S1cOutput::ranges`], at least 1: the last part of each range closes
-    /// at the end of that range's input, on neither target.
+    /// [`S1cOutput::ranges`], reported, not gated.
     pub ranges: u64,
 }
 
 impl S1cPartClosing {
-    /// Parts that closed on neither target: the end of a range's input.
-    pub fn end_closed_parts(&self) -> u64 {
-        self.parts
-            .saturating_sub(self.memory_closed_parts)
-            .saturating_sub(self.probe_closed_parts)
-    }
-
-    /// True when the output's parts closed as a default server's do: no
-    /// probe ran, none closed on one, and every part but the last of each
-    /// range (one range on the single-level route) closed on the memory
-    /// target.
+    /// True when no published part of the output closed on a probe.
     pub fn default_server_shaped(&self) -> bool {
-        self.probes_run == 0
-            && self.probe_closed_parts == 0
-            && self.memory_closed_parts == self.parts.saturating_sub(self.ranges)
+        self.probe_closed_parts == 0
     }
 
     /// `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N`.
@@ -2404,7 +2902,7 @@ impl S1cPartClosing {
             self.parts,
             self.memory_closed_parts,
             self.probe_closed_parts,
-            self.end_closed_parts(),
+            self.end_closed_parts,
             self.probes_run,
             self.ranges
         )
@@ -2634,8 +3132,8 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
         "s1c_band route GO every output on --expect-route single or two-level, any other is \
          between, --expect-route any (the default) is between, no STOP"
             .to_string(),
-        "s1c_band w2 GO with --level2-workers, between without it (W2 derived on the census \
-         host), no STOP"
+        "s1c_band w2 GO with --level2-workers or on --default-server-parts (W2 derived on \
+         the server grant), between otherwise (W2 derived on the census host), no STOP"
             .to_string(),
         format!(
             "s1c_band order s1c_order_out_of_hour_rows s1c_order_fallback_rows GO each <= \
@@ -2647,9 +3145,9 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
     ];
     if parts == S1cPartsKind::DefaultServer {
         v.push(
-            "s1c_band part_closing GO probes_run 0, probe_closed_parts 0 and \
-             memory_closed_parts = parts - ranges on every output (parts - 1 on a \
-             single-level output, so parts - outputs on a single-level cell), STOP otherwise"
+            "s1c_band part_closing GO probe_closed_parts 0 on every output (each published \
+             part closed on the memory target or at the end of its range or input), STOP \
+             otherwise or with no output"
                 .to_string(),
         );
     }
@@ -2691,7 +3189,8 @@ pub struct S1cGates<'a> {
     /// [`S1cCell::route_mismatches`] for `expect_route`.
     pub route_mismatches: Vec<String>,
     /// `--level2-workers`: `None` when each two-level output's `W2` was
-    /// derived on the census host.
+    /// derived, on the server grant on the default-server geometry and on
+    /// the census host on the others.
     pub level2_workers: Option<usize>,
     /// [`S1cCell::order_offenders`].
     pub order_offenders: Vec<String>,
@@ -2916,6 +3415,15 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             ));
             decisions.push(Some(Decision::Go));
         }
+        None if gates.parts == S1cPartsKind::DefaultServer => {
+            lines.push(
+                "ci_decide s1c.w2 GO w2_source=derived_from_server_grant (each two-level \
+                 output's W2 derived by the compactor on its server grant's ceiling and core \
+                 share)"
+                    .to_string(),
+            );
+            decisions.push(Some(Decision::Go));
+        }
         None => {
             lines.push(
                 "ci_decide s1c.w2 EXPERIMENTAL w2_source=derived_on_census_host \
@@ -2986,18 +3494,17 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
 }
 
 /// The default-server geometry's `ci_decide s1c.part_closing` line: GO when
-/// at least one output ran and on every output no probe ran, no part closed
-/// on one, and every part but the last of each range closed on the memory
-/// target, so a single-level cell's memory-closed parts are its parts less
-/// its outputs; STOP otherwise. The line lists how each output's parts
-/// closed.
+/// at least one output ran and no published part of any output closed on a
+/// stored-target probe; STOP otherwise. The line lists how each output's
+/// published parts closed, and the probes run and ranges, which it does not
+/// gate.
 pub fn part_closing_row(closings: &[S1cPartClosing]) -> (String, Decision) {
     let sum = |f: fn(&S1cPartClosing) -> u64| closings.iter().map(f).sum::<u64>();
     let parts = sum(|c| c.parts);
     let memory = sum(|c| c.memory_closed_parts);
     let probe = sum(|c| c.probe_closed_parts);
+    let end = sum(|c| c.end_closed_parts);
     let probes = sum(|c| c.probes_run);
-    let ranges = sum(|c| c.ranges);
     let outputs = closings.len() as u64;
     let d = if !closings.is_empty() && closings.iter().all(S1cPartClosing::default_server_shaped) {
         Decision::Go
@@ -3006,10 +3513,9 @@ pub fn part_closing_row(closings: &[S1cPartClosing]) -> (String, Decision) {
     };
     let listed: Vec<String> = closings.iter().map(S1cPartClosing::label).collect();
     let line = format!(
-        "ci_decide s1c.part_closing {} probes_run={probes} probe_closed_parts={probe} \
-         memory_closed_parts={memory} parts={parts} outputs={outputs} ranges={ranges} (GO \
-         probes_run 0, probe_closed_parts 0 and memory_closed_parts = parts - ranges on \
-         every output, STOP otherwise or with no output; by output: {})",
+        "ci_decide s1c.part_closing {} probe_closed_parts={probe} memory_closed_parts={memory} \
+         end_closed_parts={end} parts={parts} outputs={outputs} probes_run={probes} (GO \
+         probe_closed_parts 0 on every output, STOP otherwise or with no output; by output: {})",
         decision_name(d),
         if listed.is_empty() {
             "none".to_string()
