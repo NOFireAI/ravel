@@ -580,6 +580,15 @@ async fn run_s1c(
         ravel_maintain::detect_host_memory_total_bytes(),
         root.clone(),
     );
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &args.expect_indexed {
+        if !seen.insert(&e.token) {
+            return Err(format!(
+                "--expect-indexed names the token {:?} twice; name each token once",
+                e.token
+            ));
+        }
+    }
     let tokens = s1c::s1c_tokens(&args.terms, &args.expect_rows, &args.expect_indexed);
     let keyed: Vec<(OutputKey, Vec<String>)> = outputs
         .iter()

@@ -741,7 +741,7 @@ pub async fn run_output(
     }
     let mut cpu_on_s = Vec::with_capacity(repeat);
     let mut cpu_off_s = Vec::with_capacity(repeat);
-    let mut first: Option<Compacted> = None;
+    let mut analysed: Option<S1cOutput> = None;
     for pass in 0..repeat {
         let order = if pass % 2 == 0 {
             [true, false]
@@ -752,8 +752,10 @@ pub async fn run_output(
             let run = compact_once(seeded, geometry, build).await?;
             if build {
                 cpu_on_s.push(run.cpu_s);
-                if first.is_none() {
-                    first = Some(run);
+                // Analysed at once, so its store is dropped before the next
+                // compaction copies the inputs again.
+                if analysed.is_none() {
+                    analysed = Some(analyse(run, seeded, geometry, tokens).await?);
                 }
             } else {
                 if !run.results.is_empty() {
@@ -763,7 +765,20 @@ pub async fn run_output(
             }
         }
     }
-    let run = first.ok_or("no index-on compaction ran")?;
+    let mut out = analysed.ok_or("no index-on compaction ran")?;
+    out.cpu_on_s = cpu_on_s;
+    out.cpu_off_s = cpu_off_s;
+    Ok(out)
+}
+
+/// The figures of one index-on compaction `run` against the census of the
+/// parts it published; the CPU vectors are left empty.
+async fn analyse(
+    run: Compacted,
+    seeded: &SeededOutput,
+    geometry: &S1cGeometry,
+    tokens: &[String],
+) -> Result<S1cOutput, String> {
     let rec = compaction_record(&run.store, seeded).await?;
 
     // The census of the published parts, in part order: the order OBJECTS
@@ -839,8 +854,8 @@ pub async fn run_output(
         peak_staged_bytes: peak_staged,
         staged_capped_parts: capped,
         terms: Vec::new(),
-        cpu_on_s,
-        cpu_off_s,
+        cpu_on_s: Vec::new(),
+        cpu_off_s: Vec::new(),
         index: None,
         census_passing: census.count_index.passing.clone(),
     };
@@ -1460,6 +1475,29 @@ mod tests {
         assert!((v - 1.0).abs() < 1e-9, "{v}");
         assert_eq!(build_cpu_us_per_row(&on, &off[..2], 1_000_000), None);
         assert_eq!(build_cpu_us_per_row(&on, &off, 0), None);
+    }
+
+    /// A negative CPU figure is noisy: its row and the cell are between,
+    /// neither GO nor STOP.
+    #[test]
+    fn a_noisy_cpu_row_is_between() {
+        let names = s1c_figure_names(&[], &[]);
+        let figs: Vec<Figure> = names
+            .iter()
+            .map(|n| {
+                let cpu = n == "s1c_build_cpu_us_per_row";
+                Figure {
+                    name: n.clone(),
+                    value: Some(if cpu { -0.5 } else { 0.0 }),
+                    noisy: cpu,
+                }
+            })
+            .collect();
+        let (lines, d) = s1c_decide(&figs, &[], &[], 160 << 20, true);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert!(lines.iter().any(|l| {
+            l.starts_with("ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row is noisy")
+        }));
     }
 
     #[test]

@@ -195,7 +195,11 @@ async fn s1c_exact_on_a_small_tenant() {
         assert_eq!((o.cpu_on_s.len(), o.cpu_off_s.len()), (2, 2));
         assert!(o.index_bytes > 0 && o.indexed_terms > 0, "{}", o.line());
         assert!(o.peak_staged_bytes > 0, "{}", o.line());
-        assert!(o.terms.iter().all(|t| t.indexed && t.rows == t.rows_indexed));
+        assert!(
+            o.terms
+                .iter()
+                .all(|t| t.indexed && t.rows == t.rows_indexed)
+        );
     }
     let mut cell = S1cCell {
         geometry: g.clone(),
@@ -349,8 +353,7 @@ async fn s1c_flags_a_mismatch() {
     assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
     assert!(
         lines.contains(
-            &"ci_decide s1c.exactness STOP s1c_exactness_mismatches=1 (GO 0, STOP any)"
-                .to_string()
+            &"ci_decide s1c.exactness STOP s1c_exactness_mismatches=1 (GO 0, STOP any)".to_string()
         ),
         "{lines:#?}"
     );
@@ -372,7 +375,11 @@ fn s1c_missing_figure_fails() {
         })
         .collect();
     assert!(s1c_complete(&full, &toks, &expects));
-    for gated in ["s1c_ci_share", "s1c_exactness_mismatches", "s1c_expect_rows.error"] {
+    for gated in [
+        "s1c_ci_share",
+        "s1c_exactness_mismatches",
+        "s1c_expect_rows.error",
+    ] {
         let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
         assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
         let (lines, decision) = s1c_decide(&missing, &expects, &[], 160 << 20, false);
