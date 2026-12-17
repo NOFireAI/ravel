@@ -12943,8 +12943,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            60,
-            "exactly 60 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            61,
+            "exactly 61 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
