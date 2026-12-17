@@ -7,6 +7,7 @@ use ravel_proto::catalog::v1::SnapshotKeyIndexLeafRef;
 use ravel_proto::commit::v1::ErasureRequest;
 use uuid::Uuid;
 
+use crate::count_index_groups::{CountIndexCarriage, CountIndexGroup, count_index_groups};
 use crate::declared_stats::DeclaredColumnStats;
 
 /// Which storage level a [`SegmentRef`] names
@@ -234,16 +235,49 @@ pub struct SnapshotParts {
     /// a part (`SegmentOrigin::SealedBelowWatermark`), `None` for a listed
     /// (`Recent`) or token-resolved one.
     pub origin: Vec<Option<SegmentPartOrigin>>,
+    /// The count-index references and unpruned level-1 groups of the loaded
+    /// parts (ADR-5255 decisions 1 and 9 steps 1 and 2), read from the part
+    /// headers a logs resolve already fetched. Collected for no hour in a
+    /// value built with [`SnapshotParts::new`] or returned by a resolve of
+    /// another signal. Shared by clones, as the charge is.
+    count_indexes: Arc<CountIndexCarriage>,
     charge: Option<Arc<ravel_memory::Reservation>>,
 }
 
 impl SnapshotParts {
+    /// Handles and origins with no count-index carriage: every group
+    /// [`Self::count_index_groups`] returns for this value is
+    /// [`CountIndexClaim::NotCollected`](crate::CountIndexClaim::NotCollected).
+    /// A caller that reads count-index claims uses the value the resolve
+    /// returned, not one rebuilt with this, even over the same handles.
     pub fn new(parts: Vec<SnapshotPartHandle>, origin: Vec<Option<SegmentPartOrigin>>) -> Self {
         SnapshotParts {
             parts,
             origin,
+            count_indexes: Arc::default(),
             charge: None,
         }
+    }
+
+    /// This value with `carriage` as its count-index references and groups.
+    pub(crate) fn with_count_indexes(mut self, carriage: CountIndexCarriage) -> Self {
+        self.count_indexes = Arc::new(carriage);
+        self
+    }
+
+    /// The count-index references of the loaded parts for the hours the
+    /// resolve collected: none of a retired hour, of an hour the resolve did
+    /// not serve from the parts, or of a resolve of a signal other than logs.
+    pub fn count_index_refs(&self) -> &[ravel_proto::catalog::v1::CountIndexCatalogRef] {
+        self.count_indexes.refs()
+    }
+
+    /// The (shard, ingest hour) groups of the level-1 entries `snapshot`
+    /// serves, each with its unpruned folded content hashes and the claim
+    /// for it ([`CountIndexGroup`]). `snapshot` is the one the same resolve
+    /// returned beside this value.
+    pub fn count_index_groups<'a>(&'a self, snapshot: &Snapshot) -> Vec<CountIndexGroup<'a>> {
+        count_index_groups(&self.count_indexes, snapshot)
     }
 
     pub(crate) fn with_charge(mut self, charge: ravel_memory::Reservation) -> Self {
@@ -271,7 +305,7 @@ impl SnapshotParts {
             })
             .sum();
         let origin = self.origin.len() * std::mem::size_of::<Option<SegmentPartOrigin>>();
-        (parts + origin) as u64
+        (parts + origin + self.count_indexes.heap_bytes()) as u64
     }
 
     /// The bytes this value's reservation holds, 0 when it carries none.
@@ -281,9 +315,12 @@ impl SnapshotParts {
 }
 
 impl PartialEq for SnapshotParts {
-    /// Compares the handles and origins; the charge is bookkeeping.
+    /// Compares the handles, origins and count-index carriage; the charge
+    /// is bookkeeping.
     fn eq(&self, other: &Self) -> bool {
-        self.parts == other.parts && self.origin == other.origin
+        self.parts == other.parts
+            && self.origin == other.origin
+            && self.count_indexes == other.count_indexes
     }
 }
 

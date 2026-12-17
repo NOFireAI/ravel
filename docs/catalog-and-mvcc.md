@@ -4181,6 +4181,72 @@ pinning are unchanged:
    token sources, sort by the dedup total order ("Cross-segment duplicate
    samples" below), return the pinned `Snapshot`.
 
+Count-index references in the resolved snapshot (ADR-5255 decision 9 steps
+1 and 2). A logs resolve through an entry point that returns the parts
+(`Catalog::resolve_pruned_with_parts` and its `_timed` and
+`_and_generations` siblings) also returns, on `SnapshotParts`, the
+`count_indexes` of the part headers it decoded in step 1, for the hours step 3
+served from the parts, which are the hours it collected. A resolve of any other
+signal collects nothing and charges nothing for it, since count indexes serve
+logs only (decision 1; `non_logs_resolve_collects_and_charges_nothing` runs a
+metrics and a spans resolve over a part header that carries a reference). The
+references are read from the parts already decoded, so a logs resolve issues
+the same GETs, LISTs and HEADs as a resolve of the same store that returns no
+parts (`resolve_carries_count_index_refs`). The carriage is charged to the
+catalog's memory budget with the part handles, at the size of every buffer it
+holds (`heap_bytes_is_the_exact_allocation`), and clones of the
+`SnapshotParts` share it (`resolve_carries_count_index_refs`). An hour the part's HEAD ref lists in `retired_hours`
+is not collected: its references are dropped with its entries
+(`retired_hour_refs_are_dropped`).
+
+`SnapshotParts::count_index_groups` groups the level-1 segments the snapshot
+serves by (shard, ingest hour), borrowing the carriage's hashes and
+references. Each group carries `folded_hashes`, the content hashes of every
+level-1 entry the parts serve for it, taken before the event-time window and
+the name filter prune (`group_hashes_are_unpruned`,
+`name_filter_does_not_narrow_the_carriage`; logs parts carry no name postings,
+so today the filter prunes no logs entry), and `other_hashes`, the level-1
+segments the snapshot holds for it from a listing or a token. A token whose
+swept input a compaction published after the fold names joins the folded
+group of its hour that way, under the folded claim, so the reader finds the
+index `stale` (`token_resolved_l1_joins_the_folded_group`). A rewrite's output
+parts are grouped and claimed like a compaction's
+(`rewrite_outputs_are_grouped_and_claimed`). The loser of two overlapping
+compaction records leaves the group with its reference
+(`overlap_loser_leaves_parts_and_ref`). A window over several parts collects
+each part's references and groups (`window_spanning_several_parts`).
+
+Each group's claim is one of four. For a collected hour: the one reference for
+that (shard, ingest hour) (`Single`), `Missing` when there is none, or
+`Overlapping` when two different references name it, from one part header or
+from two parts. Equal references from two parts are one
+(`two_different_refs_overlap`, `equal_refs_from_two_parts_are_one`,
+`two_refs_in_one_header_overlap_through_resolve`). For any other hour the
+claim is `NotCollected`, so a reader never reports `missing` for a group whose
+references it did not check: an hour above the watermark or a window with no
+usable HEAD or part, which the resolve listed (`listed_hours_are_not_collected`,
+`unfolded_store_is_not_collected`),
+a retired hour, any group of a non-logs resolve, and every group of a
+`SnapshotParts` built with `SnapshotParts::new`
+(`uncollected_hours_are_not_collected_not_missing`). A caller that reads
+claims uses the `SnapshotParts` the resolve returned, never one rebuilt with
+`SnapshotParts::new` over the same handles. A listed hour's level-1 parts are
+pruned by event time before they reach the snapshot, so its hashes can be
+incomplete; that is safe because its claim is always `NotCollected`, and
+decision 9 step 5 scans an unfolded object as uncovered.
+
+A reference is matched to its group by (shard, ingest hour) alone, so one
+whose `input_set_hash` names no served entry still comes back with the group's
+hashes (`ref_for_unserved_record_still_claims_its_group`). Level-0 segments,
+the late L0 of a compacted hour included, are in no group
+(`late_l0_is_in_no_group`, `groups_key_on_shard_and_hour`).
+`CountIndexGroup::served_set_equals_objects` compares a group's hashes with an
+index's OBJECTS as sets, ignoring order and repeats: decision 4 (a)'s `stale`
+test (`served_set_equals_objects_is_a_set_comparison`). HEAD validation keeps
+part hour ranges disjoint, so today every group sits in one part and the
+two-part case does not arise from a resolve. No reader consumes the claims
+yet; ADR-5255's index reader is the first.
+
 `SegmentRef.declared_column_stats` is filled on every catalog route
 (ADR-0873 decision 4): from the commit record for a listed or token-resolved
 segment, from the compaction part for a listed L1 segment, and from
