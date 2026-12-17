@@ -1,0 +1,1802 @@
+//! The count-index reader (ADR-5255 decisions 4, 9 and 10) over real RLOG
+//! objects in a `MemoryStore`: indexes encoded with `ravel_codec::didx` from
+//! the objects' own blocks, records folded by the real catalog, and the
+//! snapshot and parts the real logs resolve returns.
+//!
+//! Every test runs the plan the way a statement would: the covered count,
+//! plus the scan list read with the statement's filter and the pending
+//! erasure predicates, plus the verify list read the same way. The reference
+//! is a full scan of every served segment under the same filter.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use proptest::prelude::*;
+use prost::Message;
+use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, Snapshot, SnapshotParts};
+use ravel_codec::count_index::{
+    CI_DIVISOR, CountIndexOutput, CountIndexStats, CountStream, IndexedTerm,
+};
+use ravel_codec::didx::{
+    self, CountIndexBinding, CountIndexMeta, CoveredObject, ParsedTail, TailRead,
+};
+use ravel_codec::tokenizer::{TOKENIZER_ID, TokenizerId, for_each_token};
+use ravel_commit::publish::{self, RetryPolicy};
+use ravel_commit::record::{self, NewCommitRecord};
+use ravel_commit::{erasure, keys, signal};
+use ravel_logseg::writer::ObjectIdentity;
+use ravel_logseg::{
+    ColumnSelection, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter, stream_attrs_bytes,
+};
+use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
+use ravel_proto::commit::v1::{
+    CommitRecord, CompactionInputIdentity, CompactionPart, CompactionRecord, CountIndexRef,
+    ErasurePredicateMatcher, ErasureRequest, RewriteDrop, RewriteRecord,
+};
+use ravel_query::count_index_read::{
+    CountIndexOutcome, CountIndexPlan, CountIndexRequest, QueryToken, ScanBlocks, TsWindow,
+    plan_count_index_read,
+};
+use ravel_query::erasure::{retain_log_records, snapshot_pending_erasure_predicates};
+use ravel_query::{LogSegmentFetcher, PhaseAccounting, QueryPhase};
+use ravel_types::accounting::{AccountedOp, QueryAccounting};
+use ravel_types::logstream::{AttrValue, log_stream_id};
+use ravel_types::{Signal, TenantHash, TimeRange};
+use uuid::Uuid;
+
+const TENANT: TenantHash = TenantHash([0xcd; 16]);
+const NS_PER_SEC: i64 = 1_000_000_000;
+const NS_PER_HOUR: i64 = 3_600 * NS_PER_SEC;
+const HOUR: u32 = 480_000;
+/// `max_flush_lifetime + clock_skew_allowance + fold_safety_margin` at the
+/// catalog defaults: 60 + 5 + 15 minutes.
+const SEAL_MARGIN_NS: i64 = 80 * 60 * NS_PER_SEC;
+
+fn now_at_seal(hour: u32) -> i64 {
+    (i64::from(hour) + 1) * NS_PER_HOUR + SEAL_MARGIN_NS
+}
+
+/// Event time `secs` seconds into `HOUR`.
+fn at(secs: i64) -> i64 {
+    i64::from(HOUR) * NS_PER_HOUR + secs * NS_PER_SEC
+}
+
+/// When every fixture's records of `HOUR` were created.
+fn created() -> i64 {
+    now_at_seal(HOUR + 1) - 2 * NS_PER_HOUR
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    ts: i64,
+    body: String,
+    user: &'static str,
+}
+
+fn row(ts: i64, body: &str, user: &'static str) -> Row {
+    Row {
+        ts,
+        body: body.to_string(),
+        user,
+    }
+}
+
+/// One RLOG object of `rows` (sorted by `ts`, one stream), cutting a block
+/// every `block` records.
+fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
+    let resource = vec![(
+        "service.name".to_string(),
+        AttrValue::Str("api".to_string()),
+    )];
+    let mut w = RlogWriter::new(
+        RlogConfig {
+            block_target_records: block,
+            ..RlogConfig::default()
+        },
+        ObjectIdentity {
+            tenant_hash: TENANT.0,
+            shard: 0,
+            writer_id: [2; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+    );
+    for r in rows {
+        w.push(LogRecord {
+            stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
+            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            ts_ns: r.ts,
+            observed_ts_ns: r.ts,
+            severity_num: 9,
+            severity_text: "INFO".into(),
+            body: r.body.clone(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: vec![("user".to_string(), AttrValue::Str(r.user.to_string()))],
+        })
+        .expect("push");
+    }
+    w.finish().expect("finish")
+}
+
+/// Every block of `object`, in SKIP_IDX order, with its index.
+fn blocks_of(object: &[u8]) -> Vec<(usize, Vec<LogRecord>)> {
+    let reader = RlogReader::new(object, &RlogConfig::default()).expect("open");
+    let mut scan = reader
+        .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+        .expect("scan");
+    let mut out = Vec::new();
+    loop {
+        let index = scan.next_block_index();
+        let Some(rows) = scan.next_block(object).expect("block") else {
+            break;
+        };
+        out.push((index.expect("index"), rows));
+    }
+    out
+}
+
+fn distinct_tokens(body: &str) -> BTreeSet<Vec<u8>> {
+    let mut out = BTreeSet::new();
+    for_each_token(body, |t| {
+        out.insert(t.to_vec());
+    });
+    out
+}
+
+/// What an index is built from.
+#[derive(Clone)]
+struct IndexSpec {
+    /// Terms left out of the vocabulary.
+    exclude: Vec<Vec<u8>>,
+    tokenizer: TokenizerId,
+    /// Objects OBJECTS lists instead of the record's own parts.
+    listed: Option<Vec<Vec<u8>>>,
+    /// Per-object block counts OBJECTS states instead of the true ones
+    /// (same total).
+    block_counts: Option<Vec<u32>>,
+}
+
+impl IndexSpec {
+    fn valid() -> Self {
+        IndexSpec {
+            exclude: Vec::new(),
+            tokenizer: TOKENIZER_ID,
+            listed: None,
+            block_counts: None,
+        }
+    }
+
+    fn without(term: &str) -> Self {
+        IndexSpec {
+            exclude: vec![term.as_bytes().to_vec()],
+            ..Self::valid()
+        }
+    }
+}
+
+/// An index over `objects`: every term passing CI(1/16) and not excluded.
+fn build_index(
+    binding: &CountIndexBinding,
+    objects: &[Vec<u8>],
+    spec: &IndexSpec,
+) -> didx::EncodedCountIndex {
+    let mut per_term: BTreeMap<Vec<u8>, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut covered = Vec::new();
+    let mut ordinal = 0u64;
+    for object in objects {
+        let blocks = blocks_of(object);
+        for (_, rows) in &blocks {
+            let mut counts: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+            for r in rows {
+                for t in distinct_tokens(&r.body) {
+                    *counts.entry(t).or_default() += 1;
+                }
+            }
+            for (t, n) in counts {
+                per_term.entry(t).or_default().push((ordinal, n));
+            }
+            ordinal += 1;
+        }
+        covered.push(CoveredObject {
+            content_hash: *blake3::hash(object).as_bytes(),
+            block_count: blocks.len() as u32,
+        });
+    }
+    if let Some(counts) = &spec.block_counts {
+        for (c, n) in covered.iter_mut().zip(counts) {
+            c.block_count = *n;
+        }
+    }
+    let total_blocks = ordinal;
+    let terms: Vec<IndexedTerm> = per_term
+        .into_iter()
+        .filter(|(t, pairs)| {
+            !spec.exclude.contains(t) && (pairs.len() as u64) * CI_DIVISOR > total_blocks
+        })
+        .map(|(term, pairs)| IndexedTerm {
+            df: pairs.len() as u64,
+            rows_total: pairs.iter().map(|(_, n)| n).sum(),
+            counts: CountStream::from_counts(pairs).expect("counts"),
+            term,
+        })
+        .collect();
+    let output = CountIndexOutput {
+        total_blocks,
+        terms,
+        stats: CountIndexStats {
+            tokenizer: spec.tokenizer,
+            share_bytes: 0,
+            evictions: 0,
+            room_refusals: 0,
+            filter_refusals: 0,
+            peak_accounted_bytes: 0,
+            merge_peak_bytes: 0,
+            merge_dropped: 0,
+            passing_terms: 0,
+        },
+        abandoned: None,
+    };
+    didx::encode_count_index(
+        binding,
+        &covered,
+        &output,
+        &CountIndexMeta {
+            builder_budget_bytes: 0,
+            builder_id: "count-index-read-test".into(),
+        },
+    )
+    .expect("encode")
+}
+
+fn binding(hour: u32, input_set_hash: [u8; 32]) -> CountIndexBinding {
+    CountIndexBinding {
+        tenant_hash: TENANT.0,
+        signal: signal::to_proto(Signal::Logs) as u32,
+        shard: 0,
+        ingest_hour: hour,
+        input_set_hash,
+    }
+}
+
+fn cidx_key(hour: u32, input_set_hash: &[u8; 32], blake3: &[u8; 32]) -> String {
+    didx::cidx_key(
+        &TENANT.0,
+        Signal::Logs.key_prefix(),
+        0,
+        hour,
+        input_set_hash,
+        blake3,
+    )
+    .expect("cidx key")
+}
+
+/// An index written to the store and the reference a record carries.
+struct Written {
+    key: String,
+    bytes: Vec<u8>,
+    reference: CountIndexRef,
+}
+
+async fn write_index(
+    store: &MemoryStore,
+    hour: u32,
+    input_set_hash: [u8; 32],
+    objects: &[Vec<u8>],
+    spec: &IndexSpec,
+) -> Written {
+    let listed = spec.listed.as_deref().unwrap_or(objects);
+    let encoded = build_index(&binding(hour, input_set_hash), listed, spec);
+    let key = cidx_key(hour, &input_set_hash, &encoded.blake3);
+    store
+        .put(
+            &key,
+            Bytes::from(encoded.bytes.clone()),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put index");
+    Written {
+        key,
+        reference: CountIndexRef {
+            kind: u32::from(didx::COUNT_INDEX_KIND),
+            container_version: u32::from(didx::CONTAINER_VERSION_1),
+            blake3: encoded.blake3.to_vec(),
+            size: encoded.bytes.len() as u64,
+        },
+        bytes: encoded.bytes,
+    }
+}
+
+/// Publishes an L0 logs object of `rows` and its commit record.
+async fn publish_l0(
+    store: &MemoryStore,
+    seq: u64,
+    hour: u32,
+    created_unix_ns: i64,
+    rows: &[Row],
+) -> CommitRecord {
+    let bytes = rlog(rows, 3);
+    let min = rows.iter().map(|r| r.ts).min().expect("rows");
+    let max = rows.iter().map(|r| r.ts).max().expect("rows");
+    let record = record::build(NewCommitRecord {
+        tenant_hash: TENANT,
+        signal: Signal::Logs,
+        shard: 0,
+        writer_id: Uuid::from_u128(u128::from(seq) + 1),
+        writer_epoch: 1,
+        writer_seq: seq,
+        object_size: bytes.len() as u64,
+        content_hash: *blake3::hash(&bytes).as_bytes(),
+        sample_count: rows.len() as u64,
+        series_count: 1,
+        min_event_ts_ns: min,
+        max_event_ts_ns: max,
+        min_ingest_ts_ns: min,
+        max_ingest_ts_ns: max,
+        segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+        created_unix_ns,
+        ingest_hour_bucket: hour,
+    })
+    .expect("commit record");
+    let data_key = keys::reconstruct_data_key(&record).expect("data key");
+    publish::put_data_object(store, &data_key, Bytes::from(bytes))
+        .await
+        .expect("put data object");
+    publish::publish(store, &record, &RetryPolicy::default())
+        .await
+        .expect("publish");
+    record
+}
+
+fn input_ids(inputs: &[&CommitRecord]) -> Vec<CompactionInputIdentity> {
+    let mut ids: Vec<CompactionInputIdentity> = inputs
+        .iter()
+        .map(|r| CompactionInputIdentity {
+            writer_id: r.writer_id.clone(),
+            writer_epoch: r.writer_epoch,
+            writer_seq: r.writer_seq,
+        })
+        .collect();
+    ids.sort_by(|a, b| {
+        (a.writer_id.as_str(), a.writer_epoch, a.writer_seq).cmp(&(
+            b.writer_id.as_str(),
+            b.writer_epoch,
+            b.writer_seq,
+        ))
+    });
+    ids
+}
+
+fn part(index: usize, bytes: &[u8], rows: &[Row]) -> CompactionPart {
+    CompactionPart {
+        part_index: index as u32,
+        first_series_id: vec![index as u8; 16],
+        last_series_id: vec![index as u8; 16],
+        content_hash: blake3::hash(bytes).as_bytes().to_vec(),
+        object_size: bytes.len() as u64,
+        sample_count: rows.len() as u64,
+        series_count: 1,
+        run_count: 1,
+        min_event_ts_ns: rows.iter().map(|r| r.ts).min().expect("rows"),
+        max_event_ts_ns: rows.iter().map(|r| r.ts).max().expect("rows"),
+        segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+        declared_column_stats: Vec::new(),
+    }
+}
+
+/// A published output: its parts' bytes and its index, if any.
+struct Output {
+    parts: Vec<Vec<u8>>,
+    index: Option<Written>,
+}
+
+/// Publishes a compaction record over `inputs` in (0, `hour`) with one part
+/// per entry of `parts`, each cut every `block` records, and an index built
+/// by `spec`.
+async fn publish_compaction(
+    store: &MemoryStore,
+    hour: u32,
+    inputs: &[&CommitRecord],
+    parts: &[Vec<Row>],
+    block: usize,
+    spec: Option<&IndexSpec>,
+) -> Output {
+    let ids = input_ids(inputs);
+    let input_set_hash = erasure::compute_compaction_input_set_hash(&ids);
+    let objects: Vec<Vec<u8>> = parts.iter().map(|rows| rlog(rows, block)).collect();
+    let index = match spec {
+        Some(spec) => Some(write_index(store, hour, input_set_hash, &objects, spec).await),
+        None => None,
+    };
+    let mut record = CompactionRecord {
+        format_version: 1,
+        tenant_hash: TENANT.0.to_vec(),
+        signal: signal::to_proto(Signal::Logs).into(),
+        shard: 0,
+        ingest_hour_bucket: hour,
+        level: 1,
+        inputs: ids,
+        input_set_hash: input_set_hash.to_vec(),
+        parts: objects
+            .iter()
+            .zip(parts)
+            .enumerate()
+            .map(|(i, (bytes, rows))| part(i, bytes, rows))
+            .collect(),
+        created_unix_ns: created(),
+        superseded_record_key: String::new(),
+        count_index: index.as_ref().map(|w| w.reference.clone()),
+    };
+    record::stamp_compaction_format_version(&mut record);
+    for (bytes, p) in objects.iter().zip(&record.parts) {
+        let key = keys::reconstruct_l1_part_key(&record, p).expect("part key");
+        publish::put_data_object(store, &key, Bytes::from(bytes.clone()))
+            .await
+            .expect("put part");
+    }
+    let key = keys::compaction_record_key_for(&record).expect("record key");
+    store
+        .put(
+            &key,
+            Bytes::from(record.encode_to_vec()),
+            PutOptions::create_if_absent(),
+        )
+        .await
+        .expect("put compaction record");
+    Output {
+        parts: objects,
+        index,
+    }
+}
+
+/// Publishes an erasure rewrite of `inputs` in (0, `HOUR`) under
+/// `request_id`, with one part per entry of `parts` and an index by `spec`.
+async fn publish_rewrite(
+    store: &MemoryStore,
+    inputs: &[&CommitRecord],
+    request_id: &str,
+    parts: &[Vec<Row>],
+    block: usize,
+    spec: Option<&IndexSpec>,
+) -> Output {
+    let ids = input_ids(inputs);
+    let request_ids = vec![request_id.to_string()];
+    let input_set_hash = erasure::compute_rewrite_input_set_hash(&ids, None, &request_ids);
+    let objects: Vec<Vec<u8>> = parts.iter().map(|rows| rlog(rows, block)).collect();
+    let index = match spec {
+        Some(spec) => Some(write_index(store, HOUR, input_set_hash, &objects, spec).await),
+        None => None,
+    };
+    let mut record = RewriteRecord {
+        format_version: 1,
+        tenant_hash: TENANT.0.to_vec(),
+        signal: signal::to_proto(Signal::Logs) as i32,
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+        inputs: ids,
+        input_set_hash: input_set_hash.to_vec(),
+        parts: objects
+            .iter()
+            .zip(parts)
+            .enumerate()
+            .map(|(i, (bytes, rows))| part(i, bytes, rows))
+            .collect(),
+        drops: request_ids
+            .iter()
+            .map(|request_id| RewriteDrop {
+                request_id: request_id.clone(),
+                dropped_count: 1,
+            })
+            .collect(),
+        created_unix_ns: created() + 2_000,
+        superseded_record_key: String::new(),
+        count_index: index.as_ref().map(|w| w.reference.clone()),
+    };
+    erasure::stamp_rewrite_format_version(&mut record);
+    for (bytes, p) in objects.iter().zip(&record.parts) {
+        let key = keys::reconstruct_rewrite_part_key(&record, p).expect("part key");
+        publish::put_data_object(store, &key, Bytes::from(bytes.clone()))
+            .await
+            .expect("put part");
+    }
+    let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
+    store
+        .put(
+            &key,
+            erasure::encode_rewrite(&record),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put rewrite record");
+    Output {
+        parts: objects,
+        index,
+    }
+}
+
+/// Publishes a `.dreq` for rows whose `user` is `user`, over the event-time
+/// window `[start, end)` (`(0, 0)` is windowless). Returns its key.
+async fn publish_dreq(
+    store: &MemoryStore,
+    request_id: &str,
+    user: &str,
+    window: (i64, i64),
+) -> String {
+    let request = ErasureRequest {
+        format_version: 1,
+        tenant_hash: TENANT.0.to_vec(),
+        signal: signal::to_proto(Signal::Logs) as i32,
+        request_id: request_id.to_string(),
+        created_unix_ns: created(),
+        predicate: vec![ErasurePredicateMatcher {
+            key: "user".into(),
+            value: user.into(),
+        }],
+        window_start_ns: window.0,
+        window_end_ns: window.1,
+        reason: String::new(),
+    };
+    let key = keys::erasure_request_key_for(&request).expect("dreq key");
+    store
+        .put(
+            &key,
+            erasure::encode_request(&request),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put dreq");
+    key
+}
+
+/// Folds logs through `last_hour`, with one L0 tail object in it whose rows
+/// hold no fixture word. Returns the fold's `now`.
+async fn fold_through(store: &Arc<MemoryStore>, last_hour: u32, seq: u64) -> i64 {
+    let now = now_at_seal(last_hour);
+    let base = i64::from(last_hour) * NS_PER_HOUR;
+    publish_l0(
+        store,
+        seq,
+        last_hour,
+        now - NS_PER_HOUR,
+        &[row(base + NS_PER_SEC, "tail row", "t")],
+    )
+    .await;
+    Catalog::new(store.clone(), catalog_config())
+        .expect("catalog")
+        .fold(&TENANT, Signal::Logs, Uuid::new_v4(), now, &[], None)
+        .await
+        .expect("fold");
+    now
+}
+
+fn catalog_config() -> CatalogConfig {
+    CatalogConfig {
+        shard_count: 1,
+        ..CatalogConfig::default()
+    }
+}
+
+async fn resolve(
+    store: &Arc<MemoryStore>,
+    range: TimeRange,
+    now: i64,
+) -> (Snapshot, SnapshotParts) {
+    let (snapshot, _origins, parts) = Catalog::new(store.clone(), catalog_config())
+        .expect("catalog")
+        .resolve_pruned_with_parts(
+            &TENANT,
+            Signal::Logs,
+            range,
+            &[],
+            now,
+            None,
+            &QueryAccounting::new(),
+        )
+        .await
+        .expect("resolve");
+    (snapshot, parts)
+}
+
+fn whole_range(now: i64) -> TimeRange {
+    TimeRange {
+        start_ns: i64::from(HOUR) * NS_PER_HOUR,
+        end_ns: now,
+    }
+}
+
+async fn plan(
+    store: &Arc<MemoryStore>,
+    snapshot: &Snapshot,
+    parts: &SnapshotParts,
+    word: &str,
+    window: TsWindow,
+) -> (CountIndexPlan, PhaseAccounting) {
+    let fetcher = LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>);
+    let phases = PhaseAccounting::new();
+    let token = QueryToken::from_word(word).expect("one token");
+    let plan = plan_count_index_read(&CountIndexRequest {
+        store: store.as_ref(),
+        fetcher: &fetcher,
+        tenant: TENANT,
+        snapshot,
+        parts,
+        token: &token,
+        window,
+        phases: &phases,
+    })
+    .await
+    .expect("plan");
+    (plan, phases)
+}
+
+/// Rows of `segment` in `blocks` (all when `None`) inside `window` whose body
+/// holds `token`, after the snapshot's pending erasure predicates.
+async fn count_rows(
+    store: &MemoryStore,
+    snapshot: &Snapshot,
+    segment: usize,
+    blocks: Option<&[usize]>,
+    token: &[u8],
+    window: TsWindow,
+) -> u64 {
+    let predicates = snapshot_pending_erasure_predicates(snapshot);
+    let key = &snapshot.segments[segment].data_object_key;
+    let object = store
+        .get(key, GetRange::Full)
+        .await
+        .expect("get object")
+        .data;
+    let mut n = 0u64;
+    for (index, mut rows) in blocks_of(&object) {
+        if blocks.is_some_and(|b| !b.contains(&index)) {
+            continue;
+        }
+        retain_log_records(&mut rows, &predicates);
+        n += rows
+            .iter()
+            .filter(|r| window.contains(r.ts_ns) && distinct_tokens(&r.body).contains(token))
+            .count() as u64;
+    }
+    n
+}
+
+/// The statement's answer through the plan: covered rows, the scan list
+/// and the verify list.
+async fn execute(
+    store: &MemoryStore,
+    snapshot: &Snapshot,
+    plan: &CountIndexPlan,
+    word: &str,
+    window: TsWindow,
+) -> u64 {
+    assert_lists_disjoint(plan);
+    let token = QueryToken::from_word(word).expect("one token");
+    let mut total = plan.covered_rows;
+    for item in &plan.scan {
+        let blocks = match &item.blocks {
+            ScanBlocks::All => None,
+            ScanBlocks::Blocks(b) => Some(b.as_slice()),
+        };
+        total += count_rows(
+            store,
+            snapshot,
+            item.segment,
+            blocks,
+            token.as_bytes(),
+            window,
+        )
+        .await;
+    }
+    for item in &plan.verify {
+        total += count_rows(
+            store,
+            snapshot,
+            item.segment,
+            Some(&item.blocks),
+            token.as_bytes(),
+            window,
+        )
+        .await;
+    }
+    total
+}
+
+/// The reference: every served segment, every block.
+async fn full_scan(store: &MemoryStore, snapshot: &Snapshot, word: &str, window: TsWindow) -> u64 {
+    let token = QueryToken::from_word(word).expect("one token");
+    let mut total = 0;
+    for i in 0..snapshot.segments.len() {
+        total += count_rows(store, snapshot, i, None, token.as_bytes(), window).await;
+    }
+    total
+}
+
+/// Each segment is on the scan list at most once, on the verify list at
+/// most once, and never on both; listed blocks are ascending and distinct.
+fn assert_lists_disjoint(plan: &CountIndexPlan) {
+    let scanned: Vec<usize> = plan.scan.iter().map(|s| s.segment).collect();
+    let verified: Vec<usize> = plan.verify.iter().map(|v| v.segment).collect();
+    let scanned_set: BTreeSet<usize> = scanned.iter().copied().collect();
+    let verified_set: BTreeSet<usize> = verified.iter().copied().collect();
+    assert_eq!(
+        scanned.len(),
+        scanned_set.len(),
+        "a segment scanned twice: {plan:?}"
+    );
+    assert_eq!(
+        verified.len(),
+        verified_set.len(),
+        "a segment verified twice: {plan:?}"
+    );
+    assert!(
+        scanned_set.is_disjoint(&verified_set),
+        "a segment both scanned and verified: {plan:?}"
+    );
+    for blocks in plan
+        .scan
+        .iter()
+        .filter_map(|s| match &s.blocks {
+            ScanBlocks::Blocks(b) => Some(b),
+            ScanBlocks::All => None,
+        })
+        .chain(plan.verify.iter().map(|v| &v.blocks))
+    {
+        assert!(blocks.windows(2).all(|w| w[0] < w[1]), "{plan:?}");
+    }
+}
+
+fn segment_of(snapshot: &Snapshot, object: &[u8]) -> usize {
+    let hash = *blake3::hash(object).as_bytes();
+    snapshot
+        .segments
+        .iter()
+        .position(|s| s.content_hash == hash)
+        .expect("served")
+}
+
+fn l1_hashes(snapshot: &Snapshot) -> BTreeSet<[u8; 32]> {
+    snapshot
+        .segments
+        .iter()
+        .filter(|s| matches!(s.level, SegmentLevel::L1 { .. }))
+        .map(|s| s.content_hash)
+        .collect()
+}
+
+/// The tail, DICT block and payload byte counts a reader of `index` pays for
+/// `word`: `(tail, dict, payload)`; `dict` is 0 when no block can hold the
+/// token, and `payload` 0 when the vocabulary lacks it.
+fn index_read_sizes(index: &Written, word: &str) -> (u64, u64, u64) {
+    let token = QueryToken::from_word(word).expect("one token");
+    let size = index.bytes.len() as u64;
+    let tail_len = size.min(didx::TAIL_READ_BYTES);
+    let tail = &index.bytes[(size - tail_len) as usize..];
+    let header = &didx::parse_tail(tail, size, &binding_of(index)).expect("parse");
+    let parsed: &ParsedTail = match header {
+        TailRead::Parsed(p) => p,
+        TailRead::NeedMore(_) => panic!("fixture indexes fit one tail read"),
+    };
+    let Some(block) = parsed.dict_block_for(token.as_bytes()) else {
+        return (tail_len, 0, 0);
+    };
+    let bytes = &index.bytes[block.range.start as usize..block.range.end as usize];
+    let dict = block.range.end - block.range.start;
+    match parsed
+        .lookup_term(&block, bytes, token.as_bytes())
+        .expect("lookup")
+    {
+        Some(entry) => (tail_len, dict, entry.payload_len),
+        None => (tail_len, dict, 0),
+    }
+}
+
+/// The binding `index` was written under, read back from its key's hour and
+/// header.
+fn binding_of(index: &Written) -> CountIndexBinding {
+    let size = index.bytes.len() as u64;
+    let tail_len = size.min(didx::TAIL_READ_BYTES);
+    let tail = &index.bytes[(size - tail_len) as usize..];
+    // Parse once with the header's own binding: the prefix offset is in the
+    // trailer, and the header right after the prefix.
+    let prefix_offset =
+        u64::from_le_bytes(tail[tail.len() - 16..tail.len() - 8].try_into().unwrap());
+    let header_len = u32::from_le_bytes(
+        index.bytes[prefix_offset as usize + 8..prefix_offset as usize + 12]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let start = prefix_offset as usize + didx::PREFIX_LEN;
+    let header = ravel_proto::catalog::v1::DerivedIndexHeader::decode(
+        &index.bytes[start..start + header_len],
+    )
+    .expect("header");
+    CountIndexBinding {
+        tenant_hash: header.tenant_hash.as_slice().try_into().unwrap(),
+        signal: header.signal,
+        shard: header.shard,
+        ingest_hour: header.ingest_hour,
+        input_set_hash: header.input_set_hash.as_slice().try_into().unwrap(),
+    }
+}
+
+fn get_requests(phases: &PhaseAccounting, phase: QueryPhase) -> (u64, u64) {
+    let s = phases.snapshot();
+    let p = s.phase(phase);
+    (
+        p.s3_requests(AccountedOp::Get),
+        p.s3_bytes(AccountedOp::Get),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Decision 10's worked query
+
+/// Request id of `E`.
+const E: &str = "00000000-0000-4000-8000-000000005255";
+
+struct Worked {
+    store: Arc<MemoryStore>,
+    input: CommitRecord,
+    o: Output,
+    dreq: Option<String>,
+    now: i64,
+}
+
+/// `O` = `P1` (`b0` = r1 r2, `b1` = two rows without `error`) and `P2`
+/// (`b2` = r3 and one row without it), index `K` over both; the late L0 `L`
+/// holding r4; `E` over `[0 s, 30 s)` of `HOUR` matching r2 only.
+fn p1_rows() -> Vec<Row> {
+    vec![
+        row(at(10), "r1 error", "u1"),
+        row(at(11), "r2 error", "u2"),
+        row(at(12), "x fine", "u1"),
+        row(at(13), "y fine", "u1"),
+    ]
+}
+
+fn p2_rows() -> Vec<Row> {
+    vec![row(at(20), "r3 error", "u1"), row(at(21), "z fine", "u1")]
+}
+
+async fn worked(spec: &IndexSpec, dreq: bool) -> Worked {
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    let o = publish_compaction(
+        &store,
+        HOUR,
+        &[&input],
+        &[p1_rows(), p2_rows()],
+        2,
+        Some(spec),
+    )
+    .await;
+    publish_l0(
+        &store,
+        2,
+        HOUR,
+        created() + 1_000,
+        &[row(at(40), "r4 error", "u4")],
+    )
+    .await;
+    let dreq = if dreq {
+        Some(publish_dreq(&store, E, "u2", (at(0), at(30))).await)
+    } else {
+        None
+    };
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    Worked {
+        store,
+        input,
+        o,
+        dreq,
+        now,
+    }
+}
+
+/// Every row of decision 10's table, with the reads each one makes for `O`.
+#[tokio::test]
+async fn worked_query_variants() {
+    let all = TsWindow::UNBOUNDED;
+
+    // As above: erasure_pending, verified via K with three ranged GETs.
+    let w = worked(&IndexSpec::valid(), true).await;
+    let k = w.o.index.as_ref().expect("K");
+    let (snapshot, parts) = resolve(&w.store, whole_range(w.now), w.now).await;
+    assert_eq!(snapshot.pending_erasure.len(), 1);
+    let (p, phases) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    assert_eq!(p.outputs.len(), 1);
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::ErasurePending);
+    let (tail, dict, payload) = index_read_sizes(k, "error");
+    assert_eq!(tail, k.bytes.len() as u64, "a small index is one tail read");
+    assert_eq!(out.index_reads.gets, 3);
+    assert_eq!(out.index_reads.bytes, tail + dict + payload);
+    assert_eq!(
+        get_requests(&phases, QueryPhase::Probe),
+        (3, tail + dict + payload)
+    );
+    assert_eq!(get_requests(&phases, QueryPhase::Plan), (0, 0));
+    assert_eq!(p.covered_rows, 0);
+    let p1 = segment_of(&snapshot, &w.o.parts[0]);
+    let p2 = segment_of(&snapshot, &w.o.parts[1]);
+    let verify: Vec<(usize, Vec<usize>)> = p
+        .verify
+        .iter()
+        .map(|v| (v.segment, v.blocks.clone()))
+        .collect();
+    assert_eq!(
+        verify,
+        vec![(p1, vec![0]), (p2, vec![0])],
+        "bodies of b0 and b2 only"
+    );
+    assert!(p.scan.iter().all(|s| s.segment != p1 && s.segment != p2));
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 3);
+    assert_eq!(full_scan(&w.store, &snapshot, "error", all).await, 3);
+    let expected_l1: BTreeSet<[u8; 32]> =
+        w.o.parts
+            .iter()
+            .map(|b| *blake3::hash(b).as_bytes())
+            .collect();
+    assert_eq!(l1_hashes(&snapshot), expected_l1);
+
+    // K deleted: missing; the one GET finds nothing.
+    w.store.delete(&k.key).await.expect("delete K");
+    let (p, _) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Missing);
+    assert_eq!(p.outputs[0].index_reads.gets, 1);
+    assert_eq!(p.outputs[0].index_reads.bytes, 0);
+    assert!(p.verify.is_empty());
+    assert!(p.scan.iter().any(|s| s.segment == p1) && p.scan.iter().any(|s| s.segment == p2));
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 3);
+
+    // K's DICT block fails its crc: corrupt, after the tail and the block.
+    let mut flipped = k.bytes.clone();
+    let parsed =
+        match didx::parse_tail(&k.bytes, k.bytes.len() as u64, &binding_of(k)).expect("parse") {
+            TailRead::Parsed(p) => p,
+            TailRead::NeedMore(_) => unreachable!(),
+        };
+    let block = parsed.dict_block_for(b"error").expect("block");
+    flipped[block.range.start as usize + 1] ^= 0x40;
+    w.store
+        .put(&k.key, Bytes::from(flipped), PutOptions::default())
+        .await
+        .expect("put flipped K");
+    let (p, _) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Corrupt);
+    assert!(
+        p.outputs[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("DICT"),
+        "{:?}",
+        p.outputs[0]
+    );
+    assert_eq!(p.outputs[0].index_reads.gets, 2);
+    assert_eq!(p.outputs[0].index_reads.bytes, tail + dict);
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 3);
+    w.store
+        .put(&k.key, Bytes::from(k.bytes.clone()), PutOptions::default())
+        .await
+        .expect("restore K");
+
+    // E's rewrite W published, not yet folded: as the first row.
+    let p1_prime: Vec<Row> = p1_rows().into_iter().filter(|r| r.user != "u2").collect();
+    let w_out = publish_rewrite(
+        &w.store,
+        &[&w.input],
+        E,
+        &[p1_prime, p2_rows()],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    let (snapshot_w, parts_w) = resolve(&w.store, whole_range(w.now), w.now).await;
+    assert_eq!(l1_hashes(&snapshot_w), expected_l1, "W is not folded");
+    let (p, _) = plan(&w.store, &snapshot_w, &parts_w, "error", all).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::ErasurePending);
+    assert_eq!(p.outputs[0].index_reads.gets, 3);
+    assert_eq!(p.outputs[0].index_reads.bytes, tail + dict + payload);
+    assert_eq!(execute(&w.store, &snapshot_w, &p, "error", all).await, 3);
+
+    // Folded after W: K' valid, E still listed, verified via K'.
+    let now2 = fold_through(&w.store, HOUR + 2, 91).await;
+    let (snapshot_f, parts_f) = resolve(&w.store, whole_range(now2), now2).await;
+    let rewritten: BTreeSet<[u8; 32]> = w_out
+        .parts
+        .iter()
+        .map(|b| *blake3::hash(b).as_bytes())
+        .collect();
+    assert_eq!(l1_hashes(&snapshot_f), rewritten);
+    let k_prime = w_out.index.as_ref().expect("K'");
+    let (p, _) = plan(&w.store, &snapshot_f, &parts_f, "error", all).await;
+    let out = p.outputs.iter().find(|o| o.ingest_hour == HOUR).expect("O");
+    assert_eq!(out.outcome, CountIndexOutcome::ErasurePending);
+    let (t2, d2, pl2) = index_read_sizes(k_prime, "error");
+    assert_eq!(out.index_reads.gets, 3);
+    assert_eq!(out.index_reads.bytes, t2 + d2 + pl2);
+    let p1p = segment_of(&snapshot_f, &w_out.parts[0]);
+    let p2p = segment_of(&snapshot_f, &w_out.parts[1]);
+    let verify: Vec<(usize, Vec<usize>)> = p
+        .verify
+        .iter()
+        .map(|v| (v.segment, v.blocks.clone()))
+        .collect();
+    // P1' is r1 and x in its first block, y in its second.
+    assert_eq!(
+        verify,
+        vec![(p1p, vec![0]), (p2p, vec![0])],
+        "the blocks holding r1 and r3"
+    );
+    assert_eq!(execute(&w.store, &snapshot_f, &p, "error", all).await, 3);
+    assert_eq!(full_scan(&w.store, &snapshot_f, "error", all).await, 3);
+
+    // A second index also lists P1: overlapping for both, nothing read.
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    let other = publish_l0(&store, 3, HOUR, created(), &[row(at(2), "other", "u1")]).await;
+    let o = publish_compaction(
+        &store,
+        HOUR,
+        &[&input],
+        &[p1_rows(), p2_rows()],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    let p3 = vec![row(at(25), "p3 fine", "u1")];
+    let listed = vec![o.parts[0].clone(), rlog(&p3, 2)];
+    publish_compaction(
+        &store,
+        HOUR,
+        &[&other],
+        &[p3],
+        2,
+        Some(&IndexSpec {
+            listed: Some(listed),
+            ..IndexSpec::valid()
+        }),
+    )
+    .await;
+    publish_l0(
+        &store,
+        2,
+        HOUR,
+        created() + 1_000,
+        &[row(at(40), "r4 error", "u4")],
+    )
+    .await;
+    publish_dreq(&store, E, "u2", (at(0), at(30))).await;
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", all).await;
+    assert_eq!(p.outputs.len(), 1);
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Overlapping);
+    assert_eq!(p.outputs[0].index_reads.gets, 0);
+    assert_eq!(get_requests(&phases, QueryPhase::Probe), (0, 0));
+    assert_eq!(execute(&store, &snapshot, &p, "error", all).await, 3);
+
+    // Fault: the part header names an index listing P1 and P2 while the
+    // entries serve P1' and P2': stale.
+    let w = worked(&IndexSpec::valid(), true).await;
+    let stale = IndexSpec {
+        listed: Some(w.o.parts.clone()),
+        ..IndexSpec::valid()
+    };
+    let p1_prime: Vec<Row> = p1_rows().into_iter().filter(|r| r.user != "u2").collect();
+    let w_out = publish_rewrite(
+        &w.store,
+        &[&w.input],
+        E,
+        &[p1_prime, p2_rows()],
+        2,
+        Some(&stale),
+    )
+    .await;
+    let now2 = fold_through(&w.store, HOUR + 2, 91).await;
+    let (snapshot, parts) = resolve(&w.store, whole_range(now2), now2).await;
+    let (p, _) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    let out = p.outputs.iter().find(|o| o.ingest_hour == HOUR).expect("O");
+    assert_eq!(out.outcome, CountIndexOutcome::Stale);
+    assert_eq!(out.index_reads.gets, 1, "stale is decided from the tail");
+    assert_eq!(
+        out.index_reads.bytes,
+        w_out.index.as_ref().expect("index").bytes.len() as u64
+    );
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 3);
+
+    // K valid, `error` not in its vocabulary: unindexed.
+    let w = worked(&IndexSpec::without("error"), true).await;
+    let k = w.o.index.as_ref().expect("K");
+    let (snapshot, parts) = resolve(&w.store, whole_range(w.now), w.now).await;
+    let (p, _) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Unindexed);
+    let (tail, dict, payload) = index_read_sizes(k, "error");
+    assert_eq!(payload, 0);
+    assert_eq!(p.outputs[0].index_reads.gets, 1 + u64::from(dict > 0));
+    assert_eq!(p.outputs[0].index_reads.bytes, tail + dict);
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 3);
+
+    // Counter-example, no .dreq: covered from rows_total, K's tail and DICT
+    // block only, no body page of O.
+    let w = worked(&IndexSpec::valid(), false).await;
+    let k = w.o.index.as_ref().expect("K");
+    let (snapshot, parts) = resolve(&w.store, whole_range(w.now), w.now).await;
+    let (p, phases) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Covered);
+    assert!(out.used_rows_total);
+    assert_eq!(out.covered_rows, 3);
+    let (tail, dict, _) = index_read_sizes(k, "error");
+    assert_eq!(out.index_reads.gets, 2);
+    assert_eq!(out.index_reads.bytes, tail + dict);
+    assert_eq!(get_requests(&phases, QueryPhase::Plan), (0, 0));
+    let p1 = segment_of(&snapshot, &w.o.parts[0]);
+    let p2 = segment_of(&snapshot, &w.o.parts[1]);
+    assert!(p.scan.iter().all(|s| s.segment != p1 && s.segment != p2));
+    assert!(p.verify.is_empty());
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 4);
+    assert_eq!(full_scan(&w.store, &snapshot, "error", all).await, 4);
+}
+
+// ---------------------------------------------------------------------------
+// One fixture per reason
+
+/// One output of two parts in `HOUR`, indexed by `spec`, folded, no
+/// `.dreq` unless `dreq`.
+async fn one_output(spec: Option<&IndexSpec>, dreq: bool) -> (Arc<MemoryStore>, Output, i64) {
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    let o = publish_compaction(&store, HOUR, &[&input], &[p1_rows(), p2_rows()], 2, spec).await;
+    if dreq {
+        publish_dreq(&store, E, "u2", (0, 0)).await;
+    }
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    (store, o, now)
+}
+
+async fn assert_one_reason(
+    store: &Arc<MemoryStore>,
+    snapshot: &Snapshot,
+    parts: &SnapshotParts,
+    want: CountIndexOutcome,
+) -> CountIndexPlan {
+    let all = TsWindow::UNBOUNDED;
+    let (p, _) = plan(store, snapshot, parts, "error", all).await;
+    assert_eq!(p.outputs.len(), 1, "{p:?}");
+    assert_eq!(p.outputs[0].outcome, want, "{p:?}");
+    for outcome in CountIndexOutcome::ALL {
+        assert_eq!(
+            p.reasons.get(outcome),
+            u64::from(outcome == want),
+            "{outcome:?}"
+        );
+    }
+    let reported: Vec<(&str, u64)> = p.reasons.iter().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(reported, vec![(want.name(), 1)]);
+    assert_eq!(
+        execute(store, snapshot, &p, "error", all).await,
+        full_scan(store, snapshot, "error", all).await
+    );
+    p
+}
+
+#[tokio::test]
+async fn each_outcome_reported() {
+    // missing: no reference.
+    let (store, _, now) = one_output(None, false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Missing).await;
+
+    // missing: the referenced object is absent.
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    store.delete(&o.index.as_ref().unwrap().key).await.unwrap();
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Missing).await;
+
+    // corrupt: a payload byte flipped (covered needs no payload, so window
+    // the statement to make it read one).
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let k = o.index.as_ref().unwrap();
+    let mut bytes = k.bytes.clone();
+    let parsed = match didx::parse_tail(&bytes, bytes.len() as u64, &binding_of(k)).unwrap() {
+        TailRead::Parsed(p) => p,
+        TailRead::NeedMore(_) => unreachable!(),
+    };
+    let block = parsed.dict_block_for(b"error").unwrap();
+    let entry = parsed
+        .lookup_term(
+            &block,
+            &bytes[block.range.start as usize..block.range.end as usize],
+            b"error",
+        )
+        .unwrap()
+        .unwrap();
+    let range = parsed.payload_range(&entry);
+    bytes[range.start as usize] ^= 0x01;
+    store
+        .put(&k.key, Bytes::from(bytes), PutOptions::default())
+        .await
+        .unwrap();
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Excluded(at(20)),
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Corrupt);
+    assert_eq!(p.reasons.get(CountIndexOutcome::Corrupt), 1);
+    assert!(p.outputs[0].detail.as_deref().unwrap().contains("PAYLOAD"));
+    assert_eq!(
+        execute(&store, &snapshot, &p, "error", window).await,
+        full_scan(&store, &snapshot, "error", window).await
+    );
+
+    // corrupt: the header's binding disagrees (the index was built for
+    // another hour).
+    let (store, o, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let k = o.index.as_ref().unwrap();
+    let mut wrong = binding_of(k);
+    wrong.ingest_hour += 1;
+    let rebuilt = build_index(&wrong, &o.parts, &IndexSpec::valid());
+    store
+        .put(
+            &k.key,
+            Bytes::from(rebuilt.bytes.clone()),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+    // The reference's size must still match for the binding to be what
+    // fails, so this fixture only runs when the sizes agree.
+    assert_eq!(rebuilt.bytes.len(), k.bytes.len());
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let p = assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Corrupt).await;
+    assert!(
+        p.outputs[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("ingest_hour"),
+        "{p:?}"
+    );
+
+    // stale: OBJECTS lists another object.
+    let spec = IndexSpec {
+        listed: Some(vec![rlog(&p1_rows(), 2)]),
+        ..IndexSpec::valid()
+    };
+    let (store, _, now) = one_output(Some(&spec), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Stale).await;
+
+    // overlapping: two records, two references.
+    let store = Arc::new(MemoryStore::new());
+    let a = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "a", "u1")]).await;
+    let b = publish_l0(&store, 2, HOUR, created(), &[row(at(2), "b", "u1")]).await;
+    publish_compaction(
+        &store,
+        HOUR,
+        &[&a],
+        &[p1_rows()],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    publish_compaction(
+        &store,
+        HOUR,
+        &[&b],
+        &[p2_rows()],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Overlapping).await;
+
+    // incompatible: stamped under another tokenizer identifier.
+    let spec = IndexSpec {
+        tokenizer: TokenizerId {
+            rules: TOKENIZER_ID.rules + 1,
+            ..TOKENIZER_ID
+        },
+        ..IndexSpec::valid()
+    };
+    let (store, _, now) = one_output(Some(&spec), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let p = assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Incompatible).await;
+    assert!(
+        p.outputs[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("tokenizer"),
+        "{p:?}"
+    );
+
+    // unindexed.
+    let (store, _, now) = one_output(Some(&IndexSpec::without("error")), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Unindexed).await;
+
+    // erasure_pending.
+    let (store, _, now) = one_output(Some(&IndexSpec::valid()), true).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::ErasurePending).await;
+
+    // covered.
+    let (store, _, now) = one_output(Some(&IndexSpec::valid()), false).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let p = assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Covered).await;
+    assert_eq!(p.covered_rows, 3);
+
+    // not_collected: the hour is above the watermark, served from a listing.
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    publish_compaction(
+        &store,
+        HOUR,
+        &[&input],
+        &[p1_rows(), p2_rows()],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    let now = now_at_seal(HOUR + 1);
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let p = assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::NotCollected).await;
+    assert_eq!(p.outputs[0].index_reads.gets, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Windows
+
+/// `A` = 9 rows over three blocks at 10..=18 s, every row holding `error`;
+/// `B` = 3 rows at 100..=102 s; `C` = 3 rows at 200..=202 s.
+fn window_parts() -> Vec<Vec<Row>> {
+    let a = (0..9).map(|i| row(at(10 + i), "error a", "u1")).collect();
+    let b = (0..3).map(|i| row(at(100 + i), "error b", "u1")).collect();
+    let c = (0..3).map(|i| row(at(200 + i), "error c", "u1")).collect();
+    vec![a, b, c]
+}
+
+async fn window_output(spec: &IndexSpec) -> (Arc<MemoryStore>, Output, i64) {
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    let o = publish_compaction(&store, HOUR, &[&input], &window_parts(), 3, Some(spec)).await;
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    (store, o, now)
+}
+
+/// A window `(13 s, 150 s]` straddles A (block 0 at 10..=12 s is outside,
+/// block 1 at 13..=15 s is an edge block, block 2 at 16..=18 s is inside),
+/// holds B whole and misses C: B and A's block 2 are counted, A's block 1
+/// is scanned, and nothing else is read.
+#[tokio::test]
+async fn straddling_object_uses_block_bounds() {
+    let (store, o, now) = window_output(&IndexSpec::valid()).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: Bound::Excluded(at(13)),
+        upper: Bound::Included(at(150)),
+    };
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Covered);
+    assert!(!out.used_rows_total);
+    assert_eq!(out.covered_rows, 3 + 3, "A's block 2 and B");
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let c = segment_of(&snapshot, &o.parts[2]);
+    let edge: Vec<_> = p.scan.iter().filter(|s| s.segment == a).collect();
+    assert_eq!(edge.len(), 1);
+    assert_eq!(edge[0].blocks, ScanBlocks::Blocks(vec![1]));
+    assert!(p.scan.iter().all(|s| s.segment != b && s.segment != c));
+    assert_eq!(out.index_reads.gets, 3, "tail, DICT block, payload");
+    assert!(
+        out.skip_idx_reads.gets >= 1,
+        "A's SKIP_IDX is read: {out:?}"
+    );
+    assert_eq!(
+        get_requests(&phases, QueryPhase::Plan),
+        (out.skip_idx_reads.gets, out.skip_idx_reads.bytes)
+    );
+    assert_eq!(
+        execute(&store, &snapshot, &p, "error", window).await,
+        2 + 3 + 3
+    );
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 8);
+
+    // A resolve whose range prunes C leaves the group unpruned for validity:
+    // still covered, and C adds nothing either way.
+    let narrow = TimeRange {
+        start_ns: at(0),
+        end_ns: at(150),
+    };
+    let (snapshot, parts) = resolve(&store, narrow, now).await;
+    assert!(
+        snapshot
+            .segments
+            .iter()
+            .all(|s| s.content_hash != *blake3::hash(&o.parts[2]).as_bytes())
+    );
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered);
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 8);
+}
+
+/// OBJECTS gives A two blocks and B two, where A has three and B one: the
+/// straddling A's SKIP_IDX disagrees, and the output scans as corrupt.
+#[tokio::test]
+async fn skip_idx_block_count_mismatch_is_corrupt() {
+    let spec = IndexSpec {
+        block_counts: Some(vec![2, 2, 1]),
+        ..IndexSpec::valid()
+    };
+    let (store, _, now) = window_output(&spec).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: Bound::Excluded(at(13)),
+        upper: Bound::Included(at(150)),
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    let out = &p.outputs[0];
+    assert_eq!(out.outcome, CountIndexOutcome::Corrupt);
+    assert!(
+        out.detail.as_deref().unwrap().contains("SKIP_IDX"),
+        "{out:?}"
+    );
+    assert_eq!(p.covered_rows, 0);
+    assert!(p.scan.iter().all(|s| s.blocks == ScanBlocks::All));
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 8);
+}
+
+/// Every edge block holds matches; the counted blocks and the scanned ones
+/// partition the window, so the plan's answer equals the scan's and the
+/// covered count is exactly the inside blocks' rows.
+#[tokio::test]
+async fn no_block_counted_twice() {
+    let (store, o, now) = window_output(&IndexSpec::valid()).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    // Edges in A's block 0 (10..=12 s) and B (100..=102 s).
+    let window = TsWindow {
+        lower: Bound::Included(at(11)),
+        upper: Bound::Excluded(at(101)),
+    };
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered);
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let scanned: BTreeMap<usize, ScanBlocks> = p
+        .scan
+        .iter()
+        .map(|s| (s.segment, s.blocks.clone()))
+        .collect();
+    assert_eq!(scanned.get(&a), Some(&ScanBlocks::Blocks(vec![0])));
+    assert_eq!(scanned.get(&b), Some(&ScanBlocks::Blocks(vec![0])));
+    assert_eq!(p.covered_rows, 6, "A's blocks 1 and 2 only");
+    // 11 and 12 s of A's block 0, all of A's blocks 1 and 2, 100 s of B.
+    assert_eq!(
+        execute(&store, &snapshot, &p, "error", window).await,
+        2 + 6 + 1
+    );
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 9);
+}
+
+// ---------------------------------------------------------------------------
+// Pending erasure
+
+/// Two outputs, one per hour: `HOUR` at 10..=21 s and `HOUR + 1` at
+/// 10..=21 s of its own hour, each indexed.
+async fn two_outputs(dreq: Option<(i64, i64)>) -> (Arc<MemoryStore>, i64) {
+    let store = Arc::new(MemoryStore::new());
+    let a = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    publish_compaction(
+        &store,
+        HOUR,
+        &[&a],
+        &[p1_rows(), p2_rows()],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    let next = |rows: Vec<Row>| -> Vec<Row> {
+        rows.into_iter()
+            .map(|r| Row {
+                ts: r.ts + NS_PER_HOUR,
+                ..r
+            })
+            .collect()
+    };
+    let b = publish_l0(
+        &store,
+        2,
+        HOUR + 1,
+        created() + NS_PER_HOUR,
+        &[row(at(1) + NS_PER_HOUR, "input", "u1")],
+    )
+    .await;
+    publish_compaction(
+        &store,
+        HOUR + 1,
+        &[&b],
+        &[next(p1_rows()), next(p2_rows())],
+        2,
+        Some(&IndexSpec::valid()),
+    )
+    .await;
+    if let Some(window) = dreq {
+        publish_dreq(&store, E, "u2", window).await;
+    }
+    let now = fold_through(&store, HOUR + 2, 90).await;
+    (store, now)
+}
+
+async fn outcomes(store: &Arc<MemoryStore>, now: i64) -> Vec<(u32, CountIndexOutcome)> {
+    let all = TsWindow::UNBOUNDED;
+    let (snapshot, parts) = resolve(store, whole_range(now), now).await;
+    let (p, _) = plan(store, &snapshot, &parts, "error", all).await;
+    assert_eq!(
+        execute(store, &snapshot, &p, "error", all).await,
+        full_scan(store, &snapshot, "error", all).await
+    );
+    p.outputs
+        .iter()
+        .map(|o| (o.ingest_hour, o.outcome))
+        .collect()
+}
+
+#[tokio::test]
+async fn windowless_dreq_refuses_every_output() {
+    let (store, now) = two_outputs(Some((0, 0))).await;
+    assert_eq!(
+        outcomes(&store, now).await,
+        vec![
+            (HOUR, CountIndexOutcome::ErasurePending),
+            (HOUR + 1, CountIndexOutcome::ErasurePending)
+        ]
+    );
+}
+
+/// A window over `HOUR`'s rows refuses that output only.
+#[tokio::test]
+async fn shortcut_refused_under_overlapping_dreq() {
+    let (store, now) = two_outputs(Some((at(0), at(30)))).await;
+    assert_eq!(
+        outcomes(&store, now).await,
+        vec![
+            (HOUR, CountIndexOutcome::ErasurePending),
+            (HOUR + 1, CountIndexOutcome::Covered)
+        ]
+    );
+    // The bound is the output's last row: a window starting at it overlaps,
+    // one starting just after does not.
+    let (store, now) = two_outputs(Some((at(21), at(22)))).await;
+    assert_eq!(
+        outcomes(&store, now).await[0].1,
+        CountIndexOutcome::ErasurePending
+    );
+}
+
+/// A window inside `HOUR` (and its ingest hour) but after the output's last
+/// row keeps the shortcut for both outputs.
+#[tokio::test]
+async fn dreq_outside_bounds_keeps_the_shortcut() {
+    let (store, now) = two_outputs(Some((at(22), at(3_000)))).await;
+    assert_eq!(
+        outcomes(&store, now).await,
+        vec![
+            (HOUR, CountIndexOutcome::Covered),
+            (HOUR + 1, CountIndexOutcome::Covered)
+        ]
+    );
+}
+
+/// Rewrite, fold, reap the `.dreq`: an index still listing the pre-rewrite
+/// parts is stale, and the answer is the scan's, without the erased row.
+#[tokio::test]
+async fn stale_index_rejected_after_dreq_reaped() {
+    let w = worked(&IndexSpec::valid(), true).await;
+    let p1_prime: Vec<Row> = p1_rows().into_iter().filter(|r| r.user != "u2").collect();
+    let old = IndexSpec {
+        listed: Some(w.o.parts.clone()),
+        ..IndexSpec::valid()
+    };
+    publish_rewrite(
+        &w.store,
+        &[&w.input],
+        E,
+        &[p1_prime, p2_rows()],
+        2,
+        Some(&old),
+    )
+    .await;
+    let now = fold_through(&w.store, HOUR + 2, 91).await;
+    let dreq = w.dreq.as_deref().expect("E");
+    w.store.delete(dreq).await.expect("reap the .dreq");
+    let (snapshot, parts) = resolve(&w.store, whole_range(now), now).await;
+    assert!(snapshot.pending_erasure.is_empty());
+    let all = TsWindow::UNBOUNDED;
+    let (p, _) = plan(&w.store, &snapshot, &parts, "error", all).await;
+    let out = p.outputs.iter().find(|o| o.ingest_hour == HOUR).expect("O");
+    assert_eq!(out.outcome, CountIndexOutcome::Stale);
+    assert_eq!(p.covered_rows, 0);
+    // r1, r3 and the late r4: r2 left with the rewrite.
+    assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 3);
+    assert_eq!(full_scan(&w.store, &snapshot, "error", all).await, 3);
+}
+
+// ---------------------------------------------------------------------------
+// The property
+
+const WORDS: [&str; 4] = ["error", "warn", "disk", "ERROR!"];
+
+#[derive(Debug, Clone)]
+struct Case {
+    /// Per part: per row, (seconds after the previous row, word indexes,
+    /// erased user).
+    parts: Vec<Vec<(i64, Vec<usize>, bool)>>,
+    block: usize,
+    /// 0 none, 1 valid, 2 valid without `error`, 3 stale, 4 incompatible.
+    index: u8,
+    late: Option<Vec<usize>>,
+    /// 0 none, 1 windowless, 2 windowed.
+    dreq: u8,
+    dreq_window: (i64, i64),
+    lower: (u8, i64),
+    upper: (u8, i64),
+    word: usize,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    let row = (
+        1i64..20,
+        prop::collection::vec(0usize..4, 1..4),
+        any::<bool>(),
+    );
+    (
+        prop::collection::vec(prop::collection::vec(row, 1..9), 1..4),
+        1usize..5,
+        0u8..5,
+        prop::option::of(prop::collection::vec(0usize..4, 1..3)),
+        0u8..3,
+        (0i64..400, 1i64..200),
+        (0u8..3, 0i64..400),
+        (0u8..3, 0i64..400),
+        0usize..2,
+    )
+        .prop_map(
+            |(parts, block, index, late, dreq, dreq_window, lower, upper, word)| Case {
+                parts,
+                block,
+                index,
+                late,
+                dreq,
+                dreq_window,
+                lower,
+                upper,
+                word,
+            },
+        )
+}
+
+fn bound(kind: u8, secs: i64) -> Bound<i64> {
+    match kind {
+        0 => Bound::Unbounded,
+        1 => Bound::Included(at(secs)),
+        _ => Bound::Excluded(at(secs)),
+    }
+}
+
+fn body(words: &[usize]) -> String {
+    words
+        .iter()
+        .map(|&w| WORDS[w])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn run_case(case: Case) {
+    let store = Arc::new(MemoryStore::new());
+    let input = publish_l0(&store, 1, HOUR, created(), &[row(at(1), "input", "u1")]).await;
+    let mut ts = 5;
+    let parts: Vec<Vec<Row>> = case
+        .parts
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|(step, words, erased)| {
+                    ts += step;
+                    row(at(ts), &body(words), if *erased { "u2" } else { "u1" })
+                })
+                .collect()
+        })
+        .collect();
+    let spec = match case.index {
+        0 => None,
+        1 => Some(IndexSpec::valid()),
+        2 => Some(IndexSpec::without("error")),
+        3 => Some(IndexSpec {
+            listed: Some(vec![rlog(&[row(at(3), "error phantom", "u1")], 2)]),
+            ..IndexSpec::valid()
+        }),
+        _ => Some(IndexSpec {
+            tokenizer: TokenizerId {
+                rules: 9,
+                ..TOKENIZER_ID
+            },
+            ..IndexSpec::valid()
+        }),
+    };
+    publish_compaction(&store, HOUR, &[&input], &parts, case.block, spec.as_ref()).await;
+    if let Some(words) = &case.late {
+        publish_l0(
+            &store,
+            2,
+            HOUR,
+            created() + 1_000,
+            &[row(at(ts + 1), &body(words), "u2")],
+        )
+        .await;
+    }
+    match case.dreq {
+        0 => {}
+        1 => {
+            publish_dreq(&store, E, "u2", (0, 0)).await;
+        }
+        _ => {
+            let (start, len) = case.dreq_window;
+            publish_dreq(&store, E, "u2", (at(start), at(start + len))).await;
+        }
+    }
+    let now = fold_through(&store, HOUR + 1, 90).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let window = TsWindow {
+        lower: bound(case.lower.0, case.lower.1),
+        upper: bound(case.upper.0, case.upper.1),
+    };
+    let word = ["error", "warn"][case.word];
+    let (p, _) = plan(&store, &snapshot, &parts, word, window).await;
+    assert_eq!(p.outputs.len(), 1);
+    let expected = match case.index {
+        0 => CountIndexOutcome::Missing,
+        2 if word == "error" => CountIndexOutcome::Unindexed,
+        3 => CountIndexOutcome::Stale,
+        4 => CountIndexOutcome::Incompatible,
+        _ => p.outputs[0].outcome,
+    };
+    assert_eq!(p.outputs[0].outcome, expected, "{p:?}");
+    assert_eq!(
+        execute(&store, &snapshot, &p, word, window).await,
+        full_scan(&store, &snapshot, word, window).await,
+        "{case:?}\n{p:?}"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        ..ProptestConfig::default()
+    })]
+
+    /// Random corpora, windows, index coverage and pending erasure:
+    /// covered + scanned + verified equals a full scan.
+    #[test]
+    fn count_index_exact_against_scan(case in case()) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(run_case(case));
+    }
+}
