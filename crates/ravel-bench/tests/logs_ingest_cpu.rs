@@ -965,6 +965,7 @@ fn fixed_report() -> RunReport {
         gzip: false,
         declare_typed_columns: false,
         max_flush_delay_ms: 2_000,
+        flush_delay_set: false,
         target_bytes: DEFAULT_TARGET_BYTES as usize,
         budget_limit_bytes: None,
         backstop_bytes: 64 << 20,
@@ -1309,6 +1310,7 @@ fn an_empty_page_task_row_fails_only_when_page_tasks_were_possible() {
     // The floor equal to the backstop still lets a full buffer split.
     let mut at_floor = possible.clone();
     at_floor.write_inline_floor_bytes = at_floor.backstop_bytes as u64;
+    at_floor.target_bytes = at_floor.backstop_bytes;
     let c = cpu_tasks_check(&at_floor);
     assert!(c.evaluated && !c.ok, "{c:?}");
 
@@ -1338,6 +1340,56 @@ fn an_empty_page_task_row_fails_only_when_page_tasks_were_possible() {
          1048576 bytes, so every flush encodes inline"
     );
     assert_eq!(failed(&small), Vec::<&str>::new());
+
+    // The size trigger fires at target_bytes, so a target under the floor
+    // never reaches the page-task split.
+    let mut small_target = possible.clone();
+    small_target.target_bytes = 262_144;
+    let c = cpu_tasks_check(&small_target);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: target bytes 262144 is below the write gate inline floor \
+         1048576 bytes, so size-triggered flushes encode inline"
+    );
+    let mut target_at_floor = possible.clone();
+    target_at_floor.target_bytes = 1 << 20;
+    let c = cpu_tasks_check(&target_at_floor);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+
+    // A set flush delay may age-seal buffers under the floor.
+    let mut delayed = possible.clone();
+    delayed.flush_delay_set = true;
+    let c = cpu_tasks_check(&delayed);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: flush delay set to 2000 ms: age-sealed flushes may stay under the \
+         write gate inline floor 1048576 bytes"
+    );
+}
+
+/// `largest_stage` ranks the stages and trailers it ranked before the task
+/// rows existed: no `*_cpu` row can win, however large.
+#[test]
+fn largest_stage_ignores_the_cpu_envelope_and_nested_rows() {
+    let mut r = fixed_report();
+    let expected = r
+        .stages
+        .iter()
+        .filter(|s| !s.name.ends_with("_cpu") && !matches!(s.name, "encode_bloom" | "flush_total"))
+        .filter(|s| s.us_per_line().is_some())
+        .max_by(|a, b| {
+            a.us_per_line()
+                .partial_cmp(&b.us_per_line())
+                .expect("finite")
+        })
+        .expect("a stage")
+        .name;
+    set_row(&mut r, "handler_poll_cpu", 900_000, 1);
+    set_row(&mut r, "encode_job_cpu", 800_000, 1);
+    set_row(&mut r, "put_cpu", 700_000, 1);
+    assert_eq!(r.largest_stage().expect("stage").name, expected);
 }
 
 /// `stage_figures` orders its rows without removing any: a row emitted twice

@@ -2091,6 +2091,8 @@ pub struct RunReport {
     pub gzip: bool,
     pub declare_typed_columns: bool,
     pub max_flush_delay_ms: u64,
+    /// Whether the run overrode the flush delay (`--flush-delay-ms`).
+    pub flush_delay_set: bool,
     /// The log router's `IngestConfig::target_bytes` for the run.
     pub target_bytes: usize,
     /// The byte budget ceiling; `None` when unlimited.
@@ -2151,12 +2153,15 @@ impl RunReport {
         self.lines_stored as f64 / self.objects_written.max(1) as f64
     }
 
-    /// The measured stage with the largest per-line figure, nested stages
-    /// (`encode_bloom`) and the flush-total envelope left out.
+    /// The measured stage with the largest per-line figure. Left out: the
+    /// nested stage `encode_bloom`, the `flush_total` envelope, and every
+    /// `*_cpu` row (the task rows, which are envelopes, and the rows nested
+    /// in them), so the ranking covers the stage set earlier reports ranked.
     pub fn largest_stage(&self) -> Option<&StageFigure> {
         self.stages
             .iter()
             .filter(|s| !matches!(s.name, "encode_bloom" | "flush_total"))
+            .filter(|s| !s.name.ends_with("_cpu"))
             .filter(|s| s.us_per_line().is_some())
             .max_by(|a, b| {
                 a.us_per_line()
@@ -2198,6 +2203,7 @@ pub fn run(
         gzip: fixture.config.gzip,
         declare_typed_columns: cfg.declare_typed_columns,
         max_flush_delay_ms,
+        flush_delay_set: cfg.max_flush_delay.is_some(),
         target_bytes,
         budget_limit_bytes: timed.budget_limit_bytes,
         backstop_bytes,
@@ -3232,7 +3238,10 @@ fn account_named(r: &RunReport, name: &str) -> Option<Account> {
 /// holds, so fewer than two write permits rule it out. Only a flush whose
 /// input reaches the write gate's inline floor splits into page jobs, and a
 /// flush input is bounded by the buffer memory backstop, so a backstop under
-/// the floor rules it out too.
+/// the floor rules it out too. The flush's size is set by the trigger that
+/// fired: a `target_bytes` under the floor keeps every size-triggered flush
+/// inline, and a set flush delay may age-seal buffers under the floor, so
+/// neither run can be held to the row.
 fn page_tasks_impossible(r: &RunReport) -> Option<String> {
     if r.write_permits < 2 {
         return Some(format!(
@@ -3245,6 +3254,20 @@ fn page_tasks_impossible(r: &RunReport) -> Option<String> {
             "buffer backstop {} bytes is below the write gate inline floor {} bytes, \
              so every flush encodes inline",
             r.backstop_bytes, r.write_inline_floor_bytes
+        ));
+    }
+    if (r.target_bytes as u64) < r.write_inline_floor_bytes {
+        return Some(format!(
+            "target bytes {} is below the write gate inline floor {} bytes, \
+             so size-triggered flushes encode inline",
+            r.target_bytes, r.write_inline_floor_bytes
+        ));
+    }
+    if r.flush_delay_set {
+        return Some(format!(
+            "flush delay set to {} ms: age-sealed flushes may stay under the write gate \
+             inline floor {} bytes",
+            r.max_flush_delay_ms, r.write_inline_floor_bytes
         ));
     }
     None
@@ -3376,6 +3399,7 @@ pub fn report_json(r: &RunReport) -> Value {
         "gzip": r.gzip,
         "declare_typed_columns": r.declare_typed_columns,
         "max_flush_delay_ms": r.max_flush_delay_ms,
+        "flush_delay_set": r.flush_delay_set,
         "target_bytes": r.target_bytes,
         "budget_limit_bytes": r.budget_limit_bytes,
         "backstop_bytes": r.backstop_bytes,
