@@ -234,6 +234,8 @@ struct Group {
     group_blocks: usize,
     /// Part 0's catalog max event time in place of its last row's.
     declared_max: Option<i64>,
+    /// Part 0's recorded `segment_format_version` in place of this build's.
+    declared_version: Option<u32>,
     /// Terms added to the index, each counted once on block 0, which make the
     /// `.cidx` object larger without touching the data.
     padding_terms: usize,
@@ -248,6 +250,7 @@ impl Group {
             block_counts: None,
             group_blocks: RlogConfig::default().group_target_blocks,
             declared_max: None,
+            declared_version: None,
             padding_terms: 0,
         }
     }
@@ -483,7 +486,10 @@ async fn publish_compaction(store: &MemoryStore, inputs: &[&CommitRecord], group
                         Some(declared) if i == 0 => declared,
                         _ => max,
                     },
-                    segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+                    segment_format_version: match group.declared_version {
+                        Some(declared) if i == 0 => declared,
+                        _ => u32::from(ravel_logseg::footer::VERSION),
+                    },
                     declared_column_stats: Vec::new(),
                 }
             })
@@ -1426,6 +1432,113 @@ async fn undecodable_stream_attrs_fail_the_verify_like_the_scan() {
     assert_eq!(on.count, 3);
     let s = on.shortcut();
     assert_eq!(s.outputs_of(CountIndexOutcome::Covered), 1, "{s:?}");
+}
+
+/// A recorded format version this build cannot read (ADR-2708 D5a).
+const UNREADABLE_VERSION: u32 = ravel_logseg::footer::VERSION as u32 + 100;
+
+/// The statement with the switch off and on: each run's plan carries the
+/// shortcut exactly when the switch is on, and each fails. Returns each
+/// run's error class, client message, `Debug` and `.cidx` GETs.
+async fn errors_both_ways(fx: &Fx, sql: &str) -> Vec<(ErrorClass, String, String, usize)> {
+    let req = request(sql, fx.now, fx.whole(), false);
+    let mut errors = Vec::new();
+    for switch in [false, true] {
+        let executor = executor(&fx.store, switch);
+        let plan = executor
+            .explain(TENANT, &req)
+            .await
+            .expect("explain")
+            .plan_text;
+        assert_eq!(plan.contains("CountIndexExec"), switch, "{plan}");
+        fx.store.take();
+        let err = executor
+            .execute(TENANT, &req)
+            .await
+            .map(|o| count_of(&o, sql))
+            .expect_err("the unreadable version fails the statement");
+        let cidx = fx
+            .store
+            .take()
+            .iter()
+            .filter_map(Req::get_key)
+            .filter(|k| k.ends_with(".cidx"))
+            .count();
+        errors.push((err.class(), err.client_message(), format!("{err:?}"), cidx));
+    }
+    errors
+}
+
+/// A covered output whose part 0 records a format version this build cannot
+/// read: the scan refuses it before any read, and so does the shortcut,
+/// with the same class and client message and no `.cidx` read, although
+/// the index alone could count the output without opening an object.
+#[tokio::test]
+async fn unreadable_version_in_a_covered_output_fails_like_the_scan() {
+    let group = Group {
+        declared_version: Some(UNREADABLE_VERSION),
+        ..Group::new(HOUR, vec![p1_rows(), p2_rows()], 2)
+    };
+    let fx = fixture_groups(&[group], None, &[]).await;
+    let sql = has_word("error");
+    let errors = errors_both_ways(&fx, &sql).await;
+    assert_eq!(errors[0].0, errors[1].0, "{errors:?}");
+    assert_eq!(errors[0].1, errors[1].1, "{errors:?}");
+    assert_eq!(errors[0].0, ErrorClass::Unsupported, "{errors:?}");
+    assert!(
+        errors[0]
+            .1
+            .contains(&format!("version {UNREADABLE_VERSION} is outside")),
+        "{errors:?}"
+    );
+    // The scan's error crosses a partition exchange as `Shared`; the
+    // shortcut's is the typed refusal itself.
+    assert!(
+        errors[1].2.starts_with("LogFetch(UnsupportedVersion {")
+            && errors[1]
+                .2
+                .ends_with(&format!("version: {UNREADABLE_VERSION} }})")),
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors[1].3, 0,
+        "no .cidx GET before the refusal: {errors:?}"
+    );
+}
+
+/// The refusal covers the scan's window only: an output with an unreadable
+/// version wholly before a `ts` bound is skipped by the scan, and the
+/// shortcut counts the output inside the window.
+#[tokio::test]
+async fn unreadable_version_outside_the_window_is_not_refused() {
+    let later = HOUR + 1;
+    let groups = [
+        Group {
+            declared_version: Some(UNREADABLE_VERSION),
+            ..Group::new(HOUR, vec![p1_rows()], 2)
+        },
+        Group::new(
+            later,
+            vec![vec![
+                row(at_in(later, 10), "r5 error", "u1"),
+                row(at_in(later, 11), "r6 error", "u1"),
+                row(at_in(later, 12), "w fine", "u1"),
+            ]],
+            2,
+        ),
+    ];
+    let fx = fixture_groups(&groups, None, &[]).await;
+    let sql = format!(
+        "{} AND ts >= to_timestamp_nanos({})",
+        has_word("error"),
+        at_in(later, 0)
+    );
+    let on = parity(&fx, &sql, fx.whole(), false).await;
+    assert_planned(&on);
+    assert_eq!(on.count, 2);
+    let s = on.shortcut();
+    assert_eq!(s.outputs_of(CountIndexOutcome::Covered), 1, "{s:?}");
+    assert_eq!(s.covered_rows, 2);
 }
 
 // ---------------------------------------------------------------------------
