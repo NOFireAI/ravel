@@ -1257,7 +1257,7 @@ async fn default_server_parts_close_on_the_memory_target() {
     assert!(
         line.starts_with(&format!(
             "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
-             memory_closed_parts={} parts={} outputs=1 ",
+             memory_closed_parts={} parts={} outputs=1 ranges=1 ",
             o.parts - 1,
             o.parts
         )),
@@ -1265,7 +1265,7 @@ async fn default_server_parts_close_on_the_memory_target() {
     );
     assert!(
         line.contains(&format!(
-            "by output: 0/{HOUR}=parts:{},memory:{},probe:0,end:1,probes:0)",
+            "by output: 0/{HOUR}=parts:{},memory:{},probe:0,end:1,probes:0,ranges:1)",
             o.parts,
             o.parts - 1
         )),
@@ -1355,7 +1355,7 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
     assert_eq!(
         count(
             "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
-             memory_closed_parts=0 parts=3 outputs=3 "
+             memory_closed_parts=0 parts=3 outputs=3 ranges=3 "
         ),
         1,
         "{stdout}"

@@ -2358,6 +2358,7 @@ impl S1cCell {
                 memory_closed_parts: o.memory_closed_parts,
                 probe_closed_parts: o.probe_closed_parts,
                 probes_run: o.probes_run,
+                ranges: o.ranges.max(1),
             })
             .collect()
     }
@@ -2372,10 +2373,13 @@ pub struct S1cPartClosing {
     pub memory_closed_parts: u64,
     pub probe_closed_parts: u64,
     pub probes_run: u64,
+    /// [`S1cOutput::ranges`], at least 1: the last part of each range closes
+    /// at the end of that range's input, on neither target.
+    pub ranges: u64,
 }
 
 impl S1cPartClosing {
-    /// Parts that closed on neither target: the end of the output's input.
+    /// Parts that closed on neither target: the end of a range's input.
     pub fn end_closed_parts(&self) -> u64 {
         self.parts
             .saturating_sub(self.memory_closed_parts)
@@ -2383,24 +2387,26 @@ impl S1cPartClosing {
     }
 
     /// True when the output's parts closed as a default server's do: no
-    /// probe ran, none closed on one, and every part but the last closed on
-    /// the memory target.
+    /// probe ran, none closed on one, and every part but the last of each
+    /// range (one range on the single-level route) closed on the memory
+    /// target.
     pub fn default_server_shaped(&self) -> bool {
         self.probes_run == 0
             && self.probe_closed_parts == 0
-            && self.memory_closed_parts == self.parts.saturating_sub(1)
+            && self.memory_closed_parts == self.parts.saturating_sub(self.ranges)
     }
 
-    /// `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R`.
+    /// `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N`.
     pub fn label(&self) -> String {
         format!(
-            "{}=parts:{},memory:{},probe:{},end:{},probes:{}",
+            "{}=parts:{},memory:{},probe:{},end:{},probes:{},ranges:{}",
             self.output,
             self.parts,
             self.memory_closed_parts,
             self.probe_closed_parts,
             self.end_closed_parts(),
-            self.probes_run
+            self.probes_run,
+            self.ranges
         )
     }
 }
@@ -2642,8 +2648,8 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
     if parts == S1cPartsKind::DefaultServer {
         v.push(
             "s1c_band part_closing GO probes_run 0, probe_closed_parts 0 and \
-             memory_closed_parts = parts - 1 on every output (memory_closed_parts = parts - \
-             outputs), STOP otherwise"
+             memory_closed_parts = parts - ranges on every output (parts - 1 on a \
+             single-level output, so parts - outputs on a single-level cell), STOP otherwise"
                 .to_string(),
         );
     }
@@ -2981,15 +2987,17 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
 
 /// The default-server geometry's `ci_decide s1c.part_closing` line: GO when
 /// at least one output ran and on every output no probe ran, no part closed
-/// on one, and every part but the last closed on the memory target, so the
-/// cell's memory-closed parts are its parts less its outputs; STOP otherwise.
-/// The line lists how each output's parts closed.
+/// on one, and every part but the last of each range closed on the memory
+/// target, so a single-level cell's memory-closed parts are its parts less
+/// its outputs; STOP otherwise. The line lists how each output's parts
+/// closed.
 pub fn part_closing_row(closings: &[S1cPartClosing]) -> (String, Decision) {
     let sum = |f: fn(&S1cPartClosing) -> u64| closings.iter().map(f).sum::<u64>();
     let parts = sum(|c| c.parts);
     let memory = sum(|c| c.memory_closed_parts);
     let probe = sum(|c| c.probe_closed_parts);
     let probes = sum(|c| c.probes_run);
+    let ranges = sum(|c| c.ranges);
     let outputs = closings.len() as u64;
     let d = if !closings.is_empty() && closings.iter().all(S1cPartClosing::default_server_shaped) {
         Decision::Go
@@ -2999,9 +3007,9 @@ pub fn part_closing_row(closings: &[S1cPartClosing]) -> (String, Decision) {
     let listed: Vec<String> = closings.iter().map(S1cPartClosing::label).collect();
     let line = format!(
         "ci_decide s1c.part_closing {} probes_run={probes} probe_closed_parts={probe} \
-         memory_closed_parts={memory} parts={parts} outputs={outputs} (GO probes_run 0, \
-         probe_closed_parts 0 and memory_closed_parts = parts - 1 on every output, STOP \
-         otherwise or with no output; by output: {})",
+         memory_closed_parts={memory} parts={parts} outputs={outputs} ranges={ranges} (GO \
+         probes_run 0, probe_closed_parts 0 and memory_closed_parts = parts - ranges on \
+         every output, STOP otherwise or with no output; by output: {})",
         decision_name(d),
         if listed.is_empty() {
             "none".to_string()
@@ -3459,6 +3467,51 @@ mod tests {
         );
         assert_eq!(part_index_runs(&[0, 1, 2, 10, 11, 20]), 3);
         assert_eq!(part_index_runs(&[]), 0);
+    }
+
+    /// The part-closing row is GO only when no probe ran and every part but
+    /// the last of each range closed on the memory target: a two-level
+    /// output of 3 ranges and 7 parts goes with 4 memory-closed, a
+    /// single-level one of 4 parts with 3. A probe run, a probe-closed part,
+    /// a part short of the memory target, or no output at all is STOP.
+    #[test]
+    fn part_closing_row_goes_only_on_memory_closed_parts() {
+        let c = |parts, memory, probe, probes, ranges| S1cPartClosing {
+            output: "0/1".to_string(),
+            parts,
+            memory_closed_parts: memory,
+            probe_closed_parts: probe,
+            probes_run: probes,
+            ranges,
+        };
+        let (line, d) = part_closing_row(&[c(4, 3, 0, 0, 1), c(7, 4, 0, 0, 3)]);
+        assert_eq!(d, Decision::Go, "{line}");
+        assert!(
+            line.starts_with(
+                "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
+                 memory_closed_parts=7 parts=11 outputs=2 ranges=4 "
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                "by output: 0/1=parts:4,memory:3,probe:0,end:1,probes:0,ranges:1,\
+                 0/1=parts:7,memory:4,probe:0,end:3,probes:0,ranges:3)"
+            ),
+            "{line}"
+        );
+        for bad in [
+            c(4, 3, 0, 1, 1),
+            c(4, 2, 1, 1, 1),
+            c(4, 2, 0, 0, 1),
+            c(7, 6, 0, 0, 3),
+        ] {
+            let (line, d) = part_closing_row(&[c(4, 3, 0, 0, 1), bad.clone()]);
+            assert_eq!(d, Decision::Stop, "{bad:?}: {line}");
+        }
+        let (line, d) = part_closing_row(&[]);
+        assert_eq!(d, Decision::Stop, "{line}");
+        assert!(line.ends_with("by output: none)"), "{line}");
     }
 
     #[test]

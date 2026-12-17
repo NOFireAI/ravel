@@ -1055,6 +1055,9 @@ stored-target probe and its reuse, and records both in the cell's stamps. An
 abandoned output counts as not indexed in every coverage row. S1c is the gate S1b could not be
 for this builder (Context). No writer is wired before it is GO, and the
 readers, protos and container proceed in parallel with it (decision 12).
+A2, C2 and D2 close parts on the stored-target probe, which a server at its
+defaults never runs; three default-server cells, A3, C3 and D3, are added
+by the default-server cells amendment below.
 
 | Figure | GO band | STOP band | Source |
 |---|---|---|---|
@@ -1474,4 +1477,37 @@ is. The rollback limit then starts at `compaction-record` 3, as decision 6
 states, and the operator order in decision 6's table is the only order the
 code accepts. Tests: `rewrite_record_2_needs_compaction_record_3` and
 `activate_family_checks_order_inside_cas` (#5270).
+
+## Amendment (2026-12-17): S1c's default-server cells A3, C3 and D3
+
+<!-- amendment-applies: sections="11. Go/no-go rules, pre-registered" pointer="default-server cells amendment" -->
+
+Decision 11 runs S1c on each geometry's production part-closing path. A2, C2
+and D2 run at the census's `--server-parts`, the 5,500,000-byte stored cap
+`ravel-cli` compacted A2 at ("How A2 was compacted"). That cap sits below the
+memory target, so every part closes on the stored-target probe. A server at
+its default flags sets the stored target equal to its memory target
+(`ResolvedL1PartMemoryTarget::apply_to`), so its parts close on the memory
+target and no probe runs. It also derives that target from its own memory
+budget shared over `--maintain-unit-concurrency` (4) merges, where
+`ravel-cli` derives it for one merge. A2, C2 and D2 therefore measure the
+CLI at a server-sized cap, not a default server (issue #5263).
+
+S1c adds three cells (default-server cells amendment): A3, C3 and D3 run
+A2's, C2's and D2's tenants and expectations at `--default-server-parts`.
+That geometry takes the memory target, the stored target and every other
+part-closing setting from ravel-server's own startup resolution with default
+flags, for a host of `--server-host-memory-bytes` (the census host's memory
+without it), and stamps the host memory, the target, the stored target and
+the unit concurrency it used. A2, C2 and D2 stay as they are, so their
+results remain reproducible. On A3, C3 and D3 any abandoned output is STOP,
+as on A2, C2 and D2, and one more row is gated:
+
+| Figure | GO band | STOP band | Source |
+|---|---|---|---|
+| `part_closing`, A3, C3 and D3: per output, probes run, parts closed on the stored-target probe, parts closed on the memory target | no probe run, no probe-closed part, and every part but the last of each range closed on the memory target (memory-closed parts equal parts less outputs on a single-level cell) | anything else, or no output | predicted |
+
+On the two-level route each range's last part closes at the end of that
+range, on neither target, so the row counts one end per range, not one per
+output.
 
