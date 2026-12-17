@@ -94,10 +94,15 @@ sb_cli() {
 # failed, refused or held, or a publish it abandoned,
 # is fatal, as is a final pass that compacted nothing. Sets SB_COMPACT_S (time
 # in passes), SB_SEAL_WAIT_S (time waiting between them), SB_COMPACT_PASSES,
-# SB_COMPACTED (buckets compacted over all passes) and SB_BELOW_MIN.
+# SB_COMPACTED (buckets compacted over all passes) and SB_BELOW_MIN, and
+# SB_COMPACT_BUCKET_CONCURRENCY and SB_COMPACT_CURSOR_BUDGET_BYTES (the values
+# requested, empty when not). RAVEL_SB_COMPACT_BUCKET_CONCURRENCY and
+# RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES, when non-empty, must be whole numbers
+# above 0; they become --bucket-concurrency and --merge-cursor-budget-bytes,
+# and a pass whose report does not echo the value fails the load.
 # RAVEL_SB_SEAL_WAIT bounds the time spent waiting between passes (default
 # 5400 s), not the passes themselves, which take as long as the merge does; and
-# RAVEL_SB_SEAL_POLL the wait between passes (default 60 s).
+# RAVEL_SB_SEAL_POLL the wait between passes (default 5 s).
 sb_compact_counter() {
   local n
   n="$(grep -c "^$1: " "$2")"
@@ -113,6 +118,15 @@ sb_compact_until_sealed() {
     mkdir -p "$RAVEL_SB_SCRATCH_DIR" || sb_die "cannot create RAVEL_SB_SCRATCH_DIR $RAVEL_SB_SCRATCH_DIR"
     args+=(--scratch-dir "$RAVEL_SB_SCRATCH_DIR")
   fi
+  SB_COMPACT_BUCKET_CONCURRENCY="${RAVEL_SB_COMPACT_BUCKET_CONCURRENCY:-}"
+  SB_COMPACT_CURSOR_BUDGET_BYTES="${RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES:-}"
+  for k in SB_COMPACT_BUCKET_CONCURRENCY SB_COMPACT_CURSOR_BUDGET_BYTES; do
+    v="${!k}"
+    [ -z "$v" ] || { [[ "$v" =~ ^[0-9]+$ ]] && [[ ! "$v" =~ ^0+$ ]]; } \
+      || sb_die "RAVEL_SB_${k#SB_} must be a whole number above 0, got '$v'"
+  done
+  [ -z "$SB_COMPACT_BUCKET_CONCURRENCY" ] || args+=(--bucket-concurrency "$SB_COMPACT_BUCKET_CONCURRENCY")
+  [ -z "$SB_COMPACT_CURSOR_BUDGET_BYTES" ] || args+=(--merge-cursor-budget-bytes "$SB_COMPACT_CURSOR_BUDGET_BYTES")
   SB_COMPACT_S=0 SB_SEAL_WAIT_S=0 SB_COMPACT_PASSES=0 SB_COMPACTED=0 SB_BELOW_MIN=0
   while :; do
     SB_COMPACT_PASSES=$((SB_COMPACT_PASSES + 1))
@@ -126,6 +140,16 @@ sb_compact_until_sealed() {
       v="$(sb_compact_counter "$k" "$out")" || exit 1
       [ "$v" = 0 ] || sb_die "compaction pass $SB_COMPACT_PASSES reports $k: $v; see $out"
     done
+    if [ -n "$SB_COMPACT_BUCKET_CONCURRENCY" ]; then
+      v="$(sb_compact_counter bucket_concurrency "$out")" || exit 1
+      [ "$v" = "$SB_COMPACT_BUCKET_CONCURRENCY" ] \
+        || sb_die "compaction pass $SB_COMPACT_PASSES printed bucket_concurrency: $v, requested $SB_COMPACT_BUCKET_CONCURRENCY; see $out"
+    fi
+    if [ -n "$SB_COMPACT_CURSOR_BUDGET_BYTES" ]; then
+      v="$(sb_compact_counter merge_cursor_budget_bytes "$out")" || exit 1
+      [ "${v%% *}" = "$SB_COMPACT_CURSOR_BUDGET_BYTES" ] \
+        || sb_die "compaction pass $SB_COMPACT_PASSES printed merge_cursor_budget_bytes: $v, requested $SB_COMPACT_CURSOR_BUDGET_BYTES; see $out"
+    fi
     if grep -q '^publish: Abandoned' "$out"; then
       sb_die "compaction pass $SB_COMPACT_PASSES abandoned a bucket's publish; see $out"
     fi
@@ -137,7 +161,7 @@ sb_compact_until_sealed() {
     awk -v w="$SB_SEAL_WAIT_S" -v cap="${RAVEL_SB_SEAL_WAIT:-5400}" 'BEGIN { exit !(w < cap) }' \
       || sb_die "buckets still unsealed after ${SB_SEAL_WAIT_S}s of waiting between compaction passes; see $out"
     t="$(date +%s.%N)"
-    sleep "${RAVEL_SB_SEAL_POLL:-60}"
+    sleep "${RAVEL_SB_SEAL_POLL:-5}"
     SB_SEAL_WAIT_S="$(awk -v a="$SB_SEAL_WAIT_S" -v t="$t" -v n="$(date +%s.%N)" 'BEGIN { printf "%.3f", a + n - t }')"
   done
   already="$(sb_compact_counter already "$out")" || exit 1
@@ -204,8 +228,9 @@ sb_utc_now() {
 # these shell variables: load_start, load_end (epoch seconds), files, expected,
 # written, counted (whole numbers), cpu, ingest_s, fold_s, declare_s,
 # visible_s, verify_s (seconds), and SB_COMPACT_S, SB_SEAL_WAIT_S,
-# SB_COMPACT_PASSES, SB_COMPACTED, SB_BELOW_MIN (set by
-# sb_compact_until_sealed). An unset or non-numeric one fails the jq program.
+# SB_COMPACT_PASSES, SB_COMPACTED, SB_BELOW_MIN, SB_COMPACT_BUCKET_CONCURRENCY
+# and SB_COMPACT_CURSOR_BUDGET_BYTES (set by sb_compact_until_sealed; the last
+# two empty when not requested, null in the document). An unset or non-numeric one fails the jq program.
 # No jq variable is named after a jq keyword: jq 1.6 does not compile one.
 sb_load_json() {
   jq -n --arg load_start "$load_start" --arg load_end "$load_end" --argjson files "$files" \
@@ -213,12 +238,15 @@ sb_load_json() {
     --arg cpu "$cpu" --arg ingest "$ingest_s" --arg compact "$SB_COMPACT_S" --arg fold "$fold_s" \
     --arg sealwait "$SB_SEAL_WAIT_S" --argjson passes "$SB_COMPACT_PASSES" \
     --argjson compacted "$SB_COMPACTED" --argjson belowmin "$SB_BELOW_MIN" \
+    --arg bconc "$SB_COMPACT_BUCKET_CONCURRENCY" --arg cbudget "$SB_COMPACT_CURSOR_BUDGET_BYTES" \
     --arg declare "$declare_s" --arg visible "$visible_s" --arg verify "$verify_s" \
     --slurpfile w "$1" \
     '{load_start: ($load_start | tonumber), load_end: ($load_end | tonumber), files: $files,
       rows_expected: $expected, rows_written: $written, rows_counted: $counted,
       window: $w[0], load_process_cpu_seconds: ($cpu | tonumber),
-      compaction: {passes: $passes, buckets_compacted: $compacted, buckets_below_min: $belowmin},
+      compaction: {passes: $passes, buckets_compacted: $compacted, buckets_below_min: $belowmin,
+                   bucket_concurrency: (if $bconc == "" then null else ($bconc | tonumber) end),
+                   cursor_budget_bytes: (if $cbudget == "" then null else ($cbudget | tonumber) end)},
       phases: {ingest: ($ingest | tonumber), compact: ($compact | tonumber),
                seal_wait: ($sealwait | tonumber),
                fold: ($fold | tonumber), declare: ($declare | tonumber),

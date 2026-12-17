@@ -163,6 +163,23 @@ if [ -f "$stage/in/run.toml" ] && ! grep -q hits_reference "$stage/in/run.toml" 
 else
   fail "resolved run.toml" "$(cat "$stage/in/run.toml" 2>&1)"
 fi
+# Catches: a compaction key invented for a file that does not set it, or dropped from one that does.
+if ! grep -q 'compact_' "$stage/in/run.toml"; then
+  pass "uploaded run.toml carries neither compaction key when the operator's file sets neither"
+else
+  fail "resolved run.toml without compaction keys" "$(cat "$stage/in/run.toml" 2>&1)"
+fi
+{ cat "$RUN_TOML"; printf 'compact_bucket_concurrency = 3\ncompact_cursor_budget_bytes = 8700000000\n'; } >"$TMP/compact-set.toml"
+code=0
+bash "$KIT_SRC/launch.sh" "$TMP/compact-set.toml" --dry-run >"$TMP/dry2.out" 2>"$TMP/dry2.err" || code=$?
+stage2="$(sed -n 's/^launch: staged files and records kept in //p' "$TMP/dry2.err")"
+if [ "$code" = 0 ] && grep -qx 'compact_bucket_concurrency = 3' "$stage2/in/run.toml" \
+  && grep -qx 'compact_cursor_budget_bytes = 8700000000' "$stage2/in/run.toml"; then
+  pass "uploaded run.toml carries both compaction keys when the operator's file sets them"
+else
+  fail "resolved run.toml with compaction keys" "exit $code; $(cat "$stage2/in/run.toml" 2>&1)"
+fi
+rm -rf "$stage2"
 tar -tzf "$stage/in/kit.tgz" >"$TMP/tgz.list" 2>&1
 if grep -q '^kit/adapter/query$' "$TMP/tgz.list" && grep -q '^kit/lib/kit.py$' "$TMP/tgz.list" \
   && grep -q '^kit/SHA256SUMS$' "$TMP/tgz.list"; then
@@ -230,6 +247,14 @@ refuse "refuses an unreadable instance profile" 65 "cannot read instance profile
 # Catches: a server flag that would split or expand on the box.
 { cat "$RUN_TOML"; echo 'server_extra_flags = ["--fetch-concurrency 64"]'; } >"$TMP/flag.toml"
 refuse "refuses a server_extra_flags entry holding whitespace" 64 "server_extra_flags entry '--fetch-concurrency 64'" -- "$TMP/flag.toml"
+
+# Catches: a compaction key outside its range or of another type reaching the box.
+for bad in 'compact_bucket_concurrency = 0' 'compact_bucket_concurrency = "3"' \
+  'compact_bucket_concurrency = 65' 'compact_cursor_budget_bytes = 0' \
+  'compact_cursor_budget_bytes = 1099511627777'; do
+  { cat "$RUN_TOML"; echo "$bad"; } >"$TMP/compact-bad.toml"
+  refuse "refuses $bad" 64 "${bad%% =*} must be an integer" -- "$TMP/compact-bad.toml"
+done
 
 # Catches: a launch with no adapter to run.
 code=0
@@ -1386,7 +1411,7 @@ if [ "$code" = 0 ] && grep -q '^args=--index RES=results/round-1.json SKIP=yes '
   && grep -q '^RAVEL_SB_HTTP_PORT=4318$' "$r1" && grep -q "^RAVEL_SB_STATE_DIR=$BOX/sb/state$" "$r1" \
   && grep -q "^RAVEL_SB_SERVER_BIN=$BOX/sb/bin/ravel-server$" "$r1" \
   && grep -q "^RAVEL_SB_CLI_BIN=$BOX/sb/bin/ravel-cli$" "$r1" \
-  && ! grep -q 'RAVEL_SB_S3_ENDPOINT\|RAVEL_SB_SERVER_EXTRA_FLAGS\|ACCESS_KEY\|SECRET' "$r1"; then
+  && ! grep -q 'RAVEL_SB_S3_ENDPOINT\|RAVEL_SB_SERVER_EXTRA_FLAGS\|RAVEL_SB_COMPACT_\|ACCESS_KEY\|SECRET' "$r1"; then
   pass "rounds: --index on round 1 only, each round's own stats lines, the adapter's variables set"
 else
   fail "rounds" "exit $code; $(cat "$TMP/round.log" | tail -n 3); $(cat "$r1" 2>&1)"
@@ -1401,6 +1426,44 @@ if [ "$code" = 0 ] && [ "$(cat "$BOX/kit/out/round-1.rows.jsonl")" = '{"tag": "Q
   pass "rounds: each round's own answers in round-N.rows.jsonl, an empty file for a round with none"
 else
   fail "round rows" "exit $code; $(head -n 5 "$BOX"/kit/out/round-*.rows.jsonl 2>&1)"
+fi
+
+# Catches: compaction keys read and never exported (or exported to count_rows
+# only), exported when unset, or missing from environment.json.
+printf '#!/bin/sh\necho "rustc 1.0.0-stub"\n' >"$BOXSTUBS/rustc"
+chmod +x "$BOXSTUBS/rustc"
+compact_round() {
+  local dir="$1" toml="$2" code=0
+  rm -rf "$dir"
+  cp -a "$BOX" "$dir" && mkdir -p "$dir/sb/ravel" || return 1
+  python3 "$KIT_SRC/lib/sbkit.py" resolved-run "$toml" "$dir/kit/run.toml" || return 1
+  (
+    export PATH="$BOXSTUBS:$PATH" KIT_ROOT="$dir" KIT_SB_ROOT="$dir/sb" KIT_RUN_SH_LIB=1
+    # shellcheck source=/dev/null
+    . "$dir/kit/kit/box/run.sh"
+    load_config && run_round 1 && stamp_environment
+  ) >"$dir/compact-round.log" 2>&1 || code=$?
+  return "$code"
+}
+code=0
+compact_round "$TMP/box-compact-set" "$TMP/compact-set.toml" || code=$?
+cs="$TMP/box-compact-set/kit/out"
+code_unset=0
+compact_round "$TMP/box-compact-unset" "$RUN_TOML" || code_unset=$?
+cu="$TMP/box-compact-unset/kit/out"
+if [ "$code" = 0 ] && [ "$code_unset" = 0 ] \
+  && grep -qx 'RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3' "$cs/round-1.json" \
+  && grep -qx 'RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000' "$cs/round-1.json" \
+  && ! grep -q 'RAVEL_SB_COMPACT_' "$cu/round-1.json"; then
+  pass "rounds: compaction keys reach the adapter only when run.toml sets them"
+else
+  fail "rounds: compaction keys" "exit $code/$code_unset; $(tail -n 3 "$TMP/box-compact-set/compact-round.log") $(grep COMPACT "$cs/round-1.json" "$cu/round-1.json" 2>&1)"
+fi
+if [ "$(jq -c '[.compact_bucket_concurrency, .compact_cursor_budget_bytes]' "$cs/environment.json" 2>&1)" = '[3,8700000000]' ] \
+  && [ "$(jq -c '[.compact_bucket_concurrency, .compact_cursor_budget_bytes]' "$cu/environment.json" 2>&1)" = '[null,null]' ]; then
+  pass "environment.json holds both compaction values as numbers, null when unset"
+else
+  fail "environment.json compaction" "$(cat "$cs/environment.json" 2>&1 | tail -n 5)"
 fi
 
 # Catches: a corpus of the wrong size accepted, or an adapter copied over an
