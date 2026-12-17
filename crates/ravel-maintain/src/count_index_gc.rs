@@ -148,6 +148,13 @@ pub(crate) fn live_index_refs<'a>(
     })
 }
 
+/// Whether `signal` can hold count indexes. ADR-5255 decision 1 builds them
+/// for logs only, so the delete paths LIST `cidx/` for logs and for no other
+/// signal: a LIST there on any other signal is a request that finds nothing.
+pub(crate) fn signal_carries_count_indexes(signal: Signal) -> bool {
+    signal == Signal::Logs
+}
+
 /// `t/<tenant_hash_hex>/<signal>/cidx/<shard>/`.
 pub(crate) fn cidx_shard_prefix(tenant: &TenantHash, signal: Signal, shard: u32) -> Result<String> {
     if shard > 9999 {
