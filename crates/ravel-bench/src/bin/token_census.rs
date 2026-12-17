@@ -734,6 +734,7 @@ async fn run_s1c(
         route_mismatches: cell.route_mismatches(expect_route),
         level2_workers: geometry.level2_workers,
         order_offenders: cell.order_offenders(),
+        not_built: cell.not_built(),
     };
     let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
     for line in &decide_lines {
