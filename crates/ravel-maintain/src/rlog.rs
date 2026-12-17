@@ -1919,7 +1919,7 @@ const LEVEL2_BLOCKS_PER_RUN: u64 = 2;
 /// before level 1 reads a block. Compaction admission prices candidate grants
 /// with it too ([`predicted_level_workers`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Level1Shape {
+pub struct Level1Shape {
     /// `P`, the largest per-input cost of constraint (a).
     pub(crate) per_input: u64,
     /// `N`, the inputs level 1 cuts into groups.
@@ -2025,7 +2025,7 @@ fn derive_level_workers(
 /// whose geometry sends it to the two-level merge, and the route's own
 /// checks (among them an input's sort descriptor, its sizing, its lifetime
 /// estimate and its scratch) run there, at merge time.
-pub(crate) fn scatter_route_available(config: &CompactorConfig) -> bool {
+pub fn scatter_route_available(config: &CompactorConfig) -> bool {
     config.rlog_scatter_route && scatter::config_check(config, RangeCut::On).is_ok()
 }
 
@@ -2036,7 +2036,7 @@ pub(crate) fn scatter_route_available(config: &CompactorConfig) -> bool {
 /// `input_read_concurrency` whole objects for the in-flight GETs. The stored
 /// size is below the decoded cost, so `W1` derived from this shape is at or
 /// above the merge's own; the after-plan re-estimate prices the real shape.
-pub(crate) fn listing_level1_shape(
+pub fn listing_level1_shape(
     config: &CompactorConfig,
     object_sizes: &[u64],
     input_records: &[u64],
@@ -9114,7 +9114,7 @@ const ATTR_SLOT_BYTES: u64 = std::mem::size_of::<(String, AttrValue)>() as u64;
 /// factor of the true heap rather than a small fraction of it, so a 256 MiB
 /// target means roughly 256 MiB of live records in the part it closes. It still only decides where parts
 /// split, never correctness.
-pub(crate) fn estimate_record(r: &LogRecord) -> u64 {
+pub fn estimate_record(r: &LogRecord) -> u64 {
     let mut est = RECORD_SLOT_BYTES;
     est = est.saturating_add(alloc_estimate(r.stream_attrs.len() as u64));
     est = est.saturating_add(alloc_estimate(r.severity_text.len() as u64));

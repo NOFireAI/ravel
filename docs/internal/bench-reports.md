@@ -1319,14 +1319,60 @@ in memory. Per output (`token_census::s1c`):
   `count_index_build` on, the default 160 MiB budget and the scatter route
   off (it builds no index). `--level2-workers N` pins the level-2 worker
   count W2 to the production value, and each two-level output's builders are
-  that count (`s1c_pinned_level2_workers_reach_the_builders`). Without it W2
-  is the compactor's derivation on the census host. A `s1c_warning` line then
-  says so, and the stamp reads `w2_source=derived_on_census_host`. The CLI
+  that count (`s1c_pinned_level2_workers_reach_the_builders`). Without it, on
+  the CLI and server-parts geometries, W2 is the compactor's derivation on
+  the census host. A `s1c_warning` line then says so, and the stamp reads
+  `w2_source=derived_on_census_host`. The CLI
   geometry takes the RLOG memory target `ravel-cli maintain` derives from
   host memory, net of the builder budget, with the stored target following
   it. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
   on the stored-target probe and its bytes are reused
   (`s1c::tests::the_server_parts_geometry_closes_on_the_probe_cap`).
+  `--default-server-parts` derives the part targets and each output's
+  admission grant as a ravel-server started with default flags and the
+  count-index writer on does (`s1c::derive_default_server_parts`,
+  `s1c::server_grant`):
+  - Host. `--server-host-cores`, `--server-host-mem-total-bytes`,
+    `--server-host-mem-available-bytes`, `--server-host-rss-bytes` and
+    `--server-host-cgroup-limit-bytes` (a byte count or `none`) fill the
+    server's `HostProfile`; each one not given is the census host's own
+    reading (`HostProfile::detect`). The server's `resolve_performance`
+    derives its memory budget from them. With the figures an n2d-standard-8
+    server logged at startup, the budget is 30,266,130,432 bytes
+    (`derived-available`) and the writer-off part target 274,727,936 bytes,
+    the memory share of a merge budget of 8,791,293,952 bytes over 4
+    merges, as logged (`calibration_host_derives_the_logged_targets`). A
+    model that ignores `MemAvailable` derives 313,623,424 bytes there.
+  - Builder budget. ADR-5255 decision 7 deducts the builder budget times
+    the unit concurrency (4 x 160 MiB) from that merge budget before the
+    target is derived: `deduct_count_index_budget`, then
+    `ResolvedL1PartMemoryTarget::resolve` and `apply_to`. On the
+    calibration host the writer-on target is the 256 MiB floor, and the
+    cell runs at it, with the stored target equal to it. The stamp prints
+    both targets.
+  - Admission. Each output is priced as ravel-server's admission prices a
+    unit planned while the server ingests: `decide_admission_under_plan`
+    over the server's configuration, its CPU share plan on
+    `--server-host-cores` (3 of 8 on the calibration host), its scatter
+    route availability and `unit_estimate` over the inputs' commit
+    records, with no other unit running. The run takes that grant's unit
+    concurrency and resident ceiling and is planned on its cores, so the
+    compactor derives W1 and W2 on the grant
+    (`w2_source=derived_from_server_grant`) unless `--level2-workers` pins
+    W2. On the
+    calibration host a 117,000,000-row unit gets `share_route`, a core
+    share of 3 and a unit concurrency of 1, and a 3,000-row unit `share`, 1
+    and 3, as that server logged for steady-state and first-hour units
+    (`default_server_runs_each_output_on_its_admission_grant`). A census
+    host with fewer cores than the grant's plan is refused.
+  - Divergences. The scatter route stays off, because it builds no index.
+    A default server sends a unit that fails the geometry check to the
+    route first and reports `NOT_BUILT_SCATTER` for it, so the census
+    measures a merge that server would not run for such a unit; the stamp
+    reads `scatter_route=off_divergent_from_server`. Each output is
+    compacted alone, so its grant is a lone unit's.
+  - `--default-server-parts` cannot be given with `--server-parts`, and a
+    `--server-host-*` flag is refused without it.
 - Every S1c compaction runs with `min_compaction_inputs` 1, below the
   production default of 2 (`DEFAULT_MIN_COMPACTION_INPUTS`), and the stamp
   says `min_compaction_inputs=1`
@@ -1359,11 +1405,33 @@ geometry, budget, memory and stored targets, `level2_workers` and
 `w2_source`, the level-2 workers each output ran, the outputs on each route,
 `--expect-route`, the seeding (`seed_input_cut=time`, `--input-rows`), any
 compactor override (`config_overrides=none` on a census run), the cell, and
-how parts closed. That is `probe` when every part but one per range closed on
-the stored-target probe, `memory_target` when none did, and `mixed`
-otherwise (`s1c::tests::part_closing_allows_one_end_per_range`). The
+how parts closed. `unit_concurrency` is 1 on the CLI and server-parts
+geometries and the outputs' granted unit concurrency on the default-server
+one, whose stamp also carries the host it was given (`server_host_*`, with
+`server_host_flags` naming the fields set by flag), the server's memory
+budget and its source, its merge memory budget, the writer-off and
+writer-on targets with their bounds and the deduction between them, its
+steady CPU plan, `scatter_route=off_divergent_from_server`, and each grant
+field (`grant_reason`, `grant_plan_cores`, `grant_usable_cores`,
+`grant_unit_concurrency`, `grant_ceiling_bytes`, `grant_core_share`,
+`grant_forced`), each the outputs' distinct values in output order
+(`default_server_parts_flag_stamps_the_server_derivation`). Each published
+part's close is read back from the part (`s1c::part_close`): the memory
+target when its records' `estimate_record` sum reaches it, else the
+stored-target probe when its bytes reach the stored target, else the end of
+its range or input. The run is refused when those counts disagree with the
+merge tracker's: the probe count must equal the tracker's, and the memory
+count equal it on a single-level output and not exceed it on a two-level
+one, whose tracker also counts level-1 scratch runs closing at their run
+target (`s1c::tests::part_close_reads_the_target_from_the_part`). The
+stamp's `part_closing` is `memory_target` when no published part closed on
+a probe, `probe` when none closed on the memory target, `mixed` when both
+occur, and `end_only` when every part ended its range or input
+(`s1c::tests::part_closing_names_the_targets_that_closed_parts`). The
 `s1c_output` line holds the output's `route` (`single` or `two-level`),
-`ranges`, `ts_fallback_rows` and `out_of_hour_rows`. The figure lines, each printed exactly once
+`ranges`, the memory-, probe- and end-closed part counts, `probes_run`,
+`tracker_memory_target_flushes`, `ts_fallback_rows`, `out_of_hour_rows`
+and, on the default-server geometry, its grant. The figure lines, each printed exactly once
 (`s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop`):
 `s1c_outputs`, `s1c_outputs_indexed`, `s1c_two_level_outputs`, `s1c_rows`,
 `s1c_blocks`,
@@ -1397,10 +1465,11 @@ The gated rows (`s1c::s1c_decide`):
 | `s1c_ci_share` | at most 2.0 % | above 4.0 % |
 | `s1c_tracked_peak_max` | at most the budget | above it |
 | `s1c_build_cpu_us_per_row` | at most 2.5, at `--repeat` 5 or more | above 4, at `--repeat` 5 or more; below 5 repeats, or a negative value, is between |
-| `s1c_abandoned_outputs` | 0 | any with `--server-parts`; otherwise any is between |
+| `s1c_abandoned_outputs` | 0 | any with `--server-parts` or `--default-server-parts`; otherwise any is between |
+| `part_closing`, with `--default-server-parts` only: per output, the published parts closed on the memory target, on a probe and at the end of a range or input | no published part of any output closed on a probe | any probe-closed published part, or no output; the line lists each output as `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N`, with probes run and ranges reported, not gated |
 | `not_built`: `s1c_not_built_outputs` | 0 | none; any output whose builder reported NotBuilt is between and listed as `shard/hour=reason` |
 | `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
-| `w2` | `--level2-workers` given | none; without it W2 was derived on the census host and the row is between |
+| `w2` | `--level2-workers` given, or `--default-server-parts` (W2 derived on each output's server grant) | none; otherwise W2 was derived on the census host and the row is between |
 | `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
 | `cell` | `--cell` given | none; without `--cell` it is between |
 
@@ -1409,21 +1478,32 @@ the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
 an unchecked route `s1c::tests::route_any_cannot_go`, the not_built row
 `s1c::tests::all_not_built_cannot_go`, the w2 row
 `s1c::tests::no_pinned_w2_cannot_go`, the order band
-`s1c::tests::order_band_is_one_per_mille_of_each_output`, and the cell row
+`s1c::tests::order_band_is_one_per_mille_of_each_output`, the part-closing
+row `s1c::tests::part_closing_row_stops_only_on_a_probe_closed_part` (on
+real outputs: `two_level_published_parts_close_on_the_memory_target`, a
+two-level output whose tracker counts more memory-target closes than it
+published parts, and `single_level_output_of_several_ranges_through_the_band`,
+a single-level output cut into several ranges, GO, and the same output
+closing parts on probes, STOP), and the cell row
 `s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
-`--level2-workers`, `--expect-route single` or `two-level`, and no output
-reported NotBuilt. The order
+`--level2-workers` or `--default-server-parts`, `--expect-route single` or
+`two-level`, and no output reported NotBuilt. The order
 row questions the measurement, not the index, so it never stops a cell. The
 `--fixture` tenant's hour-1 outputs hold rows whose observed times lie
 outside hour 1, so its order row is between.
 
-`--cell A|A2|C1|C2|D1|D2` sets what ADR-5255 registers for that cell. A and A2
-get `--expect-rows error=93638388` and `payment=2066686`. A gets
-`--expect-indexed error=5` and A2 `error=8`. A2, C2 and D2 get
-`--server-parts`. The ADR registers no token totals for C1, C2, D1 or D2, so
-their rows are exactness and the bands above. `--cell` cannot be given with
-`--expect-rows`, `--expect-indexed` or `--server-parts`
+`--cell A|A2|A3|C1|C2|C3|D1|D2|D3` sets what ADR-5255 registers for that
+cell. A, A2 and A3 get `--expect-rows error=93638388` and `payment=2066686`.
+A gets `--expect-indexed error=5`, and A2 and A3 `error=8`. A2, C2 and D2 get
+`--server-parts`, and A3, C3 and D3, the same tenants and expectations as
+A2, C2 and D2, get `--default-server-parts` (ADR-5255, default-server cells
+amendment); the `--server-host-*` flags may be given with them. The ADR
+registers no token totals for C1, C2, C3, D1, D2 or D3, so their rows are
+exactness and the bands above. `--cell` cannot be given with
+`--expect-rows`, `--expect-indexed`, `--server-parts` or
+`--default-server-parts`
 (`s1c_cell_presets_the_rows_and_refuses_overrides`,
+`cell_a3_runs_at_the_default_server_geometry`,
 `s1c::tests::cell_presets_carry_the_adr_rows`).
 
 The cell is GO when every gated row is GO, STOP when any is STOP, and

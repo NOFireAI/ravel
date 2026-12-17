@@ -1055,6 +1055,9 @@ stored-target probe and its reuse, and records both in the cell's stamps. An
 abandoned output counts as not indexed in every coverage row. S1c is the gate S1b could not be
 for this builder (Context). No writer is wired before it is GO, and the
 readers, protos and container proceed in parallel with it (decision 12).
+A2, C2 and D2 close parts on the stored-target probe, which a server at its
+defaults never runs; three default-server cells, A3, C3 and D3, replace
+them as the server-part cells (default-server cells amendment below).
 
 | Figure | GO band | STOP band | Source |
 |---|---|---|---|
@@ -1064,7 +1067,7 @@ readers, protos and container proceed in parallel with it (decision 12).
 | Tracked peak per output | at most the budget, 160 MiB | above the budget (a bug in the accounting) | predicted |
 | Build CPU over the same writer encode without the sink, µs/row, median of 5 | at most 2.5 | above 4 | `5060.md:169-170` |
 | Terms evicted and terms refused by the filter, per output | reported, no band | none | predicted |
-| `count_index_abandoned`: outputs abandoned, per cell | 0 in every cell | any on A2, C2 or D2 (server part sizes); on A, C1 or D1 any abandonment is between | predicted |
+| `count_index_abandoned`: outputs abandoned, per cell | 0 in every cell | any on A2, C2 or D2 (server part sizes; A3, C3 and D3 since the default-server cells amendment); on A, C1 or D1 any abandonment is between | predicted |
 | Peak staged bytes per open encode, per cell | reported, no band | none | predicted |
 
 **S3: SearchBench, all 92 statements.**
@@ -1474,4 +1477,65 @@ is. The rollback limit then starts at `compaction-record` 3, as decision 6
 states, and the operator order in decision 6's table is the only order the
 code accepts. Tests: `rewrite_record_2_needs_compaction_record_3` and
 `activate_family_checks_order_inside_cas` (#5270).
+
+## Amendment (2026-12-17): S1c's default-server cells A3, C3 and D3
+
+<!-- amendment-applies: sections="11. Go/no-go rules, pre-registered" pointer="default-server cells amendment" -->
+<!-- amendment-supersedes: phrase="any on A2, C2 or D2" pointer="default-server cells amendment" -->
+
+Decision 11 runs S1c on each geometry's production part-closing path. A2, C2
+and D2 run at the census's `--server-parts`, the 5,500,000-byte stored cap
+`ravel-cli` compacted A2 at ("How A2 was compacted"). That cap sits below the
+memory target, so every part closes on the stored-target probe. A server at
+its default flags sets the stored target equal to its memory target
+(`ResolvedL1PartMemoryTarget::apply_to`), so its parts close on the memory
+target and no probe runs. It also derives that target from its own memory
+budget shared over `--maintain-unit-concurrency` (4) merges, where
+`ravel-cli` derives it for one merge. A2, C2 and D2 therefore measure the
+CLI at a server-sized cap, not a default server (issue #5263).
+
+S1c adds three cells (default-server cells amendment): A3, C3 and D3 run
+A2's, C2's and D2's tenants and expectations at `--default-server-parts`.
+A3, C3 and D3 replace A2, C2 and D2 as decision 11's server-part cells, and
+A2, C2 and D2 stay runnable as a measurement of an operator-set stored cap
+that gates nothing.
+
+The geometry derives what a ravel-server started with default flags and
+the count-index writer on derives, through the server's own functions:
+
+- Its memory budget, from a `HostProfile` whose cores, `MemTotal`,
+  `MemAvailable`, own resident set and cgroup limit are the
+  `--server-host-*` flags, each the census host's own reading when not
+  given. On the figures an n2d-standard-8 server logged at startup
+  (2026-12-17) it gives the logged 30,266,130,432-byte budget and the
+  logged writer-off target of 274,727,936 bytes.
+- Its part target with the writer on: decision 7's deduction of 4 x 160 MiB
+  from the merge memory budget, then the same derivation. On that host this
+  is the 256 MiB floor, and the stored target equals it.
+- Each output's admission grant: the unit concurrency, resident ceiling
+  and core share the server's admission gives a unit of that output's
+  inputs planned while the server ingests, alone. On that host a
+  117,000,000-row unit is held on the 3-core share for the scatter route
+  (`share_route`, a unit concurrency of 1), and the compactor derives W1
+  and W2 on that grant.
+
+Two settings diverge from that server and are stamped. The scatter route
+stays off (`scatter_route=off_divergent_from_server`), because it builds no
+index: a default server sends a unit that fails the geometry check to the
+route first and reports `NOT_BUILT_SCATTER` for it, so for such a unit the
+census measures a merge that server would not run. And each output runs
+alone, with no other unit's grant held. On A3, C3 and D3 any abandoned
+output is STOP, the STOP that A2, C2 and D2 carried before this
+amendment, and one more row is gated:
+
+| Figure | GO band | STOP band | Source |
+|---|---|---|---|
+| `part_closing`, A3, C3 and D3: per output, published parts closed on the memory target, on the stored-target probe, and at the end of a range or input, each read back from the part | no published part closed on a probe | any probe-closed published part, or no output | predicted |
+
+The row counts published parts only. The merge tracker's memory-target
+count also counts level-1 scratch runs closing at their run target, so the
+census reads each published part's close from the part and refuses a run
+whose counts disagree with the tracker's. A single-level output, like a
+two-level one, is cut into ranges at 2,500,000 records, and each range
+closes the part it holds open at its end.
 
