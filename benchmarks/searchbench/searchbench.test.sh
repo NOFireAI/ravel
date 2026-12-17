@@ -769,6 +769,78 @@ report "$CMP/report-2" 3 0
 FAKE_SLEEP=2 RAVEL_SB_SEAL_WAIT=1 run_compact
 check "compaction: a pass longer than RAVEL_SB_SEAL_WAIT does not use up the wait" eq "$RC" 0
 
+# The flags: neither variable set means neither flag, byte for byte.
+reset_compact
+report "$CMP/report-1" 5 0
+run_compact
+check "compaction: with neither variable set the argv names neither flag" \
+  eq "$(cat "$CMP/argv")" \
+  "--store s3 --tenant-hash-unkeyed maintain compact-tenant --tenant t --signal logs --shards 4 --max-flush-lifetime 0s --late-commit-fence off"
+
+reset_compact
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+for f in "$CMP/report-1" "$CMP/report-2"; do
+  printf 'bucket_concurrency: 3\nmerge_cursor_budget_bytes: 8700000000 (flag, per bucket)\n' >>"$f"
+done
+RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3 RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000 run_compact
+check "compaction: the concurrency and budget variables become flags" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/calls")" = 2 ] && [ "$(wc -l <"$CMP/argv")" = 2 ] \
+    && [ "$(grep -c -- " --bucket-concurrency 3 --merge-cursor-budget-bytes 8700000000\$" "$CMP/argv")" = 2 ]'
+
+# creq_run BUCKET_LINE BUDGET_LINE [VAR=VALUE...]: one pass whose report ends
+# with the given lines (empty: omitted), the request in the variables.
+creq_run() {
+  local b="$1" m="$2"
+  shift 2
+  reset_compact
+  report "$CMP/report-1" 5 0
+  [ -z "$b" ] || printf '%s\n' "$b" >>"$CMP/report-1"
+  [ -z "$m" ] || printf '%s\n' "$m" >>"$CMP/report-1"
+  env "$@" bash -c '
+    cd "$1" && export RAVEL_SB_CLI_BIN="$1/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 RAVEL_SB_SEAL_POLL=0 FAKE_DIR="$1"
+    . "$2/lib.sh"; sb_compact_until_sealed "$1"' _ "$CMP" "$ADAPTER" >"$TMP/out" 2>"$TMP/err" && RC=0 || RC=$?
+}
+creq_run "bucket_concurrency: 1" "" RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3
+check "compaction: a pass that printed another bucket_concurrency fails the load" eq "$RC" 1
+check "compaction: the message names the printed and the requested concurrency" \
+  grep -q 'bucket_concurrency: 1, requested 3' "$TMP/err"
+creq_run "" "merge_cursor_budget_bytes: 100 (flag, per bucket)" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000
+check "compaction: a pass that printed another budget fails the load" eq "$RC" 1
+check "compaction: the message names the printed and the requested budget" \
+  grep -q 'merge_cursor_budget_bytes: 100 (flag, per bucket), requested 8700000000' "$TMP/err"
+creq_run "" "" RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3
+check "compaction: a pass with no bucket_concurrency line fails the load" eq "$RC" 1
+check "compaction: says the line is missing" grep -q 'carries bucket_concurrency 0 times' "$TMP/err"
+creq_run "" "" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=5
+check "compaction: a pass with no merge_cursor_budget_bytes line fails the load" eq "$RC" 1
+for bad in abc 0 00 -1 1.5 "3 4"; do
+  creq_run "bucket_concurrency: 3" "" "RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=$bad"
+  check "compaction: a concurrency of '$bad' is refused before any pass" \
+    eval '[ "$RC" = 1 ] && [ ! -e "$CMP/calls" ] && grep -q RAVEL_SB_COMPACT_BUCKET_CONCURRENCY "$TMP/err"'
+done
+creq_run "" "" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=big
+check "compaction: a non-numeric budget is refused before any pass" \
+  eval '[ "$RC" = 1 ] && [ ! -e "$CMP/calls" ] && grep -q RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES "$TMP/err"'
+
+# The default poll: a stub sleep first on PATH records its argument.
+mkdir -p "$CMP/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/sleeps"\n' "$CMP" >"$CMP/bin/sleep"
+chmod +x "$CMP/bin/sleep"
+reset_compact
+rm -f "$CMP/sleeps"
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+RC=0
+(
+  export PATH="$CMP/bin:$PATH" RAVEL_SB_CLI_BIN="$CMP/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 FAKE_DIR="$CMP"
+  unset RAVEL_SB_SEAL_POLL
+  . "$ADAPTER/lib.sh"
+  sb_compact_until_sealed "$CMP"
+) >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "compaction: the seal poll defaults to 5 s" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/sleeps")" = 5 ]'
+
 # --- sb_load_json -------------------------------------------------------------
 # The load.json document, from fixed values: compared byte for byte, so key
 # order, indentation and number formatting are pinned.
@@ -789,7 +861,9 @@ cat >"$TMP/lj-want.json" <<'WANT'
   "compaction": {
     "passes": 2,
     "buckets_compacted": 4,
-    "buckets_below_min": 1
+    "buckets_below_min": 1,
+    "bucket_concurrency": 3,
+    "cursor_budget_bytes": 8700000000
   },
   "phases": {
     "ingest": 10.5,
@@ -813,6 +887,8 @@ lj_call() {
     cpu=12.345 ingest_s=10.5 fold_s=40.125 declare_s=1.5 visible_s=2.5 verify_s=3.5
     # shellcheck disable=SC2034
     SB_COMPACT_S=20.25 SB_SEAL_WAIT_S=30 SB_COMPACT_PASSES=2 SB_COMPACTED=4 SB_BELOW_MIN=1
+    # shellcheck disable=SC2034
+    SB_COMPACT_BUCKET_CONCURRENCY="${LJ_CONC-3}" SB_COMPACT_CURSOR_BUDGET_BYTES="${LJ_BUDGET-8700000000}"
     [ -z "${1:-}" ] || unset "$1"
     sb_load_json "$TMP/lj-window.json"
   )
@@ -823,9 +899,14 @@ check "sb_load_json: prints the exact load.json document" \
 check "sb_load_json: an integer stays an integer and a fractional stays fractional" \
   eval '[ "$(jq -c "[.files, .load_end, .phases.seal_wait, .compaction.passes]" "$TMP/lj-got.json")" = "[3,1758589000.5,30,2]" ]'
 for v in load_start load_end files expected written counted cpu ingest_s fold_s declare_s visible_s verify_s \
-  SB_COMPACT_S SB_SEAL_WAIT_S SB_COMPACT_PASSES SB_COMPACTED SB_BELOW_MIN; do
+  SB_COMPACT_S SB_SEAL_WAIT_S SB_COMPACT_PASSES SB_COMPACTED SB_BELOW_MIN \
+  SB_COMPACT_BUCKET_CONCURRENCY SB_COMPACT_CURSOR_BUDGET_BYTES; do
   check "sb_load_json: fails with $v unset" eval '! lj_call "$v" >"$TMP/lj-out" 2>/dev/null'
 done
+
+LJ_CONC= LJ_BUDGET= lj_call >"$TMP/lj-null.json" 2>"$TMP/lj-err"
+check "sb_load_json: compaction.bucket_concurrency and cursor_budget_bytes are null when not requested" \
+  eval '[ "$(jq -c "[.compaction.bucket_concurrency, .compaction.cursor_budget_bytes]" "$TMP/lj-null.json")" = "[null,null]" ]'
 
 # --- load-cpu-usage -----------------------------------------------------------
 # Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).
