@@ -407,7 +407,14 @@ with `SnapshotParts::new`, which carries no index and answers
 `[ts_min, ts_max]`, into which the provider pushed every statement `ts`
 bound and, with `row_window`, the request window's row filter; an open
 bound `ts < x` reaches the scan as `x - 1`. The window is therefore the
-scan's row filter by construction. The node then reads the scan list with
+scan's row filter by construction. Before the reader runs, a snapshot
+segment whose catalog span overlaps that window and whose recorded
+`segment_format_version` this build cannot read fails the statement with
+the scan's `UnsupportedVersion` error, whether or not the index could
+count it, so the statement fails with no `.cidx` read
+(`unreadable_version_in_a_covered_output_fails_like_the_scan`); one whose
+span lies outside the window is not refused, as the scan does not refuse
+it (`unreadable_version_outside_the_window_is_not_refused`). The node then reads the scan list with
 the scan itself, restricted to those segments, and the edge and verify
 blocks with the scan's fetch, opening each object with only those blocks
 (`LogSegmentFetcher::scan_accounted_with_tenant_blocks`): above the
