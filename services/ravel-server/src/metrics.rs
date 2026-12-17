@@ -564,6 +564,10 @@ pub enum Label {
     /// request (`ravel_ingest::LinesRefusedReason`). A closed enum owned by
     /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
     LinesRefusedReason(ravel_ingest::LinesRefusedReason),
+    /// The rule that refused a merge of small columnar pieces in a log shard
+    /// buffer (`ravel_ingest::PieceMergeRefusal`). A closed enum owned by
+    /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
+    PieceMergeRefusal(ravel_ingest::PieceMergeRefusal),
 }
 
 /// The closed `phase` set of `ravel_agents_sweep_list_pages_total`.
@@ -873,6 +877,7 @@ impl Label {
             Label::PromqlOutcome(_) => "outcome",
             Label::LogsDirectFallbackReason(_) => "reason",
             Label::LinesRefusedReason(_) => "reason",
+            Label::PieceMergeRefusal(_) => "reason",
         }
     }
 
@@ -955,6 +960,7 @@ impl Label {
             Label::PromqlOutcome(outcome) => outcome.name().to_string(),
             Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
             Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
+            Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
         }
     }
 
@@ -1550,6 +1556,10 @@ pub struct IngestPipelineSnapshot {
     /// reason (ADR-5213 decision 6). `Some` only for logs, the one pipeline
     /// whose buffers merge rows and columnar pieces.
     pub lines_refused_without_waiter: Option<ravel_ingest::LinesRefusedSnapshot>,
+    /// Merges of small columnar pieces a shard buffer made and refused
+    /// (issue #5304). `Some` only for logs, the one pipeline whose buffers
+    /// merge pieces.
+    pub piece_merges: Option<ravel_ingest::PieceMergesSnapshot>,
 }
 
 /// Exemplar admission counters, mirroring
@@ -1673,6 +1683,7 @@ impl IngestPipelineSnapshot {
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: None,
             lines_refused_without_waiter: None,
+            piece_merges: None,
         }
     }
 
@@ -1736,6 +1747,7 @@ impl IngestPipelineSnapshot {
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: Some(snapshot.latency),
             lines_refused_without_waiter: Some(snapshot.lines_refused_without_waiter),
+            piece_merges: Some(snapshot.piece_merges),
         }
     }
 
@@ -1790,6 +1802,86 @@ impl IngestPipelineSnapshot {
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: None,
             lines_refused_without_waiter: None,
+            piece_merges: None,
+        }
+    }
+}
+
+/// `ravel_ingest_log_piece_merges_total`,
+/// `ravel_ingest_log_piece_merge_inputs_total` and
+/// `ravel_ingest_log_piece_merges_refused_total` (issue #5304), one sample per
+/// pipeline that merges pieces, the last one per
+/// [`ravel_ingest::PieceMergeRefusal`], zeros included.
+fn render_log_piece_merge_families(
+    out: &mut String,
+    mode: Mode,
+    pipelines: &[IngestPipelineSnapshot],
+) {
+    let with_merges: Vec<_> = pipelines
+        .iter()
+        .filter_map(|pipeline| pipeline.piece_merges.map(|m| (pipeline.signal, m)))
+        .collect();
+    if with_merges.is_empty() {
+        return;
+    }
+    const MERGES: &str = "ravel_ingest_log_piece_merges_total";
+    write_header(
+        out,
+        MERGES,
+        "Merges a log shard buffer made of a run of small columnar pieces that reached a \
+         coalesce mark, by signal. Pieces handed back between shards are not counted again.",
+        "counter",
+    );
+    for (signal, merges) in &with_merges {
+        write_sample(
+            out,
+            MERGES,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            merges.merges,
+        );
+    }
+    const INPUTS: &str = "ravel_ingest_log_piece_merge_inputs_total";
+    write_header(
+        out,
+        INPUTS,
+        "Columnar pieces folded into the merges ravel_ingest_log_piece_merges_total counts, by \
+         signal; the ratio of the two is pieces per merge.",
+        "counter",
+    );
+    for (signal, merges) in &with_merges {
+        write_sample(
+            out,
+            INPUTS,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            merges.inputs,
+        );
+    }
+    const REFUSED: &str = "ravel_ingest_log_piece_merges_refused_total";
+    write_header(
+        out,
+        REFUSED,
+        "Runs of small columnar pieces that reached a coalesce mark and were left unmerged, by \
+         signal and the rule that refused the merge: dictionary (a piece carries column \
+         dictionaries), two_blobs (two pieces give one stream id different attribute blobs), \
+         directory_bytes (the merged batch would hold more column directory and bitmap bytes \
+         than the pieces) or copy_cost (the merge would copy more rows and cells per removed \
+         column instance than the copy budget). A run that never reaches a mark is not counted, \
+         nor a run refused only for malformed input. Pieces handed back between shards are not \
+         counted again.",
+        "counter",
+    );
+    for (signal, merges) in &with_merges {
+        for reason in ravel_ingest::PieceMergeRefusal::ALL {
+            write_sample(
+                out,
+                REFUSED,
+                &[
+                    Label::Mode(mode),
+                    Label::Signal(*signal),
+                    Label::PieceMergeRefusal(reason),
+                ],
+                merges.refused(reason),
+            );
         }
     }
 }
@@ -2151,6 +2243,8 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             }
         }
     }
+
+    render_log_piece_merge_families(out, mode, pipelines);
 
     write_header(
         out,
@@ -12575,6 +12669,7 @@ mod tests {
             Label::PromqlOutcome(PromqlOutcome::Timeout),
             Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
             Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
+            Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
         ];
         let keys: Vec<&'static str> = one_of_each
             .iter()
@@ -12658,6 +12753,7 @@ mod tests {
                 Label::PromqlOutcome(_) => "outcome",
                 Label::LogsDirectFallbackReason(_) => "reason",
                 Label::LinesRefusedReason(_) => "reason",
+                Label::PieceMergeRefusal(_) => "reason",
             })
             .collect();
         assert_eq!(
@@ -12786,6 +12882,8 @@ mod tests {
                 "reason",
                 // LinesRefusedReason (issue #5223) reuses the `reason` key.
                 "reason",
+                // PieceMergeRefusal (issue #5304) reuses the `reason` key.
+                "reason",
             ],
             "ADR-0044 section 4's allowlist plus ADR-0051 section 6's `reason` (also reused by \
              ADR-0059 section 2's scrub seal-divergence family), ADR-1692 decision 2's `shard` \
@@ -12800,8 +12898,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            59,
-            "exactly 59 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            60,
+            "exactly 60 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -13254,6 +13352,131 @@ mod tests {
             assert!(
                 line.contains("signal=\"logs\""),
                 "postings is a log-only family: {line}"
+            );
+        }
+    }
+
+    /// Issue #5304: the three log piece merge families render from the log
+    /// snapshot with their HELP and TYPE lines, `{mode, signal}` on the two
+    /// merge counters and `reason` besides on the refusals, all four reasons
+    /// rendered, zeros included. Metrics and spans merge no pieces and render
+    /// no sample.
+    #[test]
+    fn log_piece_merge_families_render_from_the_log_snapshot() {
+        let ingest = vec![
+            IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot {
+                piece_merges: ravel_ingest::PieceMergesSnapshot {
+                    merges: 3,
+                    inputs: 27,
+                    refused_dictionary: 0,
+                    refused_two_blobs: 0,
+                    refused_directory_bytes: 2,
+                    refused_copy_cost: 5,
+                },
+                ..Default::default()
+            }),
+            IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot::default()),
+            IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot::default()),
+        ];
+        let body = render(
+            Mode::Gateway,
+            &populated_store_snapshot(),
+            &ingest,
+            &CatalogCountersSnapshot::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &AdmissionCountersSnapshot::default(),
+            &[],
+            0,
+            IngestBufferBudgetSnapshot::default(),
+            PendingStrictAckSnapshot::default(),
+            None,
+            None,
+            &[],
+            None,
+            crate::mem_stats::AllocatorStats::Other { name: "test" },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            MemoryBudgetSnapshot::default(),
+            true,
+        );
+
+        let family = |name: &str| -> Vec<&str> {
+            body.lines()
+                .filter(|l| {
+                    l.starts_with(&format!("{name}{{"))
+                        || l.starts_with(&format!("# HELP {name} "))
+                        || l.starts_with(&format!("# TYPE {name} "))
+                })
+                .collect()
+        };
+        let help = |name: &str| -> String {
+            family(name)
+                .iter()
+                .find(|l| l.starts_with("# HELP "))
+                .map(|l| (*l).to_string())
+                .expect("a HELP line")
+        };
+        assert_eq!(
+            family("ravel_ingest_log_piece_merges_total"),
+            vec![
+                help("ravel_ingest_log_piece_merges_total").as_str(),
+                "# TYPE ravel_ingest_log_piece_merges_total counter",
+                "ravel_ingest_log_piece_merges_total{mode=\"gateway\",signal=\"logs\"} 3",
+            ]
+        );
+        assert_eq!(
+            family("ravel_ingest_log_piece_merge_inputs_total"),
+            vec![
+                help("ravel_ingest_log_piece_merge_inputs_total").as_str(),
+                "# TYPE ravel_ingest_log_piece_merge_inputs_total counter",
+                "ravel_ingest_log_piece_merge_inputs_total{mode=\"gateway\",signal=\"logs\"} 27",
+            ]
+        );
+        assert_eq!(
+            family("ravel_ingest_log_piece_merges_refused_total"),
+            vec![
+                help("ravel_ingest_log_piece_merges_refused_total").as_str(),
+                "# TYPE ravel_ingest_log_piece_merges_refused_total counter",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"dictionary\"} 0",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"two_blobs\"} 0",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"directory_bytes\"} 2",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"copy_cost\"} 5",
+            ]
+        );
+        for name in [
+            "ravel_ingest_log_piece_merges_total",
+            "ravel_ingest_log_piece_merge_inputs_total",
+            "ravel_ingest_log_piece_merges_refused_total",
+        ] {
+            assert_eq!(
+                family(name).len() - 2,
+                body.matches(&format!("\n{name}{{")).count()
+            );
+        }
+        assert!(
+            help("ravel_ingest_log_piece_merges_refused_total")
+                .contains("A run that never reaches a mark is not counted"),
+        );
+        for name in [
+            "ravel_ingest_log_piece_merges_total",
+            "ravel_ingest_log_piece_merges_refused_total",
+        ] {
+            assert!(
+                help(name).contains("Pieces handed back between shards are not counted again."),
+                "{name}"
             );
         }
     }
