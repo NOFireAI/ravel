@@ -9,8 +9,7 @@
 //! claimed index (the tail, a [`TailRead::NeedMore`] when asked, the DICT
 //! block that can hold the token, then the payload only when per-block counts
 //! are needed), reads SKIP_IDX level 0 of each object that straddles a window
-//! edge and is above the fetcher's block-range threshold, and only then
-//! decides each output's [`CountIndexOutcome`] once. An output is counted
+//! edge, whatever its size, and only then decides each output's [`CountIndexOutcome`] once. An output is counted
 //! from the index, verified against bodies, or scanned whole; every segment
 //! of the snapshot that no output counts or verifies in full is on the scan
 //! list, so the scan runs once over exactly the uncovered set and no block is
@@ -283,7 +282,7 @@ pub struct ScanItem {
 /// `blocks` are positions in the object's ordinal range, which OBJECTS'
 /// block counts define. The reader has compared `listed_blocks` with the
 /// object's SKIP_IDX only when it read that SKIP_IDX (an object straddling a
-/// window edge above the fetcher's block-range threshold). The caller opens
+/// window edge). The caller opens
 /// the object to read `blocks`, and must compare its SKIP_IDX level-0 block
 /// count with `listed_blocks` there: on a difference the index is corrupt,
 /// and the caller reads none of `output`'s verify items, and instead scans
@@ -363,7 +362,8 @@ pub struct CountIndexPlan {
 /// One statement's inputs.
 pub struct CountIndexRequest<'a> {
     pub store: &'a dyn ObjectStoreBackend,
-    /// Reads SKIP_IDX of straddling objects above its block-range threshold.
+    /// Reads SKIP_IDX of straddling objects: ranged above its block-range
+    /// threshold, one whole-object read at or below it.
     pub fetcher: &'a LogSegmentFetcher,
     pub tenant: TenantHash,
     /// The logs snapshot, and the parts the same resolve returned beside it.
@@ -767,8 +767,9 @@ async fn read_output(
         Err(refusal) => return Ok(Err(refusal)),
     };
 
-    // SKIP_IDX of every straddling object the fetcher reads ranged, checked
-    // against OBJECTS before either path below uses the object's ordinals.
+    // SKIP_IDX of every straddling object, whatever its size, checked against
+    // OBJECTS before either path below uses any object's ordinals: a wrong
+    // block count here shifts every later object's ordinals too.
     let mut skips: Vec<Option<SkipIndex>> = Vec::with_capacity(objects.placed.len());
     for p in &objects.placed {
         if p.place != Place::Straddling {
@@ -778,19 +779,17 @@ async fn read_output(
         let seg_ref = &req.snapshot.segments[p.segment];
         let skip = req
             .fetcher
-            .fetch_skip_index_above_threshold(seg_ref, req.tenant, skip_accounting)
+            .fetch_skip_index_any_size(seg_ref, req.tenant, skip_accounting)
             .await?;
-        if let Some(skip) = &skip {
-            let listed = p.ordinals.end - p.ordinals.start;
-            if skip.l0.len() as u64 != listed {
-                return Ok(Err(Refusal::corrupt(format!(
-                    "SKIP_IDX of {} holds {} blocks, OBJECTS {listed}",
-                    seg_ref.data_object_key,
-                    skip.l0.len()
-                ))));
-            }
+        let listed = p.ordinals.end - p.ordinals.start;
+        if skip.l0.len() as u64 != listed {
+            return Ok(Err(Refusal::corrupt(format!(
+                "SKIP_IDX of {} holds {} blocks, OBJECTS {listed}",
+                seg_ref.data_object_key,
+                skip.l0.len()
+            ))));
         }
-        skips.push(skip);
+        skips.push(Some(skip));
     }
 
     if erasure_pending {
@@ -821,14 +820,8 @@ async fn read_output(
                 rows = rows.saturating_add(counts.in_range(&p.ordinals).map(|(_, r)| r).sum());
             }
             Place::Straddling => {
-                // At or below the threshold the scan reads the whole object
-                // in one GET anyway: no block of it is counted.
                 let Some(skip) = skip else {
-                    decision.scan.push(ScanItem {
-                        segment: p.segment,
-                        blocks: ScanBlocks::All,
-                    });
-                    continue;
+                    return Ok(Err(Refusal::corrupt("a straddling object with no SKIP_IDX")));
                 };
                 let mut edge = Vec::new();
                 for (j, b) in skip.l0.iter().enumerate() {
@@ -956,9 +949,8 @@ enum Place {
     Inside,
     /// No row inside: adds nothing.
     Outside,
-    /// Some rows inside, or no usable bounds: above the fetcher's
-    /// block-range threshold SKIP_IDX decides per block, at or below it the
-    /// object is scanned whole.
+    /// Some rows inside, or no usable bounds: its SKIP_IDX, read at any
+    /// object size, decides per block.
     Straddling,
     /// A level-1 part the resolve did not serve from folded parts: scanned.
     Forced,

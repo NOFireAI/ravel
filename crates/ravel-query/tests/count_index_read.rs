@@ -77,6 +77,9 @@ struct Row {
     ts: i64,
     body: String,
     user: &'static str,
+    /// A `part` attribute no query or erasure predicate reads, so two
+    /// objects of otherwise equal rows differ in bytes.
+    part: Option<usize>,
 }
 
 fn row(ts: i64, body: &str, user: &'static str) -> Row {
@@ -84,6 +87,7 @@ fn row(ts: i64, body: &str, user: &'static str) -> Row {
         ts,
         body: body.to_string(),
         user,
+        part: None,
     }
 }
 
@@ -119,7 +123,9 @@ fn rlog(rows: &[Row], block: usize) -> Vec<u8> {
             trace_id: None,
             span_id: None,
             flags: 0,
-            attrs: vec![("user".to_string(), AttrValue::Str(r.user.to_string()))],
+            attrs: std::iter::once(("user".to_string(), AttrValue::Str(r.user.to_string())))
+                .chain(r.part.map(|n| ("part".to_string(), AttrValue::Str(n.to_string()))))
+                .collect(),
         })
         .expect("push");
     }
@@ -1580,29 +1586,46 @@ async fn straddling_object_uses_block_bounds() {
 }
 
 /// OBJECTS gives A two blocks and B two, where A has three and B one: the
-/// straddling A's SKIP_IDX disagrees, and the output scans as corrupt.
+/// straddling A's SKIP_IDX disagrees, and the output scans as corrupt. At
+/// the default threshold A is read whole for its SKIP_IDX and at threshold
+/// 0 ranged; both must refuse. Skipping the check for an object at or below
+/// the threshold counts B from A's last ordinal and answers 11 here.
 #[tokio::test]
 async fn skip_idx_block_count_mismatch_is_corrupt() {
     let spec = IndexSpec {
         block_counts: Some(vec![2, 2, 1]),
         ..IndexSpec::valid()
     };
-    let (store, _, now) = window_output(&spec).await;
+    let (store, o, now) = window_output(&spec).await;
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
-    let window = TsWindow {
-        lower: Bound::Excluded(at(13)),
-        upper: Bound::Included(at(150)),
-    };
-    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
-    let out = &p.outputs[0];
-    assert_eq!(out.outcome, CountIndexOutcome::Corrupt);
-    assert!(
-        out.detail.as_deref().unwrap().contains("SKIP_IDX"),
-        "{out:?}"
-    );
-    assert_eq!(p.covered_rows, 0);
-    assert!(p.scan.iter().all(|s| s.blocks == ScanBlocks::All));
-    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 8);
+    let a = segment_of(&snapshot, &o.parts[0]);
+    let default_threshold =
+        LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>).block_range_threshold();
+    assert!(snapshot.segments[a].object_size <= default_threshold);
+    for threshold in [None, Some(0)] {
+        let opts = PlanOpts {
+            threshold,
+            ..RANGED
+        };
+        let (p, phases) =
+            plan_on(store.clone(), &snapshot, &parts, "error", straddle(), opts).await;
+        let p = p.expect("plan");
+        let out = &p.outputs[0];
+        assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{threshold:?} {p:?}");
+        assert!(
+            out.detail.as_deref().unwrap_or("").contains("SKIP_IDX"),
+            "{threshold:?} {out:?}"
+        );
+        assert_eq!(p.covered_rows, 0);
+        assert!(p.scan.iter().all(|s| s.blocks == ScanBlocks::All));
+        assert!(out.skip_idx_reads.gets >= 1, "{threshold:?} {out:?}");
+        assert_eq!(
+            get_requests(&phases, QueryPhase::Plan),
+            (out.skip_idx_reads.gets, out.skip_idx_reads.bytes)
+        );
+        assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    }
+    assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
 }
 
 /// Every edge block holds matches; the counted blocks and the scanned ones
@@ -1814,7 +1837,8 @@ async fn output_of(
 /// Blocks 3, 1, 1 with OBJECTS stating 2, 2, 1, under a windowless `.dreq`:
 /// A straddles the window, so the reader reads its SKIP_IDX before choosing
 /// the verify list, finds 3 blocks where OBJECTS says 2, and the output
-/// scans as corrupt. Choosing the verify list from OBJECTS alone reads A's
+/// scans as corrupt, at the default threshold (A read whole) and at 0 (A
+/// read ranged). Choosing the verify list from OBJECTS alone reads A's
 /// blocks 0 and 1 and B's block 0 and answers 5.
 #[tokio::test]
 async fn erasure_straddling_block_count_mismatch_is_corrupt() {
@@ -1825,16 +1849,23 @@ async fn erasure_straddling_block_count_mismatch_is_corrupt() {
     let (store, _, now) = output_of(window_parts(), None, Some(&spec), true).await;
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
     assert_eq!(snapshot.pending_erasure.len(), 1);
-    let (p, _) = plan(&store, &snapshot, &parts, "error", straddle()).await;
-    let out = &p.outputs[0];
-    assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{p:?}");
-    assert!(
-        out.detail.as_deref().unwrap_or("").contains("SKIP_IDX"),
-        "{out:?}"
-    );
-    assert!(p.verify.is_empty());
-    assert_eq!(p.covered_rows, 0);
-    assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    for threshold in [None, Some(0)] {
+        let opts = PlanOpts {
+            threshold,
+            ..RANGED
+        };
+        let (p, _) = plan_on(store.clone(), &snapshot, &parts, "error", straddle(), opts).await;
+        let p = p.expect("plan");
+        let out = &p.outputs[0];
+        assert_eq!(out.outcome, CountIndexOutcome::Corrupt, "{threshold:?} {p:?}");
+        assert!(
+            out.detail.as_deref().unwrap_or("").contains("SKIP_IDX"),
+            "{out:?}"
+        );
+        assert!(p.verify.is_empty());
+        assert_eq!(p.covered_rows, 0);
+        assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    }
     assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
 }
 
@@ -2058,43 +2089,58 @@ async fn snapshot_input_set_hash_mismatch_is_corrupt() {
     assert_eq!(full_scan(&store, &snapshot, "error", all).await, 3);
 }
 
-/// At or below the fetcher's block-range threshold (every fixture object,
-/// under the default) the straddling A's SKIP_IDX is not read: A is scanned
-/// whole, nothing is charged to the plan phase, and B alone is counted.
+/// The straddling A's SKIP_IDX is read whatever A's size; the threshold
+/// decides only how. At or below it (the default, and a threshold of exactly
+/// A's size) the read is one whole-object GET of A charged to the plan
+/// phase. One byte below A's size routes it ranged: a footer probe and a
+/// SKIP_IDX section read. Either way A's block 2 and B are counted, only
+/// A's block 1 is scanned, B and C cost no plan-phase GET, and the index
+/// reads are the same three.
 #[tokio::test]
-async fn small_straddling_object_is_scanned_whole() {
+async fn straddling_object_skip_idx_read_at_every_size() {
     let (store, o, now) = window_output(&IndexSpec::valid()).await;
     let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
     let a = segment_of(&snapshot, &o.parts[0]);
+    let b = segment_of(&snapshot, &o.parts[1]);
+    let c = segment_of(&snapshot, &o.parts[2]);
+    let a_size = snapshot.segments[a].object_size;
     let fetcher = LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>);
-    assert!(snapshot.segments[a].object_size <= fetcher.block_range_threshold());
-    let default = PlanOpts {
-        threshold: None,
-        tokenizer_ok: true,
-        suffix_len: None,
-    };
-    let (p, phases) = plan_on(
-        store.clone(),
-        &snapshot,
-        &parts,
-        "error",
-        straddle(),
-        default,
-    )
-    .await;
-    let p = p.expect("plan");
-    let out = &p.outputs[0];
-    assert_eq!(out.outcome, CountIndexOutcome::Covered);
-    assert_eq!(out.skip_idx_reads.gets, 0);
-    assert_eq!(get_requests(&phases, QueryPhase::Plan), (0, 0));
-    assert!(
-        p.scan
-            .iter()
-            .any(|s| s.segment == a && s.blocks == ScanBlocks::All),
-        "{p:?}"
-    );
-    assert_eq!(p.covered_rows, 3, "B");
-    assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    assert!(a_size <= fetcher.block_range_threshold());
+    // (threshold, plan-phase GETs, plan-phase bytes) per routing.
+    let cases = [
+        (None, 1, a_size),
+        (Some(a_size), 1, a_size),
+        (Some(a_size - 1), 0, 0),
+    ];
+    for (threshold, gets, bytes) in cases {
+        let opts = PlanOpts {
+            threshold,
+            ..RANGED
+        };
+        let (p, phases) =
+            plan_on(store.clone(), &snapshot, &parts, "error", straddle(), opts).await;
+        let p = p.expect("plan");
+        let out = &p.outputs[0];
+        assert_eq!(out.outcome, CountIndexOutcome::Covered, "{threshold:?}");
+        assert_eq!(out.index_reads.gets, 3, "tail, DICT block, payload");
+        assert_eq!(
+            (out.skip_idx_reads.gets, out.skip_idx_reads.bytes),
+            (gets, bytes),
+            "{threshold:?} {out:?}"
+        );
+        assert_eq!(
+            get_requests(&phases, QueryPhase::Plan),
+            (gets, bytes),
+            "{threshold:?}"
+        );
+        assert_eq!(out.covered_rows, 3 + 3, "A's block 2 and B");
+        let edge: Vec<_> = p.scan.iter().filter(|s| s.segment == a).collect();
+        assert_eq!(edge.len(), 1, "{threshold:?} {p:?}");
+        assert_eq!(edge[0].blocks, ScanBlocks::Blocks(vec![1]));
+        assert!(p.scan.iter().all(|s| s.segment != b && s.segment != c));
+        assert_eq!(execute(&store, &snapshot, &p, "error", straddle()).await, 8);
+    }
+    assert_eq!(full_scan(&store, &snapshot, "error", straddle()).await, 8);
 }
 
 /// Above the threshold, a straddling object whose trailer names a version
@@ -2334,9 +2380,12 @@ enum Kind {
     Corrupt,
     /// A second record in the bucket, with its own index.
     Overlapping,
+    /// Valid, except that OBJECTS moves one block between two adjacent
+    /// objects (same total). A group with no such pair publishes `Valid`.
+    Miscount,
 }
 
-const KINDS: [Kind; 7] = [
+const KINDS: [Kind; 8] = [
     Kind::Missing,
     Kind::Valid,
     Kind::Unindexed,
@@ -2344,6 +2393,7 @@ const KINDS: [Kind; 7] = [
     Kind::Incompatible,
     Kind::Corrupt,
     Kind::Overlapping,
+    Kind::Miscount,
 ];
 
 /// One row: seconds after the previous row (0 is a tie), word indexes, and
@@ -2355,6 +2405,8 @@ struct GroupCase {
     parts: Vec<Vec<RowCase>>,
     block: usize,
     kind: Kind,
+    /// Which feasible adjacent pair `Miscount` miscounts.
+    miscount: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -2378,7 +2430,7 @@ struct Case {
     prune: Option<(usize, usize)>,
     word: usize,
     /// Every object routed ranged (threshold 0), or the default threshold,
-    /// under which every fixture object is read whole.
+    /// under which every fixture object is read whole, its SKIP_IDX too.
     ranged: bool,
 }
 
@@ -2392,8 +2444,14 @@ fn group_case() -> impl Strategy<Value = GroupCase> {
         prop::collection::vec(prop::collection::vec(row, 1..7), 1..4),
         1usize..4,
         prop::sample::select(KINDS.to_vec()),
+        any::<usize>(),
     )
-        .prop_map(|(parts, block, kind)| GroupCase { parts, block, kind })
+        .prop_map(|(parts, block, kind, miscount)| GroupCase {
+            parts,
+            block,
+            kind,
+            miscount,
+        })
 }
 
 fn case() -> impl Strategy<Value = Case> {
@@ -2429,8 +2487,44 @@ fn case() -> impl Strategy<Value = Case> {
 /// Every object a case published: its content hash and its rows.
 type Published = Vec<([u8; 32], Vec<Row>)>;
 
+/// What [`publish_group`] published: the record's part objects, the kind
+/// its index was built as, and for `Miscount` the first object `k` of the
+/// pair `(k, k + 1)` whose OBJECTS block counts are wrong.
+struct GroupPublished {
+    objects: Vec<Vec<u8>>,
+    kind: Kind,
+    miscount: Option<usize>,
+}
+
+/// OBJECTS block counts for `objects` with one block moved between the
+/// `pick`-th feasible adjacent pair, or `None` when no object of two or more
+/// has a neighbour (a donor keeps at least one block).
+fn miscount(objects: &[Vec<u8>], pick: usize) -> Option<(usize, Vec<u32>)> {
+    let real: Vec<u32> = objects
+        .iter()
+        .map(|o| blocks_of(o).len() as u32)
+        .collect();
+    let mut feasible = Vec::new();
+    for k in 0..real.len().saturating_sub(1) {
+        if real[k] >= 2 {
+            feasible.push((k, k, k + 1));
+        }
+        if real[k + 1] >= 2 {
+            feasible.push((k, k + 1, k));
+        }
+    }
+    if feasible.is_empty() {
+        return None;
+    }
+    let (k, from, to) = feasible[pick % feasible.len()];
+    let mut counts = real;
+    counts[from] -= 1;
+    counts[to] += 1;
+    Some((k, counts))
+}
+
 /// Publishes `group` in `hour` with its rows from `*ts` on, and its index by
-/// kind. Returns the record's part objects.
+/// kind.
 #[allow(clippy::too_many_arguments)]
 async fn publish_group(
     store: &MemoryStore,
@@ -2442,15 +2536,24 @@ async fn publish_group(
     seq: &mut u64,
     word: &str,
     published: &mut Published,
-) -> Vec<Vec<u8>> {
+) -> GroupPublished {
+    // `published` only grows, and by more than this group's parts, so
+    // `base + i` tags every part of the case distinctly: no two parts are
+    // byte-identical, which `encode_count_index` refuses as a repeated
+    // object hash.
+    let base = published.len();
     let parts: Vec<Vec<Row>> = group
         .parts
         .iter()
-        .map(|rows| {
+        .enumerate()
+        .map(|(i, rows)| {
             rows.iter()
                 .map(|(step, words, erased)| {
                     *ts += step;
-                    row(at(*ts), &body(words), if *erased { "u2" } else { "u1" })
+                    Row {
+                        part: Some(base + i),
+                        ..row(at(*ts), &body(words), if *erased { "u2" } else { "u1" })
+                    }
                 })
                 .collect()
         })
@@ -2460,8 +2563,20 @@ async fn publish_group(
     *seq += 1;
     published.push((*blake3::hash(&rlog(&input_rows, 3)).as_bytes(), input_rows));
     let objects: Vec<Vec<u8>> = parts.iter().map(|r| rlog(r, group.block)).collect();
+    let miscounted = match kind {
+        Kind::Miscount => miscount(&objects, group.miscount),
+        _ => None,
+    };
+    let kind = match (kind, &miscounted) {
+        (Kind::Miscount, None) => Kind::Valid,
+        _ => kind,
+    };
     let spec = match kind {
         Kind::Missing => None,
+        Kind::Miscount => Some(IndexSpec {
+            block_counts: miscounted.as_ref().map(|(_, counts)| counts.clone()),
+            ..IndexSpec::valid()
+        }),
         Kind::Valid | Kind::Corrupt | Kind::Overlapping => Some(IndexSpec::valid()),
         Kind::Unindexed => Some(IndexSpec::without(word)),
         Kind::Stale => Some(IndexSpec {
@@ -2518,7 +2633,11 @@ async fn publish_group(
         )
         .await;
     }
-    objects
+    GroupPublished {
+        objects,
+        kind,
+        miscount: miscounted.map(|(k, _)| k),
+    }
 }
 
 /// Whether the builder's CI(1/16) rule keeps `token` over `objects`.
@@ -2544,8 +2663,33 @@ fn body(words: &[usize]) -> String {
         .join(" ")
 }
 
-/// Runs one case and returns every output's outcome.
-async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
+/// How a `Miscount` output went: `corrupt` when the reader refused it,
+/// `exact` when it answered and the answer was checked against the oracle,
+/// `unopened` when only one of the miscounted pair was counted wholly
+/// inside and the other was not counted at all. Decision 9 compares only
+/// the block counts of the objects the reader or the verify caller opens,
+/// so that shape can shift a counted object's ordinals undetected; the
+/// answer is not checked there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiscountResult {
+    Corrupt,
+    Exact,
+    Unopened,
+}
+
+impl MiscountResult {
+    fn name(self) -> &'static str {
+        match self {
+            MiscountResult::Corrupt => "miscount_corrupt",
+            MiscountResult::Exact => "miscount_exact",
+            MiscountResult::Unopened => "miscount_unopened",
+        }
+    }
+}
+
+/// Runs one case and returns every output's outcome, and how each
+/// `Miscount` output went.
+async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     let store = Arc::new(MemoryStore::new());
     let word = ["error", "warn"][case.word];
     let token = QueryToken::from_word(word).expect("one token");
@@ -2555,11 +2699,11 @@ async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
     // The fold publishes its tail object in `last` and seals every hour
     // through it; `last + 1` is above the watermark.
     let last = HOUR + case.folded.len() as u32;
-    let mut groups: BTreeMap<u32, (Kind, Vec<Vec<u8>>)> = BTreeMap::new();
+    let mut groups: BTreeMap<u32, GroupPublished> = BTreeMap::new();
     for (g, group) in case.folded.iter().enumerate() {
         let hour = HOUR + g as u32;
         let created = created() + i64::from(hour - HOUR) * NS_PER_HOUR;
-        let objects = publish_group(
+        let published_group = publish_group(
             &store,
             hour,
             group,
@@ -2571,7 +2715,7 @@ async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
             &mut published,
         )
         .await;
-        groups.insert(hour, (group.kind, objects));
+        groups.insert(hour, published_group);
     }
     if let Some(group) = &case.listed {
         let hour = last + 1;
@@ -2669,32 +2813,68 @@ async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
             assert!(out.segments.is_empty(), "{case:?}\n{p:?}");
         }
     }
+    let valid_want = |hour: u32, objects: &[Vec<u8>]| {
+        let (min, max) = served_l1(hour).fold((i64::MAX, i64::MIN), |(lo, hi), s| {
+            (lo.min(s.min_event_ts_ns), hi.max(s.max_event_ts_ns))
+        });
+        if !in_vocabulary(objects, token.as_bytes()) {
+            CountIndexOutcome::Unindexed
+        } else if snapshot
+            .pending_erasure
+            .iter()
+            .any(|r| ravel_maintain::erasure_rewrite::bucket_may_overlap(min, max, r))
+        {
+            CountIndexOutcome::ErasurePending
+        } else {
+            CountIndexOutcome::Covered
+        }
+    };
+    let place = |object: &[u8]| {
+        let hash = *blake3::hash(object).as_bytes();
+        let Some(s) = snapshot.segments.iter().find(|s| s.content_hash == hash) else {
+            return TestPlace::Unserved;
+        };
+        place_against(window, s.min_event_ts_ns, s.max_event_ts_ns)
+    };
+    let mut miscounts = Vec::new();
     for out in &p.outputs {
         let want = match groups.get(&out.ingest_hour) {
             None => CountIndexOutcome::NotCollected,
-            Some((Kind::Missing, _)) => CountIndexOutcome::Missing,
-            Some((Kind::Stale, _)) => CountIndexOutcome::Stale,
-            Some((Kind::Incompatible, _)) => CountIndexOutcome::Incompatible,
-            Some((Kind::Corrupt, _)) => CountIndexOutcome::Corrupt,
-            Some((Kind::Overlapping, _)) => CountIndexOutcome::Overlapping,
-            Some((Kind::Unindexed, _)) => CountIndexOutcome::Unindexed,
-            Some((Kind::Valid, objects)) => {
-                let (min, max) = served_l1(out.ingest_hour)
-                    .fold((i64::MAX, i64::MIN), |(lo, hi), s| {
-                        (lo.min(s.min_event_ts_ns), hi.max(s.max_event_ts_ns))
-                    });
-                if !in_vocabulary(objects, token.as_bytes()) {
-                    CountIndexOutcome::Unindexed
-                } else if snapshot
-                    .pending_erasure
-                    .iter()
-                    .any(|r| ravel_maintain::erasure_rewrite::bucket_may_overlap(min, max, r))
-                {
-                    CountIndexOutcome::ErasurePending
-                } else {
-                    CountIndexOutcome::Covered
+            Some(g) => match g.kind {
+                Kind::Missing => CountIndexOutcome::Missing,
+                Kind::Stale => CountIndexOutcome::Stale,
+                Kind::Incompatible => CountIndexOutcome::Incompatible,
+                Kind::Corrupt => CountIndexOutcome::Corrupt,
+                Kind::Overlapping => CountIndexOutcome::Overlapping,
+                Kind::Unindexed => CountIndexOutcome::Unindexed,
+                Kind::Valid => valid_want(out.ingest_hour, &g.objects),
+                Kind::Miscount => {
+                    let k = g.miscount.expect("a Miscount group names its pair");
+                    let pair = [place(&g.objects[k]), place(&g.objects[k + 1])];
+                    let base = valid_want(out.ingest_hour, &g.objects);
+                    let counted = matches!(
+                        base,
+                        CountIndexOutcome::Covered | CountIndexOutcome::ErasurePending
+                    );
+                    if counted && pair.contains(&TestPlace::Straddling) {
+                        miscounts.push(MiscountResult::Corrupt);
+                        CountIndexOutcome::Corrupt
+                    } else {
+                        let uncounted = |p: TestPlace| {
+                            matches!(p, TestPlace::Unserved | TestPlace::Outside)
+                        };
+                        let unopened = counted
+                            && ((pair[0] == TestPlace::Inside && uncounted(pair[1]))
+                                || (pair[1] == TestPlace::Inside && uncounted(pair[0])));
+                        miscounts.push(if unopened {
+                            MiscountResult::Unopened
+                        } else {
+                            MiscountResult::Exact
+                        });
+                        base
+                    }
                 }
-            }
+            },
         };
         assert_eq!(
             out.outcome, want,
@@ -2730,34 +2910,83 @@ async fn run_case(case: Case) -> Vec<CountIndexOutcome> {
         oracle,
         "{case:?}"
     );
-    assert_eq!(
-        execute(&store, &snapshot, &p, word, window).await,
-        oracle,
-        "{case:?}\n{p:?}"
-    );
-    p.outputs.iter().map(|o| o.outcome).collect()
+    if !miscounts.contains(&MiscountResult::Unopened) {
+        assert_eq!(
+            execute(&store, &snapshot, &p, word, window).await,
+            oracle,
+            "{case:?}\n{p:?}"
+        );
+    }
+    (p.outputs.iter().map(|o| o.outcome).collect(), miscounts)
+}
+
+/// Where an object with event-time bounds `[min, max]` stands against a
+/// window, from [`admits`] rather than the reader's `TsWindow` methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestPlace {
+    Unserved,
+    Inside,
+    Outside,
+    Straddling,
+}
+
+fn place_against(window: TsWindow, min: i64, max: i64) -> TestPlace {
+    let below_upper = TsWindow {
+        lower: Bound::Unbounded,
+        upper: window.upper,
+    };
+    let above_lower = TsWindow {
+        lower: window.lower,
+        upper: Bound::Unbounded,
+    };
+    if admits(window, min) && admits(window, max) {
+        TestPlace::Inside
+    } else if !admits(below_upper, min) || !admits(above_lower, max) {
+        TestPlace::Outside
+    } else {
+        TestPlace::Straddling
+    }
 }
 
 /// Random corpora over several groups, windows with ties at block and window
 /// edges, every outcome, pruned resolves and pending erasure: covered +
 /// scanned + verified equals the oracle, and each output's reason is the one
 /// its fixture dictates. Every outcome must occur in the run.
+///
+/// A `Miscount` group's OBJECTS moves one block between adjacent objects.
+/// When either of them straddles the window the output must be `corrupt`,
+/// at both thresholds; otherwise the answer must equal the oracle, except in
+/// the shape [`MiscountResult::Unopened`] names. The run must see a refused
+/// miscount at the default threshold and an answered one.
+///
+/// `PROPTEST_CASES` overrides the 256 cases.
 #[test]
 fn count_index_exact_against_scan() {
     use proptest::test_runner::{Config, TestRunner};
+    let cases = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(256);
     let mut runner = TestRunner::new(Config {
-        cases: 256,
+        cases,
         source_file: Some(file!()),
         ..Config::default()
     });
     let mix: std::sync::Mutex<BTreeMap<&'static str, u64>> = Default::default();
     let result = runner.run(&case(), |case| {
-        let outcomes = tokio::runtime::Builder::new_current_thread()
+        let ranged = case.ranged;
+        let (outcomes, miscounts) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
             .block_on(run_case(case));
         let mut mix = mix.lock().expect("mix");
+        for m in miscounts {
+            *mix.entry(m.name()).or_default() += 1;
+            if m == MiscountResult::Corrupt && !ranged {
+                *mix.entry("miscount_corrupt_default_threshold").or_default() += 1;
+            }
+        }
         for o in outcomes {
             *mix.entry(o.name()).or_default() += 1;
         }
@@ -2773,6 +3002,16 @@ fn count_index_exact_against_scan() {
             mix.get(o.name()).copied().unwrap_or(0) > 0,
             "{} never occurred: {mix:?}",
             o.name()
+        );
+    }
+    for name in [
+        MiscountResult::Corrupt.name(),
+        MiscountResult::Exact.name(),
+        "miscount_corrupt_default_threshold",
+    ] {
+        assert!(
+            mix.get(name).copied().unwrap_or(0) > 0,
+            "{name} never occurred: {mix:?}"
         );
     }
 }
