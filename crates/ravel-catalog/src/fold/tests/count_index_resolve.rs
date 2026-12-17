@@ -171,7 +171,7 @@ async fn resolve_carries_count_index_refs() {
 
     let (snapshot, parts, cost) = resolve_with_parts(&store, hours_from(now), now).await;
     let expected = folded_count_index(&record);
-    assert_eq!(parts.count_index_refs(), [expected.clone()]);
+    assert_eq!(parts.count_index_refs(), std::slice::from_ref(&expected));
     assert_eq!(
         parts.count_index_groups(&snapshot),
         vec![CountIndexGroup {

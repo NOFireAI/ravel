@@ -4181,6 +4181,37 @@ pinning are unchanged:
    token sources, sort by the dedup total order ("Cross-segment duplicate
    samples" below), return the pinned `Snapshot`.
 
+Count-index references in the resolved snapshot (ADR-5255 decision 9 steps
+1 and 2). A resolve through an entry point that returns the parts
+(`Catalog::resolve_pruned_with_parts` and its `_timed` and
+`_and_generations` siblings) also returns, on `SnapshotParts`, the
+`count_indexes` of the part headers it decoded in step 1, for the hours step 3
+served from the parts. They are read from the parts already decoded, so the
+resolve issues no extra request (`resolve_carries_count_index_refs` pins 2
+GETs and 2 LISTs, the count before the references were carried). A reference
+whose ingest hour the part's HEAD ref lists in `retired_hours` is dropped with
+that hour's entries (`retired_hour_refs_are_dropped`).
+`SnapshotParts::count_index_groups` groups the level-1 segments the snapshot
+serves by (shard, ingest hour). Each group carries the content hashes of every
+level-1 entry the parts serve for it, taken before the event-time window and
+the name filter prune (`group_hashes_are_unpruned`), plus any level-1 segment
+the snapshot holds from a listing or a token, and its claim: the one reference
+for that (shard, ingest hour), `Missing` when there is none, or `Overlapping`
+when two different references name it, from one part header or from two
+parts. Equal references from two parts are one (`two_different_refs_overlap`,
+`equal_refs_from_two_parts_are_one`,
+`two_refs_in_one_header_overlap_through_resolve`). A reference is matched to
+its group by (shard, ingest hour) alone, so one whose `input_set_hash` names no
+served entry still comes back with the group's hashes
+(`ref_for_unserved_record_still_claims_its_group`). Level-0 segments, the late
+L0 of a compacted hour included, are in no group (`late_l0_is_in_no_group`).
+`served_set_equals_objects` compares a group's hashes with an index's OBJECTS
+as sets, ignoring order and repeats: decision 4 (a)'s `stale` test. HEAD
+validation keeps part hour ranges disjoint, so today every group sits in one
+part and the two-part case does not arise from a resolve. A `SnapshotParts`
+built with `SnapshotParts::new` carries no references. No reader consumes them
+yet; ADR-5255's index reader is the first.
+
 `SegmentRef.declared_column_stats` is filled on every catalog route
 (ADR-0873 decision 4): from the commit record for a listed or token-resolved
 segment, from the compaction part for a listed L1 segment, and from

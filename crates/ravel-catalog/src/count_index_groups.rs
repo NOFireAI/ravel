@@ -227,7 +227,10 @@ mod tests {
     #[test]
     fn equal_refs_from_two_parts_are_one() {
         let r = index_ref(0, 10, 0xa, 0x1);
-        let carriage = carriage(&[&[r.clone()], &[r.clone()]], &[((0, 10), &[1, 2])]);
+        let carriage = carriage(
+            &[std::slice::from_ref(&r), std::slice::from_ref(&r)],
+            &[((0, 10), &[1, 2])],
+        );
         assert_eq!(carriage.refs, vec![r.clone()]);
         let groups = count_index_groups(&carriage, &Snapshot::default());
         assert_eq!(
@@ -264,7 +267,10 @@ mod tests {
         // One record, two different indexes from two parts.
         let groups = count_index_groups(
             &carriage(
-                &[&[a.clone()], &[same_record_other_index.clone()]],
+                &[
+                    std::slice::from_ref(&a),
+                    std::slice::from_ref(&same_record_other_index),
+                ],
                 &[((0, 10), &[1])],
             ),
             &Snapshot::default(),
@@ -327,7 +333,7 @@ mod tests {
     fn ref_for_unserved_record_still_claims_its_group() {
         let r = index_ref(0, 10, 0xee, 0x1);
         let groups = count_index_groups(
-            &carriage(&[&[r.clone()]], &[((0, 10), &[1])]),
+            &carriage(&[std::slice::from_ref(&r)], &[((0, 10), &[1])]),
             &Snapshot::default(),
         );
         assert_eq!(groups[0].claim, CountIndexClaim::Single(r));
