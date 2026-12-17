@@ -631,6 +631,75 @@ fn a_read_back_block_that_cannot_fit_is_refused_before_it_is_decoded() {
     assert!(out.terms.is_empty());
 }
 
+/// A charge that holds anything and records every reservation and release.
+#[derive(Default)]
+struct Ledger {
+    held: u64,
+    /// What was held as each block was decoded: `(block, held, bound)`.
+    at_decode: Vec<(usize, u64, u64)>,
+    releases: Vec<u64>,
+}
+
+impl BlockCharge for Ledger {
+    fn reserve(&mut self, bytes: u64) -> bool {
+        self.held += bytes;
+        true
+    }
+
+    fn release(&mut self, bytes: u64) {
+        self.held -= bytes;
+        self.releases.push(bytes);
+    }
+
+    fn decoding(&mut self, block: usize, bound: u64) {
+        self.at_decode.push((block, self.held, bound));
+    }
+}
+
+/// Decision 7 as amended, "Memory": the cursor keeps its surviving-rows list's
+/// capacity across blocks, so after a block of 64 rows, a block of 8 keeps
+/// the survivor term at 64 rows reserved, both while it is decoded and once
+/// its rows are staged, until the read-back releases everything.
+#[test]
+fn a_small_block_after_a_large_one_keeps_the_survivor_peak_reserved() {
+    let mut w = part_writer(64, true);
+    for i in 0..72i64 {
+        w.push(record(0, i, &format!("row {i} error")))
+            .expect("push");
+    }
+    let (object, _) = w
+        .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+        .expect("encode");
+    let dirs = RlogReader::new(&object, &RlogConfig::default())
+        .expect("open")
+        .directories();
+    let rows: Vec<u64> = (0..2)
+        .map(|b| read_back_block_rows(&dirs, b).expect("rows"))
+        .collect();
+    assert_eq!(rows, vec![64, 8]);
+    assert_eq!(dirs.skip_index().l0.len(), 2);
+    let own = |b: usize| read_back_block_bound(&dirs, b, rows[b]).expect("bound");
+    let small = own(1) + (64 - 8) * READ_BACK_SURVIVOR_BYTES;
+    assert!(small < own(0), "the small block's bound is the smaller");
+
+    let mut ledger = Ledger::default();
+    let mut tally = RecordedCounts::default();
+    let outcome = read_back_into(&object, &mut tally, &mut ledger).expect("read back");
+    assert_eq!(outcome.blocks_decoded, 2);
+    assert_eq!(
+        ledger.at_decode,
+        vec![(0, own(0), own(0)), (1, own(0), small)],
+        "the small block's bound carries the large block's survivor term"
+    );
+    assert_eq!(
+        ledger.releases,
+        vec![own(0) - small, small],
+        "after the small block is staged, the survivor peak stays reserved"
+    );
+    assert_eq!(ledger.held, 0);
+    assert_eq!(outcome.peak_reserved, own(0));
+}
+
 /// A part whose bytes fail to decode on read-back leaves its staging empty:
 /// the error is returned, the commit abandons the index (`BuilderError`) and
 /// no reservation outlives it.
