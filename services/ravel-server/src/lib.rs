@@ -33,6 +33,7 @@ pub mod compat;
 pub mod compat_gate;
 pub mod compat_maintain;
 pub mod config;
+pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
 pub mod declared_columns;
@@ -4109,10 +4110,23 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 bulk_scan_min_bytes.value,
                 first_attempt_partitions.min_partitions,
             )?;
+            let mut state = state;
+            // ADR-5255 decision 12: `--count-index-reads` plans eligible
+            // `has_word` counts over the count index. Off by default.
+            let count_index_reads = config.query_budgets.count_index_reads;
+            if count_index_reads {
+                let Some(executor) = Arc::get_mut(&mut state.executor) else {
+                    anyhow::bail!("SQL executor shared before --count-index-reads was applied");
+                };
+                executor.set_count_index_reads(true);
+            }
+            tracing::info!(
+                count_index_reads,
+                "SQL count-index reads for has_word counts"
+            );
             // ADR-3326: `--decoded-cache-max-bytes` above zero installs one
             // process-wide decoded-column cache on the logs fetcher, its
             // entries charged to the process memory budget. Zero builds none.
-            let mut state = state;
             let decoded_cache_max_bytes = config.query_budgets.decoded_cache_max_bytes;
             if decoded_cache_max_bytes > 0 {
                 let cache = Arc::new(ravel_logseg::decoded_cache::DecodedColumnCache::new(

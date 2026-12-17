@@ -295,13 +295,17 @@ pub(crate) fn respond(
 }
 
 /// Fold an executed statement's LogsScanExec block counters into the
-/// process-global prune-selectivity totals.
+/// process-global prune-selectivity totals, and its count-index outputs, if
+/// it ran the shortcut, into the count-index totals.
 pub(crate) fn record_postings(outcome: &ravel_sql::SqlOutcome) {
     crate::query_postings_metrics::record(
         outcome.stats.blocks_total,
         outcome.stats.blocks_scanned,
         outcome.stats.blocks_pruned_by_postings,
     );
+    if let Some(figures) = &outcome.stats.count_index {
+        crate::count_index_metrics::record(figures.outputs.iter().copied());
+    }
 }
 
 /// The JSON `stats` object of a statement run through POST /api/v1/sql: its
@@ -390,6 +394,12 @@ fn build_stats_json(
             map.insert(
                 "keyIndex".to_string(),
                 ravel_sql::stats_json::key_index_json(figures),
+            );
+        }
+        if let Some(figures) = &outcome.stats.count_index {
+            map.insert(
+                "countIndex".to_string(),
+                ravel_sql::stats_json::count_index_json(figures),
             );
         }
         if let Some(serde_json::Value::Object(accounting)) = map.get_mut("accounting") {

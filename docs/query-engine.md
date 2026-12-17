@@ -255,9 +255,8 @@ and needs each one back as a residual.
 ## Logs `has_word` counts from the count index (ADR-5255)
 
 `ravel_query::count_index_read::plan_count_index_read` is the reader of
-ADR-5255's persistent count index (decisions 4, 9 and 10). No statement
-calls it yet: the SQL plan rule, the `stats` surface and the
-`count_index_reads` switch are a later change. It takes the logs
+ADR-5255's persistent count index (decisions 4, 9 and 10). The SQL
+shortcut below is its one caller. It takes the logs
 `Snapshot` and the `SnapshotParts` the same resolve returned, one query
 token (`QueryToken::from_word` accepts a word only when `tokens(w)` yields
 exactly one token, so the empty word and phrases are refused), and a
@@ -295,6 +294,7 @@ only when per-block counts are needed. Every range is checked by
 | `erasure_pending` | a listed `.dreq` satisfies `ravel_maintain::erasure_rewrite::bucket_may_overlap` on the output's event-time bounds over its served segments (a windowless request overlaps every output) | verify the blocks with a non-zero count |
 | `covered` | none of the above | counts from the index |
 | `not_collected` | the resolve did not collect references for the hour | scan |
+| `reservation_refused` | the caller's memory budget refused a reservation for one of the reads below | scan |
 
 A covered output whose listed objects are all served and wholly inside the
 window answers with the DICT entry's `rows_total`: two GETs, no payload.
@@ -315,7 +315,10 @@ block is an edge block and such a segment straddles. A listed object the
 resolve pruned from the snapshot adds nothing, as the scan of that
 snapshot would not read it. A level-1 segment a group holds outside its
 folded set (a listed or token-resolved part) is scanned whole and not
-counted even when OBJECTS lists it.
+counted even when OBJECTS lists it, unless its bounds lie wholly outside
+the window, when it adds nothing. Under `erasure_pending`, a straddling
+object whose SKIP_IDX the reader read puts on the verify list only the
+blocks whose bounds are not wholly outside the window.
 
 Ordinals follow OBJECTS' order and block counts. The reader compares every
 SKIP_IDX it reads with OBJECTS before either path uses that object's
@@ -350,6 +353,61 @@ The `.cidx` reads charge the `probe` phase and the SKIP_IDX reads the
 `plan` phase of the caller's `PhaseAccounting`. A failed `.cidx` read
 decides its output; a failed SKIP_IDX read of a data object fails the call,
 as the scan of that object would.
+
+With a `budget` on the request (`CountIndexRequest::budget`, a
+`LeafDecodeBudget`), every `.cidx` read reserves its bytes before its GET
+and holds them while the output is decided: the tail read (64 KiB, or the
+object size when smaller), a `NeedMore` range (at most the codec's
+`MAX_NEED_MORE_BYTES`) plus the tail it is joined to, the DICT block's
+range, and the payload, whose length is first checked against
+`payload_cap(total_blocks)` (`corrupt` above it) and reserved with 16 bytes
+per decoded (ordinal, count) pair on top. A refusal makes that output
+`reservation_refused`, and it is scanned.
+
+### The SQL shortcut (`--count-index-reads`)
+
+With `SqlConfig::count_index_reads` on (ravel-server's
+`--count-index-reads`, `RAVEL_COUNT_INDEX_READS`, off by default), the
+physical optimizer rule `count_index_aggregate` replaces `SELECT count(*)
+FROM logs WHERE has_word(body, '<word>')`, alone or ANDed with `ts`
+bounds, with a `CountIndexExec` over the logs scan. The rule fires only
+when the final aggregate reaches a raw ungrouped `count(*)` and the scan
+through partition shuffles alone, and the scan applies exactly one content
+arm, `has_word` on `body` with a one-token word, and no prune arm, key arm,
+row filter, fetch, TopK threshold, row refs or per-key column. Any other
+filter, aggregate or clause, an empty word, a phrase, or a resolve that
+returned no parts plans today's scan. With the switch off no rule is
+installed and every plan is today's.
+
+At run time the node calls the reader with the snapshot and the
+`SnapshotParts` the statement's own resolve returned (never a value rebuilt
+with `SnapshotParts::new`, which carries no index and answers
+`not_collected`) and the window built from the scan's own inclusive
+`[ts_min, ts_max]`, into which the provider pushed every statement `ts`
+bound and, with `row_window`, the request window's row filter; an open
+bound `ts < x` reaches the scan as `x - 1`. The window is therefore the
+scan's row filter by construction. The node then reads the scan list with
+the scan itself, restricted to those segments, and the edge and verify
+blocks with the scan's fetch, both under the pending erasure predicates.
+Each verify item's open compares the object's SKIP_IDX block count with
+`listed_blocks`; on a difference that output's verified rows are dropped
+and every one of its segments is scanned whole. The answer is
+`covered_rows` plus those three reads. The reads reserve through the
+statement's DataFusion memory pool, so a refusal falls back to the scan.
+`EXPLAIN` shows the node as `CountIndexExec: has_word(body, "<word>"),
+token="<token>", ts_window=[<lower>, <upper>]` over the `LogsScanExec`.
+
+A statement that ran the node reports `stats.countIndex` on `POST
+/api/v1/sql`: `outputs` (every reason, zeros included), `coveredRows`,
+`rowsTotalOutputs`, `reads.probe` and `reads.plan` (`getRequests` and
+`wireBytes` of the `.cidx` and SKIP_IDX GETs), `verifyBlocksDecoded`,
+`edgeBlocksDecoded`, `voidedOutputs` and `scanSegments`. The server folds
+the outputs into `ravel_logs_count_index_outputs_total{reason}`.
+`crates/ravel-sql/tests/count_index_reads.rs` runs the shortcut through the
+executor against the same statement with the switch off, and
+`services/ravel-server/tests/count_index_reads_e2e.rs`
+(`q01_zero_body_pages_through_sql_handler`) asserts the stats and the
+metric on the HTTP response and on `/metrics`.
 
 The tests in `crates/ravel-query/tests/count_index_read.rs` build real RLOG
 parts and `.cidx` objects in a `MemoryStore`, fold them with the catalog

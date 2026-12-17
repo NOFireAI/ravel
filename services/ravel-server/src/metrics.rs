@@ -568,6 +568,11 @@ pub enum Label {
     /// buffer (`ravel_ingest::PieceMergeRefusal`). A closed enum owned by
     /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
     PieceMergeRefusal(ravel_ingest::PieceMergeRefusal),
+    /// How a `has_word` count's count-index read settled one output
+    /// (ADR-5255 decision 12): `covered`, `erasure_pending`, or the reason
+    /// it fell back to the scan. A closed enum owned by `ravel_query`, which
+    /// also owns the spelling. Shares the `reason` key.
+    CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome),
 }
 
 /// The closed `phase` set of `ravel_agents_sweep_list_pages_total`.
@@ -878,6 +883,7 @@ impl Label {
             Label::LogsDirectFallbackReason(_) => "reason",
             Label::LinesRefusedReason(_) => "reason",
             Label::PieceMergeRefusal(_) => "reason",
+            Label::CountIndexOutcome(_) => "reason",
         }
     }
 
@@ -961,6 +967,7 @@ impl Label {
             Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
             Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
             Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
+            Label::CountIndexOutcome(outcome) => outcome.name().to_string(),
         }
     }
 
@@ -4976,6 +4983,36 @@ fn render_key_index_route_family(out: &mut String, mode: Mode, totals: &KeyIndex
             "ravel_query_key_index_leaf_gets_total",
             &[Label::Mode(mode), Label::Signal(*signal)],
             *gets,
+        );
+    }
+}
+
+/// The count-index family (ADR-5255 decision 12): outputs of `has_word`
+/// counts answered with `--count-index-reads` on, cumulative, one sample per
+/// outcome with zeros included. `covered` outputs were counted from the
+/// index and `erasure_pending` ones verified against bodies; every other
+/// `reason` names why that output fell back to the scan.
+fn render_count_index_family(
+    out: &mut String,
+    mode: Mode,
+    outputs: &[(ravel_query::count_index_read::CountIndexOutcome, u64)],
+) {
+    write_header(
+        out,
+        "ravel_logs_count_index_outputs_total",
+        "Count-index outputs of has_word counts, by outcome: covered answered from the index, erasure_pending verified against bodies, any other reason fell back to the scan.",
+        "counter",
+    );
+    for (outcome, n) in outputs {
+        write_sample(
+            out,
+            "ravel_logs_count_index_outputs_total",
+            &[
+                Label::Mode(mode),
+                Label::Signal(Signal::Logs),
+                Label::CountIndexOutcome(*outcome),
+            ],
+            *n,
         );
     }
 }
@@ -11234,6 +11271,7 @@ pub fn render(
         render_audit_family(&mut out, mode, metrics);
     }
     render_query_postings_family(&mut out, mode, crate::query_postings_metrics::snapshot());
+    render_count_index_family(&mut out, mode, &crate::count_index_metrics::snapshot());
     render_key_index_route_family(&mut out, mode, &KeyIndexRouteTotals::read());
     render_typed_attr_columns_family(&mut out, mode, crate::typed_attr_metrics::stale_fallbacks());
     if let Some(counters) = metadata_cache {
@@ -12672,6 +12710,7 @@ mod tests {
             Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
             Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
             Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
+            Label::CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome::Covered),
         ];
         let keys: Vec<&'static str> = one_of_each
             .iter()
@@ -12756,6 +12795,7 @@ mod tests {
                 Label::LogsDirectFallbackReason(_) => "reason",
                 Label::LinesRefusedReason(_) => "reason",
                 Label::PieceMergeRefusal(_) => "reason",
+                Label::CountIndexOutcome(_) => "reason",
             })
             .collect();
         assert_eq!(
@@ -12886,6 +12926,9 @@ mod tests {
                 "reason",
                 // PieceMergeRefusal (issue #5304) reuses the `reason` key.
                 "reason",
+                // CountIndexOutcome (ADR-5255 decision 12) reuses the `reason`
+                // key.
+                "reason",
             ],
             "ADR-0044 section 4's allowlist plus ADR-0051 section 6's `reason` (also reused by \
              ADR-0059 section 2's scrub seal-divergence family), ADR-1692 decision 2's `shard` \
@@ -12900,8 +12943,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            60,
-            "exactly 60 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            61,
+            "exactly 61 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(

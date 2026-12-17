@@ -389,6 +389,39 @@ pub fn key_index_json(figures: &KeyIndexStats) -> Json {
     })
 }
 
+/// A `has_word` count's count-index figures (ADR-5255 decision 9), rendered
+/// as `stats.countIndex`: outputs per outcome (every reason, zeros
+/// included), the rows the index answered, and the index's reads by phase,
+/// `probe` for the `.cidx` objects and `plan` for straddling objects'
+/// SKIP_IDX. Both byte figures are wire bytes of whole and ranged GETs.
+/// See [`crate::CountIndexStats`] for the rest.
+pub fn count_index_json(figures: &crate::CountIndexStats) -> Json {
+    let outputs: serde_json::Map<String, Json> = figures
+        .outputs
+        .iter()
+        .map(|(outcome, n)| (outcome.name().to_owned(), Json::from(*n)))
+        .collect();
+    json!({
+        "outputs": outputs,
+        "coveredRows": figures.covered_rows,
+        "rowsTotalOutputs": figures.rows_total_outputs,
+        "reads": {
+            "probe": {
+                "getRequests": figures.probe_get_requests,
+                "wireBytes": figures.probe_wire_bytes,
+            },
+            "plan": {
+                "getRequests": figures.plan_get_requests,
+                "wireBytes": figures.plan_wire_bytes,
+            },
+        },
+        "verifyBlocksDecoded": figures.verify_blocks_decoded,
+        "edgeBlocksDecoded": figures.edge_blocks_decoded,
+        "voidedOutputs": figures.voided_outputs,
+        "scanSegments": figures.scan_segments,
+    })
+}
+
 /// The segment cache's movement over the statement's run, rendered under
 /// `stats.cache`: the intent the statement read under, hits and served bytes
 /// per intent, and cache-wide misses and admitted bytes. Every figure is the

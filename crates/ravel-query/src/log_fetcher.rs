@@ -1931,6 +1931,13 @@ impl LogSegmentFetcher {
         self.cache.is_some()
     }
 
+    /// The store this fetcher reads from, uncached, for a reader of the same
+    /// bucket's other objects (the count-index reader's `.cidx` GETs).
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn ObjectStoreBackend> {
+        &self.store
+    }
+
     /// The object-size threshold above which a tenant-aware fetch reads only
     /// pruning-relevant blocks (ADR-0107,
     /// [`with_block_range_threshold`](Self::with_block_range_threshold)). Exposed

@@ -63,6 +63,7 @@ mod compute_time;
 mod config;
 pub mod conformance;
 mod cost;
+mod count_index;
 #[cfg(test)]
 mod cross_signal_tests;
 mod ddl;
@@ -172,6 +173,9 @@ pub use config::{
     ENV_SPILL_MAX_BYTES, GROUP_VALUES_CEILING_COMPENSATION, GROUP_VALUES_RESIZE_TRANSIENT_FACTOR,
     GROUP_VALUES_UNDERCOUNT_FACTOR, SQL_SPILL_SUBDIR, SpillConfig, SpillConfigError, SqlConfig,
     cache_spill_dir, compensated_group_values_ceiling, derive_spill_max_bytes, measure_free_bytes,
+};
+pub use count_index::{
+    COUNT_INDEX_AGGREGATE_RULE, CountIndexAggregate, CountIndexExec, CountIndexStats,
 };
 pub use ddl::{DEFAULT_MIN_GRACE_MS, DdlErrorClass, DdlExecuteError, DdlOutcome};
 pub use ddl_cost::{
