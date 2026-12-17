@@ -252,6 +252,128 @@ partially credited. A distributed coordinator (ADR-0071) also reports
 every filter `Inexact`, since its fan-out pushes no filter to the workers
 and needs each one back as a residual.
 
+## Logs `has_word` counts from the count index (ADR-5255)
+
+`ravel_query::count_index_read::plan_count_index_read` is the reader of
+ADR-5255's persistent count index (decisions 4, 9 and 10). No statement
+calls it yet: the SQL plan rule, the `stats` surface and the
+`count_index_reads` switch are a later change. It takes the logs
+`Snapshot` and the `SnapshotParts` the same resolve returned, one query
+token (`QueryToken::from_word` accepts a word only when `tokens(w)` yields
+exactly one token, so the empty word and phrases are refused), and a
+`TsWindow` whose two bounds keep the statement's open or closed form.
+
+The window is a contract with the caller: it must be exactly the event-time
+row filter the scan of the same statement applies, with the same open and
+closed ends. That is the statement's `ts` bounds, intersected
+(`TsWindow::intersect`, which keeps the tighter bound at each end and the
+open one on a tie) with the request's own window when that window filters
+rows. The reader counts whole the blocks and objects this window contains,
+while the scan and verify lists are read under the scan's own filter, so a
+different window can give a count that matches neither filter
+(`window_must_be_the_scans_row_filter`: given no window where the scan
+filters `(13 s, 150 s]`, the plan answers 15 against the scan's 8; given
+`[16 s, 150 s]` where the scan filters `(16 s, 150 s]`, 6 against 5). The
+reader never sees the scan's filter, so it cannot check the contract.
+
+One output is one (shard, ingest hour) group of served level-1 entries,
+from `SnapshotParts::count_index_groups`. For a group with a single
+reference the reader GETs the `.cidx` tail (the last 64 KiB, or the whole
+object when smaller), one more range only when `parse_tail` answers
+`NeedMore`, the DICT block that can hold the token, and the term's payload
+only when per-block counts are needed. Every range is checked by
+`ravel_codec::didx`. Then it decides the output once:
+
+| Outcome | When | Path |
+|---|---|---|
+| `missing` | no reference, or the object is absent | scan |
+| `corrupt` | a crc, the grammar, the binding (tenant, signal, shard, hour, `input_set_hash`), the OBJECTS digest, the object size, a GET that fails other than as absent, the snapshot's level-1 `input_set_hash` of a served part differing from the header's, or a SKIP_IDX block count the reader read disagreeing with OBJECTS | scan |
+| `stale` | OBJECTS is not the group's unpruned served set (`served_set_equals_objects`) | scan |
+| `overlapping` | two different references claim the group; nothing is read | scan |
+| `incompatible` | container version, kind, grammar, binding kind, column, token class or `TOKENIZER_ID` not read by this build, or the process-start tokenizer digest check failed | scan |
+| `unindexed` | the token is not in the vocabulary | scan |
+| `erasure_pending` | a listed `.dreq` satisfies `ravel_maintain::erasure_rewrite::bucket_may_overlap` on the output's event-time bounds over its served segments (a windowless request overlaps every output) | verify the blocks with a non-zero count |
+| `covered` | none of the above | counts from the index |
+| `not_collected` | the resolve did not collect references for the hour | scan |
+
+A covered output whose listed objects are all served and wholly inside the
+window answers with the DICT entry's `rows_total`: two GETs, no payload.
+Otherwise each object wholly inside sums its ordinal range of the payload,
+and an object wholly outside adds nothing. An object straddling an edge
+reads its SKIP_IDX level 0 whatever its size
+(`LogSegmentFetcher::fetch_skip_index_any_size`, which settles a
+trailer-version refusal against the content hash as every other open path
+does): blocks wholly inside are counted, blocks wholly outside add
+nothing, and edge blocks go to the scan list. The fetcher's block-range
+threshold decides only how SKIP_IDX is read, never whether: above it, a
+ranged read of the footer and SKIP_IDX; at or below it, a whole-object
+read (one GET under the default thresholds), with SKIP_IDX decoded from
+those bytes. Both charge the plan phase. A span whose
+stored `min_ts` is greater than its `max_ts`, a block's or a segment's, has
+no usable bounds: it is neither inside nor outside any window, so such a
+block is an edge block and such a segment straddles. A listed object the
+resolve pruned from the snapshot adds nothing, as the scan of that
+snapshot would not read it. A level-1 segment a group holds outside its
+folded set (a listed or token-resolved part) is scanned whole and not
+counted even when OBJECTS lists it.
+
+Ordinals follow OBJECTS' order and block counts. The reader compares every
+SKIP_IDX it reads with OBJECTS before either path uses that object's
+ordinals, so a block count that differs from OBJECTS makes the output
+`corrupt` on the verify path as on the counted one. For an object it
+does not read SKIP_IDX of, a verify item carries `listed_blocks`, the
+count OBJECTS states, and `output`, its output's index. The caller opens
+that object to read the blocks and must compare its real SKIP_IDX block
+count with `listed_blocks`: on a difference the index is corrupt, and the
+caller reads none of that output's verify items and scans every segment of
+`outputs[output].segments` not already on the scan list, whole, instead.
+Both checks compare an object's own count. They do not see a miscount on
+an object nobody opens (one wholly outside the window, or one counted
+inside it), which shifts the ordinals of the objects after it.
+
+The returned `CountIndexPlan` holds `covered_rows`, the `scan` list (whole
+segments, and edge blocks by SKIP_IDX index, each segment at most once),
+the `verify` list (blocks by SKIP_IDX index, never a segment also on
+`scan`), one `OutputReport` per output (outcome, the output's served
+level-1 segments, covered rows, whether `rows_total` answered, and its
+`.cidx` and SKIP_IDX GETs and bytes) and the outputs per reason. Late L0
+segments, level-1 segments of no group, and every segment of an output
+that is not covered or verified are on the scan list unless wholly outside
+the window. The answer is `covered_rows` plus the scan list and the verify
+list each read with the statement's `has_word` and window and the
+snapshot's pending erasure predicates: the scan list (late L0, outputs
+that are missing, corrupt, stale and so on, edge blocks) is read by the
+existing scan, which applies the pending predicates to every row it
+decodes, and the verify list the same way.
+
+The `.cidx` reads charge the `probe` phase and the SKIP_IDX reads the
+`plan` phase of the caller's `PhaseAccounting`. A failed `.cidx` read
+decides its output; a failed SKIP_IDX read of a data object fails the call,
+as the scan of that object would.
+
+The tests in `crates/ravel-query/tests/count_index_read.rs` build real RLOG
+parts and `.cidx` objects in a `MemoryStore`, fold them with the catalog
+and plan over the real resolve. They pin every row of decision 10's table
+with its GETs and bytes, one fixture per outcome, the straddling and edge
+block cases, the three `.dreq` placements, the stale index after a reaped
+`.dreq`, the `NeedMore` read, a SKIP_IDX block count that differs from
+OBJECTS on both the straddling and the wholly-inside verify path (the
+straddling ones at the default threshold and at 0), an OBJECTS order that
+differs from the snapshot's, a skip entry with `min_ts > max_ts`, a
+snapshot `input_set_hash` that differs from the header's, the SKIP_IDX
+GETs and bytes of a straddling object read whole and read ranged, the
+version-refusal SKIP_IDX case, a GET failure at each read step, the
+tokenizer check failing at process start, and a token-resolved part. A
+property test over several groups, every outcome, pruned resolves, ties at
+block and window edges and pending erasure checks each output's reason
+against its fixture and the plan's answer against an oracle computed from
+the rows the test wrote, with the window check written out in the test.
+Its groups include OBJECTS block counts that move one block between two
+adjacent objects: when either of them straddles the window the output must
+be `corrupt`, and otherwise the answer must equal the oracle, except where
+one of the pair is counted wholly inside and the other is not counted,
+the unopened shape the paragraph above describes.
+
 ## Logs aggregates from exact per-object column statistics
 
 Further aggregate shapes are answered entirely from ADR-0850's exact
