@@ -18,10 +18,13 @@ use logs_ingest_cpu::{
     now_ns, per_line_fields_of_each_kind, run,
 };
 use logs_ingest_cpu::{
-    AccountRow, CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, CPU_BAND_MODEL,
-    FixtureStats, GROUPED_EXPECTED_CPU_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source,
+    AccountRow, CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE, CLUSTER_EXPECTED_CPU_US_PER_LINE,
+    CLUSTER_MEASURED_CPU_REMAINDER_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, CPU_BAND_MODEL,
+    CPU_REMAINDER_BAND_MODEL, FixtureStats, GROUPED_BANDS,
+    GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE, GROUPED_EXPECTED_CPU_US_PER_LINE,
+    GROUPED_MEASURED_CPU_REMAINDER_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source,
     StageFigure, account_table, accounts, cpu_band_flags_note, cpu_band_model_note,
-    cpu_model_from_cpuinfo, inside_band, report_json, report_table,
+    cpu_model_from_cpuinfo, cpu_remainder_band_model_note, inside_band, report_json, report_table,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -647,6 +650,68 @@ fn cpu_bands_follow_their_measured_ranges() {
             "{name}: 25% below min inside {band:?}"
         );
     }
+}
+
+/// Each shape's `cpu_tasks` remainder band is its measured (min, max) widened
+/// by 12% on each side and rounded outward to a 0.5 µs step, held by the
+/// shape's `ShapeBands`, and rejects a negative remainder and one of 0.6.
+#[test]
+fn cpu_remainder_bands_follow_their_measured_ranges() {
+    let step = |v: f64, round: fn(f64) -> f64| round(v / 0.5) * 0.5;
+    let shapes = [
+        (
+            CLUSTER_BANDS,
+            CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+            CLUSTER_MEASURED_CPU_REMAINDER_US_PER_LINE,
+        ),
+        (
+            GROUPED_BANDS,
+            GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+            GROUPED_MEASURED_CPU_REMAINDER_US_PER_LINE,
+        ),
+    ];
+    for (bands, band, (min, max)) in shapes {
+        assert_eq!(bands.cpu_remainder_us_per_line, Some(band));
+        let (lo, hi) = band;
+        assert_eq!(
+            lo.to_bits(),
+            step(min * 0.88, f64::floor).to_bits(),
+            "{band:?}"
+        );
+        assert_eq!(
+            hi.to_bits(),
+            step(max * 1.12, f64::ceil).to_bits(),
+            "{band:?}"
+        );
+        assert!(inside_band(band, &[min]) && inside_band(band, &[max]));
+        assert!(!inside_band(band, &[-0.001]) && !inside_band(band, &[0.6]));
+    }
+}
+
+/// The note names both models and appears only for a stage-timing run on the
+/// shape's band on another model.
+#[test]
+fn the_remainder_band_names_its_cpu_model() {
+    let shape = RequestShape::Cluster;
+    let note = cpu_remainder_band_model_note(shape, false, true, Some("AMD EPYC 9R14"))
+        .expect("another model");
+    assert!(note.contains(CPU_REMAINDER_BAND_MODEL), "{note}");
+    assert!(
+        note.contains("this host's CPU model is AMD EPYC 9R14"),
+        "{note}"
+    );
+    assert!(note.contains("[0, 0.5]"), "{note}");
+    let unknown = cpu_remainder_band_model_note(shape, false, true, None).expect("unknown");
+    assert!(unknown.contains("is unknown"), "{unknown}");
+    assert_eq!(
+        cpu_remainder_band_model_note(shape, false, true, Some(CPU_REMAINDER_BAND_MODEL)),
+        None
+    );
+    assert_eq!(cpu_remainder_band_model_note(shape, true, true, None), None);
+    assert_eq!(
+        cpu_remainder_band_model_note(shape, false, false, None),
+        None
+    );
 }
 
 /// `--enforce-cpu-band` with `--gzip` or `--declare-typed-columns` prints a

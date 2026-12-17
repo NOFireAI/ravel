@@ -135,6 +135,57 @@ pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (15.5, 20.5);
 /// the same rule.
 pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (6.5, 9.0);
 
+/// The CPU model the `cpu_tasks` remainder bands below were measured on, as
+/// `/proc/cpuinfo` names it. Not `CPU_BAND_MODEL`: the host available for the
+/// run was an EPYC 7R13.
+pub const CPU_REMAINDER_BAND_MODEL: &str = "AMD EPYC 7R13 Processor";
+
+/// The `cpu_tasks` remainder per line, in µs, (min, max) over the three
+/// cluster stage-timing repetitions of
+/// benchmarks/logs-ingest-cpu/cpu-partition.md, on `CPU_REMAINDER_BAND_MODEL`.
+pub const CLUSTER_MEASURED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.140, 0.178);
+
+/// The same for the three grouped repetitions of that file.
+pub const GROUPED_MEASURED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.065, 0.073);
+
+/// The cluster shape's `cpu_tasks` remainder band, in µs per line: the
+/// measured min x 0.88 rounded down and max x 1.12 rounded up to a 0.5 µs
+/// step, the rule of the process CPU bands.
+pub const CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.0, 0.5);
+
+/// The same for the grouped shape.
+pub const GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.0, 0.5);
+
+/// The note printed when a stage-timing run checks the `cpu_tasks` remainder
+/// against a shape band on a CPU model other than
+/// `CPU_REMAINDER_BAND_MODEL`, or on one that could not be read; `None`
+/// otherwise, and when `--cpu-remainder-band` replaced the shape's band.
+pub fn cpu_remainder_band_model_note(
+    shape: RequestShape,
+    band_overridden: bool,
+    stage_timing: bool,
+    host_model: Option<&str>,
+) -> Option<String> {
+    if band_overridden || !stage_timing || host_model == Some(CPU_REMAINDER_BAND_MODEL) {
+        return None;
+    }
+    let band = match shape {
+        RequestShape::Cluster => CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+        RequestShape::Grouped => GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+    };
+    let host = match host_model {
+        Some(model) => format!("this host's CPU model is {model}"),
+        None => "this host's CPU model is unknown".to_string(),
+    };
+    Some(format!(
+        "note: the {} shape's cpu_tasks remainder band [{}, {}] µs/line was measured on the \
+         {CPU_REMAINDER_BAND_MODEL}; {host}, so cpu_tasks_remainder_in_band may fail a healthy run",
+        shape.name(),
+        band.0,
+        band.1
+    ))
+}
+
 /// The note printed when `--enforce-cpu-band` is combined with a flag the
 /// shape's CPU band was not measured under; `None` when nothing needs saying.
 pub fn cpu_band_flags_note(
@@ -292,7 +343,7 @@ pub const CLUSTER_BANDS: ShapeBands = ShapeBands {
     streams_per_request: (1_500, 1_800),
     records_per_resource_logs: (1.0, 2.0),
     resource_attrs: 2,
-    cpu_remainder_us_per_line: None,
+    cpu_remainder_us_per_line: Some(CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE),
 };
 
 /// The grouped shape: 50 streams of 40 records in every request.
@@ -300,7 +351,7 @@ pub const GROUPED_BANDS: ShapeBands = ShapeBands {
     streams_per_request: (50, 50),
     records_per_resource_logs: (40.0, 41.0),
     resource_attrs: RESOURCE_ATTRS,
-    cpu_remainder_us_per_line: None,
+    cpu_remainder_us_per_line: Some(GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE),
 };
 
 #[derive(Clone, Debug)]
