@@ -409,7 +409,7 @@ pub(crate) fn merge_output(done: Vec<WorkerDone>, published: &[u32]) -> CountInd
         let mut all: Vec<(u32, u64)> = done.iter().flat_map(|d| d.parts.iter().copied()).collect();
         all.sort_unstable();
         for d in done {
-            let ordinal = d.parts.first().map_or(0, |&(first, _)| {
+            let ordinal = d.parts.iter().map(|p| p.0).min().map_or(0, |first| {
                 all.iter()
                     .take_while(|p| p.0 < first)
                     .map(|p| p.1)
