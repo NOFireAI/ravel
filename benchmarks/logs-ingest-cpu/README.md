@@ -361,23 +361,40 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   remainder is inside the shape's band, 0 to 0.5 µs per line for both shapes
   (source: [cpu-partition.md](cpu-partition.md), three repetitions per
   shape on an AMD EPYC 7R13 Processor, min times 0.88 rounded down and max
-  times 1.12 rounded up to a 0.5 µs step). `--cpu-remainder-band LO,HI`
-  replaces the band. The check reports `not evaluated` and does not fail when
+  times 1.12 rounded up to a 0.5 µs step). The bands were measured with
+  strict mode, 32 clients, 2,000,000 lines, seed `0x4956`, no `--gzip`, no
+  `--declare-typed-columns`, no `--direct-decode`, and no flush or write gate
+  override (`--flush-delay-ms`, `--target-bytes`, `--max-ingest-buffer-bytes`,
+  write permits, write inline floor); repetitions are not part of it. A run
+  that differs in any of these skips only the band comparison, because the
+  remainder is runtime and scheduler CPU that no task row reads and it moves
+  with them. The other checks still run: a missing row, a row not available,
+  a task row without samples (`page_tasks_cpu` excepted), a missing
+  `cpu_tasks` account, and a sum above process CPU or a remainder below zero
+  fail the check. When none of them does, the check reports `not evaluated`
+  and the detail names every setting that differs.
+  `--cpu-remainder-band LO,HI` replaces the band and is evaluated whatever
+  else the run changed. The check reports `not evaluated` and does not fail when
   the build lacks stage-timing, when the shape has no band and no flag gave
   one, or when the run could not have produced a page task: fewer than two
   write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), a
   buffer memory backstop below the write gate's inline floor (a small
   `--max-ingest-buffer-bytes`), a `--target-bytes` below the floor (size
   triggered flushes all encode inline), or a set `--flush-delay-ms` (an
-  age-sealed flush may stay under the floor). The detail names the reason.
+  age-sealed flush may stay under the floor). Those reasons skip the row
+  checks too, because the page row may legitimately be empty, and the detail
+  names the reason, followed by the differing settings when the run is also
+  off the measured configuration.
   A page task takes a job only if it wins one from the flush thread, which
   drains the same queue, so a healthy run can leave `page_tasks_cpu` empty.
   The bench reads no count of split flushes or page jobs, so a present
   `page_tasks_cpu` row with no samples, and no other gap, is also `not
   evaluated`, with the detail `page_tasks_cpu has no samples: no page task
-  won a job from the flush thread`. A row missing from the report, another
-  task row without samples, a sum above process CPU, or a remainder outside
-  the band still fails the check;
+  won a job from the flush thread`, followed by the differing settings when
+  the run is also off the measured configuration. On a run in the measured
+  configuration, a row missing from the report, another task row without
+  samples, a sum above process CPU, or a remainder outside the band fails the
+  check; on a run off it, all of those but the band comparison do;
 - `encode_job_rows_within_parent`: the 13 rows of the `encode_job` account are
   present and their sum does not exceed `encode_job_cpu`. It reports `not
   evaluated`, and does not fail, in a build without stage-timing.
