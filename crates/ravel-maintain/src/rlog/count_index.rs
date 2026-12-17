@@ -100,6 +100,9 @@ struct ReportInner {
     /// Each read-back that decoded without error, in close order.
     #[cfg(test)]
     read_backs: Mutex<Vec<ReadBackOutcome>>,
+    /// The run tracker's live probe term as each read-back started.
+    #[cfg(test)]
+    probe_terms: Mutex<Vec<u64>>,
 }
 
 impl CountIndexReport {
@@ -182,6 +185,11 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn read_backs(&self) -> Vec<ReadBackOutcome> {
         lock(&self.inner.read_backs).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_terms(&self) -> Vec<u64> {
+        lock(&self.inner.probe_terms).clone()
     }
 
     /// Every output's result recorded so far, oldest first, leaving none.
@@ -838,6 +846,33 @@ pub(crate) struct PartOracle {
     pub(crate) bytes_match: bool,
     pub(crate) writer: RecordedCounts,
     pub(crate) read_back: RecordedCounts,
+}
+
+/// Test hooks a probe-closed part's read-back runs through.
+#[cfg(test)]
+pub(crate) struct ReadBackHook {
+    pub(crate) report: Option<CountIndexReport>,
+    pub(crate) tracker: Option<crate::MergeMemoryTracker>,
+}
+
+#[cfg(test)]
+impl ReadBackHook {
+    /// Notes the run tracker's live probe term as the read-back starts, and
+    /// returns the bytes to read back: a corrupted copy of `object` when the
+    /// report asks for one.
+    pub(crate) fn start<'a>(&self, object: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        let Some(report) = &self.report else {
+            return object.into();
+        };
+        if let Some(t) = &self.tracker {
+            lock(&report.inner.probe_terms).push(t.live_bytes().probe);
+        }
+        if report.corrupts_read_back() {
+            corrupted_copy(object).into()
+        } else {
+            object.into()
+        }
+    }
 }
 
 /// `object` with the last byte of its last row group's body chunk flipped, so

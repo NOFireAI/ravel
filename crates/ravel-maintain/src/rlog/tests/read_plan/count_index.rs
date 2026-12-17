@@ -407,11 +407,13 @@ async fn blocks_per_part(store: &dyn ObjectStoreBackend) -> Vec<u64> {
 /// stored-target probe whose bytes are PUT, one of them on its first probe
 /// and others after several, and each holds several blocks. The index equals
 /// a scan of the published parts term by term and block by block, and the
-/// parts are the bytes the same merge publishes with the index off.
+/// parts are the bytes the same merge publishes with the index off. Each
+/// read-back starts with the probe's object, exactly the part's bytes, in
+/// the run tracker's probe term, which is empty once the merge returns.
 #[tokio::test]
 async fn read_back_counts_follow_probe_closed_parts() {
     let (_, run, store, report) = compact_probe_fixture(Some(PROBE_CAP), true).await;
-    let (rec, _) = read_output(&store).await;
+    let (rec, part_bytes) = read_output(&store).await;
     let n = rec.parts.len();
     assert!(n >= 4, "{n} parts");
     let probes = report.part_probes();
@@ -438,6 +440,15 @@ async fn read_back_counts_follow_probe_closed_parts() {
     for p in &probe_closed {
         assert!(blocks[p.part_index as usize] >= 2, "{blocks:?}");
     }
+    assert_eq!(
+        report.probe_terms(),
+        probe_closed
+            .iter()
+            .map(|p| part_bytes[p.part_index as usize].len() as u64)
+            .collect::<Vec<_>>(),
+        "the probe term holds the object through each read-back"
+    );
+    assert_eq!(run.tracker.live_bytes().probe, 0);
 
     let out = built(&report);
     assert_counts_follow_the_scan(&out, &scanned_counts(&store).await);

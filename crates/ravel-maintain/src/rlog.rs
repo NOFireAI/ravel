@@ -6554,11 +6554,10 @@ impl PartSink<'_> {
                                 t.set_probe_bytes(encoded);
                             }
                             #[cfg(test)]
-                            let corrupt = self
-                                .config
-                                .count_index_report
-                                .as_ref()
-                                .is_some_and(count_index::CountIndexReport::corrupts_read_back);
+                            let hook = count_index::ReadBackHook {
+                                report: self.config.count_index_report.clone(),
+                                tracker: self.tracker.cloned(),
+                            };
                             #[cfg(test)]
                             if let Some(report) = self
                                 .config
@@ -6577,13 +6576,9 @@ impl PartSink<'_> {
                                 .read_gate
                                 .run(ReadSite::Compaction, part.stored_estimate, move || {
                                     #[cfg(test)]
-                                    let corrupted =
-                                        corrupt.then(|| count_index::corrupted_copy(&object));
-                                    #[cfg(test)]
-                                    let bytes: &[u8] = corrupted.as_deref().unwrap_or(&object);
+                                    let read = count_index::stage_object(&slot, &hook.start(&object));
                                     #[cfg(not(test))]
-                                    let bytes: &[u8] = &object;
-                                    let read = count_index::stage_object(&slot, bytes);
+                                    let read = count_index::stage_object(&slot, &object);
                                     (object, read)
                                 })
                                 .await;
