@@ -4404,10 +4404,13 @@ measured.
   #4982 correction). Its process RSS for a widened unit is predicted at
   S5's target and has not been measured against the single-level merge's.
 - *Requests.* On F2 under a resident plan the route issued the single-level
-  merge's 25 block GETs and 505 part PUTs, and a unit refused during its
-  spill issued 50 block GETs and 505 part PUTs: the spill's reads, then the
-  single-level merge's own (measured,
-  `widened_unit_publishes_the_single_level_bytes`). On a real bucket the
+  merge's 25 block GETs and 505 part PUTs. A unit refused during its spill
+  issued the single-level merge's own 25 block GETs and 505 part PUTs after
+  the refusal, plus the spill's reads before it, 1 to 25 block GETs: how
+  many row groups the spill fetches before its workers see the halt depends
+  on scheduling (measured, `widened_unit_publishes_the_single_level_bytes`,
+  which pins the 25 and the 505 and bounds the spill's share). On a real
+  bucket the
   route's GET count against the single-level merge's is predicted, not
   measured.
 
