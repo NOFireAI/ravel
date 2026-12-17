@@ -790,7 +790,7 @@ struct RunningUnits {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RunningUnit {
+pub struct RunningUnit {
     id: u64,
     grant: UnitGrant,
     /// A unit admitted past its CPU share for its deadline, or held on the
@@ -1279,13 +1279,13 @@ pub(crate) fn check_run_deadline(
 /// What admission gives one unit: `1 / units` of the merge budget as its
 /// resident ceiling and of the cores as its share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UnitGrant {
+pub struct UnitGrant {
     /// `k`: the unit runs as if `k` units shared the process.
-    units: usize,
+    pub units: usize,
     /// `budget / k`.
-    ceiling: u64,
+    pub ceiling: u64,
     /// `cores / k`, at least 1.
-    core_share: usize,
+    pub core_share: usize,
 }
 
 /// Run an admitted unit on its grant: the `k` admission granted, not the
@@ -1306,10 +1306,10 @@ fn grant_for(budget: u64, cores: usize, units: usize) -> UnitGrant {
 
 /// One unit's estimate under one grant, with the worker counts it priced.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct UnitEstimate {
-    secs: f64,
-    level1_workers: usize,
-    level2_workers: usize,
+pub struct UnitEstimate {
+    pub secs: f64,
+    pub level1_workers: usize,
+    pub level2_workers: usize,
 }
 
 /// A unit planned under its CPU share that fits the admission limit at no
@@ -1318,7 +1318,7 @@ struct UnitEstimate {
 /// false, the share's cores when it can take the scatter route (`route`),
 /// or the usable cores when it cannot.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DeadlineWidening {
+pub struct DeadlineWidening {
     share_cores: usize,
     share_secs: f64,
     cores: usize,
@@ -1328,7 +1328,7 @@ struct DeadlineWidening {
 
 impl DeadlineWidening {
     /// The plan the unit runs on, from the plan it was priced under.
-    fn plan(&self, cpu: &crate::cpu_share::UnitCpuPlan) -> crate::cpu_share::UnitCpuPlan {
+    pub fn plan(&self, cpu: &crate::cpu_share::UnitCpuPlan) -> crate::cpu_share::UnitCpuPlan {
         if self.route {
             cpu.share_route()
         } else {
@@ -1339,7 +1339,7 @@ impl DeadlineWidening {
 
 /// What admission decided for one unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum AdmissionDecision {
+pub enum AdmissionDecision {
     /// Run now under `grant`. `forced` is a unit that fits at no grant but
     /// runs because nothing else does. `widened` is set for a unit planned
     /// past its CPU share ([`decide_admission_under_plan`]).
@@ -1431,7 +1431,7 @@ fn decide_admission(
 /// abandon recorded. A unit planned on the whole machine, or one that
 /// fits at some grant on the share's cores, is decided exactly as
 /// [`decide_admission`] decides it.
-fn decide_admission_under_plan(
+pub fn decide_admission_under_plan(
     running: &[RunningUnit],
     max_units: usize,
     cpu: &crate::cpu_share::UnitCpuPlan,
@@ -1494,7 +1494,7 @@ fn decide_admission_under_plan(
 /// One unit's estimate under `grant`: the worker counts the two-level merge
 /// would derive for `shape` there ([`crate::rlog::predicted_level_workers`]),
 /// priced by [`estimate_unit_wall_secs`].
-fn unit_estimate(
+pub fn unit_estimate(
     config: &CompactorConfig,
     shape: &crate::rlog::Level1Shape,
     stream_estimate: Option<u64>,
