@@ -274,7 +274,7 @@ fn a_share_too_small_starts_no_worker() {
     assert!(merge_scratch_bytes(1) > MIN_SHARE_BYTES);
     assert_eq!(small(MIN_SHARE_BYTES, 1), Some(NOT_BUILT_SHARE_TOO_SMALL));
     assert_eq!(small(4 << 20, 4), None);
-    let (started, result) = start(IndexPlan::Build, 2 * MIN_SHARE_BYTES - 2, 2);
+    let (started, result) = start(IndexPlan::Build, 2 * MIN_SHARE_BYTES - 2, 2, None);
     assert!(started.is_empty());
     assert_eq!(
         result,

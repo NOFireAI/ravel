@@ -1607,8 +1607,12 @@ async fn merge_catalogs_with_geometry(
         )
         .await;
     }
-    let (index_workers, not_built) =
-        count_index::start(index_plan, config.count_index_builder_budget_bytes, 1);
+    let (index_workers, not_built) = count_index::start(
+        index_plan,
+        config.count_index_builder_budget_bytes,
+        1,
+        config.count_index_report.as_ref(),
+    );
     let mut sink = PartSink {
         store,
         bucket,
@@ -4752,6 +4756,7 @@ async fn merge_in_unit(
         index_plan,
         config.count_index_builder_budget_bytes,
         level2_workers,
+        config.count_index_report.as_ref(),
     );
     let mut index_workers = index_workers.into_iter();
     let stop = Arc::new(LevelStop::new(2));
@@ -6249,11 +6254,11 @@ struct PartSink<'a> {
     /// The level-2 stop token of a range worker, checked before every part
     /// PUT; `None` everywhere else.
     stop: Option<&'a LevelStop>,
-    /// The count-index builder every encode of a published part stages into
+    /// The count-index builder each published part's counts are staged into
     /// (docs/adrs/5255-persistent-count-index.md decision 7); `None` with
     /// `count_index_build` off, on a level-1 run, on every merge that is not
     /// compaction of a logs output, and when the share was too small to start
-    /// a builder.
+    /// a builder. A stored-target probe stages nothing into it.
     count_index: Option<CountIndexWorker>,
 }
 
@@ -6370,6 +6375,14 @@ impl PartLanding<'_> {
     }
 }
 
+/// Counts one encode of a published part's bytes in the count-index report,
+/// on a sink that builds an index (`worker` is its builder).
+fn note_published_encode(config: &CompactorConfig, worker: Option<&CountIndexWorker>) {
+    if let (Some(report), Some(_)) = (config.count_index_report.as_ref(), worker) {
+        report.note_published_encode();
+    }
+}
+
 /// A closed part waiting for its encode and its PUT.
 struct PendingPart {
     encoded: PendingEncode,
@@ -6380,13 +6393,13 @@ struct PendingPart {
     /// The builder's record bytes, charged as writer bytes in flight until
     /// the part is PUT.
     charged: u64,
-    /// The counts the encode producing these bytes stages; `None` where no
-    /// count index is built.
+    /// The counts staged for these bytes, by their encode or read back from
+    /// a closing probe's bytes; `None` where no count index is built.
     staging: Option<StagingSlot>,
 }
 
 /// A stored-target probe's bytes, reused as the closing object, and the
-/// counts that probe staged.
+/// counts read back from them.
 type PreEncoded = ((Vec<u8>, WriteStats), Option<StagingSlot>);
 
 /// A closed part's encoded object and stats, or the task producing them.
@@ -6482,11 +6495,12 @@ impl PartSink<'_> {
                     t.set_probe_bytes(part.estimate);
                 }
                 // The probe encode runs on the read gate (ADR-1702), sized by
-                // the part's stored-size estimate. Its counts are staged
-                // beside its bytes (ADR-5255 decision 7).
-                let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
-                let probe_job =
-                    part.encode_clone_job(*self.input_set_hash, self.part_index, staging.clone());
+                // the part's stored-size estimate. It stages no counts: most
+                // probes leave the part open, and the one that closes it has
+                // its bytes read back below (ADR-5255 decision 7).
+                let probe_job = part.encode_clone_job(*self.input_set_hash, self.part_index);
+                part.probes += 1;
+                note_published_encode(self.config, self.count_index.as_ref());
                 let probe = self
                     .config
                     .read_gate
@@ -6507,10 +6521,27 @@ impl PartSink<'_> {
                 let (object, stats) = probe?;
                 let encoded = object.len() as u64;
                 if encoded >= stored_target {
+                    // The closing probe's bytes are the ones PUT, so its
+                    // counts are read back from them, on the read gate like
+                    // the encode, without encoding the part again.
+                    let staging = self
+                        .count_index
+                        .as_ref()
+                        .and_then(CountIndexWorker::stage_read_back);
+                    let object = match staging.clone() {
+                        Some(slot) => {
+                            self.config
+                                .read_gate
+                                .run(ReadSite::Compaction, part.stored_estimate, move || {
+                                    count_index::stage_object(&slot, &object);
+                                    object
+                                })
+                                .await?
+                        }
+                        None => object,
+                    };
                     stored_close = Some(((object, stats), staging));
                 } else {
-                    // A probe that does not close discards its staging now.
-                    drop(staging);
                     part.schedule_next_probe(encoded, stored_target);
                 }
             }
@@ -6536,10 +6567,10 @@ impl PartSink<'_> {
     /// `pre_encoded` reuses the bytes a stored-target probe already produced for
     /// this part; `None` (a memory-target close or the trailing part) encodes
     /// the part here, consuming its records so no clone is made on the common
-    /// path. The counts committed for the part are those staged by the encode
-    /// whose bytes are PUT: the probe's staging with its bytes, else the
-    /// closing encode's (ADR-5255 decision 7, "Counts follow the bytes that
-    /// are PUT").
+    /// path. The counts committed for the part describe the bytes that are
+    /// PUT: those read back from the probe's bytes, else those the closing
+    /// encode staged (ADR-5255 decision 7, "Counts follow the bytes that are
+    /// PUT").
     async fn flush(&mut self, pre_encoded: Option<PreEncoded>) -> Result<()> {
         // The `if let` (rather than an `unwrap`/`expect`) keeps the critical
         // path free of a panic path; a `None` here is a no-op, not a lie.
@@ -6553,6 +6584,13 @@ impl PartSink<'_> {
             // (ADR-0873 decision 3), stamped against the closed part's own row
             // count in `finalize_part`.
             let declared_accum = std::mem::take(&mut builder.declared_accum);
+            #[cfg(test)]
+            if let (Some(report), Some(_)) = (
+                self.config.count_index_report.as_ref(),
+                self.count_index.as_ref(),
+            ) {
+                report.note_part_probes(self.part_index, builder.probes);
+            }
             if self.run.is_some() {
                 let encoded = match pre_encoded {
                     Some((enc, _)) => PendingEncode::Ready(enc),
@@ -6566,6 +6604,7 @@ impl PartSink<'_> {
                     Some((enc, staging)) => (PendingEncode::Ready(enc), staging),
                     None => {
                         let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
+                        note_published_encode(self.config, self.count_index.as_ref());
                         let task = self.spawn_encode(builder, staging.clone());
                         (PendingEncode::Task(task), staging)
                     }
@@ -6591,6 +6630,7 @@ impl PartSink<'_> {
                     let size = builder.stored_estimate;
                     let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
                     let job_staging = staging.clone();
+                    note_published_encode(self.config, self.count_index.as_ref());
                     let encoded = self
                         .config
                         .read_gate
@@ -7397,6 +7437,8 @@ struct PartBuilder {
     /// past a probe that found the part still short of the target, so probing is
     /// a few encodes per part, not one per record.
     next_probe_stored: u64,
+    /// The stored-target probes run on this part so far.
+    probes: u64,
     /// The streams whose STREAM_DIR entry this part has already been charged for
     /// in `stored_estimate`. A set rather than a "did the stream change" check so
     /// the charge is once per distinct stream whatever order records arrive in;
@@ -7429,6 +7471,7 @@ impl PartBuilder {
             estimate: 0,
             stored_estimate: 0,
             next_probe_stored: 0,
+            probes: 0,
             charged_streams: BTreeSet::new(),
             min_stream: None,
             max_stream: None,
@@ -7531,13 +7574,12 @@ impl PartBuilder {
     /// byte-identical to what [`Self::into_encoded`] would produce for the same
     /// `part_index`, the encode being deterministic).
     ///
-    /// `staging`, when given, receives the encode's per-block body-token
-    /// counts (docs/adrs/5255-persistent-count-index.md decision 7).
+    /// It stages no count-index counts: a probe that closes the part has them
+    /// read back from its bytes ([`count_index::stage_object`]).
     fn encode_clone_job(
         &self,
         input_set_hash: [u8; 32],
         part_index: u32,
-        staging: Option<StagingSlot>,
     ) -> impl FnOnce() -> Result<(Vec<u8>, WriteStats)> + Send + 'static {
         let identity = self.identity;
         let indexed_fields = self.indexed_fields.clone();
@@ -7552,13 +7594,14 @@ impl PartBuilder {
                 &writer,
                 records,
             )?;
-            Self::finish_part(w, &input_set_hash, part_index, staging)
+            Self::finish_part(w, &input_set_hash, part_index, None)
         }
     }
 
     /// Encode this part, consuming the builder (no clone). Used to close a part
-    /// on the memory split target, or the trailing part. `staging` is as for
-    /// [`Self::encode_clone_job`].
+    /// on the memory split target, or the trailing part. `staging`, when
+    /// given, receives the encode's per-block body-token counts
+    /// (docs/adrs/5255-persistent-count-index.md decision 7).
     fn into_encoded(
         self,
         input_set_hash: &[u8; 32],
