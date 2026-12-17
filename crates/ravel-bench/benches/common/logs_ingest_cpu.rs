@@ -2099,6 +2099,10 @@ pub struct RunReport {
     /// `ravel_ingest::buffer_memory_backstop_bytes` resolves it for this run's
     /// config and budget; a number for an unlimited budget too.
     pub backstop_bytes: usize,
+    /// Write gate permits the run used.
+    pub write_permits: usize,
+    /// Write gate inline floor in bytes the run used.
+    pub write_inline_floor_bytes: u64,
     /// Highest estimated in-flight bytes the shared budget held.
     pub budget_peak_bytes: u64,
     /// Requests the shared budget shed at its ceiling.
@@ -2197,6 +2201,8 @@ pub fn run(
         target_bytes,
         budget_limit_bytes: timed.budget_limit_bytes,
         backstop_bytes,
+        write_permits: timed.write_permits,
+        write_inline_floor_bytes: timed.write_inline_floor_bytes,
         budget_peak_bytes: timed.budget_peak_bytes,
         budget_sheds: timed.budget_sheds,
         clients: cfg.clients,
@@ -2264,6 +2270,8 @@ impl StageClockTotals {
 }
 
 struct Timed {
+    write_permits: usize,
+    write_inline_floor_bytes: u64,
     http_failures: usize,
     process_cpu_ns: u64,
     wall_ns: u64,
@@ -2374,6 +2382,8 @@ async fn timed_run(
     }
     let readback = readback(store.as_ref(), fixture.config.shards).await?;
     Ok(Timed {
+        write_permits: permits.write,
+        write_inline_floor_bytes: permits.write_inline_floor_bytes,
         http_failures: failures.load(Ordering::Relaxed),
         process_cpu_ns,
         wall_ns,
@@ -2692,7 +2702,7 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             None => missing(row, "build with --features stage-timing"),
         }
     };
-    let by_name: HashMap<&str, StageFigure> = [
+    let figures: Vec<StageFigure> = [
         replayed(
             "request_decode",
             replay.decode_ns,
@@ -2773,13 +2783,21 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
     ]
     .into_iter()
     .chain(CPU_STAGE_ROWS.iter().map(|(row, _, _)| cpu(row)))
-    .map(|f| (f.name, f))
     .collect();
-    let mut by_name = by_name;
-    EXPECTED_STAGES
-        .iter()
-        .filter_map(|name| by_name.remove(name))
-        .collect()
+    order_stages(figures)
+}
+
+/// Orders figures by each name's index in `EXPECTED_STAGES`, unknown names
+/// last. Nothing is dropped or merged, so `stage_figures_once` still sees a
+/// row the producer emitted twice or one it should not have emitted.
+pub fn order_stages(mut figures: Vec<StageFigure>) -> Vec<StageFigure> {
+    figures.sort_by_key(|f| {
+        EXPECTED_STAGES
+            .iter()
+            .position(|name| *name == f.name)
+            .unwrap_or(usize::MAX)
+    });
+    figures
 }
 
 // ---------------------------------------------------------------------------
@@ -3209,6 +3227,29 @@ fn account_named(r: &RunReport, name: &str) -> Option<Account> {
     accounts(r).into_iter().find(|a| a.name == name)
 }
 
+/// Why the run could not have produced a `page_tasks_cpu` sample, when it
+/// could not. A page task needs a permit beside the one the flush's own job
+/// holds, so fewer than two write permits rule it out. Only a flush whose
+/// input reaches the write gate's inline floor splits into page jobs, and a
+/// flush input is bounded by the buffer memory backstop, so a backstop under
+/// the floor rules it out too.
+fn page_tasks_impossible(r: &RunReport) -> Option<String> {
+    if r.write_permits < 2 {
+        return Some(format!(
+            "{} write permit(s): a page task needs a permit besides the flush job's own",
+            r.write_permits
+        ));
+    }
+    if (r.backstop_bytes as u64) < r.write_inline_floor_bytes {
+        return Some(format!(
+            "buffer backstop {} bytes is below the write gate inline floor {} bytes, \
+             so every flush encodes inline",
+            r.backstop_bytes, r.write_inline_floor_bytes
+        ));
+    }
+    None
+}
+
 /// The five task rows partition process CPU: each must be measured with
 /// samples, the rows must not sum above process CPU, and what they leave
 /// must fall in the shape's band.
@@ -3223,6 +3264,9 @@ fn cpu_tasks_check(r: &RunReport) -> Check {
             format!("no remainder band is set for the {} shape", r.shape.name()),
         );
     };
+    if let Some(why) = page_tasks_impossible(r) {
+        return not_evaluated(NAME, why);
+    }
     let mut problems = Vec::new();
     for name in CPU_TASK_ROWS {
         match r.stages.iter().find(|s| s.name == name) {

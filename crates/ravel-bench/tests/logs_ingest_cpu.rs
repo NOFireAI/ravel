@@ -968,6 +968,8 @@ fn fixed_report() -> RunReport {
         target_bytes: DEFAULT_TARGET_BYTES as usize,
         budget_limit_bytes: None,
         backstop_bytes: 64 << 20,
+        write_permits: 8,
+        write_inline_floor_bytes: 1 << 20,
         budget_peak_bytes: 1,
         budget_sheds: 0,
         clients: 1,
@@ -1289,6 +1291,95 @@ fn cpu_tasks_account_fails_outside_its_remainder_band() {
     }
 }
 
+/// An empty `page_tasks_cpu` row fails the check when the run could have
+/// produced page tasks, and leaves it not evaluated, with the reason, when it
+/// could not: fewer than two write permits, or a buffer backstop under the
+/// write gate's inline floor.
+#[test]
+fn an_empty_page_task_row_fails_only_when_page_tasks_were_possible() {
+    let mut possible = fixed_report();
+    set_row(&mut possible, "page_tasks_cpu", 0, 0);
+    let c = cpu_tasks_check(&possible);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert!(
+        c.detail.ends_with(": page_tasks_cpu has no samples"),
+        "{c:?}"
+    );
+
+    // The floor equal to the backstop still lets a full buffer split.
+    let mut at_floor = possible.clone();
+    at_floor.write_inline_floor_bytes = at_floor.backstop_bytes as u64;
+    let c = cpu_tasks_check(&at_floor);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+
+    let mut one = possible.clone();
+    one.write_permits = 1;
+    let c = cpu_tasks_check(&one);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: 1 write permit(s): a page task needs a permit besides the flush job's own"
+    );
+    let mut two = possible.clone();
+    two.write_permits = 2;
+    let c = cpu_tasks_check(&two);
+    assert!(
+        c.evaluated && !c.ok,
+        "two permits allow one page task: {c:?}"
+    );
+
+    let mut small = possible.clone();
+    small.backstop_bytes = (1 << 20) - 1;
+    let c = cpu_tasks_check(&small);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: buffer backstop 1048575 bytes is below the write gate inline floor \
+         1048576 bytes, so every flush encodes inline"
+    );
+    assert_eq!(failed(&small), Vec::<&str>::new());
+}
+
+/// `stage_figures` orders its rows without removing any: a row emitted twice
+/// and a name outside `EXPECTED_STAGES` both survive, and `stage_figures_once`
+/// reports each.
+#[test]
+fn ordering_stage_rows_keeps_duplicates_and_unknown_names() {
+    let report = fixed_report();
+    let mut shuffled = report.stages.clone();
+    shuffled.reverse();
+    let ordered = logs_ingest_cpu::order_stages(shuffled.clone());
+    let names: Vec<&str> = ordered.iter().map(|s| s.name).collect();
+    assert_eq!(names, EXPECTED_STAGES.to_vec());
+
+    let dup = report
+        .stages
+        .iter()
+        .find(|s| s.name == "route")
+        .expect("route")
+        .clone();
+    let mut unknown = dup.clone();
+    unknown.name = "not_a_stage";
+    shuffled.push(dup);
+    shuffled.push(unknown);
+    let ordered = logs_ingest_cpu::order_stages(shuffled);
+    assert_eq!(ordered.len(), EXPECTED_STAGES.len() + 2);
+    assert_eq!(ordered.last().expect("last").name, "not_a_stage");
+    assert_eq!(ordered.iter().filter(|s| s.name == "route").count(), 2);
+
+    let mut bad = report;
+    bad.stages = ordered;
+    let c = checks(&bad)
+        .into_iter()
+        .find(|c| c.name == "stage_figures_once")
+        .expect("check");
+    assert!(!c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "route present 2 times; not_a_stage not an expected stage"
+    );
+}
+
 /// A shape with no band, and a report from a build without stage-timing,
 /// leave both new checks not evaluated and passing.
 #[test]
@@ -1318,7 +1409,17 @@ fn the_cpu_checks_are_not_evaluated_without_a_band_or_the_feature() {
         assert!(c.detail.contains("stage-timing"), "{c:?}");
     }
     let table = report_table(&off);
-    assert!(table.contains("n/e  cpu_tasks_remainder_in_band") || table.contains("n/e "));
+    let line = table
+        .lines()
+        .find(|l| l.starts_with("check cpu_tasks_remainder_in_band "))
+        .expect("the table lists the check");
+    assert_eq!(
+        line,
+        format!(
+            "check {:<34} n/e  not evaluated: build with --features stage-timing",
+            "cpu_tasks_remainder_in_band"
+        )
+    );
     let json = report_json(&off);
     let listed = json["checks"].as_array().expect("checks");
     for name in [
@@ -1441,30 +1542,38 @@ fn a_stage_timing_run_measures_every_task_row_and_partitions_cpu() {
         cpu_remainder_band: Some((0.0, 1e9)),
         ..small_run(Mode::Buffered, TestHooks::default())
     };
-    // A page task takes a job only when it wins a race against the flush
-    // thread, so a run can see none; five runs make that vanishingly rare.
-    let mut report = None;
-    for _ in 0..5 {
-        let r = run(&fixture, &builds, &cfg).expect("run");
-        let page_tasks = r
-            .stages
-            .iter()
-            .find(|s| s.name == "page_tasks_cpu")
-            .expect("row");
-        let seen = page_tasks.samples > 0;
-        report = Some(r);
-        if seen {
-            break;
-        }
-    }
-    let report = report.expect("a run");
+    // A page task takes a job only when a tokio worker wakes and wins it from
+    // the flush thread, so one run may see none. Both outcomes are asserted.
+    let report = run(&fixture, &builds, &cfg).expect("run");
+    let page_tasks_seen = report
+        .stages
+        .iter()
+        .find(|s| s.name == "page_tasks_cpu")
+        .expect("row")
+        .samples
+        > 0;
     for name in CPU_TASK_ROWS {
         let s = report.stages.iter().find(|s| s.name == name).expect(name);
-        assert!(s.samples > 0, "{name}: {s:?}");
         assert_eq!(s.source.clock(), "thread_cpu", "{name}");
+        if name == "page_tasks_cpu" && !page_tasks_seen {
+            continue;
+        }
+        assert!(s.samples > 0, "{name}: {s:?}");
         if name == "page_tasks_cpu" {
             assert!(s.total_ns.expect("measured") > 0, "{name}: {s:?}");
         }
+    }
+    if !page_tasks_seen {
+        // Page tasks were possible (8 permits, 1 byte floor), so an empty
+        // row is a failure of exactly that problem.
+        let c = cpu_tasks_check(&report);
+        assert!(c.evaluated && !c.ok, "{c:?}");
+        assert!(
+            c.detail.ends_with(": page_tasks_cpu has no samples"),
+            "{c:?}"
+        );
+        assert_eq!(failed(&report), vec!["cpu_tasks_remainder_in_band"]);
+        return;
     }
     let tasks = &accounts(&report)[2];
     assert!(tasks.remainder_ns_per_line() >= 0, "{tasks:?}");

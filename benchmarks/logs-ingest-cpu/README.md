@@ -195,7 +195,7 @@ Each stage row names its source and clock. There are 40 rows, in this order:
 | `shard_actor_cpu` | in-place CPU clock `LogCpuStage::ShardActor`: every poll of the shard actor | thread CPU |
 | `flush_task_cpu` | in-place CPU clock `LogCpuStage::FlushTask`: every poll of a flush task, the encode job carved out | thread CPU |
 | `encode_job_cpu` | in-place CPU clock `LogCpuStage::EncodeJob`: the encode job closure, content hash included | thread CPU |
-| `page_tasks_cpu` | in-place CPU clock `LogCpuStage::PageTasks`: page encode jobs that ran off the encode job's thread; samples are jobs; zero samples below the write gate's inline floor | thread CPU |
+| `page_tasks_cpu` | in-place CPU clock `LogCpuStage::PageTasks`: page encode jobs that ran off the encode job's thread; samples are jobs; zero samples when fewer than two write permits exist, when no flush input reaches the write gate's inline floor, or when no page task wins a job from the flush thread | thread CPU |
 | `encode_row_sort_cpu` | in-place CPU clock `LogCpuStage::RowSort`, nested in `encode_job_cpu` | thread CPU |
 | `encode_pivot_cpu` | in-place CPU clock `LogCpuStage::Pivot`, nested in `encode_job_cpu`, row sort excluded | thread CPU |
 | `enc_sort_group_cpu`, `enc_column_build_cpu`, `enc_page_encode_cpu`, `enc_group_layout_cpu`, `enc_section_zstd_cpu`, `enc_bloom_cpu`, `enc_postings_cpu`, `enc_skip_key_idx_cpu`, `enc_framing_cpu` | in-place CPU clock, the writer thread's nine sections (`LogCpuStage::EncSortGroup` to `EncFraming`), each nested in `encode_job_cpu`; one row each | thread CPU |
@@ -224,7 +224,9 @@ The caller of `run` can pass `RunConfig::probe`, a `WindowProbe`, whose
 whose `end` runs just after the last, so a profiler started and stopped there
 covers the same span as process CPU. `RunConfig::write_permits` and
 `write_inline_floor_bytes` override the write gate the run builds; the tests
-use them to force page tasks at a small size.
+use them to make page tasks possible at a small size; a run can still see
+none, because a page task gets a job only if it wins one from the flush
+thread.
 
 ### Accounts
 
@@ -310,7 +312,8 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
 - every stage row above appears exactly once, and every row that has a
   source has samples. `declared_stats_fold` and `declared_stats_fold_cpu`
   may read zero samples without `--declare-typed-columns`, and
-  `page_tasks_cpu` may read zero samples (the next check needs it);
+  `page_tasks_cpu` may read zero samples (the next check fails on it unless
+  the run could not have produced a page task);
 - rows per object are within the band. Each shape's default band is stated
   for the default flush settings from the size trigger's own estimate,
   which counts the record's stream attribute blob once per record plus body
@@ -333,8 +336,14 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   shape on an AMD EPYC 7R13 Processor, min times 0.88 rounded down and max
   times 1.12 rounded up to a 0.5 µs step). `--cpu-remainder-band LO,HI`
   replaces the band. The check reports `not evaluated` and does not fail when
-  the build lacks stage-timing, or when the shape has no band and no flag
-  gave one;
+  the build lacks stage-timing, when the shape has no band and no flag gave
+  one, or when the run could not have produced a page task: fewer than two
+  write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), or a
+  buffer memory backstop below the write gate's inline floor (a small
+  `--max-ingest-buffer-bytes`). The detail names the reason. Otherwise an
+  empty `page_tasks_cpu` row fails the check. A `--target-bytes` that keeps
+  objects small does not by itself lower the backstop, so such a run is still
+  held to the row;
 - `encode_job_rows_within_parent`: the 13 rows of the `encode_job` account are
   present and their sum does not exceed `encode_job_cpu`. It reports `not
   evaluated`, and does not fail, in a build without stage-timing.
