@@ -33,6 +33,9 @@ ravel-fleet = { workspace = true }
 ravel-object-store = { workspace = true }
 ravel-segment = { workspace = true }
 ravel-logseg = { workspace = true }
+# The count-index builder compaction runs with `count_index_build` on
+# (ADR-5255 decision 7).
+ravel-codec = { workspace = true }
 ravel-rspan = { workspace = true }
 ravel-catalog = { workspace = true }
 ravel-commit = { workspace = true }
