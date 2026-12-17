@@ -2583,6 +2583,13 @@ impl SqlExecutor {
         self.log_fetcher = self.log_fetcher.clone().with_decoded_cache(cache);
     }
 
+    /// Sets [`SqlConfig::count_index_reads`], the server's
+    /// `--count-index-reads` switch (ADR-5255 decision 12), on an executor
+    /// already built.
+    pub fn set_count_index_reads(&mut self, on: bool) {
+        self.config.count_index_reads = on;
+    }
+
     /// The `min_grace_ms` `execute_ddl` passes to
     /// `ravel_pqtable::writer::apply`: [`Self::with_ddl_min_grace_ms`]'s
     /// value, or [`crate::ddl::DEFAULT_MIN_GRACE_MS`] when none was set.
