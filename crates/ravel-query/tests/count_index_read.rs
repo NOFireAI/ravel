@@ -40,10 +40,10 @@ use ravel_proto::commit::v1::{
 };
 use ravel_query::count_index_read::{
     CountIndexOutcome, CountIndexPlan, CountIndexRequest, QueryToken, ScanBlocks, TsWindow,
-    plan_count_index_read,
+    plan_count_index_read, plan_count_index_read_with_tokenizer_check,
 };
 use ravel_query::erasure::{retain_log_records, snapshot_pending_erasure_predicates};
-use ravel_query::{LogSegmentFetcher, PhaseAccounting, QueryPhase};
+use ravel_query::{LogFetchError, LogSegmentFetcher, PhaseAccounting, QueryPhase};
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::logstream::{AttrValue, log_stream_id};
 use ravel_types::{Signal, TenantHash, TimeRange};
@@ -164,6 +164,8 @@ struct IndexSpec {
     /// Objects of one empty block each that OBJECTS lists after the real
     /// ones, served by nothing.
     phantoms: usize,
+    /// Content hashes OBJECTS states in place of the listed objects' own.
+    hashes: Option<Vec<[u8; 32]>>,
 }
 
 impl IndexSpec {
@@ -174,6 +176,7 @@ impl IndexSpec {
             listed: None,
             block_counts: None,
             phantoms: 0,
+            hashes: None,
         }
     }
 
@@ -216,6 +219,11 @@ fn build_index(
     if let Some(counts) = &spec.block_counts {
         for (c, n) in covered.iter_mut().zip(counts) {
             c.block_count = *n;
+        }
+    }
+    if let Some(hashes) = &spec.hashes {
+        for (c, h) in covered.iter_mut().zip(hashes) {
+            c.content_hash = *h;
         }
     }
     for i in 0..spec.phantoms {
@@ -419,9 +427,24 @@ async fn publish_compaction(
     block: usize,
     spec: Option<&IndexSpec>,
 ) -> Output {
+    let objects: Vec<Vec<u8>> = parts.iter().map(|rows| rlog(rows, block)).collect();
+    publish_objects(store, hour, inputs, objects, parts, spec, created()).await
+}
+
+/// [`publish_compaction`] over parts already encoded as `objects` (one per
+/// entry of `parts`, whose rows give each part's record fields), created at
+/// `created_unix_ns`.
+async fn publish_objects(
+    store: &MemoryStore,
+    hour: u32,
+    inputs: &[&CommitRecord],
+    objects: Vec<Vec<u8>>,
+    parts: &[Vec<Row>],
+    spec: Option<&IndexSpec>,
+    created_unix_ns: i64,
+) -> Output {
     let ids = input_ids(inputs);
     let input_set_hash = erasure::compute_compaction_input_set_hash(&ids);
-    let objects: Vec<Vec<u8>> = parts.iter().map(|rows| rlog(rows, block)).collect();
     let index = match spec {
         Some(spec) => Some(write_index(store, hour, input_set_hash, &objects, spec).await),
         None => None,
@@ -441,7 +464,7 @@ async fn publish_compaction(
             .enumerate()
             .map(|(i, (bytes, rows))| part(i, bytes, rows))
             .collect(),
-        created_unix_ns: created(),
+        created_unix_ns,
         superseded_record_key: String::new(),
         count_index: index.as_ref().map(|w| w.reference.clone()),
     };
@@ -622,17 +645,37 @@ fn whole_range(now: i64) -> TimeRange {
     }
 }
 
-async fn plan(
-    store: &Arc<MemoryStore>,
+/// How a test plans: the fetcher's block-range threshold and the
+/// process-start tokenizer check's result.
+#[derive(Clone, Copy)]
+struct PlanOpts {
+    /// `None` keeps the fetcher's default.
+    threshold: Option<u64>,
+    tokenizer_ok: bool,
+}
+
+/// Every fixture object is far below the default threshold, so the tests
+/// that read SKIP_IDX route every object ranged.
+const RANGED: PlanOpts = PlanOpts {
+    threshold: Some(0),
+    tokenizer_ok: true,
+};
+
+async fn plan_on(
+    store: Arc<dyn ObjectStoreBackend>,
     snapshot: &Snapshot,
     parts: &SnapshotParts,
     word: &str,
     window: TsWindow,
-) -> (CountIndexPlan, PhaseAccounting) {
-    let fetcher = LogSegmentFetcher::new(store.clone() as Arc<dyn ObjectStoreBackend>);
+    opts: PlanOpts,
+) -> (Result<CountIndexPlan, LogFetchError>, PhaseAccounting) {
+    let mut fetcher = LogSegmentFetcher::new(store.clone());
+    if let Some(threshold) = opts.threshold {
+        fetcher = fetcher.with_block_range_threshold(threshold);
+    }
     let phases = PhaseAccounting::new();
     let token = QueryToken::from_word(word).expect("one token");
-    let plan = plan_count_index_read(&CountIndexRequest {
+    let req = CountIndexRequest {
         store: store.as_ref(),
         fetcher: &fetcher,
         tenant: TENANT,
@@ -641,10 +684,41 @@ async fn plan(
         token: &token,
         window,
         phases: &phases,
-    })
-    .await
-    .expect("plan");
+    };
+    let plan = if opts.tokenizer_ok {
+        plan_count_index_read(&req).await
+    } else {
+        plan_count_index_read_with_tokenizer_check(&req, false).await
+    };
     (plan, phases)
+}
+
+async fn plan(
+    store: &Arc<MemoryStore>,
+    snapshot: &Snapshot,
+    parts: &SnapshotParts,
+    word: &str,
+    window: TsWindow,
+) -> (CountIndexPlan, PhaseAccounting) {
+    let (plan, phases) = plan_on(store.clone(), snapshot, parts, word, window, RANGED).await;
+    (plan.expect("plan"), phases)
+}
+
+/// Whether a row at `ts` passes `window`, written out here rather than taken
+/// from `TsWindow::contains`, so the reference does not share the reader's
+/// bounds code.
+fn admits(window: TsWindow, ts: i64) -> bool {
+    let lower = match window.lower {
+        Bound::Included(l) => l <= ts,
+        Bound::Excluded(l) => l < ts,
+        Bound::Unbounded => true,
+    };
+    let upper = match window.upper {
+        Bound::Included(u) => ts <= u,
+        Bound::Excluded(u) => ts < u,
+        Bound::Unbounded => true,
+    };
+    lower && upper
 }
 
 /// Rows of `segment` in `blocks` (all when `None`) inside `window` whose body
@@ -672,7 +746,7 @@ async fn count_rows(
         retain_log_records(&mut rows, &predicates);
         n += rows
             .iter()
-            .filter(|r| window.contains(r.ts_ns) && distinct_tokens(&r.body).contains(token))
+            .filter(|r| admits(window, r.ts_ns) && distinct_tokens(&r.body).contains(token))
             .count() as u64;
     }
     n
@@ -689,7 +763,32 @@ async fn execute(
 ) -> u64 {
     assert_lists_disjoint(plan);
     let token = QueryToken::from_word(word).expect("one token");
+    // The caller's half of the verify contract: an object whose real block
+    // count is not the one OBJECTS states voids its output's verify items,
+    // and the output is scanned whole instead.
+    let mut void = BTreeSet::new();
+    for item in &plan.verify {
+        let key = &snapshot.segments[item.segment].data_object_key;
+        let object = store.get(key, GetRange::Full).await.expect("get").data;
+        if blocks_of(&object).len() as u64 != item.listed_blocks {
+            void.insert(item.output);
+        }
+    }
+    let scanned_whole: BTreeSet<usize> = plan
+        .scan
+        .iter()
+        .filter(|s| s.blocks == ScanBlocks::All)
+        .map(|s| s.segment)
+        .collect();
     let mut total = plan.covered_rows;
+    for &output in &void {
+        assert_eq!(plan.outputs[output].covered_rows, 0);
+        for &segment in &plan.outputs[output].segments {
+            if !scanned_whole.contains(&segment) {
+                total += count_rows(store, snapshot, segment, None, token.as_bytes(), window).await;
+            }
+        }
+    }
     for item in &plan.scan {
         let blocks = match &item.blocks {
             ScanBlocks::All => None,
@@ -705,7 +804,7 @@ async fn execute(
         )
         .await;
     }
-    for item in &plan.verify {
+    for item in plan.verify.iter().filter(|v| !void.contains(&v.output)) {
         total += count_rows(
             store,
             snapshot,
