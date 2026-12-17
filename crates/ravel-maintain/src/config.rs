@@ -3072,8 +3072,8 @@ impl CompactorConfig {
         self.grace_ns.saturating_add(self.max_flush_lifetime_ns)
     }
 
-    /// The unreferenced-part age gate: an `l1/` object referenced by no
-    /// compaction record in its bucket is a deletion candidate only once its
+    /// The unreferenced-part age gate: an `l1/` part or `cidx/` count index
+    /// referenced by no record in its bucket is a deletion candidate only once its
     /// `last_modified` age exceeds this (`grace + max_compaction_lifetime`). The `max_compaction_lifetime` term mirrors the abandonment
     /// deadline: a compactor past that deadline never
     /// publishes, so it can never re-reference a part this old.

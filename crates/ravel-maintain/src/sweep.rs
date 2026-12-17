@@ -50,7 +50,11 @@
 //!    parts: a future compaction over the same sealed, content-addressed input
 //!    set will republish the identical keys and name them. The exact branch
 //!    condition is re-verified with a fresh strongly consistent LIST
-//!    immediately before each delete.
+//!    immediately before each delete. A count index under the shard's `cidx/`
+//!    prefix (ADR-5255 decision 8) follows the same rule, named by a
+//!    compaction or rewrite record's field 12 rather than its part list; rule
+//!    2 deletes a superseded record's index with that record's parts, and
+//!    retention deletes every key under a tombstoned bucket's `cidx/` prefix.
 //! 4. **Idempotency marker sweep** (ADR-0051 §5): a `t/<tenant_hash>/<signal>/
 //!    idem/` marker (logs and spans only, ravel-ingest's post-flush dedup
 //!    cache) whose `<ingest_hour>` -- encoded in the key name itself, not read
@@ -130,6 +134,9 @@ use uuid::Uuid;
 use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::{CompactorConfig, NS_PER_HOUR};
+use crate::count_index_gc::{
+    cidx_bucket_prefix, cidx_shard_prefix, compaction_index, parse_cidx_hour, rewrite_index,
+};
 use crate::error::{MaintainError, Result};
 use crate::legal_hold::{Admit, DeleteBatch};
 use crate::reachability::{
@@ -219,7 +226,7 @@ pub struct SweepReport {
     pub quarantine_reaped: usize,
     /// Rule 2: superseded L0 commit records deleted.
     pub superseded_records_deleted: usize,
-    /// Rule 2: superseded L0 data objects deleted.
+    /// Rule 2: superseded L0 data objects, L1 parts and count indexes deleted.
     pub superseded_data_deleted: usize,
     /// Rule 2: deletes the store refused this pass
     /// ([`SupersededSweepOutcome::deletes_refused`]). The refusing chain keeps
@@ -259,7 +266,8 @@ pub struct SweepReport {
     /// ([`SupersededSweepOutcome::chain_groups_held_by_legal_hold`]); feeds
     /// `ravel_maintain_superseded_groups_held_by_legal_hold_total`.
     pub superseded_groups_held_by_legal_hold: usize,
-    /// Rule 3: unreferenced `l1/` part objects deleted.
+    /// Rule 3: unreferenced `l1/` part objects and `cidx/` count indexes
+    /// deleted.
     pub unreferenced_parts_deleted: usize,
     /// Bytes of the objects [`Self::quarantine_reaped`] deleted this pass, from
     /// each reaped object's listed [`ObjectMeta::size`]. Known without an extra
@@ -267,14 +275,16 @@ pub struct SweepReport {
     /// `ravel_maintain_bytes_reclaimed_total`.
     pub quarantine_reaped_bytes: u64,
     /// Bytes of the objects [`Self::unreferenced_parts_deleted`] deleted this
-    /// pass, from each part's listed [`ObjectMeta::size`]. Known without an
-    /// extra request because rule 3 already listed the `l1/` prefix; feeds
+    /// pass, from each object's listed [`ObjectMeta::size`]. Known without an
+    /// extra request because rule 3 already listed the `l1/` and `cidx/`
+    /// prefixes; feeds
     /// `ravel_maintain_bytes_reclaimed_total`.
     pub unreferenced_parts_bytes: u64,
     /// Bytes of the objects [`Self::superseded_data_deleted`] deleted: each L0
     /// data object at its commit record's `object_size`, charged on the pass
     /// that deletes it, and each superseded L1 part at the `object_size` its
-    /// compaction or rewrite record carries, charged on the pass that deletes
+    /// compaction or rewrite record carries (a superseded count index at the
+    /// `size` the record's field 12 carries), charged on the pass that deletes
     /// that record. A part delete that finds nothing still succeeds, so a part
     /// charged on its own delete would be charged again by the next pass
     /// whenever the record naming it was refused. Rule 2 already read those
@@ -1139,8 +1149,8 @@ pub struct SupersededSweepOutcome {
     /// Superseded commit, compaction, and rewrite records deleted (or, under
     /// `dry_run`, that would have been).
     pub records_deleted: usize,
-    /// Superseded data objects and L1 parts deleted (or, under `dry_run`, that
-    /// would have been).
+    /// Superseded data objects, L1 parts and count indexes deleted (or, under
+    /// `dry_run`, that would have been).
     pub data_deleted: usize,
     /// Objects (records plus data) held this pass because the live catalog HEAD
     /// snapshot still names them: a query over that hour would fail closed if
@@ -3257,12 +3267,14 @@ impl ChainLink {
     }
 
     /// This generation's output L1 part keys, their snapshot identities, and
-    /// each part's `object_size` as the record carries it.
+    /// each part's `object_size` as the record carries it, then the count
+    /// index its field 12 names, if any, at the `size` the reference carries
+    /// (ADR-5255 decision 8: the index goes with its record's parts).
     fn part_targets(&self) -> Result<Vec<(String, SnapshotObject, u64)>> {
-        match self {
+        let (mut targets, index) = match self {
             ChainLink::Compaction(record) => {
                 let input_set_hash = input_set_hash_array(&record.input_set_hash)?;
-                record
+                let parts = record
                     .parts
                     .iter()
                     .map(|part| {
@@ -3277,11 +3289,12 @@ impl ChainLink {
                             part.object_size,
                         ))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?;
+                (parts, compaction_index(record)?)
             }
             ChainLink::Rewrite(record) => {
                 let input_set_hash = input_set_hash_array(&record.input_set_hash)?;
-                record
+                let parts = record
                     .parts
                     .iter()
                     .map(|part| {
@@ -3296,9 +3309,12 @@ impl ChainLink {
                             part.object_size,
                         ))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?;
+                (parts, rewrite_index(record)?)
             }
-        }
+        };
+        targets.extend(index.map(|index| (index.key, index.object, index.size)));
+        Ok(targets)
     }
 
     /// The raw-L0 input groups this generation superseded, one per input still
@@ -3817,13 +3833,13 @@ pub async fn sweep_unreferenced_parts(
 
 /// Shared implementation behind [`sweep_unreferenced_parts`] (whole-shard,
 /// `hours: None`) and [`sweep_shard_zoned`] (hour-scoped, `hours: Some(_)`).
-/// When scoped, both the commit-prefix listing that builds the reference map
-/// and the `l1/` listing are restricted to `hours`: an interior bucket this
-/// tick's zone recomputation skipped is never listed by either.
+/// When scoped, the commit-prefix listing that builds the reference map and the
+/// `l1/` and `cidx/` listings are restricted to `hours`: an interior bucket this
+/// tick's zone recomputation skipped is never listed by any of them.
 ///
-/// Returns the count of deleted parts and their total bytes, summed from each
-/// part's listed [`ObjectMeta::size`] (no extra request; the size comes from the
-/// `l1/` LIST this pass already issues).
+/// Returns the count of deleted parts and count indexes and their total bytes,
+/// summed from each object's listed [`ObjectMeta::size`] (no extra request; the
+/// size comes from the `l1/` and `cidx/` LISTs this pass already issues).
 #[allow(clippy::too_many_arguments)]
 async fn sweep_unreferenced_parts_impl(
     store: &dyn ObjectStoreBackend,
@@ -3840,14 +3856,29 @@ async fn sweep_unreferenced_parts_impl(
     let (referenced, tombstoned) =
         bucket_reference_map_scoped(store, tenant, signal, shard, hours).await?;
 
-    let objects = list_l1_scoped(store, tenant, signal, shard, hours).await?;
+    let mut candidates: Vec<(ObjectMeta, u32)> = Vec::new();
+    for meta in list_l1_scoped(store, tenant, signal, shard, hours).await? {
+        let bucket = keys::parse_l1_part_key(&meta.key)?.ingest_hour_bucket;
+        candidates.push((meta, bucket));
+    }
+    // Count indexes (ADR-5255 decision 8) follow the same rule as the parts
+    // beside them: a record names the key or it is unreferenced.
+    let cidx_prefix = cidx_shard_prefix(tenant, signal, shard)?;
+    for meta in list_cidx_scoped(store, tenant, signal, shard, hours).await? {
+        match parse_cidx_hour(&cidx_prefix, &meta.key) {
+            Some(bucket) => candidates.push((meta, bucket)),
+            None => tracing::warn!(
+                key = %meta.key,
+                "unreferenced part sweep: a key under cidx/ is not a count index key; \
+                 this rule never deletes it"
+            ),
+        }
+    }
     let mut deleted = 0usize;
     let mut deleted_bytes = 0u64;
-    // The pass's part deletes are one delete batch (#4501).
+    // The pass's part and index deletes are one delete batch (#4501).
     let mut batch = DeleteBatch::new(lease, tenant, "unreferenced part sweep");
-    for meta in objects {
-        let parsed = keys::parse_l1_part_key(&meta.key)?;
-        let bucket = parsed.ingest_hour_bucket;
+    for (meta, bucket) in candidates {
         let Some(branch) = classify_part(&meta.key, bucket, &referenced, &tombstoned) else {
             continue;
         };
@@ -3945,6 +3976,9 @@ async fn bucket_reference_map_scoped(
                 for part in &record.parts {
                     set.insert(keys::reconstruct_l1_part_key(&record, part)?);
                 }
+                if let Some(index) = compaction_index(&record)? {
+                    set.insert(index.key);
+                }
             }
             // A selective-erasure rewrite record (ADR-0064 decision 3) names
             // live L1 output parts exactly as a compaction record does. They
@@ -3955,6 +3989,9 @@ async fn bucket_reference_map_scoped(
                 let set = referenced.entry(record.ingest_hour_bucket).or_default();
                 for part in &record.parts {
                     set.insert(keys::reconstruct_rewrite_part_key(&record, part)?);
+                }
+                if let Some(index) = rewrite_index(&record)? {
+                    set.insert(index.key);
                 }
             }
             BucketEntry::Tombstone(pk) => {
@@ -5160,6 +5197,28 @@ async fn list_l1_scoped(
             let mut metas = Vec::new();
             for hour in hs {
                 let prefix = l1_hour_prefix(tenant, signal, shard, *hour)?;
+                metas.extend(list_all(store, &prefix).await?);
+            }
+            Ok(metas)
+        }
+    }
+}
+
+/// List a shard's count-index objects (ADR-5255 decision 8), scoped exactly
+/// as [`list_l1_scoped`] scopes the parts beside them.
+async fn list_cidx_scoped(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantHash,
+    signal: Signal,
+    shard: u32,
+    hours: Option<&[u32]>,
+) -> Result<Vec<ObjectMeta>> {
+    match hours {
+        None => Ok(list_all(store, &cidx_shard_prefix(tenant, signal, shard)?).await?),
+        Some(hs) => {
+            let mut metas = Vec::new();
+            for hour in hs {
+                let prefix = cidx_bucket_prefix(tenant, signal, shard, *hour)?;
                 metas.extend(list_all(store, &prefix).await?);
             }
             Ok(metas)
