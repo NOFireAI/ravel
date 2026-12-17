@@ -134,7 +134,7 @@ REQUIRED_COMPARATORS="prometheus victoriametrics mimir"
 # change.
 COMPOSE_EXPECTED_IMAGE_COUNT=7
 
-# Of those five, the number that must carry a digest pin: every image except
+# Of those seven, the number that must carry a digest pin: every image except
 # the two ravel.yml references matched by METRICSBENCH_RAVEL_IMAGE_REF below.
 # Unchanged at 5 by ravel.yml. Update deliberately alongside
 # COMPOSE_EXPECTED_IMAGE_COUNT.
