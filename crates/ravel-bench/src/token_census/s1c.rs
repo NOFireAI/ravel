@@ -1934,6 +1934,10 @@ pub struct S1cOutput {
     pub end_closed_parts: u64,
     /// Exact-encode probes the merge ran, whether or not one closed a part.
     pub probes_run: u64,
+    /// The merge tracker's memory-target closes, reported, not gated: on the
+    /// two-level route it also counts level-1 scratch runs closing at their
+    /// run target.
+    pub tracker_memory_target_flushes: u64,
     /// The ranges the output's parts were cut into: the two-level merge's
     /// count, or, when larger, the runs of consecutive part indexes.
     pub ranges: u64,
@@ -2003,7 +2007,7 @@ impl S1cOutput {
             "s1c_output shard={} hour={} source_objects={} inputs={} input_rows_max={} \
              ts_fallback_rows={} out_of_hour_rows={} rows={} blocks={} parts={} \
              memory_closed_parts={} probe_closed_parts={} end_closed_parts={} probes_run={} \
-             ranges={} route={} level1_groups={} \
+             tracker_memory_target_flushes={} ranges={} route={} level1_groups={} \
              builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
              merge_peak_bytes={} mismatches={} index_bytes={} peak_staged_bytes={} \
@@ -2022,6 +2026,7 @@ impl S1cOutput {
             self.probe_closed_parts,
             self.end_closed_parts,
             self.probes_run,
+            self.tracker_memory_target_flushes,
             self.ranges,
             self.route.name(),
             self.level1_groups,
@@ -2526,6 +2531,7 @@ async fn analyse(
         probe_closed_parts: closes.probe,
         end_closed_parts: closes.end,
         probes_run: run.tracker.probes_run(),
+        tracker_memory_target_flushes: run.tracker.memory_target_flushes(),
         ranges: report.level2_ranges.max(part_index_runs(&indexes)),
         route: if two_level {
             S1cRoute::TwoLevel
@@ -3907,7 +3913,7 @@ mod tests {
         assert!(parse_cell("B").is_err());
     }
 
-    fn out_with(parts: u64, probe: u64, ranges: u64) -> S1cOutput {
+    fn out_with(parts: u64, memory: u64, probe: u64) -> S1cOutput {
         S1cOutput {
             output: OutputKey {
                 shard: 0,
@@ -3923,10 +3929,12 @@ mod tests {
             blocks: 0,
             part_blocks: Vec::new(),
             parts,
+            memory_closed_parts: memory,
             probe_closed_parts: probe,
-            memory_closed_parts: 0,
+            end_closed_parts: parts - memory - probe,
             probes_run: probe,
-            ranges,
+            tracker_memory_target_flushes: memory,
+            ranges: 1,
             route: S1cRoute::Single,
             level1_groups: 0,
             builders: 1,
@@ -3950,74 +3958,106 @@ mod tests {
             cpu_off_s: Vec::new(),
             compaction_cpu_on_s: Vec::new(),
             encode_cpu_s: Vec::new(),
+            grant: None,
             index: None,
             census_passing: Vec::new(),
         }
     }
 
-    /// One end-of-range part per range is allowed: an output of 3 ranges
-    /// whose 7 parts are 4 probe-closed and 3 range ends is `probe`; one more
-    /// part that did not close on the probe is `mixed`.
+    /// The cell's part closing names which targets closed its published
+    /// parts, end-of-range parts aside.
     #[test]
-    fn part_closing_allows_one_end_per_range() {
+    fn part_closing_names_the_targets_that_closed_parts() {
         let cell = |outputs| S1cCell {
             geometry: S1cGeometry::production(false, Some(32 << 30), std::env::temp_dir(), None),
             live_bytes: 0,
             outputs,
         };
-        assert_eq!(cell(vec![out_with(7, 4, 3)]).part_closing(), "probe");
-        assert_eq!(cell(vec![out_with(8, 4, 3)]).part_closing(), "mixed");
+        assert_eq!(cell(vec![out_with(7, 0, 4)]).part_closing(), "probe");
+        assert_eq!(cell(vec![out_with(8, 1, 4)]).part_closing(), "mixed");
         assert_eq!(
-            cell(vec![out_with(7, 0, 3)]).part_closing(),
+            cell(vec![out_with(7, 4, 0)]).part_closing(),
             "memory_target"
         );
+        assert_eq!(cell(vec![out_with(3, 0, 0)]).part_closing(), "end_only");
         assert_eq!(part_index_runs(&[0, 1, 2, 10, 11, 20]), 3);
         assert_eq!(part_index_runs(&[]), 0);
     }
 
-    /// The part-closing row is GO only when no probe ran and every part but
-    /// the last of each range closed on the memory target: a two-level
-    /// output of 3 ranges and 7 parts goes with 4 memory-closed, a
-    /// single-level one of 4 parts with 3. A probe run, a probe-closed part,
-    /// a part short of the memory target, or no output at all is STOP.
+    /// The part-closing row is GO only when no published part of any output
+    /// closed on a probe, whatever the memory and end counts, the probes run
+    /// or the ranges; one probe-closed part, or no output at all, is STOP.
     #[test]
-    fn part_closing_row_goes_only_on_memory_closed_parts() {
-        let c = |parts, memory, probe, probes, ranges| S1cPartClosing {
+    fn part_closing_row_stops_only_on_a_probe_closed_part() {
+        let c = |parts, memory, probe, end, probes, ranges| S1cPartClosing {
             output: "0/1".to_string(),
             parts,
             memory_closed_parts: memory,
             probe_closed_parts: probe,
+            end_closed_parts: end,
             probes_run: probes,
             ranges,
         };
-        let (line, d) = part_closing_row(&[c(4, 3, 0, 0, 1), c(7, 4, 0, 0, 3)]);
+        let (line, d) = part_closing_row(&[c(4, 3, 0, 1, 0, 1), c(7, 3, 0, 4, 2, 3)]);
         assert_eq!(d, Decision::Go, "{line}");
         assert!(
             line.starts_with(
-                "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
-                 memory_closed_parts=7 parts=11 outputs=2 ranges=4 "
+                "ci_decide s1c.part_closing GO probe_closed_parts=0 memory_closed_parts=6 \
+                 end_closed_parts=5 parts=11 outputs=2 probes_run=2 "
             ),
             "{line}"
         );
         assert!(
             line.ends_with(
                 "by output: 0/1=parts:4,memory:3,probe:0,end:1,probes:0,ranges:1,\
-                 0/1=parts:7,memory:4,probe:0,end:3,probes:0,ranges:3)"
+                 0/1=parts:7,memory:3,probe:0,end:4,probes:2,ranges:3)"
             ),
             "{line}"
         );
-        for bad in [
-            c(4, 3, 0, 1, 1),
-            c(4, 2, 1, 1, 1),
-            c(4, 2, 0, 0, 1),
-            c(7, 6, 0, 0, 3),
-        ] {
-            let (line, d) = part_closing_row(&[c(4, 3, 0, 0, 1), bad.clone()]);
-            assert_eq!(d, Decision::Stop, "{bad:?}: {line}");
-        }
+        let bad = c(4, 2, 1, 1, 1, 1);
+        let (line, d) = part_closing_row(&[c(4, 3, 0, 1, 0, 1), bad]);
+        assert_eq!(d, Decision::Stop, "{line}");
         let (line, d) = part_closing_row(&[]);
         assert_eq!(d, Decision::Stop, "{line}");
         assert!(line.ends_with("by output: none)"), "{line}");
+    }
+
+    /// A part closes on the memory target when its records' estimates sum
+    /// to it, else on a probe at the stored target's bytes, else at its
+    /// range's end; the counts must agree with the merge's own.
+    #[test]
+    fn part_close_reads_the_target_from_the_part() {
+        let r = LogRecord {
+            stream_id: LogStreamId([0; 16]),
+            stream_attrs: Vec::new(),
+            ts_ns: 0,
+            observed_ts_ns: 0,
+            severity_num: 9,
+            severity_text: String::new(),
+            body: "x".repeat(100),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        };
+        let one = estimate_record(&r);
+        let recs = vec![r.clone(), r];
+        assert_eq!(part_close(&recs, 10, 2 * one, 5), PartClose::MemoryTarget);
+        assert_eq!(part_close(&recs, 10, 2 * one + 1, 10), PartClose::StoredProbe);
+        assert_eq!(part_close(&recs, 9, 2 * one + 1, 10), PartClose::End);
+        let tracker = MergeMemoryTracker::new();
+        tracker.note_memory_target_flush();
+        tracker.note_memory_target_flush();
+        let closes = PartCloses {
+            memory: 1,
+            probe: 0,
+            end: 1,
+        };
+        assert!(closes.check(&tracker, true).is_ok());
+        let e = closes.check(&tracker, false).unwrap_err();
+        assert!(e.contains("single-level"), "{e}");
+        tracker.note_stored_target_flush();
+        assert!(closes.check(&tracker, true).is_err());
     }
 
     #[test]

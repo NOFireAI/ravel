@@ -11,9 +11,11 @@ use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
     ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
     S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
-    SeededOutput, exactness_mismatches, part_closing_row, run_output, s1c_complete, s1c_decide,
-    s1c_figure_names, s1c_figures, seed_output,
+    SeededOutput, ServerHost, derive_default_server_parts, exactness_mismatches,
+    part_closing_row, run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
+    seed_output,
 };
+use ravel_maintain::{CountIndexReport, MergeMemoryTracker, RequestLedger};
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
 use ravel_codec::count_index::{CountStream, MIN_SHARE_BYTES, merge_scratch_bytes};
@@ -149,6 +151,7 @@ fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeome
         seed_spill_rows: SEED_SPILL_ROWS,
         level2_workers: None,
         overrides: S1cOverrides::default(),
+        grant: None,
     }
 }
 
@@ -1121,58 +1124,243 @@ fn s1c_cell_presets_the_rows_and_refuses_overrides() {
 
 const GIB: u64 = 1 << 30;
 
-/// The memory target ravel-server resolves at startup with default flags on
-/// a host whose `MemTotal` is `host_memory_bytes`, by the server's own
-/// functions, and the unit concurrency it shares that target over.
-fn server_memory_target(host_memory_bytes: u64) -> (u64, usize) {
-    use clap::Parser;
-    let cli = ravel_server::Cli::try_parse_from(["ravel-server"]).expect("default flags");
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let performance = cli
-        .resolve_performance(ravel_server::config::HostProfile::new(
-            cores,
-            Some(host_memory_bytes),
-            Some(host_memory_bytes),
-            None,
-            None,
-            None,
-        ))
-        .expect("performance defaults");
-    let target = cli
-        .resolve_l1_part_memory_target(
-            &performance,
-            ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION,
-            ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
-        )
-        .expect("memory target");
-    (target.bytes, cli.maintain_unit_concurrency.max(1))
+/// The calibration host: a ravel-server started with default flags on an
+/// n2d-standard-8 logged this host profile at startup (image at main
+/// e47511ee2, 2026-12-17).
+fn calibration_host() -> ServerHost {
+    ServerHost {
+        cores: 8,
+        mem_total_bytes: Some(33_658_269_696),
+        mem_available_bytes: Some(32_392_822_784),
+        own_rss_bytes: Some(20_791_296),
+        cgroup_limit_bytes: None,
+        flags: vec!["cores", "mem_total", "mem_available", "rss", "cgroup_limit"],
+    }
 }
 
-/// The default-server geometry's memory target is the server's own
-/// derivation for the host size, shared over the server's unit concurrency
-/// (4), with the stored target equal to it; `S1cGeometry::production`, which
-/// derives for one merge at a time, gives a different target on the same
-/// host. On a 32 GiB host the server's is 10 GiB of budget over 8 and 4
-/// merges, 320 MiB.
+/// The figures that server logged, the oracle of the tests below.
+const LOGGED_MEMORY_BUDGET: u64 = 30_266_130_432;
+const LOGGED_MERGE_BUDGET: u64 = 8_791_293_952;
+const LOGGED_WRITER_OFF_TARGET: u64 = 274_727_936;
+/// 20 GiB, `merge_cursor_budget_bytes`: a route unit's grant at `k = 1`.
+const ROUTE_CEILING: u64 = 21_474_836_480;
+/// The writer-on target: the logged merge budget less 4 x 160 MiB is
+/// 8,120,205,312, and `/ 8 / 4` is 253,756,416, under the 256 MiB floor.
+const WRITER_ON_TARGET: u64 = 268_435_456;
+
+/// The default-server derivation on the calibration host gives the figures
+/// that server logged: a `derived-available` memory budget of
+/// 30,266,130,432 and, with the index writer off, a part target of
+/// 274,727,936 bound by the memory share of a merge budget of 8,791,293,952
+/// over 4 merges. With the writer on, 4 x 160 MiB is deducted first and the
+/// target is the 256 MiB floor. A host model that takes `MemTotal` less the
+/// reserve and ignores `MemAvailable` derives 313,623,424 on this host, and
+/// 335,544,320 on one of exactly 32 GiB.
 #[test]
-fn default_server_geometry_is_the_servers_derivation() {
-    let dir = std::env::temp_dir();
-    for host in [32 * GIB, 64 * GIB] {
-        let g =
-            S1cGeometry::default_server(Some(host), "flag", dir.clone(), None).expect("derives");
-        let (server_target, server_units) = server_memory_target(host);
-        assert_eq!(g.memory_target_bytes, server_target, "{host}");
-        assert_eq!(g.stored_target_bytes, server_target, "{host}");
-        assert_eq!(g.unit_concurrency(), server_units, "{host}");
-        assert_eq!(server_units, 4);
-        assert_eq!(g.name(), "default_server_parts");
-        let cli = S1cGeometry::production(false, Some(host), dir.clone(), None);
-        assert_ne!(cli.memory_target_bytes, g.memory_target_bytes, "{host}");
-        let server_parts = S1cGeometry::production(true, Some(host), dir.clone(), None);
-        assert_ne!(server_parts.stored_target_bytes, g.stored_target_bytes);
+fn calibration_host_derives_the_logged_targets() {
+    let d = derive_default_server_parts(calibration_host()).expect("derives");
+    assert_eq!(d.memory_budget_bytes, LOGGED_MEMORY_BUDGET);
+    assert_eq!(d.memory_budget_source, "derived-available");
+    assert_eq!(d.unit_concurrency, 4);
+    assert_eq!(d.merge_memory_budget_bytes, Some(LOGGED_MERGE_BUDGET));
+    assert_eq!(d.writer_off_target_bytes, LOGGED_WRITER_OFF_TARGET);
+    assert_eq!(d.writer_off_target_bound, "memory_share");
+    assert_eq!(d.count_index_deduction_bytes, 4 * (160 << 20));
+    assert_eq!(d.memory_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(d.memory_target_bound, "floor");
+    assert_eq!(d.stored_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(
+        (d.steady_plan.reason.label(), d.steady_plan.cores),
+        ("share", 3)
+    );
+    assert_eq!(d.steady_plan.usable_cores, 8);
+    assert!(d.scatter_route_available);
+
+    let g = S1cGeometry::default_server(calibration_host(), std::env::temp_dir(), None)
+        .expect("derives");
+    assert_eq!(g.memory_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(g.stored_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(g.name(), "default_server_parts");
+
+    let total_only = ServerHost {
+        mem_available_bytes: None,
+        own_rss_bytes: None,
+        ..calibration_host()
+    };
+    let d = derive_default_server_parts(total_only.clone()).expect("derives");
+    assert_eq!(d.writer_off_target_bytes, 313_623_424);
+    let d = derive_default_server_parts(ServerHost {
+        mem_total_bytes: Some(32 * GIB),
+        ..total_only
+    })
+    .expect("derives");
+    assert_eq!(d.writer_off_target_bytes, 335_544_320);
+}
+
+/// Seeded inputs whose commit records price the unit as `inputs` of `rows`
+/// rows and `bytes` stored bytes each.
+fn priced_as(mut seeded: SeededOutput, inputs: usize, rows: u64, bytes: u64) -> SeededOutput {
+    seeded.input_records = vec![rows; inputs];
+    seeded.input_object_sizes = vec![bytes; inputs];
+    seeded
+}
+
+/// On the calibration host a steady-state unit of 117,000,000 rows fits the
+/// admission limit at no grant, so the server holds it alone on its CPU
+/// share for the scatter route: the logged `share_route`, a core share of 3
+/// and a unit concurrency of 1, with the whole 20 GiB cursor budget as its
+/// ceiling. A first-hour unit of 3,000 rows fits at `k = 3`: the logged
+/// `share`, a core share of 1 and a unit concurrency of 3. `config()` runs
+/// each output on its grant: the concurrency, the ceiling and a CPU plan
+/// whose core share the merge divides into W1 and W2. The cell geometry
+/// with no grant keeps the server's configured concurrency of 4 and a
+/// quarter of the budget, which is what a run that ignored admission would
+/// use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_server_runs_each_output_on_its_admission_grant() {
+    let g = S1cGeometry::default_server(calibration_host(), std::env::temp_dir(), None)
+        .expect("derives");
+    let tracker = MergeMemoryTracker::new();
+    let (report, ledger) = (CountIndexReport::new(), RequestLedger::new());
+    let ungranted = g.config(true, &report, &tracker, &ledger);
+    assert_eq!(ungranted.unit_concurrency, 4);
+    assert_eq!(
+        ungranted.merge_resident_ceiling_bytes,
+        Some(ROUTE_CEILING / 4)
+    );
+    assert!(ungranted.unit_pacing.is_none());
+
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let seeded = seed_output(tenant(), key, &g, &sources("granted", output_objects(0)))
+        .await
+        .expect("seed");
+    let census_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let route = priced_as(seeded, 117, 1_000_000, 60_000_000);
+    if census_cores < 3 {
+        let e = g.for_output(&route).expect_err("fewer census cores than the grant");
+        assert!(e.contains("W1 and W2 would derive on other cores"), "{e}");
+        return;
     }
-    let g32 = S1cGeometry::default_server(Some(32 * GIB), "flag", dir, None).expect("derives");
-    assert_eq!(g32.memory_target_bytes, 335_544_320);
+    let og = g.for_output(&route).expect("grant");
+    let grant = og.grant.clone().expect("grant");
+    assert_eq!(grant.reason, "share_route", "{grant:?}");
+    assert_eq!(
+        (grant.core_share, grant.unit_concurrency),
+        (3, 1),
+        "{grant:?}"
+    );
+    assert_eq!(
+        (grant.plan_cores, grant.usable_cores, grant.ceiling_bytes),
+        (3, 8, ROUTE_CEILING)
+    );
+    assert!(grant.forced && grant.estimate_secs > grant.limit_secs);
+    let cfg = og.config(true, &report, &tracker, &ledger);
+    assert_eq!(cfg.unit_concurrency, 1);
+    assert_eq!(cfg.merge_resident_ceiling_bytes, Some(ROUTE_CEILING));
+    assert_eq!(S1cGeometry::run_core_share(&cfg), 3);
+    assert_eq!(cfg.level2_workers, None);
+    assert!(!cfg.rlog_scatter_route);
+    assert_eq!(cfg.rlog_memory_target_bytes(), WRITER_ON_TARGET);
+    assert_eq!(cfg.rlog_stored_target_bytes(), WRITER_ON_TARGET);
+    assert_eq!(og.w2_source(), "derived_from_server_grant");
+    assert_eq!(og.w2_warning(), None);
+
+    let first_hour = priced_as(route, 3, 1_000, 100_000);
+    let og = g.for_output(&first_hour).expect("grant");
+    let grant = og.grant.clone().expect("grant");
+    assert_eq!(grant.reason, "share", "{grant:?}");
+    assert_eq!(
+        (grant.core_share, grant.unit_concurrency),
+        (1, 3),
+        "{grant:?}"
+    );
+    let cfg = og.config(true, &report, &tracker, &ledger);
+    assert_eq!(cfg.unit_concurrency, 3);
+    assert_eq!(cfg.merge_resident_ceiling_bytes, Some(ROUTE_CEILING / 3));
+    assert_eq!(S1cGeometry::run_core_share(&cfg), 1);
+}
+
+/// A two-level output whose stored target is its memory target: every
+/// published part closed on the memory target or at its range's end, and
+/// the part-closing row is GO. The merge's tracker counts more
+/// memory-target closes than there are published parts, because level 1's
+/// scratch runs close at their run target too, so a band on the tracker's
+/// count would read STOP on these parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_level_published_parts_close_on_the_memory_target() {
+    let mut g = two_level_geometry("closing-two-level", None);
+    g.stored_target_bytes = g.memory_target_bytes;
+    let seeded = seed_interleaved(&g).await;
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    let _ = std::fs::remove_dir_all(&g.scratch_dir);
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert_eq!(out.probes_run, 0, "{}", out.line());
+    assert_eq!(out.probe_closed_parts, 0, "{}", out.line());
+    assert!(out.memory_closed_parts > 0, "{}", out.line());
+    assert_eq!(
+        out.memory_closed_parts + out.end_closed_parts,
+        out.parts,
+        "{}",
+        out.line()
+    );
+    assert!(
+        out.tracker_memory_target_flushes > out.parts,
+        "{}",
+        out.line()
+    );
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    let (line, d) = part_closing_row(&cell.part_closings());
+    assert_eq!(d, Decision::Go, "{line}");
+}
+
+/// A single-level output large enough for several ranges at a range quantum
+/// of 1,000 records: each range's last part closes at its end, so it has
+/// more than one end-closed part, and no part closed on a probe, so the
+/// part-closing row is GO. The same output with a stored target under its
+/// parts' size closes parts on probes, and the row is STOP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_level_output_of_several_ranges_through_the_band() {
+    let mut g = geometry("closing-ranges", 32 << 10, 160 << 20);
+    g.memory_target_bytes = 32 << 10;
+    g.overrides.rlog_range_records = Some(1_000);
+    let (out, _) = run(0, &g, &tokens(), 1).await;
+    assert_eq!(out.route, S1cRoute::Single, "{}", out.line());
+    assert!(out.ranges > 1, "{}", out.line());
+    assert!(out.end_closed_parts > 1, "{}", out.line());
+    assert!(out.memory_closed_parts > 0, "{}", out.line());
+    assert_eq!(out.probe_closed_parts, 0, "{}", out.line());
+    assert_eq!(
+        out.tracker_memory_target_flushes, out.memory_closed_parts,
+        "{}",
+        out.line()
+    );
+    let (line, d) = part_closing_row(&[S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    }
+    .part_closings()
+    .remove(0)]);
+    assert_eq!(d, Decision::Go, "{line}");
+
+    let mut probe = geometry("closing-probe", STORED_TARGET, 160 << 20);
+    probe.overrides.rlog_range_records = Some(1_000);
+    let (out, _) = run(0, &probe, &tokens(), 1).await;
+    assert!(out.probe_closed_parts > 0, "{}", out.line());
+    let cell = S1cCell {
+        geometry: probe,
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    let (line, d) = part_closing_row(&cell.part_closings());
+    assert_eq!(d, Decision::Stop, "{line}");
 }
 
 /// Rows of the padded fixture, each carrying a 1 MiB byte attribute, so an
@@ -1226,23 +1414,23 @@ fn padded_geometry(mut g: S1cGeometry) -> S1cGeometry {
     g
 }
 
-/// A census run at `--default-server-parts` on a 16 GiB host, where the
-/// server's derived memory target is its 256 MiB floor: the padded output's
+/// A census run at `--default-server-parts` on the calibration host, where
+/// the writer-on memory target is the 256 MiB floor: the padded output's
 /// parts close on the memory target, every one but the last, and no
-/// stored-target probe runs, so the part-closing row is GO. The same output
-/// at `--server-parts` runs probes, and the row is STOP there.
+/// stored-target probe runs, so the part-closing row is GO. The output runs
+/// on the grant of a 600-row unit, `k = 3` on the share, and the stamp
+/// carries both server targets and that grant. The same output at
+/// `--server-parts` closes parts on probes, and the row is STOP there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_server_parts_close_on_the_memory_target() {
-    let host = 16 * GIB;
     let dir = |name: &str| {
         std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()))
     };
     let g = padded_geometry(
-        S1cGeometry::default_server(Some(host), "flag", dir("default-server"), None)
+        S1cGeometry::default_server(calibration_host(), dir("default-server"), None)
             .expect("derives"),
     );
-    assert_eq!(g.memory_target_bytes, server_memory_target(host).0);
-    assert_eq!(g.memory_target_bytes, 256 << 20);
+    assert_eq!(g.memory_target_bytes, WRITER_ON_TARGET);
     let cell = padded_run(&g).await;
     let o = &cell.outputs[0];
     assert_eq!(o.rows, PADDED_ROWS, "{}", o.line());
@@ -1251,62 +1439,66 @@ async fn default_server_parts_close_on_the_memory_target() {
     assert_eq!(o.probes_run, 0, "{}", o.line());
     assert_eq!(o.probe_closed_parts, 0, "{}", o.line());
     assert_eq!(o.memory_closed_parts, o.parts - 1, "{}", o.line());
+    assert_eq!(o.end_closed_parts, 1, "{}", o.line());
     let closings = cell.part_closings();
     let (line, d) = part_closing_row(&closings);
     assert_eq!(d, Decision::Go, "{line}");
     assert!(
         line.starts_with(&format!(
-            "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
-             memory_closed_parts={} parts={} outputs=1 ranges=1 ",
+            "ci_decide s1c.part_closing GO probe_closed_parts=0 memory_closed_parts={} \
+             end_closed_parts=1 parts={} outputs=1 probes_run=0 ",
             o.parts - 1,
             o.parts
-        )),
-        "{line}"
-    );
-    assert!(
-        line.contains(&format!(
-            "by output: 0/{HOUR}=parts:{},memory:{},probe:0,end:1,probes:0,ranges:1)",
-            o.parts,
-            o.parts - 1
         )),
         "{line}"
     );
     let stamp = cell.stamp_line(1, ExpectRoute::Any);
     for field in [
         " geometry=default_server_parts ".to_string(),
-        format!(" memory_target_bytes={} ", 256u64 << 20),
-        format!(" stored_target_bytes={} ", 256u64 << 20),
-        " unit_concurrency=4 ".to_string(),
-        format!(" server_host_memory_bytes={host} server_host_memory_source=flag "),
+        format!(" memory_target_bytes={WRITER_ON_TARGET} "),
+        format!(" stored_target_bytes={WRITER_ON_TARGET} "),
+        " scatter_route=off_divergent_from_server ".to_string(),
+        " unit_concurrency=3 ".to_string(),
+        " w2_source=derived_from_server_grant ".to_string(),
+        format!(" server_memory_target_writer_off_bytes={LOGGED_WRITER_OFF_TARGET} "),
+        format!(" server_memory_target_writer_on_bytes={WRITER_ON_TARGET} "),
+        " grant_reason=share grant_plan_cores=3 grant_usable_cores=8 \
+         grant_unit_concurrency=3 "
+            .to_string(),
         " probe_closed_parts=0 ".to_string(),
     ] {
         assert!(stamp.contains(&field), "{field}: {stamp}");
     }
     let _ = std::fs::remove_dir_all(dir("default-server"));
-
-    let server = padded_geometry(S1cGeometry::production(
-        true,
-        Some(host),
-        dir("server-parts"),
-        None,
-    ));
-    let cell = padded_run(&server).await;
-    let o = &cell.outputs[0];
-    assert!(o.probes_run > 0, "{}", o.line());
-    let (line, d) = part_closing_row(&cell.part_closings());
-    assert_eq!(d, Decision::Stop, "{line}");
-    let _ = std::fs::remove_dir_all(dir("server-parts"));
 }
 
-/// The binary at `--default-server-parts --server-host-memory-bytes`: the
-/// stamp names the geometry, the host memory, the server's derived memory
-/// target and stored target and its unit concurrency; the band and the
-/// part-closing row are printed once, GO on the fixture tenant, whose
-/// outputs are one part each. The flag conflicts with `--server-parts` and
-/// with a cell, and the host size without the geometry is refused.
+/// The calibration host as `--server-host-*` flags.
+fn calibration_flags() -> Vec<String> {
+    [
+        "--server-host-cores",
+        "8",
+        "--server-host-mem-total-bytes",
+        "33658269696",
+        "--server-host-mem-available-bytes",
+        "32392822784",
+        "--server-host-rss-bytes",
+        "20791296",
+        "--server-host-cgroup-limit-bytes",
+        "none",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// The binary at `--default-server-parts` with the calibration host's
+/// flags: the stamp names the geometry, the host it was given, the server's
+/// budget and both memory targets, the divergent scatter route and each
+/// output's grant; the band and the part-closing row are printed once, GO
+/// on the fixture tenant, whose outputs are one part each. The flag
+/// conflicts with `--server-parts` and with a cell, and a host flag without
+/// the geometry is refused.
 #[test]
 fn default_server_parts_flag_stamps_the_server_derivation() {
-    let host = 32 * GIB;
     let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("token_census_s1c_ds_{}.json", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
@@ -1317,7 +1509,7 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
             "1",
             "--default-server-parts",
         ])
-        .args(["--server-host-memory-bytes", &host.to_string()])
+        .args(calibration_flags())
         .arg("--out")
         .arg(&out_path)
         .output()
@@ -1331,7 +1523,7 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
     );
     let lines: Vec<&str> = stdout.lines().collect();
     let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
-    let (target, units) = server_memory_target(host);
+    let target = WRITER_ON_TARGET;
     let stamp = lines
         .iter()
         .find(|l| l.starts_with("s1c_stamp "))
@@ -1343,21 +1535,56 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
     );
     for field in [
         format!(" memory_target_bytes={target} memory_target_source=derived "),
-        format!(" stored_target_bytes={target} "),
-        format!(" unit_concurrency={units} "),
-        format!(" server_host_memory_bytes={host} server_host_memory_source=flag "),
-        format!(" server_unit_concurrency={units} server_memory_target_bytes={target} "),
-        format!(" server_stored_target_bytes={target} "),
+        format!(" stored_target_bytes={target} scatter_route=off_divergent_from_server "),
+        " unit_concurrency=3 level2_workers=derived w2_source=derived_from_server_grant "
+            .to_string(),
+        " server_host_cores=8 server_host_mem_total_bytes=33658269696 \
+         server_host_mem_available_bytes=32392822784 server_host_rss_bytes=20791296 \
+         server_host_cgroup_limit_bytes=none \
+         server_host_flags=cores,mem_total,mem_available,rss,cgroup_limit "
+            .to_string(),
+        format!(
+            " server_memory_budget_bytes={LOGGED_MEMORY_BUDGET} \
+             server_memory_budget_source=derived-available server_unit_concurrency=4 \
+             server_merge_memory_budget_bytes={LOGGED_MERGE_BUDGET} \
+             server_memory_target_writer_off_bytes={LOGGED_WRITER_OFF_TARGET} \
+             server_memory_target_writer_off_bound=memory_share \
+             server_count_index_deduction_bytes=671088640 \
+             server_memory_target_writer_on_bytes={target} \
+             server_memory_target_writer_on_bound=floor "
+        ),
+        " server_plan_reason=share server_plan_cores=3 server_usable_cores=8 ".to_string(),
+        format!(
+            " grant_reason=share grant_plan_cores=3 grant_usable_cores=8 \
+             grant_unit_concurrency=3 grant_ceiling_bytes={} grant_core_share=1 \
+             grant_forced=false",
+            ROUTE_CEILING / 3
+        ),
     ] {
         assert!(stamp.contains(&field), "{field}: {stamp}");
     }
+    assert_eq!(count("s1c_warning"), 0, "{stdout}");
+    assert_eq!(
+        count("ci_decide s1c.w2 GO w2_source=derived_from_server_grant "),
+        1,
+        "{stdout}"
+    );
     assert_eq!(count("s1c_band part_closing GO "), 1, "{stdout}");
     assert_eq!(
         count(
-            "ci_decide s1c.part_closing GO probes_run=0 probe_closed_parts=0 \
-             memory_closed_parts=0 parts=3 outputs=3 ranges=3 "
+            "ci_decide s1c.part_closing GO probe_closed_parts=0 memory_closed_parts=0 \
+             end_closed_parts=3 parts=3 outputs=3 probes_run=0 "
         ),
         1,
+        "{stdout}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("s1c_output ")
+                && l.contains(" grant_reason=share grant_plan_cores=3 "))
+            .count(),
+        3,
         "{stdout}"
     );
     assert_eq!(
@@ -1399,7 +1626,7 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
         .args(["--fixture", "--s1c", "--repeat", "1"])
-        .args(["--server-host-memory-bytes", &host.to_string()])
+        .args(["--server-host-cores", "8"])
         .arg("--out")
         .arg(&out_path)
         .output()
@@ -1407,7 +1634,7 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
     assert_ne!(out.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--server-host-memory-bytes applies only to --default-server-parts"),
+        stderr.contains("--server-host-cores applies only to --default-server-parts"),
         "{stderr}"
     );
 }
@@ -1420,7 +1647,7 @@ fn cell_a3_runs_at_the_default_server_geometry() {
         .join(format!("token_census_s1c_a3_{}.json", std::process::id()));
     let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
         .args(["--fixture", "--s1c", "--repeat", "1", "--cell", "A3"])
-        .args(["--server-host-memory-bytes", &(32 * GIB).to_string()])
+        .args(calibration_flags())
         .arg("--out")
         .arg(&out_path)
         .output()
