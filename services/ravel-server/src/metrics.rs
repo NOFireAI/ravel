@@ -1829,7 +1829,8 @@ fn render_log_piece_merge_families(
         out,
         MERGES,
         "Merges a log shard buffer made of a run of small columnar pieces that reached a \
-         coalesce mark, by signal. Pieces handed back between shards are not counted again.",
+         coalesce mark, by signal. Only runs of submitted pieces are counted: pieces handed back \
+         between shards form runs of their own, which merge but are not counted.",
         "counter",
     );
     for (signal, merges) in &with_merges {
@@ -1866,8 +1867,9 @@ fn render_log_piece_merge_families(
          directory_bytes (the merged batch would hold more column directory and bitmap bytes \
          than the pieces) or copy_cost (the merge would copy more rows and cells per removed \
          column instance than the copy budget). A run that never reaches a mark is not counted, \
-         nor a run refused only for malformed input. Pieces handed back between shards are not \
-         counted again.",
+         nor a run refused only for malformed input. Only runs of submitted pieces are counted: \
+         pieces handed back between shards form runs of their own, which merge but are not \
+         counted.",
         "counter",
     );
     for (signal, merges) in &with_merges {
@@ -13475,7 +13477,10 @@ mod tests {
             "ravel_ingest_log_piece_merges_refused_total",
         ] {
             assert!(
-                help(name).contains("Pieces handed back between shards are not counted again."),
+                help(name).contains(
+                    "Only runs of submitted pieces are counted: pieces handed back between \
+                     shards form runs of their own, which merge but are not counted."
+                ),
                 "{name}"
             );
         }
