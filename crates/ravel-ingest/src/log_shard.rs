@@ -984,7 +984,8 @@ impl LogTenantBuf {
     /// which is merged into one batch once it passes a mark ([`PieceTail`]);
     /// the estimates are the sums over the batches either way. `metrics`, when
     /// given, counts the merges made and refused: a submitted batch passes it,
-    /// a handed-back one none, as its first push already counted it.
+    /// a handed-back one none, and [`Self::merge_hand_back`] keeps handed-back
+    /// batches in a run of their own.
     fn merge_columnar_unstamped(
         &mut self,
         batch: ColumnarLogBatch,
@@ -1031,8 +1032,10 @@ impl LogTenantBuf {
     /// representation this buffer holds, as a write of their shape merges:
     /// rows into a columnar buffer are converted, and batches into a row
     /// buffer convert its rows, checked against every handed-back batch. A
-    /// refusal leaves the buffer as it was. Its merges and refusals are not
-    /// counted: the batches were counted when first submitted.
+    /// refusal leaves the buffer as it was. Handed-back batches form their own
+    /// run, never shared with submitted pieces before or after them: they
+    /// merge among themselves, uncounted, so every counted run holds only
+    /// submitted pieces.
     fn merge_hand_back(&mut self, payload: FlushPayload) -> Result<(), MergeRefusal> {
         match payload {
             FlushPayload::Rows(records) => {
@@ -1040,12 +1043,23 @@ impl LogTenantBuf {
             }
             FlushPayload::Columnar(batches) => {
                 self.convert_buffered_rows(&batches)?;
+                self.restart_piece_tail();
                 for batch in batches {
                     self.merge_columnar_unstamped(batch, None)?;
                 }
+                self.restart_piece_tail();
             }
         }
         Ok(())
+    }
+
+    /// Starts an empty piece run after every batch the buffer holds.
+    fn restart_piece_tail(&mut self) {
+        let len = match &self.content {
+            BufContent::Columnar(batches) => batches.len(),
+            BufContent::Empty | BufContent::Rows(_) => 0,
+        };
+        self.piece_tail.restart(len);
     }
 
     /// Total buffered record (row) count across whichever representation the
@@ -6934,6 +6948,107 @@ mod tests {
         assert_eq!(
             sizes, want,
             "the handed-back run merges as the submitted one"
+        );
+        h.shutdown().await;
+    }
+
+    /// Hands `writes` back to `tenant` as one columnar payload, in order with
+    /// the writes already sent.
+    async fn hand_back_pieces(h: &Harness, tenant: &TenantId, writes: &[Vec<NormalizedLogRecord>]) {
+        let handed: Vec<ColumnarLogBatch> = writes
+            .iter()
+            .map(|records| ColumnarLogBatch::try_from_rows(records).expect("a piece"))
+            .collect();
+        h.tx.send(LogShardMsg::HandBack {
+            tenant: tenant.clone(),
+            payload: FlushPayload::Columnar(handed),
+            charges: Vec::new(),
+            arrival: HandBackArrival {
+                oldest_arrival_ns: Some(BASE_NS),
+                min_ingest_ts_ns: Some(BASE_NS),
+                max_ingest_ts_ns: Some(BASE_NS),
+            },
+        })
+        .await
+        .expect("send hand-back");
+    }
+
+    /// Issue #5304: a hand-back landing on a tail run of submitted pieces
+    /// starts its own run, and the next submitted piece starts another, so no
+    /// counted merge takes a handed-back piece as an input. The tenant submits
+    /// five coalescing writes (2,000 rows), receives five more handed back
+    /// (2,000 rows, still under both marks), then submits the eleventh: had
+    /// the three shared one run, the eleventh would cross the 4,096-row mark
+    /// and count one merge of eleven inputs, five of them handed back.
+    /// Instead no merge is made or counted and every piece reaches the writer
+    /// alone.
+    #[tokio::test]
+    async fn a_hand_back_onto_a_submitted_run_starts_its_own_run() {
+        use crate::log_metrics::PieceMergesSnapshot;
+        let writes = coalesce_writes();
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let tenant = TenantId::new("mixed");
+        let mut acks = Vec::new();
+        for records in &writes[..5] {
+            acks.push(send_piece(&h, &tenant, records, None).await);
+        }
+        hand_back_pieces(&h, &tenant, &writes[5..10]).await;
+        acks.push(send_piece(&h, &tenant, &writes[10], None).await);
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        assert_eq!(
+            h.metrics.snapshot().piece_merges,
+            PieceMergesSnapshot::default(),
+            "no run of submitted pieces reached a mark"
+        );
+        let sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(sizes, vec![400; 11], "every piece reaches the writer alone");
+        h.shutdown().await;
+    }
+
+    /// Issue #5304: a hand-back whose pieces would carry a run of submitted
+    /// pieces past a mark merges among themselves instead, uncounted. The
+    /// tenant submits five coalescing writes (2,000 rows), then receives the
+    /// first eleven handed back (4,400 rows): the five submitted pieces stay
+    /// as they are and the eleven handed-back ones merge into one 4,400-row
+    /// batch, with no merge or refusal counted.
+    #[tokio::test]
+    async fn a_hand_back_past_a_mark_merges_only_its_own_pieces() {
+        use crate::log_metrics::PieceMergesSnapshot;
+        let writes = coalesce_writes();
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let tenant = TenantId::new("mixed");
+        let mut acks = Vec::new();
+        for records in &writes[..5] {
+            acks.push(send_piece(&h, &tenant, records, None).await);
+        }
+        hand_back_pieces(&h, &tenant, &writes[..11]).await;
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        assert_eq!(
+            h.metrics.snapshot().piece_merges,
+            PieceMergesSnapshot::default(),
+            "a merge of handed-back pieces is not counted"
+        );
+        let sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![400, 400, 400, 400, 400, 4_400],
+            "the submitted pieces stay alone and the handed-back ones merge"
         );
         h.shutdown().await;
     }

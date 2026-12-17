@@ -25,8 +25,11 @@
 //! [`LogIngestMetrics`] counts each merge made and the pieces it folded, and
 //! each run past a mark whose merge a rule refused, by [`PieceMergeRefusal`]:
 //! a dictionary, a stream with two blobs, directory bytes, or copy cost.
-//! It counts submitted pieces only: pieces handed back between shards were
-//! counted when submitted, and they still merge but are not counted again.
+//! Only runs made of submitted pieces are counted: pieces handed back between
+//! shards form runs of their own, cut from the submitted pieces before and
+//! after them, which merge but are not counted. A run of submitted pieces
+//! that a hand-back lands in the middle of is therefore not merged with the
+//! handed-back pieces.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -89,9 +92,10 @@ impl PieceTail {
     /// estimate is `est_bytes`, and merges the run once it passes a mark.
     /// Returns whether it merged. The merged batch is at or past a mark, so it
     /// is left alone from then on, as is a run whose merge is not made.
-    /// `metrics`, when given, counts the merge, or the rule that refused it;
-    /// pieces handed back between shards pass none, as their first push
-    /// already counted them.
+    /// `metrics`, when given, counts the merge, or the rule that refused it.
+    /// Submitted pieces pass it; pieces handed back between shards pass none
+    /// and form runs of their own, so a counted run holds submitted pieces
+    /// only.
     pub(crate) fn pushed(
         &mut self,
         batches: &mut Vec<ColumnarLogBatch>,
