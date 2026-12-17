@@ -693,7 +693,10 @@ async fn run_s1c(
             args.server_host_mem_available_bytes.is_some(),
             "--server-host-mem-available-bytes",
         ),
-        (args.server_host_rss_bytes.is_some(), "--server-host-rss-bytes"),
+        (
+            args.server_host_rss_bytes.is_some(),
+            "--server-host-rss-bytes",
+        ),
         (
             args.server_host_cgroup_limit_bytes.is_some(),
             "--server-host-cgroup-limit-bytes",
@@ -714,11 +717,9 @@ async fn run_s1c(
         .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
         .transpose()?;
     let mut geometry = match parts {
-        s1c::S1cPartsKind::DefaultServer => s1c::S1cGeometry::default_server(
-            server_host(args)?,
-            root.clone(),
-            level2_workers,
-        )?,
+        s1c::S1cPartsKind::DefaultServer => {
+            s1c::S1cGeometry::default_server(server_host(args)?, root.clone(), level2_workers)?
+        }
         s1c::S1cPartsKind::Server | s1c::S1cPartsKind::Cli => s1c::S1cGeometry::production(
             parts == s1c::S1cPartsKind::Server,
             ravel_maintain::detect_host_memory_total_bytes(),

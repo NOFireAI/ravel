@@ -1495,19 +1495,45 @@ CLI at a server-sized cap, not a default server (issue #5263).
 
 S1c adds three cells (default-server cells amendment): A3, C3 and D3 run
 A2's, C2's and D2's tenants and expectations at `--default-server-parts`.
-That geometry takes the memory target, the stored target and every other
-part-closing setting from ravel-server's own startup resolution with default
-flags, for a host of `--server-host-memory-bytes` (the census host's memory
-without it), and stamps the host memory, the target, the stored target and
-the unit concurrency it used. A2, C2 and D2 stay as they are, so their
-results remain reproducible. On A3, C3 and D3 any abandoned output is STOP,
-as on A2, C2 and D2, and one more row is gated:
+A3, C3 and D3 replace A2, C2 and D2 as decision 11's server-part cells, and
+A2, C2 and D2 stay runnable as a measurement of an operator-set stored cap
+that gates nothing.
+
+The geometry derives what a ravel-server started with default flags and
+the count-index writer on derives, through the server's own functions:
+
+- Its memory budget, from a `HostProfile` whose cores, `MemTotal`,
+  `MemAvailable`, own resident set and cgroup limit are the
+  `--server-host-*` flags, each the census host's own reading when not
+  given. On the figures an n2d-standard-8 server logged at startup
+  (2026-12-17) it gives the logged 30,266,130,432-byte budget and the
+  logged writer-off target of 274,727,936 bytes.
+- Its part target with the writer on: decision 7's deduction of 4 x 160 MiB
+  from the merge memory budget, then the same derivation. On that host this
+  is the 256 MiB floor, and the stored target equals it.
+- Each output's admission grant: the unit concurrency, resident ceiling
+  and core share the server's admission gives a unit of that output's
+  inputs planned while the server ingests, alone. On that host a
+  117,000,000-row unit is held on the 3-core share for the scatter route
+  (`share_route`, a unit concurrency of 1), and the compactor derives W1
+  and W2 on that grant.
+
+Two settings diverge from that server and are stamped. The scatter route
+stays off (`scatter_route=off_divergent_from_server`), because it builds no
+index: a default server sends a unit that fails the geometry check to the
+route first and reports `NOT_BUILT_SCATTER` for it, so for such a unit the
+census measures a merge that server would not run. And each output runs
+alone, with no other unit's grant held. On A3, C3 and D3 any abandoned
+output is STOP, as on A2, C2 and D2, and one more row is gated:
 
 | Figure | GO band | STOP band | Source |
 |---|---|---|---|
-| `part_closing`, A3, C3 and D3: per output, probes run, parts closed on the stored-target probe, parts closed on the memory target | no probe run, no probe-closed part, and every part but the last of each range closed on the memory target (memory-closed parts equal parts less outputs on a single-level cell) | anything else, or no output | predicted |
+| `part_closing`, A3, C3 and D3: per output, published parts closed on the memory target, on the stored-target probe, and at the end of a range or input, each read back from the part | no published part closed on a probe | any probe-closed published part, or no output | predicted |
 
-On the two-level route each range's last part closes at the end of that
-range, on neither target, so the row counts one end per range, not one per
-output.
+The row counts published parts only. The merge tracker's memory-target
+count also counts level-1 scratch runs closing at their run target, so the
+census reads each published part's close from the part and refuses a run
+whose counts disagree with the tracker's. A single-level output, like a
+two-level one, is cut into ranges at 2,500,000 records, and each range
+closes the part it holds open at its end.
 

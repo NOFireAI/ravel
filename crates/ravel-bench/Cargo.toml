@@ -167,8 +167,8 @@ ravel-cache = { workspace = true, optional = true }
 pprof = { version = "0.15", optional = true, features = ["flamegraph"] }
 
 # The S1c census's --default-server-parts geometry (issue #5263) derives its
-# part-closing settings by calling ravel-server's own startup resolution
-# (`Cli`, `resolve_performance`, `resolve_compactor_config`), so the default
+# part targets by calling ravel-server's own startup resolution (`Cli`,
+# `HostProfile`, `resolve_performance`, `resolve_compactor_config`), so the default
 # build links ravel-server, without features. The ADR-1702 task 11 saturation
 # bins (`saturation`) add its `sql` feature to start an in-process query server
 # through `ravel_server::start_with_heartbeat`. ravel-server is a workspace

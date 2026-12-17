@@ -73,10 +73,10 @@ use ravel_maintain::{
     MergeMemoryTracker, RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket,
     deduct_count_index_budget, host_memory_budget_bytes, merge_memory_budget_bytes,
 };
-use ravel_server::config::HostProfile;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::commit::v1::CompactionRecord;
+use ravel_server::config::HostProfile;
 use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, DeclaredStatValue};
 use ravel_types::logstream::LogStreamId;
 use ravel_types::{Signal, TenantHash};
@@ -662,7 +662,7 @@ fn census_cores() -> usize {
 pub enum S1cParts {
     Cli,
     Server,
-    DefaultServer(DefaultServerParts),
+    DefaultServer(Box<DefaultServerParts>),
 }
 
 impl S1cParts {
@@ -788,7 +788,7 @@ impl S1cGeometry {
             memory_target_bytes: d.memory_target_bytes,
             memory_target_source: d.memory_target_source,
             stored_target_bytes: d.stored_target_bytes,
-            parts: S1cParts::DefaultServer(d),
+            parts: S1cParts::DefaultServer(Box::new(d)),
             scratch_dir,
             seed_input_rows: SEED_INPUT_ROWS,
             seed_spill_rows: SEED_SPILL_ROWS,
@@ -874,18 +874,19 @@ impl S1cGeometry {
                 (None, Some(d)) => d.unit_concurrency,
                 (None, None) => base.unit_concurrency,
             },
-            unit_pacing: grant
-                .map(|g| Arc::new(grant_pacing(g.plan_cores, census_cores()))),
+            unit_pacing: grant.map(|g| Arc::new(grant_pacing(g.plan_cores, census_cores()))),
             rlog_zstd_level: server.map_or(base.rlog_zstd_level, |d| d.rlog_zstd_level),
             count_index_build: build,
             count_index_builder_budget_bytes: self.budget_bytes,
             count_index_report: build.then(|| report.clone()),
             level2_workers: self.level2_workers,
-            merge_resident_ceiling_bytes: o.merge_resident_ceiling_bytes.or(match (grant, server) {
-                (Some(g), _) => Some(g.ceiling_bytes),
-                (None, Some(d)) => d.config.merge_resident_ceiling_bytes,
-                (None, None) => base.merge_resident_ceiling_bytes,
-            }),
+            merge_resident_ceiling_bytes: o.merge_resident_ceiling_bytes.or(
+                match (grant, server) {
+                    (Some(g), _) => Some(g.ceiling_bytes),
+                    (None, Some(d)) => d.config.merge_resident_ceiling_bytes,
+                    (None, None) => base.merge_resident_ceiling_bytes,
+                },
+            ),
             geometry_floor_decoded_rows: o.geometry_floor_decoded_rows.unwrap_or(
                 server.map_or(base.geometry_floor_decoded_rows, |d| {
                     d.geometry_floor_decoded_rows
@@ -2829,19 +2830,21 @@ impl S1cCell {
             g.seed_input_rows,
             g.seed_spill_rows,
             g.overrides.stamp(),
-            g.parts.default_server().map_or_else(String::new, |d| format!(
-                " {} grant_reason={} grant_plan_cores={} grant_usable_cores={} \
+            g.parts
+                .default_server()
+                .map_or_else(String::new, |d| format!(
+                    " {} grant_reason={} grant_plan_cores={} grant_usable_cores={} \
                  grant_unit_concurrency={} grant_ceiling_bytes={} grant_core_share={} \
                  grant_forced={}",
-                d.stamp(),
-                self.distinct_grant(|gr| gr.reason.to_string()),
-                self.distinct_grant(|gr| gr.plan_cores.to_string()),
-                self.distinct_grant(|gr| gr.usable_cores.to_string()),
-                self.distinct_grant(|gr| gr.unit_concurrency.to_string()),
-                self.distinct_grant(|gr| gr.ceiling_bytes.to_string()),
-                self.distinct_grant(|gr| gr.core_share.to_string()),
-                self.distinct_grant(|gr| gr.forced.to_string()),
-            )),
+                    d.stamp(),
+                    self.distinct_grant(|gr| gr.reason.to_string()),
+                    self.distinct_grant(|gr| gr.plan_cores.to_string()),
+                    self.distinct_grant(|gr| gr.usable_cores.to_string()),
+                    self.distinct_grant(|gr| gr.unit_concurrency.to_string()),
+                    self.distinct_grant(|gr| gr.ceiling_bytes.to_string()),
+                    self.distinct_grant(|gr| gr.core_share.to_string()),
+                    self.distinct_grant(|gr| gr.forced.to_string()),
+                )),
         )
     }
 
@@ -2849,7 +2852,12 @@ impl S1cCell {
     /// joined by commas; `none` when no output ran on a grant.
     fn distinct_grant(&self, field: impl Fn(&S1cGrant) -> String) -> String {
         let mut seen: Vec<String> = Vec::new();
-        for v in self.outputs.iter().filter_map(|o| o.grant.as_ref()).map(field) {
+        for v in self
+            .outputs
+            .iter()
+            .filter_map(|o| o.grant.as_ref())
+            .map(field)
+        {
             if !seen.contains(&v) {
                 seen.push(v);
             }
@@ -4043,7 +4051,10 @@ mod tests {
         let one = estimate_record(&r);
         let recs = vec![r.clone(), r];
         assert_eq!(part_close(&recs, 10, 2 * one, 5), PartClose::MemoryTarget);
-        assert_eq!(part_close(&recs, 10, 2 * one + 1, 10), PartClose::StoredProbe);
+        assert_eq!(
+            part_close(&recs, 10, 2 * one + 1, 10),
+            PartClose::StoredProbe
+        );
         assert_eq!(part_close(&recs, 9, 2 * one + 1, 10), PartClose::End);
         let tracker = MergeMemoryTracker::new();
         tracker.note_memory_target_flush();

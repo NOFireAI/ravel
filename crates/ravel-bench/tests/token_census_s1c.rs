@@ -11,17 +11,16 @@ use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
     ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
     S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
-    SeededOutput, ServerHost, derive_default_server_parts, exactness_mismatches,
-    part_closing_row, run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures,
-    seed_output,
+    SeededOutput, ServerHost, derive_default_server_parts, exactness_mismatches, part_closing_row,
+    run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures, seed_output,
 };
-use ravel_maintain::{CountIndexReport, MergeMemoryTracker, RequestLedger};
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
 use ravel_codec::count_index::{CountStream, MIN_SHARE_BYTES, merge_scratch_bytes};
 use ravel_logseg::footer::{SortBucketWidth, SortDescriptor, SortKeyColumn, SortKeyType};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::{AttrValue, BloomScope, LogRecord, ObjectIdentity, RlogConfig, RlogWriter};
+use ravel_maintain::{CountIndexReport, MergeMemoryTracker, RequestLedger};
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
 use ravel_types::declared_stats::DeclaredStatType;
 use ravel_types::{TenantHash, TenantId};
@@ -1240,7 +1239,9 @@ async fn default_server_runs_each_output_on_its_admission_grant() {
     let census_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let route = priced_as(seeded, 117, 1_000_000, 60_000_000);
     if census_cores < 3 {
-        let e = g.for_output(&route).expect_err("fewer census cores than the grant");
+        let e = g
+            .for_output(&route)
+            .expect_err("fewer census cores than the grant");
         assert!(e.contains("W1 and W2 would derive on other cores"), "{e}");
         return;
     }
@@ -1337,7 +1338,8 @@ async fn single_level_output_of_several_ranges_through_the_band() {
     assert!(out.memory_closed_parts > 0, "{}", out.line());
     assert_eq!(out.probe_closed_parts, 0, "{}", out.line());
     assert_eq!(
-        out.tracker_memory_target_flushes, out.memory_closed_parts,
+        out.tracker_memory_target_flushes,
+        out.memory_closed_parts,
         "{}",
         out.line()
     );
