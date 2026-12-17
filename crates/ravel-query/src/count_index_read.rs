@@ -176,8 +176,9 @@ pub enum CountIndexOutcome {
     /// Scanned.
     Missing,
     /// A range failed its crc, a GET failed, the bytes break the grammar, the
-    /// header's binding or the OBJECTS digest disagrees, or an object's
-    /// SKIP_IDX block count differs from OBJECTS'. Scanned.
+    /// header's binding or the OBJECTS digest disagrees, the snapshot's
+    /// level-1 `input_set_hash` of a served part is not the header's, or a
+    /// SKIP_IDX block count the reader read differs from OBJECTS'. Scanned.
     Corrupt,
     /// OBJECTS differs from the group's served level-1 objects. Scanned.
     Stale,
