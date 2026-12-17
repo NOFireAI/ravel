@@ -1327,6 +1327,15 @@ in memory. Per output (`token_census::s1c`):
   it. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
   on the stored-target probe and its bytes are reused
   (`s1c::tests::the_server_parts_geometry_closes_on_the_probe_cap`).
+- Every S1c compaction runs with `min_compaction_inputs` 1, below the
+  production default of 2 (`DEFAULT_MIN_COMPACTION_INPUTS`), and the stamp
+  says `min_compaction_inputs=1`
+  (`s1c_time_cut_inputs_reach_the_two_level_route`). An output of one served
+  object under `--input-rows` rows seeds one input, and at 2 the compactor
+  would skip its bucket and measure nothing. The setting only decides whether
+  a bucket compacts, so an output seeded into two or more inputs compacts as
+  production would. A one-input output is one production leaves uncompacted
+  and so unindexed.
 - The parts that compaction published are read back in part order and
   censused without a bound. Every indexed term's block count, `rows_total`
   and per-block counts are compared with that census
@@ -1371,7 +1380,12 @@ The coverage tokens are the single-token `--term` values, then any token an
 `s1c_index_bytes` is each indexed output's builder output encoded as its
 `.cidx` object. `s1c_peak_staged_bytes` is the largest staging any published
 part takes, restaged from its rows; parts whose restaging the share refused
-are counted in the `s1c_output` line's `staged_capped_parts`.
+are counted in the `s1c_output` line's `staged_capped_parts`. Each part is
+restaged at the share its builder had: the budget over the output's level-2
+workers W2 for a two-level output, the whole budget for a single-level one,
+raised to the builder's minimum. The `s1c_output` line prints it as
+`restage_share_bytes`
+(`s1c_two_level_parts_restage_at_the_worker_share`).
 
 The gated rows (`s1c::s1c_decide`):
 
@@ -1384,6 +1398,7 @@ The gated rows (`s1c::s1c_decide`):
 | `s1c_tracked_peak_max` | at most the budget | above it |
 | `s1c_build_cpu_us_per_row` | at most 2.5, at `--repeat` 5 or more | above 4, at `--repeat` 5 or more; below 5 repeats, or a negative value, is between |
 | `s1c_abandoned_outputs` | 0 | any with `--server-parts`; otherwise any is between |
+| `not_built`: `s1c_not_built_outputs` | 0 | none; any output whose builder reported NotBuilt is between and listed as `shard/hour=reason` |
 | `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
 | `w2` | `--level2-workers` given | none; without it W2 was derived on the census host and the row is between |
 | `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
@@ -1391,11 +1406,13 @@ The gated rows (`s1c::s1c_decide`):
 
 The CPU row's 5-repeat floor is `s1c::tests::the_cpu_row_decides_only_at_five_repeats`,
 the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
-an unchecked route `s1c::tests::route_any_cannot_go`, the w2 row
+an unchecked route `s1c::tests::route_any_cannot_go`, the not_built row
+`s1c::tests::all_not_built_cannot_go`, the w2 row
 `s1c::tests::no_pinned_w2_cannot_go`, the order band
 `s1c::tests::order_band_is_one_per_mille_of_each_output`, and the cell row
 `s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
-`--level2-workers`, and `--expect-route single` or `two-level`. The order
+`--level2-workers`, `--expect-route single` or `two-level`, and no output
+reported NotBuilt. The order
 row questions the measurement, not the index, so it never stops a cell. The
 `--fixture` tenant's hour-1 outputs hold rows whose observed times lie
 outside hour 1, so its order row is between.
