@@ -114,6 +114,16 @@ pub struct LogIngestMetrics {
     /// `ravel-server` renders on `/metrics` as
     /// `ravel_ingest_lines_refused_without_waiter_total` (#5223).
     lines_refused_without_waiter: [AtomicU64; LinesRefusedReason::ALL.len()],
+    /// Merges a shard buffer made of a run of small columnar pieces
+    /// (`log_coalesce`, issue #5304). Read through the snapshot's
+    /// `piece_merges` field.
+    piece_merges: AtomicU64,
+    /// Pieces folded into those merges, so pieces per merge is
+    /// `piece_merge_inputs / piece_merges`.
+    piece_merge_inputs: AtomicU64,
+    /// Runs past a coalesce mark whose merge a rule refused, by
+    /// [`PieceMergeRefusal`]. A run that never reaches a mark is not counted.
+    piece_merges_refused: [AtomicU64; PieceMergeRefusal::ALL.len()],
     /// Flushes abandoned because the input could not be turned into a durable
     /// object at all: the RLOG build, data-key derivation, or commit-record
     /// build failed ([`crate::LogWriteError::SegmentBuild`]). A client
@@ -402,6 +412,8 @@ pub struct LogIngestMetricsSnapshot {
     /// Lines a shard buffer refused at merge from a write with no waiter, by
     /// reason (ADR-5213 decision 6).
     pub lines_refused_without_waiter: LinesRefusedSnapshot,
+    /// Piece merges made and refused in shard buffers (issue #5304).
+    pub piece_merges: PieceMergesSnapshot,
     pub abandoned_input_rejected: u64,
     /// Flushes whose write gate encode returned no result (the job panicked
     /// or was cancelled). Not an `abandoned_*` cause.
@@ -604,6 +616,76 @@ impl LinesRefusedSnapshot {
     /// Every reason's count summed.
     pub fn total(&self) -> u64 {
         LinesRefusedReason::ALL.iter().map(|&r| self.get(r)).sum()
+    }
+}
+
+/// The rule that refused a merge of a run of small columnar pieces in a shard
+/// buffer (`log_coalesce`). The label a refused run is counted under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PieceMergeRefusal {
+    /// A piece of the run carries column dictionaries.
+    Dictionary,
+    /// Two pieces of the run carry different stream attributes for one stream
+    /// id.
+    TwoBlobs,
+    /// The merged batch would hold more column directory and bitmap bytes
+    /// than the pieces.
+    DirectoryBytes,
+    /// The merge would copy more rows and cells per column instance it
+    /// removes than the coalesce copy budget allows.
+    CopyCost,
+}
+
+impl PieceMergeRefusal {
+    pub const ALL: [PieceMergeRefusal; 4] = [
+        PieceMergeRefusal::Dictionary,
+        PieceMergeRefusal::TwoBlobs,
+        PieceMergeRefusal::DirectoryBytes,
+        PieceMergeRefusal::CopyCost,
+    ];
+
+    /// The `reason` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PieceMergeRefusal::Dictionary => "dictionary",
+            PieceMergeRefusal::TwoBlobs => "two_blobs",
+            PieceMergeRefusal::DirectoryBytes => "directory_bytes",
+            PieceMergeRefusal::CopyCost => "copy_cost",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            PieceMergeRefusal::Dictionary => 0,
+            PieceMergeRefusal::TwoBlobs => 1,
+            PieceMergeRefusal::DirectoryBytes => 2,
+            PieceMergeRefusal::CopyCost => 3,
+        }
+    }
+}
+
+/// Point-in-time copy of the piece merge counters (issue #5304).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PieceMergesSnapshot {
+    /// Merges made.
+    pub merges: u64,
+    /// Pieces folded into those merges.
+    pub inputs: u64,
+    pub refused_dictionary: u64,
+    pub refused_two_blobs: u64,
+    pub refused_directory_bytes: u64,
+    pub refused_copy_cost: u64,
+}
+
+impl PieceMergesSnapshot {
+    /// The runs refused under `reason`.
+    pub fn refused(&self, reason: PieceMergeRefusal) -> u64 {
+        match reason {
+            PieceMergeRefusal::Dictionary => self.refused_dictionary,
+            PieceMergeRefusal::TwoBlobs => self.refused_two_blobs,
+            PieceMergeRefusal::DirectoryBytes => self.refused_directory_bytes,
+            PieceMergeRefusal::CopyCost => self.refused_copy_cost,
+        }
     }
 }
 
@@ -822,6 +904,32 @@ impl LogIngestMetrics {
         lines: u64,
     ) {
         self.lines_refused_without_waiter[reason.index()].fetch_add(lines, Ordering::Relaxed);
+    }
+
+    /// A merge of `inputs` pieces made in a shard buffer.
+    pub(crate) fn record_piece_merge(&self, inputs: usize) {
+        self.piece_merges.fetch_add(1, Ordering::Relaxed);
+        self.piece_merge_inputs
+            .fetch_add(inputs as u64, Ordering::Relaxed);
+    }
+
+    /// A run past a coalesce mark whose merge `reason` refused.
+    pub(crate) fn record_piece_merge_refused(&self, reason: PieceMergeRefusal) {
+        self.piece_merges_refused[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn piece_merges_snapshot(&self) -> PieceMergesSnapshot {
+        let refused = |reason: PieceMergeRefusal| {
+            self.piece_merges_refused[reason.index()].load(Ordering::Relaxed)
+        };
+        PieceMergesSnapshot {
+            merges: self.piece_merges.load(Ordering::Relaxed),
+            inputs: self.piece_merge_inputs.load(Ordering::Relaxed),
+            refused_dictionary: refused(PieceMergeRefusal::Dictionary),
+            refused_two_blobs: refused(PieceMergeRefusal::TwoBlobs),
+            refused_directory_bytes: refused(PieceMergeRefusal::DirectoryBytes),
+            refused_copy_cost: refused(PieceMergeRefusal::CopyCost),
+        }
     }
 
     fn lines_refused_without_waiter_snapshot(&self) -> LinesRefusedSnapshot {
@@ -1149,6 +1257,7 @@ impl LogIngestMetrics {
             abandoned_stale_provisioning: self.abandoned_stale_provisioning.load(Ordering::Relaxed),
             compat_publish_refused: self.compat_publish_refused.snapshot(),
             lines_refused_without_waiter: self.lines_refused_without_waiter_snapshot(),
+            piece_merges: self.piece_merges_snapshot(),
             abandoned_input_rejected: self.abandoned_input_rejected.load(Ordering::Relaxed),
             flush_gate_faults: self.flush_gate_faults.load(Ordering::Relaxed),
             buffered_bytes_total: self.buffered_bytes_total.load(Ordering::Relaxed),
