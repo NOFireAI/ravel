@@ -659,7 +659,7 @@ mod tests {
                 .expect("a generated run")
                 .current();
             let batches: Vec<ColumnarLogBatch> = runs.iter().map(|r| batch(r)).collect();
-            merged += usize::from(merge_batches(&batches).is_some());
+            merged += usize::from(merge_batches(&batches).is_ok());
         }
         assert!(merged >= 192, "{merged} of 256 generated runs merged");
     }
@@ -675,17 +675,23 @@ mod tests {
             let batches: Vec<ColumnarLogBatch> = runs.iter().map(|r| batch(r)).collect();
             let oracle = appended(&batches);
             match merge_batches(&batches) {
-                Some(merged) => {
+                Ok(merged) => {
                     prop_assert!(merged == oracle);
+                    prop_assert!(merged.validate().is_ok());
                     prop_assert_eq!(
                         est_columnar_bytes(&merged),
                         batches.iter().map(est_columnar_bytes).sum::<usize>()
                     );
                     prop_assert!(at_final_size(&merged));
                 }
-                None => prop_assert!(
-                    grows_the_directory(&batches, &oracle) || copies_too_much(&batches, &oracle)
-                ),
+                Err(NotMerged::Refused(PieceMergeRefusal::DirectoryBytes)) => {
+                    prop_assert!(grows_the_directory(&batches, &oracle));
+                }
+                Err(NotMerged::Refused(PieceMergeRefusal::CopyCost)) => {
+                    prop_assert!(!grows_the_directory(&batches, &oracle));
+                    prop_assert!(copies_too_much(&batches, &oracle));
+                }
+                Err(other) => prop_assert!(false, "refused as {:?}", other),
             }
         }
 
@@ -703,7 +709,7 @@ mod tests {
             let mut batches: Vec<ColumnarLogBatch> = runs.iter().map(|r| batch(r)).collect();
             let oracle = appended(&batches);
             if grows_the_directory(&batches, &oracle) || copies_too_much(&batches, &oracle) {
-                prop_assert!(merge_batches(&batches).is_none(), "a size rule applies");
+                prop_assert!(merge_batches(&batches).is_err(), "a size rule applies");
             }
             match skip {
                 Skip::Dictionary => {
@@ -726,7 +732,7 @@ mod tests {
                     }
                 }
             }
-            prop_assert!(merge_batches(&batches).is_none(), "{skip:?} applies");
+            prop_assert!(merge_batches(&batches).is_err(), "{skip:?} applies");
         }
     }
 
@@ -748,10 +754,13 @@ mod tests {
     fn a_batch_with_a_dictionary_is_not_merged() {
         let a = batch(&[with_attr(1)]);
         let b = batch(&[with_attr(2)]);
-        assert!(merge_batches(&[a.clone(), b.clone()]).is_some());
+        assert!(merge_batches(&[a.clone(), b.clone()]).is_ok());
         let b = b.with_dictionaries();
         assert!(!b.dyn_col_dicts.is_empty());
-        assert!(merge_batches(&[a, b]).is_none());
+        assert_eq!(
+            merge_batches(&[a, b]).err(),
+            Some(NotMerged::Refused(PieceMergeRefusal::Dictionary))
+        );
     }
 
     /// The writer refuses a stream id with two blobs at flush; a merge leaves
@@ -760,9 +769,12 @@ mod tests {
     fn a_stream_with_two_blobs_is_not_merged() {
         let a = batch(&[with_attr(1)]);
         let mut b = batch(&[with_attr(2)]);
-        assert!(merge_batches(&[a.clone(), b.clone()]).is_some());
+        assert!(merge_batches(&[a.clone(), b.clone()]).is_ok());
         b.stream_attrs[0].push(0);
-        assert!(merge_batches(&[a, b]).is_none());
+        assert_eq!(
+            merge_batches(&[a, b]).err(),
+            Some(NotMerged::Refused(PieceMergeRefusal::TwoBlobs))
+        );
     }
 
     /// Batches of one dense column: a merge would copy 2,000 cells and
@@ -770,8 +782,11 @@ mod tests {
     #[test]
     fn batches_of_few_dense_columns_are_not_merged() {
         let dense = |n: i64| batch(&(0..n).map(with_attr).collect::<Vec<_>>());
-        assert!(merge_batches(&[dense(500), dense(500)]).is_none());
-        assert!(merge_batches(&[dense(16), dense(16)]).is_some());
+        assert_eq!(
+            merge_batches(&[dense(500), dense(500)]).err(),
+            Some(NotMerged::Refused(PieceMergeRefusal::CopyCost))
+        );
+        assert!(merge_batches(&[dense(16), dense(16)]).is_ok());
     }
 
     /// Two batches with disjoint columns would hold every column's bitmap
@@ -792,8 +807,11 @@ mod tests {
         let a = batch(&rows("a"));
         let b = batch(&rows("b"));
         let same = batch(&rows("a"));
-        assert!(merge_batches(&[a.clone(), same]).is_some());
-        assert!(merge_batches(&[a, b]).is_none());
+        assert!(merge_batches(&[a.clone(), same]).is_ok());
+        assert_eq!(
+            merge_batches(&[a, b]).err(),
+            Some(NotMerged::Refused(PieceMergeRefusal::DirectoryBytes))
+        );
     }
 
     /// Pushes `batch` the way a shard buffer does and returns whether the tail
@@ -805,7 +823,7 @@ mod tests {
     ) -> bool {
         let est = est_columnar_bytes(&b);
         batches.push(b);
-        tail.pushed(batches, est)
+        tail.pushed(batches, est, &LogIngestMetrics::default())
     }
 
     fn rows_of(batches: &[ColumnarLogBatch]) -> Vec<usize> {
