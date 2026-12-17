@@ -1235,6 +1235,9 @@ fn cpu_tasks_account_fails_outside_its_remainder_band() {
 
     let mut over = report.clone();
     over.process_cpu_ns = 30_000 * FIXED_LINES;
+    // A band that holds the negative remainder, so only the sign check can
+    // reject it.
+    over.cpu_remainder_band = Some((-5.0, FIXED_REMAINDER_BAND.1));
     let c = cpu_tasks_check(&over);
     assert!(
         c.evaluated && !c.ok && c.detail.contains("remainder -1.900"),
@@ -1362,6 +1365,45 @@ fn encode_job_rows_above_their_parent_fail() {
     gone.stages.retain(|s| s.name != "enc_bloom_cpu");
     let c = find(&gone);
     assert!(!c.ok && c.detail.contains("enc_bloom_cpu missing"), "{c:?}");
+}
+
+/// The stage check holds for a row this change added: missing, repeated, or
+/// measured with no samples each fail it, and only it.
+#[test]
+fn a_new_cpu_row_missing_repeated_or_empty_fails_the_stage_check() {
+    let report = fixed_report();
+    assert_eq!(failed(&report), Vec::<&str>::new());
+
+    let mut missing = report.clone();
+    missing.stages.retain(|s| s.name != "buffer_merge_cpu");
+    assert_eq!(failed(&missing), vec!["stage_figures_once"]);
+
+    let mut repeated = report.clone();
+    let row = repeated
+        .stages
+        .iter()
+        .find(|s| s.name == "buffer_merge_cpu")
+        .expect("row")
+        .clone();
+    repeated.stages.push(row);
+    assert_eq!(failed(&repeated), vec!["stage_figures_once"]);
+
+    let mut empty = report.clone();
+    set_row(&mut empty, "buffer_merge_cpu", 1_900, 0);
+    assert_eq!(failed(&empty), vec!["stage_figures_once"]);
+
+    let mut unknown = report.clone();
+    let mut extra = unknown.stages[0].clone();
+    extra.name = "flush_batch_build";
+    unknown.stages.push(extra);
+    assert_eq!(failed(&unknown), vec!["stage_figures_once"]);
+
+    for removed in ["flush_batch_build", "encode_writer_sections"] {
+        assert!(
+            !EXPECTED_STAGES.contains(&removed),
+            "{removed} was replaced by the CPU rows"
+        );
+    }
 }
 
 /// A wall-clock row among the `cpu_tasks` rows fails the account check.
