@@ -540,6 +540,23 @@ async fn plan_with_tokenizer(
         }
     }
 
+    let segments_of = |group: &CountIndexGroup<'_>| {
+        by_group
+            .get(&(group.shard, group.ingest_hour))
+            .map_or(&[][..], Vec::as_slice)
+    };
+    // Outputs of the statement: those with a served segment the window does
+    // not exclude by its bounds. The rest are never read or reported.
+    let in_statement: Vec<usize> = (0..groups.len())
+        .filter(|&g| {
+            segments_of(&groups[g]).iter().any(|&i| {
+                let s = &snapshot.segments[i];
+                !req.window
+                    .disjoint_span(s.min_event_ts_ns, s.max_event_ts_ns)
+            })
+        })
+        .collect();
+
     // Indices, not `&CountIndexGroup` items: a closure over a borrowed item
     // makes the future fail the `Send` check a caller's `'static` stream
     // imposes (rust-lang/rust#64552).
@@ -547,9 +564,9 @@ async fn plan_with_tokenizer(
         check: req.read_check,
         stopped: AtomicBool::new(false),
     };
-    let mut decisions = Vec::with_capacity(groups.len());
+    let mut decisions = Vec::with_capacity(in_statement.len());
     {
-        let mut pending = futures::stream::iter(0..groups.len())
+        let mut pending = futures::stream::iter(in_statement.iter().copied())
             .map(|g| {
                 let group = &groups[g];
                 let segments = by_group
@@ -569,10 +586,10 @@ async fn plan_with_tokenizer(
     let mut handled = vec![false; snapshot.segments.len()];
     let mut scan = Vec::new();
     let mut verify = Vec::new();
-    let mut outputs = Vec::with_capacity(groups.len());
+    let mut outputs = Vec::with_capacity(in_statement.len());
     let mut reasons = OutcomeCounts::default();
     let mut covered_rows = 0u64;
-    for (group, d) in groups.iter().zip(decisions) {
+    for (group, d) in in_statement.iter().map(|&g| &groups[g]).zip(decisions) {
         reasons.add(d.outcome);
         covered_rows = covered_rows.saturating_add(d.covered_rows);
         for i in d.handled {

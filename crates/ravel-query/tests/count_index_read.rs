@@ -2550,6 +2550,182 @@ async fn forced_object_is_scanned_not_counted() {
     assert_eq!(full_scan(&store, &snapshot, "error", before_p3).await, 3);
 }
 
+/// Hours of [`many_outputs`]: one indexed output per hour.
+const MANY: u32 = 6;
+
+/// One indexed output per hour `HOUR..HOUR + MANY`, each `P1` and `P2`
+/// shifted by its hour, and a late L0 in ingest hour `HOUR + 3` whose one
+/// row (`late error` at 15 s of `HOUR`) sits inside [`first_hour`]. The
+/// snapshot is resolved over every hour, so it serves every output.
+async fn many_outputs() -> (Arc<MemoryStore>, Snapshot, SnapshotParts) {
+    let store = Arc::new(MemoryStore::new());
+    let shift = |rows: Vec<Row>, k: u32| -> Vec<Row> {
+        rows.into_iter()
+            .map(|r| Row {
+                ts: r.ts + i64::from(k) * NS_PER_HOUR,
+                ..r
+            })
+            .collect()
+    };
+    for k in 0..MANY {
+        let hour_created = created() + i64::from(k) * NS_PER_HOUR;
+        let input = publish_l0(
+            &store,
+            u64::from(k) + 1,
+            HOUR + k,
+            hour_created,
+            &[row(at(1) + i64::from(k) * NS_PER_HOUR, "input", "u1")],
+        )
+        .await;
+        publish_compaction(
+            &store,
+            HOUR + k,
+            &[&input],
+            &[shift(p1_rows(), k), shift(p2_rows(), k)],
+            2,
+            Some(&IndexSpec::valid()),
+        )
+        .await;
+    }
+    publish_l0(
+        &store,
+        50,
+        HOUR + 3,
+        created() + 3 * NS_PER_HOUR + 1_000,
+        &[row(at(15), "late error", "u4")],
+    )
+    .await;
+    let now = fold_through(&store, HOUR + MANY, 90).await;
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    (store, snapshot, parts)
+}
+
+/// `[10 s, 21 s]` of `HOUR`: every object of the `HOUR` output, and no
+/// object of a later hour.
+fn first_hour() -> TsWindow {
+    TsWindow {
+        lower: Bound::Included(at(10)),
+        upper: Bound::Included(at(21)),
+    }
+}
+
+/// An output whose served segments all lie outside the window by their
+/// bounds is not part of the statement: no `.cidx` GET, no SKIP_IDX GET, no
+/// report. Of six indexed outputs, only `HOUR`'s is read, and the plan's GETs
+/// are exactly that output's: the tail and the DICT block, with
+/// `rows_total` answering it (before the skip, every out-of-window output
+/// added its own tail and DICT GETs). The late L0 of `HOUR + 3`, one of the
+/// skipped output's hour but none of its objects, still reaches the scan
+/// list: r1, r2, r3 counted, `late error` scanned.
+#[tokio::test]
+async fn outputs_outside_the_window_are_not_read() {
+    let (store, snapshot, parts) = many_outputs().await;
+    assert_eq!(parts.count_index_groups(&snapshot).len(), MANY as usize);
+    let window = first_hour();
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(p.outputs.len(), 1, "{p:?}");
+    let out = &p.outputs[0];
+    assert_eq!(out.ingest_hour, HOUR);
+    assert_eq!(out.outcome, CountIndexOutcome::Covered);
+    assert!(out.used_rows_total, "{p:?}");
+    assert_eq!(out.covered_rows, 3);
+    assert_eq!(out.index_reads.gets, 2, "tail and DICT: {p:?}");
+    assert_eq!(get_requests(&phases, QueryPhase::Probe).0, 2, "{p:?}");
+    assert_eq!(get_requests(&phases, QueryPhase::Plan).0, 0, "{p:?}");
+    let reported: Vec<(&str, u64)> = p.reasons.iter().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(reported, vec![("covered", 1)]);
+
+    let late = snapshot
+        .segments
+        .iter()
+        .position(|s| s.ingest_hour_bucket == HOUR + 3 && s.level == SegmentLevel::L0)
+        .expect("the late L0 is served");
+    assert_eq!(
+        p.scan.iter().map(|s| s.segment).collect::<Vec<_>>(),
+        vec![late],
+        "{p:?}"
+    );
+    assert!(p.verify.is_empty());
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
+}
+
+/// A forced level-1 segment of `HOUR + 4` inside the window makes that
+/// output part of the statement: it is read, found stale (OBJECTS does not
+/// list the forced object), and its forced segment is scanned, while its own
+/// out-of-window objects are on no list.
+#[tokio::test]
+async fn forced_segment_in_the_window_keeps_its_output() {
+    let (store, mut snapshot, parts) = many_outputs().await;
+    let rows = vec![row(at(16), "forced error", "u1")];
+    let object = rlog(&rows, 2);
+    let key = "t/forced/many.rlog".to_string();
+    store
+        .put(&key, Bytes::from(object.clone()), PutOptions::default())
+        .await
+        .expect("put forced");
+    let donor = snapshot
+        .segments
+        .iter()
+        .position(|s| s.ingest_hour_bucket == HOUR + 4 && s.level != SegmentLevel::L0)
+        .expect("an L1 segment of HOUR + 4");
+    let mut forced = snapshot.segments[donor].clone();
+    forced.data_object_key = key;
+    forced.content_hash = *blake3::hash(&object).as_bytes();
+    forced.object_size = object.len() as u64;
+    forced.min_event_ts_ns = at(16);
+    forced.max_event_ts_ns = at(16);
+    snapshot.segments.push(forced);
+    let forced = snapshot.segments.len() - 1;
+
+    let window = first_hour();
+    let (p, _) = plan(&store, &snapshot, &parts, "error", window).await;
+    let hours: Vec<(u32, CountIndexOutcome)> = p
+        .outputs
+        .iter()
+        .map(|o| (o.ingest_hour, o.outcome))
+        .collect();
+    assert_eq!(
+        hours,
+        vec![
+            (HOUR, CountIndexOutcome::Covered),
+            (HOUR + 4, CountIndexOutcome::Stale)
+        ],
+        "{p:?}"
+    );
+    let scanned: Vec<usize> = p.scan.iter().map(|s| s.segment).collect();
+    assert!(scanned.contains(&forced), "{p:?}");
+    assert_eq!(scanned.len(), 2, "the forced and the late L0: {p:?}");
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 5);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 5);
+}
+
+/// Inverted bounds are no bounds: an output whose served segments carry
+/// `min > max` in the snapshot is never left out of the statement. Its
+/// objects straddle, their SKIP_IDX decides per block, and r1, r2, r3 are
+/// counted. Treating the inverted span as disjoint would drop all three.
+#[tokio::test]
+async fn inverted_bounds_keep_the_output() {
+    let (store, mut snapshot, parts) = many_outputs().await;
+    for s in snapshot
+        .segments
+        .iter_mut()
+        .filter(|s| s.ingest_hour_bucket == HOUR && s.level != SegmentLevel::L0)
+    {
+        s.min_event_ts_ns = at(3_000);
+        s.max_event_ts_ns = at(0);
+    }
+    let window = first_hour();
+    let (p, phases) = plan(&store, &snapshot, &parts, "error", window).await;
+    assert_eq!(p.outputs.len(), 1, "{p:?}");
+    assert_eq!(p.outputs[0].ingest_hour, HOUR);
+    assert_eq!(p.outputs[0].outcome, CountIndexOutcome::Covered);
+    assert_eq!(p.outputs[0].covered_rows, 3, "{p:?}");
+    assert_eq!(get_requests(&phases, QueryPhase::Plan).0, 2, "{p:?}");
+    assert_eq!(execute(&store, &snapshot, &p, "error", window).await, 4);
+    assert_eq!(full_scan(&store, &snapshot, "error", window).await, 4);
+}
+
 /// Under a windowless `.dreq`, `(13 s, 150 s]` straddles A: its SKIP_IDX is
 /// read, block 0 (10..=12 s) is wholly outside, so A's verify item names
 /// blocks 1 and 2 only, B's names its one block, and C is on no list.
@@ -3007,7 +3183,7 @@ impl MiscountResult {
 
 /// Runs one case and returns every output's outcome, and how each
 /// `Miscount` output went.
-async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
+async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>, u64) {
     let store = Arc::new(MemoryStore::new());
     let word = ["error", "warn"][case.word];
     let token = QueryToken::from_word(word).expect("one token");
@@ -3110,8 +3286,11 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
     let (p, _) = plan_on(store.clone(), &snapshot, &parts, word, window, opts).await;
     let p = p.expect("plan");
 
-    // One output per hour the snapshot serves a level-1 part of, each with
-    // the reason its index's construction dictates.
+    // One output per hour with a served level-1 part the window does not
+    // exclude by its bounds, each with the reason its index's construction
+    // dictates. A folded hour whose parts the resolve pruned, or whose
+    // served parts all fall outside the window, is not part of the
+    // statement: no output, no read.
     let served_l1 = |hour: u32| {
         snapshot.segments.iter().filter(move |s| {
             s.ingest_hour_bucket == hour && matches!(s.level, SegmentLevel::L1 { .. })
@@ -3121,16 +3300,18 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
         .segments
         .iter()
         .filter(|s| matches!(s.level, SegmentLevel::L1 { .. }))
+        .filter(|s| {
+            s.min_event_ts_ns > s.max_event_ts_ns
+                || place_against(window, s.min_event_ts_ns, s.max_event_ts_ns) != TestPlace::Outside
+        })
         .map(|s| s.ingest_hour_bucket)
         .collect();
     let reported: BTreeSet<u32> = p.outputs.iter().map(|o| o.ingest_hour).collect();
-    assert!(reported.is_superset(&hours), "{case:?}\n{p:?}");
+    assert_eq!(reported, hours, "{case:?}\n{p:?}");
+    // Folded hours left out of the statement, for the mix.
+    let out_of_statement = groups.keys().filter(|h| !hours.contains(h)).count() as u64;
     for out in &p.outputs {
-        // A folded group whose parts the resolve pruned is still a group.
-        if !hours.contains(&out.ingest_hour) {
-            assert!(groups.contains_key(&out.ingest_hour), "{case:?}\n{p:?}");
-            assert!(out.segments.is_empty(), "{case:?}\n{p:?}");
-        }
+        assert!(!out.segments.is_empty(), "{case:?}\n{p:?}");
     }
     let valid_want = |hour: u32, objects: &[Vec<u8>]| {
         let (min, max) = served_l1(hour).fold((i64::MAX, i64::MIN), |(lo, hi), s| {
@@ -3235,7 +3416,11 @@ async fn run_case(case: Case) -> (Vec<CountIndexOutcome>, Vec<MiscountResult>) {
             "{case:?}\n{p:?}"
         );
     }
-    (p.outputs.iter().map(|o| o.outcome).collect(), miscounts)
+    (
+        p.outputs.iter().map(|o| o.outcome).collect(),
+        miscounts,
+        out_of_statement,
+    )
 }
 
 /// Where an object with event-time bounds `[min, max]` stands against a
@@ -3298,7 +3483,7 @@ fn count_index_exact_against_scan() {
             3 => Some((case.subject, "windowed")),
             _ => None,
         };
-        let (outcomes, miscounts) = tokio::runtime::Builder::new_current_thread()
+        let (outcomes, miscounts, out_of_statement) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
@@ -3324,6 +3509,7 @@ fn count_index_exact_against_scan() {
         for o in outcomes {
             *mix.entry(o.name()).or_default() += 1;
         }
+        *mix.entry("out_of_statement").or_default() += out_of_statement;
         Ok(())
     });
     if let Err(e) = result {
@@ -3343,6 +3529,10 @@ fn count_index_exact_against_scan() {
             o.name()
         );
     }
+    assert!(
+        mix.get("out_of_statement").copied().unwrap_or(0) > 0,
+        "no folded hour fell outside a window: {mix:?}"
+    );
     // A `.dreq` naming its subject in each place, windowed and windowless.
     for name in [
         "erasure_record_windowless",
@@ -3393,7 +3583,7 @@ fn identical_part_rows_publish_distinct_objects() {
         word: 0,
         ranged: false,
     };
-    let (outcomes, _) = tokio::runtime::Builder::new_current_thread()
+    let (outcomes, _, _) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime")
