@@ -49,8 +49,10 @@ const INDEX_SIZE: u64 = 77;
 /// The body of every object a fixture PUTs.
 const OBJECT: &[u8] = b"object";
 
+/// Unique to this module: the invariant capture is process-global and other
+/// tests filter it by tenant (`sweep::tests` uses `[0x5a; 16]`).
 fn tenant() -> TenantHash {
-    TenantHash([0x5a; 16])
+    TenantHash([0xc1; 16])
 }
 
 /// The pinned-query window (ADR-1133) zeroed, so a candidate's unnamed-since
