@@ -785,7 +785,7 @@ for f in "$CMP/report-1" "$CMP/report-2"; do
 done
 RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3 RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000 run_compact
 check "compaction: the concurrency and budget variables become flags" \
-  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/calls")" = 2 ] && [ "$(wc -l <"$CMP/argv")" = 2 ] \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/calls")" = 2 ] && [ "$(wc -l <"$CMP/argv" | tr -d " ")" = 2 ] \
     && [ "$(grep -c -- " --bucket-concurrency 3 --merge-cursor-budget-bytes 8700000000\$" "$CMP/argv")" = 2 ]'
 
 # creq_run BUCKET_LINE BUDGET_LINE [VAR=VALUE...]: one pass whose report ends
@@ -838,8 +838,8 @@ RC=0
   . "$ADAPTER/lib.sh"
   sb_compact_until_sealed "$CMP"
 ) >"$TMP/out" 2>"$TMP/err" || RC=$?
-check "compaction: the seal poll defaults to 5 s" \
-  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/sleeps")" = 5 ]'
+check "compaction: the seal poll defaults to 60 s" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/sleeps")" = 60 ]'
 
 # --- sb_load_json -------------------------------------------------------------
 # The load.json document, from fixed values: compared byte for byte, so key

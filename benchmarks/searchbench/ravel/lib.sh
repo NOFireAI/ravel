@@ -102,7 +102,9 @@ sb_cli() {
 # and a pass whose report does not echo the value fails the load.
 # RAVEL_SB_SEAL_WAIT bounds the time spent waiting between passes (default
 # 5400 s), not the passes themselves, which take as long as the merge does; and
-# RAVEL_SB_SEAL_POLL the wait between passes (default 5 s).
+# RAVEL_SB_SEAL_POLL the wait between passes (default 60 s). Each pass is a
+# full compact-tenant walk whose wall time counts in the compact phase, so a
+# short default would charge polling to that published figure.
 sb_compact_counter() {
   local n
   n="$(grep -c "^$1: " "$2")"
@@ -161,7 +163,7 @@ sb_compact_until_sealed() {
     awk -v w="$SB_SEAL_WAIT_S" -v cap="${RAVEL_SB_SEAL_WAIT:-5400}" 'BEGIN { exit !(w < cap) }' \
       || sb_die "buckets still unsealed after ${SB_SEAL_WAIT_S}s of waiting between compaction passes; see $out"
     t="$(date +%s.%N)"
-    sleep "${RAVEL_SB_SEAL_POLL:-5}"
+    sleep "${RAVEL_SB_SEAL_POLL:-60}"
     SB_SEAL_WAIT_S="$(awk -v a="$SB_SEAL_WAIT_S" -v t="$t" -v n="$(date +%s.%N)" 'BEGIN { printf "%.3f", a + n - t }')"
   done
   already="$(sb_compact_counter already "$out")" || exit 1
