@@ -86,7 +86,7 @@ struct ReportInner {
     published_encodes: AtomicU64,
     outputs: Mutex<Vec<CountIndexResult>>,
     #[cfg(test)]
-    part_probes: Mutex<Vec<(u32, u64)>>,
+    part_probes: Mutex<Vec<PartProbes>>,
 }
 
 impl CountIndexReport {
@@ -118,16 +118,15 @@ impl CountIndexReport {
         self.inner.published_encodes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Each published part's index and the stored-target probes it ran, in
-    /// close order.
+    /// Each published part's stored-target probes, in close order.
     #[cfg(test)]
-    pub(crate) fn part_probes(&self) -> Vec<(u32, u64)> {
+    pub(crate) fn part_probes(&self) -> Vec<PartProbes> {
         lock(&self.inner.part_probes).clone()
     }
 
     #[cfg(test)]
-    pub(crate) fn note_part_probes(&self, part_index: u32, probes: u64) {
-        lock(&self.inner.part_probes).push((part_index, probes));
+    pub(crate) fn note_part_probes(&self, part: PartProbes) {
+        lock(&self.inner.part_probes).push(part);
     }
 
     /// Every output's result recorded so far, oldest first, leaving none.
@@ -143,6 +142,16 @@ impl CountIndexReport {
         }
         lock(&self.inner.outputs).push(result);
     }
+}
+
+/// One published part's stored-target probes: how many ran on it, and
+/// whether the last of them closed it (its bytes are the part's).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartProbes {
+    pub(crate) part_index: u32,
+    pub(crate) probes: u64,
+    pub(crate) probe_closed: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

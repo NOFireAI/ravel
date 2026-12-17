@@ -1476,7 +1476,7 @@ async fn merge_catalogs_with_geometry(
         bloom_scope,
         token_blooms: true,
         group_target_blocks: RlogConfig::default().group_target_blocks,
-        block_target_records: RlogConfig::default().block_target_records,
+        block_target_records: part_block_target_records(),
         write_version: crate::compat_policy::rlog_write_version(config)?,
     });
     let output = OutputSpec {
@@ -2230,6 +2230,23 @@ thread_local! {
     /// core share does not move with the machine it runs on.
     static USABLE_CORES_OVERRIDE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The records per block a published part is written with instead of the
+    /// writer's default, so a small fixture's parts hold several blocks.
+    static PART_BLOCK_TARGET_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The records per block of a published part: the writer's default.
+fn part_block_target_records() -> usize {
+    #[cfg(test)]
+    if let Some(records) = PART_BLOCK_TARGET_OVERRIDE.with(std::cell::Cell::get) {
+        return records;
+    }
+    RlogConfig::default().block_target_records
 }
 
 /// The cores a two-level merge divides into its unit's core share.
@@ -6589,7 +6606,11 @@ impl PartSink<'_> {
                 self.config.count_index_report.as_ref(),
                 self.count_index.as_ref(),
             ) {
-                report.note_part_probes(self.part_index, builder.probes);
+                report.note_part_probes(count_index::PartProbes {
+                    part_index: self.part_index,
+                    probes: builder.probes,
+                    probe_closed: pre_encoded.is_some(),
+                });
             }
             if self.run.is_some() {
                 let encoded = match pre_encoded {
