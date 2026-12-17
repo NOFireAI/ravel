@@ -161,6 +161,9 @@ struct IndexSpec {
     /// Per-object block counts OBJECTS states instead of the true ones
     /// (same total).
     block_counts: Option<Vec<u32>>,
+    /// Objects of one empty block each that OBJECTS lists after the real
+    /// ones, served by nothing.
+    phantoms: usize,
 }
 
 impl IndexSpec {
@@ -170,6 +173,7 @@ impl IndexSpec {
             tokenizer: TOKENIZER_ID,
             listed: None,
             block_counts: None,
+            phantoms: 0,
         }
     }
 
@@ -213,6 +217,13 @@ fn build_index(
         for (c, n) in covered.iter_mut().zip(counts) {
             c.block_count = *n;
         }
+    }
+    for i in 0..spec.phantoms {
+        covered.push(CoveredObject {
+            content_hash: *blake3::hash(format!("phantom-{i}").as_bytes()).as_bytes(),
+            block_count: 1,
+        });
+        ordinal += 1;
     }
     let total_blocks = ordinal;
     let terms: Vec<IndexedTerm> = per_term
@@ -1145,6 +1156,33 @@ async fn worked_query_variants() {
     assert!(p.verify.is_empty());
     assert_eq!(execute(&w.store, &snapshot, &p, "error", all).await, 4);
     assert_eq!(full_scan(&w.store, &snapshot, "error", all).await, 4);
+}
+
+/// An index over 2,000 objects does not fit the 64 KiB tail read: the
+/// reader makes exactly one more read, of the range the codec names, before
+/// it decides (here `stale`, since the phantom objects are not served).
+#[tokio::test]
+async fn need_more_costs_one_more_read() {
+    let spec = IndexSpec {
+        phantoms: 2_000,
+        ..IndexSpec::valid()
+    };
+    let (store, o, now) = one_output(Some(&spec), false).await;
+    let k = o.index.as_ref().expect("K");
+    let size = k.bytes.len() as u64;
+    assert!(size > didx::TAIL_READ_BYTES);
+    let tail = &k.bytes[(size - didx::TAIL_READ_BYTES) as usize..];
+    let more = match didx::parse_tail(tail, size, &binding_of(k)).expect("parse") {
+        TailRead::NeedMore(range) => range,
+        TailRead::Parsed(_) => panic!("the fixture must need a second read"),
+    };
+    let (snapshot, parts) = resolve(&store, whole_range(now), now).await;
+    let p = assert_one_reason(&store, &snapshot, &parts, CountIndexOutcome::Stale).await;
+    assert_eq!(p.outputs[0].index_reads.gets, 2);
+    assert_eq!(
+        p.outputs[0].index_reads.bytes,
+        didx::TAIL_READ_BYTES + (more.end - more.start)
+    );
 }
 
 // ---------------------------------------------------------------------------

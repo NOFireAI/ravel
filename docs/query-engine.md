@@ -252,6 +252,73 @@ partially credited. A distributed coordinator (ADR-0071) also reports
 every filter `Inexact`, since its fan-out pushes no filter to the workers
 and needs each one back as a residual.
 
+## Logs `has_word` counts from the count index (ADR-5255)
+
+`ravel_query::count_index_read::plan_count_index_read` is the reader of
+ADR-5255's persistent count index (decisions 4, 9 and 10). No statement
+calls it yet: the SQL plan rule, the `stats` surface and the
+`count_index_reads` switch are a later change. It takes the logs
+`Snapshot` and the `SnapshotParts` the same resolve returned, one query
+token (`QueryToken::from_word` accepts a word only when `tokens(w)` yields
+exactly one token, so the empty word and phrases are refused), and a
+`TsWindow` whose two bounds keep the statement's open or closed form.
+
+One output is one (shard, ingest hour) group of served level-1 entries,
+from `SnapshotParts::count_index_groups`. For a group with a single
+reference the reader GETs the `.cidx` tail (the last 64 KiB, or the whole
+object when smaller), one more range only when `parse_tail` answers
+`NeedMore`, the DICT block that can hold the token, and the term's payload
+only when per-block counts are needed. Every range is checked by
+`ravel_codec::didx`. Then it decides the output once:
+
+| Outcome | When | Path |
+|---|---|---|
+| `missing` | no reference, or the object is absent | scan |
+| `corrupt` | a crc, the grammar, the binding (tenant, signal, shard, hour, `input_set_hash`), the OBJECTS digest, the object size, a GET, or a straddling object's SKIP_IDX block count disagreeing with OBJECTS | scan |
+| `stale` | OBJECTS is not the group's unpruned served set (`served_set_equals_objects`) | scan |
+| `overlapping` | two different references claim the group; nothing is read | scan |
+| `incompatible` | container version, kind, grammar, binding kind, column, token class or `TOKENIZER_ID` not read by this build, or the process-start tokenizer digest check failed | scan |
+| `unindexed` | the token is not in the vocabulary | scan |
+| `erasure_pending` | a listed `.dreq` satisfies `ravel_maintain::erasure_rewrite::bucket_may_overlap` on the output's event-time bounds over its served segments (a windowless request overlaps every output) | verify the blocks with a non-zero count |
+| `covered` | none of the above | counts from the index |
+| `not_collected` | the resolve did not collect references for the hour | scan |
+
+A covered output whose listed objects are all served and wholly inside the
+window answers with the DICT entry's `rows_total`: two GETs, no payload.
+Otherwise each object wholly inside sums its ordinal range of the payload,
+an object wholly outside adds nothing, and an object straddling an edge
+reads its SKIP_IDX level 0 (`BlockRangeFetcher::fetch_skip_index`): blocks
+wholly inside are counted, blocks wholly outside add nothing, and edge
+blocks go to the scan list. A listed object the resolve pruned from the
+snapshot adds nothing, as the scan of that snapshot would not read it. A
+level-1 segment a group holds outside its folded set (a listed or
+token-resolved part) is scanned whole even when OBJECTS lists it.
+
+The returned `CountIndexPlan` holds `covered_rows`, the `scan` list (whole
+segments, and edge blocks by SKIP_IDX index, each segment at most once),
+the `verify` list (blocks by SKIP_IDX index, never a segment also on
+`scan`), one `OutputReport` per output (outcome, covered rows, whether
+`rows_total` answered, and its `.cidx` and SKIP_IDX GETs and bytes) and the
+outputs per reason. Late L0 segments, level-1 segments of no group, and
+every segment of an output that is not covered or verified are on the scan
+list unless wholly outside the window. The answer is `covered_rows` plus
+the scan list and the verify list each read with the statement's
+`has_word` and window and the snapshot's pending erasure predicates.
+
+The `.cidx` reads charge the `probe` phase and the SKIP_IDX reads the
+`plan` phase of the caller's `PhaseAccounting`. A failed `.cidx` read
+decides its output; a failed SKIP_IDX read of a data object fails the call,
+as the scan of that object would.
+
+The tests in `crates/ravel-query/tests/count_index_read.rs` build real RLOG
+parts and `.cidx` objects in a `MemoryStore`, fold them with the catalog
+and plan over the real resolve. They pin every row of decision 10's table
+with its GETs and bytes, one fixture per outcome, the straddling and edge
+block cases, the three `.dreq` placements, the stale index after a reaped
+`.dreq`, the `NeedMore` read, and a property test over random corpora,
+windows, index coverage and pending erasure whose plan always equals a
+full scan.
+
 ## Logs aggregates from exact per-object column statistics
 
 Further aggregate shapes are answered entirely from ADR-0850's exact

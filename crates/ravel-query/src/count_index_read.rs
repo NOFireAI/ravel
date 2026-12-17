@@ -528,7 +528,6 @@ fn store_refusal(e: StoreError) -> Refusal {
 
 /// Reads one claimed index and decides its output. `Ok(Err(_))` is an
 /// output that scans; `Err(_)` a failed data-object read.
-#[allow(clippy::too_many_arguments)]
 async fn read_output(
     req: &CountIndexRequest<'_>,
     group: &CountIndexGroup<'_>,
