@@ -1647,10 +1647,11 @@ struct Case {
     /// erased user).
     parts: Vec<Vec<(i64, Vec<usize>, bool)>>,
     block: usize,
-    /// 0 none, 1 valid, 2 valid without `error`, 3 stale, 4 incompatible.
+    /// 0 none, 1 valid without `error`, 2 stale, 3 incompatible, 4 and
+    /// above valid.
     index: u8,
     late: Option<Vec<usize>>,
-    /// 0 none, 1 windowless, 2 windowed.
+    /// 0 and 1 none, 2 windowless, 3 windowed.
     dreq: u8,
     dreq_window: (i64, i64),
     lower: (u8, i64),
@@ -1667,12 +1668,13 @@ fn case() -> impl Strategy<Value = Case> {
     (
         prop::collection::vec(prop::collection::vec(row, 1..9), 1..4),
         1usize..5,
-        0u8..5,
+        0u8..8,
         prop::option::of(prop::collection::vec(0usize..4, 1..3)),
-        0u8..3,
-        (0i64..400, 1i64..200),
-        (0u8..3, 0i64..400),
-        (0u8..3, 0i64..400),
+        0u8..4,
+        (0i64..200, 1i64..100),
+        // Bounds land among the rows (5 s to about 250 s) most of the time.
+        (0u8..3, 0i64..160),
+        (0u8..3, 20i64..220),
         0usize..2,
     )
         .prop_map(
@@ -1724,19 +1726,19 @@ async fn run_case(case: Case) {
         .collect();
     let spec = match case.index {
         0 => None,
-        1 => Some(IndexSpec::valid()),
-        2 => Some(IndexSpec::without("error")),
-        3 => Some(IndexSpec {
+        1 => Some(IndexSpec::without("error")),
+        2 => Some(IndexSpec {
             listed: Some(vec![rlog(&[row(at(3), "error phantom", "u1")], 2)]),
             ..IndexSpec::valid()
         }),
-        _ => Some(IndexSpec {
+        3 => Some(IndexSpec {
             tokenizer: TokenizerId {
                 rules: 9,
                 ..TOKENIZER_ID
             },
             ..IndexSpec::valid()
         }),
+        _ => Some(IndexSpec::valid()),
     };
     publish_compaction(&store, HOUR, &[&input], &parts, case.block, spec.as_ref()).await;
     if let Some(words) = &case.late {
@@ -1750,8 +1752,8 @@ async fn run_case(case: Case) {
         .await;
     }
     match case.dreq {
-        0 => {}
-        1 => {
+        0 | 1 => {}
+        2 => {
             publish_dreq(&store, E, "u2", (0, 0)).await;
         }
         _ => {
@@ -1768,14 +1770,21 @@ async fn run_case(case: Case) {
     let word = ["error", "warn"][case.word];
     let (p, _) = plan(&store, &snapshot, &parts, word, window).await;
     assert_eq!(p.outputs.len(), 1);
-    let expected = match case.index {
-        0 => CountIndexOutcome::Missing,
-        2 if word == "error" => CountIndexOutcome::Unindexed,
-        3 => CountIndexOutcome::Stale,
-        4 => CountIndexOutcome::Incompatible,
-        _ => p.outputs[0].outcome,
-    };
-    assert_eq!(p.outputs[0].outcome, expected, "{p:?}");
+    let outcome = p.outputs[0].outcome;
+    match case.index {
+        0 => assert_eq!(outcome, CountIndexOutcome::Missing),
+        1 if word == "error" => assert_eq!(outcome, CountIndexOutcome::Unindexed),
+        2 => assert_eq!(outcome, CountIndexOutcome::Stale),
+        3 => assert_eq!(outcome, CountIndexOutcome::Incompatible),
+        _ if outcome == CountIndexOutcome::Unindexed => {}
+        // A windowless request overlaps every output; none overlaps none.
+        _ if case.dreq == 2 => assert_eq!(outcome, CountIndexOutcome::ErasurePending),
+        _ if case.dreq < 2 => assert_eq!(outcome, CountIndexOutcome::Covered),
+        _ => assert!(matches!(
+            outcome,
+            CountIndexOutcome::Covered | CountIndexOutcome::ErasurePending
+        )),
+    }
     assert_eq!(
         execute(&store, &snapshot, &p, word, window).await,
         full_scan(&store, &snapshot, word, window).await,
@@ -1785,7 +1794,7 @@ async fn run_case(case: Case) {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 64,
+        cases: 256,
         ..ProptestConfig::default()
     })]
 
