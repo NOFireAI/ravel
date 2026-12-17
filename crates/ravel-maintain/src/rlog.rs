@@ -6576,7 +6576,8 @@ impl PartSink<'_> {
                                 .read_gate
                                 .run(ReadSite::Compaction, part.stored_estimate, move || {
                                     #[cfg(test)]
-                                    let read = count_index::stage_object(&slot, &hook.start(&object));
+                                    let read =
+                                        count_index::stage_object(&slot, &hook.start(&object));
                                     #[cfg(not(test))]
                                     let read = count_index::stage_object(&slot, &object);
                                     (object, read)
@@ -7689,8 +7690,12 @@ impl PartBuilder {
             self.records.clone(),
         )?;
         let mut writer = count_index::RecordedCounts::default();
-        let (bytes, _) =
-            w.finish_compacted_with_token_sink(1, input_set_hash.to_vec(), part_index, &mut writer)?;
+        let (bytes, _) = w.finish_compacted_with_token_sink(
+            1,
+            input_set_hash.to_vec(),
+            part_index,
+            &mut writer,
+        )?;
         Ok(count_index::PartOracle {
             part_index,
             bytes_match: bytes == object,

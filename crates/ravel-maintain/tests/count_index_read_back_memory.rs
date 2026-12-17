@@ -97,13 +97,18 @@ fn peak<R>(f: impl FnOnce() -> R) -> (R, u64) {
 /// in blocks of thousands of rows, peaks within the builder's share plus the
 /// largest block bound it reserved. A row-form decode of the same blocks
 /// (`next_block`, which copies each stream's attributes into every record)
-/// peaks far above that, so the fixture tells the two apart.
+/// peaks above that, so the fixture tells the two apart.
 #[test]
 fn read_back_memory_stays_within_share_and_block_bound() {
     let object = part();
     let reader = RlogReader::new(&object, &RlogConfig::default()).expect("open");
     let skip = reader.directories();
-    let rows: Vec<u32> = skip.skip_index().l0.iter().map(|e| e.record_count).collect();
+    let rows: Vec<u32> = skip
+        .skip_index()
+        .l0
+        .iter()
+        .map(|e| e.record_count)
+        .collect();
     assert!(
         rows.iter().all(|r| *r >= 4_096),
         "blocks of thousands of rows: {rows:?}"

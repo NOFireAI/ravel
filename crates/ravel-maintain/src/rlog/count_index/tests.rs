@@ -446,9 +446,33 @@ fn assert_read_back_is_the_writer(make: &dyn Fn() -> RlogWriter, what: &str) -> 
     assert_eq!(b.abandoned, None, "{what}");
     assert_eq!(a.abandoned, None, "{what}");
     assert_eq!(a.total_blocks, written.blocks.len() as u64, "{what}");
-    assert_eq!((&a.terms, a.total_blocks), (&b.terms, b.total_blocks), "{what}");
+    assert_eq!(
+        (&a.terms, a.total_blocks),
+        (&b.terms, b.total_blocks),
+        "{what}"
+    );
     assert!(!a.terms.is_empty(), "{what}");
     written
+}
+
+/// The body cells of `object`'s first block, as the read-back's reader
+/// exit hands them over.
+fn first_block_bodies(object: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let reader = RlogReader::new(object, &RlogConfig::default()).expect("open");
+    let mut scan = reader
+        .scan_blocks(
+            &Predicate::And(Vec::new()),
+            &[],
+            &ColumnSelection::fixed_only().with_body(),
+        )
+        .expect("scan");
+    let view = scan
+        .next_block_columnar(object)
+        .expect("decode")
+        .expect("a block");
+    (0..view.surviving_count())
+        .map(|i| view.body(i).map(<[u8]>::to_vec))
+        .collect()
 }
 
 fn count(counts: &RecordedCounts, term: &[u8]) -> u64 {
@@ -459,9 +483,10 @@ fn count(counts: &RecordedCounts, term: &[u8]) -> u64 {
         .sum()
 }
 
-/// Decision 7 as amended, the read-back: on a part whose bodies are empty,
-/// missing (a block whose every body is empty), punctuation only, multi-byte
-/// Unicode, longer than a token, repeated, or not UTF-8, the counts read back
+/// Decision 7 as amended, the read-back: on a part whose bodies are empty
+/// (a whole block of them, stored as present empty cells, which is also how
+/// the writer stores a missing body), punctuation only, multi-byte Unicode,
+/// longer than a token, repeated, or not UTF-8, the counts read back
 /// from the probe's bytes are what the writer's own sink staged while
 /// encoding the same rows, block by block, row by row and term by term, with
 /// token blooms on and off, on the row path and on the columnar path, and the
@@ -479,7 +504,11 @@ fn read_back_stages_what_the_writer_sink_stages() {
         };
         let what = format!("rows, blooms {blooms}");
         let written = assert_read_back_is_the_writer(&rows, &what);
-        assert!(written.blocks.len() >= 10, "{what}: {} blocks", written.blocks.len());
+        assert!(
+            written.blocks.len() >= 10,
+            "{what}: {} blocks",
+            written.blocks.len()
+        );
         assert_eq!(
             written.blocks.iter().map(|b| b.0).sum::<u64>(),
             120,
@@ -487,6 +516,14 @@ fn read_back_stages_what_the_writer_sink_stages() {
         );
         assert!(written.blocks[0].1.is_empty(), "{what}: the empty block");
         assert_eq!(written.blocks[0].0, 7, "{what}");
+        let (object, _) = rows()
+            .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+            .expect("encode");
+        assert_eq!(
+            first_block_bodies(&object),
+            vec![Some(Vec::new()); 7],
+            "{what}: an empty body is a present, empty cell"
+        );
         for term in ["grüße", "istanbul", "東京", "ελλάδα", "naïve"] {
             assert!(count(&written, term.as_bytes()) > 0, "{what}: {term}");
         }
@@ -504,7 +541,11 @@ fn read_back_stages_what_the_writer_sink_stages() {
         };
         let what = format!("columnar, blooms {blooms}");
         let written = assert_read_back_is_the_writer(&columnar, &what);
-        assert_eq!(written.blocks.iter().map(|b| b.0).sum::<u64>(), 120, "{what}");
+        assert_eq!(
+            written.blocks.iter().map(|b| b.0).sum::<u64>(),
+            120,
+            "{what}"
+        );
         assert_eq!(count(&written, b"zzinvalid"), 0, "{what}: no token");
         assert!(count(&written, b"zzvalid") > 0, "{what}");
     }

@@ -632,7 +632,13 @@ fn read_back_block_bound(
     block: usize,
 ) -> std::result::Result<u64, LogSegError> {
     let missing = || LogSegError::Corrupted(format!("count-index read-back: no block {block}"));
-    let rows = u64::from(dirs.skip_index().l0.get(block).ok_or_else(missing)?.record_count);
+    let rows = u64::from(
+        dirs.skip_index()
+            .l0
+            .get(block)
+            .ok_or_else(missing)?
+            .record_count,
+    );
     let index = u32::try_from(block).map_err(|_| missing())?;
     let page_dir = dirs.page_dir();
     let selected = |p: &&PageLoc| READ_BACK_COLUMNS.contains(&p.desc.column_id);

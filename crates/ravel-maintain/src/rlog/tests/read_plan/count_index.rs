@@ -354,7 +354,11 @@ async fn compact_probe_fixture(
 }
 
 /// The stored-cap fixture's configuration, reporting into `report`.
-fn probe_config(stored_cap: Option<u64>, build: bool, report: &CountIndexReport) -> CompactorConfig {
+fn probe_config(
+    stored_cap: Option<u64>,
+    build: bool,
+    report: &CountIndexReport,
+) -> CompactorConfig {
     CompactorConfig {
         count_index_build: build,
         count_index_report: Some(report.clone()),
@@ -516,11 +520,18 @@ async fn read_back_is_the_writer_on_probe_closed_parts() {
     let oracle = report.oracle();
     let closed = run.tracker.stored_target_flushes();
     assert!(closed >= 3, "{closed} probe-closed parts");
-    assert_eq!(oracle.len() as u64, closed, "one oracle per probe-closed part");
+    assert_eq!(
+        oracle.len() as u64,
+        closed,
+        "one oracle per probe-closed part"
+    );
     let mut terms: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
     for part in &oracle {
         let p = part.part_index;
-        assert!(part.bytes_match, "part {p}: the oracle encode is the probe's");
+        assert!(
+            part.bytes_match,
+            "part {p}: the oracle encode is the probe's"
+        );
         assert!(part.writer.blocks.len() >= 2, "part {p}");
         assert_eq!(part.read_back, part.writer, "part {p}");
         for (_, block) in &part.writer.blocks {
@@ -530,7 +541,12 @@ async fn read_back_is_the_writer_on_probe_closed_parts() {
         }
     }
     let x64 = "x".repeat(64).into_bytes();
-    for term in [&b"istanbul"[..], "東京".as_bytes(), "grüße".as_bytes(), &x64] {
+    for term in [
+        &b"istanbul"[..],
+        "東京".as_bytes(),
+        "grüße".as_bytes(),
+        &x64,
+    ] {
         assert!(
             terms.get(term).copied().unwrap_or(0) > 0,
             "{:?} in a probe-closed part",
