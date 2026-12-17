@@ -6791,8 +6791,7 @@ mod tests {
             .map(|p| {
                 (0..500i64)
                     .map(|r| {
-                        let mut rec =
-                            norm_record(&[("service.name", "api")], "scope", 1_000, "x");
+                        let mut rec = norm_record(&[("service.name", "api")], "scope", 1_000, "x");
                         rec.attrs = attrs(p, r);
                         rec
                     })
@@ -6934,7 +6933,8 @@ mod tests {
             let mut buf = LogTenantBuf::default();
             buf.piece_tail.disabled = !coalesce;
             for piece in pieces {
-                buf.merge_columnar_unstamped(piece, &LogIngestMetrics::default()).expect("merge");
+                buf.merge_columnar_unstamped(piece, &LogIngestMetrics::default())
+                    .expect("merge");
             }
             let merged = thread_cpu_ns();
             let BufContent::Columnar(batches) = std::mem::take(&mut buf.content) else {
@@ -8956,8 +8956,11 @@ mod tests {
         let before = buf.est_bytes;
         let handed_batch = ColumnarLogBatch::try_from_rows(&handed).expect("the records convert");
         let handed_bytes = est_columnar_bytes(&handed_batch);
-        buf.merge_hand_back(FlushPayload::Columnar(vec![handed_batch.clone()]), &LogIngestMetrics::default())
-            .expect("the handed-back batch agrees with the rows");
+        buf.merge_hand_back(
+            FlushPayload::Columnar(vec![handed_batch.clone()]),
+            &LogIngestMetrics::default(),
+        )
+        .expect("the handed-back batch agrees with the rows");
 
         let BufContent::Columnar(batches) = &buf.content else {
             panic!("the buffer now holds columnar batches");
@@ -9053,7 +9056,10 @@ mod tests {
         collider.ts_ns = 1_400;
         let handed = ColumnarLogBatch::try_from_rows(&[collider]).expect("one row converts");
         let refusal = buf
-            .merge_hand_back(FlushPayload::Columnar(vec![handed]), &LogIngestMetrics::default())
+            .merge_hand_back(
+                FlushPayload::Columnar(vec![handed]),
+                &LogIngestMetrics::default(),
+            )
             .expect_err("stream a's blobs disagree across the two shapes");
         assert_eq!(
             refusal.reason,
@@ -9106,7 +9112,10 @@ mod tests {
         buf.merge_rows_unstamped(rows.into())
             .expect("rows into an empty buffer");
         let refusal = buf
-            .merge_hand_back(FlushPayload::Columnar(Vec::new()), &LogIngestMetrics::default())
+            .merge_hand_back(
+                FlushPayload::Columnar(Vec::new()),
+                &LogIngestMetrics::default(),
+            )
             .expect_err("the rows disagree on stream a's blob");
         assert_eq!(
             refusal.reason,

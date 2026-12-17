@@ -919,8 +919,9 @@ impl LogIngestMetrics {
     }
 
     fn piece_merges_snapshot(&self) -> PieceMergesSnapshot {
-        let refused =
-            |reason: PieceMergeRefusal| self.piece_merges_refused[reason.index()].load(Ordering::Relaxed);
+        let refused = |reason: PieceMergeRefusal| {
+            self.piece_merges_refused[reason.index()].load(Ordering::Relaxed)
+        };
         PieceMergesSnapshot {
             merges: self.piece_merges.load(Ordering::Relaxed),
             inputs: self.piece_merge_inputs.load(Ordering::Relaxed),

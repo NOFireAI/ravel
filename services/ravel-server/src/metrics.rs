@@ -12896,8 +12896,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            59,
-            "exactly 59 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            60,
+            "exactly 60 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -13459,7 +13459,10 @@ mod tests {
             "ravel_ingest_log_piece_merge_inputs_total",
             "ravel_ingest_log_piece_merges_refused_total",
         ] {
-            assert_eq!(family(name).len() - 2, body.matches(&format!("\n{name}{{")).count());
+            assert_eq!(
+                family(name).len() - 2,
+                body.matches(&format!("\n{name}{{")).count()
+            );
         }
         assert!(
             help("ravel_ingest_log_piece_merges_refused_total")
