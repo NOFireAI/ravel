@@ -3658,9 +3658,18 @@ async fn gather_head_chains(
         if targets.is_empty() {
             continue;
         }
+        // ADR-4747 rule 1 gains no clause for count indexes (ADR-5255
+        // decision 8): the entry check covers a superseded record's index,
+        // because the fold writes a part's index references from the same
+        // live records as its entries.
+        let objects = group
+            .objects
+            .into_iter()
+            .filter(|o| !matches!(o, SnapshotObject::CountIndex { .. }))
+            .collect();
         chains.push(HeadChain {
             ingest_hour_bucket: group.ingest_hour_bucket,
-            objects: group.objects,
+            objects,
             targets,
         });
     }

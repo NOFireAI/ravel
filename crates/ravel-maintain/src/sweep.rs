@@ -130,6 +130,9 @@ use uuid::Uuid;
 use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::{CompactorConfig, NS_PER_HOUR};
+use crate::count_index_gc::{
+    cidx_bucket_prefix, cidx_shard_prefix, compaction_index, parse_cidx_hour, rewrite_index,
+};
 use crate::error::{MaintainError, Result};
 use crate::legal_hold::{Admit, DeleteBatch};
 use crate::reachability::{
@@ -3257,12 +3260,14 @@ impl ChainLink {
     }
 
     /// This generation's output L1 part keys, their snapshot identities, and
-    /// each part's `object_size` as the record carries it.
+    /// each part's `object_size` as the record carries it, then the count
+    /// index its field 12 names, if any, at the `size` the reference carries
+    /// (ADR-5255 decision 8: the index goes with its record's parts).
     fn part_targets(&self) -> Result<Vec<(String, SnapshotObject, u64)>> {
-        match self {
+        let (mut targets, index) = match self {
             ChainLink::Compaction(record) => {
                 let input_set_hash = input_set_hash_array(&record.input_set_hash)?;
-                record
+                let parts = record
                     .parts
                     .iter()
                     .map(|part| {
@@ -3277,11 +3282,12 @@ impl ChainLink {
                             part.object_size,
                         ))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?;
+                (parts, compaction_index(record)?)
             }
             ChainLink::Rewrite(record) => {
                 let input_set_hash = input_set_hash_array(&record.input_set_hash)?;
-                record
+                let parts = record
                     .parts
                     .iter()
                     .map(|part| {
@@ -3296,9 +3302,12 @@ impl ChainLink {
                             part.object_size,
                         ))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?;
+                (parts, rewrite_index(record)?)
             }
-        }
+        };
+        targets.extend(index.map(|index| (index.key, index.object, index.size)));
+        Ok(targets)
     }
 
     /// The raw-L0 input groups this generation superseded, one per input still
@@ -3840,14 +3849,29 @@ async fn sweep_unreferenced_parts_impl(
     let (referenced, tombstoned) =
         bucket_reference_map_scoped(store, tenant, signal, shard, hours).await?;
 
-    let objects = list_l1_scoped(store, tenant, signal, shard, hours).await?;
+    let mut candidates: Vec<(ObjectMeta, u32)> = Vec::new();
+    for meta in list_l1_scoped(store, tenant, signal, shard, hours).await? {
+        let bucket = keys::parse_l1_part_key(&meta.key)?.ingest_hour_bucket;
+        candidates.push((meta, bucket));
+    }
+    // Count indexes (ADR-5255 decision 8) follow the same rule as the parts
+    // beside them: a record names the key or it is unreferenced.
+    let cidx_prefix = cidx_shard_prefix(tenant, signal, shard)?;
+    for meta in list_cidx_scoped(store, tenant, signal, shard, hours).await? {
+        match parse_cidx_hour(&cidx_prefix, &meta.key) {
+            Some(bucket) => candidates.push((meta, bucket)),
+            None => tracing::warn!(
+                key = %meta.key,
+                "unreferenced part sweep: a key under cidx/ is not a count index key; \
+                 it is never deleted"
+            ),
+        }
+    }
     let mut deleted = 0usize;
     let mut deleted_bytes = 0u64;
-    // The pass's part deletes are one delete batch (#4501).
+    // The pass's part and index deletes are one delete batch (#4501).
     let mut batch = DeleteBatch::new(lease, tenant, "unreferenced part sweep");
-    for meta in objects {
-        let parsed = keys::parse_l1_part_key(&meta.key)?;
-        let bucket = parsed.ingest_hour_bucket;
+    for (meta, bucket) in candidates {
         let Some(branch) = classify_part(&meta.key, bucket, &referenced, &tombstoned) else {
             continue;
         };
@@ -3945,6 +3969,9 @@ async fn bucket_reference_map_scoped(
                 for part in &record.parts {
                     set.insert(keys::reconstruct_l1_part_key(&record, part)?);
                 }
+                if let Some(index) = compaction_index(&record)? {
+                    set.insert(index.key);
+                }
             }
             // A selective-erasure rewrite record (ADR-0064 decision 3) names
             // live L1 output parts exactly as a compaction record does. They
@@ -3955,6 +3982,9 @@ async fn bucket_reference_map_scoped(
                 let set = referenced.entry(record.ingest_hour_bucket).or_default();
                 for part in &record.parts {
                     set.insert(keys::reconstruct_rewrite_part_key(&record, part)?);
+                }
+                if let Some(index) = rewrite_index(&record)? {
+                    set.insert(index.key);
                 }
             }
             BucketEntry::Tombstone(pk) => {
@@ -5160,6 +5190,28 @@ async fn list_l1_scoped(
             let mut metas = Vec::new();
             for hour in hs {
                 let prefix = l1_hour_prefix(tenant, signal, shard, *hour)?;
+                metas.extend(list_all(store, &prefix).await?);
+            }
+            Ok(metas)
+        }
+    }
+}
+
+/// List a shard's count-index objects (ADR-5255 decision 8), scoped exactly
+/// as [`list_l1_scoped`] scopes the parts beside them.
+async fn list_cidx_scoped(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantHash,
+    signal: Signal,
+    shard: u32,
+    hours: Option<&[u32]>,
+) -> Result<Vec<ObjectMeta>> {
+    match hours {
+        None => Ok(list_all(store, &cidx_shard_prefix(tenant, signal, shard)?).await?),
+        Some(hs) => {
+            let mut metas = Vec::new();
+            for hour in hs {
+                let prefix = cidx_bucket_prefix(tenant, signal, shard, *hour)?;
                 metas.extend(list_all(store, &prefix).await?);
             }
             Ok(metas)
