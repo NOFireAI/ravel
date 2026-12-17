@@ -174,10 +174,14 @@ other backend, the three control-plane counters read 0.
 ### Ingest pipelines (`ravel_ingest_*`)
 
 Labels: `mode` and `signal`. The `signal` label carries `metrics`, `logs`, or
-`spans`. `ravel_ingest_rerouted_flushes_total` also carries `reason`, and
+`spans`. `ravel_ingest_rerouted_flushes_total` and
+`ravel_ingest_lines_refused_without_waiter_total` also carry `reason`, and
 `ravel_ingest_flush_phase_seconds` and `ravel_ingest_strict_ack_seconds` also
 carry `phase`; select one phase before summing either, since their `total` and
-`request` phases already contain the others.
+`request` phases already contain the others. The two
+`ravel_ingest_logs_direct_decode_*` families carry no `signal`: they count
+OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
+`reason` too.
 
 | Metric | Meaning |
 |---|---|
@@ -196,6 +200,9 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |
+| `ravel_ingest_lines_refused_without_waiter_total` | Log lines a shard buffer refused at merge with no waiting request to answer (a buffered-mode write, or records another shard handed back), by `reason`: `stream_collision_within_rows`, `stream_collision_across_shapes` or `conversion_limit`. Those lines are dropped. A strict write refused the same way is answered with the error and not counted here. |
+| `ravel_ingest_logs_direct_decode_requests_total` | OTLP/HTTP log requests `--logs-direct-decode` wrote as columnar pieces, counted when the router accepted the pieces, before the write is acknowledged. Stays at 0 with the flag off. |
+| `ravel_ingest_logs_direct_decode_fallbacks_total` | OTLP/HTTP log requests `--logs-direct-decode` handed to the row path, by `reason`: the walker's bail reason, `shard_count_mismatch` (the tenant's shard count moved between the walk and the submit) or `piece_filter` (the active-stream cap filter could not rebuild a piece). Every reason renders, from 0. Stays at 0 with the flag off. |
 | `ravel_ingest_shard_deaths_total` | Shard-actor deaths observed by the router. What a death means differs by signal (the `signal` label). On `signal="metrics"` the router respawns, so the counter counts every death including each respawned incarnation and can exceed the shard count. A low steady rate there is transient respawn recovery, because the respawn budget decays to zero after a shard runs a whole `max_flush_lifetime` without dying, so deaths spread that far apart never accumulate into a condemnation, and a sustained climb on one shard is a poison-pill input. On `signal="logs"` and `signal="spans"` the routers never respawn, so a death is already a condemnation: it is counted once per shard per live generation, never more, and the matching `ravel_ingest_shards_condemned_total` sample moves on the same death. Any increase on those two signals is permanent shard loss, not recovery. |
 | `ravel_ingest_shards_condemned_total` | Shards condemned and no longer accepting writes, counted at most once per shard per live generation and bounded by the live generation count times the shard count, not the shard count: under resharding each generation condemns a shard index independently. The threshold differs by signal (the `signal` label): the metrics pipeline condemns a shard only after it exhausts its respawn budget within one decay window, while the logs and spans pipelines never respawn and so condemn on the first shard-actor death. Any nonzero value means the process reports `/readyz` 503, which sheds traffic but does not replace the process. It stays condemned until someone rolls it. Alert on `> 0`. |
 | `ravel_ingest_partial_writes_total` | Multi-shard strict writes the router observed committing on some shards and then failing on a sibling. The client received an error that is retryable when and only when the sibling's failure was, and the durable tokens reach it only where the transport can carry them (the OTLP, remote-write, and OTAP gateways log the durable count instead). A rising figure means retries can be re-ingesting data that already committed (see the consistency model's partial multi-shard commit section). |
@@ -233,6 +240,7 @@ absent, not zero:
 | Family | Series it carries | Reason |
 |---|---|---|
 | `ravel_ingest_collisions_total` | No `signal="spans"` series. | Spans derive no identity that can collide. |
+| `ravel_ingest_lines_refused_without_waiter_total` | Only `signal="logs"`, every reason from zero. | Only the log router counts these refusals. |
 | `ravel_ingest_idempotency_lookup_failures_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | `ravel_ingest_idempotency_newer_marker_refusals_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | The two exemplar families | Only `signal="metrics"`. | Exemplars ride on metric points. |

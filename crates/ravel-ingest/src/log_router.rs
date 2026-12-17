@@ -270,10 +270,11 @@ impl LogIngestRouter {
 
     /// Like [`Self::new_with_indexed_fields`] but with an injected
     /// [`RngSource`]. A [`ravel_commit::rng::SeededRng`] here makes writer ids
-    /// deterministic, which the router-level byte-identity differential test
-    /// (row vs columnar) needs so two routers over two stores stamp the same
-    /// `ObjectIdentity` and object keys.
-    pub(crate) fn with_rng(
+    /// deterministic, which the byte-identity differential tests (row vs
+    /// columnar here, and `ravel-server`'s direct-decode on vs off) need so
+    /// two routers over two stores stamp the same `ObjectIdentity` and object
+    /// keys.
+    pub fn with_rng(
         config: IngestConfig,
         store: Arc<dyn ObjectStoreBackend>,
         clock: Arc<dyn Clock>,

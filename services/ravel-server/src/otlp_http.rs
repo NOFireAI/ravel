@@ -26,13 +26,16 @@ use ravel_types::{Signal, TenantId};
 
 use crate::ingest::{IngestRequestError, IngestState};
 use crate::ingest_admission::{
-    IngestPermitHeld, PendingAckHeld, admission_rejection_response,
+    IngestPermitHeld, PendingAckHandle, PendingAckHeld, admission_rejection_response,
     ingest_buffer_budget_shed_response, ingest_deferral_cap_response, pending_ack_shed_response,
 };
-use crate::ingest_concurrency::IngestConcurrencyController;
-use crate::ingest_decode::{MAX_REQUEST_BODY_BYTES, admit_and_decode_body};
+use crate::ingest_concurrency::{IngestConcurrencyController, IngestPermitHandle};
+use crate::ingest_decode::{
+    MAX_REQUEST_BODY_BYTES, OtlpBody, admit_and_decode_body, redecode_body,
+};
 use crate::ingest_mode::resolve_write_mode;
-use crate::logs_ingest::{LogIngestRequestError, LogIngestState};
+use crate::logs_direct::{FallbackReason, Walk, WalkedRequest};
+use crate::logs_ingest::{DirectWrite, LogIngestOutcome, LogIngestRequestError, LogIngestState};
 use crate::traces_ingest::{SpanIngestRequestError, SpanIngestState};
 
 pub const INGEST_MODE_HEADER: &str = "x-ravel-ingest-mode";
@@ -342,47 +345,155 @@ async fn export_logs(
     body: Bytes,
 ) -> Response {
     let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let direct = state.logs_ingest.normalize_metrics.logs_direct().enabled();
+    // The wire body, kept for a direct-path request the router hands back
+    // after the inflate chunks are gone. `Bytes` clones share the buffer.
+    let wire = direct.then(|| body.clone());
 
     // Layer 2 (ADR-0051 section 2) plus gzip dispatch (ADR-0084): charge the
     // byte rate and return the OTLP protobuf bytes, decompressing first when
     // the client sent gzip. Identity is unchanged from before.
-    // `decode_charge`: see `export_metrics`. Released once decode has consumed
-    // and freed the inflate chunks, before the log write below.
+    // `decode_charge`: see `export_metrics`. Released once decode or the
+    // direct walk has consumed and freed the inflate chunks, before the log
+    // write below.
     let (body, decode_charge) =
         match admit_and_decode_body(&state, &headers, &tenant, Signal::Logs, body).await {
             Ok(decoded) => decoded,
             Err(response) => return *response,
         };
 
-    let request = match body.decode::<ExportLogsServiceRequest>() {
-        Ok(request) => request,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("invalid OTLP payload: {err}"),
-            )
-                .into_response();
+    let idempotency_key = idempotency_key_from_headers(&headers);
+    // One clock reading per request: the walk normalizes under it and the
+    // write admits under it, on the direct path and on either fallback.
+    let ingest_ts_ns = now_ns();
+
+    let (body, decode_charge) = if let Some(wire) = wire {
+        let walk = body.with_request_bytes(|bytes| {
+            crate::logs_direct::walk_request(&state.logs_ingest, &tenant, bytes, ingest_ts_ns)
+        });
+        match walk {
+            Walk::Walked(walked) => {
+                // The pieces own copies of every cell, so the chunks and
+                // their charge go before the projection charge is taken.
+                drop(body);
+                drop(decode_charge);
+                return export_logs_walked(
+                    &state,
+                    &headers,
+                    wire,
+                    tenant,
+                    mode,
+                    *walked,
+                    ingest_ts_ns,
+                    idempotency_key,
+                    &permit,
+                    &pending_ack,
+                )
+                .await;
+            }
+            Walk::Bail(reason) => {
+                state
+                    .logs_ingest
+                    .normalize_metrics
+                    .logs_direct()
+                    .record_fallback(FallbackReason::Bail(reason));
+                (body, decode_charge)
+            }
         }
+    } else {
+        (body, decode_charge)
+    };
+
+    let request = match decode_logs_request(body) {
+        Ok(request) => request,
+        Err(response) => return *response,
     };
     // See `export_metrics`: decode consumed the chunks and prost owns the
     // decoded structs, so release the charge before the router charges the
     // normalized batch, so the two never coexist (issue #1297).
     drop(decode_charge);
 
-    let idempotency_key = idempotency_key_from_headers(&headers);
+    logs_response(
+        crate::logs_ingest::handle_export_logs_releasing(
+            &state.logs_ingest,
+            tenant,
+            mode,
+            request,
+            ingest_ts_ns,
+            idempotency_key,
+            &permit,
+            &pending_ack,
+        )
+        .await,
+    )
+}
 
-    match crate::logs_ingest::handle_export_logs_releasing(
+/// The prost decode of a logs body, a malformed one answered 400 with
+/// prost's error text.
+fn decode_logs_request(body: OtlpBody) -> Result<ExportLogsServiceRequest, Box<Response>> {
+    body.decode::<ExportLogsServiceRequest>().map_err(|err| {
+        Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid OTLP payload: {err}"),
+            )
+                .into_response(),
+        )
+    })
+}
+
+/// The direct path's write of a request [`crate::logs_direct::walk_request`]
+/// walked. `wire` moves into the write, which drops it once the router takes
+/// the pieces. A request the router hands back comes back with it and is
+/// decoded again from it (a gzip body inflated again, under a fresh charge
+/// released after decode, as above) and written as rows with the stream
+/// admission already decided.
+#[allow(clippy::too_many_arguments)]
+async fn export_logs_walked(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    wire: Bytes,
+    tenant: TenantId,
+    mode: ravel_ingest::WriteMode,
+    walked: WalkedRequest,
+    ingest_ts_ns: i64,
+    idempotency_key: Option<Vec<u8>>,
+    permit: &IngestPermitHandle,
+    pending_ack: &PendingAckHandle,
+) -> Response {
+    let mut resume = match crate::logs_ingest::handle_export_logs_walked(
         &state.logs_ingest,
         tenant,
         mode,
-        request,
-        now_ns(),
+        walked,
+        wire,
+        ingest_ts_ns,
         idempotency_key,
-        &permit,
-        &pending_ack,
+        permit,
+        pending_ack,
     )
     .await
     {
+        DirectWrite::Done(result) => return logs_response(result),
+        DirectWrite::RowPath(resume) => resume,
+    };
+    let (body, decode_charge) = match redecode_body(state, headers, resume.take_wire()).await {
+        Ok(decoded) => decoded,
+        Err(response) => return *response,
+    };
+    let request = match decode_logs_request(body) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
+    drop(decode_charge);
+    logs_response(
+        crate::logs_ingest::resume_row_path(&state.logs_ingest, *resume, request, permit).await,
+    )
+}
+
+/// The HTTP answer to a log write's outcome.
+fn logs_response(result: Result<LogIngestOutcome, LogIngestRequestError>) -> Response {
+    match result {
         Ok(outcome) => otlp_response(
             outcome.response.encode_to_vec(),
             outcome.commit_token_header().as_deref(),
@@ -630,20 +741,42 @@ pub(crate) mod tests {
         budget: Arc<IngestByteBudget>,
         pending_ack: Arc<PendingAckBudget>,
     ) -> Arc<GatewayState> {
-        let metrics_router = Arc::new(
-            IngestRouter::new(
+        let log_router = Arc::new(
+            LogIngestRouter::new(
                 IngestConfig::default(),
                 store.clone(),
-                Signal::Metrics,
                 Arc::new(SystemClock),
                 pending_ack.clone(),
             )
             .with_budget(budget.clone()),
         );
-        let log_router = Arc::new(
-            LogIngestRouter::new(
+        state_with_log_router(
+            store,
+            limits,
+            budget,
+            pending_ack,
+            log_router,
+            // One instance across all three signals, as in `gateway_state`: a
+            // test that reads it sees what a scrape would.
+            Arc::new(NormalizeRejectMetrics::new()),
+        )
+    }
+
+    /// [`state_with_pending_ack`] whose log pipeline writes through
+    /// `log_router`, and whose three signals share `normalize_metrics`.
+    pub(crate) fn state_with_log_router(
+        store: Arc<dyn ObjectStoreBackend>,
+        limits: AdmissionLimits,
+        budget: Arc<IngestByteBudget>,
+        pending_ack: Arc<PendingAckBudget>,
+        log_router: Arc<LogIngestRouter>,
+        normalize_metrics: Arc<NormalizeRejectMetrics>,
+    ) -> Arc<GatewayState> {
+        let metrics_router = Arc::new(
+            IngestRouter::new(
                 IngestConfig::default(),
                 store.clone(),
+                Signal::Metrics,
                 Arc::new(SystemClock),
                 pending_ack.clone(),
             )
@@ -659,9 +792,6 @@ pub(crate) mod tests {
             .with_budget(budget.clone()),
         );
         let admission = Arc::new(AdmissionController::new(Arc::new(SystemClock), limits));
-        // One instance across all three signals, as in `gateway_state`: a test
-        // that reads it sees what a scrape would.
-        let normalize_metrics = Arc::new(NormalizeRejectMetrics::new());
         Arc::new(GatewayState {
             tenant_resolver: Arc::new(FixedTenantResolver(TenantId::new(TENANT))),
             ingest: crate::ingest::IngestState {
@@ -1592,6 +1722,1017 @@ pub(crate) mod tests {
             .await
             .expect("read body");
         (status, String::from_utf8(body.to_vec()).expect("utf8 body"))
+    }
+
+    /// A router clock pinned at one reading: the flush hour, object ids and
+    /// route-view freshness then do not move between two arms of a test.
+    struct PinnedClock(i64);
+
+    impl ravel_ingest::Clock for PinnedClock {
+        fn now_ns(&self) -> i64 {
+            self.0
+        }
+    }
+
+    /// One arm of a direct-decode comparison: a gateway over a fresh
+    /// `MemoryStore` whose four-shard log router is seeded and on a pinned
+    /// clock, buffers until `flush_all`, and charges `budget`. Two arms fed
+    /// the same requests in the same order store the same bytes under the
+    /// same keys unless the two write paths differ. The in-flight ceiling is
+    /// one request, so a test can tell when a request has released its slot.
+    struct DirectArm {
+        state: Arc<GatewayState>,
+        store: Arc<dyn ObjectStoreBackend>,
+        router: Arc<LogIngestRouter>,
+        budget: Arc<IngestByteBudget>,
+        normalize: Arc<NormalizeRejectMetrics>,
+    }
+
+    fn direct_arm(switch: crate::logs_direct::DirectDecode, limits: AdmissionLimits) -> DirectArm {
+        let pending_ack = Arc::new(PendingAckBudget::new(0));
+        direct_arm_over(
+            switch,
+            limits,
+            Arc::new(MemoryStore::new()),
+            pending_ack.clone(),
+            pending_ack,
+        )
+    }
+
+    /// [`direct_arm`] over `store`, whose admission layer takes a strict
+    /// request's pending-ack permit from `head_pending_ack` and whose log
+    /// router takes any permit of its own from `router_pending_ack`. The
+    /// server builds both from one budget; two separate ones show which of
+    /// the two took a permit.
+    fn direct_arm_over(
+        switch: crate::logs_direct::DirectDecode,
+        limits: AdmissionLimits,
+        store: Arc<dyn ObjectStoreBackend>,
+        head_pending_ack: Arc<PendingAckBudget>,
+        router_pending_ack: Arc<PendingAckBudget>,
+    ) -> DirectArm {
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(64 * 1024 * 1024));
+        let hour = std::time::Duration::from_secs(3600);
+        let router = Arc::new(
+            LogIngestRouter::with_rng(
+                IngestConfig {
+                    shard_count: 4,
+                    target_bytes: 64 * 1024 * 1024,
+                    max_flush_delay: hour,
+                    max_flush_delay_idle: hour,
+                    flush_tick: hour,
+                    ..IngestConfig::default()
+                },
+                store.clone(),
+                Arc::new(PinnedClock(1_700_000_000_000_000_000)),
+                Arc::new(ravel_ingest::IndexedFieldsOverlay::new(Arc::new(
+                    ravel_ingest::NoIndexedFields,
+                ))),
+                Arc::new(ravel_commit::rng::SeededRng::new(0x5223)),
+                router_pending_ack,
+            )
+            .with_budget(budget.clone()),
+        );
+        let normalize = Arc::new(NormalizeRejectMetrics::with_logs_direct_decode(switch));
+        let mut state = Arc::into_inner(state_with_log_router(
+            store.clone(),
+            limits,
+            budget.clone(),
+            head_pending_ack,
+            router.clone(),
+            normalize.clone(),
+        ))
+        .expect("the only reference");
+        state.ingest_concurrency =
+            IngestConcurrencyController::shared(IngestConcurrencyLimit::Bounded(1));
+        let state = Arc::new(state);
+        DirectArm {
+            state,
+            store,
+            router,
+            budget,
+            normalize,
+        }
+    }
+
+    fn kv(
+        key: &str,
+        value: opentelemetry_proto::tonic::common::v1::any_value::Value,
+    ) -> opentelemetry_proto::tonic::common::v1::KeyValue {
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+        KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        }
+    }
+
+    fn string_kv(key: &str, value: String) -> opentelemetry_proto::tonic::common::v1::KeyValue {
+        kv(
+            key,
+            opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(value),
+        )
+    }
+
+    /// A log export of `streams` streams (`service.name` `svc-{first}`
+    /// onwards), `per_stream` records each, every record carrying both
+    /// timestamps and string, int, bool and double attributes: a request the
+    /// direct walk takes. `structured` gives the first record an array
+    /// attribute value, which the walk does not take.
+    fn direct_log_request(
+        tag: &str,
+        first: usize,
+        streams: usize,
+        per_stream: usize,
+        ts_ns: u64,
+        structured: bool,
+    ) -> ExportLogsServiceRequest {
+        use opentelemetry_proto::tonic::common::v1::{
+            AnyValue, ArrayValue, InstrumentationScope, any_value,
+        };
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        let resource_logs = (first..first + streams)
+            .map(|stream| {
+                let log_records = (0..per_stream)
+                    .map(|i| {
+                        let mut attributes = vec![
+                            string_kv(
+                                "http.route",
+                                format!("/api/v1/tenants/{stream}/objects/{i}/children"),
+                            ),
+                            kv(
+                                "http.status_code",
+                                any_value::Value::IntValue(200 + i as i64),
+                            ),
+                            kv("cache.hit", any_value::Value::BoolValue(i % 2 == 0)),
+                            kv(
+                                "latency.seconds",
+                                any_value::Value::DoubleValue(0.25 * i as f64),
+                            ),
+                        ];
+                        if structured && stream == first && i == 0 {
+                            attributes.push(kv(
+                                "tags",
+                                any_value::Value::ArrayValue(ArrayValue {
+                                    values: vec![AnyValue {
+                                        value: Some(any_value::Value::StringValue("a".to_string())),
+                                    }],
+                                }),
+                            ));
+                        }
+                        let offset = (stream * per_stream + i) as u64;
+                        LogRecord {
+                            time_unix_nano: ts_ns + offset,
+                            observed_time_unix_nano: ts_ns + offset + 1,
+                            severity_number: 9,
+                            severity_text: "INFO".to_string(),
+                            body: Some(AnyValue {
+                                value: Some(any_value::Value::StringValue(format!(
+                                    "{tag}: request {i} on stream {stream} finished after a \
+                                     long and fully uneventful wait for its upstream"
+                                ))),
+                            }),
+                            attributes,
+                            trace_id: vec![stream as u8 + 1; 16],
+                            span_id: vec![i as u8 + 1; 8],
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                ResourceLogs {
+                    resource: Some(Resource {
+                        attributes: vec![
+                            string_kv("service.name", format!("svc-{stream}")),
+                            string_kv(
+                                "deployment.environment",
+                                "production-eu-west-with-a-long-name".to_string(),
+                            ),
+                        ],
+                        ..Default::default()
+                    }),
+                    scope_logs: vec![ScopeLogs {
+                        scope: Some(InstrumentationScope {
+                            name: "direct-decode-test".to_string(),
+                            version: "1.0.0".to_string(),
+                            ..Default::default()
+                        }),
+                        log_records,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+            })
+            .collect();
+        ExportLogsServiceRequest { resource_logs }
+    }
+
+    /// What a client sees of one logs response.
+    #[derive(Debug, PartialEq, Eq)]
+    struct LogsAnswer {
+        status: StatusCode,
+        commit_token: Option<String>,
+        body: Vec<u8>,
+    }
+
+    /// Posts `body` to `POST /v1/logs` through [`router`], so the admission
+    /// middleware takes the in-flight permit and, for a strict request, the
+    /// pending-ack permit at the head, as on a live listener. A
+    /// `strict-aged` request is acknowledged by a flush the test runs once
+    /// the request waits for its ack (see [`flush_when_awaiting_ack`]), since
+    /// the arm's router never flushes on age.
+    async fn post_logs(arm: &DirectArm, headers: HeaderMap, body: Vec<u8>) -> LogsAnswer {
+        use tower::ServiceExt;
+        let aged = headers
+            .get(INGEST_MODE_HEADER)
+            .is_some_and(|mode| mode == "strict-aged");
+        let mut request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/logs")
+            .body(axum::body::Body::from(body))
+            .expect("request builds");
+        *request.headers_mut() = headers;
+        let task = tokio::spawn(router(arm.state.clone()).oneshot(request));
+        if aged {
+            flush_when_awaiting_ack(arm, &task).await;
+        }
+        let response = task
+            .await
+            .expect("the request task")
+            .expect("infallible router");
+        let status = response.status();
+        let commit_token = response
+            .headers()
+            .get(COMMIT_TOKEN_HEADER)
+            .map(|value| value.to_str().expect("ascii token").to_string());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body")
+            .to_vec();
+        LogsAnswer {
+            status,
+            commit_token,
+            body,
+        }
+    }
+
+    /// Flushes `arm`'s log router once the strict request `task` runs waits
+    /// for its ack: its pending-ack permit is held (the middleware takes it
+    /// before the handler runs and the write holds it through the ack) while
+    /// its in-flight slot is free (the handler releases it once the write is
+    /// enqueued). The `FlushNow` each shard then receives is behind the
+    /// request's write in that shard's mailbox. A request answered without an
+    /// ack wait (a 400) ends the wait with no flush.
+    async fn flush_when_awaiting_ack<T>(arm: &DirectArm, task: &tokio::task::JoinHandle<T>) {
+        let pending_ack = arm.state.ingest.router.pending_ack_budget().clone();
+        for _ in 0..1_000_000 {
+            if task.is_finished() {
+                return;
+            }
+            if pending_ack.held() == 1
+                && let Ok(slot) = arm.state.ingest_concurrency.try_admit()
+            {
+                drop(slot);
+                arm.router.flush_all().await;
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the strict request never reached its ack wait");
+    }
+
+    fn logs_headers(mode: &'static str, gzip: bool) -> HeaderMap {
+        let mut headers = if gzip {
+            gzip_headers()
+        } else {
+            HeaderMap::new()
+        };
+        headers.insert(INGEST_MODE_HEADER, HeaderValue::from_static(mode));
+        headers
+    }
+
+    async fn stored_objects(store: &dyn ObjectStoreBackend) -> Vec<(String, Vec<u8>)> {
+        let mut metas = ravel_object_store::list_all(store, "")
+            .await
+            .expect("list every object");
+        metas.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut out = Vec::with_capacity(metas.len());
+        for meta in metas {
+            let bytes = store
+                .get(&meta.key, ravel_object_store::GetRange::Full)
+                .await
+                .expect("get object")
+                .data;
+            out.push((meta.key, bytes.to_vec()));
+        }
+        out
+    }
+
+    /// The fixed tenant's logs admission usage, as comparable figures:
+    /// requests and bytes admitted, streams admitted and turned away by the
+    /// active-stream cap, and active streams.
+    fn logs_admission(state: &GatewayState) -> Option<(u64, u64, u64, u64, u64)> {
+        let want = TenantId::new(TENANT).hash();
+        state
+            .admission
+            .usage_snapshot()
+            .into_iter()
+            .find(|row| row.tenant_hash == want && row.signal == Signal::Logs)
+            .map(|row| {
+                (
+                    row.requests_admitted_total,
+                    row.bytes_admitted_total,
+                    row.series_admitted_total,
+                    row.series_rejected_cap_total,
+                    row.active_series,
+                )
+            })
+    }
+
+    /// Everything one arm leaves behind once flushed, for comparing arms.
+    #[derive(Debug)]
+    struct ArmResult {
+        answers: Vec<(String, LogsAnswer)>,
+        objects: Vec<(String, Vec<u8>)>,
+        in_flight_bytes: u64,
+        peak_bytes: u64,
+        shed_total: u64,
+        admission: Option<(u64, u64, u64, u64, u64)>,
+    }
+
+    /// Asserts the switch-on arm left what the switch-off arm did, one figure
+    /// per assertion so a failure names the figure that moved.
+    fn assert_arms_agree(on: &ArmResult, off: &ArmResult) {
+        assert_eq!(
+            on.answers, off.answers,
+            "status, token and body per request"
+        );
+        let keys = |result: &ArmResult| -> Vec<String> {
+            result.objects.iter().map(|(key, _)| key.clone()).collect()
+        };
+        assert_eq!(keys(on), keys(off), "object keys");
+        for ((key, on_bytes), (_, off_bytes)) in on.objects.iter().zip(&off.objects) {
+            assert!(on_bytes == off_bytes, "bytes of {key}");
+        }
+        assert_eq!(on.in_flight_bytes, off.in_flight_bytes, "in_flight_bytes");
+        assert_eq!(on.peak_bytes, off.peak_bytes, "peak_bytes");
+        assert_eq!(on.shed_total, off.shed_total, "shed_total");
+        assert_eq!(on.admission, off.admission, "logs admission usage");
+    }
+
+    async fn finish_arm(arm: &DirectArm, answers: Vec<(String, LogsAnswer)>) -> ArmResult {
+        arm.router.flush_all().await;
+        ArmResult {
+            answers,
+            objects: stored_objects(arm.store.as_ref()).await,
+            in_flight_bytes: arm.budget.in_flight_bytes(),
+            peak_bytes: arm.budget.peak_bytes(),
+            shed_total: arm.budget.shed_total(),
+            admission: logs_admission(&arm.state),
+        }
+    }
+
+    /// Streams admitted before the cap request of
+    /// [`logs_direct_decode_on_and_off_agree_end_to_end`]: eight clean
+    /// streams and the structured request's one, plus two of the cap
+    /// request's four.
+    const DIRECT_STREAM_CAP: u64 = 11;
+
+    /// The write modes [`run_direct_sequence`] sends: `x-ravel-ingest-mode`
+    /// values for `WriteMode::Buffered`, `StrictArrival` and `Strict`.
+    const DIRECT_MODES: [&str; 3] = ["buffered", "strict-arrival", "strict-aged"];
+
+    /// Sends the end-to-end sequence to `arm`: per write mode, a clean
+    /// identity request, a clean gzip request, a request the walk bails on
+    /// (an array attribute value), and a malformed body as identity and as
+    /// gzip; then, per mode, a request four new streams into which the
+    /// active-stream cap admits two.
+    async fn run_direct_sequence(arm: &DirectArm, ts_ns: u64) -> ArmResult {
+        let mut answers = Vec::new();
+        for mode in DIRECT_MODES {
+            let identity = direct_log_request(mode, 0, 4, 3, ts_ns, false).encode_to_vec();
+            let gzipped = direct_log_request(mode, 4, 4, 3, ts_ns, false).encode_to_vec();
+            let structured = direct_log_request(mode, 8, 1, 3, ts_ns, true).encode_to_vec();
+            let malformed = identity[..identity.len() - 3].to_vec();
+            for (name, headers, body) in [
+                ("identity", logs_headers(mode, false), identity),
+                ("gzip", logs_headers(mode, true), gzip(&gzipped)),
+                ("structured", logs_headers(mode, false), structured),
+                ("malformed", logs_headers(mode, false), malformed.clone()),
+                ("malformed gzip", logs_headers(mode, true), gzip(&malformed)),
+            ] {
+                let answer = post_logs(arm, headers, body).await;
+                answers.push((format!("{mode} {name}"), answer));
+            }
+        }
+        for mode in DIRECT_MODES {
+            let capped = direct_log_request(mode, 9, 4, 3, ts_ns, false).encode_to_vec();
+            let answer = post_logs(arm, logs_headers(mode, true), gzip(&capped)).await;
+            answers.push((format!("{mode} capped"), answer));
+        }
+        finish_arm(arm, answers).await
+    }
+
+    /// The record timestamp both arms of a test share: now, to the second,
+    /// so the walk and normalization admit it against the handler's clock.
+    fn direct_ts_ns() -> u64 {
+        let now = now_ns() as u64;
+        now - now % 1_000_000_000
+    }
+
+    /// ADR-5213 (issue #5223): `--logs-direct-decode` on and off answer the
+    /// same requests the same way and store the same objects. One arm runs
+    /// with the switch off, one with it on, each against a fresh store and a
+    /// router seeded and pinned alike, fed the same sequence through
+    /// [`router`] and its admission middleware: per write mode (buffered,
+    /// strict-arrival and strict-aged) a clean identity request, a clean gzip
+    /// request, a request the walk bails on, and a malformed body as identity
+    /// and as gzip, then a request the active-stream cap admits in part.
+    /// Asserted equal across the arms: every status, commit-token header and
+    /// response body; every object key and its bytes after `flush_all`; the
+    /// byte budget's `in_flight_bytes`, `peak_bytes` and `shed_total`; and the
+    /// tenant's logs admission usage. The direct-path request counter is
+    /// non-zero only with the switch on, and the on arm counts each bail
+    /// under its reason: the array values under `structured_value`, the
+    /// malformed bodies under `truncated`, and nothing under any other.
+    #[tokio::test]
+    async fn logs_direct_decode_on_and_off_agree_end_to_end() {
+        use crate::logs_direct::{DirectDecode, FallbackReason};
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
+        use ravel_otlp::logs_direct::BailReason;
+        let ts_ns = direct_ts_ns();
+        let limits = AdmissionLimits {
+            max_active_streams: ravel_ingest::CountLimit::Bounded(DIRECT_STREAM_CAP),
+            ..AdmissionLimits::default()
+        };
+        let off = direct_arm(DirectDecode::Off, limits);
+        let on = direct_arm(DirectDecode::On, limits);
+        let off_result = run_direct_sequence(&off, ts_ns).await;
+        let on_result = run_direct_sequence(&on, ts_ns).await;
+
+        let statuses: Vec<(&str, StatusCode)> = off_result
+            .answers
+            .iter()
+            .map(|(name, answer)| (name.as_str(), answer.status))
+            .collect();
+        for (name, status) in &statuses {
+            let want = if name.contains("malformed") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(*status, want, "{name}");
+        }
+        for (name, answer) in &off_result.answers {
+            if name.contains("capped") {
+                let response = ExportLogsServiceResponse::decode(answer.body.as_slice())
+                    .expect("a response message");
+                let partial = response.partial_success.expect("a partial success");
+                assert_eq!(
+                    partial.rejected_log_records, 6,
+                    "{name}: two streams of three"
+                );
+            }
+            if name.starts_with("strict") && !name.contains("malformed") {
+                assert!(
+                    answer.commit_token.is_some(),
+                    "{name}: a strict write's token"
+                );
+            }
+        }
+        assert!(!off_result.objects.is_empty());
+        assert_eq!(off_result.in_flight_bytes, 0);
+        assert!(off_result.peak_bytes > 0);
+        assert_arms_agree(&on_result, &off_result);
+
+        let off_direct = off.normalize.logs_direct();
+        let on_direct = on.normalize.logs_direct();
+        assert_eq!(off_direct.direct_requests(), 0);
+        let fallbacks = |direct: &crate::logs_direct::LogsDirectDecode| -> Vec<(&str, u64)> {
+            FallbackReason::all()
+                .map(|reason| (reason.as_str(), direct.fallbacks(reason)))
+                .filter(|(_, count)| *count > 0)
+                .collect()
+        };
+        assert_eq!(fallbacks(off_direct), Vec::new());
+        // Two clean requests and one capped one per mode went as pieces.
+        assert_eq!(on_direct.direct_requests(), 9);
+        assert_eq!(
+            fallbacks(on_direct),
+            vec![
+                (FallbackReason::Bail(BailReason::Truncated).as_str(), 6),
+                (
+                    FallbackReason::Bail(BailReason::StructuredValue).as_str(),
+                    3
+                ),
+            ],
+            "per mode, two malformed bodies and one structured request fell back"
+        );
+    }
+
+    /// Writes a (tenant, logs) provisioning record pinning `shard_count`.
+    async fn seed_logs_provisioning(store: &dyn ObjectStoreBackend, shard_count: u32) {
+        use ravel_proto::sys::v1 as sysproto;
+        let tenant = TenantId::new(TENANT).hash();
+        let record = sysproto::ProvisioningRecord {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: sysproto::Signal::Logs as i32,
+            shard_count,
+            created_unix_ns: 1,
+            generations: Vec::new(),
+            format_floors: Vec::new(),
+            compat_epoch: 0,
+            compat_fenced_unix_ns: 0,
+        };
+        store
+            .put(
+                &ravel_catalog::provisioning_key(&tenant, Signal::Logs),
+                record.encode_to_vec().into(),
+                ravel_object_store::PutOptions::default(),
+            )
+            .await
+            .expect("seed the provisioning record");
+    }
+
+    /// ADR-5213 decision 4 through `POST /v1/logs`: a gzip request walked into
+    /// pieces for the router's default four shards, for a tenant whose
+    /// provisioning record gives two, is handed back at submit and written on
+    /// the row path from the body inflated again, with the stream admission
+    /// already decided. It answers, stores and charges as the switch-off arm
+    /// does, its admission usage counts each stream once, the fallback is
+    /// counted under `shard_count_mismatch`, and no request counts as direct.
+    ///
+    /// The fixture is one where holding the inflate charge into the
+    /// projection charge would raise the peak above the switch-off arm's:
+    /// the inflated body plus the projected label bytes exceed that peak.
+    #[tokio::test]
+    async fn a_shard_count_moved_before_submit_falls_back_to_the_same_objects() {
+        use crate::logs_direct::{DirectDecode, FallbackReason};
+        let ts_ns = direct_ts_ns();
+        let request = direct_log_request("mismatch", 100, 12, 2, ts_ns, false);
+        let wire = request.encode_to_vec();
+        let mut results = Vec::new();
+        for switch in [DirectDecode::Off, DirectDecode::On] {
+            let arm = direct_arm(switch, AdmissionLimits::default());
+            seed_logs_provisioning(arm.store.as_ref(), 2).await;
+            assert_eq!(
+                arm.router.peek_shard_count(TenantId::new(TENANT).hash()),
+                None,
+                "no route view is cached before the first write"
+            );
+            let answer = post_logs(&arm, logs_headers("strict-arrival", true), gzip(&wire)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{switch:?}");
+            let result = finish_arm(&arm, vec![("mismatch".to_string(), answer)]).await;
+            assert_eq!(
+                arm.router.peek_shard_count(TenantId::new(TENANT).hash()),
+                Some(2),
+                "{switch:?}: the write routed on the record's two shards"
+            );
+            results.push((arm, result));
+        }
+        let (off, off_result) = &results[0];
+        let (on, on_result) = &results[1];
+        let shards: std::collections::HashSet<u32> = ravel_otlp::normalize_logs(
+            request.clone(),
+            &LogIngestLimits::default(),
+            &ravel_ipcrypt::rules::TenantRules::none(),
+            ts_ns as i64,
+        )
+        .records
+        .iter()
+        .map(|record| ravel_types::shard_for_log(&record.stream_id, 2))
+        .collect();
+        assert_eq!(shards.len(), 2, "the request's streams span both shards");
+        assert_eq!(
+            off_result
+                .objects
+                .iter()
+                .filter(|(key, _)| key.ends_with(".rseg"))
+                .count(),
+            2,
+            "one data object per shard: {:?}",
+            off_result
+                .objects
+                .iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        );
+        assert_arms_agree(on_result, off_result);
+        assert_eq!(
+            off_result.admission.map(|usage| usage.2),
+            Some(24),
+            "each of the 24 records' streams is admitted once"
+        );
+        let projected = ravel_otlp::project_log_resolved_label_bytes(
+            &request,
+            &LogIngestLimits::default(),
+            &ravel_ipcrypt::rules::TenantRules::none(),
+        )
+        .get() as u64;
+        assert!(
+            wire.len() as u64 + projected > off_result.peak_bytes,
+            "inflated {} + projected {projected} must exceed the peak {}",
+            wire.len(),
+            off_result.peak_bytes
+        );
+        let on_direct = on.normalize.logs_direct();
+        assert_eq!(on_direct.fallbacks(FallbackReason::ShardCountMismatch), 1);
+        assert_eq!(on_direct.direct_requests(), 0);
+        assert_eq!(off.normalize.logs_direct().direct_requests(), 0);
+    }
+
+    /// A request body's buffer that records when it is freed: the owner of
+    /// the `Bytes` a test hands the handler.
+    struct WireProbe {
+        bytes: Vec<u8>,
+        freed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl AsRef<[u8]> for WireProbe {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for WireProbe {
+        fn drop(&mut self) {
+            self.freed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Issue #5223: a request waiting for its strict ack holds no request
+    /// body. Term 2 of docs/ingest.md's memory bound counts the bodies held at
+    /// once against `--max-inflight-ingest-requests`, and the handler gives up
+    /// its in-flight permit before it waits for the ack, so a body still held
+    /// past that point is bounded by nothing. For an identity and a gzip
+    /// strict-arrival request, with the switch off and on, the first data
+    /// object PUT is held; once the handler has released its in-flight permit
+    /// (it then waits for the ack the held PUT blocks), the body's buffer is
+    /// already freed. Each request then answers 200, and with the switch on
+    /// it went as pieces.
+    #[tokio::test]
+    async fn a_request_body_is_freed_before_the_strict_ack_wait() {
+        use crate::logs_direct::DirectDecode;
+        use ravel_object_store::fault::Occurrence;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ts_ns = direct_ts_ns();
+        let encoded = direct_log_request("probe", 0, 4, 3, ts_ns, false).encode_to_vec();
+        for gzipped in [false, true] {
+            for switch in [DirectDecode::Off, DirectDecode::On] {
+                let case = format!("{switch:?}, gzip {gzipped}");
+                let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+                let gate = store.hold(Op::Put, Some(".rseg".to_string()), Occurrence::Nth(1));
+                let pending_ack = Arc::new(PendingAckBudget::new(0));
+                let arm = direct_arm_over(
+                    switch,
+                    AdmissionLimits::default(),
+                    store,
+                    pending_ack.clone(),
+                    pending_ack,
+                );
+                let freed = Arc::new(AtomicBool::new(false));
+                let bytes = if gzipped {
+                    gzip(&encoded)
+                } else {
+                    encoded.clone()
+                };
+                let body = Bytes::from_owner(WireProbe {
+                    bytes,
+                    freed: freed.clone(),
+                });
+                let permit = IngestPermitHandle::new(
+                    arm.state
+                        .ingest_concurrency
+                        .try_admit()
+                        .expect("a free in-flight slot"),
+                );
+                let mut task = tokio::spawn(export_logs(
+                    State(arm.state.clone()),
+                    admitted_tenant(),
+                    Extension(IngestPermitHeld(permit.clone())),
+                    no_pending_ack(),
+                    logs_headers("strict-arrival", gzipped),
+                    body,
+                ));
+                tokio::select! {
+                    () = gate.wait_until_held(1) => {}
+                    answered = &mut task => panic!(
+                        "{case}: answered before its data PUT: {:?}",
+                        answered.map(|response| response.status())
+                    ),
+                }
+                for _ in 0..1_000_000 {
+                    if !permit.is_held() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !permit.is_held(),
+                    "{case}: the handler released its in-flight permit"
+                );
+                let freed_in_ack_wait = freed.load(Ordering::SeqCst);
+                for id in gate.held() {
+                    gate.release(id);
+                }
+                let response = task.await.expect("the request task");
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                assert!(
+                    freed_in_ack_wait,
+                    "{case}: the body outlived the in-flight permit into the ack wait"
+                );
+                assert_eq!(
+                    arm.normalize.logs_direct().direct_requests(),
+                    u64::from(switch == DirectDecode::On),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The direct-path and fallback counters a case leaves on an arm:
+    /// requests written as pieces, then `shard_count_mismatch` fallbacks.
+    fn direct_counts(arm: &DirectArm) -> (u64, u64) {
+        let direct = arm.normalize.logs_direct();
+        (
+            direct.direct_requests(),
+            direct.fallbacks(crate::logs_direct::FallbackReason::ShardCountMismatch),
+        )
+    }
+
+    /// What [`direct_counts`] reads after one request of `case` (`direct`, or
+    /// `mismatch` for a tenant whose shard count moved), and its replay.
+    fn want_direct_counts(switch: crate::logs_direct::DirectDecode, case: &str) -> (u64, u64) {
+        match (switch, case) {
+            (crate::logs_direct::DirectDecode::Off, _) => (0, 0),
+            (_, "direct") => (1, 0),
+            _ => (0, 1),
+        }
+    }
+
+    /// ADR-2793 decision 4 on the direct path (issue #5223): the pending-ack
+    /// permit the admission middleware takes at a strict request's head is
+    /// the one its write holds, on the direct path and through a
+    /// shard-count-mismatch fallback alike. The middleware takes it from a
+    /// budget of one; the log router is given a separate budget of one whose
+    /// permit the test holds, so a permit the router took of its own would be
+    /// refused with a 429 and counted on that budget. Per case, with the
+    /// switch off and on: 200 with a commit token, the head budget at 0 held
+    /// and 0 shed, the router's budget still at the test's 1 held and 0 shed
+    /// (and 0 once the test lets it go), and the two arms answer, store and
+    /// charge alike.
+    #[tokio::test]
+    async fn a_strict_requests_pending_ack_permit_is_taken_once() {
+        use crate::logs_direct::DirectDecode;
+        let ts_ns = direct_ts_ns();
+        let wire = direct_log_request("permit", 0, 6, 2, ts_ns, false).encode_to_vec();
+        for (case, seeded_shards) in [("direct", None), ("mismatch", Some(2))] {
+            let mut results = Vec::new();
+            for switch in [DirectDecode::Off, DirectDecode::On] {
+                let label = format!("{case}, {switch:?}");
+                let head = Arc::new(PendingAckBudget::new(1));
+                let router_own = Arc::new(PendingAckBudget::new(1));
+                let held_by_test = router_own
+                    .try_acquire()
+                    .expect("the router budget's one permit");
+                let arm = direct_arm_over(
+                    switch,
+                    AdmissionLimits::default(),
+                    Arc::new(MemoryStore::new()),
+                    head.clone(),
+                    router_own.clone(),
+                );
+                if let Some(shards) = seeded_shards {
+                    seed_logs_provisioning(arm.store.as_ref(), shards).await;
+                }
+                let answer =
+                    post_logs(&arm, logs_headers("strict-arrival", true), gzip(&wire)).await;
+                assert_eq!(
+                    answer.status,
+                    StatusCode::OK,
+                    "{label}: {}",
+                    String::from_utf8_lossy(&answer.body)
+                );
+                assert!(answer.commit_token.is_some(), "{label}");
+                assert_eq!(
+                    (head.held(), head.shed_total()),
+                    (0, 0),
+                    "{label}: the head permit"
+                );
+                assert_eq!(
+                    (router_own.held(), router_own.shed_total()),
+                    (1, 0),
+                    "{label}: the router took no permit of its own"
+                );
+                drop(held_by_test);
+                assert_eq!(router_own.held(), 0, "{label}");
+                assert_eq!(
+                    direct_counts(&arm),
+                    want_direct_counts(switch, case),
+                    "{label}"
+                );
+                results.push(finish_arm(&arm, vec![(case.to_string(), answer)]).await);
+            }
+            assert_arms_agree(&results[1], &results[0]);
+        }
+    }
+
+    /// A keyed strict request on the direct path and through a
+    /// shard-count-mismatch fallback, then the same request under the same
+    /// key again (ADR-0051 section 5): with the switch off and on, the replay
+    /// answers exactly as the first request did (status, commit-token header
+    /// and body) and writes nothing, the listing after it being the one
+    /// before it, which holds the request's one marker. The two arms answer,
+    /// store and charge alike, and the replay counts as neither a direct
+    /// request nor a fallback.
+    #[tokio::test]
+    async fn a_keyed_request_replays_alike_on_the_direct_path_and_its_fallback() {
+        use crate::logs_direct::DirectDecode;
+        let ts_ns = direct_ts_ns();
+        let wire = direct_log_request("keyed", 0, 6, 2, ts_ns, false).encode_to_vec();
+        for (case, seeded_shards) in [("direct", None), ("mismatch", Some(2))] {
+            let mut results = Vec::new();
+            for switch in [DirectDecode::Off, DirectDecode::On] {
+                let label = format!("{case}, {switch:?}");
+                let arm = direct_arm(switch, AdmissionLimits::default());
+                if let Some(shards) = seeded_shards {
+                    seed_logs_provisioning(arm.store.as_ref(), shards).await;
+                }
+                let mut headers = logs_headers("strict-arrival", true);
+                headers.insert(
+                    IDEMPOTENCY_KEY_HEADER,
+                    HeaderValue::from_static("idem-5223"),
+                );
+                let first = post_logs(&arm, headers.clone(), gzip(&wire)).await;
+                assert_eq!(first.status, StatusCode::OK, "{label}");
+                assert!(first.commit_token.is_some(), "{label}");
+                let written = stored_objects(arm.store.as_ref()).await;
+                assert_eq!(
+                    written
+                        .iter()
+                        .filter(|(key, _)| key.contains("/idem/"))
+                        .count(),
+                    1,
+                    "{label}: the request's marker"
+                );
+                let replay = post_logs(&arm, headers, gzip(&wire)).await;
+                assert_eq!(replay, first, "{label}: the replay answers as the first");
+                assert_eq!(
+                    stored_objects(arm.store.as_ref()).await,
+                    written,
+                    "{label}: the replay writes nothing"
+                );
+                assert_eq!(
+                    direct_counts(&arm),
+                    want_direct_counts(switch, case),
+                    "{label}"
+                );
+                results.push(
+                    finish_arm(
+                        &arm,
+                        vec![("first".to_string(), first), ("replay".to_string(), replay)],
+                    )
+                    .await,
+                );
+            }
+            assert_arms_agree(&results[1], &results[0]);
+        }
+    }
+
+    /// The direct-decode counters on the real `/metrics` scrape: with the
+    /// switch on, one clean request, two requests the walk bails on with an
+    /// array attribute value, and one gzip request handed back for a moved
+    /// shard count render `ravel_ingest_logs_direct_decode_requests_total`
+    /// 1, `ravel_ingest_logs_direct_decode_fallbacks_total` 2 under
+    /// `structured_value` and 1 under `shard_count_mismatch`, and 0 under
+    /// every other reason, each reason rendered exactly once.
+    #[tokio::test]
+    async fn direct_decode_fallbacks_render_per_reason_on_metrics() {
+        use crate::logs_direct::{DirectDecode, FallbackReason};
+        use crate::metrics::scrape_test_support::{sample_value, scrape_gateway_with};
+        let arm = direct_arm(DirectDecode::On, AdmissionLimits::default());
+        seed_logs_provisioning(arm.store.as_ref(), 2).await;
+        let ts_ns = direct_ts_ns();
+        let moved = direct_log_request("moved", 0, 4, 2, ts_ns, false).encode_to_vec();
+        let clean = direct_log_request("clean", 4, 4, 2, ts_ns, false).encode_to_vec();
+        let structured = direct_log_request("structured", 8, 1, 2, ts_ns, true).encode_to_vec();
+        for (headers, body) in [
+            (logs_headers("buffered", true), gzip(&moved)),
+            (logs_headers("buffered", false), clean),
+            (logs_headers("buffered", false), structured.clone()),
+            (logs_headers("buffered", true), gzip(&structured)),
+        ] {
+            let answer = post_logs(&arm, headers, body).await;
+            assert_eq!(answer.status, StatusCode::OK);
+        }
+        let scraped = scrape_gateway_with(
+            arm.router.clone(),
+            arm.state.traces_ingest.router.clone(),
+            arm.normalize.clone(),
+        )
+        .await;
+        assert_eq!(
+            sample_value(
+                &scraped,
+                "ravel_ingest_logs_direct_decode_requests_total{mode=\"gateway\"}"
+            ),
+            1
+        );
+        for reason in FallbackReason::all() {
+            let want = match reason.as_str() {
+                "structured_value" => 2,
+                "shard_count_mismatch" => 1,
+                _ => 0,
+            };
+            assert_eq!(
+                sample_value(
+                    &scraped,
+                    &format!(
+                        "ravel_ingest_logs_direct_decode_fallbacks_total{{mode=\"gateway\",reason=\"{}\"}}",
+                        reason.as_str()
+                    )
+                ),
+                want,
+                "{}",
+                reason.as_str()
+            );
+        }
+    }
+
+    /// `ravel_ingest_lines_refused_without_waiter_total` on the real
+    /// `/metrics` scrape: a buffered columnar write whose stream blob differs
+    /// from the one a buffered row write already holds for that stream id is
+    /// refused at merge with no waiter to answer, and its one line renders
+    /// under `signal="logs",reason="stream_collision_across_shapes"`, with 0
+    /// under the two other reasons.
+    #[tokio::test]
+    async fn lines_refused_without_waiter_render_on_metrics() {
+        use crate::metrics::scrape_test_support::{sample_value, scrape_gateway_with};
+        let arm = direct_arm(
+            crate::logs_direct::DirectDecode::Off,
+            AdmissionLimits::default(),
+        );
+        let tenant = TenantId::new(TENANT);
+        let seed = ravel_otlp::normalize_logs(
+            direct_log_request("seed", 0, 1, 2, direct_ts_ns(), false),
+            &LogIngestLimits::default(),
+            &ravel_ipcrypt::rules::TenantRules::none(),
+            now_ns(),
+        )
+        .records;
+        assert_eq!(seed.len(), 2);
+        let mut collider = seed[0].clone();
+        collider.stream_attrs = b"another blob".to_vec().into();
+        collider.body = "collider".to_string();
+        let ack_deadline = std::time::Duration::from_secs(5);
+        arm.router
+            .write(
+                tenant.clone(),
+                seed,
+                ravel_ingest::WriteMode::Buffered,
+                ack_deadline,
+            )
+            .await
+            .expect("the buffered rows enqueue");
+        let batch =
+            ravel_logseg::ColumnarLogBatch::try_from_rows(&[collider]).expect("a one-row batch");
+        arm.router
+            .write_columnar(
+                tenant,
+                batch,
+                ravel_ingest::WriteMode::Buffered,
+                ack_deadline,
+            )
+            .await
+            .expect("a buffered write is answered before the merge");
+        arm.router.flush_all().await;
+        let scraped = scrape_gateway_with(
+            arm.router.clone(),
+            arm.state.traces_ingest.router.clone(),
+            arm.normalize.clone(),
+        )
+        .await;
+        for reason in ravel_ingest::LinesRefusedReason::ALL {
+            let want = u64::from(reason.as_str() == "stream_collision_across_shapes");
+            assert_eq!(
+                sample_value(
+                    &scraped,
+                    &format!(
+                        "ravel_ingest_lines_refused_without_waiter_total{{mode=\"gateway\",signal=\"logs\",reason=\"{}\"}}",
+                        reason.as_str()
+                    )
+                ),
+                want,
+                "{}",
+                reason.as_str()
+            );
+        }
+        assert!(
+            !scraped.contains(
+                "ravel_ingest_lines_refused_without_waiter_total{mode=\"gateway\",signal=\"spans\""
+            ),
+            "spans carry no such figure"
+        );
     }
 
     /// Issue #4958: a truncated OTLP protobuf body answers 400 with the same

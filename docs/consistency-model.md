@@ -287,8 +287,9 @@ Buffered mode (opt-in per request, named "buffered"):
   refusal is logged at WARN (`refuse_merge` in the same file). A strict
   write refused the same way is answered with the error and not counted
   there (`a_strict_write_refused_at_conversion_is_answered_and_not_counted`).
-  `ravel-server` does not export the field on `/metrics` yet; ADR-5213's
-  task T5 (server wiring) does.
+  `/metrics` renders the field as
+  `ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+  (test `lines_refused_without_waiter_render_on_metrics`).
 - Strict mode does not share the buffered loss exposure, because a strict
   write is acked only after its flush commits and an abandoned flush returns a
   retryable error instead. A strict write co-resident with stalled prefixes
@@ -788,8 +789,9 @@ onward routes with the new count. Guarantees:
   set, or, for log records in the other buffer layout (row-major against
   columnar), which are otherwise converted and merged (ADR-5213 decision 6),
   a stream conflict or a row side that cannot be converted. Those log lines
-  are counted by reason in `lines_refused_without_waiter`, as a refused
-  buffered write's are (see Buffered mode above). A shard closes its mailbox before its shutdown flush and absorbs
+  are counted by reason in `lines_refused_without_waiter`, rendered on
+  `/metrics` as `ravel_ingest_lines_refused_without_waiter_total`, as a
+  refused buffered write's are (see Buffered mode above). A shard closes its mailbox before its shutdown flush and absorbs
   every hand-back still queued into the buffers that flush writes.
   Nor does a late flush write under an hour its routing generation does not
   own (ADR-1642 generation-mismatch amendment): when one generation owns the pinned hour alone and routes

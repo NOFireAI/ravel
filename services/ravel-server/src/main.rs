@@ -792,6 +792,7 @@ async fn main() -> anyhow::Result<()> {
         cache,
         heartbeat,
         ipcrypt_policy,
+        cli.logs_direct_decode(),
         startup_retry,
     )
     .await?;

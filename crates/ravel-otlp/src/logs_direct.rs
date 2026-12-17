@@ -3,8 +3,8 @@
 //! shard, with no prost message tree and no normalized rows (ADR-5213
 //! decisions 1 to 4).
 //!
-//! Nothing in production calls it yet: #5223 (ADR-5213 task T5) wires the
-//! OTLP/HTTP handler to [`walk_logs`] and to `LogIngestRouter::submit_pieces`.
+//! With `--logs-direct-decode` on, ravel-server's OTLP/HTTP logs handler calls
+//! [`walk_logs`] and submits the pieces through `LogIngestRouter::submit_pieces`.
 //!
 //! # Input
 //!

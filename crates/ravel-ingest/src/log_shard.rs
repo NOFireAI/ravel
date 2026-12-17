@@ -2500,12 +2500,13 @@ impl LogShardActor {
                 for batch in batches {
                     // This refusal cannot happen: every buffered batch is a write
                     // the router's `validate()` accepted, or a partition of one,
-                    // a piece its `validate_structure()` accepted, or a
-                    // conversion `try_from_rows` built, and a partition of a
-                    // valid batch validates. Both checks cover a strict
-                    // superset of what `partition_columnar` refuses on (column
-                    // lengths, stream refs, cell counts). A refusal is a bug,
-                    // dropped loudly as a hand-back that cannot merge is below.
+                    // a piece `submit_pieces` accepted (its `check_pieces` runs
+                    // the full `validate()` too), or a conversion
+                    // `try_from_rows` built, and a partition of a valid batch
+                    // validates. `validate()` covers a strict superset of what
+                    // `partition_columnar` refuses on (column lengths, stream
+                    // refs, cell counts). A refusal is a bug, dropped loudly as
+                    // a hand-back that cannot merge is below.
                     let parts = match partition_columnar(batch, count) {
                         Ok(parts) => parts,
                         Err(err) => {

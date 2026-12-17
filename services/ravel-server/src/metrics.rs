@@ -555,6 +555,15 @@ pub enum Label {
     /// diagnostic record's status. Shares the `outcome` key with
     /// `AlertOutcome`.
     PromqlOutcome(PromqlOutcome),
+    /// Why a `--logs-direct-decode` request fell back to the row path
+    /// (ADR-5213): a walker bail reason, `shard_count_mismatch` or
+    /// `piece_filter`. A closed set owned by [`crate::logs_direct`], whose
+    /// bail labels `ravel_otlp` spells. Shares the `reason` key.
+    LogsDirectFallbackReason(crate::logs_direct::FallbackReason),
+    /// Why a shard refused buffered lines it could not hand to a waiting
+    /// request (`ravel_ingest::LinesRefusedReason`). A closed enum owned by
+    /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
+    LinesRefusedReason(ravel_ingest::LinesRefusedReason),
 }
 
 /// The closed `phase` set of `ravel_agents_sweep_list_pages_total`.
@@ -862,6 +871,8 @@ impl Label {
             Label::CompatRefusalReason(_) => "reason",
             Label::PromqlStage(_) => "stage",
             Label::PromqlOutcome(_) => "outcome",
+            Label::LogsDirectFallbackReason(_) => "reason",
+            Label::LinesRefusedReason(_) => "reason",
         }
     }
 
@@ -942,6 +953,8 @@ impl Label {
             Label::CompatRefusalReason(reason) => reason.name().to_string(),
             Label::PromqlStage(stage) => stage.name().to_string(),
             Label::PromqlOutcome(outcome) => outcome.name().to_string(),
+            Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
+            Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
         }
     }
 
@@ -1533,6 +1546,10 @@ pub struct IngestPipelineSnapshot {
     /// `Some` only for logs, the one pipeline that records them; metrics and
     /// spans render no sample of either family.
     pub log_latency: Option<LogLatencySnapshot>,
+    /// Lines a shard buffer refused at merge with no waiter to answer, by
+    /// reason (ADR-5213 decision 6). `Some` only for logs, the one pipeline
+    /// whose buffers merge rows and columnar pieces.
+    pub lines_refused_without_waiter: Option<ravel_ingest::LinesRefusedSnapshot>,
 }
 
 /// Exemplar admission counters, mirroring
@@ -1655,6 +1672,7 @@ impl IngestPipelineSnapshot {
             flushes_by_arrival: snapshot.flushes_by_arrival,
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: None,
+            lines_refused_without_waiter: None,
         }
     }
 
@@ -1717,6 +1735,7 @@ impl IngestPipelineSnapshot {
             flushes_by_arrival: snapshot.flushes_by_arrival,
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: Some(snapshot.latency),
+            lines_refused_without_waiter: Some(snapshot.lines_refused_without_waiter),
         }
     }
 
@@ -1770,6 +1789,7 @@ impl IngestPipelineSnapshot {
             flushes_by_arrival: snapshot.flushes_by_arrival,
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: None,
+            lines_refused_without_waiter: None,
         }
     }
 }
@@ -2093,6 +2113,42 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
                 &labels(mode, pipeline.signal),
                 pipeline.collisions.unwrap_or_default(),
             );
+        }
+    }
+
+    let with_lines_refused: Vec<_> = pipelines
+        .iter()
+        .filter_map(|pipeline| {
+            pipeline
+                .lines_refused_without_waiter
+                .map(|refused| (pipeline.signal, refused))
+        })
+        .collect();
+    if !with_lines_refused.is_empty() {
+        const NAME: &str = "ravel_ingest_lines_refused_without_waiter_total";
+        write_header(
+            out,
+            NAME,
+            "Log lines a shard buffer refused at merge with no waiting request to answer (a \
+             buffered-mode write, or records another shard handed back), by signal and reason: \
+             stream_collision_within_rows, stream_collision_across_shapes or conversion_limit \
+             (ADR-5213 decision 6). Those lines are dropped. A strict write refused the same \
+             way is answered with the error and not counted here.",
+            "counter",
+        );
+        for (signal, refused) in with_lines_refused {
+            for reason in ravel_ingest::LinesRefusedReason::ALL {
+                write_sample(
+                    out,
+                    NAME,
+                    &[
+                        Label::Mode(mode),
+                        Label::Signal(signal),
+                        Label::LinesRefusedReason(reason),
+                    ],
+                    refused.get(reason),
+                );
+            }
         }
     }
 
@@ -4043,6 +4099,50 @@ fn render_ipcrypt_values_family(
                 );
             }
         }
+    }
+}
+
+/// `ravel_ingest_logs_direct_decode_requests_total` and
+/// `ravel_ingest_logs_direct_decode_fallbacks_total` (ADR-5213), the second
+/// one sample per [`crate::logs_direct::FallbackReason`], zeros included.
+/// Rendered with the flag off too, where both stay at zero. No `tenant_hash`:
+/// the counters are process-wide.
+fn render_logs_direct_decode_families(
+    out: &mut String,
+    mode: Mode,
+    direct: &crate::logs_direct::LogsDirectDecode,
+) {
+    const REQUESTS: &str = "ravel_ingest_logs_direct_decode_requests_total";
+    write_header(
+        out,
+        REQUESTS,
+        "OTLP/HTTP log requests --logs-direct-decode wrote as columnar pieces: counted when \
+         the router accepted the pieces, before the write is acknowledged.",
+        "counter",
+    );
+    write_sample(
+        out,
+        REQUESTS,
+        &[Label::Mode(mode)],
+        direct.direct_requests(),
+    );
+    const FALLBACKS: &str = "ravel_ingest_logs_direct_decode_fallbacks_total";
+    write_header(
+        out,
+        FALLBACKS,
+        "OTLP/HTTP log requests --logs-direct-decode handed to the row path, by reason: the \
+         walker's bail reason, shard_count_mismatch (the tenant's shard count moved between \
+         the walk and the submit) or piece_filter (the active-stream cap filter could not \
+         rebuild a piece).",
+        "counter",
+    );
+    for reason in crate::logs_direct::FallbackReason::all() {
+        write_sample(
+            out,
+            FALLBACKS,
+            &[Label::Mode(mode), Label::LogsDirectFallbackReason(reason)],
+            direct.fallbacks(reason),
+        );
     }
 }
 
@@ -11828,6 +11928,11 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
         state.mode,
         &state.normalize_reject_metrics.ipcrypt_snapshot(),
     );
+    render_logs_direct_decode_families(
+        &mut body,
+        state.mode,
+        state.normalize_reject_metrics.logs_direct(),
+    );
     render_head_refusal_undrained_family(
         &mut body,
         state.mode,
@@ -11884,13 +11989,40 @@ pub(crate) mod scrape_test_support {
         let catalog = Arc::new(
             Catalog::new(Arc::new(MemoryStore::new()), CatalogConfig::default()).expect("catalog"),
         );
-        scrape(Mode::Gateway, catalog, Some(logs), Some(spans)).await
+        scrape(
+            Mode::Gateway,
+            catalog,
+            Some(logs),
+            Some(spans),
+            Arc::new(crate::normalize_reject_metrics::NormalizeRejectMetrics::new()),
+        )
+        .await
+    }
+
+    /// [`scrape_gateway`] reading `normalize`, the process-wide counters a
+    /// test's ingest handlers recorded into, instead of fresh ones.
+    pub(crate) async fn scrape_gateway_with(
+        logs: Arc<LogIngestRouter>,
+        spans: Arc<SpanIngestRouter>,
+        normalize: Arc<crate::normalize_reject_metrics::NormalizeRejectMetrics>,
+    ) -> String {
+        let catalog = Arc::new(
+            Catalog::new(Arc::new(MemoryStore::new()), CatalogConfig::default()).expect("catalog"),
+        );
+        scrape(Mode::Gateway, catalog, Some(logs), Some(spans), normalize).await
     }
 
     /// The `/metrics` body of a `mode` process over `catalog`, with no ingest
     /// pipeline and every other source left absent.
     pub(crate) async fn scrape_catalog(mode: Mode, catalog: Arc<Catalog>) -> String {
-        scrape(mode, catalog, None, None).await
+        scrape(
+            mode,
+            catalog,
+            None,
+            None,
+            Arc::new(crate::normalize_reject_metrics::NormalizeRejectMetrics::new()),
+        )
+        .await
     }
 
     async fn scrape(
@@ -11898,6 +12030,7 @@ pub(crate) mod scrape_test_support {
         catalog: Arc<Catalog>,
         logs: Option<Arc<LogIngestRouter>>,
         spans: Option<Arc<SpanIngestRouter>>,
+        normalize_reject_metrics: Arc<crate::normalize_reject_metrics::NormalizeRejectMetrics>,
     ) -> String {
         let state = MetricsState {
             mode,
@@ -11939,9 +12072,7 @@ pub(crate) mod scrape_test_support {
             agents: None,
             durable_auth: None,
             ingest_byte_metrics: Arc::new(crate::ingest_byte_metrics::IngestByteMetrics::new()),
-            normalize_reject_metrics: Arc::new(
-                crate::normalize_reject_metrics::NormalizeRejectMetrics::new(),
-            ),
+            normalize_reject_metrics,
             metadata_cache: None,
             cache: None,
             cache_max_bytes: 0,
@@ -12442,6 +12573,8 @@ mod tests {
             Label::CompatRefusalReason(crate::compat::CompatRefusalReason::ViewStale),
             Label::PromqlStage(PromqlStage::Fetch),
             Label::PromqlOutcome(PromqlOutcome::Timeout),
+            Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
+            Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
         ];
         let keys: Vec<&'static str> = one_of_each
             .iter()
@@ -12523,6 +12656,8 @@ mod tests {
                 Label::CompatRefusalReason(_) => "reason",
                 Label::PromqlStage(_) => "stage",
                 Label::PromqlOutcome(_) => "outcome",
+                Label::LogsDirectFallbackReason(_) => "reason",
+                Label::LinesRefusedReason(_) => "reason",
             })
             .collect();
         assert_eq!(
@@ -12647,6 +12782,10 @@ mod tests {
                 "stage",
                 // PromqlOutcome reuses the `outcome` key.
                 "outcome",
+                // LogsDirectFallbackReason (ADR-5213) reuses the `reason` key.
+                "reason",
+                // LinesRefusedReason (issue #5223) reuses the `reason` key.
+                "reason",
             ],
             "ADR-0044 section 4's allowlist plus ADR-0051 section 6's `reason` (also reused by \
              ADR-0059 section 2's scrub seal-divergence family), ADR-1692 decision 2's `shard` \
@@ -12661,8 +12800,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            57,
-            "exactly 57 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            59,
+            "exactly 59 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(

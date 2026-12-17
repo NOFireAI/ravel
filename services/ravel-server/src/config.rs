@@ -3585,6 +3585,23 @@ pub struct IngestArgs {
     /// they did before ADR-0069).
     #[arg(long = "idle-tenant-state-ttl", value_name = "DURATION")]
     pub idle_tenant_state_ttl: Option<String>,
+
+    /// Decode OTLP/HTTP log requests (`POST /v1/logs`) straight into
+    /// columnar pieces, one per shard, instead of a protobuf message tree and
+    /// normalized rows (ADR-5213). Off by default. The request's bytes are
+    /// walked once: an identity body as one slice, a gzip body as its inflate
+    /// chunks. A request the walk does not take is written on the row path
+    /// from the same bytes: a malformed body (its 400 is prost's), any record
+    /// normalization would reject or convert, an array or key-value
+    /// attribute value, a tenant with IPCrypt rules, or a piece over the
+    /// writer's dynamic-column cap. So is a walked request whose tenant's
+    /// shard count moved before its pieces were submitted. Each fallback counts on
+    /// `ravel_ingest_logs_direct_decode_fallbacks_total{reason}`, and each
+    /// request written as pieces on
+    /// `ravel_ingest_logs_direct_decode_requests_total`. gRPC logs and every
+    /// other signal are unchanged.
+    #[arg(long = "logs-direct-decode", default_value_t = false)]
+    pub logs_direct_decode: bool,
 }
 
 /// The MCP endpoint.
@@ -9342,6 +9359,15 @@ impl Cli {
         IngestHoldConfig {
             queued_flushes: self.gates.ingest_hold_queued_flushes,
             max_wait: self.gates.ingest_hold_max_wait,
+        }
+    }
+
+    /// `--logs-direct-decode` as the switch `start` takes.
+    pub fn logs_direct_decode(&self) -> crate::logs_direct::DirectDecode {
+        if self.ingest.logs_direct_decode {
+            crate::logs_direct::DirectDecode::On
+        } else {
+            crate::logs_direct::DirectDecode::Off
         }
     }
 
