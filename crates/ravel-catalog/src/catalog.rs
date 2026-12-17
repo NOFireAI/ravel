@@ -39,6 +39,7 @@ use crate::column_stats_resolve::{
     self, ColumnStatsRequest, LoadColumnStatsError, LoadedColumnStats, PartColumnStats,
 };
 use crate::config::CatalogConfig;
+use crate::count_index_groups::CountIndexCarriage;
 use crate::declared_stats::DeclaredColumnStats;
 use crate::error::CatalogError;
 use crate::get_tally::tallied_get;
@@ -3135,6 +3136,7 @@ impl Catalog {
         // Only when `want_parts`: the window's part handles, and each sealed
         // key's (part, ordinal), recorded by the same insertion gate.
         let mut part_handles = Vec::new();
+        let mut count_indexes = CountIndexCarriage::default();
         let mut part_origin_by_key: Option<HashMap<String, SegmentPartOrigin>> =
             want_parts.then(HashMap::new);
 
@@ -3202,6 +3204,8 @@ impl Catalog {
                     )?;
                     if want_parts {
                         part_handles = window.part_handles();
+                        count_indexes =
+                            window.count_index_carriage(window_start_hour, snapshot_end_hour)?;
                     }
                     // `segments` is empty before this call (the first
                     // population in this branch), so every key it holds
@@ -3455,7 +3459,7 @@ impl Catalog {
                     SegmentOrigin::Recent | SegmentOrigin::TokenResolved => None,
                 })
                 .collect();
-            SnapshotParts::new(part_handles, origin)
+            SnapshotParts::new(part_handles, origin).with_count_indexes(count_indexes)
         });
         Ok((
             Snapshot {

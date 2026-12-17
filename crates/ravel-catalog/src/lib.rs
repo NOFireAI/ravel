@@ -12,6 +12,7 @@ mod column_stats_build;
 mod column_stats_resolve;
 pub mod compat;
 mod config;
+mod count_index_groups;
 mod covering_postings;
 mod declared_stats;
 mod error;
@@ -78,6 +79,10 @@ pub use config::{
     RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT, RECORD_CACHE_PROCESS_MEMORY_PERCENT,
     RECORD_CACHES_PER_TENANT, RecordCacheBudget, derive_cache_capacity_per_tenant,
     derive_cache_capacity_per_tenant_within, derive_record_cache_process_max_bytes,
+};
+pub use count_index_groups::{
+    CountIndexCarriage, CountIndexClaim, CountIndexGroup, count_index_groups,
+    served_set_equals_objects,
 };
 pub use covering_postings::{LoadPostingsError, LoadedCoveringPostings, load_covering_postings};
 pub use declared_stats::{

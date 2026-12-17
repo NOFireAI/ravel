@@ -25694,6 +25694,7 @@ pub(crate) mod tests {
     }
 
     mod concurrent_record_reads;
+    mod count_index_resolve;
     mod cstat_opt_out;
     mod erasure_refold_carriers;
     mod kidx_head_bounds;
