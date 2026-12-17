@@ -1,0 +1,325 @@
+//! The count-index builder inside compaction
+//! (docs/adrs/5255-persistent-count-index.md decision 7): every term's counts
+//! follow the bytes that are PUT, whichever encode produced them, across
+//! level-2 workers; a staging overflow abandons the index and the compaction
+//! completes; with the build off nothing is built.
+
+use ravel_codec::count_index::{AbandonCause, CountIndexOutput};
+use ravel_logseg::columns::ColumnSelection;
+use ravel_logseg::tokenizer::for_each_token;
+
+use super::*;
+use crate::{CountIndexReport, CountIndexResult};
+
+/// Per published block, in OBJECTS order, each body token and the rows
+/// holding it: what a scan of the output counts.
+async fn scanned_counts(store: &dyn ObjectStoreBackend) -> Vec<BTreeMap<Vec<u8>, u64>> {
+    let (rec, parts) = read_output(store).await;
+    let indexes: Vec<u32> = rec.parts.iter().map(|p| p.part_index).collect();
+    let mut sorted = indexes.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        indexes, sorted,
+        "the record lists parts in part-index order"
+    );
+    let mut out = Vec::new();
+    for part in &parts {
+        let reader = RlogReader::new(part, &RlogConfig::default()).expect("open part");
+        let mut scan = reader
+            .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+            .expect("scan");
+        while let Some(rows) = scan.next_block(&part[..]).expect("block") {
+            let mut block: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+            for r in rows {
+                let mut distinct = BTreeSet::new();
+                for_each_token(&r.body, |t| {
+                    distinct.insert(t.to_vec());
+                });
+                for t in distinct {
+                    *block.entry(t).or_default() += 1;
+                }
+            }
+            out.push(block);
+        }
+    }
+    out
+}
+
+/// Every selected term's per-block counts, `df` and row total equal the
+/// scan's, and the selection is CI(1/16, 4,096) over the scan: every term
+/// the scan finds in at least a sixteenth of the blocks is selected (the
+/// fixtures stay under the cap).
+fn assert_counts_follow_the_scan(out: &CountIndexOutput, scanned: &[BTreeMap<Vec<u8>, u64>]) {
+    assert_eq!(out.abandoned, None, "{:?}", out.stats);
+    assert_eq!(out.total_blocks, scanned.len() as u64);
+    assert!(!out.terms.is_empty());
+    for t in &out.terms {
+        let (mut df, mut rows) = (0u64, 0u64);
+        for (b, block) in scanned.iter().enumerate() {
+            let want = block.get(&t.term).copied().unwrap_or(0);
+            assert_eq!(
+                t.count_at(b as u64).expect("count"),
+                want,
+                "term {:?} block {b}",
+                String::from_utf8_lossy(&t.term)
+            );
+            df += u64::from(want > 0);
+            rows += want;
+        }
+        assert_eq!((t.df, t.rows_total), (df, rows));
+    }
+    let mut dfs: BTreeMap<&[u8], u64> = BTreeMap::new();
+    for block in scanned {
+        for term in block.keys() {
+            *dfs.entry(term.as_slice()).or_default() += 1;
+        }
+    }
+    let blocks = scanned.len() as u64;
+    let passing: BTreeSet<&[u8]> = dfs
+        .iter()
+        .filter(|(_, df)| **df * 16 >= blocks)
+        .map(|(t, _)| *t)
+        .collect();
+    assert!(passing.len() < 4_096, "{} passing terms", passing.len());
+    let selected: BTreeSet<&[u8]> = out.terms.iter().map(|t| t.term.as_slice()).collect();
+    assert_eq!(selected, passing);
+}
+
+fn built(report: &CountIndexReport) -> CountIndexOutput {
+    let mut outputs = report.take_outputs();
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    match outputs.pop() {
+        Some(CountIndexResult::Built(out)) => out,
+        other => panic!("not built: {other:?}"),
+    }
+}
+
+/// The range fixture with the index built and `workers` range workers.
+fn indexed(per_input: u64, workers: usize, name: &str) -> (CompactorConfig, CountIndexReport) {
+    let report = CountIndexReport::new();
+    let config = CompactorConfig {
+        count_index_build: true,
+        count_index_report: Some(report.clone()),
+        ..range_worker_config(per_input, workers, fresh_scratch(name))
+    };
+    (config, report)
+}
+
+/// Decision 7, "Counts follow the bytes that are PUT": with two level-2
+/// workers, the index of an output whose every part closed through the
+/// stored-target probe's bytes, of one where no probe ran, and of one mixing
+/// probe-closed parts with parts `into_encoded` wrote, equals a scan of the
+/// published parts, term by term and block by block. Each worker's blocks
+/// sit at its first part's ordinal. The parts are the bytes the same merge
+/// publishes with the index off.
+#[tokio::test]
+async fn counts_follow_put_bytes() {
+    let (_, _, per_input) = single_level_oracle().await;
+    // The probe-off output's largest part, which sizes the mixed run.
+    let mut largest = 0u64;
+    for (run_name, stored) in [
+        ("probe-off", None),
+        ("every-probe", Some(1)),
+        ("mixed", None),
+    ] {
+        let (base, report) = indexed(per_input, 2, &format!("count-index-{run_name}"));
+        let stored = match run_name {
+            "mixed" => Some(largest / 2),
+            _ => stored,
+        };
+        let config = CompactorConfig {
+            rlog_max_l1_part_bytes: stored,
+            ..base
+        };
+        let (outcome, run, store, _) = compact_two_level(&config).await;
+        assert!(
+            matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+            "{run_name}: {outcome:?}"
+        );
+        assert_eq!(run.report.level2_workers, 2, "{run_name}");
+        let (rec, parts) = read_output(&store).await;
+        let n = rec.parts.len() as u64;
+        let (probes, stored_flushes) = (
+            run.tracker.probes_run(),
+            run.tracker.stored_target_flushes(),
+        );
+        match run_name {
+            "probe-off" => {
+                assert_eq!(probes, 0, "{run_name}");
+                largest = parts.iter().map(|p| p.len() as u64).max().unwrap_or(0);
+                assert!(largest > 0);
+            }
+            "every-probe" => {
+                assert_eq!(n, 2_400, "{run_name}: one record per part");
+                assert_eq!(
+                    stored_flushes, n,
+                    "{run_name}: every part closed by its probe"
+                );
+                assert_eq!(probes, n, "{run_name}: no probe failed to close");
+            }
+            _ => {
+                assert!(
+                    stored_flushes > 0,
+                    "{run_name}: {stored_flushes} probe closes"
+                );
+                assert!(
+                    stored_flushes < n,
+                    "{run_name}: {stored_flushes} probe closes of {n} parts"
+                );
+                assert!(
+                    probes > stored_flushes,
+                    "{run_name}: some probes did not close"
+                );
+            }
+        }
+        let out = built(&report);
+        assert_counts_follow_the_scan(&out, &scanned_counts(&store).await);
+        assert_eq!(report.count_index_abandoned(), 0);
+
+        // The same merge with the index off publishes the same bytes.
+        let off = CompactorConfig {
+            count_index_build: false,
+            ..config
+        };
+        let (outcome, _, off_store, _) = compact_two_level(&off).await;
+        assert!(outcome.is_ok(), "{run_name} off: {outcome:?}");
+        assert!(
+            output_of(&off_store).await == output_of(&store).await,
+            "{run_name}: index on and off publish the same parts"
+        );
+        assert!(
+            report.take_outputs().is_empty(),
+            "{run_name}: off builds nothing"
+        );
+    }
+}
+
+/// One level-2 worker keeps the encode pipeline, whose part encodes run on
+/// their own tasks while the merge fills the next part: each part's counts
+/// still commit in part order.
+#[tokio::test]
+async fn counts_follow_put_bytes_through_the_encode_pipeline() {
+    let (_, _, per_input) = single_level_oracle().await;
+    let (config, report) = indexed(per_input, 1, "count-index-pipeline");
+    let (outcome, run, store, _) = compact_two_level(&config).await;
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(run.report.level2_workers, 1);
+    assert!(run.report.encode_builders > 1, "{:?}", run.report);
+    assert_counts_follow_the_scan(&built(&report), &scanned_counts(&store).await);
+}
+
+/// The single-level merge builds the same way, its parts closed by probes and
+/// by `into_encoded`.
+#[tokio::test]
+async fn counts_follow_put_bytes_on_a_single_level_merge() {
+    let report = CountIndexReport::new();
+    let base = CompactorConfig {
+        count_index_build: true,
+        count_index_report: Some(report.clone()),
+        ..at_range_quantum(two_level_config(
+            64 << 20,
+            crate::RLOG_RUN_MEMORY_TARGET_BYTES,
+            None,
+        ))
+    };
+    let (outcome, run, store, _) = compact_two_level(&base).await;
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(run.report.level1_groups, 0, "single level");
+    assert_eq!(run.tracker.probes_run(), 0);
+    assert_counts_follow_the_scan(&built(&report), &scanned_counts(&store).await);
+    let (_, parts) = read_output(&store).await;
+    let largest = parts.iter().map(|p| p.len() as u64).max().unwrap_or(0);
+
+    let config = CompactorConfig {
+        rlog_max_l1_part_bytes: Some(largest / 2),
+        ..base
+    };
+    let (outcome, run, store, _) = compact_two_level(&config).await;
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{outcome:?}"
+    );
+    let (rec, _) = read_output(&store).await;
+    let closed = run.tracker.stored_target_flushes();
+    assert!(
+        closed > 0 && closed < rec.parts.len() as u64,
+        "{closed} probe closes"
+    );
+    assert_counts_follow_the_scan(&built(&report), &scanned_counts(&store).await);
+}
+
+/// Decision 7, "When a share fills": a builder share too small for one
+/// part's staged counts abandons the output's index. The compaction still
+/// publishes every part, `count_index_abandoned` is 1, and the output holds
+/// no terms.
+#[tokio::test]
+async fn staging_overflow_abandons_index() {
+    let (_, _, per_input) = single_level_oracle().await;
+    let (base, report) = indexed(per_input, 2, "count-index-overflow");
+    let config = CompactorConfig {
+        // Two shares of the builder's 4,096-byte minimum.
+        count_index_builder_budget_bytes: 2 * 4_096,
+        ..base
+    };
+    let (outcome, _, store, _) = compact_two_level(&config).await;
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(report.count_index_abandoned(), 1);
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
+    assert!(out.terms.is_empty());
+    assert_eq!(out.total_blocks, scanned_counts(&store).await.len() as u64);
+    assert_eq!(out.stats.share_bytes, 2 * 4_096);
+    let records = published_records(&store).await;
+    assert_eq!(records.len(), 2_400, "every record is published");
+}
+
+/// With `count_index_build` off a report installed beside the merge receives
+/// nothing: no builder ran.
+#[tokio::test]
+async fn index_off_builds_nothing() {
+    let (_, _, per_input) = single_level_oracle().await;
+    let (base, report) = indexed(per_input, 2, "count-index-off");
+    let config = CompactorConfig {
+        count_index_build: false,
+        ..base
+    };
+    let (outcome, _, _, _) = compact_two_level(&config).await;
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{outcome:?}"
+    );
+    assert!(report.take_outputs().is_empty());
+    assert_eq!(report.count_index_abandoned(), 0);
+}
+
+/// The scatter route builds no index and says so.
+#[tokio::test]
+async fn the_scatter_route_reports_no_index() {
+    let (_, _, per_input) = single_level_oracle().await;
+    let (base, report) = indexed(per_input, 2, "count-index-scatter");
+    let config = CompactorConfig {
+        rlog_scatter_route: true,
+        ..base
+    };
+    let (outcome, run, _, _) = compact_two_level(&config).await;
+    assert!(
+        matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+        "{outcome:?}"
+    );
+    let r = &run.report;
+    assert_eq!((r.scatter_rows, r.level1_groups), (2_400, 0), "{r:?}");
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::NotBuilt { route: "scatter" }]
+    );
+    assert_eq!(report.count_index_abandoned(), 0);
+}

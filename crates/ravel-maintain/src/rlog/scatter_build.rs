@@ -1421,6 +1421,7 @@ impl Landing<'_> {
             last_stream_id: part.last_stream_id,
             declared_accum: part.declared_accum,
             charged: part.estimate,
+            staging: None,
         });
         #[cfg(test)]
         if let Some(entered) = self.first_entered.take() {
@@ -1535,6 +1536,7 @@ impl Landing<'_> {
             tracker: self.tracker,
             stop: Some(self.stop),
             cpu: Some(self.cpu),
+            count_index: None,
         };
         let built = landing.land(part).await?;
         self.parts.push(built);
@@ -2993,6 +2995,7 @@ mod tests {
                     .expect("cutter"),
             ),
             stop: None,
+            count_index: None,
         };
         for stream in merge_order(fx, w) {
             for r in stream {

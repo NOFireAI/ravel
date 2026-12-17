@@ -1152,6 +1152,7 @@ async fn run_in_unit(
             parts: built.parts,
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
+            count_index: None,
         },
         Box::new(built.stats),
         windows,

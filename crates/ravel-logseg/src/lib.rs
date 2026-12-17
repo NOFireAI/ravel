@@ -90,7 +90,7 @@ pub use record::{
 pub use run_batch::{RunBatchError, RunColumn, RunLogBatch};
 pub use run_batch_builder::{RunAppendSource, RunBatchBuilder, SetCap};
 pub use source::{ByteSource, SparseObject};
-pub use writer::{BloomScope, ObjectIdentity, RlogConfig, RlogWriter};
+pub use writer::{BloomScope, BodyTokenSink, ObjectIdentity, RlogConfig, RlogWriter};
 
 // Re-exported for callers building records; these are the ravel-types identity
 // primitives that appear in the public [`LogRecord`] and [`Predicate`] surface.
