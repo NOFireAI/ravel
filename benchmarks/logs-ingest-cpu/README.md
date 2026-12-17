@@ -16,6 +16,9 @@ is in [direct-decode-x86-2026-12-07.md](direct-decode-x86-2026-12-07.md).
 Its re-measurement on main, with ordered direct arms and UTF-8 cost by
 caller, is in
 [direct-decode-main-2026-12-15.md](direct-decode-main-2026-12-15.md).
+The shipped `--logs-direct-decode` path, paired against the row path in
+this bench (issue #5224), is in
+[direct-decode-paired-2026-12-17.md](direct-decode-paired-2026-12-17.md).
 The per-shape CPU bands' measurement is in
 [band-2026-12-16.md](band-2026-12-16.md).
 
@@ -70,10 +73,25 @@ CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_prof
 | `--max-ingest-buffer-bytes N` | unlimited | ceiling of the ingest byte budget shared by the three routers and the gateway state; 0 leaves it unlimited. It also sets each shard's buffer memory backstop, `max(min(N / 8, 64 MiB), target bytes)` (`buffer_memory_backstop_bytes`, `crates/ravel-ingest/src/config.rs`), so a value under 512 MiB lowers the backstop below 64 MiB and buffers seal on memory before the object estimate. Unlimited resolves to the 64 MiB cap, not to no backstop. The resolved value is reported as `backstop_bytes` |
 | `--replay-requests N` | 200 | requests the request-side replay times |
 | `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped. The bands are stated for the default flags on an AMD EPYC 9R14; with `--gzip`, `--declare-typed-columns`, the stage-timing feature or another or unreadable CPU model the bench prints a note saying so, and a healthy run may fail |
+| `--direct-decode` | off | build the gateway state with the server's `--logs-direct-decode` on: `NormalizeRejectMetrics::with_logs_direct_decode(DirectDecode::On)`, as `ravel_server::start` builds it, so `POST /v1/logs` walks each request straight into columnar pieces (ADR-5213) |
+| `--paired` | off | run the direct-decode comparison instead of `--reps` repetitions, see Paired direct-decode comparison; refused with `--direct-decode` or `--reps` |
+| `--rounds N` | 5 | paired rounds; at least 5 |
+| `--expect FIGURE=LO,HI` | none | a band for one paired figure, repeatable; a figure name the paired mode does not report is refused (exit 2) |
 
 The bench prints the fixture's measured shape, then a text table per
 repetition and a summary on stderr, and one JSON object on stdout. It exits 1
 when any check fails in any repetition, and 2 on a bad argument.
+
+Each repetition reports the direct-decode counters, in the text table's
+`direct decode` line and in the JSON (`direct_decode`, `direct_requests`,
+`direct_fallbacks` by reason): `ravel_ingest_logs_direct_decode_requests_total`
+and `ravel_ingest_logs_direct_decode_fallbacks_total{reason}`. They are read
+after the timed window from the same `LogsDirectDecode` the `/metrics`
+renderer reads (`render_logs_direct_decode_families`, through the gateway
+state's one `NormalizeRejectMetrics`), every reason in render order, zeros
+included; the bench does not parse the rendered text. The replay rows
+(`request_decode` to `stream_admission`) replay the row path in both arms;
+with `--direct-decode` they do not describe the path the requests took.
 
 ## Workload
 
@@ -279,7 +297,14 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   band: at least 1 and below 2 for cluster, 40 for grouped;
 - every `ResourceLogs` carries exactly the shape's resource attribute count:
   2 for cluster, 27 for grouped;
-- the stage accounts reconcile (see Accounts).
+- the stage accounts reconcile (see Accounts);
+- `direct_requests_match_mode`: with `--direct-decode`, direct-path requests
+  equal requests sent; without it, they are 0;
+- `direct_fallbacks_zero`: fallbacks are 0 under every reason, with or
+  without `--direct-decode`. The bench's fixtures carry nothing the walker
+  bails on; the test `a_forced_fallback_is_counted_under_structured_value_and_fails_the_check`
+  sends one request with an array attribute value and pins that it counts
+  under `structured_value` and fails this check.
 
 Process CPU per line has an expected band per shape, stated for the default
 flags: 15.5 to 20.5 µs for cluster and 6.5 to 9 µs for grouped. Their source
@@ -308,6 +333,63 @@ clean cluster runs on an AMD EPYC 7R13 host. On 2026-12-16, on an AMD EPYC
 9R14 host, `8ae6b038f` measured 21.88 to 22.16 cluster and 8.34 to 8.70
 grouped; most of the gap between the two days is the host, not the code. The
 Cause section of [band-2026-12-16.md](band-2026-12-16.md) has the figures.
+
+## Paired direct-decode comparison (`--paired`)
+
+```sh
+CARGO_BUILD_JOBS=4 cargo bench -p ravel-bench --bench logs_ingest_cpu -- \
+  --paired --rounds 7 --shape cluster [--gzip] [--expect FIGURE=LO,HI ...]
+```
+
+Issue #5224 (T6 of epic #5213). The fixture is built once. Each round first
+reads the one-minute load average and waits, at most 10 minutes, while it is
+above half of `nproc`, the load check of
+[direct-decode-main-2026-12-15.md](direct-decode-main-2026-12-15.md); a round
+that still starts above it fails the run. Then it runs both arms from that
+fixture, each against a fresh store and gateway state, with every other flag
+as given: off first in even rounds, on first in odd ones. Every repetition
+check applies to every arm. It prints, per round, the load line, each arm's
+process CPU per line, direct-path requests and fallbacks, and off minus on;
+then the medians of each arm and the paired median and spread (min to max)
+of off minus on, and the median of off minus on as a share of that round's
+off.
+
+After the rounds, a byte comparison: the same fixture rebuilt with each
+record's observed time set to its event time, sent by one client in buffered
+mode with the age flush at 600 s, once per arm, with the log router on a
+clock pinned at one reading and a writer id source seeded with `0x5224`
+(the `PinnedWriter` both arms share, as ravel-server's direct-decode
+differential test builds its routers). The cluster records carry no observed
+time otherwise, so the server stores each request's wall-clock ingest time
+as its observed time and the two arms' objects differ. The writer ids, drawn
+from OS entropy by default, reach the object bytes too (`ObjectIdentity`):
+two off runs of the grouped shape with no pinned writer stored different
+bytes. The blake3 hash of every stored data object is compared per shard.
+
+Figures, each reported once on stderr (`figure` lines) and in the JSON's
+`figures`:
+
+| Figure | Meaning |
+|---|---|
+| `off_cpu_us_per_line`, `on_cpu_us_per_line` | median process CPU per line of each arm over the rounds |
+| `saving_us_per_line` | median over the rounds of off minus on |
+| `saving_min_us_per_line`, `saving_max_us_per_line` | the spread of off minus on |
+| `saving_pct` | median over the rounds of off minus on as a percentage of that round's off |
+| `object_hash_mismatches` | object hashes the byte comparison found in one arm only |
+| `objects_compared` | objects the off arm stored in the byte comparison |
+
+`object_hash_mismatches` is checked against 0 and `objects_compared` against
+at least 1 on every run. Each `--expect` band is checked against the figure
+of its name: present exactly once and inside the band, ends included. A
+figure with no band prints `no band given`. The run exits 1 when any
+repetition check, the load check or any band fails.
+
+The tests in crates/ravel-bench/tests/logs_ingest_cpu.rs run the direct arm
+small: `direct_decode_run_passes_every_check` (every check passes, lines and
+streams equal the off run's, direct-path requests equal requests sent, no
+fallbacks, object hashes equal to the off run's with one client for both
+shapes), `the_off_arm_reports_no_direct_requests_and_no_fallbacks`, and the
+forced fallback above.
 
 ## Per-change runs of 2026-12-07
 
