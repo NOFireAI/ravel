@@ -289,6 +289,135 @@ struct Leg {
     run: Run,
     /// The leg's pacing, when [`Knobs::lifetime_ns`] turned admission on.
     pacing: Option<Arc<crate::compact::UnitPacing>>,
+    /// The ledger's block GETs when the route refused the unit, before the
+    /// fallback merge's first store request (see [`FallbackMarkStore`]);
+    /// `None` when nothing fell back or the leg did not run on that store.
+    block_reads_before_fallback: Option<u64>,
+}
+
+/// A [`MemoryStore`] that records the run ledger's block GETs on the first
+/// store request after the ledger counts a fallback. Every spill read lands
+/// on the ledger before the route records its refusal, since the spill's
+/// workers are joined first, and the fallback merge reads only after that,
+/// so the figure splits the spill's reads from the fallback's.
+struct FallbackMarkStore {
+    inner: MemoryStore,
+    ledger: RequestLedger,
+    marked: std::sync::OnceLock<u64>,
+}
+
+impl FallbackMarkStore {
+    fn new(inner: MemoryStore, ledger: RequestLedger) -> Self {
+        FallbackMarkStore {
+            inner,
+            ledger,
+            marked: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn mark(&self) {
+        if self.marked.get().is_none() {
+            let report = self.ledger.report();
+            if report.fallback_rows > 0 {
+                let _ = self.marked.set(report.block_read.requests);
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for FallbackMarkStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> std::result::Result<PutOutcome, StoreError> {
+        self.mark();
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> std::result::Result<GetOutcome, StoreError> {
+        self.mark();
+        self.inner.get(key, range).await
+    }
+
+    async fn get_pinned(
+        &self,
+        key: &str,
+        range: GetRange,
+        pin: &ravel_object_store::Pin,
+    ) -> std::result::Result<ravel_object_store::PinnedRead, StoreError> {
+        self.mark();
+        self.inner.get_pinned(key, range, pin).await
+    }
+
+    async fn get_with_pin(
+        &self,
+        key: &str,
+        range: GetRange,
+    ) -> std::result::Result<ravel_object_store::PinnedRead, StoreError> {
+        self.mark();
+        self.inner.get_with_pin(key, range).await
+    }
+
+    async fn pin_of(
+        &self,
+        key: &str,
+    ) -> std::result::Result<(ObjectMeta, ravel_object_store::Pin), StoreError> {
+        self.mark();
+        self.inner.pin_of(key).await
+    }
+
+    async fn put_multipart<'a>(
+        &'a self,
+        key: &str,
+    ) -> std::result::Result<Box<dyn ravel_object_store::MultipartUpload + 'a>, StoreError> {
+        self.mark();
+        self.inner.put_multipart(key).await
+    }
+
+    async fn head(&self, key: &str) -> std::result::Result<ObjectMeta, StoreError> {
+        self.mark();
+        self.inner.head(key).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> std::result::Result<ListPage, StoreError> {
+        self.mark();
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        page: Option<PageToken>,
+    ) -> std::result::Result<ListPage, StoreError> {
+        self.mark();
+        self.inner.list_after(prefix, start_after, page).await
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> std::result::Result<DelimitedList, StoreError> {
+        self.mark();
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+        self.mark();
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn observed_store_time_ns(&self) -> Option<i64> {
+        self.inner.observed_store_time_ns()
+    }
 }
 
 /// Seeds `fixture` on a fresh store and compacts it under `config` with the
@@ -319,7 +448,26 @@ async fn run_leg(
     scatter::ROUTE_TUNING.with(|t| t.set(knobs.tuning));
     PART_KEYS_OVERRIDE.with(|o| o.set(knobs.part_keys));
     SCRATCH_NEED_PERCENT.with(|p| p.set(knobs.need_percent));
-    let (outcome, run) = compact_logged(&store, &config).await;
+    // What compact_logged does, on a store that marks the fallback.
+    let tracker = MergeMemoryTracker::new();
+    let ledger = RequestLedger::new();
+    let config = CompactorConfig {
+        merge_memory_tracker: Some(tracker.clone()),
+        request_ledger: Some(ledger.clone()),
+        ..config
+    };
+    let marking = FallbackMarkStore::new(store, ledger.clone());
+    let (outcome, log) = compact_captured(&marking, &config, false).await;
+    let run = Run {
+        report: ledger.report(),
+        tracker,
+        log,
+    };
+    let FallbackMarkStore {
+        inner: store,
+        marked,
+        ..
+    } = marking;
     SCRATCH_NEED_PERCENT.with(|p| p.set(None));
     PART_KEYS_OVERRIDE.with(|o| o.set(None));
     scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
@@ -327,7 +475,15 @@ async fn run_leg(
     let pacing = knobs
         .lifetime_ns
         .and(config.unit_pacing.as_ref().map(Arc::clone));
-    (outcome, Leg { store, run, pacing })
+    (
+        outcome,
+        Leg {
+            store,
+            run,
+            pacing,
+            block_reads_before_fallback: marked.into_inner(),
+        },
+    )
 }
 
 /// [`run_leg`], which must publish.
@@ -2601,16 +2757,34 @@ async fn widened_legs(
 /// `None` leaves the unit on the single-level merge, `Some(0)` builds it
 /// through the route, and a refusal during the spill hands it to the
 /// single-level merge, never the two-level one; all three publish the same
-/// bytes. The store requests of the legs are pinned: the route issues the
-/// single-level merge's 25 block GETs and 505 part PUTs, and a unit refused
-/// during its spill issues 50 block GETs, the spill's reads and then the
-/// single-level merge's own.
+/// bytes. The store requests of the legs are pinned by phase: the route
+/// issues the single-level merge's 25 block GETs and 505 part PUTs, and a
+/// unit refused during its spill issues the single-level merge's own 25 block
+/// GETs and 505 part PUTs after the refusal. The spill's block GETs before
+/// the refusal are a band, not a figure: its workers stop at the halt the
+/// refused scratch write raises, and how many row groups the others fetched
+/// by then depends on the order the blocking pool finishes their writes in.
+/// The band is 1 to the route's 25: the refusal is a charge on a scratch
+/// write, which needs a fetched block, and the spill fetches each row group
+/// once (`each_row_group_is_fetched_exactly_once`), so a partial spill
+/// issues at most the complete spill's GETs.
 #[tokio::test]
 async fn widened_unit_publishes_the_single_level_bytes() {
     let fixture = f2();
     let base = f2_config(&fixture).await;
     let [off, built, refused] =
         widened_legs("widen-resident", &fixture, &base, MergeReadMode::Resident).await;
+    assert_eq!(
+        (
+            off.block_reads_before_fallback,
+            built.block_reads_before_fallback
+        ),
+        (None, None),
+        "neither leg fell back"
+    );
+    let spill = refused
+        .block_reads_before_fallback
+        .expect("the refused leg fell back");
     let (o, b, r) = (&off.run.report, &built.run.report, &refused.run.report);
     assert_eq!(
         o.part_put.requests, b.part_put.requests,
@@ -2626,10 +2800,14 @@ async fn widened_unit_publishes_the_single_level_bytes() {
         (25, 505),
         "the route's block GETs and part PUTs"
     );
+    assert!(
+        (1..=b.block_read.requests).contains(&spill),
+        "the spill's block GETs before the refusal: {spill}"
+    );
     assert_eq!(
-        (r.block_read.requests, r.part_put.requests),
-        (50, 505),
-        "a refusal during the spill, then the single-level merge's own reads"
+        (r.block_read.requests - spill, r.part_put.requests),
+        (25, 505),
+        "after the refusal, the single-level merge's own block GETs and part PUTs"
     );
 }
 
@@ -3135,6 +3313,7 @@ async fn migrate_leg(fixture: &[Seeded], config: &CompactorConfig, dir: std::pat
         store,
         run,
         pacing: None,
+        block_reads_before_fallback: None,
     }
 }
 
