@@ -126,7 +126,10 @@ After this ADR's merge ships, the same plan routes instead: a plan that is
 resident over all inputs runs the single-level merge as today; any other
 plan (fetch-per-pass or cursor over all inputs) runs the two-level merge
 (an eligible unkeyed bucket may take a one-pass scatter route instead; see
-the scatter route amendment below). The refusal remains for a two-level
+the scatter route amendment below). (With a second knob set, a resident or
+fetch-per-pass unit may try that route first, and this sentence's
+fetch-per-pass clause does not match the code; see the widened route
+amendment below.) The refusal remains for a two-level
 plan that cannot run: a group size under 2, a level-2 plan that is
 neither resident nor fetch-per-pass at one level-1 worker (D4's
 constraint (b) fails at `W1 = 1`), or scratch headroom below the unit's
@@ -1512,7 +1515,8 @@ for the final encode, 0.8 for catalog and publish; comment 7462992289).
 
 For an eligible bucket (S2) that D0 would send to the two-level merge, and
 with the knob of S6 on, the unit runs these steps instead of levels 1
-and 2:
+and 2 (a unit D0 leaves on the single-level merge can run them too; see
+the widened route amendment below):
 
 1. **Scatter.** Each L0 input is read and decoded once, in canonical order.
    Its decoded blocks are turned into per-stream columnar fragments with
@@ -1563,7 +1567,8 @@ what that requires of a builder that has no `LogRecord`.
 - **Not eligible:** a bucket in which any input carries a sort
   descriptor, whether every input carries one or only some do. They take the existing two-level route, as does
   every bucket while the knob is off. A plan resident over all inputs keeps
-  the single-level merge whatever the bucket.
+  the single-level merge whatever the bucket (unless a second knob sends it
+  to the route first; see the widened route amendment below).
 - **Ordering budget.** Step 3 holds, for one stream at a time, the
   fragments of every input whose ts span overlaps the rows being emitted.
   A range whose overlap would exceed the route's ordering budget is built
@@ -1711,7 +1716,7 @@ Issue #4963 built the route of the scatter route amendment in
 `crates/ravel-maintain/src/rlog/scatter.rs`. The merge in
 `crates/ravel-maintain/src/rlog.rs` calls it for a compaction unit that D0
 would send to the two-level merge, when `CompactorConfig::rlog_scatter_route`
-is on. That field is S6's knob, it is off by default, and no command-line
+is on (and for a widened unit; see the widened route amendment below). That field is S6's knob, it is off by default, and no command-line
 flag sets it yet (the scatter default amendment below turns it on by
 default and adds the server's flags). Five statements of the scatter route amendment do not
 describe what was built. This correction states what runs. S3 and S6 stand.
@@ -1725,7 +1730,8 @@ describe what was built. This correction states what runs. S3 and S6 stand.
 - **S2: the fallback is per unit.** S2 has the two-level route build a range
   whose ordering window would pass the budget, while the scatter route
   builds the rest. This version has no per-range fallback. A refusal sends
-  the whole unit to the two-level merge. The route first closes its scratch
+  the whole unit to the two-level merge (a widened unit to the single-level
+  merge; see the widened route amendment below). The route first closes its scratch
   unit and gives back its reservation, and every refusal comes before its
   first part PUT. A unit is never split between the two routes, so
   `scatter_rows` and `fallback_rows` each count whole units. The window
@@ -2553,7 +2559,8 @@ and `benchmarks/rlog-compaction/output-identity-bisect-2026-12-11.md`). S2's
 fallback is unchanged: every refusal (`ScatterRefusal::label` in
 `crates/ravel-maintain/src/rlog/scatter.rs` names each one) comes before the
 route's first segment PUT, gives back the route's scratch, and lets the
-two-level merge build the whole unit.
+two-level merge build the whole unit (the single-level merge for a widened
+unit; see the widened route amendment below).
 
 **S6's gates.** S6 set two gates for this default; neither has passed as
 written, and this amendment decides to turn the route on without the
@@ -2583,7 +2590,8 @@ the route improves and does not decide. The route is on by default because
 on a real shard-hour it costs less than half the CPU of the merge it
 replaces (20.52 against 46.25 microseconds per row, issue #3853) and
 publishes the same bytes on every input it has been compared on, and
-because every refusal falls back to the two-level merge and the
+because every refusal falls back to the two-level merge (or, for a widened
+unit, the single-level merge; see the widened route amendment below) and the
 record-count conservation gate at publish (`publish_record` in
 `crates/ravel-maintain/src/publish.rs`) aborts before the compaction record
 is written, so a fault fails toward the two-level merge or toward
@@ -3014,7 +3022,8 @@ cutting on, as compaction always runs it), shared as one function with
 that check. And the bucket's learned state holds neither of the two records
 below. The predicate covers nothing about the unit. The merge calls the
 route only for a unit whose geometry D0 refuses, the unit bound for the
-two-level merge, and the route's own checks run there, at merge time, among
+two-level merge (or a widened unit; see the widened route amendment below),
+and the route's own checks run there, at merge time, among
 them an input's sort descriptor, the sizing of its workers under the unit's
 ceiling, its lifetime estimate and its scratch need. So a `share_route`
 unit is not always built by the route. One whose geometry merges in one
@@ -3024,7 +3033,8 @@ One the route refuses goes to the two-level merge on those cores.
 Two records on the bucket's learned state keep such a unit from being held
 on the share attempt after attempt. Every refusal the route returns is
 recorded (`route_refused`), since each sends the whole unit to the
-two-level merge on the share's cores. The first lifetime abandon of a run
+two-level merge on the share's cores (a widened unit to the single-level
+merge; see the widened route amendment below). The first lifetime abandon of a run
 planned `share_route` is recorded too (`share_route_abandoned`), at
 whichever check stops it: an in-merge deadline check
 (`check_run_deadline`: the route's check after its spill, the two-level
@@ -4201,3 +4211,242 @@ and `a_step_reports_its_on_cpu_time_beside_its_wall_time` pins M6. The
 scatter differential test
 `f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time` pins
 M1 and M6 through the route's own line.
+
+## Amendment (2026-12-16): the widened route amendment, a unit the single-level merge would build may try the scatter route (#5201)
+
+<!-- amendment-applies: sections="D0. Refuse or route|Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4963 correction, the scatter route as built|Amendment (2026-12-11): the scatter default amendment, the route on by default with scratch defaults (#3853)|Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)" pointer="widened route amendment" -->
+
+D0 sends to the scatter route only a unit it would otherwise send to the
+two-level merge. Everything else runs the single-level merge. M1 of issue
+#5201 compared two arms on its cluster shape: the D0 route at a 4 GiB
+resident ceiling, under which that shape plans a cursor merge, against the
+single-level merge at the default ceiling of 20 GiB
+(`CompactorConfig::merge_resident_ceiling` falls back to
+`merge_cursor_budget_bytes`, whose default is
+`DEFAULT_MERGE_CURSOR_BUDGET_BYTES` in
+`crates/ravel-maintain/src/config.rs`), both at the default 300 percent
+scratch need. The D0 route built every row at 12.358 microseconds per
+input row against 25.017 for the single-level merge, R 0.494, wrote
+1.6418 times the stored bytes to scratch, and published the single-level
+merge's output in all six runs (measured, M1; the figures are on issue
+#5201 and in `benchmarks/rlog-compaction/scatter-widen-m1.md`, which an
+open pull request adds). M1 ran no widened unit: no arm took the route
+under a resident or fetch-per-pass plan, so the widened route's own cost
+is not measured yet. A matched re-measurement, both arms at one ceiling,
+and the M2 sweep of issue #5201, once the bench flag of task T2 can set
+the knob, measure it. This amendment lets a unit the single-level merge
+would build try the route first, behind a knob that stays off by default
+until those measurements exist.
+
+**The rule.** `CompactorConfig::rlog_scatter_min_unit_rows`, `None` by
+default, widens the route. In `merge_catalogs_with_geometry`
+(`crates/ravel-maintain/src/rlog.rs`), only for a merge that passes
+`GeometryCheck::Refuse`, which `RlogCodec::build_parts` alone passes, the
+D0 refusal is computed as before. When D0 does not route the unit,
+`scatter_widened` sends it to the route when all five of these hold:
+
+1. `rlog_scatter_route` is on;
+2. the knob is `Some(n)` and the unit holds at least `n` input records
+   (the plan's `input_records`, the inputs' footer sum);
+3. the plan is resident or fetch-per-pass;
+4. the unit is eligible (`scatter::widen_eligible`): no input carries a
+   sort descriptor, and the route's configuration check passes (stored-size
+   target at or above the memory split target, range cutting on, a scratch
+   directory);
+5. the route memo below does not hold the unit's shard.
+
+The read mode line (`rlog merge read mode`) carries `scatter_widened`. The
+pure predicate is pinned row by row by
+`scatter_widened_needs_every_condition`, the row floor by
+`widened_route_starts_at_the_row_floor`, and an ineligible keyed unit, which
+does not reach the route and counts no fallback, by
+`widened_route_skips_a_keyed_unit` (all in
+`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`).
+With the knob `None` or the switch off, neither the eligibility check nor
+the memo is asked
+(`scatter_widened_asks_nothing_with_the_knob_none`).
+
+**Migration units widen too.** Compaction is not the only caller of
+`RlogCodec::build_parts`: L0 format migration (`migrate_bucket_format` in
+`crates/ravel-maintain/src/rewrite.rs`) reaches it through the same
+`rewrite_and_publish_guarded` call, so a migration unit gets the same D0
+check and the same widened rule. This amendment keeps that rather than
+excluding migration. A migration unit already takes D0's two-level merge
+and scatter route through that call, and the widened route publishes the
+single-level merge's bytes for an unkeyed bucket (S1, the invariants
+below), so a migration unit's output does not depend on which merge builds
+it. Excluding it would add an argument through `SegmentCodec::build_parts`
+for a knob that is off by default. Pinned by
+`widened_route_builds_an_l0_format_migration_unit`: on F2 a migration unit
+with the knob on is widened, the route builds all of its rows, and it
+publishes the bytes the same migration publishes with the knob `None`.
+
+**Why cursor plans are left out.** A cursor plan D0 does not route is one
+whose predicted decode is at or below D0's floor or at most 16 times its
+records. At or below the floor the unit is small, and the route would reserve scratch and
+start spill workers for a few seconds of decode. A cursor plan also means
+the ceiling admitted neither resident nor fetch-per-pass reads, which is
+where the route's own sizing under the same ceiling is most likely to
+refuse with `worker_memory`. Neither reason is measured; the rule keeps
+cursor plans on the merge they run today
+(`widened_route_leaves_a_cursor_plan_under_the_floor_alone`: not reached,
+no scratch written).
+
+**The fallback is the single-level merge.** A widened unit carries
+`ScatterFallback::SingleLevel` into the route. When the route refuses it,
+the merge falls through to the single-level `PartSink` path exactly as with
+the knob `None`, never to the two-level merge. The refusal line carries
+`fallback="single_level"` and says the single-level merge builds the unit; a
+D0 unit's line carries `fallback="two_level"` and its message is unchanged.
+`fallback_rows` and `fallback_reason` count both kinds.
+`note_route_refused` still records every refusal for admission.
+
+**A scratch fault on a widened unit is a refusal.** The single-level merge
+needs no scratch, so a widened unit whose scratch fails before the route's
+build is refused as `scratch_io` and the single-level merge builds it, as
+for any other refusal. The faults are: preparing or locking the scratch
+root (an established root that changed, a lock another process holds, a
+root that cannot be created), the reservation's free-space probe, opening
+the unit directory, and, during the spill, an extent's filesystem error,
+a frame that reads back corrupt or in another build's format, or a writer
+such an error left incomplete (`widened_scratch_fault` and
+`scratch_volume_fault` in `crates/ravel-maintain/src/rlog/scatter.rs`).
+Nothing is published before the fault, since the route's first part PUT
+comes in its build, and the route closes any scratch unit it opened
+before it falls back. The refusal does not enter the memo, so a bad scratch volume costs
+each widened unit its failed scratch work and then the single-level merge,
+not a failed unit. Any other error of the spill (an input GET, a decode, a
+lost claim, an invariant) still fails the unit, since the single-level
+merge reads the same inputs under the same claim. A D0 unit's scratch
+fault still fails the unit, since the two-level merge that builds a
+refused D0 unit needs scratch too. Pinned by
+`widened_scratch_fault_during_the_spill_falls_back_to_single_level` (the
+unit directory removed once the route opened it: `scratch_io`, the knob
+`None` bytes, no memo entry, and the next unit of the shard built by the
+route), `widened_scratch_reservation_fault_falls_back_to_single_level`,
+`d0_scratch_fault_during_the_spill_fails_the_unit` and
+`a_scratch_fault_refuses_only_a_widened_unit`.
+
+**The deadline after the spill.** A widened unit that crosses its lifetime
+between the spill and the build is abandoned under `before_part_put`, not
+`between_levels`: it has no levels, and no part PUT has happened. A D0
+unit keeps `between_levels`. Pinned by
+`widened_unit_past_its_deadline_after_the_spill_abandons_before_part_put`.
+
+**The memo.** A refusal decided during or after the spill
+(`scratch_need`, `column_overflow`, `column_pairs`, `carry_over_budget`)
+of a widened unit enters a memo keyed by the bucket's tenant, signal and
+shard, and one info line (`scatter route memo holds the shard`) names the
+bucket and the label. While the memo holds a shard, `scatter_widened` is
+false for every unit of that shard that starts later in the process, so
+the shard pays a discarded spill at most once per concurrently running
+unit, not every hour: the check at the merge and the insert at the refusal
+are separate steps, so units of one shard that start before the first
+refusal each spill. No other label enters the memo, `scratch_io`
+included. `scratch_cap` is decided during the spill too, from what the
+spill writes, but stays out because it is not a property of the shard:
+`RouteAllowance::charge` refuses `scratch_need` before it charges the cap,
+so the unit's own charge on the cap stays at its need, which the
+reservation admitted under the cap, and the cap refuses the unit only on
+what the scratch directory's other units hold (a two-level merge writing
+past its own need, `ScratchCharge::bytes` in
+`crates/ravel-maintain/src/rlog.rs`). That changes as those units finish.
+Pinned by
+`a_scratch_cap_refusal_turns_on_other_units_and_stays_out_of_the_memo`: a
+route unit's whole need fits beside an idle unit, is refused as
+`scratch_cap` while that unit's charge passes its need, and fits again
+once it is gone. A cap that other units keep full costs each widened unit
+its partial spill and then the single-level merge, as a bad scratch volume
+does for `scratch_io`. An entry lasts for the life of the process: nothing removes it,
+and the memo is process memory, never a durable record, so a restart
+forgets it. The memo is decided by more than the unit's shape.
+`scratch_need` and `carry_over_budget` depend in part on the unit's
+admission grant: the spill's group memory and the build's window budget
+are sized from `merge_resident_ceiling()`, which `apply_grant` sets to the
+merge budget divided by the grant's `k`. A unit refused while many units
+share the budget can therefore put in the memo a shard whose units a
+quieter moment would build. That is safe, since the shard's units then run
+the single-level merge as with the knob `None`, but it gives up the route
+for that shard until the process exits. Pinned by
+`widened_refusal_after_the_spill_skips_the_route_for_the_shard` (a
+`scratch_need` refusal, then a unit of the same shard that does not reach
+the route), `widened_headroom_refusal_leaves_the_route_open_for_the_shard`
+(a `scratch_headroom` refusal comes before the spill, enters nothing, and
+the next unit is built by the route), and, over the memo type the process
+holds, `route_memo_holds_one_tenant_signal_and_shard`,
+`route_memo_recovers_a_poisoned_lock` and
+`a_memo_entry_leaves_other_shards_tenants_and_signals_open`. On the stage
+0 profile shape of issue #5201 the scatter arm, at M1's 4 GiB ceiling,
+was refused with `scratch_need` in all three runs (measured, M1). A widened unit of that shape is expected to refuse
+the same way, which is the case the memo exists for; that is not
+measured.
+
+**What it costs.**
+
+- *Scratch reservation.* A widened unit needs scratch it did not need on
+  the single-level merge: the route admits it only when its need,
+  `rlog_scatter_scratch_need_percent` (300 by default) of its inputs'
+  stored bytes, is free, and otherwise refuses it as `scratch_headroom`
+  (S4, the scatter default amendment). What a widened unit writes is not
+  measured. The D0 route wrote 1.6418 times its stored bytes on the M1
+  cluster shape at a 4 GiB cursor ceiling (measured, issue #5201) and
+  1.985 to 2.015 times on real shard-hours (measured, the real shard-hour
+  scratch amendment).
+- *Cores.* The route sizes its spill and range workers from the unit's core
+  share and ceiling as for a D0 unit (the #4982 correction). Under
+  `rlog_unit_cpu_budget` a widened unit's CPU-bound steps hold at most the
+  share's permits (`widened_unit_under_a_cpu_budget_runs_on_its_cores`).
+  A widened unit's per-row cost is not measured: M1's figures above are
+  the D0 route's on a cursor unit against the single-level merge at
+  20 GiB, and the widened cost is predicted from them until the matched
+  re-measurement and M2 run.
+- *Memory.* The route charges the same tracker and ceiling `U` (S5, the
+  #4982 correction). Its process RSS for a widened unit is predicted at
+  S5's target and has not been measured against the single-level merge's.
+- *Requests.* On F2 under a resident plan the route issued the single-level
+  merge's 25 block GETs and 505 part PUTs. A unit refused during its spill
+  issued the single-level merge's own 25 block GETs and 505 part PUTs after
+  the refusal, plus the spill's reads before it, 1 to 25 block GETs: how
+  many row groups the spill fetches before its workers see the halt depends
+  on scheduling (measured, `widened_unit_publishes_the_single_level_bytes`,
+  which pins the 25 and the 505 and bounds the spill's share). On a real
+  bucket the
+  route's GET count against the single-level merge's is predicted, not
+  measured.
+
+**Invariants.**
+
+- *Same bytes.* For an unkeyed bucket the route emits the order the
+  single-level merge pushes (S1), so a widened unit publishes the same
+  segment keys, segment bytes and compaction record bytes whichever builds
+  it: pinned on F2 under a resident plan and on F1 under a fetch-per-pass
+  plan, with the knob `None`, with the route building the unit and with the
+  route refusing it (`widened_unit_publishes_the_single_level_bytes`,
+  `widened_unit_under_a_fetch_per_pass_plan_publishes_the_single_level_bytes`).
+- *Refusal before the first PUT.* Unchanged: every refusal, `scratch_io`
+  included, is decided before the route's build starts (the #4963
+  correction).
+- *Rewrites never reach the route.* The L1 and erasure rewrites pass
+  `GeometryCheck::Off`, for which neither D0 nor the widened rule is
+  computed (`widened_route_is_not_reached_by_the_erasure_rewrite`). L0
+  format migration is not one of them; it widens as compaction does
+  (above).
+- *ADR-0979 D4 unchanged.* The single-level merge, the widened unit's
+  fallback, reads under the same cursor budget as before, and the widened
+  rule admits no cursor plan.
+
+**Not decided here.** The knob is off by default and no command-line flag
+sets it; `ravel-server` does not set it and `ravel-cli maintain` keeps the
+route off. It stays off until the widened route's own cost is measured: a
+default needs the matched re-measurement, the M2 bands of issue #5201 and
+one identity run over a real bucket, scatter against the single-level
+merge.
+
+**D0's fetch-per-pass sentence.** D0 says a plan that is not resident over
+all inputs, fetch-per-pass included, runs the two-level merge. The code
+does not: `geometry_refusal` in `crates/ravel-maintain/src/rlog.rs` routes
+only a cursor plan above D0's floor and ratio, and a fetch-per-pass plan
+merges single-level
+(`a_fetch_per_pass_bucket_merges_single_level_with_scratch_set`). This
+amendment records the mismatch and does not resolve it; the widened rule
+reads the code's behaviour, so a fetch-per-pass unit is one it may widen.

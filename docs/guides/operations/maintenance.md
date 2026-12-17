@@ -1147,9 +1147,19 @@ maintenance loop (`--mode maintain`, or `--mode all` without
 `--no-maintain-rlog-scatter` turns it off and `--maintain-rlog-scatter` turns
 it on; the later of the two wins. `ravel-cli maintain compact-bucket` and
 `compact-tenant` keep it off, and no `ravel-cli` flag turns it on. When it is
-on, only a compaction unit that would otherwise take the two-level merge
-reaches it: a unit that merges in one pass keeps that merge, and rewrites and
-erasure rewrites never reach the route. It uses the two-level merge's scratch
+on, a compaction or L0 format migration unit that would otherwise take the
+two-level merge reaches it; erasure rewrites never do. A unit that merges in
+one pass keeps that merge, unless the compactor setting
+`rlog_scatter_min_unit_rows` is set. That setting is off by default and no
+flag sets it yet. When it is set, a one-pass unit with at least that many
+input records, a resident or fetch-per-pass read plan, no input carrying a
+sort descriptor, and the configuration the route needs (a scratch directory,
+range cutting on, and a stored-size segment target at or above the memory
+split target) tries the route first, and the one-pass merge builds it if the
+route refuses it. After a `scratch_need`, `column_overflow`,
+`column_pairs` or `carry_over_budget` refusal of such a unit, later one-pass
+units of the same tenant, signal and shard skip the route until the process
+exits. It uses the two-level merge's scratch
 directory, lock and admission. A unit is admitted only when 3 times its
 stored input bytes is free (the compactor setting
 `rlog_scatter_scratch_need_percent`, 300 by default; no flag sets it), and
@@ -1165,20 +1175,26 @@ want of a directory. To restore the earlier releases' behaviour in full, pass
 both `--no-maintain-rlog-scatter` and `--no-maintain-scratch-dir`.
 
 **Fallback.** The route refuses a unit it cannot build exactly, and the
-two-level merge then builds the whole unit as if the route were off. A unit is
-never split between the two. Before the two-level merge starts, the route
-closes its scratch unit: it removes its extents and gives back its
-reservation, so the two-level merge is admitted against the same free space
-it would have had with the route off. A unit directory the route fails to
-remove stays counted until the next process to lock the directory reclaims
-it. Every refusal comes before the route's first segment PUT. A refusal
-logs one info line, `scatter route refused the unit; the two-level merge
-builds it`, with the bucket, `reason`, `detail`, `rows_read` and `unit_rows`.
-`rows_read` is absent when the spill stopped partway. An error that is not a
-refusal fails the run exactly as a two-level merge error would, and does not
-fall back: a store error, a scratch I/O error, or a deadline check that
-abandons the run. A spill whose row total differs from the inputs' footers is
-such an error, not a refusal.
+merge the unit would have run with the route off then builds the whole unit:
+the two-level merge, or the one-pass merge for a unit that
+`rlog_scatter_min_unit_rows` sent to the route. A unit is never split between
+the two. Before the fallback merge starts, the route closes its scratch unit:
+it removes its extents and gives back its reservation, so the two-level merge
+is admitted against the same free space it would have had with the route off.
+A unit directory the route fails to remove stays counted until the next
+process to lock the directory reclaims it. Every refusal comes before the
+route's first segment PUT. A refusal logs one info line, `scatter route
+refused the unit; the two-level merge builds it` (`the single-level merge
+builds it` for a one-pass unit), with the bucket, `reason`, `detail`,
+`rows_read`, `unit_rows` and `fallback`, which is `two_level` or
+`single_level`. `rows_read` is absent when the spill stopped partway. An
+error that is not a refusal fails the run exactly as a two-level merge error
+would, and does not fall back: a store error, a scratch I/O error on a unit
+bound for the two-level merge, or a deadline check that abandons the run. On
+a one-pass unit, a scratch I/O error before the route's build is the refusal
+`scratch_io` instead, and the one-pass merge, which needs no scratch, builds
+the unit. A spill whose row total differs from the inputs' footers is an
+error, not a refusal.
 
 | `reason` | When |
 |---|---|
@@ -1194,6 +1210,7 @@ such an error, not a refusal.
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
 | `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. Under `--maintain-unit-cpu-budget` the estimate is that section's budgeted model, `rows * 13.1 / min(spill workers, share) + rows * 20.1 / share` microseconds. `detail` names the worker counts and both times in milliseconds. |
+| `scratch_io` | Only a one-pass unit that `rlog_scatter_min_unit_rows` sent to the route: its scratch failed before the route's build. The scratch root could not be prepared or locked, the reservation's free-space probe or the unit directory failed, or during the spill an extent hit a filesystem error or read back corrupt. `detail` names the fault. |
 
 The spill writes one fragment per stream per group of inputs, so a unit whose
 groups each hold one or two inputs can write well past its stored bytes. On

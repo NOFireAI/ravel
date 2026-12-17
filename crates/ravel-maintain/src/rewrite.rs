@@ -291,7 +291,8 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
             level2_workers_predicted = r.level2_workers_predicted,
             level2_ranges = r.level2_ranges,
             // ADR-3853 S2: the records the scatter route published, and those
-            // of a unit it refused and handed to the two-level merge.
+            // of a unit it refused and left to the merge that unit would have
+            // run without the route.
             scatter_rows = r.scatter_rows,
             fallback_rows = r.fallback_rows,
             fallback_reason = r.fallback_reason.unwrap_or("none"),

@@ -2397,12 +2397,15 @@ pub struct CompactorConfig {
     /// states. Default `true`, which keeps the runs' bytes unchanged. No
     /// command-line flag sets it yet.
     pub rlog_run_token_blooms: bool,
-    /// Whether a unit bound for the two-level RLOG merge first tries the
-    /// one-pass scatter route (ADR-3853 S2): every input decoded once into
-    /// scratch extents, then the published parts built from them in the
-    /// order the two-level merge emits the same rows, with the same bytes and
-    /// keys. The route refuses a unit in these cases, and the unit then runs
-    /// the two-level merge as if this were `false`: an input with a sort
+    /// Whether a compaction unit bound for the two-level RLOG merge first
+    /// tries the one-pass scatter route (ADR-3853 S2): every input decoded
+    /// once into scratch extents, then the published parts built from them
+    /// in the order the two-level merge emits the same rows, with the same
+    /// bytes and keys. With [`Self::rlog_scatter_min_unit_rows`] set, some
+    /// units the single-level merge would build try the route too (that
+    /// field says which). The route refuses a unit in these cases, and a
+    /// unit bound for the two-level merge then runs it as if this were
+    /// `false`: an input with a sort
     /// descriptor, a stored-size target below the memory split target,
     /// range cutting off, no [`Self::scratch_dir`], one spill or range
     /// worker (or a configured [`Self::level2_workers`] count) that does not
@@ -2418,6 +2421,30 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
+    /// The fewest input records at which a compaction unit (or an L0 format
+    /// migration unit, which shares the merge) that the single-level RLOG
+    /// merge would build tries the scatter route first (ADR-3853, widened
+    /// route amendment). `None`, the default, keeps the
+    /// route to units bound for the two-level merge. `Some(n)` also sends a
+    /// unit there when all five of these hold: [`Self::rlog_scatter_route`]
+    /// is on; the merge's read plan is resident or fetch-per-pass, not
+    /// cursor; the unit holds at least `n` input records; the unit is
+    /// eligible, which is no input carrying a sort descriptor and the
+    /// route's configuration check passing (stored-size target at or above
+    /// the memory split target, range cutting on, a scratch directory); and
+    /// the route has not refused an earlier such unit of the same tenant, signal
+    /// and shard in this process during or after its spill (`scratch_need`,
+    /// `column_overflow`, `column_pairs` or `carry_over_budget`). A
+    /// `scratch_cap` refusal, also decided during the spill, does not count:
+    /// the unit's own charge on the cap stays at the need its admission
+    /// fitted under the cap, so the cap refuses it only on what the scratch
+    /// directory's other units hold, which says nothing about the shard's
+    /// next unit. A unit the
+    /// route refuses, including one whose scratch fails before the route's
+    /// build (`scratch_io`), runs the single-level merge exactly as it would
+    /// with this `None`, never the two-level merge. No command-line flag sets
+    /// it yet.
+    pub rlog_scatter_min_unit_rows: Option<u64>,
     /// Scratch the scatter route reserves before it spills, as a percentage of
     /// its inputs' stored bytes. Default
     /// [`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT`], 300; the two-level
@@ -2832,6 +2859,7 @@ impl Default for CompactorConfig {
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
             rlog_scatter_route: true,
+            rlog_scatter_min_unit_rows: None,
             rlog_scatter_scratch_need_percent: DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT,
             rlog_scatter_group_memory_bytes: None,
             rlog_scatter_spill_workers: None,
