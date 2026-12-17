@@ -132,6 +132,10 @@ const STREAM_SCOPE_VERSION: &str = "1";
 /// one shard MUST hold all three prefixes this returns, not just one of them;
 /// this function exists so that mistake is a documented, single call rather
 /// than three independently-reasoned string literals.
+///
+/// The shard's count indexes under `cidx/` have no scope here: the
+/// unreferenced-part sweep also judges an index by its hour's `l1/` prefix,
+/// so the `l1/` scope holds them.
 pub fn shard_hold_scopes(tenant: &TenantHash, signal: Signal, shard: u32) -> Result<[String; 3]> {
     if shard > 9999 {
         return Err(MaintainError::Invariant(format!(

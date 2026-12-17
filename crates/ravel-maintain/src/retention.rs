@@ -52,9 +52,11 @@
 //!    this build can actually read; see that ADR's 2026-09-13 amendment.
 //! 5. **Physical sweep** runs once `now >= retired_at_ns + protection_horizon`,
 //!    deleting in the fixed order L0 commit records, compaction records,
-//!    rewrite records, L0 data objects, L1 parts, then the tombstone last, and
-//!    only after a verifying LIST shows the bucket's commit prefix holds only
-//!    the tombstone and its `l1/` prefix is empty. Any residue leaves the
+//!    rewrite records, L0 data objects, L1 parts, count indexes (every key a
+//!    LIST of the bucket's `cidx/` prefix finds, ADR-5255 decision 8), then
+//!    the tombstone last, and only after a verifying LIST shows the bucket's
+//!    commit prefix holds only the tombstone and its `l1/` and `cidx/`
+//!    prefixes are empty. Any residue leaves the
 //!    tombstone in place for the next pass (ADR-0019 decision 4). The rewrite
 //!    record is deleted with the other records for the same reason it is read
 //!    during expiry evaluation: without it the verifying LIST always found
@@ -90,6 +92,7 @@ use crate::compact::{
     ClaimAcquisition, ClaimedCompaction, compact_bucket_claimed_with_acquisition,
 };
 use crate::config::{CompactorConfig, RetentionConfig};
+use crate::count_index_gc::cidx_bucket_prefix;
 use crate::error::{MaintainError, Result};
 use crate::legal_hold::{Admit, DeleteBatch};
 use crate::reachability::{MarkerContext, MarkerPolicy, SnapshotGate};
@@ -152,7 +155,8 @@ pub fn held_by_lease_buckets_total() -> u64 {
 /// Counter seam for `ravel_maintain_retention_unaddressable_held_buckets_total`
 /// (issue #4260): tombstoned buckets whose verifying LIST
 /// ([`bucket_is_empty_but_tombstone`]) found a key under the bucket's commit
-/// prefix or its `l1/` prefix that the store cannot address (ADR-2637). The
+/// prefix or its `l1/` or `cidx/` prefix that the store cannot address
+/// (ADR-2637). The
 /// listing skips such a key, so it cannot be deleted, and a bucket holding one
 /// is not empty: the sweep keeps the tombstone and revisits the bucket on a
 /// later pass instead of retiring it over a surviving object.
@@ -720,9 +724,10 @@ async fn write_tombstone(
 
 /// Horizon-gated physical sweep (ADR-0019 decision 4). Deletes in the
 /// fixed order L0 commit records, compaction records, rewrite records, L0 data
-/// objects, L1 parts, then the tombstone last, and only after a verifying LIST
-/// shows the bucket's commit prefix holds only the tombstone and its `l1/`
-/// prefix is empty. Any residue leaves the tombstone in place.
+/// objects, L1 parts, count indexes, then the tombstone last, and only after a
+/// verifying LIST shows the bucket's commit prefix holds only the tombstone
+/// and its `l1/` and `cidx/` prefixes are empty. Any residue leaves the
+/// tombstone in place.
 ///
 /// The record deletes cover every non-tombstone shape
 /// `keys::partition_bucket_entry` classifies in the commit prefix, which is
@@ -829,6 +834,15 @@ async fn physical_sweep(
         .into_iter()
         .map(|meta| meta.key)
         .collect();
+    // The bucket's count indexes (ADR-5255 decision 8) are found the same
+    // way, by a LIST of its `cidx/` prefix, so an index no record names, or
+    // whose record a crashed pass already deleted, goes too. An index is a
+    // derived object, not data, so the version hold below does not probe it.
+    let cidx_keys: Vec<String> = list_all(store, &cidx_bucket_prefix_of(bucket)?)
+        .await?
+        .into_iter()
+        .map(|meta| meta.key)
+        .collect();
 
     // Legal-hold gate (ADR-0042 decision 2), all-or-nothing over the bucket and
     // ahead of every delete. `delete_all` below skips a protected key one key at
@@ -849,8 +863,14 @@ async fn physical_sweep(
     //
     // This runs before the version probe below so a held bucket costs no suffix
     // GETs: the answer needs no I/O, and both gates return the same outcome.
-    let protected =
-        protected_sweep_keys(lease, listing, &l0_data_keys, &l1_part_keys, tombstone_key);
+    let protected = protected_sweep_keys(
+        lease,
+        listing,
+        &l0_data_keys,
+        &l1_part_keys,
+        &cidx_keys,
+        tombstone_key,
+    );
     if let Some(first) = protected.first() {
         HELD_BY_LEASE_BUCKETS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(
@@ -919,8 +939,14 @@ async fn physical_sweep(
     // read. Every delete below, the tombstone's included, is judged from it. A
     // failed re-read deletes nothing and leaves the tombstone.
     let mut batch = DeleteBatch::new(lease, &bucket.tenant_hash, "retention bucket").observing();
-    let all_keys: Vec<&str> =
-        sweep_delete_keys(listing, &l0_data_keys, &l1_part_keys, tombstone_key).collect();
+    let all_keys: Vec<&str> = sweep_delete_keys(
+        listing,
+        &l0_data_keys,
+        &l1_part_keys,
+        &cidx_keys,
+        tombstone_key,
+    )
+    .collect();
     match batch.admit(store, &all_keys).await {
         Admit::Delete => {}
         Admit::Held => {
@@ -946,19 +972,22 @@ async fn physical_sweep(
     }
 
     // Deletion order (docs/consistency-model.md "Deletion and GC", ADR-0019
-    // decision 4): records, then data objects, then L1 parts, tombstone last.
+    // decision 4): records, then data objects, then L1 parts, then count
+    // indexes, tombstone last.
     for keys in [
         &listing.commit_keys,
         &listing.compaction_record_keys,
         &listing.rewrite_record_keys,
         &l0_data_keys,
         &l1_part_keys,
+        &cidx_keys,
     ] {
         delete_all(store, &batch, keys, dry_run, deleted).await?;
     }
 
     // Verify the bucket is empty before deleting the tombstone: the commit
-    // prefix must contain only the tombstone, and the l1/ prefix must be empty.
+    // prefix must contain only the tombstone, and the l1/ and cidx/ prefixes
+    // must be empty.
     // Under dry-run every delete above was skipped, so the bucket still holds
     // its objects and this check reports SweptPartial: the honest dry-run
     // answer is "the horizon has elapsed and a real run would sweep now", not
@@ -1132,6 +1161,7 @@ fn sweep_delete_keys<'a>(
     listing: &'a BucketListing,
     l0_data_keys: &'a [String],
     l1_part_keys: &'a [String],
+    cidx_keys: &'a [String],
     tombstone_key: &'a str,
 ) -> impl Iterator<Item = &'a str> {
     listing
@@ -1141,6 +1171,7 @@ fn sweep_delete_keys<'a>(
         .chain(listing.rewrite_record_keys.iter())
         .chain(l0_data_keys.iter())
         .chain(l1_part_keys.iter())
+        .chain(cidx_keys.iter())
         .map(String::as_str)
         .chain(std::iter::once(tombstone_key))
 }
@@ -1158,11 +1189,18 @@ fn protected_sweep_keys<'a>(
     listing: &'a BucketListing,
     l0_data_keys: &'a [String],
     l1_part_keys: &'a [String],
+    cidx_keys: &'a [String],
     tombstone_key: &'a str,
 ) -> Vec<&'a str> {
-    sweep_delete_keys(listing, l0_data_keys, l1_part_keys, tombstone_key)
-        .filter(|key| lease.is_protected(key))
-        .collect()
+    sweep_delete_keys(
+        listing,
+        l0_data_keys,
+        l1_part_keys,
+        cidx_keys,
+        tombstone_key,
+    )
+    .filter(|key| lease.is_protected(key))
+    .collect()
 }
 
 /// Delete each key idempotently, skipping any the batch's hold read protects
@@ -1200,8 +1238,8 @@ async fn delete_all(
 
 /// A fresh strongly consistent check that the bucket holds nothing but its
 /// tombstone: the commit prefix contains only the tombstone entry, and the
-/// `l1/` prefix for this bucket is empty (ADR-0019 decision 4's verifying
-/// LIST).
+/// `l1/` and `cidx/` prefixes for this bucket are empty (ADR-0019 decision
+/// 4's verifying LIST; ADR-5255 decision 8 for `cidx/`).
 ///
 /// This enumerates by exclusion rather than by listing the shapes it expects,
 /// so it needs no change when a new record kind appears: anything
@@ -1211,8 +1249,8 @@ async fn delete_all(
 /// held this check false on every pass forever until the delete list above
 /// learned about it (issue #1321).
 ///
-/// Both listings report the keys they skip because the store cannot address
-/// them, and any such key under either prefix answers "not empty": this check
+/// Every listing reports the keys it skips because the store cannot address
+/// them, and any such key under any prefix answers "not empty": this check
 /// concludes from absence, so a key the listing could not see is residue, not
 /// nothing. Such a bucket is counted into
 /// [`unaddressable_held_buckets_total`] once per call.
@@ -1245,7 +1283,26 @@ async fn bucket_is_empty_but_tombstone(
     if hold_unaddressable(bucket, &l1_prefix, &l1_listing.unaddressable) {
         return Ok(false);
     }
-    Ok(l1_listing.objects.is_empty())
+    if !l1_listing.objects.is_empty() {
+        return Ok(false);
+    }
+    let cidx_prefix = cidx_bucket_prefix_of(bucket)?;
+    let cidx_listing = list_all_reporting(store, &cidx_prefix).await?;
+    if hold_unaddressable(bucket, &cidx_prefix, &cidx_listing.unaddressable) {
+        return Ok(false);
+    }
+    Ok(cidx_listing.objects.is_empty())
+}
+
+/// `t/<tenant_hash_hex>/<signal>/cidx/<shard>/<ingest_hour>/`, the bucket's
+/// count indexes (ADR-5255 decision 8).
+fn cidx_bucket_prefix_of(bucket: &Bucket) -> Result<String> {
+    cidx_bucket_prefix(
+        &bucket.tenant_hash,
+        bucket.signal,
+        bucket.shard,
+        bucket.ingest_hour_bucket,
+    )
 }
 
 /// True when the listing of `prefix` skipped an unaddressable key, after
@@ -1439,7 +1496,8 @@ mod tests {
         let listing = listing_of_every_class();
         let l0 = vec!["l0-data".to_string()];
         let l1 = vec!["l1-part".to_string()];
-        let keys: Vec<&str> = sweep_delete_keys(&listing, &l0, &l1, "tombstone").collect();
+        let cidx = vec!["cidx-index".to_string()];
+        let keys: Vec<&str> = sweep_delete_keys(&listing, &l0, &l1, &cidx, "tombstone").collect();
         assert_eq!(
             keys,
             vec![
@@ -1449,6 +1507,7 @@ mod tests {
                 "rewrite",
                 "l0-data",
                 "l1-part",
+                "cidx-index",
                 "tombstone",
             ]
         );
@@ -1462,6 +1521,7 @@ mod tests {
         let listing = listing_of_every_class();
         let l0 = vec!["l0-data".to_string()];
         let l1 = vec!["l1-part".to_string()];
+        let cidx = vec!["cidx-index".to_string()];
         for held in [
             "commit-a",
             "commit-b",
@@ -1469,17 +1529,18 @@ mod tests {
             "rewrite",
             "l0-data",
             "l1-part",
+            "cidx-index",
             "tombstone",
         ] {
             let lease = HoldOneKey {
                 held: held.to_string(),
                 asked: std::sync::Mutex::new(Vec::new()),
             };
-            let protected = protected_sweep_keys(&lease, &listing, &l0, &l1, "tombstone");
+            let protected = protected_sweep_keys(&lease, &listing, &l0, &l1, &cidx, "tombstone");
             assert_eq!(protected, vec![held], "a hold on {held} must be found");
             assert_eq!(
                 lease.asked.lock().expect("asked lock").len(),
-                7,
+                8,
                 "every key is offered even once {held} has already matched"
             );
         }

@@ -48,6 +48,7 @@ pub mod compat_certify;
 pub mod compat_init;
 pub mod compat_policy;
 pub mod config;
+pub(crate) mod count_index_gc;
 pub mod cpu_share;
 pub mod discover;
 pub mod erasure_rewrite;
