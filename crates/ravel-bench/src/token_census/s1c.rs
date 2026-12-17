@@ -785,10 +785,9 @@ fn declared_stats(
     }
     let mut streams: BTreeMap<LogStreamId, Vec<(String, AttrValue)>> = BTreeMap::new();
     for r in records {
-        if !streams.contains_key(&r.stream_id) {
-            let pairs = stream_attr_pairs(&r.stream_attrs).unwrap_or_default();
-            streams.insert(r.stream_id, pairs);
-        }
+        streams
+            .entry(r.stream_id)
+            .or_insert_with(|| stream_attr_pairs(&r.stream_attrs).unwrap_or_default());
     }
     // Booleans order false before true, as i64 0 before 1.
     let typed = |v: &AttrValue, ty: DeclaredStatType| match (v, ty) {

@@ -607,6 +607,33 @@ async fn seed_interleaved(g: &S1cGeometry) -> SeededOutput {
         .expect("seed")
 }
 
+/// A seeder that holds more decoded rows than its spill threshold encodes
+/// the largest open inputs aside and reads them back when it writes them:
+/// the inputs it writes are byte-identical to those of a seeder that never
+/// spilled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_spilled_inputs_are_the_unspilled_inputs() {
+    let whole = seed_interleaved(&geometry("nospill", STORED_TARGET, 160 << 20)).await;
+    assert_eq!(whole.spills, 0);
+    let mut g = geometry("spill", STORED_TARGET, 160 << 20);
+    g.seed_spill_rows = 5_000;
+    let spilled = seed_interleaved(&g).await;
+    assert!(spilled.spills > 0);
+    let mut keys = Vec::new();
+    for s in [&whole, &spilled] {
+        let listed: Vec<String> = list_all(&s.store, "")
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        keys.push(listed);
+    }
+    let (a, b) = (&keys[0], &keys[1]);
+    assert_eq!(a.len() as u64, 2 * whole.inputs);
+    assert_eq!(a, b);
+}
+
 /// Inputs cut by ingest time from stream-sorted parts each hold all 32
 /// streams, as ingest flushes do, so the geometry check sees each stream's
 /// cursor decode every input's blocks and routes the output to two levels.
