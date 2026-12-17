@@ -66,7 +66,8 @@ Two optional `run.toml` keys tune the load's compaction:
 `--merge-cursor-budget-bytes`, per bucket). Neither has a default: unset,
 `maintain compact-tenant` runs with its own. The box passes a key to the
 adapter only when the file sets it, and records both in `environment.json`
-(null when unset) and in `load.json`'s `compaction` object. The budget needs
+(null when unset) and in the adapter's load document, `out/state/load.json`,
+under `compaction`. The budget needs
 a `ravel_sha` that has the flag; `run.example.toml` gives the sizing rule.
 
 ```sh
