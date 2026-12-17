@@ -321,7 +321,7 @@ use crate::unit_cpu::UnitCpu;
 use ravel_cpu_gate::ReadSite;
 
 pub(crate) mod count_index;
-use count_index::{CountIndexResult, CountIndexWorker, StagingSlot};
+use count_index::{CountIndexResult, CountIndexWorker, IndexPlan, StagingSlot};
 mod scatter;
 mod scatter_build;
 mod scatter_emit;
@@ -1275,8 +1275,8 @@ pub(crate) struct MergeOutput {
     pub input_record_count: u64,
     /// Records the filter kept, so the ones actually pushed into a part.
     pub output_record_count: u64,
-    /// The output's count index, when compaction built one or `count_index_build`
-    /// asked for one on a route that builds none; `None` otherwise.
+    /// The output's count index, when compaction built one, or why it did not
+    /// when `count_index_build` asked for one; `None` otherwise.
     pub count_index: Option<CountIndexResult>,
 }
 
@@ -1313,6 +1313,11 @@ pub(crate) struct MergeOutput {
 /// them. When compaction's part PUT answers `AlreadyExists`, the returned
 /// [`BuiltPart::put_already_existed`] flags it for the caller's post-publish
 /// HEAD verification, since a dropped-bytes part cannot be repaired from RAM.
+///
+/// This route runs with the geometry check off and builds no count index,
+/// whatever `count_index_build` says. The erasure rewrite and the force-2
+/// re-encode reach the merge through it, so they publish without one though
+/// ADR-5255 decision 7 lists them as builders; #5268 adds them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_catalogs(
     store: &dyn ObjectStoreBackend,
@@ -1530,9 +1535,15 @@ async fn merge_catalogs_with_geometry(
         )?),
         RangeCut::Off => None,
     };
-    // Only compaction asks for the D0 refusal, and only compaction builds a
-    // count index (ADR-5255 decision 7).
-    let count_index = config.count_index_build && matches!(geometry, GeometryCheck::Refuse(_));
+    // Only compaction asks for the D0 refusal, and only compaction of a logs
+    // output builds a count index (ADR-5255 decisions 1 and 7). The erasure
+    // rewrite and the force-2 re-encode reach this merge through
+    // `merge_catalogs` with the check off and build none, though decision 7
+    // lists them; #5268 adds them.
+    let index_plan = match geometry {
+        GeometryCheck::Refuse(_) => count_index::plan_for(config, bucket.signal),
+        GeometryCheck::Off => IndexPlan::Off,
+    };
     // Only a bucket the D0 refusal would stop merges in two levels, and only
     // when the process has scratch to hold the runs (ADR-3853 D0, D1); every
     // other plan runs single-level as before. Only compaction asks for the
@@ -1563,9 +1574,13 @@ async fn merge_catalogs_with_geometry(
             if let scatter::ScatterOutcome::Built(mut merged) =
                 scatter::scatter_merge(&unit, &output).await?
             {
-                if count_index {
-                    merged.count_index = Some(CountIndexResult::NotBuilt { route: "scatter" });
-                }
+                merged.count_index = match index_plan {
+                    IndexPlan::Off => None,
+                    IndexPlan::Build => Some(CountIndexResult::NotBuilt {
+                        reason: count_index::NOT_BUILT_SCATTER,
+                    }),
+                    IndexPlan::NotBuilt(reason) => Some(CountIndexResult::NotBuilt { reason }),
+                };
                 return Ok(merged);
             }
         }
@@ -1588,9 +1603,12 @@ async fn merge_catalogs_with_geometry(
             &stream_ids,
             width_ns,
             output,
+            index_plan,
         )
         .await;
     }
+    let (index_workers, not_built) =
+        count_index::start(index_plan, config.count_index_builder_budget_bytes, 1);
     let mut sink = PartSink {
         store,
         bucket,
@@ -1615,9 +1633,7 @@ async fn merge_catalogs_with_geometry(
         stored_target: config.rlog_stored_target_bytes(),
         range,
         stop: None,
-        count_index: count_index
-            .then(|| CountIndexWorker::new(config.count_index_builder_budget_bytes))
-            .transpose()?,
+        count_index: index_workers.into_iter().next(),
     };
     let mut counts = RecordCounts::default();
     merge_planned(
@@ -1632,16 +1648,14 @@ async fn merge_catalogs_with_geometry(
     )
     .await?;
     let parts = sink.finish_parts().await?;
-    let count_index = match sink.count_index.take() {
-        None => None,
-        Some(worker) => {
-            let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
-            Some(CountIndexResult::Built(count_index::merge_output(
-                vec![worker.finish()?],
-                &published,
-            )?))
-        }
-    };
+    let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
+    let done = sink
+        .count_index
+        .take()
+        .map(CountIndexWorker::finish)
+        .into_iter()
+        .collect();
+    let count_index = count_index::finish_output(not_built, done, &published);
     Ok(MergeOutput {
         parts,
         input_record_count: counts.input,
@@ -3002,7 +3016,10 @@ impl ObjectStoreBackend for ScratchMeter {
 /// ([`RangeWindows`]), so every `W2` publishes the same parts. One range
 /// worker keeps up to `E` part builders in flight
 /// ([`level2_encode_builders`]); several encode inline (D3). Only
-/// compaction reaches this, and it keeps every record.
+/// compaction reaches this, and it keeps every record. `index_plan` is the
+/// output's count-index plan: each range worker builds with an equal share of
+/// the budget when it is [`IndexPlan::Build`].
+#[allow(clippy::too_many_arguments)]
 async fn two_level_merge(
     target: &TwoLevelTarget<'_>,
     scratch_root: &ScratchRoot,
@@ -3010,6 +3027,7 @@ async fn two_level_merge(
     stream_ids: &[LogStreamId],
     width_ns: i64,
     output: OutputSpec,
+    index_plan: IndexPlan,
 ) -> Result<MergeOutput> {
     let config = target.config;
     let inputs = catalogs.len();
@@ -3143,7 +3161,7 @@ async fn two_level_merge(
         free,
     };
     let merged = merge_in_unit(
-        target, catalogs, stream_ids, width_ns, output, &meter, &layout,
+        target, catalogs, stream_ids, width_ns, output, &meter, &layout, index_plan,
     )
     .await;
     // The free figure of an out-of-space refusal is read while the unit's runs
@@ -4181,7 +4199,8 @@ struct Level2Work<'a> {
 /// pass to the next, across the worker's range boundaries too
 /// ([`PassCarry`]). `builders` keeps D3's encode pipeline; `None` encodes
 /// each closed part inline. The stop token is checked before each range and
-/// before each part PUT.
+/// before each part PUT. `count_index` is the worker's count-index builder,
+/// when the output builds one.
 async fn level2_worker_ranges(
     work: &Level2Work<'_>,
     assigned: std::ops::Range<usize>,
@@ -4189,6 +4208,7 @@ async fn level2_worker_ranges(
     plan: &MergePlan,
     output: OutputSpec,
     builders: Option<usize>,
+    count_index: Option<CountIndexWorker>,
 ) -> Result<Level2Output> {
     let streams = level2_streams(work.ranges, &assigned);
     let base = streams.start;
@@ -4235,12 +4255,7 @@ async fn level2_worker_ranges(
         stored_target: config.rlog_stored_target_bytes(),
         range: Some(cutter),
         stop: Some(work.stop),
-        // Two levels run for compaction only. Each worker's config carries its
-        // share of the budget.
-        count_index: config
-            .count_index_build
-            .then(|| CountIndexWorker::new(config.count_index_builder_budget_bytes))
-            .transpose()?,
+        count_index,
     };
     let mut counts = RecordCounts::default();
     let mut keep_all = |_: &LogRecord| -> Result<bool> { Ok(true) };
@@ -4334,11 +4349,7 @@ async fn level2_worker_ranges(
         )));
     }
     let parts = sink.finish_parts().await?;
-    let index = sink
-        .count_index
-        .take()
-        .map(CountIndexWorker::finish)
-        .transpose()?;
+    let index = sink.count_index.take().map(CountIndexWorker::finish);
     Ok((parts, counts, index))
 }
 
@@ -4364,8 +4375,8 @@ struct Level2Shared {
 
 /// One level-2 range worker task: `worker` of `workers`, merging its
 /// contiguous share of the ranges ([`level2_assignment`]) under `config` and
-/// `plan`. An error stops every worker through the shared token and yields
-/// `None`.
+/// `plan`, building into `count_index` when given. An error stops every
+/// worker through the shared token and yields `None`.
 async fn level2_worker(
     shared: Arc<Level2Shared>,
     worker: usize,
@@ -4373,6 +4384,7 @@ async fn level2_worker(
     config: CompactorConfig,
     plan: MergePlan,
     output: OutputSpec,
+    count_index: Option<CountIndexWorker>,
 ) -> Option<Level2Output> {
     let work = Level2Work {
         store: &shared.store,
@@ -4390,7 +4402,7 @@ async fn level2_worker(
         stop: &shared.stop,
     };
     let assigned = level2_assignment(shared.ranges.len(), workers, worker);
-    match level2_worker_ranges(&work, assigned, &config, &plan, output, None).await {
+    match level2_worker_ranges(&work, assigned, &config, &plan, output, None, count_index).await {
         Ok(done) => Some(done),
         Err(e) => {
             shared.stop.fail(e);
@@ -4441,6 +4453,7 @@ impl Drop for Level2Tasks {
 
 /// Both levels of [`two_level_merge`], with the runs written through the
 /// unit's scratch `meter`.
+#[allow(clippy::too_many_arguments)]
 async fn merge_in_unit(
     target: &TwoLevelTarget<'_>,
     catalogs: &Arc<[RlogInputCatalog]>,
@@ -4449,6 +4462,7 @@ async fn merge_in_unit(
     output: OutputSpec,
     meter: &ScratchMeter,
     layout: &TwoLevelLayout,
+    index_plan: IndexPlan,
 ) -> Result<MergeOutput> {
     let config = target.config;
     let inputs = catalogs.len();
@@ -4729,13 +4743,17 @@ async fn merge_in_unit(
         .map(|t| CompactorConfig {
             merge_resident_ceiling_bytes: Some(level2_ceiling),
             merge_memory_tracker: tracker.map(|_| t.clone()),
-            // Each range worker's builder gets an equal share of the merge's
-            // count-index budget (ADR-5255 decision 7).
-            count_index_builder_budget_bytes: config.count_index_builder_budget_bytes
-                / level2_workers as u64,
             ..config.clone()
         })
         .collect();
+    // Each range worker's builder gets an equal share of the merge's
+    // count-index budget (ADR-5255 decision 7).
+    let (index_workers, not_built) = count_index::start(
+        index_plan,
+        config.count_index_builder_budget_bytes,
+        level2_workers,
+    );
+    let mut index_workers = index_workers.into_iter();
     let stop = Arc::new(LevelStop::new(2));
     let done = if level2_workers == 1 {
         let work = Level2Work {
@@ -4765,6 +4783,7 @@ async fn merge_in_unit(
             plan,
             output,
             Some(builders),
+            index_workers.next(),
         )
         .await;
         if let Some(t) = tracker {
@@ -4812,6 +4831,7 @@ async fn merge_in_unit(
                             worker_config,
                             plan,
                             output,
+                            index_workers.next(),
                         )
                         .with_current_subscriber(),
                     )
@@ -4850,14 +4870,8 @@ async fn merge_in_unit(
             level2.input, level1.output
         )));
     }
-    let count_index = if indexes.is_empty() {
-        None
-    } else {
-        let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
-        Some(CountIndexResult::Built(count_index::merge_output(
-            indexes, &published,
-        )?))
-    };
+    let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
+    let count_index = count_index::finish_output(not_built, indexes, &published);
     Ok(MergeOutput {
         parts,
         input_record_count: level1.input,
@@ -6237,8 +6251,9 @@ struct PartSink<'a> {
     stop: Option<&'a LevelStop>,
     /// The count-index builder every encode of a published part stages into
     /// (docs/adrs/5255-persistent-count-index.md decision 7); `None` with
-    /// `count_index_build` off, on a level-1 run, and on every merge that is
-    /// not compaction.
+    /// `count_index_build` off, on a level-1 run, on every merge that is not
+    /// compaction of a logs output, and when the share was too small to start
+    /// a builder.
     count_index: Option<CountIndexWorker>,
 }
 
@@ -6333,7 +6348,7 @@ impl PartLanding<'_> {
     async fn put(&self, part: PendingPart) -> Result<BuiltPart> {
         let (object, stats) = part.encoded.wait().await?;
         if let (Some(worker), Some(slot)) = (self.count_index, part.staging) {
-            worker.commit(slot, part.part_index)?;
+            worker.commit(slot, part.part_index);
         }
         finalize_part(
             self.store,
@@ -6469,7 +6484,7 @@ impl PartSink<'_> {
                 // The probe encode runs on the read gate (ADR-1702), sized by
                 // the part's stored-size estimate. Its counts are staged
                 // beside its bytes (ADR-5255 decision 7).
-                let staging = self.count_index.as_ref().map(CountIndexWorker::stage);
+                let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
                 let probe_job =
                     part.encode_clone_job(*self.input_set_hash, self.part_index, staging.clone());
                 let probe = self
@@ -6550,7 +6565,7 @@ impl PartSink<'_> {
                 let (encoded, staging) = match pre_encoded {
                     Some((enc, staging)) => (PendingEncode::Ready(enc), staging),
                     None => {
-                        let staging = self.count_index.as_ref().map(CountIndexWorker::stage);
+                        let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
                         let task = self.spawn_encode(builder, staging.clone());
                         (PendingEncode::Task(task), staging)
                     }
@@ -6574,7 +6589,7 @@ impl PartSink<'_> {
                     let input_set_hash = *self.input_set_hash;
                     let part_index = self.part_index;
                     let size = builder.stored_estimate;
-                    let staging = self.count_index.as_ref().map(CountIndexWorker::stage);
+                    let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
                     let job_staging = staging.clone();
                     let encoded = self
                         .config
@@ -6587,7 +6602,7 @@ impl PartSink<'_> {
                 }
             };
             if let (Some(worker), Some(slot)) = (self.count_index.as_ref(), staging) {
-                worker.commit(slot, self.part_index)?;
+                worker.commit(slot, self.part_index);
             }
             let built = finalize_part(
                 self.store,

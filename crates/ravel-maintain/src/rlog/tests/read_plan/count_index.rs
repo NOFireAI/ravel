@@ -4,11 +4,15 @@
 //! level-2 workers; a staging overflow abandons the index and the compaction
 //! completes; with the build off nothing is built.
 
-use ravel_codec::count_index::{AbandonCause, CountIndexOutput};
+use ravel_codec::bloom::VALUE_MEMO_BYTES;
+use ravel_codec::count_index::{
+    AbandonCause, CountIndexOutput, MIN_SHARE_BYTES, merge_scratch_bytes,
+};
 use ravel_logseg::columns::ColumnSelection;
 use ravel_logseg::tokenizer::for_each_token;
 
 use super::*;
+use crate::rlog::count_index::NOT_BUILT_SHARE_TOO_SMALL;
 use crate::{CountIndexReport, CountIndexResult};
 
 /// Per published block, in OBJECTS order, each body token and the rows
@@ -254,17 +258,20 @@ async fn counts_follow_put_bytes_on_a_single_level_merge() {
     assert_counts_follow_the_scan(&built(&report), &scanned_counts(&store).await);
 }
 
-/// Decision 7, "When a share fills": a builder share too small for one
-/// part's staged counts abandons the output's index. The compaction still
-/// publishes every part, `count_index_abandoned` is 1, and the output holds
-/// no terms.
+/// Decision 7, "When a share fills": a builder share that holds its filter,
+/// its part of the merge scratch and the value memos of its encodes, but not
+/// one part's staged counts, abandons the output's index. The compaction
+/// still publishes every part, `count_index_abandoned` is 1, and the output
+/// holds no terms.
 #[tokio::test]
 async fn staging_overflow_abandons_index() {
     let (_, _, per_input) = single_level_oracle().await;
     let (base, report) = indexed(per_input, 2, "count-index-overflow");
+    // After the filter's fifth, the worker's part of the merge scratch and one
+    // encode's value memo, about 3 KiB of the share is left for staging.
+    let share = (merge_scratch_bytes(2).div_ceil(2) + VALUE_MEMO_BYTES) * 5 / 4 + 4 * 1024;
     let config = CompactorConfig {
-        // Two shares of the builder's 4,096-byte minimum.
-        count_index_builder_budget_bytes: 2 * 4_096,
+        count_index_builder_budget_bytes: 2 * share,
         ..base
     };
     let (outcome, _, store, _) = compact_two_level(&config).await;
@@ -272,14 +279,72 @@ async fn staging_overflow_abandons_index() {
         matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
         "{outcome:?}"
     );
-    assert_eq!(report.count_index_abandoned(), 1);
     let out = built(&report);
+    assert_eq!(report.count_index_abandoned(), 1, "{:?}", out.stats);
     assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
     assert!(out.terms.is_empty());
-    assert_eq!(out.total_blocks, scanned_counts(&store).await.len() as u64);
-    assert_eq!(out.stats.share_bytes, 2 * 4_096);
+    // An abandoned worker stages no more parts, so the output counts only the
+    // blocks staged before it gave up.
+    assert!(out.total_blocks <= scanned_counts(&store).await.len() as u64);
+    assert_eq!(out.stats.share_bytes, 2 * share);
     let records = published_records(&store).await;
     assert_eq!(records.len(), 2_400, "every record is published");
+}
+
+/// A per-worker share under the builder's minimum, on the two-level route
+/// with two range workers and on the single-level route, starts no builder:
+/// the output is `NotBuilt` with `share_too_small`, the compaction completes,
+/// and its parts are the bytes the index-off merge publishes.
+#[tokio::test]
+async fn a_share_too_small_reports_not_built_and_compacts() {
+    let (_, _, per_input) = single_level_oracle().await;
+    let (two_level, report) = indexed(per_input, 2, "count-index-share-too-small");
+    let single_level = CompactorConfig {
+        count_index_build: true,
+        count_index_report: Some(report.clone()),
+        ..at_range_quantum(two_level_config(
+            64 << 20,
+            crate::RLOG_RUN_MEMORY_TARGET_BYTES,
+            None,
+        ))
+    };
+    for (route, base) in [("two-level", two_level), ("single-level", single_level)] {
+        let config = CompactorConfig {
+            // Two shares of one byte under the builder's minimum.
+            count_index_builder_budget_bytes: 2 * MIN_SHARE_BYTES - 2,
+            ..base
+        };
+        let (outcome, run, store, _) = compact_two_level(&config).await;
+        assert!(
+            matches!(outcome, Ok(CompactionOutcome::Compacted { .. })),
+            "{route}: {outcome:?}"
+        );
+        assert_eq!(
+            run.report.level1_groups == 0,
+            route == "single-level",
+            "{route}: {:?}",
+            run.report
+        );
+        assert_eq!(
+            report.take_outputs(),
+            vec![CountIndexResult::NotBuilt {
+                reason: NOT_BUILT_SHARE_TOO_SMALL
+            }],
+            "{route}"
+        );
+        assert_eq!(report.count_index_abandoned(), 0);
+        assert_eq!(published_records(&store).await.len(), 2_400, "{route}");
+        let off = CompactorConfig {
+            count_index_build: false,
+            ..config
+        };
+        let (outcome, _, off_store, _) = compact_two_level(&off).await;
+        assert!(outcome.is_ok(), "{route} off: {outcome:?}");
+        assert!(
+            output_of(&off_store).await == output_of(&store).await,
+            "{route}: the parts do not move"
+        );
+    }
 }
 
 /// With `count_index_build` off a report installed beside the merge receives
@@ -319,7 +384,9 @@ async fn the_scatter_route_reports_no_index() {
     assert_eq!((r.scatter_rows, r.level1_groups), (2_400, 0), "{r:?}");
     assert_eq!(
         report.take_outputs(),
-        vec![CountIndexResult::NotBuilt { route: "scatter" }]
+        vec![CountIndexResult::NotBuilt {
+            reason: crate::rlog::count_index::NOT_BUILT_SCATTER
+        }]
     );
     assert_eq!(report.count_index_abandoned(), 0);
 }

@@ -45,6 +45,10 @@ const MEMO_BYTES: usize = 2 * RECENT_MAX;
 const MEMO_SLOT_BYTES: usize = 1 + MEMO_BYTES;
 /// The used-bytes byte of a value-memo slot that holds no token list.
 const MEMO_NONE: u8 = u8::MAX;
+/// Heap bytes of one builder's value memo, allocated whole on the first value
+/// a sink-taking call caches and freed by `finish`: what a count index charges
+/// per encode in flight for it.
+pub const VALUE_MEMO_BYTES: u64 = (MEMO_SLOT_BYTES << RECENT_VALUE_BITS) as u64;
 
 /// Receives a text value's word tokens, in the order the tokenizer emits
 /// them, for the count index of docs/adrs/5255-persistent-count-index.md
@@ -1660,7 +1664,6 @@ mod front_cache_tests {
         let inline =
             2 * std::mem::size_of::<Vec<RecentSlot>>() + std::mem::size_of::<StagingCounts>();
         assert_eq!(inline, 96);
-        assert_eq!(std::mem::size_of::<Vec<u8>>(), 24, "the memo's header");
         let cache_bytes = |b: &BloomBuilder| {
             (b.recent_keys.capacity() + b.recent_values.capacity())
                 * std::mem::size_of::<RecentSlot>()
