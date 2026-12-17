@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::cache::{CachedHead, HeadCacheBounds};
 use crate::catalog::Catalog;
 use crate::charged::{Charged, ChargedPart, ChargedPostings};
-use crate::count_index_groups::CountIndexCarriage;
+use crate::count_index_groups::{CountIndexCarriage, CountIndexCarriageBuilder};
 use crate::declared_stats::{self, DeclaredColumnStats};
 use crate::error::CatalogError;
 use crate::fold::head_object_key;
@@ -224,34 +224,25 @@ impl SnapshotWindow {
     /// The count-index references and the level-1 content hashes of every
     /// loaded part for `[lower_hour, upper_hour]` (ADR-5255 decision 9 steps
     /// 1 and 2), from the headers and entries already decoded: no store
-    /// request. An hour the part's HEAD ref lists in `retired_hours` is
-    /// skipped for both, as [`Self::extract_into`] skips its entries. The
+    /// request. An hour any loaded part's HEAD ref lists in `retired_hours`
+    /// is not collected, as [`Self::extract_into`] skips its entries. The
     /// hashes are taken before event-time and name pruning.
     pub(crate) fn count_index_carriage(
         &self,
         lower_hour: u32,
         upper_hour: u32,
     ) -> Result<CountIndexCarriage, CatalogError> {
-        let mut carriage = CountIndexCarriage::default();
-        for (part_index, part) in self.parts.iter().enumerate() {
-            let retired: &[u32] = self
-                .part_refs
-                .get(part_index)
-                .map_or(&[], |part_ref| part_ref.retired_hours.as_slice());
-            let served = |hour: u32| {
-                (lower_hour..=upper_hour).contains(&hour) && retired.binary_search(&hour).is_err()
-            };
-            carriage.add_refs(
-                part.header
-                    .count_indexes
-                    .iter()
-                    .filter(|r| served(r.ingest_hour)),
-            );
+        let mut builder = CountIndexCarriageBuilder::new(lower_hour, upper_hour);
+        for part_ref in &self.part_refs {
+            builder.retire(&part_ref.retired_hours);
+        }
+        for part in &self.parts {
+            builder.add_refs(part.header.count_indexes.iter());
             let entries = &part.entries;
             let start = entries.partition_point(|e| e.ingest_hour_bucket < lower_hour);
             let end = entries.partition_point(|e| e.ingest_hour_bucket <= upper_hour);
             for entry in &entries[start..end] {
-                if entry.level != 1 || !served(entry.ingest_hour_bucket) {
+                if entry.level != 1 || !builder.collects(entry.ingest_hour_bucket) {
                     continue;
                 }
                 let content_hash: [u8; 32] =
@@ -266,14 +257,10 @@ impl SnapshotWindow {
                             actual: format!("{} bytes", entry.content_hash.len()),
                         }
                     })?;
-                carriage
-                    .folded_l1
-                    .entry((entry.shard, entry.ingest_hour_bucket))
-                    .or_default()
-                    .insert(content_hash);
+                builder.add_l1(entry.shard, entry.ingest_hour_bucket, content_hash);
             }
         }
-        Ok(carriage)
+        Ok(builder.build())
     }
 
     /// One handle per loaded part, in this window's part order (ADR-3692
