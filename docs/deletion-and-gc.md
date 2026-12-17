@@ -691,9 +691,13 @@ output's parts, each extended to that one key; there is no rule of its own.
   unreferenced-part batch. A hold over the bucket's `cidx/` prefix holds the
   whole retention bucket and the whole chain group. The prefixes
   `shard_hold_scopes` returns (and `ravel-cli hold` writes for a shard) are
-  `l0/`, `c/` and `l1/` only, so a shard-level hold written through them does
-  not cover an unreferenced index by itself; the retention bucket and the
-  chain group are still held through the parts beside the index.
+  `l0/`, `c/` and `l1/` only, and holds already written keep that form. A
+  shard hold protects that shard's count indexes through the `l1/` prefix
+  check: the unreferenced-part rule judges an index by its own key and by the
+  `l1/<shard>/<ingest_hour>/` prefix of the same tenant, signal, shard and
+  hour, in the pass snapshot and in the batch's re-read, and a hold on either
+  keeps it. The retention bucket and the chain group are held through the
+  tombstone, records and parts beside the index.
 - **Erasure completion.** ADR-4747 rule 1 gains no clause: completion's HEAD
   check reads entries only, and the fold writes a part's index references
   from the same live records as its entries. `.done` does not wait for the
