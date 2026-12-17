@@ -40,6 +40,7 @@ use ravel_codec::count_index::{
 use ravel_codec::tokenizer::TOKENIZER_ID;
 use ravel_logseg::bloom::TokenSink;
 use ravel_logseg::columns::ColumnSelection;
+use ravel_logseg::encoding::Enc;
 use ravel_logseg::page_dir::PageLoc;
 use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, FIRST_DYNAMIC_COL};
 use ravel_logseg::tokenizer::for_each_token_bytes;
@@ -600,14 +601,17 @@ const READ_BACK_I64_COLUMNS: u64 = 2;
 /// page's offset and presence bit, or a dictionary page's id, with margin.
 const READ_BACK_BODY_ROW_BYTES: u64 = 40;
 
-/// The decode's surviving-row position, one `usize` per row.
+/// The decode's surviving-row position, one `usize` per row. The cursor
+/// clears its list after each block and keeps the capacity, so this term is
+/// priced at the most rows any block of the read-back has had so far.
 const READ_BACK_SURVIVOR_BYTES: u64 = 8;
 
-/// Bytes a dictionary page may decode to, per byte of it before compression:
-/// the decompressed page, an owned `Vec<u8>` per entry (24 B and its bytes)
-/// and the [`ravel_logseg::DictValues`] built from them, a text copy
-/// included. Every entry costs at least its length byte, so at most one entry
-/// per page byte, which this prices.
+/// Bytes a dictionary page, a row group's (tag 12) or a block's own (tag 7),
+/// may decode to, per byte of it before compression: the decompressed page,
+/// an owned `Vec<u8>` per entry (24 B and its bytes) and the
+/// [`ravel_logseg::DictValues`] built from them, a text copy included. Every
+/// entry costs at least its length byte, so at most one entry per page byte,
+/// which this prices whatever the block's row count.
 const READ_BACK_DICT_BYTES_PER_PAGE_BYTE: u64 = 40;
 
 /// The decoder's five per-kind slot vectors over the fixed column ids, each
@@ -618,50 +622,66 @@ const READ_BACK_SLOT_SPINE_BYTES: u64 = 48 * FIRST_DYNAMIC_COL as u64 * 5 * 2;
 /// The column ids a read-back decodes.
 const READ_BACK_COLUMNS: [u32; 3] = [COL_TS, COL_STREAM_REF, COL_BODY];
 
+/// The row count of whole-object block `block`, from SKIP_IDX.
+fn read_back_block_rows(
+    dirs: &SegmentDirectories,
+    block: usize,
+) -> std::result::Result<u64, LogSegError> {
+    dirs.skip_index()
+        .l0
+        .get(block)
+        .map(|e| u64::from(e.record_count))
+        .ok_or_else(|| LogSegError::Corrupted(format!("count-index read-back: no block {block}")))
+}
+
 /// The upper bound [`read_back_into`] reserves for decoding whole-object
 /// block `block` and holding it, its row group's dictionaries included, from
-/// the object's directories alone.
+/// the object's directories alone, when the most rows a block of this
+/// read-back has had, this one included, is `peak_rows`.
 ///
 /// Every page of a selected column is decompressed into its own buffer before
 /// any column is decoded, so the bound holds each such page twice (the buffer
 /// and the decoded payload copied from it), the per-row terms of the decoded
-/// columns and the survivor list, each dictionary page at
+/// columns, the survivor list at `peak_rows`, each dictionary page, the
+/// block's own (tag 7) as well as its row group's, at
 /// [`READ_BACK_DICT_BYTES_PER_PAGE_BYTE`], and the slot spine.
 fn read_back_block_bound(
     dirs: &SegmentDirectories,
     block: usize,
+    peak_rows: u64,
 ) -> std::result::Result<u64, LogSegError> {
     let missing = || LogSegError::Corrupted(format!("count-index read-back: no block {block}"));
-    let rows = u64::from(
-        dirs.skip_index()
-            .l0
-            .get(block)
-            .ok_or_else(missing)?
-            .record_count,
-    );
+    let rows = read_back_block_rows(dirs, block)?;
     let index = u32::try_from(block).map_err(|_| missing())?;
     let page_dir = dirs.page_dir();
     let selected = |p: &&PageLoc| READ_BACK_COLUMNS.contains(&p.desc.column_id);
-    let pages: u64 = page_dir
+    let mut pages = 0u64;
+    let mut dicts = 0u64;
+    for p in page_dir
         .block_pages(index)
         .ok_or_else(missing)?
         .iter()
         .filter(selected)
-        .map(|p| p.desc.uncomp_len)
-        .fold(0, u64::saturating_add);
-    let dicts: u64 = page_dir
+    {
+        if p.desc.enc == Enc::Dict {
+            dicts = dicts.saturating_add(p.desc.uncomp_len);
+        } else {
+            pages = pages.saturating_add(p.desc.uncomp_len);
+        }
+    }
+    for p in page_dir
         .block_dict_pages(index)
         .ok_or_else(missing)?
         .iter()
         .filter(selected)
-        .map(|p| p.desc.uncomp_len)
-        .fold(0, u64::saturating_add);
+    {
+        dicts = dicts.saturating_add(p.desc.uncomp_len);
+    }
     let dict_bytes = dicts.saturating_mul(READ_BACK_DICT_BYTES_PER_PAGE_BYTE);
-    let per_row = READ_BACK_I64_CELL_BYTES * READ_BACK_I64_COLUMNS
-        + READ_BACK_BODY_ROW_BYTES
-        + READ_BACK_SURVIVOR_BYTES;
+    let per_row = READ_BACK_I64_CELL_BYTES * READ_BACK_I64_COLUMNS + READ_BACK_BODY_ROW_BYTES;
     Ok(rows
         .saturating_mul(per_row)
+        .saturating_add(rows.max(peak_rows).saturating_mul(READ_BACK_SURVIVOR_BYTES))
         .saturating_add(pages.saturating_mul(2))
         .saturating_add(dict_bytes)
         .saturating_add(READ_BACK_SLOT_SPINE_BYTES))
@@ -684,6 +704,9 @@ trait BlockCharge {
     /// Reserves `bytes` more; false when refused.
     fn reserve(&mut self, bytes: u64) -> bool;
     fn release(&mut self, bytes: u64);
+    /// Called once the reservation for whole-object block `block`, whose
+    /// bound is `bound`, is held and right before the block is decoded.
+    fn decoding(&mut self, _block: usize, _bound: u64) {}
 }
 
 /// A worker's builder, whose refusal abandons the index with
@@ -737,8 +760,10 @@ fn read_blocks(
         &ColumnSelection::fixed_only().with_body(),
     )?;
     let blocks = u64::from(scan.stats().blocks_total);
+    let mut peak_rows = 0u64;
     while let Some(index) = scan.next_block_index() {
-        let bound = read_back_block_bound(&dirs, index)?;
+        peak_rows = peak_rows.max(read_back_block_rows(&dirs, index)?);
+        let bound = read_back_block_bound(&dirs, index, peak_rows)?;
         // The cursor frees the previous block only inside the next decode,
         // so the reservation grows before the decode and shrinks after it.
         if bound > *held {
@@ -749,6 +774,7 @@ fn read_blocks(
             *held = bound;
         }
         outcome.peak_reserved = outcome.peak_reserved.max(*held);
+        charge.decoding(index, bound);
         let Some(view) = scan.next_block_columnar(object)? else {
             break;
         };
@@ -926,6 +952,44 @@ pub fn count_index_read_back_probe(
     worker.commit(slot, 0);
     let abandoned = lock(&worker.state).builder.is_abandoned();
     Ok(ReadBackProbe { outcome, abandoned })
+}
+
+/// Test support for the read-back memory test: reads `object` back with
+/// nothing charged into a sink that only counts tokens, so the read-back is
+/// the only thing allocating, and calls `each(block, bound)` right before
+/// each block is decoded, `bound` being what a builder would have reserved
+/// for that block. Returns the tokens counted.
+#[doc(hidden)]
+pub fn count_index_read_back_blocks(
+    object: &[u8],
+    each: &mut dyn FnMut(usize, u64),
+) -> std::result::Result<u64, String> {
+    struct Observe<'a>(&'a mut dyn FnMut(usize, u64));
+    impl BlockCharge for Observe<'_> {
+        fn reserve(&mut self, _: u64) -> bool {
+            true
+        }
+
+        fn release(&mut self, _: u64) {}
+
+        fn decoding(&mut self, block: usize, bound: u64) {
+            (self.0)(block, bound);
+        }
+    }
+    struct Tally(u64);
+    impl TokenSink for Tally {
+        fn token(&mut self, _: &[u8]) {
+            self.0 += 1;
+        }
+    }
+    impl BodyTokenSink for Tally {
+        fn begin_block(&mut self) {}
+        fn begin_row(&mut self) {}
+        fn end_block(&mut self) {}
+    }
+    let mut tally = Tally(0);
+    read_back_into(object, &mut tally, &mut Observe(each)).map_err(|e| e.to_string())?;
+    Ok(tally.0)
 }
 
 /// One published part's per-block counts, staged in its worker's builder as

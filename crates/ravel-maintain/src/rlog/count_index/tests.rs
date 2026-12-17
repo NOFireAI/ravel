@@ -602,8 +602,12 @@ fn a_read_back_block_that_cannot_fit_is_refused_before_it_is_decoded() {
         .expect("open")
         .directories();
     let blocks = dirs.skip_index().l0.len();
+    let mut peak_rows = 0;
     let bounds: Vec<u64> = (0..blocks)
-        .map(|b| read_back_block_bound(&dirs, b).expect("bound"))
+        .map(|b| {
+            peak_rows = peak_rows.max(read_back_block_rows(&dirs, b).expect("rows"));
+            read_back_block_bound(&dirs, b, peak_rows).expect("bound")
+        })
         .collect();
     let fits = bounds.iter().take_while(|b| **b * 4 < room).count();
     assert!(fits >= 2, "{bounds:?} against {room} B of room");
