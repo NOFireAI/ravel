@@ -631,6 +631,93 @@ fn a_read_back_block_that_cannot_fit_is_refused_before_it_is_decoded() {
     assert!(out.terms.is_empty());
 }
 
+/// Decision 7 as amended, "Memory": a dictionary page is priced per page byte
+/// and per entry, with its entries capped at the decoders' `MAX_DICT_ENTRIES`.
+/// A part whose body column carries a row group dictionary page of more than
+/// 2 MiB, eight distinct bodies of 272 KiB of a few words each in each of two
+/// row groups, is read back and indexed within one of four level-2 workers'
+/// shares of the default budget, where 40 bytes per page byte would not fit
+/// the share's room.
+#[test]
+fn a_large_row_group_dictionary_reads_back_within_a_level2_share() {
+    const BODY_BYTES: usize = 272 << 10;
+    let bodies: Vec<String> = (0..8)
+        .map(|v| {
+            let marker = if v % 2 == 0 { "zzlarge" } else { "zzother" };
+            let mut body = format!("{marker} body{v}");
+            let mut k = 0usize;
+            while body.len() < BODY_BYTES {
+                body.push_str(&format!(" w{}", k % 61));
+                k += 1;
+            }
+            body
+        })
+        .collect();
+    let mut w = part_writer(16, true);
+    for i in 0..64usize {
+        w.push(record(0, i as i64, &bodies[i % bodies.len()]))
+            .expect("push");
+    }
+    let (object, _) = w
+        .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+        .expect("encode");
+    let dirs = RlogReader::new(&object, &RlogConfig::default())
+        .expect("open")
+        .directories();
+    let blocks = dirs.skip_index().l0.len();
+    assert_eq!(blocks, 4);
+    let page_dir = dirs.page_dir();
+    let dict_len = |b: usize| {
+        page_dir
+            .block_dict_pages(b as u32)
+            .expect("dict pages")
+            .iter()
+            .find(|p| p.desc.column_id == COL_BODY)
+            .map(|p| p.desc.uncomp_len)
+    };
+    let dict = dict_len(0).expect("a body row group dictionary");
+    assert!(dict >= 2 << 20, "the dictionary page holds {dict} B");
+    assert!(
+        dict_page_entries(dict) == MAX_DICT_ENTRIES,
+        "the entry term is capped"
+    );
+
+    let mut level2 =
+        workers(crate::DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, 4).expect("four workers");
+    let worker = level2.remove(0);
+    let room = crate::DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES / 4 - used(&worker);
+    let mut peak_rows = 0;
+    let bounds: Vec<u64> = (0..blocks)
+        .map(|b| {
+            assert_eq!(dict_len(b), Some(dict), "block {b} shares the dictionary");
+            peak_rows = peak_rows.max(read_back_block_rows(&dirs, b).expect("rows"));
+            read_back_block_bound(&dirs, b, peak_rows).expect("bound")
+        })
+        .collect();
+    assert!(
+        dict * 40 > room,
+        "40 B per page byte, {} B, would not fit {room} B of room",
+        dict * 40
+    );
+    let bound = bounds.iter().max().copied().unwrap_or(0);
+    eprintln!("dictionary page {dict} B: bound {bound} B of {room} B of room");
+    assert!(bound <= room, "{bounds:?} against {room} B of room");
+
+    let slot = worker.stage_read_back().expect("staging");
+    let outcome = stage_object(&slot, &object).expect("read back");
+    assert!(!outcome.refused, "{outcome:?}");
+    assert_eq!(outcome.blocks_decoded, blocks as u64);
+    assert_eq!(outcome.peak_reserved, bound);
+    worker.commit(slot, 0);
+    assert!(!lock(&worker.state).builder.is_abandoned());
+    let mut done = vec![worker.finish()];
+    done.extend(level2.into_iter().map(CountIndexWorker::finish));
+    let out = merge_output(done, &[0]);
+    assert_eq!(out.abandoned, None);
+    assert_eq!(out.total_blocks, blocks as u64);
+    assert_eq!(term_counts(&out, "zzlarge"), vec![8; blocks]);
+}
+
 /// A charge that holds anything and records every reservation and release.
 #[derive(Default)]
 struct Ledger {
