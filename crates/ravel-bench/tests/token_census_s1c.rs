@@ -1492,6 +1492,28 @@ fn calibration_flags() -> Vec<String> {
     .to_vec()
 }
 
+/// On a census host with fewer than 3 cores, the calibration grant plans
+/// more cores than the host has, and a default-server run is refused before
+/// any output runs. Asserts that refusal and returns true, so the caller
+/// stops; returns false on a host with 3 or more cores.
+fn census_cores_below_grant(out: &std::process::Output) -> bool {
+    let census_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    if census_cores >= 3 {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "a {census_cores}-core host ran the grant"
+    );
+    assert!(
+        stderr.contains("W1 and W2 would derive on other cores"),
+        "{stderr}"
+    );
+    true
+}
+
 /// The binary at `--default-server-parts` with the calibration host's
 /// flags: the stamp names the geometry, the host it was given, the server's
 /// budget and both memory targets, the divergent scatter route and each
@@ -1516,6 +1538,9 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
         .arg(&out_path)
         .output()
         .expect("run token_census");
+    if census_cores_below_grant(&out) {
+        return;
+    }
     let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
     assert_eq!(
         out.status.code(),
@@ -1654,6 +1679,9 @@ fn cell_a3_runs_at_the_default_server_geometry() {
         .arg(&out_path)
         .output()
         .expect("run token_census");
+    if census_cores_below_grant(&out) {
+        return;
+    }
     let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
     assert_eq!(
         out.status.code(),
