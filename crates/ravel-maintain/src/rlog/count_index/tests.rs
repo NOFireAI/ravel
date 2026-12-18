@@ -701,11 +701,13 @@ fn a_large_row_group_dictionary_reads_back_within_a_level2_share() {
     );
     let bound = bounds.iter().max().copied().unwrap_or(0);
     eprintln!("dictionary page {dict} B: bound {bound} B of {room} B of room");
-    assert!(bound <= room, "{bounds:?} against {room} B of room");
 
     let slot = worker.stage_read_back().expect("staging");
     let outcome = stage_object(&slot, &object).expect("read back");
-    assert!(!outcome.refused, "{outcome:?}");
+    assert!(
+        !outcome.refused,
+        "{outcome:?}: {bounds:?} against {room} B of room"
+    );
     assert_eq!(outcome.blocks_decoded, blocks as u64);
     assert_eq!(outcome.peak_reserved, bound);
     worker.commit(slot, 0);
