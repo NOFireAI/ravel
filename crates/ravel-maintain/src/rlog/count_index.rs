@@ -43,6 +43,7 @@ use ravel_logseg::columns::ColumnSelection;
 use ravel_logseg::encoding::Enc;
 use ravel_logseg::page_dir::PageLoc;
 use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, FIRST_DYNAMIC_COL};
+use ravel_logseg::rlog_codec::MAX_DICT_ENTRIES;
 use ravel_logseg::tokenizer::for_each_token_bytes;
 use ravel_logseg::{
     BodyTokenSink, LogSegError, Predicate, RlogConfig, RlogReader, SegmentDirectories,
@@ -607,12 +608,37 @@ const READ_BACK_BODY_ROW_BYTES: u64 = 40;
 const READ_BACK_SURVIVOR_BYTES: u64 = 8;
 
 /// Bytes a dictionary page, a row group's (tag 12) or a block's own (tag 7),
-/// may decode to, per byte of it before compression: the decompressed page,
-/// an owned `Vec<u8>` per entry (24 B and its bytes) and the
-/// [`ravel_logseg::DictValues`] built from them, a text copy included. Every
-/// entry costs at least its length byte, so at most one entry per page byte,
-/// which this prices whatever the block's row count.
-const READ_BACK_DICT_BYTES_PER_PAGE_BYTE: u64 = 40;
+/// holds while it decodes, per byte of it before compression: the
+/// decompressed page, each entry's own copy of its bytes, and the
+/// [`ravel_logseg::DictValues`] built from them, whose mixed form holds the
+/// entries' raw bytes and a text copy. The entries' bytes total at most the
+/// page's.
+const READ_BACK_DICT_BYTES_PER_PAGE_BYTE: u64 = 4;
+
+/// Bytes a dictionary page holds per entry beside the entries' bytes: the
+/// entry's `Vec<u8>` header (24 B), its UTF-8 slot while
+/// [`ravel_logseg::DictValues`] is built (16 B), its two `i32` offsets
+/// (8 B) and its validity bit, with margin for the dictionary's fixed
+/// headers. Priced on [`dict_page_entries`].
+const READ_BACK_DICT_BYTES_PER_ENTRY: u64 = 64;
+
+/// The most entries a dictionary page of `uncomp_len` bytes can decode to:
+/// the decoders' cap, [`MAX_DICT_ENTRIES`] for a tag 12 page and the same
+/// cap on a tag 7 page's dictionary section, and at most one per page byte,
+/// since every entry costs at least its length varint.
+fn dict_page_entries(uncomp_len: u64) -> u64 {
+    MAX_DICT_ENTRIES.min(uncomp_len)
+}
+
+/// What [`read_back_block_bound`] prices one dictionary page of `uncomp_len`
+/// bytes at.
+fn dict_page_bound(uncomp_len: u64) -> u64 {
+    uncomp_len
+        .saturating_mul(READ_BACK_DICT_BYTES_PER_PAGE_BYTE)
+        .saturating_add(
+            dict_page_entries(uncomp_len).saturating_mul(READ_BACK_DICT_BYTES_PER_ENTRY),
+        )
+}
 
 /// The decoder's five per-kind slot vectors over the fixed column ids, each
 /// slot at most 48 B, grown to at most twice the id width (the
@@ -643,8 +669,8 @@ fn read_back_block_rows(
 /// any column is decoded, so the bound holds each such page twice (the buffer
 /// and the decoded payload copied from it), the per-row terms of the decoded
 /// columns, the survivor list at `peak_rows`, each dictionary page, the
-/// block's own (tag 7) as well as its row group's, at
-/// [`READ_BACK_DICT_BYTES_PER_PAGE_BYTE`], and the slot spine.
+/// block's own (tag 7) as well as its row group's, at [`dict_page_bound`],
+/// and the slot spine.
 fn read_back_block_bound(
     dirs: &SegmentDirectories,
     block: usize,
@@ -656,7 +682,7 @@ fn read_back_block_bound(
     let page_dir = dirs.page_dir();
     let selected = |p: &&PageLoc| READ_BACK_COLUMNS.contains(&p.desc.column_id);
     let mut pages = 0u64;
-    let mut dicts = 0u64;
+    let mut dict_bytes = 0u64;
     for p in page_dir
         .block_pages(index)
         .ok_or_else(missing)?
@@ -664,7 +690,7 @@ fn read_back_block_bound(
         .filter(selected)
     {
         if p.desc.enc == Enc::Dict {
-            dicts = dicts.saturating_add(p.desc.uncomp_len);
+            dict_bytes = dict_bytes.saturating_add(dict_page_bound(p.desc.uncomp_len));
         } else {
             pages = pages.saturating_add(p.desc.uncomp_len);
         }
@@ -675,9 +701,8 @@ fn read_back_block_bound(
         .iter()
         .filter(selected)
     {
-        dicts = dicts.saturating_add(p.desc.uncomp_len);
+        dict_bytes = dict_bytes.saturating_add(dict_page_bound(p.desc.uncomp_len));
     }
-    let dict_bytes = dicts.saturating_mul(READ_BACK_DICT_BYTES_PER_PAGE_BYTE);
     let per_row = READ_BACK_I64_CELL_BYTES * READ_BACK_I64_COLUMNS + READ_BACK_BODY_ROW_BYTES;
     Ok(rows
         .saturating_mul(per_row)
@@ -924,34 +949,6 @@ pub(crate) fn corrupted_copy(object: &[u8]) -> Vec<u8> {
         *byte ^= 0xff;
     }
     bad
-}
-
-/// What [`count_index_read_back_probe`] measured.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadBackProbe {
-    pub outcome: ReadBackOutcome,
-    /// Whether the builder abandoned the index.
-    pub abandoned: bool,
-}
-
-/// Test support for the read-back memory test, which needs its own
-/// instrumented-allocator binary: reads `object` back into a fresh staging of
-/// a one-worker builder with `share_bytes`, as a probe-closed part's counts
-/// are, and commits it.
-#[doc(hidden)]
-pub fn count_index_read_back_probe(
-    object: &[u8],
-    share_bytes: u64,
-) -> std::result::Result<ReadBackProbe, String> {
-    let worker = CountIndexWorker::new(share_bytes, 1).map_err(str::to_string)?;
-    let slot = worker
-        .stage_read_back()
-        .ok_or_else(|| "no staging".to_string())?;
-    let outcome = stage_object(&slot, object).map_err(|e| e.to_string())?;
-    worker.commit(slot, 0);
-    let abandoned = lock(&worker.state).builder.is_abandoned();
-    Ok(ReadBackProbe { outcome, abandoned })
 }
 
 /// Test support for the read-back memory test: reads `object` back with
