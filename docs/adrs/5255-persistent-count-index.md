@@ -560,7 +560,8 @@ and the container do not depend on S1c and proceed in parallel with it.
   (`crates/ravel-maintain/src/rlog.rs:6390-6406`; `encode_clone_job`,
   `:7383-7388`; `flush(pre_encoded)`, `:6413-6417`). Otherwise
   `into_encoded` produces the bytes. At server-default part sizes the probe
-  path is the common one.
+  path is the common one. (Since amended: a default server runs no probe;
+  see the reader-skip and probe-path amendment below.)
   - Every encode of a final part, probe or not, stages its per-block counts
     beside its bytes. (Since amended: a probe stages nothing, and the part
     it closes has its counts read back from its bytes; see the probe
@@ -887,7 +888,9 @@ Counts only cannot answer a combination or a phrase, so ADR-5060 decision
    entry of its group, so discovery does not depend on a group sitting in
    one part. Two different references for one group are `overlapping`,
    whether two parts carry them or one part header carries both.
-3. For each referenced index, read the tail, which holds the trailer, the
+3. For each referenced index, read the tail (since amended: only for an
+   output with a served object the window does not exclude; see the
+   reader-skip and probe-path amendment below), which holds the trailer, the
    prefix, the header, the directory, OBJECTS, SPARSE and META for an
    output of up to about 1,700 objects (decision 3; above that, one more
    read from `prefix_offset`), then the DICT block for the query token,
@@ -1169,7 +1172,9 @@ Steps 1 and 2 run in parallel. Step 4 waits on both, and on an S1c GO.
    `rewrite-record` regime change and its writer; `reencode_compat_run`
    accepting `compaction-record` at 2 or 3; the sweep, retention, hold and
    erasure-completion rules of decision 8, each an existing part rule
-   extended to the `cidx/` key, with retired hours excluded; the `cidx/` walk
+   extended to the `cidx/` key, with retired hours excluded (since amended:
+   redundant on parts a fold writes; see the reader-skip and probe-path
+   amendment below); the `cidx/` walk
    in `verify-custody`; the tokenizer digest check at process start; the
    reader of decision 9; inspectors. Writers exist only as test fixtures.
 3. **Mixed-version tests in R**, before activation is possible:
@@ -1648,3 +1653,37 @@ directories are not charged. A read-back reserves no value-cache memo,
 since no writer runs. The probe's encoded object stays in the run
 tracker's probe term until the read-back ends (asserted in
 `read_back_counts_follow_probe_closed_parts`).
+
+## Amendment (2026-12-18): the reader skips outputs outside the window; a default server runs no probe
+
+<!-- amendment-applies: sections="7. The builder inside compaction|9. The reader|12. Delivery order: readers and protection before any writer" pointer="reader-skip and probe-path amendment" -->
+
+Three statements above no longer match the code.
+
+**Decision 9, step 3.** The reader does not read the tail of every
+referenced index. A resolve names every ingest hour from the window's start
+to now, so a narrow window far in the past would otherwise read one index
+per later output and spend the statement's request limit on hours that
+cannot match. An output is read only when the snapshot serves it a level-1
+object that the window does not exclude, by the same disjointness test the
+scan list uses (inverted bounds are never disjoint). An output skipped this
+way adds nothing to the covered count, the scan list or the verify list, and
+gets no outcome report. A late or forced segment of its hour that is not one
+of its own objects still reaches the scan list. Tests:
+`outputs_outside_the_window_are_not_read`, `zero_segments` and
+`out_of_window_outputs_do_not_spend_the_request_limit` (#5315).
+
+**Decision 7, the probe path.** At a server's default flags the stored-size
+target equals the derived memory target, so the memory target closes every
+part and no stored-target probe runs
+(`derived_defaults_run_zero_probes_and_close_on_the_memory_target`). The
+probe path runs only when an operator sets a stored cap below the memory
+target. S1c's cells A2, C2 and D2 measured that operator-set cap, which is
+why the default-server cells amendment above adds A3, C3 and D3.
+
+**Decision 12, retired hours.** The sweep, retention, hold and
+erasure-completion rules exclude the references of retired hours, and that
+exclusion is implemented and tested. On every part a fold writes it is
+redundant: `decode_part` refuses a part-header reference that no entry of
+the part backs, so a retired hour's reference names no live entry with or
+without the exclusion.
