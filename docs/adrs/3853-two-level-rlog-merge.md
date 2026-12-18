@@ -3000,7 +3000,9 @@ estimate there also passes the lifetime, when it merges in two levels,
 stopped by the after-plan estimate check on every tick of a node that never
 goes idle: the share lowers the size at which a unit joins that class by the
 core ratio. Widening straight to the whole machine would bring back the
-ingest loss the share removes.
+ingest loss the share removes. (Since the route-first amendment below, a
+unit that can take the scatter route is held on the share instead, and
+only a unit that cannot take it is widened.)
 
 **The share route.** A unit that fits at no count up to the whole machine
 but can take the scatter route is force-admitted alone on the share's
@@ -3111,7 +3113,9 @@ amendment below), a unit of run D's shape (117,000,000 rows)
 with its stream estimate known is predicted at 3,870.6 s alone on the
 share's 2 cores, 2,614.0 s on 3 and 1,985.6 s on 4, and is planned on 4
 (predicted, pinned by the ravel-maintain test
-`deadline_widening_plans_run_d_at_the_least_cores_that_fit`). Admission
+`deadline_widening_plans_run_d_at_the_least_cores_that_fit`; since the
+route-first amendment below, only when it cannot take the scatter route,
+and on the share's 2 cores with reason `share_route` when it can). Admission
 prices level 2 at one worker until an earlier attempt of the bucket has
 measured its stream estimate, and at that price the same unit fits at no
 count (5,807.6 s on 2, 4,432.9 s on 8). Its first attempt runs on the whole
@@ -3155,7 +3159,8 @@ holds a unit there when it fits at the share, or when it fits at no count
 and can take the scatter route. A unit that fits only above the share runs
 past it, as does one that fits at no count and cannot take the route, and
 ingest competes with that unit for the extra cores while it runs. No run
-has measured ingest against deadline widening.
+has measured ingest against deadline widening. (The route-first amendment
+below records the run that did.)
 
 **Consequences.** Compaction in a default-mode process is slower while it
 ingests, and its backlog drains mostly in idle periods (written for the
@@ -3163,7 +3168,8 @@ ingests, and its backlog drains mostly in idle periods (written for the
 both shares). A unit's admission
 estimate is priced at its share of the share's cores, so a large unit is
 more often admitted alone at k = 1. One that fits at no grant on the share
-is widened to the least cores at which it fits. Only one that fits at no
+is widened to the least cores at which it fits (only when it cannot take
+the scatter route, since the route-first amendment below). Only one that fits at no
 count up to the whole machine is admitted with an estimate past the limit:
 on the share's cores when it can take the scatter route, else on the whole
 machine. The deadline checks end it if it overruns the lifetime, as before
@@ -3457,7 +3463,9 @@ limit, and at 1,985.6 s on 4, so under the default share it is planned on 4
 cores by deadline widening, as it was under a share of 2 (predicted; the
 estimates are pinned by `deadline_widening_plans_run_d_at_the_least_cores_that_fit`,
 and the search from one core above the share is
-`decide_admission_under_plan`).
+`decide_admission_under_plan`). Since the route-first amendment below that
+holds only when the unit cannot take the scatter route; when it can, it is
+held on the share's 3 cores with reason `share_route`.
 
 **Tests.** In `crates/ravel-maintain/src/cpu_share.rs`,
 `the_default_share_is_three_eighths` pins the constant's bits and
@@ -4201,3 +4209,208 @@ and `a_step_reports_its_on_cpu_time_beside_its_wall_time` pins M6. The
 scatter differential test
 `f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time` pins
 M1 and M6 through the route's own line.
+
+## Amendment (2026-12-18): the route-first amendment, a unit that can take the scatter route is held on the share, not widened (#5325)
+
+<!-- amendment-applies: sections="Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)|Amendment (2026-12-14): the default share amendment, the default CPU share is 3 of 8 cores (#3853)" pointer="route-first amendment" -->
+
+The CPU share amendment widens a unit planned under the share past the
+share when it fits at no grant on the share's cores but fits on more: the
+least count above the share at which a lone unit fits, with reason
+`deadline_widening`. It holds a unit on the share for the scatter route
+(`share_route`) only when the unit fits at no count up to the whole
+machine. It said that no run had measured ingest against deadline
+widening. This amendment records the run that did, and changes which of
+the two a unit that can take the route gets.
+
+**Why: the measurement.** Three n2d-standard-8 nodes ran image
+`def9-2bb8c46f2` on default settings at 150,000, 160,000 and 170,000 log
+lines/s, each with an ingest ramp into its first hour (measured 2026-12-18,
+issue #5316 comment 7830812017). The ramp hour held fewer rows than a full
+hour, so its units were small enough that some fit the 2,160 s limit on 4
+or 8 cores but not on the share's 3. Lines dropped are the load writer's
+`logbench_lines_dropped_total` increments over 01:05 to 01:35Z, the window
+that held the ramp hour's compaction, scraped every 20 s. Each arm held its
+target through the window: sent and dropped lines together came to about 149,900,
+160,100 and 169,983 lines/s over 01:11 to 01:35Z.
+
+| Arm | Ramp-hour units | Lines dropped, 01:05 to 01:35Z | Source |
+|---|---|---|---|
+| 150,000 lines/s | 3 `share_route` on 3 cores, 1 `deadline_widening` on 8 | 5,931,200, all in the scrapes from 01:20:20 to 01:22:40; the 8-core unit ran from 01:17:21 to 01:22:30, and the `share_route` units before and after it dropped none | measured 2026-12-18, issue #5329 |
+| 160,000 lines/s | 4 `deadline_widening` on 4 cores | 13,745,328, in four bursts, each from 2 to 3 minutes before one widened unit's built line to the scrape after it | measured 2026-12-18, issue #5329 |
+| 170,000 lines/s | 4 `share` on 3 cores (they fit the limit there) | 0 | measured 2026-12-18, issue #5329 |
+
+Every burst fell in the last minutes of a widened unit, where the route
+builds its parts. The build runs `encode_tasks` per range worker, and both
+counts follow the unit's cores (the CPU share amendment lists encode tasks
+across range workers among what the share does not bound): 3 range workers
+with 3 encode tasks each on the share's 3 cores, 4 with 4 on 4 cores, and 8
+with 7 on 8 cores, from the units' built lines.
+
+Widening bought the units little. Each was built by the scatter route,
+and the time from its plan line to the route's "built the unit" line was:
+
+| Units | Rows per unit | Planned to built | Rows per second | Source |
+|---|---|---|---|---|
+| 150k arm, `share_route`, 3 cores (3 units) | 57,978,136 to 58,868,434 | 365.0 to 375.4 s | 156,828 to 158,829 | measured 2026-12-18, issue #5328 |
+| 160k arm, `deadline_widening`, 4 cores (4 units) | 48,724,719 to 50,715,606 | 303.6 to 325.5 s | 155,806 to 160,511 | measured 2026-12-18, issue #5328 |
+| 150k arm, `deadline_widening`, 8 cores (1 unit) | 56,558,945 | 308.6 s | 183,268 | measured 2026-12-18, issue #5328 |
+| 170k arm, `share`, 3 cores (4 units) | 38,924,156 to 40,515,641 | 264.4 to 283.8 s | 142,756 to 147,223 | measured 2026-12-18, issue #5328 |
+
+On the 150k node, the 8-core unit built at 183,268 rows/s against 156,828
+to 158,829 for the `share_route` units on 3 cores before and after it,
+about 16% faster, and it was the only unit of the hour during which ingest
+dropped lines. Across nodes, the 160k node's units on 4 cores built at the
+same rate as the 150k node's on 3; the two nodes ingested at different
+rates, so that comparison is weaker. Admission had priced these units at 2,164 to 2,615 s on the share
+(their `share_estimate_secs`), about seven times what they took, because it
+prices the two-level merge and the route built them (issue #5328 tracks the
+estimate). So the deadline that widening protected was not at risk, and
+the cores it took were the ones ingest needed.
+
+**Decision.** In `decide_admission_under_plan`, a unit planned under the
+share (reason `share`, a limited plan) that fits at no grant on the share's
+cores, with no other admitted unit running, is decided by whether it can
+take the scatter route, the same `route` the CPU share amendment's share
+route reads (`rlog::scatter_route_available`, and no `route_refused` or
+`share_route_abandoned` record on the bucket's learned state):
+
+```mermaid
+flowchart TD
+    A[unit planned under the share fits at no grant on the share's cores] --> B{can take the scatter route?}
+    B -- yes --> C["share_route: force-admitted alone on the share's cores, k = 1"]
+    B -- no --> D{fits at a count above the share?}
+    D -- yes --> E["deadline_widening: the least count that fits"]
+    D -- no --> F["deadline_widening: the whole machine, fits false"]
+```
+
+1. It can take the route: it is force-admitted alone on the share's cores
+   at `k = 1` with the whole merge budget, with reason `share_route`,
+   whether or not a count above the share would fit. This was the CPU share
+   amendment's path for a unit that fits at no count; it is now the path
+   for every unit that can take the route.
+2. It cannot: unchanged. Admission searches upward from one core above the
+   share for the least count at which a lone unit fits and plans it there
+   with reason `deadline_widening`, and a unit that fits at no count is
+   force-admitted on the whole machine.
+
+The upward search still runs for a unit held on the share, only to report
+it: the plan line's `deadline_fits` says whether some count above the share
+would have fit, as it does for a widened unit, so a reader can tell a unit
+held on the share by this amendment (`share_route` with `deadline_fits`
+true) from one that fit nowhere (`deadline_fits` false). Such a unit is
+admitted with an estimate past the admission limit, so it logs the same
+warn line as every forced admit.
+`ravel_maintain_compaction_deadline_widened_total` keeps its meaning, the
+units planned `deadline_widening`, and so no longer counts a unit that can
+take the route. Nothing else in the CPU share amendment changes: idle
+widening, a unit that fits at some grant on the share, the exclusivity of
+a widened or `share_route` unit, and the two learned records.
+
+**Why the learned records are enough.** The CPU share amendment's reason
+for widening was a unit that fits only above the share and would be
+stopped on every tick of a node that never goes idle. A unit held on the
+share that the route then cannot build is covered by the two records that
+amendment already keeps. A refusal by the route is recorded
+(`route_refused`), and the first lifetime abandon of a `share_route` run is
+recorded (`share_route_abandoned`). Either sends the bucket's next attempt
+down path 2. So the cost of holding a unit on the share is at most one
+attempt that does not finish, for a unit the route refuses or that
+overruns its lifetime there. The route's own lifetime check prices the
+route with the route model, so it refuses a unit that cannot finish on the
+share's cores before the unit spends its lifetime.
+
+**Rejected: gate widening on ingest load.** Issue #5325 asked for widening
+to stop while ingest is under load. A unit planned with reason `share` is
+already one planned while ingest was active, within the last
+`--maintain-ingest-idle-secs`; a process idle longer gets idle widening
+first. A load gate would therefore need a second state, "active and
+loaded", read from a signal this crate does not have (the ingest
+admission's pending bytes or the memory gate, in ravel-ingest and
+ravel-server), a threshold no run has calibrated, and a decision taken once
+at plan time for a unit that then runs for minutes while the load moves.
+In the measurement above, widening a route unit bought at most 16% of its
+build time and cost ingest millions of lines at each rate measured, so the
+simpler rule removes the cause without a new signal.
+
+**Rejected: widen only when the share estimate passes the lifetime.**
+Comparing the share estimate with the whole lifetime rather than the
+admission limit would have held the measured units on the share, since
+2,615 s is under 3,600 s. It keeps the decision on an estimate seven times
+high for route units, so a larger route unit would still be widened for
+a deadline it was not at risk of missing. It also changes what the
+admission limit means for units that cannot take the route, which the
+measurement says nothing about.
+
+**Rejected here, tracked separately: price route units with the route
+model.** With an estimate that matched the route, the measured units would
+have fit at the share and been planned `share`. That fixes admission's
+deferrals too, and is issue #5328. It needs admission to know, before the
+merge, whether a unit's geometry sends it to the two-level merge and
+whether the route's merge-time checks will pass. This amendment does not
+depend on it.
+
+**Consequences.**
+
+- On an 8-core node at the default share, every unit planned while ingest
+  is active that can take the route is planned on the share's 3 cores, and
+  its workers and encode tasks are derived from 3. The CPU share
+  amendment's list of what the share does not bound still applies, so this
+  bounds the work the unit starts, not the CPU it uses. Whether that
+  leaves ingest drop-free at 150,000 lines/s is predicted from the tables
+  above, not measured; a rerun at that rate is the acceptance for issue
+  #5329.
+- This amendment alone may not reach that. In the same 150,000 lines/s arm,
+  one full-hour unit of eight shed ingest in the last 7 minutes of its build
+  while planned on the share's 3 cores, with 3 range workers of 3 encode
+  tasks each and the unit CPU budget off (`cpu_budget_cores=0`, the
+  default), so holding a unit on the share is not enough by itself (issue
+  #5326 comment 7832760498). Whether bounding the build's CPU to the share
+  with `--maintain-unit-cpu-budget` removes that burst is measured there
+  before any default changes.
+- A route unit that would have fit on 4 cores and not on 3 takes about as
+  long as before, by the table above. One that would have fit only on more
+  cores than that takes longer, by up to the 16% the single 8-core unit
+  measured (predicted from one unit).
+- Still widened while ingest is active: a unit that cannot take the route,
+  either because the route is off (`--no-maintain-rlog-scatter`, no
+  scratch directory, `ravel-cli maintain`) or because its bucket holds a
+  route refusal or a `share_route` abandon. No run has measured ingest
+  against those units; a load gate for them stays open (rejected above
+  for route units only).
+- A unit held on the share whose geometry merges in one level, or that
+  the route refuses, runs that merge on the share's cores. If it overruns
+  its lifetime the abandon is recorded and its next attempt is widened, so
+  one attempt can be lost where the CPU share amendment would have widened
+  it at once (predicted; no run has measured it).
+
+**Tests.** In `crates/ravel-maintain/src/compact.rs`:
+
+- `a_ramp_hour_route_unit_is_held_on_the_share`: a limited plan of 3 of 8
+  cores, an estimate of 2,226.0 s at 3 cores and 2,095.2 s at 4 (the 160k
+  arm's first ramp-hour unit), the 2,160 s limit. With `route` true the
+  decision is a forced admit at `grant_for(budget, 3, 1)` with widening
+  `share_cores` 3, `cores` 3, `route` true and `fits` true, and the plan is
+  reason `share_route` on 3 cores. With `route` false it is a
+  `deadline_widening` admit on 4 cores, `fits` true. With ingest idle past
+  the idle period the plan is `idle_widening` on 8 and no widening is
+  attempted.
+- `deadline_widening_plans_run_d_at_the_least_cores_that_fit` keeps run
+  D's figures for `route` false and no longer asserts that the route makes
+  no difference: with `route` true run D is held on the share's cores with
+  reason `share_route` and `fits` true.
+- `share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`: its
+  last unit, run D with its stream estimate known and the route available,
+  is held on the share with reason `share_route`, where it was widened to
+  4.
+- Unchanged, since each prices its unit with `route` false (the route off,
+  no scratch root, or a learned refusal or abandon):
+  `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine`,
+  `a_route_refusal_prices_the_next_attempt_without_the_route`,
+  `a_share_route_abandon_is_kept_until_the_bucket_is_forgotten` and
+  `a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next`.
+  `a_deadline_widened_unit_runs_alone` and
+  `a_deadline_widened_unit_logs_its_cores_and_estimates` keep passing only
+  if their configuration has no scratch root, so the route is unavailable;
+  the task that implements this amendment checks that and, where it has
+  one, prices the unit with `route` false explicitly.
