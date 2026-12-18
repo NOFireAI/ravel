@@ -919,6 +919,215 @@ def check_feature(repo):
 
 
 # --------------------------------------------------------------------------
+# METRICS (services/ravel-server/src/metrics.rs <-> observability guide)
+# --------------------------------------------------------------------------
+
+METRICS_SOURCE_REL = os.path.join("services", "ravel-server", "src", "metrics.rs")
+METRICS_DOC_REL = "docs/guides/observability.md"
+_METRIC_LIT_RE = re.compile(r'"((?:ravel|query_metadata_cache)_[a-z0-9_]+)"')
+_METRIC_DOC_RE = re.compile(r"\b(?:ravel|query_metadata_cache)_[a-z0-9_]+(?![a-z0-9_*:])")
+_HISTOGRAM_SUFFIXES = ("_bucket", "_count", "_sum")
+
+
+def _metric_family(name):
+    for suffix in _HISTOGRAM_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+_CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+
+
+def _skip_rust_comment(src, i):
+    """If `src[i:]` starts a `//` or nested `/* ... */` comment, return index after it."""
+    n = len(src)
+    if src.startswith("//", i):
+        nl = src.find("\n", i + 2)
+        return n if nl < 0 else nl
+    if src.startswith("/*", i):
+        depth = 1
+        i += 2
+        while i < n and depth > 0:
+            if src.startswith("/*", i):
+                depth += 1
+                i += 2
+            elif src.startswith("*/", i):
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        return i
+    return None
+
+
+def _skip_rust_literal(src, i):
+    """If `src[i:]` starts a string, raw string, or char literal, return index after it."""
+    n = len(src)
+    ch = src[i]
+    # Raw string: r#*"..."#* (or br#*"..."#*, cr#*"..."#*)
+    if ch in ("r", "b", "c"):
+        prev_ok = i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")
+        if prev_ok:
+            j = i + 1 if ch == "r" else (i + 2 if i + 1 < n and src[i + 1] == "r" else -1)
+            if j > 0 and j < n:
+                k = j
+                while k < n and src[k] == "#":
+                    k += 1
+                if k < n and src[k] == '"':
+                    hashes = "#" * (k - j)
+                    end_delim = '"' + hashes
+                    pos = src.find(end_delim, k + 1)
+                    return n if pos < 0 else pos + len(end_delim)
+    if ch == '"':
+        i += 1
+        while i < n:
+            if src[i] == "\\":
+                i += 2
+            elif src[i] == '"':
+                return i + 1
+            else:
+                i += 1
+        return n
+    if ch == "'":
+        if i + 1 < n and src[i + 1] == "\\":
+            i += 3
+            while i < n and src[i] != "'" and src[i] != "\n":
+                i += 1
+            return i + 1 if i < n and src[i] == "'" else i
+        if i + 2 < n and src[i + 2] == "'" and src[i + 1] != "\n":
+            return i + 3
+    return None
+
+
+def _skip_cfg_test_item(src, i):
+    """Skip from a `#[cfg(test)]` attribute to the end of its item (`;` or `{...}`)."""
+    n = len(src)
+    m = _CFG_TEST_ATTR_RE.match(src, i)
+    i = m.end()
+    paren_depth = 0
+    bracket_depth = 0
+    while i < n:
+        nxt = _skip_rust_comment(src, i)
+        if nxt is not None:
+            i = nxt
+            continue
+        nxt = _skip_rust_literal(src, i)
+        if nxt is not None:
+            i = nxt
+            continue
+        ch = src[i]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+        elif ch == ";" and paren_depth == 0 and bracket_depth == 0:
+            return i + 1
+        elif ch == "{" and paren_depth == 0 and bracket_depth == 0:
+            brace_depth = 1
+            i += 1
+            while i < n and brace_depth > 0:
+                nxt = _skip_rust_comment(src, i)
+                if nxt is not None:
+                    i = nxt
+                    continue
+                nxt = _skip_rust_literal(src, i)
+                if nxt is not None:
+                    i = nxt
+                    continue
+                if src[i] == "{":
+                    brace_depth += 1
+                elif src[i] == "}":
+                    brace_depth -= 1
+                i += 1
+            return i
+        i += 1
+    return n
+
+
+def _strip_cfg_test_and_comments(src):
+    """Return `src` with comments and `#[cfg(test)]`-attributed items removed."""
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        nxt = _skip_rust_comment(src, i)
+        if nxt is not None:
+            out.append(" ")
+            i = nxt
+            continue
+        if src[i] == "#" and _CFG_TEST_ATTR_RE.match(src, i):
+            out.append(" ")
+            i = _skip_cfg_test_item(src, i)
+            continue
+        nxt = _skip_rust_literal(src, i)
+        if nxt is not None:
+            out.append(src[i:nxt])
+            i = nxt
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def rendered_metrics():
+    """Metric family names rendered by `services/ravel-server/src/metrics.rs`."""
+    path = os.path.join(REPO_ROOT, METRICS_SOURCE_REL)
+    if not os.path.isfile(path):
+        raise CheckError(f"cannot read metrics renderer source: {path} missing")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CheckError(f"cannot read {METRICS_SOURCE_REL}: {exc}") from exc
+
+    prod = _strip_cfg_test_and_comments(src)
+    names = set()
+    for match in _METRIC_LIT_RE.finditer(prod):
+        tok = match.group(1)
+        if tok.endswith("_"):
+            continue
+        names.add(_metric_family(tok))
+    if not names:
+        raise CheckError(f"no metric family names found in {path}")
+    return names
+
+
+def documented_metrics(text):
+    """Metric family names documented in the observability guide."""
+    names = set()
+    for match in _METRIC_DOC_RE.finditer(text):
+        tok = match.group(0)
+        if tok.endswith("_"):
+            continue
+        names.add(_metric_family(tok))
+    return names
+
+
+def check_metrics(repo):
+    findings = []
+    metrics_path = os.path.join(REPO_ROOT, METRICS_SOURCE_REL)
+    has_doc = METRICS_DOC_REL in repo.md_files
+    has_src = os.path.isfile(metrics_path)
+    if not has_doc and not has_src:
+        return findings
+    if not has_doc:
+        raise CheckError(f"observability guide {METRICS_DOC_REL} is missing")
+
+    rendered = rendered_metrics()
+    documented = documented_metrics(repo.read(METRICS_DOC_REL))
+    for name in sorted(rendered - documented):
+        findings.append(Finding(METRICS_DOC_REL, "METRICS", f"{name} (undocumented)"))
+    for name in sorted(documented - rendered):
+        findings.append(Finding(METRICS_DOC_REL, "METRICS", f"{name} (not rendered)"))
+    return findings
+
+
+# --------------------------------------------------------------------------
 # SVG validity
 # --------------------------------------------------------------------------
 
@@ -1087,6 +1296,7 @@ def collect_findings(repo):
     findings.extend(check_orphan(repo))
     findings.extend(check_adrindex(repo))
     findings.extend(check_feature(repo))
+    findings.extend(check_metrics(repo))
     return findings
 
 
