@@ -1172,9 +1172,7 @@ Steps 1 and 2 run in parallel. Step 4 waits on both, and on an S1c GO.
    `rewrite-record` regime change and its writer; `reencode_compat_run`
    accepting `compaction-record` at 2 or 3; the sweep, retention, hold and
    erasure-completion rules of decision 8, each an existing part rule
-   extended to the `cidx/` key, with retired hours excluded (since amended:
-   redundant on parts a fold writes; see the reader-skip and probe-path
-   amendment below); the `cidx/` walk
+   extended to the `cidx/` key, with retired hours excluded; the `cidx/` walk
    in `verify-custody`; the tokenizer digest check at process start; the
    reader of decision 9; inspectors. Writers exist only as test fixtures.
 3. **Mixed-version tests in R**, before activation is possible:
@@ -1656,9 +1654,9 @@ tracker's probe term until the read-back ends (asserted in
 
 ## Amendment (2026-12-18): the reader skips outputs outside the window; a default server runs no probe
 
-<!-- amendment-applies: sections="7. The builder inside compaction|9. The reader|12. Delivery order: readers and protection before any writer" pointer="reader-skip and probe-path amendment" -->
+<!-- amendment-applies: sections="7. The builder inside compaction|9. The reader" pointer="reader-skip and probe-path amendment" -->
 
-Three statements above no longer match the code.
+Two statements above no longer match the code.
 
 **Decision 9, step 3.** The reader does not read the tail of every
 referenced index. A resolve names every ingest hour from the window's start
@@ -1680,10 +1678,3 @@ part and no stored-target probe runs
 probe path runs only when an operator sets a stored cap below the memory
 target. S1c's cells A2, C2 and D2 measured that operator-set cap, which is
 why the default-server cells amendment above adds A3, C3 and D3.
-
-**Decision 12, retired hours.** The sweep, retention, hold and
-erasure-completion rules exclude the references of retired hours, and that
-exclusion is implemented and tested. On every part a fold writes it is
-redundant: `decode_part` refuses a part-header reference that no entry of
-the part backs, so a retired hour's reference names no live entry with or
-without the exclusion.
