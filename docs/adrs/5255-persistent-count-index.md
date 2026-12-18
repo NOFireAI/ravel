@@ -562,12 +562,18 @@ and the container do not depend on S1c and proceed in parallel with it.
   `into_encoded` produces the bytes. At server-default part sizes the probe
   path is the common one.
   - Every encode of a final part, probe or not, stages its per-block counts
-    beside its bytes.
+    beside its bytes. (Since amended: a probe stages nothing, and the part
+    it closes has its counts read back from its bytes; see the probe
+    read-back amendment below.)
   - A probe that decides not to close discards its staging at once
     (`schedule_next_probe` re-probes a growing part), so at most one
-    staging per open part is held.
+    staging per open part is held. (Since amended: a probe opens no
+    staging, and one staging is opened per published part; see the probe
+    read-back amendment below.)
   - When the part closes, the builder commits the staged counts of the
-    encode whose bytes are PUT.
+    encode whose bytes are PUT. (Since amended: for a part a probe closes,
+    the committed counts are read back from the probe's bytes, not staged
+    by its encode; see the probe read-back amendment below.)
   - Level-1 scratch runs of a two-level merge are not L1 parts and get no
     sink.
   - Test `counts_follow_put_bytes`: one run sets the stored target so low
@@ -1475,3 +1481,97 @@ states, and the operator order in decision 6's table is the only order the
 code accepts. Tests: `rewrite_record_2_needs_compaction_record_3` and
 `activate_family_checks_order_inside_cas` (#5270).
 
+## Amendment (2026-12-17): probes stage nothing; a probe-closed part is read back
+
+<!-- amendment-applies: sections="7. The builder inside compaction" pointer="probe read-back amendment" -->
+
+Decision 7 had every encode of a final part stage its counts, the
+stored-target probe included, and a probe that did not close the part drop
+its staging. On the S1c census with a 5.5 MB stored cap, that staging added
+43.9 and 75.6 microseconds of CPU per row on two LogHub tenants (2,443 and
+1,264 probe encodes per compaction), against 0.77 and 1.84 on the same
+tenants with no probe encodes (#5263 comment 7821059471). Decision 11's
+STOP band for build CPU is above 4 microseconds per row.
+
+What changes, under "Counts follow the bytes that are PUT":
+
+- A stored-target probe encodes with no sink and stages nothing.
+- When a probe's bytes close the part, those bytes are still the published
+  object, with no second encode. Its counts are staged by reading the bytes
+  back: each block in order, decoding `ts`, `stream_ref` and `body` only,
+  one block at a time, and handing each row's body tokens to the same
+  staging the writer's sink fills. A row still counts once per distinct
+  token. Test `read_back_counts_follow_probe_closed_parts`, on clustered
+  inputs whose parts the writer re-sorts by key, with one part closed by
+  its first probe and others after several, asserts that every term's count
+  in every block equals the scan of the published parts.
+- The read-back stages exactly what the writer's sink stages for the same
+  rows: the same tokenizer over each body's stored bytes, and a row with no
+  token for a body that is empty or not UTF-8, as the writer's byte path
+  gives. The writer stores a missing body as an empty one. With the writer
+  as the oracle, test `read_back_is_the_writer_on_probe_closed_parts`
+  re-encodes each probe-closed part's records through the writer's sink,
+  checks the bytes are the probe's, and asserts equal rows and term counts
+  in every block; `read_back_stages_what_the_writer_sink_stages` does the
+  same for empty, non-UTF-8 and multi-byte bodies and words past the token
+  cap, on the row and columnar write paths, with token blooms on and off.
+- A read-back that fails to decode the part's own bytes abandons the
+  output's index; the part is still published, and one warning names the
+  bucket, the output's input-set hash, the part index and the error. Test
+  `a_read_back_decode_error_warns_once_and_publishes`.
+- A part closed by a memory-target close, and the trailing part, stage
+  during the encode that produces their bytes, as before. Level-1 runs get
+  no sink, as before.
+- One staging is opened per published part. Test
+  `probes_stage_nothing_and_closing_probes_are_not_reencoded` asserts, on
+  a fixture with 27 probes over 5 parts, that `count_index_stagings` is the
+  part count and `count_index_published_encodes` is the probes plus one per
+  part no probe closed.
+
+Why read the bytes back instead of staging from the part's buffered
+records: the writer re-sorts a part by the output's clustering and cuts its
+blocks on an estimated byte size as well as a record count, inside the RLOG
+writer. The compactor cannot tell which records a block holds without
+re-implementing both, and a copy that drifted would put counts in the wrong
+blocks. The bytes that are PUT say it exactly.
+
+What it costs instead: a probe-closed part's bodies are tokenized twice,
+once by the probe's token bloom and once on read-back, and its body column
+is decompressed once more. That replaces one staging per probe with one
+read-back per probe-closed part. Its CPU is predicted, not measured: at
+most 2.5 microseconds per row of added build CPU on the probe-closed
+cells, to be measured by the S1c rerun pre-registered on #5263. Decision
+11's STOP line for build CPU is above 4 microseconds per row. "One
+tokenization" in decision 7 holds for parts closed by their own encode
+only.
+
+Memory: before the read-back decodes a block, it reserves from the
+builder's share an upper bound on what decoding and holding that block
+takes, computed from the object's directories alone: the block's row count
+from SKIP_IDX and the uncompressed lengths in PAGE_DIR of the pages of the
+three columns it decodes, each page counted twice (its decompressed buffer
+and the decoded payload), dictionary pages, a row group's (tag 12) and a
+block's own (tag 7) alike, at 40 bytes per page byte, which holds whatever
+the block's row count since every entry takes at least one page byte, 72
+bytes per row, 8 bytes per row of the largest block read back so far (the
+reader keeps its surviving-rows list's capacity across blocks) and a fixed
+slot term. The reader frees a decoded block only
+inside the next decode, so the reservation is raised to the next block's
+bound before that decode, lowered to it once the block's rows are staged,
+and released when the read-back ends. A block whose bound does not fit abandons the index with
+`StagingOverflow` before it is decoded (test
+`a_read_back_block_that_cannot_fit_is_refused_before_it_is_decoded`); the
+compaction still publishes the part
+(`a_read_back_block_too_large_for_the_share_abandons_and_publishes`). The
+read-back decodes through the reader's columnar exit, which rebuilds no
+record, so a stream's resource and scope bytes are not copied into each
+row. Test `read_back_memory_stays_within_each_block_bound` measures each
+block's decode and staging with nothing charged and asserts it peaks within
+the bound reserved for that block, on bodies stored plain, through a row
+group dictionary and through a block's own dictionary; test
+`a_small_block_after_a_large_one_keeps_the_survivor_peak_reserved` pins the
+survivor term after a larger block. The reader's decoded
+directories are not charged. A read-back reserves no value-cache memo,
+since no writer runs. The probe's encoded object stays in the run
+tracker's probe term until the read-back ends (asserted in
+`read_back_counts_follow_probe_closed_parts`).
