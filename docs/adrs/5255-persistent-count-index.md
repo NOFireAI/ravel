@@ -1666,9 +1666,11 @@ cannot match. An output is read only when the snapshot serves it a level-1
 object that the window does not exclude, by the same disjointness test the
 scan list uses (inverted bounds are never disjoint). An output skipped this
 way adds nothing to the covered count, the scan list or the verify list, and
-gets no outcome report. A late or forced segment of its hour that is not one
-of its own objects still reaches the scan list. Tests:
-`outputs_outside_the_window_are_not_read`, `zero_segments` and
+gets no outcome report. A late L0 segment of its hour belongs to no output
+and still reaches the scan list. A forced level-1 segment of its hour that
+the window does not exclude keeps the output in the statement, so its index
+is read. Tests: `outputs_outside_the_window_are_not_read`,
+`forced_segment_in_the_window_keeps_its_output`, `zero_segments` and
 `out_of_window_outputs_do_not_spend_the_request_limit` (#5315).
 
 **Decision 7, the probe path.** At a server's default flags the stored-size
