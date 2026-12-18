@@ -3172,7 +3172,9 @@ is widened to the least cores at which it fits (only when it cannot take
 the scatter route, since the route-first amendment below). Only one that fits at no
 count up to the whole machine is admitted with an estimate past the limit:
 on the share's cores when it can take the scatter route, else on the whole
-machine. The deadline checks end it if it overruns the lifetime, as before
+machine. (Since the route-first amendment below, a unit that can take the
+scatter route is admitted on the share's cores past the limit whether or
+not a higher count fits.) The deadline checks end it if it overruns the lifetime, as before
 (predicted, not measured), and a `share_route` unit they end is planned
 without the route on its next attempt. Not bounded by the share: worker counts set by flag, encode
 tasks multiplied across range workers, the one closed part a level-2 worker
@@ -4374,8 +4376,11 @@ depend on it.
   measured (predicted from one unit).
 - Still widened while ingest is active: a unit that cannot take the route,
   either because the route is off (`--no-maintain-rlog-scatter`, no
-  scratch directory, `ravel-cli maintain`) or because its bucket holds a
-  route refusal or a `share_route` abandon. No run has measured ingest
+  scratch directory, or a configuration the route's first check rejects)
+  or because its bucket holds a route refusal or a
+  `share_route` abandon. (`ravel-cli maintain` turns the route off but
+  installs no unit pacing, so its units are planned under no share and
+  never widened.) No run has measured ingest
   against those units; a load gate for them stays open (rejected above
   for route units only).
 - A unit held on the share whose geometry merges in one level, or that
@@ -4403,8 +4408,10 @@ depend on it.
   last unit, run D with its stream estimate known and the route available,
   is held on the share with reason `share_route`, where it was widened to
   4.
-- Unchanged, since each prices its unit with `route` false (the route off,
-  no scratch root, or a learned refusal or abandon):
+- Unchanged, since each unit they plan either is priced with `route` false
+  (the route off, no scratch root, or a learned refusal or abandon) or fits
+  at no count up to the whole machine, where the rule was already
+  `share_route`:
   `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine`,
   `a_route_refusal_prices_the_next_attempt_without_the_route`,
   `a_share_route_abandon_is_kept_until_the_bucket_is_forgotten` and
