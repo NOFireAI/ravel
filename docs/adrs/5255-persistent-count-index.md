@@ -1614,10 +1614,14 @@ builder's share an upper bound on what decoding and holding that block
 takes, computed from the object's directories alone: the block's row count
 from SKIP_IDX and the uncompressed lengths in PAGE_DIR of the pages of the
 three columns it decodes, each page counted twice (its decompressed buffer
-and the decoded payload), dictionary pages, a row group's (tag 12) and a
-block's own (tag 7) alike, at 40 bytes per page byte, which holds whatever
-the block's row count since every entry takes at least one page byte, 72
-bytes per row, 8 bytes per row of the largest block read back so far (the
+and the decoded payload), each dictionary page, a row group's (tag 12) and a
+block's own (tag 7) alike, at 4 bytes per page byte (the decompressed page,
+the entries' own copies, and the decoded dictionary's raw bytes and text
+copy) plus 64 bytes per entry (an entry's `Vec` header, its UTF-8 slot while
+the dictionary is built and its two offsets, 48 bytes, with margin), the
+entries counted as the decoders' cap `MAX_DICT_ENTRIES` (65,536) or the
+page's bytes, whichever is smaller, since every entry takes at least one
+page byte, 72 bytes per row, 8 bytes per row of the largest block read back so far (the
 reader keeps its surviving-rows list's capacity across blocks) and a fixed
 slot term. The reader frees a decoded block only
 inside the next decode, so the reservation is raised to the next block's
@@ -1632,7 +1636,12 @@ record, so a stream's resource and scope bytes are not copied into each
 row. Test `read_back_memory_stays_within_each_block_bound` measures each
 block's decode and staging with nothing charged and asserts it peaks within
 the bound reserved for that block, on bodies stored plain, through a row
-group dictionary and through a block's own dictionary; test
+group dictionary and through a block's own dictionary, and through a row
+group dictionary of more than 2 MiB and one at the entry cap with
+four-byte entries. A row group dictionary page of 2.1 MiB is read back and
+indexed within one of four level-2 workers' 40 MiB shares
+(`a_large_row_group_dictionary_reads_back_within_a_level2_share`), where
+40 bytes per page byte reserved 85 MiB; test
 `a_small_block_after_a_large_one_keeps_the_survivor_peak_reserved` pins the
 survivor term after a larger block. The reader's decoded
 directories are not charged. A read-back reserves no value-cache memo,
