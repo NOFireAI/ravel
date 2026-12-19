@@ -1,0 +1,327 @@
+# ADR-5200: Log L0 objects reach their size target
+
+Status: Accepted (2026-12-19). Issue #5200, under #5174. The number is the
+issue number. This ADR changes no persistent format, no object key and no
+default flag value. It changes two things in the logs ingest path: what a
+columnar log buffer is charged against the ingest byte budget, and the
+figure the logs size trigger compares against `target_bytes`. Metrics and
+spans are unchanged. It amends ADR-0069, ADR-0109 and ADR-5213 where they
+require the columnar charge to equal the row path's. Code references are to
+main at `1ace227e8`.
+
+Stage 0 was measured in three passes, all reported on #5200: a cluster run
+at default flags (comment 7869867927), a bench pass on the trigger and the
+memory backstop (comment 7871231117) and a bench pass on stored bytes and
+compaction (comment 7872624506).
+
+## Context
+
+A log shard buffer flushes on size when either of two estimates crosses a
+line (`size_trigger_fires`, crates/ravel-ingest/src/config.rs:476):
+
+- `flush_est_bytes`, the estimated bytes of the object the flush would
+  write, reaches `target_bytes` (default 8 MiB);
+- `est_bytes`, the memory the buffer is charged against the ADR-0069
+  ceiling, reaches the per-buffer backstop
+  (`buffer_memory_backstop_bytes`, config.rs:385: an eighth of the ceiling,
+  capped at 64 MiB, never below `target_bytes`).
+
+Both estimates are far from what they name, for logs:
+
+| figure | value | source |
+|---|---|---|
+| object estimate over stored bytes, cluster record shape | 10.7 | docs/ingest.md, measured 2026-12-08 |
+| object estimate over stored bytes, bench fixture | 8.8 | #5200 comment 7871231117, M4 |
+| memory charge over stored bytes, bench fixture, both paths | 26.1 | #5200 comment 7871231117, M4 |
+| memory charge over object estimate, bench fixture | 2.97 | #5200 comment 7871231117, M4 (25,843,822 / 8,699,231) |
+
+The object estimate counts uncompressed value bytes; the writer
+dictionary-encodes and compresses them. So the trigger cuts an object at
+about 1 MB stored against an 8 MiB target. The memory charge adds
+`size_of::<(String, AttrValue)>()`, 56 bytes, for every attribute cell
+(`est_columnar_bytes`, crates/ravel-ingest/src/log_shard.rs:273). A row
+buffer holds that struct. A columnar buffer does not, and since ADR-5213
+the default OTLP/HTTP path buffers columnar pieces
+(`--logs-direct-decode`, on by default). The charge is kept equal to the
+row path's by ADR-0109 and ADR-5213, not by what the buffer holds.
+
+What that costs, on one server at default flags writing to GCS under the
+120,000 lines per second step of a public logs benchmark (#5200 comment
+7869867927):
+
+- 99 to 100% of flushes are cut by the size trigger at every rate step, at
+  about 11,200 rows per object, 0.4 s apart, against a 2 s flush delay.
+- Every flush is two PUTs: 183 PUTs per million lines before compaction.
+  At that rate the object-store request bill is larger than the node's.
+- Compaction reads about three GETs per input object, so the input count
+  sets its request cost too.
+
+What larger objects give, measured on the bench with the backstop cap
+lifted by an uncommitted patch and a 4 GiB ceiling (#5200 comments
+7871231117 and 7872624506):
+
+| object-estimate target | rows per object | PUTs per million lines | stored bytes per row | compaction requests, same rows | source |
+|---|---|---|---|---|---|
+| 8 MiB (today) | 10,341 | 198 | 94.19 | 236 | #5200 comments 7871231117 (PUTs) and 7872624506 |
+| 64 MiB | 79,664 | 26 | 87.42 | 48 | #5200 comments 7871231117 (PUTs) and 7872624506 |
+
+Ingest CPU per line stayed within 5%. Compaction CPU per row and the
+compacted bytes per row did not move. A 64 MiB estimate stores about 7 MB,
+so that row is roughly what the default `target_bytes` already asks for.
+
+Two things stop the server getting there today, in this order:
+
+1. **The memory backstop fires first.** With the trigger out of the way,
+   the 64 MiB backstop cut 73 of 73 objects at 25,974 rows, because the
+   charge is 2.97 times the object estimate.
+2. **The default ceiling cannot hold the charge.** The 79,664-row objects
+   carried about 200 MB of charge per buffer. Four shards is about 800 MB
+   against the 512 MiB default `--max-ingest-buffer-bytes`. A write past
+   the ceiling is shed, and a buffered-mode shed is a dropped line.
+
+So the accounting has to be right before the trigger moves.
+
+## Decision
+
+```mermaid
+flowchart TD
+    W[write arrives at a log shard buffer] --> C[charge what the buffer holds<br/>decision 1]
+    C --> S{strict waiter<br/>in the buffer?}
+    S -->|yes| T1[compare object estimate<br/>to target_bytes, as today<br/>decision 3]
+    S -->|no| T2[compare object estimate<br/>to target_bytes x ratio<br/>decision 2]
+    T1 --> F{crossed, or memory<br/>backstop crossed?}
+    T2 --> F
+    F -->|yes| FL[flush: encode, data PUT, commit PUT]
+    F -->|no| A[wait for the age clock]
+    FL --> R[record stored bytes over object estimate<br/>for this tenant and shard]
+    R -.next buffer.-> T2
+```
+
+### 1. A columnar log buffer is charged what it holds
+
+`est_columnar_bytes` stops charging the 56-byte pair header and the column
+name per cell. It charges, per batch: the value bytes of every column, the
+offset or slot width each cell occupies in the batch's own arrays, each
+column's name once, the stream attribute blobs once per distinct stream
+plus the per-row stream reference, and the fixed per-row term. The exact
+formula is the implementation's, with one rule: every term names a buffer
+the batch owns, and a test builds a batch and compares the charge to the
+bytes those buffers hold.
+
+The row path keeps `est_record_bytes` as it is: a row buffer does hold the
+pair headers. A row write that is converted into a columnar buffer stays
+charged at its row figure until the buffer flushes. That overcharges and
+never undercharges, which is the safe side of the ADR-0069 ceiling.
+
+The admission charge and the buffer's running `est_bytes` both come from
+the same function (`log_router.rs:1107`, `log_shard.rs:999`), so they move
+together.
+
+This amends the requirement that the columnar charge equal the row sum
+(the `est_columnar_bytes` doc comment, ADR-0109's buffered-charge
+paragraph and ADR-5213's ADR-0069 amendment). The tests that pin the
+equality are re-pinned to the new rule in the same change. The
+byte-identical object requirement of ADR-0109 decision 7 is untouched:
+block chunking reads the object estimate, not the memory charge. The
+executor confirms that by grep before changing the function and reports
+any reader of `est_columnar_bytes` that is not a budget charge.
+
+The backstop rule itself does not change: an eighth of the ceiling, capped
+at 64 MiB. `buffer_memory_backstop_bytes` and the server help text that is
+asserted against it are untouched.
+
+### 2. The logs size trigger compares against stored bytes
+
+Each (tenant, shard) log buffer keeps the ratio of its last completed
+flush: object estimate over stored object bytes. The size trigger for a
+buffer with no strict waiter fires when
+`flush_est_bytes >= target_bytes * ratio`.
+
+- **Principle.** `target_bytes` is documented as the size of the object a
+  flush writes. The ratio makes that true for the record shape the tenant
+  actually sends. No default changes and no constant is taken from a
+  benchmark curve.
+- **First flush.** With no completed flush the ratio is 1, which is
+  today's behaviour. The state is in the shard actor's memory, is lost on
+  restart or when the tenant's buffer state is dropped, and starts again
+  at 1.
+- **Bounds.** The ratio is never below 1, so an object is never cut
+  earlier than today. It has no upper clamp of its own: the memory
+  backstop of decision 1 bounds what a buffer holds whatever the ratio
+  says, and the age clock bounds how long it holds it. A flush that wrote
+  fewer rows than the last size-cut flush (an age cut on a trickle)
+  updates the ratio like any other; small objects compress worse, so the
+  error is toward a smaller ratio.
+- **The object backstop scales with it.** `object_backstop_crossed`
+  (config.rs:433, four times `target_bytes` in estimate terms) would
+  otherwise sit below the new trigger and exempt every flush from the
+  per-tenant share and the queued-flush cap. For logs it compares against
+  four times the scaled target.
+- **What does not scale.** `min_flush_bytes` and `idle_flush_byte_floor`
+  stay in estimate terms. Scaling them would move small tenants from the
+  2 s clock to the idle clock, which changes their buffered durability
+  window; that is a separate decision.
+- **Scope.** `log_shard.rs` only. The shared helpers take the comparison
+  value from the caller, and the metrics and span actors pass
+  `target_bytes` as today. The span estimate has never been measured
+  against stored bytes (docs/ingest.md); metrics count label text once per
+  series and have a different ratio.
+
+At a high enough rate the buffer now reaches the memory backstop or the
+2 s age clock before the scaled target. Both are correct cuts. The flush
+trigger counters must say which one cut: the size counter is split into
+object estimate and memory backstop, and the ratio in effect is exported.
+A test scrapes the real exposition for both.
+
+### 3. A buffer with a strict waiter keeps today's trigger
+
+A strict request is acknowledged when every shard it touched has
+committed. If its buffer waited for the scaled target, a client with few
+requests in flight would stop filling the buffer and wait for the 2 s age
+clock instead. Measured on the bench with 32 closed-loop strict clients:
+2,000,000 lines took 8.9 s with size-cut objects and 71 s once the age
+clock did the cutting (#5200 comment 7871231117, M1). On the cluster
+benchmark's 32-request client that is a strict ceiling of about 30,000
+lines per second against 86,000 today (predicted from the same model that
+reproduced the 86,000).
+
+So the scaled target applies only to a buffer that holds no strict waiter,
+the same test `age_threshold_ns` already uses to give waiters the fast
+clock (log_shard.rs:2848). Strict throughput, strict ack latency and
+strict request cost stay where they are. Buffered ingest gets the whole
+change. A tenant that mixes both modes on one shard gets strict behaviour
+while a waiter is parked.
+
+Flush on arrival does not become the default (ADR-2793 rejected it for up
+to 32 times the PUTs).
+
+### 4. What does not change
+
+- The RLOG layout, the commit record, the key layout and every proto.
+- `target_bytes`, `max_flush_delay`, `--max-ingest-buffer-bytes`, the
+  shard count and every other default.
+- The acknowledgement rules of docs/consistency-model.md. The buffered
+  durability window is still bounded by the age clock plus one flush; the
+  flush itself takes longer on a larger object (see Consequences).
+
+## Rejected alternatives
+
+- **Raise the default `target_bytes`.** It would fix one record shape and
+  be wrong for the next: the ratio is 10.7 on one shape, 8.8 on another
+  and near 1 for records with few attributes. A constant picked from a
+  benchmark curve is also the kind of default this project does not ship.
+- **Raise or remove the 64 MiB backstop cap.** That is the patch the
+  measurement used. It lets one buffer hold several hundred megabytes of
+  charge and needs a ceiling near 4 GiB to avoid shedding. The backstop is
+  right; the charge it reads is wrong.
+- **A better static object estimate.** Compression and dictionary gain
+  depend on the data. Any static model is a guess the next record shape
+  breaks, and the flush already knows the true answer one object later.
+- **Scale the trigger for strict buffers too.** A threefold loss in strict
+  throughput on a small client, in the default acknowledgement mode, for
+  request savings a strict tenant did not ask for. A deployment that wants
+  it can be given a switch later; nothing here depends on it.
+- **Flush on arrival for strict buffers** to get strict latency back while
+  scaling everything. Rejected by ADR-2793 on request cost.
+- **Change the row path's charge too.** A row buffer holds the pair
+  headers, so its charge is honest today.
+- **One commit record per flush wave across shards.** A larger saving for
+  small tenants, but it changes a frozen contract and is its own ADR.
+
+## Consequences
+
+- At rates where a buffer fills in under 2 s, buffered-mode L0 objects
+  grow from about 1 MB to several megabytes stored, bounded by the memory
+  backstop and the age clock. PUTs and commit records per line fall by the
+  same factor, and compaction inputs with them.
+- A single high-rate tenant holds more charged memory: up to four buffers
+  near the backstop plus the flushes in flight. T3 measures the peak
+  against the default ceiling. If it sheds at default flags before the
+  rate at which it sheds today, the change does not ship as designed (see
+  the kill rule under Expected figures).
+- A flush encodes and uploads a larger object. Today a flush takes about
+  240 ms end to end at the 120,000 step (encode 105 ms, data PUT 74 ms,
+  commit 61 ms). Encode time grows with rows. The time a buffered line
+  waits to be durable is the age clock plus that flush, so it grows by the
+  difference. T3 reports the flush phase histograms.
+- Fresh data is queried from L0 until its hour compacts. Fewer, larger L0
+  objects mean fewer requests per query and more bytes per object read.
+  This is not measured. T4 measures it on real S3 with the ClickBench
+  statements over uncompacted objects of both sizes, on today's binary,
+  before T2 is enabled. The standard ClickBench pass cannot see this
+  change on its own: its loader writes in strict mode, which decision 3
+  leaves alone, and it compacts before it queries, and compacted objects
+  do not change.
+- L0 stored bytes per row fall by a few percent (7.2% on the bench
+  fixture). Compacted bytes per row do not change.
+- A columnar buffer is charged less than before, so the same ceiling
+  admits more buffered log data. That is the intent: the old figure
+  charged for memory the buffer does not hold. T1 compares the charge
+  with allocator-resident bytes so the new figure is shown to be a bound.
+- The object estimate over stored ratio becomes a per-tenant runtime
+  value. An operator reading object sizes sees them depend on the ack
+  mode and the rate; docs/ingest.md says so.
+
+## Expected figures
+
+All predicted. T1 and T2 run on the fleet bench (`logs_ingest_cpu`,
+cluster shape, columnar path, default 512 MiB ceiling, client count
+chosen so requests in flight fit the ceiling, stated in the report). T3
+runs on the cluster, same node shape, flags and ramp as the 2026-12-19
+run.
+
+| task | figure | expected | source | miss means |
+|---|---|---|---|---|
+| T1 | columnar charge over object estimate at the trigger | 1.0 to 1.4 | predicted: value bytes plus offsets and slots; was 2.97, #5200 comment 7871231117 | above 1.4: a header term is still charged; below 1.0: a buffer is not counted |
+| T1 | columnar charge over allocator-resident bytes of the buffered batches | 0.8 to 1.3 | predicted: capacity slack on one side, uncounted bitmaps on the other | below 0.8: the charge undercounts, stop |
+| T1 | rows per object at default flags | 9,500 to 10,700 | measured 10,101, #5200 comment 7871231117, M1 | outside: the trigger moved in T1, which it must not |
+| T2 | rows per object, buffered, default flags | 45,000 to 75,000 | predicted: backstop of 64 MiB over the T1 charge per row | below: the backstop or the cap binds earlier than modelled |
+| T2 | data plus commit PUTs per million lines, buffered | 27 to 45 | predicted from the row above; was 198 | above 45: as above |
+| T2 | sheds at the default ceiling | 0 | predicted: the T1 charge keeps four buffers and their flushes under the ceiling | any: stop, see the kill rule |
+| T2 | ingest CPU per line | 0.92 to 1.05 times T1 | measured 0.92 to 1.046, #5200 comment 7871231117, E5 | above 1.05: the encode of large objects costs more than measured |
+| T2 | rows per object, strict, 32 clients | 9,500 to 10,700 | measured 10,101, #5200 comment 7871231117, M1; decision 3 leaves it unchanged | outside: a waiter buffer used the scaled target |
+| T3 | PUTs per million lines before compaction, buffered, 120,000 step | 30 to 50 | predicted: about 60,000 rows per shard in 2 s; was 183 | above 50: read the trigger split |
+| T3 | lines dropped, buffered, through the 170,000 step | 0 | measured 2026-12-19: 0, #5200 comment 7869867927 | any: the kill rule |
+| T3 | buffered ceiling (highest step stored at 90% or better) | 170,000 or higher | measured 2026-12-19: 170k to 178k, #3853 comment 7865481497 run | lower: the kill rule |
+| T3 | strict ceiling | 84,000 to 90,000 | measured 2026-12-19: 85.8k to 88.6k, same run | lower: decision 3 is not in effect |
+| T3 | L0 stored bytes per line | 0.92 to 0.97 times the 2026-12-19 figure (69.8 MB per million) | predicted from the bench's 7.2% at larger objects | above 0.97: reported, not failed |
+| T3 | compaction GETs per million lines | at most 0.3 times the 2026-12-19 figure | measured ratio 0.157 to 0.203 on the bench, #5200 comment 7872624506 | above: reported, not failed |
+| T4 | L0 objects written, large arm over small arm | 0.10 to 0.20 | predicted: the loader's target groups about eight batches per object | outside: the arms do not have the intended shapes, rerun |
+| T4 | rows returned, each of the 43 statements, both arms, before and after compaction | identical | predicted: the same rows are stored | any difference: stop |
+| T4 | sum of cold times over uncompacted objects, large over small | at most 1.05 | predicted: fewer requests per statement, the same bytes | above: larger L0 objects cost fresh-data reads; decision 2 waits for the cause |
+| T4 | sum of hot times over uncompacted objects, large over small | at most 1.10 | predicted: hot reads are held by decode CPU, not requests | above: as above |
+| T4 | any one statement, cold, uncompacted, large over small | at most 1.5 | predicted: a selective statement may read more bytes per object | above: reported with its request and byte counts, judged by hand |
+| T4 | sum of cold times after compaction, large over small | 0.90 to 1.10 | predicted: compacted bytes per row did not move, #5200 comment 7872624506 | outside: the compacted layout depends on L0 size, which Stage 0 did not see |
+
+T4 runs both arms on one box against one S3 bucket in the box's region,
+because two boxes of one type have differed by 1.6 to 2 times
+(docs/internal/clickbench.md). The arms are two tenants loaded by the same
+binary with two loader object targets: one that writes one object per
+shard per batch, about the rows per object the cluster writes today, and
+one about eight times larger. Each arm is queried after its fold and
+before any compaction, then compacted and queried again.
+
+**Kill rule.** If T2 or T3 sheds or drops at default flags where today's
+code does not, decision 2 is not enabled as written. The fallback, decided
+now: the scaled target is additionally capped so that one tenant's log
+buffers on a server cannot hold more than a quarter of the ceiling in
+total (the backstop share divided across that tenant's shards), and T2 is
+re-run. If that also sheds, decision 1 ships alone and this ADR records
+the result.
+
+## Task decomposition
+
+| ID | title | crates | acceptance test | risk |
+|---|---|---|---|---|
+| T1 | charge a columnar log buffer what it holds | ravel-ingest, docs/ingest.md, amendments to ADR-0069, ADR-0109 and ADR-5213 | a batch's charge equals the bytes of the buffers it owns, per the stated formula; the admission charge and the buffer's `est_bytes` agree for a direct-decode write driven through the router; a row write converted into a columnar buffer keeps its row charge; the default-flag object bytes for a fixed input are identical before and after | medium |
+| T2 | scale the logs size trigger by the stored ratio | ravel-ingest, ravel-server (exposition), docs/ingest.md | through the server's OTLP/HTTP logs entry point with default flags: after one flush, a buffered tenant's next object is cut at `target_bytes` times the recorded ratio or at the memory backstop, and the split counter says which; a buffer with a strict waiter is cut at `target_bytes`; the object backstop exemption fires at four times the scaled target and not before; the ratio starts at 1 after the tenant's state is dropped; the new counter and gauge appear on `/metrics` | medium |
+| T3 | cluster run at default flags against the 2026-12-19 baseline | operator | the T3 rows above, pre-registered on #5200 before the nodes start | low |
+| T4 | ClickBench statements over uncompacted L0 objects of two sizes, real S3 | operator | the T4 rows above, pre-registered on #5200 before the box starts; needs no code from T1 or T2 and runs beside T1 | low |
+
+T1 and T2 are in one crate and run as two waves, T1 first. T2's
+acceptance test must fail against a trigger that ignores the ratio,
+against one that scales a buffer holding a strict waiter, and against one
+that leaves the object backstop at four times the unscaled target.
+
+T2 carries the reachability test: the trigger is driven through the
+shipping server's log ingest handler, not through the shard actor alone.
