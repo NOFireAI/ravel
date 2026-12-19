@@ -29,9 +29,10 @@
 //! unwinder nor `perf --call-graph dwarf` can walk out of inlined generic code:
 //! Ravel's own hot path lands in `[unknown]`. One such profile put 33.95% of
 //! samples there and sent a merge after the wrong call site; the same workload
-//! rebuilt with `-C force-frame-pointers=yes` measured 0.00% and exposed the
-//! real hot frame. Nothing about the two profiles looked different except the
-//! flag.
+//! rebuilt with `-C force-frame-pointers=yes` measured 0.00% under the
+//! attribution rule of the time (see [`MAX_UNATTRIBUTED_SHARE`]) and exposed
+//! the real hot frame. Nothing about the two profiles looked different except
+//! the flag.
 //!
 //! Build with `cargo profile-build` from `crates/ravel-bench` (a cargo alias in
 //! that directory's `.cargo/config.toml`, which injects the flag through
@@ -200,17 +201,19 @@ pub fn profile_requested() -> bool {
 /// Maximum share of profile samples that may be unattributed (`[unknown]`)
 /// before [`check_attribution`] refuses the profile.
 ///
-/// A frame-pointer build of this workload measured 0.00% unattributed: the
-/// issue #884 evidence is that rebuilding the same profile with
-/// `-C force-frame-pointers=yes` took `[unknown]` from 33.95% to 0.00%. The
-/// healthy value is therefore essentially zero, and this threshold is pure
-/// headroom above it: a handful of genuinely unwindable ticks (a leaf entered
-/// before its prologue ran, a boundary frame of the sampler itself) may resolve
-/// to nothing without the profile being wrong. 2% sits an order of magnitude
-/// below the 33.95% a build without frame pointers produced, so the failure this
-/// guards -- a profile attributing tens of percent to `[unknown]` -- cannot
-/// reach it, and a genuinely healthy profile cannot exceed it. The constant is
-/// pinned by a test so loosening it is a deliberate edit, not a silent drift.
+/// What was measured, and under which rule. Issue #884: rebuilding one
+/// profile with `-C force-frame-pointers=yes` took `[unknown]` from 33.95% to
+/// 0.00%. Both figures were taken under the earlier attribution rule, which
+/// counted pprof's own unwind frames as attributing a sample, so a stack whose
+/// only resolved frames were the sampler's counted as attributed. The rule
+/// now removes those frames first ([`without_sampler_frames`]), which can move
+/// a sample from attributed to unattributed and never the other way. Under
+/// that rule the frame-pointer build of `logs_ingest_alloc` (issue #5195)
+/// measured 2.83% and 3.70%, above this threshold, so a frame-pointer build
+/// can exceed it and an enforced [`ProfileSession::from_env`] run that passed
+/// before can be refused now. 2% sits an order of magnitude below the 33.95% a
+/// build without frame pointers produced. The constant is pinned by a test so
+/// loosening it is a deliberate edit, not a silent drift.
 pub const MAX_UNATTRIBUTED_SHARE: f64 = 0.02;
 
 /// Whether a resolved frame name attributes a sample to real code.
@@ -269,38 +272,73 @@ pub fn check_attribution(unattributed: u64, total: u64) -> Result<f64, String> {
 /// frame passes [`frame_is_attributed`]. A stack where none does is one the
 /// unwinder failed on, the `[unknown]` share [`check_attribution`] guards.
 /// [`ProfileSession::finish`] and [`leaf_share`] both decide a sample's
-/// attribution through this one rule.
+/// attribution through this one rule, over the stack
+/// [`without_sampler_frames`] returns.
 pub fn stack_is_attributed<S: AsRef<str>>(frames: impl IntoIterator<Item = S>) -> bool {
     frames
         .into_iter()
         .any(|name| frame_is_attributed(name.as_ref()))
 }
 
-/// Whether a resolved symbol belongs to pprof's own signal handler: the
-/// unwind call it makes from `perf_signal_handler`, monomorphized over the
-/// handler's closure, or pprof's backtrace wrapper.
-fn symbol_is_sampler(name: &str) -> bool {
-    name.contains("pprof::profiler::perf_signal_handler") || name.contains("pprof::backtrace::")
+/// Whether `name` holds `path` starting at a path boundary: at the start of
+/// the name or right after a character that cannot be part of a Rust path
+/// segment (`<`, a space, `&`, ...). `xpprof::backtrace::` does not hold
+/// `pprof::backtrace::`.
+fn holds_path(name: &str, path: &str) -> bool {
+    name.match_indices(path).any(|(at, _)| {
+        name[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+    })
 }
 
-/// A sample's symbol names innermost first, without the sampler's frames.
+/// Whether a resolved symbol belongs to pprof's sampler: a path inside
+/// pprof's signal handler or its backtrace wrapper (including a generic
+/// instantiated over the handler's closure), or the `backtrace` crate's own
+/// unwind functions (`backtrace::backtrace::trace`,
+/// `backtrace::backtrace::trace_unsynchronized`,
+/// `backtrace::backtrace::libunwind::trace`). Matched by path only: a function
+/// named `trace` in any other crate is not a sampler symbol.
+fn symbol_is_sampler(name: &str) -> bool {
+    let name = name.trim();
+    holds_path(name, "pprof::profiler::perf_signal_handler")
+        || holds_path(name, "pprof::backtrace::")
+        || name
+            .trim_start_matches('<')
+            .starts_with("backtrace::backtrace::")
+}
+
+/// Whether one physical frame is the sampler's: its physical function, the
+/// last symbol of its inline chain, is a sampler symbol. Functions inlined
+/// into that function run as sampler code whatever their names; an
+/// unoptimised build resolves the backtrace crate's unwind function inlined
+/// there under the bare name `trace`.
+fn frame_is_sampler<S: AsRef<str>>(symbols: &[S]) -> bool {
+    symbols
+        .last()
+        .is_some_and(|outer| symbol_is_sampler(outer.as_ref()))
+}
+
+/// A sample's physical frames, innermost first, without the sampler's own.
 ///
 /// `frames` is one sample's stack innermost first, each frame its symbols
 /// innermost inlined function first. pprof drops the frame of
 /// `perf_signal_handler` and the one after it, but when the unwind call is not
-/// inlined into the handler the frames of that call (`backtrace`'s `trace`,
-/// `trace_unsynchronized`, pprof's `Trace::trace`) stay at the head of every
-/// stack, innermost of all. This drops every frame up to and including the
-/// outermost frame holding a sampler symbol, and flattens the rest.
-pub fn without_sampler_frames(frames: Vec<Vec<String>>) -> Vec<String> {
+/// inlined into the handler the frames of that call stay at the head of the
+/// stack, innermost of all. This removes the leading run of frames that
+/// [`frame_is_sampler`] accepts and stops at the first frame it does not; a
+/// sampler symbol further out is left in place.
+pub fn without_sampler_frames(frames: Vec<Vec<String>>) -> Vec<Vec<String>> {
     let skip = frames
         .iter()
-        .rposition(|symbols| symbols.iter().any(|s| symbol_is_sampler(s)))
-        .map_or(0, |i| i + 1);
-    frames.into_iter().skip(skip).flatten().collect()
+        .take_while(|symbols| frame_is_sampler(symbols))
+        .count();
+    frames.into_iter().skip(skip).collect()
 }
 
-/// Exact names (after the last `::`) of allocator entry points.
+/// C allocation entry points, and the Rust allocator shims under their
+/// unqualified symbol names.
 const ALLOCATOR_NAMES: [&str; 11] = [
     "malloc",
     "calloc",
@@ -315,46 +353,74 @@ const ALLOCATOR_NAMES: [&str; 11] = [
     "__rust_alloc_zeroed",
 ];
 
-/// Prefixes of jemalloc's internal functions (after the last `::`).
+/// The Rust allocator shims, matched as the last segment of an `alloc::alloc`
+/// path.
+const RUST_SHIM_NAMES: [&str; 4] = [
+    "__rust_alloc",
+    "__rust_dealloc",
+    "__rust_realloc",
+    "__rust_alloc_zeroed",
+];
+
+/// Prefixes of jemalloc's internal C functions.
 const ALLOCATOR_PREFIXES: [&str; 5] = ["je_", "arena_", "tcache_", "extent_", "large_"];
 
-/// Whether a resolved frame name is an allocator symbol: jemalloc's
-/// `_rjem_`-prefixed exports and its internals, the C allocation entry points,
-/// and the Rust allocator shims. Compares the part of the name after the last
-/// `::`, so a path-qualified Rust symbol is judged by its function name.
+/// Whether a resolved symbol name is an allocator symbol.
+///
+/// A name with no `::` is a C symbol. It matches when it contains `_rjem_`
+/// (jemalloc's exports under tikv-jemallocator's prefix), starts with one of
+/// [`ALLOCATOR_PREFIXES`], or is one of [`ALLOCATOR_NAMES`] or ends in `_`
+/// followed by one. A name with `::` is a Rust path and matches only when it
+/// is `alloc::alloc::` followed by one of [`RUST_SHIM_NAMES`], so a Rust
+/// function such as `ravel_codec::bloom::arena_entry` or `my_crate::x_malloc`
+/// is not an allocator symbol.
 pub fn frame_is_allocator(name: &str) -> bool {
     let name = name.trim();
-    let last = name.rsplit("::").next().unwrap_or(name);
-    if last.contains("_rjem_") {
+    if name.contains("::") {
+        return name
+            .strip_prefix("alloc::alloc::")
+            .is_some_and(|last| RUST_SHIM_NAMES.contains(&last));
+    }
+    if name.contains("_rjem_") {
         return true;
     }
-    if ALLOCATOR_PREFIXES.iter().any(|p| last.starts_with(p)) {
+    if ALLOCATOR_PREFIXES.iter().any(|p| name.starts_with(p)) {
         return true;
     }
     ALLOCATOR_NAMES
         .iter()
-        .any(|n| last == *n || last.strip_suffix(n).is_some_and(|head| head.ends_with('_')))
+        .any(|n| name == *n || name.strip_suffix(n).is_some_and(|head| head.ends_with('_')))
 }
 
-/// Per-sample leaf classification of one profile: how many samples a
-/// classifier matched at their innermost attributed frame, how many had no
-/// attributed frame at all, and the total. Each figure is a sample count
-/// weighted by the sample's own count.
+/// Per-sample classification of one profile under two rules, from the same
+/// samples. Each figure is a sample count weighted by the sample's own count.
+///
+/// - `matched` (leaf rule): the sample's innermost attributed symbol matched.
+/// - `frame_matched` (inline-chain rule): some attributed symbol of the
+///   sample's innermost attributed physical frame matched. pprof lists a
+///   physical frame's symbols innermost inlined function first, so this
+///   counts a sample whose leaf is a function inlined into a matching one.
+///   Every sample the leaf rule counts, this rule counts.
+/// - `unattributed`: no attributed symbol at all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeafShare {
     pub matched: u64,
+    pub frame_matched: u64,
     pub unattributed: u64,
     pub total: u64,
 }
 
 impl LeafShare {
-    /// `matched / total`; `0.0` for an empty profile. Unattributed samples
-    /// stay in the denominator.
+    /// `matched / total` (leaf rule); `0.0` for an empty profile.
+    /// Unattributed samples stay in the denominator.
     pub fn share(&self) -> f64 {
-        if self.total == 0 {
-            return 0.0;
-        }
-        self.matched as f64 / self.total as f64
+        ratio(self.matched, self.total)
+    }
+
+    /// `frame_matched / total` (inline-chain rule); `0.0` for an empty
+    /// profile. Unattributed samples stay in the denominator.
+    pub fn frame_share(&self) -> f64 {
+        ratio(self.frame_matched, self.total)
     }
 
     /// `unattributed / total`, as [`unattributed_share`] computes it.
@@ -363,31 +429,56 @@ impl LeafShare {
     }
 }
 
-/// Classify every sample by its innermost attributed frame.
+fn ratio(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    part as f64 / total as f64
+}
+
+/// Classify every sample under the leaf rule and the inline-chain rule.
 ///
-/// `samples` yields `(frames, count)` with each sample's symbol names innermost
-/// first. A sample is unattributed when [`stack_is_attributed`] rejects its
-/// frames; otherwise it is matched when `classify` accepts its innermost frame
-/// that passes [`frame_is_attributed`]. Every sample adds its count to `total`
-/// once, unattributed ones included.
+/// `samples` yields `(frames, count)`: each sample's physical frames
+/// innermost first, each frame's symbols innermost inlined function first,
+/// with the sampler's frames already removed ([`without_sampler_frames`]). A
+/// sample is unattributed when [`stack_is_attributed`] rejects all its
+/// symbols. Otherwise its innermost attributed physical frame is the first
+/// frame holding a symbol that passes [`frame_is_attributed`]; the leaf rule
+/// asks `classify` about the first such symbol, and the inline-chain rule
+/// about every such symbol of that frame. Every sample adds its count to
+/// `total` once, unattributed ones included.
 pub fn leaf_share<I, S>(samples: I, mut classify: impl FnMut(&str) -> bool) -> LeafShare
 where
-    I: IntoIterator<Item = (Vec<S>, u64)>,
+    I: IntoIterator<Item = (Vec<Vec<S>>, u64)>,
     S: AsRef<str>,
 {
     let mut out = LeafShare::default();
     for (frames, count) in samples {
         out.total += count;
-        if !stack_is_attributed(frames.iter()) {
+        let innermost = frames.iter().find_map(|symbols| {
+            let attributed: Vec<&str> = symbols
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|name| frame_is_attributed(name))
+                .collect();
+            (!attributed.is_empty()).then_some(attributed)
+        });
+        let Some(symbols) = innermost else {
             out.unattributed += count;
             continue;
+        };
+        let mut any = false;
+        for (i, name) in symbols.iter().enumerate() {
+            if classify(name) {
+                if i == 0 {
+                    out.matched += count;
+                }
+                any = true;
+                break;
+            }
         }
-        let leaf = frames
-            .iter()
-            .map(AsRef::as_ref)
-            .find(|name| frame_is_attributed(name));
-        if leaf.is_some_and(&mut classify) {
-            out.matched += count;
+        if any {
+            out.frame_matched += count;
         }
     }
     out
@@ -717,6 +808,7 @@ const QUERY_SAMPLE_HZ: std::os::raw::c_int = 199;
 
 #[cfg(feature = "profiling")]
 mod imp {
+    use std::os::raw::c_int;
     use std::path::PathBuf;
 
     use super::{PROFILE_ENV, QUERY_SAMPLE_HZ, SAMPLE_HZ};
@@ -775,20 +867,23 @@ mod imp {
     fn attribution_counts(report: &pprof::Report) -> (u64, u64) {
         let mut total: u64 = 0;
         let mut unattributed: u64 = 0;
-        for (names, c) in report_samples(report) {
+        for (frames, c) in report_samples(report) {
             total += c;
-            if !super::stack_is_attributed(&names) {
+            if !super::stack_is_attributed(frames.iter().flatten()) {
                 unattributed += c;
             }
         }
         (unattributed, total)
     }
 
-    /// The report's samples as `(names, count)`, names innermost first, with
-    /// the sampler's own frames removed ([`super::without_sampler_frames`]).
-    /// pprof stores a sample's frames innermost first, and each frame's
-    /// symbols innermost inlined function first.
-    fn report_samples(report: &pprof::Report) -> impl Iterator<Item = (Vec<String>, u64)> + '_ {
+    /// The report's samples as `(frames, count)`, physical frames innermost
+    /// first, with the sampler's own leading frames removed
+    /// ([`super::without_sampler_frames`]). pprof stores a sample's frames
+    /// innermost first, and each frame's symbols innermost inlined function
+    /// first.
+    fn report_samples(
+        report: &pprof::Report,
+    ) -> impl Iterator<Item = (Vec<Vec<String>>, u64)> + '_ {
         report.data.iter().map(|(frames, count)| {
             let frames = frames
                 .frames
@@ -808,7 +903,7 @@ mod imp {
     /// wall-clock raise the odds of a fault (issue #680). Sample those lanes
     /// slower. The ingest lane, whose measured region was sequential when the
     /// crash was observed, keeps the higher rate.
-    fn sample_hz_for(label: &str) -> std::os::raw::c_int {
+    fn sample_hz_for(label: &str) -> c_int {
         if label.contains("sql") || label.contains("query") {
             QUERY_SAMPLE_HZ
         } else {
@@ -817,7 +912,8 @@ mod imp {
     }
 
     /// An active (or inert) profiling session. Created via
-    /// [`ProfileSession::from_env`] or [`ProfileSession::to_path`]; call
+    /// [`ProfileSession::from_env`], [`ProfileSession::to_path`] or
+    /// [`ProfileSession::to_path_with_hz`]; call
     /// [`ProfileSession::finish`] once the measured region ends to write the
     /// SVG. Holds a `pprof::ProfilerGuard` only while sampling.
     pub struct ProfileSession {
@@ -851,7 +947,7 @@ mod imp {
             match std::env::var_os(PROFILE_ENV) {
                 Some(p) if !p.is_empty() => {
                     enforce_frame_pointer_build();
-                    Self::build(label, PathBuf::from(p), true)
+                    Self::build(label, PathBuf::from(p), true, sample_hz_for(label))
                 }
                 _ => ProfileSession { active: None },
             }
@@ -873,15 +969,26 @@ mod imp {
         /// nor the frame-pointer build check, so a test can drive the sampler
         /// without the process exiting under it.
         pub fn to_path(label: &str, path: PathBuf) -> Self {
-            Self::build(label, path, false)
+            Self::build(label, path, false, sample_hz_for(label))
         }
 
-        /// Shared constructor for [`from_env`](Self::from_env) and
-        /// [`to_path`](Self::to_path). `enforce` records whether `finish` refuses
-        /// (exits) or merely reports when the profile fails the attribution
-        /// check.
-        fn build(label: &str, path: PathBuf, enforce: bool) -> Self {
-            let hz = sample_hz_for(label);
+        /// [`to_path`](Self::to_path) at an explicit sampling rate in Hz
+        /// instead of the rate the label selects. A rate below 1 starts no
+        /// sampler and returns an inert session.
+        pub fn to_path_with_hz(label: &str, path: PathBuf, hz: c_int) -> Self {
+            if hz < 1 {
+                eprintln!("profiling: sampling rate {hz} Hz is below 1; no sampler started");
+                return ProfileSession { active: None };
+            }
+            Self::build(label, path, false, hz)
+        }
+
+        /// Shared constructor for [`from_env`](Self::from_env),
+        /// [`to_path`](Self::to_path) and
+        /// [`to_path_with_hz`](Self::to_path_with_hz). `enforce` records
+        /// whether `finish` refuses (exits) or merely reports when the profile
+        /// fails the attribution check.
+        fn build(label: &str, path: PathBuf, enforce: bool, hz: c_int) -> Self {
             match pprof::ProfilerGuardBuilder::default()
                 .frequency(hz)
                 .blocklist(&["libc", "libgcc", "pthread", "vdso"])
@@ -915,7 +1022,8 @@ mod imp {
 
         /// Does what [`finish`](Self::finish) does (the attribution check, with
         /// the same refusal on the enforced path, and the SVG) and also returns
-        /// [`super::leaf_share`] of the profile under `classify`. `None` when no
+        /// [`super::leaf_share`] of the profile under `classify`, by the leaf
+        /// rule and the inline-chain rule from the same samples. `None` when no
         /// session was active or the report could not be built; a failed SVG
         /// write is reported and does not discard the share.
         pub fn finish_with_leaf_share(
@@ -1010,6 +1118,10 @@ mod imp {
         }
 
         pub fn to_path(_label: &str, _path: PathBuf) -> Self {
+            ProfileSession
+        }
+
+        pub fn to_path_with_hz(_label: &str, _path: PathBuf, _hz: std::os::raw::c_int) -> Self {
             ProfileSession
         }
 
@@ -1278,8 +1390,15 @@ mod tests {
     #[cfg(feature = "profiling")]
     static PROFILER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn sample(frames: &[&str], count: u64) -> (Vec<String>, u64) {
-        (frames.iter().map(|f| f.to_string()).collect(), count)
+    fn frames(stack: &[&[&str]]) -> Vec<Vec<String>> {
+        stack
+            .iter()
+            .map(|symbols| symbols.iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    fn sample(stack: &[&[&str]], count: u64) -> (Vec<Vec<String>>, u64) {
+        (frames(stack), count)
     }
 
     /// Only the innermost attributed frame decides a match; unattributed
@@ -1288,35 +1407,94 @@ mod tests {
     fn leaf_share_counts_only_allocator_leaves() {
         let samples = vec![
             // Innermost frame is the allocator: matched, 7.
-            sample(&["_rjem_sdallocx", "ravel_ingest::buffer::push", "main"], 7),
+            sample(
+                &[
+                    &["_rjem_sdallocx"],
+                    &["ravel_ingest::buffer::push"],
+                    &["main"],
+                ],
+                7,
+            ),
             // malloc is a caller, not the leaf: not matched, 5.
-            sample(&["ravel_otlp::decode::walk", "_rjem_malloc", "main"], 5),
+            sample(
+                &[&["ravel_otlp::decode::walk"], &["_rjem_malloc"], &["main"]],
+                5,
+            ),
             // Unresolved leaf, next frame is the allocator: matched, 3.
-            sample(&["Unknown", "_rjem_malloc", "ravel_ingest::x"], 3),
+            sample(&[&["Unknown"], &["_rjem_malloc"], &["ravel_ingest::x"]], 3),
             // No attributed frame: unattributed, 2.
-            sample(&["Unknown", "[unknown]", "??"], 2),
+            sample(&[&["Unknown"], &["[unknown]"], &["??"]], 2),
             // Outermost frame is an allocator name, leaf is not: not matched, 11.
-            sample(&["ravel_logseg::encode", "ravel_ingest::flush", "free"], 11),
+            sample(
+                &[
+                    &["ravel_logseg::encode"],
+                    &["ravel_ingest::flush"],
+                    &["free"],
+                ],
+                11,
+            ),
         ];
         let got = leaf_share(samples, frame_is_allocator);
         assert_eq!(
             got,
             LeafShare {
                 matched: 10,
+                frame_matched: 10,
                 unattributed: 2,
                 total: 28,
             }
         );
         assert_eq!(got.share().to_bits(), (10.0f64 / 28.0).to_bits());
+        assert_eq!(got.frame_share().to_bits(), (10.0f64 / 28.0).to_bits());
         assert_eq!(
             got.unattributed_share().to_bits(),
             (2.0f64 / 28.0).to_bits()
         );
         assert_eq!(LeafShare::default().share().to_bits(), 0.0f64.to_bits());
+        assert_eq!(
+            LeafShare::default().frame_share().to_bits(),
+            0.0f64.to_bits()
+        );
     }
 
+    /// The inline-chain rule matches a jemalloc internal inlined into an
+    /// `_rjem_` entry point, which the leaf rule misses, and only in the
+    /// innermost attributed physical frame: a user frame innermost, with an
+    /// allocator frame as its caller, matches under neither rule.
     #[test]
-    fn frame_is_allocator_matches_the_listed_names_only() {
+    fn inline_chain_rule_reads_the_innermost_physical_frame_only() {
+        let samples = vec![
+            // One physical frame, isdalloct inlined into _rjem_sdallocx: chain
+            // rule only, 4.
+            sample(
+                &[&["isdalloct", "_rjem_sdallocx"], &["ravel_ingest::push"]],
+                4,
+            ),
+            // User frame innermost, allocator frame its caller: neither, 3.
+            sample(&[&["user_fn"], &["_rjem_malloc"], &["main"]], 3),
+            // Unresolved innermost frame; the next physical frame is isfree
+            // inlined into _rjem_free: chain rule only, 2.
+            sample(&[&["Unknown"], &["isfree", "_rjem_free"], &["main"]], 2),
+        ];
+        let got = leaf_share(samples, frame_is_allocator);
+        assert_eq!(
+            got,
+            LeafShare {
+                matched: 0,
+                frame_matched: 6,
+                unattributed: 0,
+                total: 9,
+            }
+        );
+        assert_eq!(got.frame_share().to_bits(), (6.0f64 / 9.0).to_bits());
+        assert_eq!(got.share().to_bits(), 0.0f64.to_bits());
+    }
+
+    /// C symbols match by the `_rjem_`, prefix, name and suffix rules; Rust
+    /// paths match only as `alloc::alloc::` shims, so a Rust function whose
+    /// last segment looks like a jemalloc internal or ends in `_free` does not.
+    #[test]
+    fn frame_is_allocator_matches_c_symbols_and_rust_shims_only() {
         for name in [
             "malloc",
             "calloc",
@@ -1325,6 +1503,7 @@ mod tests {
             "sdallocx",
             "mallocx",
             "rallocx",
+            "do_rallocx",
             "__rust_alloc",
             "__rust_dealloc",
             "__rust_realloc",
@@ -1332,14 +1511,16 @@ mod tests {
             "_rjem_malloc",
             "_rjem_sdallocx",
             "_rjem_je_malloc_default",
+            "je_arena_malloc_hard",
             "je_arena_ralloc",
             "arena_dalloc_small",
             "tcache_bin_flush_small",
             "extent_alloc_wrapper",
             "large_dalloc",
-            "tikv_jemalloc_sys::_rjem_malloc",
             "alloc::alloc::__rust_alloc",
-            "std::sys::free",
+            "alloc::alloc::__rust_dealloc",
+            "alloc::alloc::__rust_realloc",
+            "alloc::alloc::__rust_alloc_zeroed",
         ] {
             assert!(
                 frame_is_allocator(name),
@@ -1347,6 +1528,14 @@ mod tests {
             );
         }
         for name in [
+            "ravel_codec::bloom::arena_entry",
+            "my_crate::foo_free",
+            "my_crate::x_malloc",
+            "my_crate::je_thing",
+            "my_crate::free",
+            "std::sys::free",
+            "my_crate::__rust_alloc",
+            "isdalloct",
             "free_list_push",
             "malloc_usable_report",
             "my_crate::freeze",
@@ -1441,25 +1630,121 @@ mod tests {
         );
     }
 
-    /// The sampler's head frames go; a stack without them is left whole.
+    /// The leading run of sampler frames goes, matched by pprof's and the
+    /// backtrace crate's paths.
     #[test]
-    fn sampler_frames_are_removed_from_the_head_only() {
-        let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let stack = vec![
-            v(&["trace"]),
-            v(&["trace_unsynchronized<pprof::profiler::perf_signal_handler::{closure_env#0}>"]),
-            v(&["<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace"]),
-            v(&["spec_next<u64>", "ravel_ingest::push"]),
-            v(&["main"]),
-        ];
+    fn leading_sampler_frames_are_removed() {
+        // The head of every sample of an unoptimised build on x86_64, as
+        // pprof 0.15 resolves it: the bare `trace` is inlined into a frame
+        // whose physical function is instantiated over pprof's handler.
+        let debug_head = frames(&[
+            &[
+                "trace",
+                "trace_unsynchronized<pprof::profiler::perf_signal_handler::{closure_env#0}>",
+            ],
+            &[
+                "<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace::<pprof::profiler::perf_signal_handler::{closure#0}>",
+            ],
+            &["ravel_bench::profiling::tests::spin_for_the_leaf_order_test"],
+            &["main"],
+        ]);
+        assert_eq!(
+            without_sampler_frames(debug_head),
+            frames(&[
+                &["ravel_bench::profiling::tests::spin_for_the_leaf_order_test"],
+                &["main"]
+            ])
+        );
+        let stack = frames(&[
+            &["backtrace::backtrace::libunwind::trace"],
+            &[
+                "backtrace::backtrace::trace_unsynchronized::<pprof::profiler::perf_signal_handler::{closure#0}>",
+            ],
+            &[
+                "<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace::<pprof::profiler::perf_signal_handler::{closure#0}>",
+            ],
+            &["spec_next<u64>", "ravel_ingest::push"],
+            &["main"],
+        ]);
         assert_eq!(
             without_sampler_frames(stack),
-            v(&["spec_next<u64>", "ravel_ingest::push", "main"])
+            frames(&[&["spec_next<u64>", "ravel_ingest::push"], &["main"]])
         );
-        let plain = vec![v(&["_rjem_malloc"]), v(&["trace"]), v(&["main"])];
+        let plain = frames(&[
+            &["_rjem_malloc"],
+            &["std::sys::backtrace::__rust_begin_short_backtrace::<F, ()>"],
+            &["xpprof::backtrace::walk"],
+        ]);
+        assert_eq!(without_sampler_frames(plain.clone()), plain);
+    }
+
+    /// The backtrace crate's trace frame alone at the head is a sampler frame.
+    #[test]
+    fn backtrace_crate_trace_frame_alone_at_the_head_is_removed() {
+        let stack = frames(&[
+            &["backtrace::backtrace::trace::<F>"],
+            &["ravel_ingest::push"],
+        ]);
         assert_eq!(
-            without_sampler_frames(plain),
-            v(&["_rjem_malloc", "trace", "main"])
+            without_sampler_frames(stack),
+            frames(&[&["ravel_ingest::push"]])
+        );
+    }
+
+    /// A user function named `trace` at the leaf is not a sampler frame, and
+    /// stripping stops there even with a sampler frame further out.
+    #[test]
+    fn user_trace_at_the_leaf_survives() {
+        for leaf in ["trace", "my_crate::trace", "my_crate::backtrace::trace"] {
+            let stack = frames(&[
+                &[leaf],
+                &["<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace"],
+                &["main"],
+            ]);
+            assert_eq!(without_sampler_frames(stack.clone()), stack, "{leaf}");
+        }
+        // A bare `trace` inlined into a user function stays with it.
+        let inlined = frames(&[
+            &["trace", "my_crate::run"],
+            &["backtrace::backtrace::trace::<F>"],
+        ]);
+        assert_eq!(without_sampler_frames(inlined.clone()), inlined);
+    }
+
+    /// A sampler frame below (outside) a user frame stays.
+    #[test]
+    fn sampler_frame_below_a_user_frame_is_kept() {
+        let stack = frames(&[
+            &["ravel_ingest::push"],
+            &["backtrace::backtrace::trace_unsynchronized::<F>"],
+            &["main"],
+        ]);
+        assert_eq!(without_sampler_frames(stack.clone()), stack);
+    }
+
+    /// A stack whose only named frames are the sampler's is unattributed
+    /// once they are removed. Without the removal it counts as attributed,
+    /// which is why an enforced run can be refused now where it passed
+    /// before.
+    #[test]
+    fn stack_of_only_sampler_frames_is_unattributed() {
+        let stack = frames(&[
+            &["<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace"],
+            &["backtrace::backtrace::trace_unsynchronized::<F>"],
+            &["Unknown"],
+            &[],
+        ]);
+        assert!(stack_is_attributed(stack.iter().flatten()));
+        let stripped = without_sampler_frames(stack);
+        assert!(!stack_is_attributed(stripped.iter().flatten()));
+        assert_eq!(
+            leaf_share(vec![(stripped, 5)], frame_is_allocator),
+            LeafShare {
+                matched: 0,
+                frame_matched: 0,
+                unattributed: 5,
+                total: 5,
+            }
         );
     }
 

@@ -1,14 +1,15 @@
 //! Allocator share of the logs ingest path's CPU (issue #5195): one
 //! `logs_ingest_cpu` repetition per decode arm under the pprof lane, and the
-//! share of CPU samples whose leaf frame is an allocator symbol. See
-//! benchmarks/logs-ingest-cpu/allocator.md for how to run it and what the
-//! share does and does not mean.
+//! share of CPU samples classified as allocator code, by the inline-chain rule
+//! (primary) and the leaf rule. See benchmarks/logs-ingest-cpu/allocator.md
+//! for how to run it and what the shares do and do not mean.
 //!
 //! Each arm (the row path, then `--logs-direct-decode`) builds its fixture,
 //! runs one unprofiled repetition, then one profiled repetition whose timed
-//! window a `WindowProbe` brackets with a `ProfileSession`. Prints a text
-//! table to stderr and one JSON object to stdout. Exits 2 on bad arguments or
-//! a build without the `profiling` feature, and 1 when any check fails.
+//! window a `WindowProbe` brackets with a `ProfileSession` at `--sample-hz`.
+//! Prints a text table to stderr and one JSON object to stdout. Exits 2 on bad
+//! arguments or a build without the `profiling` feature, and 1 when any check
+//! fails or the harness returns an error.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "common/logs_ingest_cpu.rs"]
@@ -17,6 +18,7 @@ pub mod logs_ingest_cpu;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use logs_ingest_cpu::{
     Fixture, FixtureBuilds, FixtureConfig, RequestShape, RunConfig, RunReport, WindowProbe, checks,
@@ -33,22 +35,40 @@ use serde_json::{Value, json};
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const USAGE: &str = "logs_ingest_alloc [--shape cluster|grouped] [--lines N] [--seed N] \
-[--arms row,direct] [--samples-band LO,HI] [--alloc-share-band LO,HI] \
-[--direct-samples-band LO,HI] [--direct-alloc-share-band LO,HI]";
+[--arms row,direct] [--sample-hz N] [--samples-band LO,HI] [--alloc-share-band LO,HI] \
+[--direct-samples-band LO,HI] [--direct-alloc-share-band LO,HI] [--samples-ratio-band LO,HI]";
 
-/// The ingest lane's sampling rate (`SAMPLE_HZ` in ravel_bench::profiling):
-/// one sample per 1/997 s of process CPU.
-pub const SAMPLE_HZ: f64 = 997.0;
+/// The default sampling rate, the ingest lane's (`SAMPLE_HZ` in
+/// ravel_bench::profiling).
+pub const DEFAULT_SAMPLE_HZ: u32 = 997;
+
+/// The rate the default samples bands are stated for.
+pub const BAND_SAMPLE_HZ: u32 = 997;
 
 /// The line count the default samples bands are stated for.
 pub const BAND_LINES: usize = 2_000_000;
 
 /// Pre-registered on issue #5195, comments 7728413577 and 7856754426, for the
-/// cluster shape at 2,000,000 lines.
+/// cluster shape at 2,000,000 lines and 997 Hz.
 pub const ROW_SAMPLES_BAND: (f64, f64) = (25_000.0, 50_000.0);
 pub const ROW_ALLOC_SHARE_BAND: (f64, f64) = (0.05, 0.30);
 pub const DIRECT_SAMPLES_BAND: (f64, f64) = (15_000.0, 50_000.0);
 pub const DIRECT_ALLOC_SHARE_BAND: (f64, f64) = (0.03, 0.30);
+
+/// Samples over expected samples, both arms, pre-registered on issue #5195
+/// (comments 7856754426 and 7858149854) at 997 Hz and at 199 Hz.
+pub const SAMPLES_RATIO_BAND_997: (f64, f64) = (0.10, 0.35);
+pub const SAMPLES_RATIO_BAND_199: (f64, f64) = (0.80, 1.05);
+
+/// The pre-registered samples ratio band at `hz`; `None` at a rate with no
+/// registered band, where `--samples-ratio-band` is required.
+pub fn default_samples_ratio_band(hz: u32) -> Option<(f64, f64)> {
+    match hz {
+        997 => Some(SAMPLES_RATIO_BAND_997),
+        199 => Some(SAMPLES_RATIO_BAND_199),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
@@ -103,6 +123,9 @@ pub struct Args {
     pub lines: usize,
     pub seed: u64,
     pub arms: Vec<Arm>,
+    pub sample_hz: u32,
+    pub samples_ratio_band: (f64, f64),
+    pub samples_ratio_band_given: bool,
     pub row: ArmBands,
     pub direct: ArmBands,
 }
@@ -116,10 +139,10 @@ impl Args {
     }
 }
 
-/// A default samples band scaled to `lines`; the band is stated for
-/// [`BAND_LINES`].
-pub fn scaled_samples_band((lo, hi): (f64, f64), lines: usize) -> (f64, f64) {
-    let k = lines as f64 / BAND_LINES as f64;
+/// A default samples band scaled to `lines` and `hz`; the band is stated for
+/// [`BAND_LINES`] at [`BAND_SAMPLE_HZ`], and both scale it linearly.
+pub fn scaled_samples_band((lo, hi): (f64, f64), lines: usize, hz: u32) -> (f64, f64) {
+    let k = lines as f64 / BAND_LINES as f64 * hz as f64 / BAND_SAMPLE_HZ as f64;
     (lo * k, hi * k)
 }
 
@@ -141,13 +164,18 @@ fn parse_band(name: &str, v: &str) -> Result<(f64, f64), String> {
 }
 
 /// Parses the arguments after the program name. A samples band not given is
-/// the default scaled by `--lines`; a given band is used as given.
+/// the default scaled by `--lines` and `--sample-hz`; a given band is used as
+/// given. A samples ratio band not given is the one registered for the rate,
+/// and a rate with none registered needs `--samples-ratio-band`.
 pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, String> {
     let mut args = Args {
         shape: RequestShape::Cluster,
         lines: BAND_LINES,
         seed: 0x4956,
         arms: vec![Arm::Row, Arm::Direct],
+        sample_hz: DEFAULT_SAMPLE_HZ,
+        samples_ratio_band: SAMPLES_RATIO_BAND_997,
+        samples_ratio_band_given: false,
         row: ArmBands::defaults(Arm::Row),
         direct: ArmBands::defaults(Arm::Direct),
     };
@@ -163,6 +191,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
             }
             "--lines" => args.lines = parse(&value("--lines")?)?,
             "--seed" => args.seed = parse(&value("--seed")?)?,
+            "--sample-hz" => args.sample_hz = parse(&value("--sample-hz")?)?,
             "--arms" => {
                 let v = value("--arms")?;
                 let mut arms = Vec::new();
@@ -198,6 +227,11 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
                 )?;
                 args.direct.alloc_share_given = true;
             }
+            "--samples-ratio-band" => {
+                args.samples_ratio_band =
+                    parse_band("--samples-ratio-band", &value("--samples-ratio-band")?)?;
+                args.samples_ratio_band_given = true;
+            }
             "--help" | "-h" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -208,54 +242,85 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
     if args.arms.is_empty() {
         return Err("--arms names no arm".to_string());
     }
+    if args.sample_hz == 0 || i32::try_from(args.sample_hz).is_err() {
+        return Err(format!(
+            "--sample-hz {} is outside 1 to {}",
+            args.sample_hz,
+            i32::MAX
+        ));
+    }
+    if !args.samples_ratio_band_given {
+        args.samples_ratio_band = default_samples_ratio_band(args.sample_hz).ok_or_else(|| {
+            format!(
+                "--sample-hz {} has no pre-registered samples ratio band; pass \
+                 --samples-ratio-band LO,HI",
+                args.sample_hz
+            )
+        })?;
+    }
     for bands in [&mut args.row, &mut args.direct] {
         if !bands.samples_given {
-            bands.samples = scaled_samples_band(bands.samples, args.lines);
+            bands.samples = scaled_samples_band(bands.samples, args.lines, args.sample_hz);
         }
     }
     Ok(args)
 }
 
-/// One arm's figures, from its leaf share and its two repetitions.
+/// One arm's figures, from its profile and its two repetitions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArmFigures {
+    pub sample_hz: u32,
     pub samples: u64,
-    /// [`SAMPLE_HZ`] times the profiled repetition's process CPU seconds.
+    /// `sample_hz` times the profiled repetition's process CPU seconds.
     pub expected_samples: f64,
     /// `samples / expected_samples`.
     pub samples_ratio: f64,
+    /// Wall seconds the sampler ran for, from just after it started to just
+    /// before it stopped.
+    pub wall_s: f64,
+    /// `samples / wall_s`.
+    pub samples_per_wall_s: f64,
     pub unattributed_share: f64,
+    /// Allocator share by the inline-chain rule ([`LeafShare::frame_share`]).
     pub alloc_share: f64,
+    /// Allocator share by the leaf rule ([`LeafShare::share`]).
+    pub leaf_alloc_share: f64,
     pub unprofiled_cpu_us_per_line: f64,
     pub profiled_cpu_us_per_line: f64,
     /// `alloc_share` times the unprofiled repetition's CPU per line.
     pub alloc_us_per_line: f64,
 }
 
+fn ratio_or_zero(num: f64, den: f64) -> f64 {
+    if den > 0.0 { num / den } else { 0.0 }
+}
+
 /// The figures for one arm. `*_cpu_us_per_line` are the repetitions'
 /// process CPU per line; `profiled_cpu_ns` is the profiled window's process
-/// CPU.
+/// CPU and `wall_ns` the sampler's wall time.
 pub fn arm_figures(
     leaf: LeafShare,
+    sample_hz: u32,
     profiled_cpu_ns: u64,
+    wall_ns: u64,
     profiled_cpu_us_per_line: f64,
     unprofiled_cpu_us_per_line: f64,
 ) -> ArmFigures {
-    let expected_samples = SAMPLE_HZ * profiled_cpu_ns as f64 / 1e9;
-    let samples_ratio = if expected_samples > 0.0 {
-        leaf.total as f64 / expected_samples
-    } else {
-        0.0
-    };
+    let expected_samples = sample_hz as f64 * profiled_cpu_ns as f64 / 1e9;
+    let wall_s = wall_ns as f64 / 1e9;
     ArmFigures {
+        sample_hz,
         samples: leaf.total,
         expected_samples,
-        samples_ratio,
+        samples_ratio: ratio_or_zero(leaf.total as f64, expected_samples),
+        wall_s,
+        samples_per_wall_s: ratio_or_zero(leaf.total as f64, wall_s),
         unattributed_share: leaf.unattributed_share(),
-        alloc_share: leaf.share(),
+        alloc_share: leaf.frame_share(),
+        leaf_alloc_share: leaf.share(),
         unprofiled_cpu_us_per_line,
         profiled_cpu_us_per_line,
-        alloc_us_per_line: leaf.share() * unprofiled_cpu_us_per_line,
+        alloc_us_per_line: leaf.frame_share() * unprofiled_cpu_us_per_line,
     }
 }
 
@@ -270,25 +335,35 @@ fn inside((lo, hi): (f64, f64), v: f64) -> bool {
     v >= lo && v <= hi
 }
 
-/// One arm's checks: samples and allocator share inside their bands, the
-/// unattributed share at most [`MAX_UNATTRIBUTED_SHARE`], and no harness check
-/// of either repetition failed. `profiled_failed` and `unprofiled_failed` name
-/// the harness checks that ran and failed.
+/// One arm's checks: samples, samples ratio and allocator share inside their
+/// bands, the unattributed share at most [`MAX_UNATTRIBUTED_SHARE`], and no
+/// harness check of either repetition failed. `profiled_failed` and
+/// `unprofiled_failed` name the harness checks that ran and failed.
 pub fn arm_checks(
     arm: Arm,
     f: &ArmFigures,
     bands: &ArmBands,
+    ratio_band: (f64, f64),
     profiled_failed: &[&str],
     unprofiled_failed: &[&str],
 ) -> Vec<AllocCheck> {
     let a = arm.name();
     let (slo, shi) = bands.samples;
+    let (rlo, rhi) = ratio_band;
     let (alo, ahi) = bands.alloc_share;
     vec![
         AllocCheck {
             name: format!("{a}_samples_in_band"),
             ok: inside(bands.samples, f.samples as f64),
             detail: format!("{} samples, band [{slo:.0}, {shi:.0}]", f.samples),
+        },
+        AllocCheck {
+            name: format!("{a}_samples_ratio_in_band"),
+            ok: inside(ratio_band, f.samples_ratio),
+            detail: format!(
+                "{:.3} samples over expected, band [{rlo}, {rhi}]",
+                f.samples_ratio
+            ),
         },
         AllocCheck {
             name: format!("{a}_unattributed_share_max"),
@@ -301,7 +376,10 @@ pub fn arm_checks(
         AllocCheck {
             name: format!("{a}_alloc_share_in_band"),
             ok: inside(bands.alloc_share, f.alloc_share),
-            detail: format!("{:.4} allocator share, band [{alo}, {ahi}]", f.alloc_share),
+            detail: format!(
+                "{:.4} allocator share (inline-chain rule), band [{alo}, {ahi}]",
+                f.alloc_share
+            ),
         },
         AllocCheck {
             name: format!("{a}_profiled_harness_checks"),
@@ -324,10 +402,52 @@ pub fn arm_checks(
     ]
 }
 
-/// The pre-registered direction: the direct arm allocates a smaller share of
-/// its CPU than the row arm. Reported, not checked.
-pub fn direction_held(row: &ArmFigures, direct: &ArmFigures) -> bool {
-    direct.alloc_share < row.alloc_share
+/// Whether a check bears on whether the profile is a measurement at all:
+/// every check except the allocator share bands.
+pub fn is_validity_check(name: &str) -> bool {
+    !name.ends_with("_alloc_share_in_band")
+}
+
+/// The failed validity checks among `checks`.
+pub fn failed_validity_checks(checks: &[AllocCheck]) -> Vec<String> {
+    checks
+        .iter()
+        .filter(|c| is_validity_check(&c.name) && !c.ok)
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// The pre-registered direction, the direct arm allocating a smaller share of
+/// its CPU than the row arm, or why it was not evaluated.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Direction {
+    /// Both arms ran and every validity check passed: whether the direct
+    /// arm's inline-chain share is below the row arm's.
+    Evaluated(bool),
+    /// The failed validity checks, or the arm that did not run.
+    NotEvaluated(Vec<String>),
+}
+
+/// The direction, evaluated only when every validity check of the build and
+/// of both arms passed. Reported, not checked.
+pub fn direction(build: &[AllocCheck], arms: &[ArmOutput]) -> Direction {
+    let mut failing = failed_validity_checks(build);
+    let mut figures = Vec::new();
+    for arm in [Arm::Row, Arm::Direct] {
+        match arms.iter().find(|o| o.arm == arm) {
+            Some(o) => {
+                failing.extend(failed_validity_checks(&o.checks));
+                if let Some(f) = o.figures {
+                    figures.push(f);
+                }
+            }
+            None => failing.push(format!("{} arm not run", arm.name())),
+        }
+    }
+    match (failing.is_empty(), figures.as_slice()) {
+        (true, [row, direct]) => Direction::Evaluated(direct.alloc_share < row.alloc_share),
+        _ => Direction::NotEvaluated(failing),
+    }
 }
 
 /// The process-wide checks: the `profiling` feature and the frame-pointer
@@ -368,53 +488,87 @@ pub fn check_json(c: &AllocCheck) -> Value {
     json!({"name": c.name, "result": if c.ok { "pass" } else { "fail" }, "detail": c.detail})
 }
 
-pub fn figures_json(f: &ArmFigures) -> Value {
+/// One arm's figures as JSON. `alloc_us_per_line` is null unless `valid`
+/// (every validity check of the arm passed).
+pub fn figures_json(f: &ArmFigures, valid: bool) -> Value {
     json!({
+        "sample_hz": f.sample_hz,
         "samples": f.samples,
         "expected_samples": f.expected_samples,
         "samples_ratio": f.samples_ratio,
+        "wall_s": f.wall_s,
+        "samples_per_wall_s": f.samples_per_wall_s,
         "unattributed_share": f.unattributed_share,
         "alloc_share": f.alloc_share,
+        "leaf_alloc_share": f.leaf_alloc_share,
         "unprofiled_cpu_us_per_line": f.unprofiled_cpu_us_per_line,
         "profiled_cpu_us_per_line": f.profiled_cpu_us_per_line,
-        "alloc_us_per_line": f.alloc_us_per_line,
+        "alloc_us_per_line": if valid { json!(f.alloc_us_per_line) } else { Value::Null },
     })
 }
 
-pub fn bands_json(b: &ArmBands) -> Value {
+pub fn bands_json(b: &ArmBands, ratio_band: (f64, f64)) -> Value {
     json!({
         "samples": [b.samples.0, b.samples.1],
         "samples_given": b.samples_given,
+        "samples_ratio": [ratio_band.0, ratio_band.1],
         "alloc_share": [b.alloc_share.0, b.alloc_share.1],
         "alloc_share_given": b.alloc_share_given,
     })
 }
 
-pub fn figures_table(arm: Arm, f: &ArmFigures, b: &ArmBands) -> String {
-    format!(
-        "arm {}\n  samples                    {:>12}   band [{:.0}, {:.0}]\n  \
-         expected samples           {:>12.0}   (997 x profiled process CPU s)\n  \
-         samples / expected         {:>12.3}\n  \
+/// One arm's figures as text. The allocator µs per line row is printed only
+/// when `valid` (every validity check of the arm passed).
+pub fn figures_table(
+    arm: Arm,
+    f: &ArmFigures,
+    b: &ArmBands,
+    ratio_band: (f64, f64),
+    valid: bool,
+) -> String {
+    let mut out = format!(
+        "arm {}\n  sample rate Hz             {:>12}\n  \
+         samples                    {:>12}   band [{:.0}, {:.0}]\n  \
+         expected samples           {:>12.0}   ({} x profiled process CPU s)\n  \
+         samples / expected         {:>12.3}   band [{}, {}]\n  \
+         profiled wall s            {:>12.3}\n  \
+         samples / wall s           {:>12.1}\n  \
          unattributed share         {:>12.4}   max {}\n  \
-         allocator share            {:>12.4}   band [{}, {}]\n  \
+         allocator share            {:>12.4}   band [{}, {}] (inline-chain rule)\n  \
+         allocator share, leaf      {:>12.4}   (leaf rule, same samples)\n  \
          unprofiled CPU us/line     {:>12.3}\n  \
-         profiled CPU us/line       {:>12.3}\n  \
-         allocator us/line          {:>12.3}   (share x unprofiled CPU us/line)\n",
+         profiled CPU us/line       {:>12.3}\n",
         arm.name(),
+        f.sample_hz,
         f.samples,
         b.samples.0,
         b.samples.1,
         f.expected_samples,
+        f.sample_hz,
         f.samples_ratio,
+        ratio_band.0,
+        ratio_band.1,
+        f.wall_s,
+        f.samples_per_wall_s,
         f.unattributed_share,
         MAX_UNATTRIBUTED_SHARE,
         f.alloc_share,
         b.alloc_share.0,
         b.alloc_share.1,
+        f.leaf_alloc_share,
         f.unprofiled_cpu_us_per_line,
         f.profiled_cpu_us_per_line,
-        f.alloc_us_per_line,
-    )
+    );
+    if valid {
+        out.push_str(&format!(
+            "  allocator us/line          {:>12.3}   (inline-chain share x unprofiled CPU \
+             us/line)\n",
+            f.alloc_us_per_line
+        ));
+    } else {
+        out.push_str("  allocator us/line          not printed: a validity check failed\n");
+    }
+    out
 }
 
 pub fn checks_table(checks: &[AllocCheck]) -> String {
@@ -430,18 +584,147 @@ pub fn checks_table(checks: &[AllocCheck]) -> String {
     out
 }
 
-/// A leaf classifier the probe passes to `finish_with_leaf_share`.
+/// One arm's results as the report prints them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmOutput {
+    pub arm: Arm,
+    pub figures: Option<ArmFigures>,
+    pub checks: Vec<AllocCheck>,
+    /// `logs_ingest_cpu::report_json` of each repetition.
+    pub unprofiled: Value,
+    pub profiled: Value,
+    pub flamegraph: String,
+}
+
+impl ArmOutput {
+    /// Whether every validity check of this arm passed.
+    pub fn valid(&self) -> bool {
+        self.figures.is_some() && failed_validity_checks(&self.checks).is_empty()
+    }
+}
+
+/// Run facts the report states beside the figures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Host {
+    pub cpu_model: Option<String>,
+    pub cores: usize,
+    pub loadavg_before: String,
+    pub loadavg_after: String,
+}
+
+/// Every check, build checks first.
+pub fn all_checks(build: &[AllocCheck], arms: &[ArmOutput]) -> Vec<AllocCheck> {
+    let mut out = build.to_vec();
+    for o in arms {
+        out.extend(o.checks.iter().cloned());
+    }
+    out
+}
+
+pub fn direction_text(d: &Direction) -> String {
+    match d {
+        Direction::Evaluated(below) => {
+            format!("direction (reported, not checked): direct_share_below_row {below}")
+        }
+        Direction::NotEvaluated(failing) => format!(
+            "direction (reported, not checked): not evaluated, failed: {}",
+            failing.join(" ")
+        ),
+    }
+}
+
+/// The text report printed on stderr.
+pub fn report_text(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOutput]) -> String {
+    let mut out = format!(
+        "--- logs_ingest_alloc: shape {} lines {} seed {:#x} arms {} sample_hz {} | host {} | \
+         loadavg before [{}] after [{}]\n",
+        args.shape.name(),
+        args.lines,
+        args.seed,
+        args.arms
+            .iter()
+            .map(|a| a.name())
+            .collect::<Vec<_>>()
+            .join(","),
+        args.sample_hz,
+        host.cpu_model.as_deref().unwrap_or("unknown"),
+        host.loadavg_before,
+        host.loadavg_after,
+    );
+    for o in arms {
+        if let Some(f) = &o.figures {
+            out.push_str(&figures_table(
+                o.arm,
+                f,
+                &args.bands(o.arm),
+                args.samples_ratio_band,
+                o.valid(),
+            ));
+        }
+        out.push_str(&format!("  flamegraph                 {}\n", o.flamegraph));
+    }
+    out.push_str(&checks_table(&all_checks(build, arms)));
+    out.push_str(&direction_text(&direction(build, arms)));
+    out.push('\n');
+    out
+}
+
+/// The JSON report printed on stdout.
+pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOutput]) -> Value {
+    let checks = all_checks(build, arms);
+    let ok = checks.iter().all(|c| c.ok);
+    let mut out = json!({
+        "bench": "logs_ingest_alloc",
+        "flags": {
+            "shape": args.shape.name(),
+            "lines": args.lines,
+            "seed": args.seed,
+            "arms": args.arms.iter().map(|a| a.name()).collect::<Vec<_>>(),
+            "sample_hz": args.sample_hz,
+            "samples_ratio_band": [args.samples_ratio_band.0, args.samples_ratio_band.1],
+            "samples_ratio_band_given": args.samples_ratio_band_given,
+        },
+        "sample_hz": args.sample_hz,
+        "max_unattributed_share": MAX_UNATTRIBUTED_SHARE,
+        "host_cpu_model": host.cpu_model,
+        "cores": host.cores,
+        "loadavg_before": host.loadavg_before,
+        "loadavg_after": host.loadavg_after,
+        "arms": arms.iter().map(|o| json!({
+            "arm": o.arm.name(),
+            "bands": bands_json(&args.bands(o.arm), args.samples_ratio_band),
+            "valid": o.valid(),
+            "figures": o.figures.as_ref().map(|f| figures_json(f, o.valid())),
+            "checks": o.checks.iter().map(check_json).collect::<Vec<_>>(),
+            "unprofiled": o.unprofiled,
+            "profiled": o.profiled,
+            "flamegraph": o.flamegraph,
+        })).collect::<Vec<_>>(),
+        "checks": checks.iter().map(check_json).collect::<Vec<_>>(),
+        "ok": ok,
+    });
+    match direction(build, arms) {
+        Direction::Evaluated(below) => out["direct_share_below_row"] = json!(below),
+        Direction::NotEvaluated(failing) => out["direction_not_evaluated"] = json!(failing),
+    }
+    out
+}
+
+/// A classifier the probe passes to `finish_with_leaf_share`.
 pub type Classifier = Box<dyn FnMut(&str) -> bool + Send>;
 
 /// Opens a `ProfileSession` at the timed window's start and finishes it at
-/// the end, keeping the leaf share under its classifier
-/// ([`frame_is_allocator`] unless built with [`ProfileProbe::with_classifier`]).
+/// the end, keeping the classified share under its classifier
+/// ([`frame_is_allocator`] unless built with [`ProfileProbe::with_classifier`])
+/// and the sampler's wall time.
 pub struct ProfileProbe {
     label: String,
     path: PathBuf,
+    sample_hz: u32,
     classify: Mutex<Classifier>,
-    session: Mutex<Option<ProfileSession>>,
+    session: Mutex<Option<(ProfileSession, Instant)>>,
     leaf: Mutex<Option<LeafShare>>,
+    wall_ns: Mutex<Option<u64>>,
 }
 
 impl std::fmt::Debug for ProfileProbe {
@@ -449,35 +732,49 @@ impl std::fmt::Debug for ProfileProbe {
         f.debug_struct("ProfileProbe")
             .field("label", &self.label)
             .field("path", &self.path)
+            .field("sample_hz", &self.sample_hz)
             .finish()
     }
 }
 
 impl ProfileProbe {
-    pub fn new(label: &str, path: PathBuf) -> Self {
-        Self::with_classifier(label, path, Box::new(frame_is_allocator))
+    pub fn new(label: &str, path: PathBuf, sample_hz: u32) -> Self {
+        Self::with_classifier(label, path, sample_hz, Box::new(frame_is_allocator))
     }
 
-    pub fn with_classifier(label: &str, path: PathBuf, classify: Classifier) -> Self {
+    pub fn with_classifier(
+        label: &str,
+        path: PathBuf,
+        sample_hz: u32,
+        classify: Classifier,
+    ) -> Self {
         ProfileProbe {
             label: label.to_string(),
             path,
+            sample_hz,
             classify: Mutex::new(classify),
             session: Mutex::new(None),
             leaf: Mutex::new(None),
+            wall_ns: Mutex::new(None),
         }
     }
 
-    /// The leaf share `end` kept; `None` before `end` or when no sampler ran.
+    /// The share `end` kept; `None` before `end` or when no sampler ran.
     pub fn leaf(&self) -> Option<LeafShare> {
         *self.leaf.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The sampler's wall time `end` kept; `None` before `end`.
+    pub fn wall_ns(&self) -> Option<u64> {
+        *self.wall_ns.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl WindowProbe for ProfileProbe {
     fn start(&self) {
-        let session = ProfileSession::to_path(&self.label, self.path.clone());
-        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+        let hz = i32::try_from(self.sample_hz).unwrap_or(0);
+        let session = ProfileSession::to_path_with_hz(&self.label, self.path.clone(), hz);
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some((session, Instant::now()));
     }
 
     fn end(&self) {
@@ -486,7 +783,9 @@ impl WindowProbe for ProfileProbe {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(session) = session {
+        if let Some((session, started)) = session {
+            let wall_ns = started.elapsed().as_nanos() as u64;
+            *self.wall_ns.lock().unwrap_or_else(|e| e.into_inner()) = Some(wall_ns);
             let mut classify = self.classify.lock().unwrap_or_else(|e| e.into_inner());
             let leaf = session.finish_with_leaf_share(|name| (*classify)(name));
             *self.leaf.lock().unwrap_or_else(|e| e.into_inner()) = leaf;
@@ -504,7 +803,8 @@ pub fn failed_harness_checks(r: &RunReport) -> Vec<&'static str> {
 }
 
 /// Where the flamegraph of `arm` goes: the parent of the directory holding the
-/// bench executable, inside the cargo target directory.
+/// bench executable (for `cargo profile-build`, whose bench executable sits in
+/// `target/release/deps`, that is `target/release`).
 fn svg_path(arm: Arm) -> PathBuf {
     let dir = std::env::current_exe()
         .ok()
@@ -513,16 +813,7 @@ fn svg_path(arm: Arm) -> PathBuf {
     dir.join(format!("logs_ingest_alloc-{}.svg", arm.name()))
 }
 
-struct ArmRun {
-    arm: Arm,
-    figures: Option<ArmFigures>,
-    checks: Vec<AllocCheck>,
-    unprofiled: RunReport,
-    profiled: RunReport,
-    svg: PathBuf,
-}
-
-fn run_arm(args: &Args, arm: Arm) -> ArmRun {
+fn run_arm(args: &Args, arm: Arm) -> Result<ArmOutput, String> {
     let mut fixture_config = match args.shape {
         RequestShape::Cluster => FixtureConfig::cluster_shape(args.seed, args.lines, 0),
         RequestShape::Grouped => FixtureConfig::grouped_shape(args.seed, args.lines, 0),
@@ -537,40 +828,57 @@ fn run_arm(args: &Args, arm: Arm) -> ArmRun {
         fixture_config.records_per_request,
         fixture_config.seed
     );
-    let fixture = Fixture::build(&fixture_config, &builds).expect("fixture");
+    let fixture = Fixture::build(&fixture_config, &builds)
+        .map_err(|e| format!("arm {}: fixture: {e:#}", arm.name()))?;
     let base = RunConfig {
         direct_decode: arm == Arm::Direct,
         rows_per_object_band: args.shape.rows_per_object_band(),
         ..RunConfig::default()
     };
     eprintln!("arm {}: unprofiled repetition", arm.name());
-    let unprofiled = run(&fixture, &builds, &base).expect("unprofiled run");
+    let unprofiled = run(&fixture, &builds, &base)
+        .map_err(|e| format!("arm {}: unprofiled run: {e:#}", arm.name()))?;
     let svg = svg_path(arm);
     let probe = Arc::new(ProfileProbe::new(
         &format!("logs_ingest_alloc_{}", arm.name()),
         svg.clone(),
+        args.sample_hz,
     ));
     let profiled_cfg = RunConfig {
         probe: Some(probe.clone()),
         ..base
     };
-    eprintln!("arm {}: profiled repetition", arm.name());
-    let profiled = run(&fixture, &builds, &profiled_cfg).expect("profiled run");
+    eprintln!(
+        "arm {}: profiled repetition at {} Hz",
+        arm.name(),
+        args.sample_hz
+    );
+    let profiled = run(&fixture, &builds, &profiled_cfg)
+        .map_err(|e| format!("arm {}: profiled run: {e:#}", arm.name()))?;
     let bands = args.bands(arm);
     let profiled_failed = failed_harness_checks(&profiled);
     let unprofiled_failed = failed_harness_checks(&unprofiled);
-    let (figures, checks) = match probe.leaf() {
-        Some(leaf) => {
+    let (figures, checks) = match (probe.leaf(), probe.wall_ns()) {
+        (Some(leaf), Some(wall_ns)) => {
             let f = arm_figures(
                 leaf,
+                args.sample_hz,
                 profiled.process_cpu_ns,
+                wall_ns,
                 profiled.cpu_us_per_line(),
                 unprofiled.cpu_us_per_line(),
             );
-            let c = arm_checks(arm, &f, &bands, &profiled_failed, &unprofiled_failed);
+            let c = arm_checks(
+                arm,
+                &f,
+                &bands,
+                args.samples_ratio_band,
+                &profiled_failed,
+                &unprofiled_failed,
+            );
             (Some(f), c)
         }
-        None => (
+        _ => (
             None,
             vec![AllocCheck {
                 name: format!("{}_profile_present", arm.name()),
@@ -579,14 +887,14 @@ fn run_arm(args: &Args, arm: Arm) -> ArmRun {
             }],
         ),
     };
-    ArmRun {
+    Ok(ArmOutput {
         arm,
         figures,
         checks,
-        unprofiled,
-        profiled,
-        svg,
-    }
+        unprofiled: logs_ingest_cpu::report_json(&unprofiled),
+        profiled: logs_ingest_cpu::report_json(&profiled),
+        flamegraph: svg.display().to_string(),
+    })
 }
 
 fn main() {
@@ -606,87 +914,36 @@ fn main() {
         std::process::exit(2);
     }
     let fp = frame_pointer_build_check();
-    let mut checks = build_checks(true, &fp);
+    let build = build_checks(true, &fp);
     if let FramePointerCheck::Refused(msg) = &fp {
         eprintln!("profiling: {msg}. Refusing to run: its profile could not attribute itself.");
-        eprint!("{}", checks_table(&checks));
+        eprint!("{}", checks_table(&build));
         std::process::exit(1);
     }
     let malloc_conf = std::env::var(ravel_server::mem_stats::MALLOC_CONF_ENV).ok();
     let _allocator = ravel_server::mem_stats::configure_background_thread(malloc_conf.as_deref());
 
-    let load_before = loadavg();
-    let mut runs = Vec::new();
+    let loadavg_before = loadavg();
+    let mut arms = Vec::new();
     for arm in args.arms.clone() {
-        let r = run_arm(&args, arm);
-        checks.extend(r.checks.iter().cloned());
-        runs.push(r);
-    }
-    let load_after = loadavg();
-
-    let figures_of = |arm| runs.iter().find(|r| r.arm == arm).and_then(|r| r.figures);
-    let direction = match (figures_of(Arm::Row), figures_of(Arm::Direct)) {
-        (Some(row), Some(direct)) => Some(direction_held(&row, &direct)),
-        _ => None,
-    };
-
-    eprintln!(
-        "--- logs_ingest_alloc: shape {} lines {} seed {:#x} arms {} | host {} | loadavg before \
-         [{load_before}] after [{load_after}]",
-        args.shape.name(),
-        args.lines,
-        args.seed,
-        args.arms
-            .iter()
-            .map(|a| a.name())
-            .collect::<Vec<_>>()
-            .join(","),
-        host_cpu_model().unwrap_or_else(|| "unknown".to_string()),
-    );
-    for r in &runs {
-        if let Some(f) = &r.figures {
-            eprint!("{}", figures_table(r.arm, f, &args.bands(r.arm)));
+        match run_arm(&args, arm) {
+            Ok(o) => arms.push(o),
+            Err(e) => {
+                eprintln!("logs_ingest_alloc: harness error: {e}");
+                std::process::exit(1);
+            }
         }
-        eprintln!("  flamegraph                 {}", r.svg.display());
     }
-    eprint!("{}", checks_table(&checks));
-    match direction {
-        Some(held) => eprintln!(
-            "direction (reported, not checked): direct allocator share below row: {}",
-            if held { "held" } else { "did not hold" }
-        ),
-        None => eprintln!("direction (reported, not checked): needs both arms"),
-    }
-    let ok = checks.iter().all(|c| c.ok);
-    let out = json!({
-        "bench": "logs_ingest_alloc",
-        "flags": {
-            "shape": args.shape.name(),
-            "lines": args.lines,
-            "seed": args.seed,
-            "arms": args.arms.iter().map(|a| a.name()).collect::<Vec<_>>(),
-        },
-        "sample_hz": SAMPLE_HZ,
-        "max_unattributed_share": MAX_UNATTRIBUTED_SHARE,
-        "host_cpu_model": host_cpu_model(),
-        "cores": std::thread::available_parallelism().map_or(1, |n| n.get()),
-        "loadavg_before": load_before,
-        "loadavg_after": load_after,
-        "arms": runs.iter().map(|r| json!({
-            "arm": r.arm.name(),
-            "bands": bands_json(&args.bands(r.arm)),
-            "figures": r.figures.as_ref().map(figures_json),
-            "checks": r.checks.iter().map(check_json).collect::<Vec<_>>(),
-            "unprofiled": logs_ingest_cpu::report_json(&r.unprofiled),
-            "profiled": logs_ingest_cpu::report_json(&r.profiled),
-            "flamegraph": r.svg.display().to_string(),
-        })).collect::<Vec<_>>(),
-        "checks": checks.iter().map(check_json).collect::<Vec<_>>(),
-        "direct_share_below_row": direction,
-        "ok": ok,
-    });
+    let host = Host {
+        cpu_model: host_cpu_model(),
+        cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        loadavg_before,
+        loadavg_after: loadavg(),
+    };
+    eprint!("{}", report_text(&args, &host, &build, &arms));
+    let out = report_json(&args, &host, &build, &arms);
     println!("{out}");
-    if !ok {
+    if out["ok"] != json!(true) {
         std::process::exit(1);
     }
 }
