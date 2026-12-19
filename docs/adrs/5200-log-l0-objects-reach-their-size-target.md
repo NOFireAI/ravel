@@ -286,6 +286,8 @@ run.
 | T1 | columnar charge over object estimate at the trigger | 1.0 to 1.4 | predicted: value bytes plus offsets and slots; was 2.97, #5200 comment 7871231117 | above 1.4: a header term is still charged; below 1.0: a buffer is not counted |
 | T1 | columnar charge over allocator-resident bytes of the buffered batches | 0.8 to 1.3 | predicted: capacity slack on one side, uncounted bitmaps on the other | below 0.8: the charge undercounts, stop |
 | T1 | rows per object at default flags | 9,500 to 10,700 | measured 10,101, #5200 comment 7871231117, M1 | outside: the trigger moved in T1, which it must not |
+| T1 | object count and stored bytes per object at default flags, T1 over its base commit | equal | predicted: nothing that decides object bytes reads the memory charge | any difference: the charge reaches the object; stop |
+| T1 | ingest CPU per line at default flags, T1 over its base commit | 0.97 to 1.03 | predicted: the charge is arithmetic over lengths, and the coalescer's row mark still bounds a merge | above 1.03: the coalesce byte mark stays on the old figure |
 | T2 | rows per object, buffered, default flags | 45,000 to 75,000 | predicted: backstop of 64 MiB over the T1 charge per row | below: the backstop or the cap binds earlier than modelled |
 | T2 | data plus commit PUTs per million lines, buffered | 27 to 45 | predicted from the row above; was 198 | above 45: as above |
 | T2 | sheds at the default ceiling | 0 | predicted, with no margin shown: four buffers at the 64 MiB backstop are 256 MiB, and a flush stays charged until its PUTs complete, so four buffers with one flush each in flight are 512 MiB, the default ceiling; it holds only if flushes complete faster than buffers refill | any: stop, see the kill rule |
