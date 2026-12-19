@@ -1915,11 +1915,18 @@ enum EraseCommand {
     /// acknowledgement plus the compactor's default clock-skew allowance.
     ///
     /// The request's rewrites are found only in the buckets the completion
-    /// names. Completions written by the current server name no bucket, so
-    /// on them the HEAD check, and the served-set check when it serves any
-    /// object, carry an unknown finding and the run is never verified, until
-    /// the server records the buckets. The report gives the number of
-    /// buckets the completion names.
+    /// names. A completion an older server wrote may name none; then the HEAD
+    /// check, and the served-set check when it serves any object, carry an
+    /// unknown finding and the run is never verified. A named bucket whose
+    /// rewrite records are gone, could not be listed or read, do not decode,
+    /// or include none that applied the request leaves what was superseded
+    /// there unknown: the HEAD check carries an unknown finding for it
+    /// whether HEAD exists or not, and the served-set check one when it
+    /// serves an object there. A HEAD entry or served object in such a
+    /// bucket, or in a bucket the completion does not name, is cleared only
+    /// when its hour opened after the request or its event range lies outside
+    /// the request's window. The report gives the number of buckets the
+    /// completion names.
     ///
     /// Verified means the served set and HEAD agree with the completion. It
     /// does not mean the bucket is clean: superseded inputs stay until the

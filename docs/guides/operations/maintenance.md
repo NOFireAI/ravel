@@ -4816,20 +4816,40 @@ It runs three checks and gives each a verdict:
   Anything else, such as an L0 object in scope, is `unknown`: its rows
   cannot be ruled out without reading them.
 - **head**: no entry in any snapshot part HEAD names is for an object the
-  request's rewrites superseded. An absent HEAD names nothing, unless the
-  completion names no bucket (below).
+  request's rewrites superseded. With HEAD absent there is no entry to
+  check, but the check still carries an `unknown` finding for each named
+  bucket with a gap in the superseded set, and for a completion that names
+  no bucket (below), so an absent HEAD does not verify on its own.
 
 The request's rewrites are the rewrite records, in the buckets the
 completion names, whose applied request ids include this request. What they
 superseded is their inputs and, down each superseded-record chain, every
-older record's parts and inputs. Where that set cannot be enumerated (no
-rewrite there applied the request, or a record on the chain is gone or does
-not decode), a HEAD entry in that bucket that is not an output of a rewrite
-that applied the request is `unknown`.
+older record's parts and inputs. That set has a gap in a bucket when:
 
-Completions written by the current server name no bucket: the server leaves
-the completion's per-bucket dropped counts empty, and the command does not
-search for the request's rewrites anywhere else. On such a completion
+- the completion names no bucket at all (below);
+- the bucket is named but could not be listed, or no rewrite record listed
+  there applied the request, which includes a named bucket whose rewrite
+  records are gone;
+- a rewrite record listed there, or a record on an applying rewrite's chain,
+  is gone, could not be read, or does not decode; or
+- the completion does not name the bucket, so its rewrite records were never
+  listed.
+
+For each named bucket with a gap, the head check carries one `unknown`
+finding whether HEAD is present or not, and the served-set check carries one
+when it serves an object in that bucket. A HEAD entry or served object in a
+bucket with a gap, named or not, is cleared only when it was ingested after
+the request or lies outside the window (both defined below); otherwise it is
+`unknown`, named by key. A served output of a rewrite that
+applied the request is counted as rewritten only in a bucket with no gap. A
+failed read while collecting the set is also reported as `could-not-read` by
+both checks.
+
+A completion an older server wrote may name no bucket: that server left the
+completion's per-bucket dropped counts empty. The current server names each
+bucket its completion pass reached in which a rewrite record names the
+request. The command does not search for the request's rewrites anywhere
+else. On a completion that names no bucket,
 nothing says what the request's rewrites superseded, so an empty superseded
 set is not taken as evidence. The head check carries an `unknown` finding
 whether HEAD is present or not, the served-set check carries one when it
@@ -4838,8 +4858,7 @@ applied the request, and the overall verdict is never `verified`: it is
 `unknown` (exit 3), or `could-not-read` (exit 6) when a read failed. The reason
 reads `the completion names no bucket, so what its rewrites superseded
 cannot be enumerated`, and the request line gives `0 completion bucket(s)`
-(`completion_buckets` in `--json`). This lasts until the server records the
-buckets in the completion.
+(`completion_buckets` in `--json`).
 
 The terms the checks use:
 

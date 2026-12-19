@@ -2195,8 +2195,10 @@ fn shard_count_gap(used: u32, completion: &ErasureCompletion, head: &HeadShards)
 }
 
 /// Check (c): read HEAD and every part it names, and name each entry for an
-/// object the request's rewrites superseded. Also returns the shards HEAD
-/// speaks for, which the served-set check is cross-checked against.
+/// object the request's rewrites superseded, or that sits in a bucket with a
+/// [`Superseded::gap`] and holds rows the request may cover. Also returns
+/// the shards HEAD speaks for, which the served-set check is cross-checked
+/// against.
 async fn verify_head(
     store: &dyn ObjectStoreBackend,
     tenant_hash: &TenantHash,
@@ -5292,6 +5294,13 @@ mod verify_tests {
         let head = &report.head;
         assert_eq!(head.head_present, Some(false));
         assert_eq!(head.verdict, Verdict::CouldNotRead, "{head:?}");
+        assert_eq!(head.findings.unknown.len(), 1, "{head:?}");
+        assert!(
+            head.findings.unknown[0]
+                .reason
+                .starts_with(&format!("shard {SHARD} hour {H_OLD}: ")),
+            "{head:?}"
+        );
         assert_eq!(keys_of(&head.findings.could_not_read), Vec::<String>::new());
         assert_eq!(head.findings.could_not_read.len(), 1, "{head:?}");
         assert!(
