@@ -7352,9 +7352,9 @@ mod pacing_tests {
         outcome: CompactionOutcome,
         reason: String,
         cores: String,
-        share_cores: String,
+        share_cores: Option<String>,
         usable_cores: String,
-        deadline_fits: String,
+        deadline_fits: Option<String>,
         log: String,
         report: RunRequestReport,
     }
@@ -7363,8 +7363,9 @@ mod pacing_tests {
     /// while ingest is active, with the scatter route on and a scratch root.
     /// The admission limit is 0.1 ms (the fraction scaled down from the
     /// hour), under the 0.129 ms the model's plan term alone prices 150 rows
-    /// at, so the unit fits at no core count. Its geometry merges in one
-    /// level, so the merge never calls the route.
+    /// at, and under the route model's 0.388 ms for them on all 8 cores, so
+    /// the unit fits at no core count. Its geometry merges in one level, so
+    /// the merge never calls the route.
     ///
     /// The first attempt runs under a clock that crosses the lifetime once
     /// `trip` holds, the second under the same clock disarmed, on the same
@@ -7374,6 +7375,21 @@ mod pacing_tests {
         name: &str,
         trip: fn(&RunRequestReport) -> bool,
         counted: Option<DeadlineAbandonReason>,
+    ) -> (ShareAttempt, ShareAttempt, Arc<UnitPacing>) {
+        assert!(estimate_unit_wall_secs(150, 8, 8, 8) > 0.000_1);
+        assert!(estimate_route_secs(150, 8, 8, 8) > 0.000_1);
+        abandon_then_widened(name, trip, counted, 0.000_1, "share_route").await
+    }
+
+    /// The bucket of [`share_route_abandon_then_widened`] against an
+    /// admission limit of `limit_secs`, its first attempt planned with
+    /// reason `first_reason` on the share's 2 cores.
+    async fn abandon_then_widened(
+        name: &str,
+        trip: fn(&RunRequestReport) -> bool,
+        counted: Option<DeadlineAbandonReason>,
+        limit_secs: f64,
+        first_reason: &str,
     ) -> (ShareAttempt, ShareAttempt, Arc<UnitPacing>) {
         let store = counting_store();
         seed_bucket(&store, SHARD, 3, 50, 4).await;
@@ -7393,15 +7409,13 @@ mod pacing_tests {
         )));
         let pacing = Arc::new(
             UnitPacing::new(clock.clone())
-                .with_admission(0.000_1 / LIFETIME_SECS, Some(8))
+                .with_admission(limit_secs / LIFETIME_SECS, Some(8))
                 .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
                     QUARTER_SHARE,
                     crate::cpu_share::DEFAULT_INGEST_IDLE,
                     activity,
                 )),
         );
-        assert!(estimate_unit_wall_secs(150, 8, 8, 8) > 0.000_1);
-        assert!(estimate_route_secs(150, 8, 8, 8) > 0.000_1);
         let dir = fresh_scratch(name);
         let config = CompactorConfig {
             unit_pacing: Some(Arc::clone(&pacing)),
@@ -7433,13 +7447,15 @@ mod pacing_tests {
                 .collect();
             assert_eq!(lines.len(), 1, "one plan line: {log}");
             let field = |name: &str| log_value(lines[0], name).to_string();
+            let optional =
+                |name: &str| lines[0].contains(&format!(" {name}=")).then(|| field(name));
             ShareAttempt {
                 outcome,
                 reason: field("cpu_share_reason"),
                 cores: field("cpu_share_cores"),
-                share_cores: field("share_cores"),
+                share_cores: optional("share_cores"),
                 usable_cores: field("usable_cores"),
-                deadline_fits: field("deadline_fits"),
+                deadline_fits: optional("deadline_fits"),
                 report: ledger.report(),
                 log,
             }
@@ -7452,14 +7468,14 @@ mod pacing_tests {
         let first = attempt().await;
         assert_eq!(
             (first.reason.as_str(), first.cores.as_str()),
-            ("share_route", "2"),
-            "the first attempt is held on the share: {}",
+            (first_reason, "2"),
+            "the first attempt is planned on the share: {}",
             first.log
         );
         assert_eq!(
             compaction_deadline_widened_total() - widened_before,
             0,
-            "a share_route unit is not counted as widened"
+            "a unit planned on the share is not counted as widened"
         );
         let abandoned_after = abandoned_total();
         for ((reason, before), (_, after)) in abandoned_before.iter().zip(abandoned_after) {
@@ -7475,13 +7491,13 @@ mod pacing_tests {
         assert_eq!(
             (second.reason.as_str(), second.cores.as_str()),
             ("deadline_widening", "8"),
-            "the attempt after a share_route abandon is widened, not held on the share again: {}",
+            "the attempt after a recorded abandon is widened, not planned on the share again: {}",
             second.log
         );
         assert_eq!(
             compaction_deadline_widened_total() - widened_before,
             1,
-            "the attempt after a recorded share_route abandon is counted as widened"
+            "the attempt after a recorded abandon is counted as widened"
         );
         assert_eq!(abandoned_total(), abandoned_after, "{name}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -7511,9 +7527,9 @@ mod pacing_tests {
             (
                 reason.to_string(),
                 cores.to_string(),
-                "2".to_string(),
+                Some("2".to_string()),
                 "8".to_string(),
-                "false".to_string(),
+                Some("false".to_string()),
             )
         };
         assert_eq!(
@@ -8140,5 +8156,778 @@ mod pacing_tests {
             log_value(line, "share_estimate_secs"),
             "{line}"
         );
+    }
+
+    /// The full-hour unit of the route price amendment: 137,262,256 rows.
+    const FULL_HOUR_ROWS: u64 = 137_262_256;
+
+    /// The 150k arm's ramp-hour shard 2 unit: 58,171,403 rows.
+    const RAMP_HOUR_ROWS: u64 = 58_171_403;
+
+    /// The admission limit at the default fraction of the hour: 2,160 s.
+    fn hour_limit() -> f64 {
+        LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION
+    }
+
+    /// An `all` process's pacing at the default share, 3 of 8 cores, with
+    /// the scatter route on and a scratch root, and its plan while ingest is
+    /// active.
+    fn default_share(
+        clock: &FixedClock,
+    ) -> (
+        Arc<UnitPacing>,
+        CompactorConfig,
+        crate::cpu_share::UnitCpuPlan,
+    ) {
+        let pacing = Arc::new(share_pacing(
+            clock,
+            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        ));
+        let config = route_config(&pacing, true, true);
+        assert!(crate::rlog::scatter_route_available(&config));
+        let plan = pacing.plan_unit_cpu();
+        assert_eq!(
+            (plan.usable_cores, plan.cores, plan.reason),
+            (8, 3, crate::cpu_share::CpuShareReason::Share)
+        );
+        (pacing, config, plan)
+    }
+
+    /// `decide_unit`'s decision for a first attempt (no stream estimate) of
+    /// `rows` rows priced with run C's shape, the running set released.
+    fn decide_run_c(
+        config: &CompactorConfig,
+        bucket: &Bucket,
+        rows: u64,
+        plan: &crate::cpu_share::UnitCpuPlan,
+    ) -> AdmissionDecision {
+        let admission = config
+            .unit_pacing
+            .as_ref()
+            .and_then(|p| p.admission.as_ref())
+            .expect("admission on");
+        let unit = UnitInputs {
+            inputs: 1,
+            rows,
+            shape: run_c_shape(),
+        };
+        let (running, decision, ..) = decide_unit(config, admission, bucket, &unit, plan);
+        drop(running);
+        decision
+    }
+
+    /// An admit's grant, estimate, forced flag and widening.
+    fn admitted_parts(
+        decision: AdmissionDecision,
+    ) -> (UnitGrant, UnitEstimate, bool, Option<DeadlineWidening>) {
+        let AdmissionDecision::Admit {
+            grant,
+            estimate,
+            forced,
+            widened,
+        } = decision
+        else {
+            panic!("{decision:?}");
+        };
+        (grant, estimate, forced, widened)
+    }
+
+    /// The plan an admitted unit runs on.
+    fn run_plan(
+        decision: &AdmissionDecision,
+        plan: &crate::cpu_share::UnitCpuPlan,
+    ) -> crate::cpu_share::UnitCpuPlan {
+        match decision {
+            AdmissionDecision::Admit { widened, .. } => widened.map_or(*plan, |w| w.plan(plan)),
+            AdmissionDecision::Defer { .. } => panic!("{decision:?}"),
+        }
+    }
+
+    /// The route price amendment's acceptance unit: a full-hour unit of
+    /// 137,262,256 rows on the default share of 3 of 8 cores, first attempt.
+    /// Its `k = 3` and `k = 2` grants keep the two-level price, past the
+    /// 2,160 s limit. Its `k = 1` grant on 3 cores is priced by the route
+    /// model at 3 spill and 3 range workers, 947.1 s, inside the limit, so
+    /// it is admitted there with reason `share`, not forced, not exclusive,
+    /// holding the whole merge budget, and not counted as widened. With a
+    /// route refusal recorded for its bucket it is priced by the two-level
+    /// model, 6,096.6 s on the share and 5,200.6 s on all 8 cores, and is
+    /// force-admitted on all 8 with reason `deadline_widening`.
+    #[test]
+    fn a_full_hour_route_unit_is_admitted_on_the_share_at_the_route_price() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
+        let limit = hour_limit();
+        close(limit, 2_160.0);
+        let clock = FixedClock::new(0);
+        let (pacing, config, plan) = default_share(&clock);
+        let shape = run_c_shape();
+        let price = |grant: &UnitGrant, route_model: bool| {
+            unit_estimate(&config, &shape, None, FULL_HOUR_ROWS, grant, route_model)
+        };
+
+        // (a) Grants of k of 2 or more keep the two-level price, past the limit.
+        for units in [3, 2] {
+            let at = price(&grant_for(BUDGET, 3, units), true);
+            assert_eq!(at.model, EstimateModel::TwoLevel, "k = {units}");
+            assert_eq!(grant_for(BUDGET, 3, units).core_share, 1);
+            close(at.secs, 8_963.8);
+            assert!(at.secs > limit, "k = {units}: {at:?}");
+        }
+
+        // (b) Admitted at k = 1 on the share's 3 cores at the route price.
+        let k1 = grant_for(BUDGET, 3, 1);
+        let decision = decide_run_c(&config, &logs_bucket(1), FULL_HOUR_ROWS, &plan);
+        let (grant, estimate, forced, widened) = admitted_parts(decision);
+        assert!(!forced, "{decision:?}");
+        assert_eq!(widened, None);
+        assert_eq!(grant, k1);
+        assert_eq!(estimate.model, EstimateModel::Route);
+        assert_eq!(
+            (
+                estimate.spill_workers,
+                estimate.range_workers,
+                estimate.level1_workers,
+                estimate.level2_workers
+            ),
+            (3, 3, 0, 0)
+        );
+        let route = route_unit_estimate(&config, shape.per_input, FULL_HOUR_ROWS, &k1)
+            .expect("the route sizes the unit");
+        assert_eq!(estimate.secs.to_bits(), route.secs.to_bits());
+        let rows = FULL_HOUR_ROWS as f64;
+        assert_eq!(
+            estimate.secs.to_bits(),
+            (rows * 13.1 / 3.0 / 1e6 + rows * 7.6 / 3.0 / 1e6).to_bits()
+        );
+        close(estimate.secs, 947.1);
+        assert!(estimate.secs <= limit);
+
+        // (c) admit_unit runs it on the plan unchanged.
+        let widened_before = compaction_deadline_widened_total();
+        let (ticket, admitted) =
+            admit_run_c(&config, &logs_bucket(1), FULL_HOUR_ROWS, false, &plan);
+        assert_eq!(admitted.cpu, plan);
+        assert_eq!(admitted.cpu.reason.label(), "share");
+        assert_eq!((admitted.cpu.cores, admitted.cpu.usable_cores), (3, 8));
+        assert_eq!(admitted.grant, k1);
+        assert_eq!(admitted.model, EstimateModel::Route);
+        let admission = pacing.admission.as_ref().expect("admission on");
+        {
+            let running = lock_running(&admission.running);
+            assert_eq!(running.units.len(), 1);
+            assert!(!running.units[0].exclusive);
+            assert_eq!(running.units[0].grant.ceiling, BUDGET);
+        }
+        assert_eq!(compaction_deadline_widened_total(), widened_before);
+        drop(ticket);
+
+        // (d) A bucket with a route refusal keeps the two-level price.
+        let refused = logs_bucket(2);
+        note_route_refused(&with_run_deadline(&config, &clock, &refused));
+        assert!(pacing.route_refused(&refused));
+        let decision = decide_run_c(&config, &refused, FULL_HOUR_ROWS, &plan);
+        let wide_plan = run_plan(&decision, &plan);
+        let (grant, estimate, forced, widened) = admitted_parts(decision);
+        let widened = widened.expect("widened");
+        assert!(forced, "{decision:?}");
+        assert_eq!(estimate.model, EstimateModel::TwoLevel);
+        assert_eq!((widened.fits, widened.route), (false, false));
+        assert_eq!(wide_plan, plan.deadline_widened(8));
+        assert_eq!(grant, grant_for(BUDGET, 8, 1));
+        close(widened.share_secs, 6_096.6);
+        close(estimate.secs, 5_200.6);
+        assert_eq!(
+            estimate.secs.to_bits(),
+            price(&grant_for(BUDGET, 8, 1), false).secs.to_bits()
+        );
+        let (_ticket, next) = admit_run_c(&config, &refused, FULL_HOUR_ROWS, false, &plan);
+        assert_eq!(next.cpu, plan.deadline_widened(8));
+        assert_eq!(compaction_deadline_widened_total() - widened_before, 1);
+    }
+
+    /// The route price changes no unit's grant or cores. On the 3-of-8 and
+    /// 2-of-8 plans, for units of 3,000 to 900,000,000 rows, `decide_unit`
+    /// gives the grant and the plan cores that pricing every grant with the
+    /// two-level model gives; the reason or the forced flag moves for the
+    /// 58,171,403 and 137,262,256 rows on 3-of-8. 33,000,000 rows still fit
+    /// the two-level price at `k = 3` (2,155.05 s on 1 core), so units of
+    /// that size and smaller still run three at a time. A unit whose `k = 1`
+    /// route price fits waits with reason `no_slots` while a smaller unit
+    /// runs, and one that fits at no grant waits with reason `estimate`.
+    #[test]
+    fn route_pricing_changes_no_grant() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
+        let limit = hour_limit();
+        let shape = run_c_shape();
+        let table: [u64; 8] = [
+            3_000,
+            20_000_000,
+            33_000_000,
+            40_000_000,
+            RAMP_HOUR_ROWS,
+            FULL_HOUR_ROWS,
+            313_043_479,
+            900_000_000,
+        ];
+
+        // (a) The table.
+        for (fraction, cores) in [
+            (crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE, 3),
+            (QUARTER_SHARE, 2),
+        ] {
+            let clock = FixedClock::new(0);
+            let pacing = Arc::new(share_pacing(&clock, fraction));
+            let config = route_config(&pacing, true, true);
+            let plan = pacing.plan_unit_cpu();
+            assert_eq!((plan.cores, plan.usable_cores), (cores, 8));
+            let (_, max_units) = admission_limits(&config, &plan);
+            let mut moved = Vec::new();
+            for (at, rows) in table.into_iter().enumerate() {
+                let now = decide_run_c(&config, &logs_bucket(at as u32 + 1), rows, &plan);
+                let before = decide_admission_under_plan(
+                    &[],
+                    max_units,
+                    &plan,
+                    BUDGET,
+                    limit,
+                    true,
+                    |g, _| unit_estimate(&config, &shape, None, rows, g, false),
+                );
+                let (now_plan, before_plan) = (run_plan(&now, &plan), run_plan(&before, &plan));
+                let (now_grant, _, now_forced, _) = admitted_parts(now);
+                let (before_grant, _, before_forced, _) = admitted_parts(before);
+                assert_eq!(now_grant, before_grant, "{cores} cores, {rows} rows");
+                assert_eq!(
+                    (now_plan.cores, now_plan.usable_cores),
+                    (before_plan.cores, before_plan.usable_cores),
+                    "{cores} cores, {rows} rows"
+                );
+                if (now_plan.reason, now_forced) != (before_plan.reason, before_forced) {
+                    moved.push(rows);
+                }
+            }
+            if cores == 3 {
+                assert!(
+                    moved.contains(&RAMP_HOUR_ROWS) && moved.contains(&FULL_HOUR_ROWS),
+                    "{moved:?}"
+                );
+            }
+        }
+
+        // (b) Literals on 3-of-8.
+        let clock = FixedClock::new(0);
+        let (pacing, config, plan) = default_share(&clock);
+        let price = |rows: u64, grant: &UnitGrant, route_model: bool| {
+            unit_estimate(&config, &shape, None, rows, grant, route_model)
+        };
+        let decision = decide_run_c(&config, &logs_bucket(1), 33_000_000, &plan);
+        assert_eq!(run_plan(&decision, &plan), plan);
+        let (grant, estimate, forced, _) = admitted_parts(decision);
+        assert!(!forced);
+        assert_eq!(grant, grant_for(BUDGET, 3, 3));
+        assert_eq!(estimate.model, EstimateModel::TwoLevel);
+        assert_eq!((estimate.level1_workers, estimate.level2_workers), (1, 1));
+        let r = 33_000_000_f64;
+        assert_eq!(
+            estimate.secs.to_bits(),
+            (r * 0.86 / 1e6 + (r * 28.2 / 0.9 / 1e6 + r * 29.8 / 0.9 / 1e6)).to_bits()
+        );
+        close(estimate.secs, 2_155.05);
+
+        let (grant, estimate, ..) =
+            admitted_parts(decide_run_c(&config, &logs_bucket(2), 3_000, &plan));
+        assert_eq!(grant, grant_for(BUDGET, 3, 3));
+        assert_eq!(estimate.model, EstimateModel::TwoLevel);
+
+        let k3 = grant_for(BUDGET, 3, 3);
+        let k1 = grant_for(BUDGET, 3, 1);
+        assert!(price(40_000_000, &k3, true).secs > limit);
+        close(price(40_000_000, &k3, true).secs, 2_612.2);
+        let (grant, estimate, forced, _) =
+            admitted_parts(decide_run_c(&config, &logs_bucket(3), 40_000_000, &plan));
+        assert!(!forced);
+        assert_eq!(grant, k1);
+        assert_eq!(estimate.model, EstimateModel::Route);
+        close(estimate.secs, 276.0);
+
+        let at_k3 = route_unit_estimate(&config, shape.per_input, RAMP_HOUR_ROWS, &k3)
+            .expect("the route sizes the unit at k = 3");
+        assert_eq!((at_k3.spill_workers, at_k3.range_workers), (1, 1));
+        close(at_k3.secs, 1_204.1);
+        assert!(at_k3.secs <= limit);
+        let two_level_k3 = price(RAMP_HOUR_ROWS, &k3, true);
+        assert_eq!(two_level_k3.model, EstimateModel::TwoLevel);
+        assert!(two_level_k3.secs > limit, "{two_level_k3:?}");
+        let decision = decide_run_c(&config, &logs_bucket(4), RAMP_HOUR_ROWS, &plan);
+        assert_eq!(run_plan(&decision, &plan), plan);
+        let (grant, estimate, forced, _) = admitted_parts(decision);
+        assert!(!forced);
+        assert_eq!(grant, k1);
+        assert_eq!(estimate.model, EstimateModel::Route);
+        let r = RAMP_HOUR_ROWS as f64;
+        assert_eq!(
+            estimate.secs.to_bits(),
+            (r * 13.1 / 3.0 / 1e6 + r * 7.6 / 3.0 / 1e6).to_bits()
+        );
+        close(estimate.secs, 401.4);
+
+        // (c) Two small units run side by side at k = 3.
+        let admission = pacing.admission.as_ref().expect("admission on");
+        let (small, first) = admit_run_c(&config, &logs_bucket(10), 3_000, false, &plan);
+        assert_eq!(first.grant, k3);
+        let (beside, second) = admit_run_c(&config, &logs_bucket(11), 3_000, false, &plan);
+        assert_eq!(second.grant, k3);
+        assert_eq!(lock_running(&admission.running).units.len(), 2);
+        drop(beside);
+
+        // (d) Waiting, while a 3,000-row unit runs at k = 3.
+        let waits =
+            |rows: u64, bucket: u32| match decide_run_c(&config, &logs_bucket(bucket), rows, &plan)
+            {
+                AdmissionDecision::Defer {
+                    reason,
+                    estimate_secs,
+                } => (reason, estimate_secs),
+                admit => panic!("{rows}: {admit:?}"),
+            };
+        let (reason, secs) = waits(RAMP_HOUR_ROWS, 12);
+        assert_eq!(reason, AdmissionDeferReason::NoSlots);
+        close(secs, 401.4);
+        let (reason, secs) = waits(900_000_000, 13);
+        assert_eq!(reason, AdmissionDeferReason::Estimate);
+        close(secs, 6_210.0);
+        drop(small);
+        let (_ramp, ramp) = admit_run_c(&config, &logs_bucket(14), RAMP_HOUR_ROWS, false, &plan);
+        assert_eq!(ramp.grant, k1);
+        {
+            let running = lock_running(&admission.running);
+            assert_eq!(running.units.len(), 1);
+            assert!(!running.units[0].exclusive);
+            assert_eq!(running.units[0].grant.ceiling, BUDGET);
+        }
+        let (reason, _) = waits(3_000, 15);
+        assert_eq!(reason, AdmissionDeferReason::NoSlots);
+        drop(_ramp);
+
+        // (e) The census's entry decides as decide_unit does.
+        for (at, rows) in [33_000_000, RAMP_HOUR_ROWS].into_iter().enumerate() {
+            let direct = decide_admission_under_plan(
+                &[],
+                3,
+                &plan,
+                BUDGET,
+                limit,
+                true,
+                |g, route_model| unit_estimate(&config, &shape, None, rows, g, route_model),
+            );
+            assert_eq!(
+                direct,
+                decide_run_c(&config, &logs_bucket(20 + at as u32), rows, &plan),
+                "{rows}"
+            );
+        }
+    }
+
+    /// `share_route` applies where the `k = 1` route price passes the
+    /// 2,160 s limit: from 313,043,479 rows on a 3-core share and
+    /// 208,695,653 on a 2-core share with the unit CPU budget off, and from
+    /// 195,180,723 rows on a 3-core share with it on. Its widening's `fits`
+    /// is priced by the route model too: 208,695,653 rows fit on 3 cores of
+    /// the 2-of-8 plan, 834,782,608 on all 8, and 834,782,609 nowhere.
+    #[test]
+    fn share_route_starts_where_the_route_price_passes_the_limit() {
+        let limit = hour_limit();
+        let decide = |fraction: f64, budget: bool, rows: u64| {
+            let clock = FixedClock::new(0);
+            let pacing = Arc::new(share_pacing(&clock, fraction));
+            let config = CompactorConfig {
+                rlog_unit_cpu_budget: budget,
+                ..route_config(&pacing, true, true)
+            };
+            assert!(crate::rlog::scatter_route_available(&config));
+            let plan = pacing.plan_unit_cpu();
+            let decision = decide_run_c(&config, &logs_bucket(1), rows, &plan);
+            let reason = run_plan(&decision, &plan).reason.label();
+            let (grant, estimate, forced, widened) = admitted_parts(decision);
+            assert_eq!(grant, grant_for(BUDGET, plan.cores, 1), "{rows}");
+            assert_eq!(estimate.model, EstimateModel::Route, "{rows}");
+            (
+                reason,
+                forced,
+                widened.map(|w| (w.cores, w.fits)),
+                estimate.secs,
+            )
+        };
+        let three = crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE;
+
+        let (reason, forced, widened, secs) = decide(three, false, 313_043_478);
+        assert_eq!((reason, forced, widened), ("share", false, None));
+        assert!(secs <= limit);
+        let (reason, forced, widened, secs) = decide(three, false, 313_043_479);
+        assert_eq!(
+            (reason, forced, widened),
+            ("share_route", true, Some((3, true)))
+        );
+        assert!(secs > limit);
+
+        let (reason, forced, widened, _) = decide(QUARTER_SHARE, false, 208_695_652);
+        assert_eq!((reason, forced, widened), ("share", false, None));
+        for (rows, fits) in [
+            (208_695_653, true),
+            (834_782_608, true),
+            (834_782_609, false),
+        ] {
+            let (reason, forced, widened, _) = decide(QUARTER_SHARE, false, rows);
+            assert_eq!(
+                (reason, forced, widened),
+                ("share_route", true, Some((2, fits))),
+                "{rows}"
+            );
+        }
+
+        let (reason, forced, widened, _) = decide(three, true, 195_180_722);
+        assert_eq!((reason, forced, widened), ("share", false, None));
+        let (reason, forced, widened, _) = decide(three, true, 195_180_723);
+        assert_eq!(
+            (reason, forced, widened.map(|(cores, _)| cores)),
+            ("share_route", true, Some(3))
+        );
+    }
+
+    /// Whole-machine plans keep the two-level price at every grant: under
+    /// idle widening, maintain mode and a share of 1.0, with the route
+    /// available, `decide_unit` decides each unit as `decide_admission` with
+    /// the two-level estimate does. 58,171,403 rows are force-admitted alone
+    /// at `k = 1` on 8 cores at 2,204.0 s, where the route model would price
+    /// that grant at 150.5 s. `decide_admission_under_plan` itself passes
+    /// the pricing closure a false flag on those plans.
+    #[test]
+    fn route_pricing_leaves_whole_machine_plans_alone() {
+        let limit = hour_limit();
+        let clock = FixedClock::new(0);
+        let idle = share_pacing(&clock, QUARTER_SHARE);
+        clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
+        let plans = [
+            idle.plan_unit_cpu(),
+            crate::cpu_share::plan_unit_cpu(None, 8),
+            share_pacing(&clock, 1.0).plan_unit_cpu(),
+        ];
+        assert_eq!(
+            plans.map(|p| p.reason),
+            [
+                crate::cpu_share::CpuShareReason::IdleWidening,
+                crate::cpu_share::CpuShareReason::MaintainMode,
+                crate::cpu_share::CpuShareReason::Share,
+            ]
+        );
+        let pacing = Arc::new(share_pacing(&FixedClock::new(0), QUARTER_SHARE));
+        let config = route_config(&pacing, true, true);
+        assert!(crate::rlog::scatter_route_available(&config));
+        let shape = run_c_shape();
+        for plan in &plans {
+            assert_eq!((plan.cores, plan.usable_cores), (8, 8));
+            let (cores, max_units) = admission_limits(&config, plan);
+            for rows in [3_000, RAMP_HOUR_ROWS, FULL_HOUR_ROWS] {
+                let two_level = estimate_at(&shape, None, rows);
+                let expected = decide_admission(&[], max_units, cores, BUDGET, limit, &two_level);
+                let decision = decide_run_c(&config, &logs_bucket(1), rows, plan);
+                assert_eq!(decision, expected, "{plan:?} {rows}");
+                let (_, estimate, ..) = admitted_parts(decision);
+                assert_eq!(estimate.model, EstimateModel::TwoLevel, "{plan:?} {rows}");
+
+                let route_when_asked = |g: &UnitGrant, route_model: bool| {
+                    if route_model {
+                        UnitEstimate {
+                            secs: estimate_route_secs(
+                                rows,
+                                g.core_share,
+                                g.core_share,
+                                g.core_share,
+                            ),
+                            model: EstimateModel::Route,
+                            level1_workers: 0,
+                            level2_workers: 0,
+                            spill_workers: g.core_share,
+                            range_workers: g.core_share,
+                        }
+                    } else {
+                        two_level(g)
+                    }
+                };
+                let direct = decide_admission_under_plan(
+                    &[],
+                    max_units,
+                    plan,
+                    BUDGET,
+                    limit,
+                    true,
+                    route_when_asked,
+                );
+                let (_, estimate, ..) = admitted_parts(direct);
+                assert_eq!(estimate.model, EstimateModel::TwoLevel, "{plan:?} {rows}");
+                assert_eq!(direct, expected, "{plan:?} {rows}");
+            }
+        }
+        let decision = decide_run_c(&config, &logs_bucket(1), RAMP_HOUR_ROWS, &plans[1]);
+        let (grant, estimate, forced, widened) = admitted_parts(decision);
+        assert!(forced);
+        assert_eq!(widened, None);
+        assert_eq!(grant, grant_for(BUDGET, 8, 1));
+        close(estimate.secs, 2_204.0);
+        close(estimate_route_secs(RAMP_HOUR_ROWS, 8, 8, 8), 150.5);
+    }
+
+    /// The route model prices only a one-unit grant, at the workers the
+    /// route sizes from the shape's largest input. A largest input of 8 GiB
+    /// holds the spill to 2 workers on a 3-core grant; one of 22 GiB, above
+    /// the 20 GiB ceiling, is refused by the route's sizing, so the grant
+    /// keeps the two-level price and the unit is decided as with a
+    /// two-level closure.
+    #[test]
+    fn unit_estimate_sizes_the_route_from_the_shape() {
+        const ROWS: u64 = FULL_HOUR_ROWS;
+        let gib = 1u64 << 30;
+        let limit = hour_limit();
+        let clock = FixedClock::new(0);
+        let (_pacing, config, plan) = default_share(&clock);
+        let k1 = grant_for(BUDGET, 3, 1);
+        let r = ROWS as f64;
+
+        let large = crate::rlog::Level1Shape {
+            per_input: 8 * gib,
+            ..run_c_shape()
+        };
+        let at = unit_estimate(&config, &large, None, ROWS, &k1, true);
+        assert_eq!(at.model, EstimateModel::Route);
+        assert_eq!((at.spill_workers, at.range_workers), (2, 3));
+        assert_eq!(
+            at.secs.to_bits(),
+            (r * 13.1 / 2.0 / 1e6 + r * 7.6 / 3.0 / 1e6).to_bits()
+        );
+
+        let refused = crate::rlog::Level1Shape {
+            per_input: 22 * gib,
+            ..run_c_shape()
+        };
+        assert!(route_unit_estimate(&config, refused.per_input, ROWS, &k1).is_none());
+        let at = unit_estimate(&config, &refused, None, ROWS, &k1, true);
+        assert_eq!(at.model, EstimateModel::TwoLevel);
+        assert_eq!(
+            at.secs.to_bits(),
+            unit_estimate(&config, &refused, None, ROWS, &k1, false)
+                .secs
+                .to_bits()
+        );
+        let (_, max_units) = admission_limits(&config, &plan);
+        let forwarded = decide_admission_under_plan(
+            &[],
+            max_units,
+            &plan,
+            BUDGET,
+            limit,
+            true,
+            |g, route_model| unit_estimate(&config, &refused, None, ROWS, g, route_model),
+        );
+        let two_level =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, |g, _| {
+                unit_estimate(&config, &refused, None, ROWS, g, false)
+            });
+        assert_eq!(forwarded, two_level);
+
+        let shape = run_c_shape();
+        for units in [3, 2] {
+            let grant = grant_for(BUDGET, 3, units);
+            let at = unit_estimate(&config, &shape, None, ROWS, &grant, true);
+            assert_eq!(at.model, EstimateModel::TwoLevel, "k = {units}");
+            assert_eq!(
+                at.secs.to_bits(),
+                unit_estimate(&config, &shape, None, ROWS, &grant, false)
+                    .secs
+                    .to_bits(),
+                "k = {units}"
+            );
+        }
+        let whole = unit_estimate(&config, &shape, None, ROWS, &grant_for(BUDGET, 8, 1), true);
+        assert_eq!(whole.model, EstimateModel::Route);
+        assert_eq!((whole.spill_workers, whole.range_workers), (8, 8));
+        let off = unit_estimate(&config, &shape, None, ROWS, &k1, false);
+        assert_eq!(off.model, EstimateModel::TwoLevel);
+    }
+
+    /// A lifetime abandon of a run admitted on a route model estimate and
+    /// planned `share` records `route_priced_abandoned`, at a deadline check
+    /// and at the after-plan estimate check, and after the bucket's learned
+    /// state was evicted between the admit and the abandon. The bucket's
+    /// next attempt is priced by the two-level model and widened to all 8
+    /// cores, forced, at 5,200.6 s.
+    #[test]
+    fn a_lifetime_abandon_of_a_route_priced_share_run_is_recorded() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
+        let clock = FixedClock::new(0);
+        let (pacing, config, plan) = default_share(&clock);
+        let admission = pacing.admission.as_ref().expect("admission on");
+
+        // At a deadline check.
+        let bucket = logs_bucket(1);
+        let (ticket, first) = admit_run_c(&config, &bucket, FULL_HOUR_ROWS, false, &plan);
+        assert_eq!(first.cpu, plan);
+        assert_eq!(first.model, EstimateModel::Route);
+        let run = admitted_unit_run(&config, &clock, &bucket, &first);
+        let reason = DeadlineAbandonReason::BeforePartPut;
+        let before = compaction_deadline_abandoned_total(reason);
+        assert!(check_run_deadline(&run, reason).is_ok());
+        clock.set(config.max_compaction_lifetime_ns + 1);
+        assert!(check_run_deadline(&run, reason).is_err());
+        assert_eq!(compaction_deadline_abandoned_total(reason) - before, 1);
+        drop(ticket);
+        clock.set(0);
+        assert!(pacing.route_priced_abandoned(&bucket));
+        assert!(!pacing.share_route_abandoned(&bucket));
+        assert!(!pacing.route_refused(&bucket));
+        let decision = decide_run_c(&config, &bucket, FULL_HOUR_ROWS, &plan);
+        assert_eq!(run_plan(&decision, &plan), plan.deadline_widened(8));
+        let (grant, estimate, forced, _) = admitted_parts(decision);
+        assert!(forced);
+        assert_eq!(grant, grant_for(BUDGET, 8, 1));
+        assert_eq!(estimate.model, EstimateModel::TwoLevel);
+        close(estimate.secs, 5_200.6);
+        let widened_before = compaction_deadline_widened_total();
+        let (ticket, next) = admit_run_c(&config, &bucket, FULL_HOUR_ROWS, false, &plan);
+        assert_eq!(next.cpu, plan.deadline_widened(8));
+        assert_eq!(compaction_deadline_widened_total() - widened_before, 1);
+        drop(ticket);
+
+        // At the after-plan estimate check.
+        let bucket = logs_bucket(2);
+        let (ticket, first) = admit_run_c(&config, &bucket, FULL_HOUR_ROWS, false, &plan);
+        assert_eq!(first.model, EstimateModel::Route);
+        let run = admitted_unit_run(&config, &clock, &bucket, &first);
+        assert!(estimate_unit_levels_secs(FULL_HOUR_ROWS, 3, 1, 3) > LIFETIME_SECS);
+        let reason = DeadlineAbandonReason::EstimateAfterPlan;
+        let before = compaction_deadline_abandoned_total(reason);
+        assert!(check_unit_estimate_after_plan(&run, None, FULL_HOUR_ROWS, 3, 1, 3).is_err());
+        assert_eq!(compaction_deadline_abandoned_total(reason) - before, 1);
+        drop(ticket);
+        assert!(pacing.route_priced_abandoned(&bucket));
+        assert!(!pacing.share_route_abandoned(&bucket));
+
+        // After the bucket's learned state is evicted.
+        let bucket = logs_bucket(3);
+        let (ticket, first) = admit_run_c(&config, &bucket, FULL_HOUR_ROWS, false, &plan);
+        assert_eq!(first.model, EstimateModel::Route);
+        let run = admitted_unit_run(&config, &clock, &bucket, &first);
+        for shard in 1_000..1_000 + LEARNED_UNITS_CAP as u32 {
+            learn(admission, &logs_bucket(shard), |_| {});
+        }
+        assert!(learned_unit(admission, &bucket).is_none());
+        clock.set(config.max_compaction_lifetime_ns + 1);
+        assert!(check_run_deadline(&run, DeadlineAbandonReason::BetweenLevels).is_err());
+        drop(ticket);
+        assert!(pacing.route_priced_abandoned(&bucket));
+    }
+
+    /// A unit planned `share` on the route price whose parts are PUT inside
+    /// the lifetime and whose publish finds it past: the bucket of
+    /// [`share_route_abandon_then_widened`] against a 2.0 ms limit, where
+    /// its 150 rows price at 1.5525 ms by the route model at `k = 1` on the
+    /// share's 2 cores. Publish abandons the run, which records
+    /// `route_priced_abandoned`, and the bucket's next attempt is planned
+    /// `deadline_widening` on all 8 cores, publishes, and is counted as
+    /// widened.
+    #[tokio::test]
+    async fn a_route_priced_share_unit_abandoned_at_publish_is_widened_next() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        fn part_put(report: &RunRequestReport) -> bool {
+            report.part_put.requests > 0
+        }
+        assert!((estimate_route_secs(150, 2, 2, 2) - 0.001_552_5).abs() < 1e-9);
+        let (first, second, pacing) =
+            abandon_then_widened("route-priced-publish", part_put, None, 0.002, "share").await;
+        assert!(
+            matches!(
+                first.outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Abandoned,
+                    ..
+                }
+            ),
+            "{:?}",
+            first.outcome
+        );
+        assert!(first.report.part_put.requests > 0, "the parts were PUT");
+        assert!(
+            first.log.contains("abandoning without publish"),
+            "{}",
+            first.log
+        );
+        let plan_line = first
+            .log
+            .lines()
+            .find(|l| l.contains("compaction unit planned under a CPU share"))
+            .expect("plan line");
+        assert_eq!(log_value(plan_line, "estimate_model"), "route");
+        assert_eq!(
+            (first.share_cores.as_deref(), first.deadline_fits.as_deref()),
+            (None, None)
+        );
+        assert_eq!(
+            (second.reason.as_str(), second.cores.as_str()),
+            ("deadline_widening", "8")
+        );
+        assert!(
+            matches!(
+                second.outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{:?}",
+            second.outcome
+        );
+        let bucket = logs_bucket(SHARD);
+        assert!(pacing.route_priced_abandoned(&bucket));
+        assert!(!pacing.share_route_abandoned(&bucket));
+        assert!(!pacing.route_refused(&bucket));
+    }
+
+    /// A unit whose `k = 1` route price fits: the 100-row unit of
+    /// [`a_route_unit_held_on_the_share_logs_deadline_fits_true`] against a
+    /// 2.0 ms limit, with no learned shape. Its plan line says `share` on
+    /// the share's 2 cores at `k = 1`, `estimate_model` `route` and
+    /// `estimate_secs` 1.035 ms, and carries no widening field; no
+    /// forced-admit warn line is logged and the widened counter does not
+    /// move.
+    #[tokio::test]
+    async fn a_route_priced_unit_logs_its_estimate_and_model() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let (text, widened) = route_unit_on_the_share(0.002, "route-priced-logs", false).await;
+        assert_eq!(widened, 0);
+        assert!(
+            !text.contains("compaction admitted a unit whose estimate passes the admission limit"),
+            "{text}"
+        );
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("compaction unit planned under a CPU share"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert_eq!(log_value(line, "cpu_share_reason"), "share");
+        assert_eq!(log_value(line, "cpu_share_cores"), "2");
+        assert_eq!(log_value(line, "unit_concurrency"), "1");
+        assert_eq!(log_value(line, "unit_core_share"), "2");
+        assert_eq!(log_value(line, "admitted"), "true");
+        assert_eq!(log_value(line, "estimate_model"), "route");
+        let secs: f64 = log_value(line, "estimate_secs").parse().expect("seconds");
+        assert!((secs - 0.001_035).abs() < 1e-6, "{line}");
+        for absent in [
+            " share_cores=",
+            " share_estimate_secs=",
+            " widened_estimate_secs=",
+            " deadline_fits=",
+        ] {
+            assert!(!line.contains(absent), "{absent} in {line}");
+        }
     }
 }
