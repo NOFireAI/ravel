@@ -1351,6 +1351,7 @@ mod tests {
             "malloc_usable_report",
             "my_crate::freeze",
             "premallocate",
+            "dlmalloc",
             "ravel_ingest::buffer::push",
             "alloc::vec::Vec<T>::push",
             "__rust_alloc::helper",
@@ -1398,6 +1399,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[cfg(feature = "profiling")]
     #[inline(never)]
     fn spin_for_the_leaf_order_test(iterations: u64) -> u64 {
         // Plain operators only, so no callee can be the leaf even unoptimised.
