@@ -438,6 +438,55 @@ fn spill_sizing(
     }
 }
 
+/// The spill sizing ([`spill_sizing`]) and the build sizing
+/// ([`build_sizing`]) of a route run under `ceiling` on `share` cores, with
+/// `largest_input` the largest input's group price and the configured knobs
+/// of `config`. The spill is sized first, so a unit both stages refuse
+/// reports the spill's refusal. [`RoutePlan::new`] and
+/// [`predicted_route_workers`] both size through it.
+fn route_sizing(
+    config: &CompactorConfig,
+    tuning: &RouteTuning,
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+) -> std::result::Result<((usize, u64, WorkerBound), BuildSizing), ScatterRefusal> {
+    let spill_configured = SpillConfigured {
+        workers: config.rlog_scatter_spill_workers,
+        group_memory_bytes: config.rlog_scatter_group_memory_bytes,
+    };
+    let spill = spill_sizing(ceiling, share, largest_input, spill_configured, tuning)?;
+    let build = build_sizing(
+        ceiling,
+        config.rlog_memory_target_bytes(),
+        share,
+        config.level2_workers,
+        config.rlog_scatter_encode_tasks,
+    )?;
+    Ok((spill, build))
+}
+
+/// The spill workers and range workers the route would run a unit with
+/// under a resident `ceiling` and a core `share` the caller gives, sized as
+/// [`RoutePlan::new`] sizes them, with the route's tuning
+/// ([`route_tuning`]). `None` when either stage's sizing refuses with
+/// [`ScatterRefusal::WorkerMemory`].
+///
+/// `largest_input` stands in for what the route sizes the spill on, the
+/// largest input's decoded group price ([`input_estimate`]). A smaller
+/// figure gives at least as many spill workers, never fewer; the range
+/// workers do not read it.
+pub(super) fn predicted_route_workers(
+    config: &CompactorConfig,
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+) -> Option<(usize, usize)> {
+    let ((spill_workers, _, _), build) =
+        route_sizing(config, &route_tuning(), ceiling, share, largest_input).ok()?;
+    Some((spill_workers, build.range_workers))
+}
+
 /// How one route run is sized, from the unit's core share and resident
 /// ceiling `U`.
 #[derive(Debug, Clone)]
@@ -499,15 +548,11 @@ impl RoutePlan {
         let usable = usable_cores();
         let share = config.unit_core_share(usable);
         let ceiling = config.merge_resident_ceiling();
-        let spill_configured = SpillConfigured {
-            workers: config.rlog_scatter_spill_workers,
-            group_memory_bytes: config.rlog_scatter_group_memory_bytes,
-        };
-        let (spill_workers, group_memory_bytes, spill_bound) =
-            spill_sizing(ceiling, share, largest_input, spill_configured, tuning)?;
+        let ((spill_workers, group_memory_bytes, spill_bound), build) =
+            route_sizing(config, tuning, ceiling, share, largest_input)?;
         let group_bound = if tuning
             .group_memory_bytes
-            .or(spill_configured.group_memory_bytes)
+            .or(config.rlog_scatter_group_memory_bytes)
             .is_some()
         {
             WorkerBound::Configured
@@ -516,13 +561,6 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
-        let build = build_sizing(
-            ceiling,
-            config.rlog_memory_target_bytes(),
-            share,
-            config.level2_workers,
-            config.rlog_scatter_encode_tasks,
-        )?;
         let encode_bound = if config.rlog_scatter_encode_tasks.is_some() {
             WorkerBound::Configured
         } else if build.encode_tasks == share.max(1) {

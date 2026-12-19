@@ -1179,16 +1179,30 @@ pub(crate) fn route_estimate_past_lifetime(
     core_share: usize,
 ) -> Option<EstimatePastLifetime> {
     let (_, deadline) = run_admission(config)?;
-    let route_secs = if config.rlog_unit_cpu_budget {
-        estimate_budgeted_route_secs(rows, spill_workers, core_share)
-    } else {
-        estimate_route_secs(rows, spill_workers, range_workers, core_share)
-    };
+    let route_secs = route_model_secs(config, rows, spill_workers, range_workers, core_share);
     let estimate = finish_estimate(deadline, route_secs);
     estimate.past_lifetime().then(|| EstimatePastLifetime {
         finish_ms: (estimate.finish_secs() * 1e3).ceil() as u64,
         lifetime_ms: u64::try_from(estimate.lifetime_ns / 1_000_000).unwrap_or(0),
     })
+}
+
+/// The route model's seconds for the scatter route's spill and build:
+/// [`estimate_budgeted_route_secs`] at `spill_workers` on `core_share` cores
+/// with [`CompactorConfig::rlog_unit_cpu_budget`] on, else
+/// [`estimate_route_secs`] at `spill_workers` and `range_workers`.
+fn route_model_secs(
+    config: &CompactorConfig,
+    rows: u64,
+    spill_workers: usize,
+    range_workers: usize,
+    core_share: usize,
+) -> f64 {
+    if config.rlog_unit_cpu_budget {
+        estimate_budgeted_route_secs(rows, spill_workers, core_share)
+    } else {
+        estimate_route_secs(rows, spill_workers, range_workers, core_share)
+    }
 }
 
 /// The deadline a run's in-merge checks compare against; set per run on the
@@ -1518,6 +1532,60 @@ pub fn unit_estimate(
         level1_workers,
         level2_workers,
     }
+}
+
+/// One unit's scatter route estimate under one grant, with the worker
+/// counts it priced ([`route_unit_estimate`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteUnitEstimate {
+    pub secs: f64,
+    pub spill_workers: usize,
+    pub range_workers: usize,
+}
+
+/// The predicted wall seconds of the scatter route's spill and build, after
+/// its plan, for a unit of `rows` input rows under `grant`: the spill and
+/// range workers the route would size at the grant's ceiling and core share
+/// ([`crate::rlog::predicted_route_workers`]), priced at the grant's core
+/// share by the route model the route's own lifetime check uses
+/// ([`route_estimate_past_lifetime`]: [`estimate_route_secs`], or
+/// [`estimate_budgeted_route_secs`] under
+/// [`CompactorConfig::rlog_unit_cpu_budget`]). `None` when the route's
+/// sizing refuses the unit at that grant. It reads no clock and no pacing or
+/// learned state.
+///
+/// `largest_input` is the listing's largest stored size, which is below the
+/// decoded group price the route sizes its spill on, so the spill workers
+/// here are at or above the route's own and the seconds at or below.
+///
+/// Admission does not call it: [`decide_unit`] prices every unit with
+/// [`unit_estimate`]'s two-level model. Issue #5328 tracks pricing a
+/// route-built unit with this one there.
+///
+/// Measured against three units only, each on a 3-core share with no CPU
+/// budget: measured plan-to-built wall over this estimate is 0.912 to
+/// 0.924, inside the band of 0.85 to 1.00 that
+/// `route_estimate_prices_the_ramp_hour_share_route_unit` holds it to. The
+/// model under-predicts units that ran on more than 3 cores: four units on
+/// 4 cores took 1.20 to 1.24 of it and one on 8 cores 2.11. No unit under
+/// the CPU budget has been measured against it.
+pub fn route_unit_estimate(
+    config: &CompactorConfig,
+    largest_input: u64,
+    rows: u64,
+    grant: &UnitGrant,
+) -> Option<RouteUnitEstimate> {
+    let (spill_workers, range_workers) = crate::rlog::predicted_route_workers(
+        config,
+        grant.ceiling,
+        grant.core_share,
+        largest_input,
+    )?;
+    Some(RouteUnitEstimate {
+        secs: route_model_secs(config, rows, spill_workers, range_workers, grant.core_share),
+        spill_workers,
+        range_workers,
+    })
 }
 
 /// A unit's place among the running units; released on drop, so an error
