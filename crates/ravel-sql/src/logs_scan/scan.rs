@@ -1378,11 +1378,15 @@ impl LogScanStream {
     /// pipeline off.
     ///
     /// On a full drain (issue #5335) the next segments come from the shared
-    /// queue once `work` is empty: the queue's head is claimed only when it
-    /// is a ranged open, tested and taken under the queue's one lock, and a
-    /// claimed segment then belongs to this partition exactly as an owned
-    /// one does. A whole-object head stays in the queue for whichever
-    /// partition takes it next.
+    /// queue once `work` is empty: the queue's head is claimed only while
+    /// the queue holds more segments than the round has partitions and the
+    /// head is a ranged open, both tested and the head taken under the
+    /// queue's one lock. The last partitions-many segments are left for
+    /// partitions to take when they need their next one, so every partition
+    /// gets a first segment and a prefetch never takes work an idle
+    /// partition could start. A claimed segment then belongs to this
+    /// partition exactly as an owned one does. A whole-object head stays in
+    /// the queue for whichever partition takes it next.
     fn top_up_prefetch(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
         if !self.current_by_chunk || self.prefetch_pool.is_off() {
             return Ok(());
@@ -1402,9 +1406,13 @@ impl LogScanStream {
                 }
                 let next = match self.work.pop_front() {
                     Some(next) => Some(next),
-                    None => self.queue.as_ref().and_then(|queue| {
-                        queue.take_next_if(|next| self.ctx.open_by_column_chunk(&next.seg))
-                    }),
+                    None => match (self.queue.as_ref(), self.round.as_ref()) {
+                        (Some(queue), Some(round)) => queue
+                            .take_next_if(round.partitions(), |next| {
+                                self.ctx.open_by_column_chunk(&next.seg)
+                            }),
+                        _ => None,
+                    },
                 };
                 let Some(next) = next else {
                     break;
