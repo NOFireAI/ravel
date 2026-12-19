@@ -7122,16 +7122,17 @@ fn render_maintain_safety_family(
         out,
         "ravel_maintain_compaction_deadline_widened_total",
         "RLOG compaction units planned past --maintain-cpu-share for their deadline, summed over \
-         every signal since process start (issue #3853). A unit whose wall-time estimate fits \
-         the admission limit at no grant on the share's cores runs alone, with the whole merge \
-         budget, on the least core count above the share at which it fits, or on every usable \
-         core when it fits at none and cannot take the scatter route. Its plan line logs \
+         every signal since process start (issue #3853). Counted are units planned \
+         deadline_widening: units whose wall-time estimate fits the admission limit at no grant \
+         on the share's cores and that cannot take the scatter route. Each runs alone, with the \
+         whole merge budget, on the least core count above the share at which it fits, or on \
+         every usable core when it fits at none. Its plan line logs \
          cpu_share_reason=\"deadline_widening\" with the cores chosen and the share's cores, and \
-         each admitted attempt is counted. A unit that fits at no core count and can take the \
-         scatter route stays on the share's cores (cpu_share_reason=\"share_route\") and is not \
-         counted; an attempt of its bucket planned deadline_widening after a route refusal or a \
-         lifetime abandon of that run is counted. It does not move in --mode maintain or for a \
-         unit planned while ingest is idle.",
+         each admitted attempt is counted. A unit that can take the scatter route stays on the \
+         share's cores (cpu_share_reason=\"share_route\") whether or not a count above the share \
+         would fit, and is not counted; an attempt of its bucket planned deadline_widening \
+         after a route refusal or a lifetime abandon of that run is counted. It does not move \
+         in --mode maintain or for a unit planned while ingest is idle.",
         "counter",
     );
     write_sample(
@@ -18184,10 +18185,18 @@ mod tests {
             "# HELP ravel_maintain_compaction_deadline_widened_total RLOG compaction units planned \
              past --maintain-cpu-share for their deadline"
         ));
+        // Issue #5325: only a unit that cannot take the scatter route is
+        // widened and counted.
         assert!(body.contains(
-            "stays on the share's cores (cpu_share_reason=\"share_route\") and is not counted; \
-             an attempt of its bucket planned deadline_widening after a route refusal or a \
-             lifetime abandon of that run is counted."
+            "Counted are units planned deadline_widening: units whose wall-time estimate fits \
+             the admission limit at no grant on the share's cores and that cannot take the \
+             scatter route."
+        ));
+        assert!(body.contains(
+            "A unit that can take the scatter route stays on the share's cores \
+             (cpu_share_reason=\"share_route\") whether or not a count above the share would \
+             fit, and is not counted; an attempt of its bucket planned deadline_widening after \
+             a route refusal or a lifetime abandon of that run is counted."
         ));
         assert!(body.contains("# TYPE ravel_maintain_compaction_deadline_widened_total counter\n"));
         assert!(

@@ -494,13 +494,14 @@ pub fn compaction_admission_deferred_total(reason: AdmissionDeferReason) -> u64 
 static DEADLINE_WIDENED: AtomicU64 = AtomicU64::new(0);
 
 /// Units this process admitted past their CPU share for their deadline since
-/// it started (issue #3853): planned with reason `deadline_widening`, on the
-/// least cores above the share at which a lone unit's estimate fits the
-/// admission limit, or on the whole machine when it fits at none and cannot
-/// take the scatter route. A unit held on the share for the route (reason
-/// `share_route`) is not counted. An attempt of its bucket planned
-/// `deadline_widening` after the route refused it or its lifetime abandoned
-/// it is.
+/// it started (issue #3853): planned with reason `deadline_widening`, units
+/// that fit at no grant on the share's cores and cannot take the scatter
+/// route, on the least cores above the share at which a lone unit's estimate
+/// fits the admission limit, or on the whole machine when it fits at none. A
+/// unit that can take the route is held on the share (reason `share_route`)
+/// whether or not a count above the share would fit, and is not counted. An
+/// attempt of its bucket planned `deadline_widening` after the route refused
+/// it or its lifetime abandoned it is.
 pub fn compaction_deadline_widened_total() -> u64 {
     DEADLINE_WIDENED.load(Ordering::Relaxed)
 }
@@ -1314,9 +1315,10 @@ pub struct UnitEstimate {
 
 /// A unit planned under its CPU share that fits the admission limit at no
 /// grant on the share's cores (issue #3853). It runs alone on `cores`: the
-/// least count above the share at which a lone unit fits; else, `fits`
-/// false, the share's cores when it can take the scatter route (`route`),
-/// or the usable cores when it cannot.
+/// share's cores when it can take the scatter route (`route`); else the
+/// least count above the share at which a lone unit fits, or the usable
+/// cores when it fits at none. `fits` is whether some count above the share
+/// fits, for a unit held on the share too.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeadlineWidening {
     share_cores: usize,
@@ -1417,20 +1419,21 @@ fn decide_admission(
 }
 
 /// [`decide_admission`] on `cpu`'s cores, with deadline widening (issue
-/// #3853): when a unit planned under the share (reason `share`, below the
-/// usable cores) fits at no grant on the share's cores and nothing else
-/// runs, the decision that would force-admit it at the share instead admits
-/// it alone at `k = 1` on the least core count above the share, up to the
-/// usable cores, at which its estimate fits `limit_secs`. When it fits at
-/// none and `route` says it can take the scatter route, it is force-admitted
-/// on the share's cores, where the merge calls the route when the unit's
-/// geometry sends it to the two-level merge and the route's own checks
-/// decide whether the route builds it; when it cannot, it is force-admitted
-/// on the usable cores, as with no share. [`decide_unit`] passes `route`
-/// false for a bucket with a route refusal or a `share_route` lifetime
-/// abandon recorded. A unit planned on the whole machine, or one that
-/// fits at some grant on the share's cores, is decided exactly as
-/// [`decide_admission`] decides it.
+/// #3853): a unit planned under the share (reason `share`, below the usable
+/// cores) that fits at no grant on the share's cores while nothing else runs
+/// is decided by `route`. When `route` says it can take the scatter route, it
+/// is force-admitted alone on the share's cores at `k = 1`, whether or not a
+/// count above the share would fit; the merge calls the route when the unit's
+/// geometry sends it to the two-level merge, and the route's own checks
+/// decide whether the route builds it. When it cannot, it is admitted alone
+/// at `k = 1` on the least core count above the share, up to the usable
+/// cores, at which its estimate fits `limit_secs`, or force-admitted on the
+/// usable cores when it fits at none, as with no share. The upward search
+/// runs in both cases: the widening's `fits` says whether some count above
+/// the share fits. [`decide_unit`] passes `route` false for a bucket with a
+/// route refusal or a `share_route` lifetime abandon recorded. A unit planned
+/// on the whole machine, or one that fits at some grant on the share's
+/// cores, is decided exactly as [`decide_admission`] decides it.
 pub fn decide_admission_under_plan(
     running: &[RunningUnit],
     max_units: usize,
@@ -1462,24 +1465,25 @@ pub fn decide_admission_under_plan(
             route,
         })
     };
-    for cores in cpu.cores + 1..=cpu.usable_cores {
+    let fits_above = (cpu.cores + 1..=cpu.usable_cores).find_map(|cores| {
         let grant = grant_for(budget, cores, 1);
         let unit = estimate(&grant);
-        if unit.secs <= limit_secs {
-            return AdmissionDecision::Admit {
-                grant,
-                estimate: unit,
-                forced: false,
-                widened: widening(cores, true, false),
-            };
-        }
-    }
+        (unit.secs <= limit_secs).then_some((cores, grant, unit))
+    });
     if route {
         return AdmissionDecision::Admit {
             grant: share_grant,
             estimate: at_share,
             forced: true,
-            widened: widening(cpu.cores, false, true),
+            widened: widening(cpu.cores, fits_above.is_some(), true),
+        };
+    }
+    if let Some((cores, grant, unit)) = fits_above {
+        return AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: false,
+            widened: widening(cores, true, false),
         };
     }
     let grant = grant_for(budget, cpu.usable_cores, 1);
@@ -6188,9 +6192,11 @@ mod pacing_tests {
     /// Issue #3853 deadline widening, on 8 cores at a share of 2. A unit
     /// sized like run D (117,000,000 rows, its stream estimate known)
     /// predicts 3,870.6 s alone on the share's 2 cores and 2,614.0 s on 3,
-    /// both past the 2,160 s limit, and 1,985.6 s on 4: it is planned alone
-    /// on 4 cores, not force-admitted on 2 and not widened to the whole
-    /// machine's 8 (1,204.5 s).
+    /// both past the 2,160 s limit, and 1,985.6 s on 4. When it cannot take
+    /// the scatter route it is planned alone on 4 cores, not force-admitted
+    /// on 2 and not widened to the whole machine's 8 (1,204.5 s). When it
+    /// can (issue #5325), it is held on the share's 2 cores with reason
+    /// `share_route`, forced, and its widening's `fits` is true.
     #[test]
     fn deadline_widening_plans_run_d_at_the_least_cores_that_fit() {
         let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
@@ -6215,13 +6221,8 @@ mod pacing_tests {
             "{at_share:?}"
         );
 
-        // A count above the share fits, so the route makes no difference.
         let decision =
             decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, false, &estimate);
-        assert_eq!(
-            decision,
-            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, &estimate)
-        );
         let AdmissionDecision::Admit {
             grant,
             estimate: unit,
@@ -6232,7 +6233,10 @@ mod pacing_tests {
             panic!("{decision:?}");
         };
         assert_eq!(widened.cores, 4);
-        assert_eq!((widened.share_cores, widened.fits), (2, true));
+        assert_eq!(
+            (widened.share_cores, widened.fits, widened.route),
+            (2, true, false)
+        );
         close(widened.share_secs, 3_870.6);
         assert_eq!(grant, grant_for(BUDGET, 4, 1));
         assert_eq!(
@@ -6251,6 +6255,162 @@ mod pacing_tests {
         let run = planned_run(&four_units(), wide, &grant);
         assert_eq!(run.unit_core_share(8), 4);
         assert_eq!(run_c_workers(&run, 8), (4, 4));
+
+        // With the route, the same unit is held on the share's 2 cores.
+        let held =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, &estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: true,
+            widened: Some(widened),
+        } = held
+        else {
+            panic!("{held:?}");
+        };
+        assert_eq!(grant, grant_for(BUDGET, 2, 1));
+        close(unit.secs, 3_870.6);
+        assert_eq!(
+            (
+                widened.cores,
+                widened.share_cores,
+                widened.route,
+                widened.fits
+            ),
+            (2, 2, true, true)
+        );
+        close(widened.share_secs, 3_870.6);
+        let run_plan = widened.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 2, crate::cpu_share::CpuShareReason::ShareRoute)
+        );
+    }
+
+    /// Issue #5325, at the default share of 3 of 8 cores while ingest is
+    /// active. The 160k arm's first ramp-hour unit was priced at 2,226.0 s
+    /// on the share's 3 cores and 2,095.2 s on 4, against the 2,160 s limit.
+    /// The estimate is injected per core share; only those two figures come
+    /// from the measurement, the rest are chosen so that no `k` above 1
+    /// fits on the share and every count above 4 fits. (a) A unit that can
+    /// take the scatter route is held alone on the share's 3 cores with
+    /// reason `share_route`, forced, though 4 cores would fit. (b) One that
+    /// cannot is widened to 4 with reason `deadline_widening`. (c) With
+    /// ingest idle past the idle period the plan is `idle_widening` on 8 and
+    /// no widening is attempted.
+    #[test]
+    fn a_ramp_hour_route_unit_is_held_on_the_share() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        close(limit, 2_160.0);
+        let estimate = |grant: &UnitGrant| UnitEstimate {
+            secs: match grant.core_share {
+                1 => 6_000.0,
+                2 => 3_000.0,
+                3 => 2_226.0,
+                4 => 2_095.2,
+                _ => 2_000.0,
+            },
+            level1_workers: grant.core_share,
+            level2_workers: grant.core_share,
+        };
+        assert!(estimate(&grant_for(BUDGET, 3, 1)).secs > limit);
+        assert!(estimate(&grant_for(BUDGET, 4, 1)).secs <= limit);
+        let clock = FixedClock::new(0);
+        let pacing = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let plan = pacing.plan_unit_cpu();
+        assert_eq!(
+            (plan.usable_cores, plan.cores, plan.reason),
+            (8, 3, crate::cpu_share::CpuShareReason::Share)
+        );
+        assert!(plan.limited());
+        let (_, max_units) = admission_limits(&four_units(), &plan);
+        assert_eq!(max_units, 3);
+
+        // (a) The route: held on the share's 3 cores, forced.
+        let held =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced,
+            widened: Some(widened),
+        } = held
+        else {
+            panic!("{held:?}");
+        };
+        assert!(forced, "{held:?}");
+        assert_eq!(grant, grant_for(BUDGET, 3, 1));
+        close(unit.secs, 2_226.0);
+        assert_eq!(
+            (
+                widened.share_cores,
+                widened.cores,
+                widened.route,
+                widened.fits
+            ),
+            (3, 3, true, true)
+        );
+        close(widened.share_secs, 2_226.0);
+        let run_plan = widened.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 3, crate::cpu_share::CpuShareReason::ShareRoute)
+        );
+        assert_eq!(run_plan.reason.label(), "share_route");
+
+        // (b) No route: widened to 4, the least count that fits.
+        let wide =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, false, estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced,
+            widened: Some(widened),
+        } = wide
+        else {
+            panic!("{wide:?}");
+        };
+        assert!(!forced, "{wide:?}");
+        assert_eq!(grant, grant_for(BUDGET, 4, 1));
+        close(unit.secs, 2_095.2);
+        assert_eq!(
+            (
+                widened.share_cores,
+                widened.cores,
+                widened.route,
+                widened.fits
+            ),
+            (3, 4, false, true)
+        );
+        close(widened.share_secs, 2_226.0);
+        let run_plan = widened.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 4, crate::cpu_share::CpuShareReason::DeadlineWidening)
+        );
+        assert_eq!(run_plan.reason.label(), "deadline_widening");
+
+        // (c) Ingest idle: the whole machine, decided as with no share.
+        clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
+        let idle = pacing.plan_unit_cpu();
+        assert_eq!(
+            (idle.usable_cores, idle.cores, idle.reason),
+            (8, 8, crate::cpu_share::CpuShareReason::IdleWidening)
+        );
+        let (cores, max_units) = admission_limits(&four_units(), &idle);
+        for route in [false, true] {
+            let decision =
+                decide_admission_under_plan(&[], max_units, &idle, BUDGET, limit, route, estimate);
+            assert_eq!(
+                decision,
+                decide_admission(&[], max_units, cores, BUDGET, limit, estimate),
+                "{route}"
+            );
+            assert!(
+                matches!(decision, AdmissionDecision::Admit { widened: None, .. }),
+                "{route} {decision:?}"
+            );
+        }
     }
 
     /// A unit that fits at the share is not widened: 60,000,000 rows predict
@@ -6445,8 +6605,9 @@ mod pacing_tests {
     /// on the share's 2 cores with reason `share_route`, the grant `k = 1`
     /// on 2 cores and its estimate there, and registered exclusive; it is
     /// not counted as widened. The same unit with its stream estimate known
-    /// fits on 4 cores, and deadline widening plans it there with or
-    /// without the route.
+    /// fits on 4 cores (1,985.6 s) but can take the route, so it is held on
+    /// the share's 2 cores too (3,870.6 s), with `fits` true, and is not
+    /// counted as widened either.
     #[test]
     fn share_route_holds_a_first_attempt_on_the_share_when_no_count_fits() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
@@ -6517,9 +6678,14 @@ mod pacing_tests {
         );
         drop(ticket);
 
+        let widened_before = compaction_deadline_widened_total();
         let (_ticket, known) = admit_run_c(&config, &logs_bucket(3), 117_000_000, true, &plan);
-        assert_eq!(known.cpu, plan.deadline_widened(4));
-        close(known.estimate_secs, 1_985.6);
+        assert_eq!(known.cpu, plan.share_route());
+        assert_eq!(known.grant, grant_for(BUDGET, 2, 1));
+        close(known.estimate_secs, 3_870.6);
+        let held = known.widened.expect("held on the share");
+        assert_eq!((held.fits, held.route), (true, true));
+        assert_eq!(compaction_deadline_widened_total(), widened_before);
     }
 
     /// Without the route, the previous rule stands: with the switch off,
@@ -7125,6 +7291,7 @@ mod pacing_tests {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
         };
+        assert!(!crate::rlog::scatter_route_available(&config));
         assert_eq!(config.merge_cursor_budget_bytes, BUDGET);
         let admission = pacing.admission.as_ref().expect("admission on");
         let big = logs_bucket(1);
@@ -7362,6 +7529,7 @@ mod pacing_tests {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
         };
+        assert!(!crate::rlog::scatter_route_available(&config));
         let outcome = compact_bucket(&store, &clock, &config, &bucket)
             .await
             .expect("compact");
@@ -7400,5 +7568,100 @@ mod pacing_tests {
             (secs("widened_estimate_secs") - 0.001_697).abs() < 1e-6,
             "{line}"
         );
+    }
+
+    /// Issue #5325: the unit of
+    /// [`a_deadline_widened_unit_logs_its_cores_and_estimates`], with the
+    /// scatter route on and a scratch root, is held on the share's 2 cores
+    /// though it fits on 4 (3.308 ms on 2, 1.697 ms on 4, against the 2.0 ms
+    /// limit). Its plan line says `share_route` with `deadline_fits` true and
+    /// no widened estimate, it logs the forced-admit warn line, it publishes,
+    /// and the deadline-widened counter does not move.
+    #[tokio::test]
+    async fn a_route_unit_held_on_the_share_logs_deadline_fits_true() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let log = super::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let store = MemoryStore::new();
+        seed_bucket(&store, 1, 2, 50, 4).await;
+        let clock = FixedClock::new(sealed_now_ns());
+        let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+            clock.clone(),
+        )));
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(0.002 / LIFETIME_SECS, Some(8))
+                .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                    QUARTER_SHARE,
+                    crate::cpu_share::DEFAULT_INGEST_IDLE,
+                    activity,
+                )),
+        );
+        let bucket = logs_bucket(1);
+        learn(
+            pacing.admission.as_ref().expect("admission on"),
+            &bucket,
+            |l| {
+                l.shape = Some(run_c_shape());
+                l.stream_estimate = Some(RUN_C_STREAM_ESTIMATE);
+            },
+        );
+        let dir = fresh_scratch("held-on-the-share");
+        let config = CompactorConfig {
+            unit_pacing: Some(Arc::clone(&pacing)),
+            rlog_scatter_route: true,
+            scratch_dir: Some(dir.clone()),
+            ..four_units()
+        };
+        assert!(crate::rlog::scatter_route_available(&config));
+        let widened_before = compaction_deadline_widened_total();
+        let outcome = compact_bucket(&store, &clock, &config, &bucket)
+            .await
+            .expect("compact");
+        let widened_after = compaction_deadline_widened_total();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(widened_after, widened_before);
+
+        let bytes = log.0.lock().expect("log buffer lock").clone();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("compaction admitted a unit whose estimate passes the admission limit"),
+            "{text}"
+        );
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("compaction unit planned under a CPU share"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert_eq!(log_value(line, "cpu_share_reason"), "share_route");
+        assert_eq!(log_value(line, "cpu_share_cores"), "2");
+        assert_eq!(log_value(line, "share_cores"), "2");
+        assert_eq!(log_value(line, "usable_cores"), "8");
+        assert_eq!(log_value(line, "unit_concurrency"), "1");
+        assert_eq!(log_value(line, "unit_core_share"), "2");
+        assert_eq!(log_value(line, "deadline_fits"), "true");
+        let share_secs: f64 = log_value(line, "share_estimate_secs")
+            .parse()
+            .expect("seconds");
+        assert!((share_secs - 0.003_308).abs() < 1e-6, "{line}");
+        assert!(!line.contains("widened_estimate_secs="), "{line}");
     }
 }

@@ -1326,11 +1326,14 @@ pub struct Cli {
     /// of 8 that was the default before. A unit derives its spill, range,
     /// encode and level worker counts from its part of the share, and at most
     /// as many units as the share has cores run at once. A logs or audit unit
-    /// whose estimate fits its limit at no grant on the share runs alone on
-    /// the least core count above the share at which it fits, or, when it
-    /// fits at none, on the share's cores where the scatter route can take it
-    /// (the default) and on the whole machine where it cannot
-    /// (`--no-maintain-rlog-scatter`, or no scratch directory). The share
+    /// whose estimate fits its limit at no grant on the share stays alone on
+    /// the share's cores where the scatter route can take it (the default).
+    /// Where it cannot (`--no-maintain-rlog-scatter`, no scratch directory,
+    /// a stored-size segment target below the memory split target, or a
+    /// bucket for which admission remembers a route refusal or a lifetime
+    /// abandon of a `share_route` run), it runs alone on the least
+    /// core count above the share at which it fits, or on the whole machine
+    /// when it fits at none. The share
     /// needs unit admission: with
     /// `--no-maintain-unit-admission` it is off, and a value below 1.0 given
     /// with that flag is refused at startup. 1.0 gives the units the whole

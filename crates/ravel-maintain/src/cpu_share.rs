@@ -87,18 +87,19 @@ pub enum CpuShareReason {
     IdleWidening,
     /// No policy is installed, as in `--mode maintain`: the whole machine.
     MaintainMode,
-    /// Ingest was active, but a lone unit's estimate fits the admission limit
-    /// at no grant on the share's cores: the least cores above the share at
-    /// which it fits, or the whole machine when it fits at none and cannot
-    /// take the scatter route.
+    /// Ingest was active, a lone unit's estimate fits the admission limit at
+    /// no grant on the share's cores, and the unit cannot take the scatter
+    /// route: the least cores above the share at which it fits, or the whole
+    /// machine when it fits at none.
     DeadlineWidening,
     /// Ingest was active, a lone unit's estimate fits the admission limit at
-    /// no core count up to the whole machine, and the route is available to
-    /// it (switched on and configured, with no route refusal and no
+    /// no grant on the share's cores, and the route is available to it
+    /// (switched on and configured, with no route refusal and no
     /// `share_route` lifetime abandon recorded for its bucket): the share's
-    /// cores, alone. The merge calls the route there when the unit's
-    /// geometry sends it to the two-level merge, and the route's own checks
-    /// decide whether the route builds it.
+    /// cores, alone, whether or not a count above the share would fit. The
+    /// merge calls the route there when the unit's geometry sends it to the
+    /// two-level merge, and the route's own checks decide whether the route
+    /// builds it.
     ShareRoute,
 }
 
