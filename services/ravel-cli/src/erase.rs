@@ -1447,6 +1447,22 @@ async fn chain_answer(
     ))
 }
 
+/// Why a bucket's superseded set may miss something the request's rewrites
+/// superseded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gap {
+    /// Nothing bounds what is missing: every entry in the bucket that may
+    /// hold the request's rows reads unknown, and the bucket gets one
+    /// unknown of its own.
+    Strict(String),
+    /// Every listed record read and decoded, at least one rewrite applied
+    /// the request, and the only records gone are at the old end of the
+    /// applying rewrites' chains, below them, as the superseded-input sweep
+    /// leaves a bucket after the protection horizon. Each entry is checked
+    /// on its own: it clears when its chain reaches an applying rewrite.
+    Truncated(String),
+}
+
 /// What the completion's buckets say the request's rewrites superseded.
 #[derive(Debug, Default)]
 struct Superseded {
@@ -1456,6 +1472,9 @@ struct Superseded {
     /// Buckets whose superseded set could not be enumerated in full, with the
     /// reason. Read only through [`Superseded::gap`].
     incomplete: BTreeMap<(u32, u32), String>,
+    /// Buckets whose applying chains end at a record the sweep removed, and
+    /// nothing else is short. Read only through [`Superseded::gap`].
+    truncated: BTreeMap<(u32, u32), String>,
     /// Buckets whose every LIST page was read.
     listed: BTreeSet<(u32, u32)>,
     /// Set when the completion names no bucket: then nothing says where the
@@ -1467,23 +1486,26 @@ struct Superseded {
 
 impl Superseded {
     /// Why `objects` may miss something the request's rewrites superseded in
-    /// `bucket`: the completion names no bucket, the bucket's set is
-    /// incomplete, or its rewrite records were never listed. `None` only
-    /// when the bucket was listed and its set enumerated in full.
-    fn gap(&self, (shard, hour): (u32, u32)) -> Option<String> {
+    /// `bucket`: strict when the completion names no bucket, the bucket's set
+    /// is incomplete, or its rewrite records were never listed; truncated when
+    /// only the old end of its applying chains is gone. `None` only when the
+    /// bucket was listed and its set enumerated in full.
+    fn gap(&self, (shard, hour): (u32, u32)) -> Option<Gap> {
         if self.unenumerable {
-            return Some(NO_COMPLETION_BUCKET_REASON.to_string());
+            return Some(Gap::Strict(NO_COMPLETION_BUCKET_REASON.to_string()));
         }
         if let Some(reason) = self.incomplete.get(&(shard, hour)) {
-            return Some(reason.clone());
+            return Some(Gap::Strict(reason.clone()));
         }
         if !self.listed.contains(&(shard, hour)) {
-            return Some(format!(
+            return Some(Gap::Strict(format!(
                 "the completion does not name shard {shard} hour {hour}, so its rewrite records \
                  were not listed"
-            ));
+            )));
         }
-        None
+        self.truncated
+            .get(&(shard, hour))
+            .map(|reason| Gap::Truncated(reason.clone()))
     }
 
     /// Mark `bucket`'s set incomplete; the first reason given is kept.
@@ -1491,11 +1513,14 @@ impl Superseded {
         self.incomplete.entry(bucket).or_insert_with(reason);
     }
 
-    /// The buckets whose set is incomplete, each with its reason.
+    /// The buckets with a strict gap, each with its reason.
     fn incomplete_buckets(&self) -> impl Iterator<Item = ((u32, u32), String)> + '_ {
         self.incomplete
             .keys()
-            .filter_map(|bucket| self.gap(*bucket).map(|reason| (*bucket, reason)))
+            .filter_map(|bucket| match self.gap(*bucket) {
+                Some(Gap::Strict(reason)) => Some((*bucket, reason)),
+                Some(Gap::Truncated(_)) | None => None,
+            })
     }
 
     fn add_l0_inputs(
@@ -1602,7 +1627,7 @@ async fn gather_superseded(
             }
         };
         out.listed.insert((shard, hour));
-        let mut applying = 0u64;
+        let mut present: Vec<(String, Box<RewriteRecord>)> = Vec::new();
         for meta in &listed {
             match keys::partition_bucket_entry(&meta.key) {
                 Ok(keys::BucketEntry::RewriteRecord(_)) => {}
@@ -1643,18 +1668,24 @@ async fn gather_superseded(
                     continue;
                 }
             };
-            if !record
+            present.push((meta.key.clone(), record));
+        }
+        let applies = |record: &RewriteRecord| {
+            record
                 .drops
                 .iter()
                 .any(|d| names_request(&d.request_id, request_id))
-            {
-                continue;
-            }
-            applying += 1;
-            let applying_key = meta.key.clone();
-            out.add_l0_inputs(shard, hour, &record.inputs, &applying_key);
+        };
+        // Every key on an applying rewrite's chain, the rewrite included.
+        let mut on_applying_chain: HashSet<String> = HashSet::new();
+        // Each applying rewrite and the key gone at the old end of its chain.
+        let mut ends: Vec<(String, Option<String>)> = Vec::new();
+        for (applying_key, record) in present.iter().filter(|(_, r)| applies(r)) {
+            on_applying_chain.insert(applying_key.clone());
+            out.add_l0_inputs(shard, hour, &record.inputs, applying_key);
             let mut next = record.superseded_record_key.clone();
             let mut depth = 0usize;
+            let mut gone = None;
             while !next.is_empty() {
                 depth += 1;
                 if depth > MAX_CHAIN_DEPTH {
@@ -1667,41 +1698,41 @@ async fn gather_superseded(
                 }
                 match cache.load(store, &next).await {
                     ChainLoad::Rewrite(older) => {
+                        on_applying_chain.insert(next.clone());
                         out.add_l1_parts(
                             older.shard,
                             older.ingest_hour_bucket,
                             &older.input_set_hash,
                             &older.parts,
-                            &applying_key,
+                            applying_key,
                         );
                         out.add_l0_inputs(
                             older.shard,
                             older.ingest_hour_bucket,
                             &older.inputs,
-                            &applying_key,
+                            applying_key,
                         );
                         next = older.superseded_record_key.clone();
                     }
                     ChainLoad::Compaction(older) => {
+                        on_applying_chain.insert(next.clone());
                         out.add_l1_parts(
                             older.shard,
                             older.ingest_hour_bucket,
                             &older.input_set_hash,
                             &older.parts,
-                            &applying_key,
+                            applying_key,
                         );
                         out.add_l0_inputs(
                             older.shard,
                             older.ingest_hour_bucket,
                             &older.inputs,
-                            &applying_key,
+                            applying_key,
                         );
                         next = older.superseded_record_key.clone();
                     }
                     ChainLoad::Missing => {
-                        out.mark_incomplete((shard, hour), || {
-                            format!("the chain of {applying_key} is truncated: {next} is gone")
-                        });
+                        gone = Some(next.clone());
                         break;
                     }
                     ChainLoad::Unreadable(reason) => {
@@ -1716,7 +1747,9 @@ async fn gather_superseded(
                     }
                 }
             }
+            ends.push((applying_key.clone(), gone));
         }
+        let applying = ends.len() as u64;
         if applying == 0 {
             out.mark_incomplete((shard, hour), || {
                 format!(
@@ -1726,8 +1759,107 @@ async fn gather_superseded(
             });
         }
         out.applying_rewrites += applying;
+        if let Some(reason) = old_end_truncation(
+            store,
+            cache,
+            &present,
+            &on_applying_chain,
+            &ends,
+            &mut out.could_not_read,
+        )
+        .await
+        {
+            match reason {
+                Ok(truncated) => {
+                    if !out.incomplete.contains_key(&(shard, hour)) {
+                        out.truncated.insert((shard, hour), truncated);
+                    }
+                }
+                Err(strict) => out.mark_incomplete((shard, hour), || strict),
+            }
+        }
     }
     out
+}
+
+/// Whether a bucket's applying chains end at a record that is gone, and if so
+/// whether that is the sweep's old-end truncation (`Ok`, with the reason the
+/// report gives) or a gap with no bound (`Err`). `None` when no applying
+/// chain reached a record that is gone.
+///
+/// The superseded-input sweep deletes a chain's own records oldest first, and
+/// a bucket's records form one chain, so after the sweep every applying
+/// rewrite's chain ends at the same gone key and every other listed rewrite
+/// record reaches an applying chain. Anything else means a record is gone
+/// above an applying rewrite, where the sweep does not delete.
+async fn old_end_truncation(
+    store: &dyn ObjectStoreBackend,
+    cache: &mut RecordCache,
+    present: &[(String, Box<RewriteRecord>)],
+    on_applying_chain: &HashSet<String>,
+    ends: &[(String, Option<String>)],
+    could_not_read: &mut Vec<Finding>,
+) -> Option<Result<String, String>> {
+    let (first_applying, gone) = ends
+        .iter()
+        .find_map(|(applying, gone)| gone.as_ref().map(|gone| (applying, gone)))?;
+    for (applying, end) in ends {
+        if end.as_ref() != Some(gone) {
+            return Some(Err(format!(
+                "the chain of {first_applying} ends at {gone}, which is gone, and the chain of \
+                 {applying}, which also applied the request, does not reach it, so {gone} may \
+                 sit above {applying}"
+            )));
+        }
+    }
+    for (key, record) in present {
+        if on_applying_chain.contains(key) {
+            continue;
+        }
+        let mut next = record.superseded_record_key.clone();
+        let mut depth = 0usize;
+        let reached = loop {
+            if on_applying_chain.contains(&next) {
+                break Ok(());
+            }
+            depth += 1;
+            if next.is_empty() || depth > MAX_CHAIN_DEPTH {
+                break Err(format!(
+                    "{gone} is gone, and the chain of {key} does not reach a rewrite that \
+                     applied the request, so a record between them may be gone"
+                ));
+            }
+            match cache.load(store, &next).await {
+                ChainLoad::Rewrite(older) => next = older.superseded_record_key.clone(),
+                ChainLoad::Compaction(older) => next = older.superseded_record_key.clone(),
+                ChainLoad::Missing => {
+                    break Err(format!(
+                        "{next}, on the chain of {key}, is gone above any rewrite that applied \
+                         the request"
+                    ));
+                }
+                ChainLoad::Unreadable(reason) => {
+                    break Err(format!(
+                        "{gone} is gone, and the chain of {key} cannot be followed: {reason}"
+                    ));
+                }
+                ChainLoad::CouldNotRead(reason) => {
+                    could_not_read.push(Finding::keyed(next.clone(), reason));
+                    break Err(format!(
+                        "{gone} is gone, and the chain of {key} cannot be followed: {next} \
+                         could not be read"
+                    ));
+                }
+            }
+        };
+        if let Err(reason) = reached {
+            return Some(Err(reason));
+        }
+    }
+    Some(Ok(format!(
+        "the sweep removed {gone}, at the old end of the chain of {first_applying}, which \
+         applied the request"
+    )))
 }
 
 /// Check (a): read the `.done`, then the `.dreq`. Returns the check, the
@@ -2085,9 +2217,12 @@ async fn verify_served_set(
                 )
                 .await
                 {
+                    // In a truncated bucket only records below the applying
+                    // rewrites are gone, so a chain that reaches one holds
+                    // nothing older than the rewrite.
                     ChainAnswer::Applied => match superseded.gap(id.bucket()) {
-                        None => check.rewritten += 1,
-                        Some(gap) => {
+                        None | Some(Gap::Truncated(_)) => check.rewritten += 1,
+                        Some(Gap::Strict(gap)) => {
                             check.findings.unknown.push(Finding::keyed(
                                 segment.data_object_key.clone(),
                                 format!(
@@ -2199,10 +2334,13 @@ fn shard_count_gap(used: u32, completion: &ErasureCompletion, head: &HeadShards)
 /// [`Superseded::gap`] and holds rows the request may cover. Also returns
 /// the shards HEAD speaks for, which the served-set check is cross-checked
 /// against.
+#[allow(clippy::too_many_arguments)]
 async fn verify_head(
     store: &dyn ObjectStoreBackend,
+    cache: &mut RecordCache,
     tenant_hash: &TenantHash,
     signal: Signal,
+    request_id: Uuid,
     completion: &ErasureCompletion,
     request: Option<&ErasureRequest>,
     superseded: &Superseded,
@@ -2348,7 +2486,7 @@ async fn verify_head(
             let Some(gap) = superseded.gap(id.bucket()) else {
                 continue;
             };
-            // Where the set is short, only what holds no row of the request
+            // Where the set is short, what holds no row of the request
             // clears: an hour opened after the request, or an event range
             // outside its window.
             let hour_start_ns =
@@ -2361,8 +2499,48 @@ async fn verify_head(
                 continue;
             }
             let (shard, hour) = id.bucket();
+            let display_key = entry_display_key(tenant_hash, signal, &id, entry);
+            let gap = match gap {
+                Gap::Strict(gap) => gap,
+                // Only records below the applying rewrites are gone: an entry
+                // whose chain reaches one also clears.
+                Gap::Truncated(gap) => {
+                    let answer = match id {
+                        ObjectId::L1 { input_set_hash, .. } => {
+                            chain_answer(
+                                store,
+                                cache,
+                                tenant_hash,
+                                signal,
+                                shard,
+                                hour,
+                                &input_set_hash,
+                                request_id,
+                            )
+                            .await
+                        }
+                        ObjectId::L0 { .. } => ChainAnswer::NotApplied(
+                            "it is an L0 object no applying rewrite on a listed chain superseded"
+                                .to_string(),
+                        ),
+                    };
+                    match answer {
+                        ChainAnswer::Applied => continue,
+                        ChainAnswer::NotApplied(why) | ChainAnswer::Unknown(why) => {
+                            format!("{gap}, and {why}")
+                        }
+                        ChainAnswer::CouldNotRead(why) => {
+                            check
+                                .findings
+                                .could_not_read
+                                .push(Finding::keyed(display_key, why));
+                            continue;
+                        }
+                    }
+                }
+            };
             check.findings.unknown.push(Finding::keyed(
-                entry_display_key(tenant_hash, signal, &id, entry),
+                display_key,
                 format!(
                     "HEAD part {} names it in shard {shard} hour {hour}, where {gap}; it is in \
                      the request's scope and its event range overlaps the request",
@@ -2444,8 +2622,10 @@ pub async fn verify(
             .await;
             let (head, head_shards) = verify_head(
                 store.as_ref(),
+                &mut cache,
                 &tenant_hash,
                 sig,
+                request_id,
                 done,
                 request.as_ref(),
                 &superseded,
@@ -4261,6 +4441,15 @@ mod verify_tests {
 
     /// [`put_done`] naming `(shard, hour)` buckets.
     async fn put_done_in(store: &dyn ObjectStoreBackend, buckets: &[(u32, u32)]) {
+        put_done_acknowledged(store, buckets, ACK_NS).await;
+    }
+
+    /// [`put_done_in`] with the acknowledgement time given.
+    async fn put_done_acknowledged(
+        store: &dyn ObjectStoreBackend,
+        buckets: &[(u32, u32)],
+        requested_unix_ns: i64,
+    ) {
         let record = ErasureCompletion {
             format_version: 1,
             tenant_hash: tenant_hash().0.to_vec(),
@@ -4276,8 +4465,8 @@ mod verify_tests {
                     dropped_count: 1,
                 })
                 .collect(),
-            requested_unix_ns: ACK_NS,
-            completed_unix_ns: ACK_NS + 2 * NS,
+            requested_unix_ns,
+            completed_unix_ns: requested_unix_ns + 2 * NS,
             deferral_cause: 0,
         };
         let key = keys::erasure_completion_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
@@ -5666,6 +5855,314 @@ mod verify_tests {
             assert_eq!(report.head.verdict, Verdict::Verified, "{signal:?}");
             assert_eq!(report.verdict, Verdict::Unknown);
             assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+        }
+    }
+
+    /// The input-set hash byte of compaction P, whose record the sweep removed.
+    const SWEPT: u8 = 0x5e;
+
+    /// The key of compaction record P in `hour`, which the store does not hold:
+    /// the superseded-input sweep deleted it after the protection horizon.
+    fn swept_compaction_key(hour: u32) -> String {
+        keys::compaction_record_key(
+            &tenant_hash(),
+            Signal::Metrics,
+            SHARD,
+            hour,
+            &hex::encode([SWEPT; 8]),
+        )
+        .unwrap()
+    }
+
+    /// Rewrite R in `hour`, which applied the request over compaction P; P's
+    /// record, its parts and its inputs are gone, as the sweep leaves them.
+    async fn put_swept_rewrite(store: &dyn ObjectStoreBackend, hour: u32) -> Rewrite {
+        put_rewrite(
+            store,
+            hour,
+            &[],
+            Some(&swept_compaction_key(hour)),
+            &[REQUEST],
+        )
+        .await
+    }
+
+    /// A HEAD entry for part 0 of P, with events inside the window.
+    fn swept_part_entry(hour: u32) -> SnapshotEntry {
+        SnapshotEntry {
+            level: 1,
+            shard: SHARD,
+            ingest_hour_bucket: hour,
+            writer_id: vec![SWEPT; 32],
+            writer_epoch: 0,
+            writer_seq: 0,
+            content_hash: vec![0x11; 32],
+            object_size: 10,
+            min_event_ts_ns: hour_ns(hour) + 100,
+            max_event_ts_ns: hour_ns(hour) + 200,
+            sample_count: 1,
+            series_count: 1,
+            segment_format_version: u32::from(ravel_segment::VERSION_V7),
+            created_unix_ns: ACK_NS - NS,
+            declared_column_stats: Vec::new(),
+        }
+    }
+
+    fn display_key(entry: &SnapshotEntry) -> String {
+        let id = object_id_of_entry(entry).unwrap();
+        entry_display_key(&tenant_hash(), Signal::Metrics, &id, entry)
+    }
+
+    /// Compaction P, then rewrite R applying the request with P as its
+    /// superseded record; after the protection horizon the sweep deleted P's
+    /// record and HEAD names only R's output. The store is erased, and it
+    /// verifies: the chain ends at P below R, so the bucket is truncated, not
+    /// short, and R's output clears in both checks.
+    #[tokio::test]
+    async fn swept_old_end_still_verifies() {
+        let mem = store();
+        let r = put_swept_rewrite(mem.as_ref(), H_OLD).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(mem.as_ref(), H_OLD, vec![r.entry()], Vec::new()).await;
+
+        let report = run(mem).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(counts(served), (1, 1, 0, 0));
+        assert_eq!(served.findings, Findings::default());
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Verified, "{head:?}");
+        assert_eq!(head.head_present, Some(true));
+        assert_eq!((head.parts_read, head.entries_checked), (1, 1));
+        assert_eq!(head.applying_rewrites, 1);
+        assert_eq!(head.superseded_objects, 0);
+        assert_eq!(head.findings, Findings::default());
+        assert_eq!(report.verdict, Verdict::Verified);
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+    }
+
+    /// The swept store of [`swept_old_end_still_verifies`] with HEAD still
+    /// naming P's part, in scope and in the window, beside R's output. P's
+    /// part is no output of R or of a record above R, so in the truncated
+    /// bucket it reads unknown in both checks while R's output clears; the
+    /// bucket itself gets no unknown of its own.
+    #[tokio::test]
+    async fn a_swept_bucket_whose_head_names_a_stale_part_reads_unknown() {
+        let mem = store();
+        let r = put_swept_rewrite(mem.as_ref(), H_OLD).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        let stale = swept_part_entry(H_OLD);
+        put_head(
+            mem.as_ref(),
+            H_OLD,
+            vec![r.entry(), stale.clone()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem).await;
+
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.entries_checked, 2);
+        assert!(head.findings.failed.is_empty());
+        assert!(head.findings.could_not_read.is_empty());
+        assert_eq!(keys_of(&head.findings.unknown), vec![display_key(&stale)]);
+        assert_eq!(head.findings.unknown.len(), 1, "{head:?}");
+        let reason = &head.findings.unknown[0].reason;
+        assert!(reason.contains("the sweep removed"), "{reason}");
+        assert!(reason.contains(&swept_compaction_key(H_OLD)), "{reason}");
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (2, 1, 0, 0));
+        assert_eq!(served.findings.unknown.len(), 1, "{served:?}");
+        assert!(served.findings.unknown[0].key.is_some(), "{served:?}");
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// R1 applied the request over raw inputs; R2, which also applied it,
+    /// names M as its superseded record, and M is gone while R1 is present.
+    /// The sweep deletes a chain's records oldest first, so a record gone
+    /// above R1 is no sweep's work: the bucket's gap is strict, HEAD gets one
+    /// unknown for the bucket and R2's output, which HEAD names, is not
+    /// counted rewritten.
+    #[tokio::test]
+    async fn a_missing_record_above_an_applying_rewrite_reads_the_bucket_unknown() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        let m = keys::rewrite_record_key(
+            &tenant_hash(),
+            Signal::Metrics,
+            SHARD,
+            H_OLD,
+            &hex::encode([0x6d; 8]),
+        )
+        .unwrap();
+        let r2 = put_rewrite(mem.as_ref(), H_OLD, &[], Some(&m), &[REQUEST]).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![r2.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem).await;
+
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.applying_rewrites, 2);
+        assert!(head.findings.failed.is_empty());
+        assert!(head.findings.could_not_read.is_empty());
+        assert_eq!(head.findings.unknown.len(), 2, "{head:?}");
+        assert_eq!(head.findings.unknown[0].key, None);
+        let reason = &head.findings.unknown[0].reason;
+        assert!(
+            reason.starts_with(&format!("shard {SHARD} hour {H_OLD}: ")),
+            "{reason}"
+        );
+        assert!(reason.contains(&format!("{m} may sit above")), "{reason}");
+        assert_eq!(keys_of(&head.findings.unknown), vec![rewrite_part_key(&r2)]);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (3, 0, 1, 1));
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// The swept store, but the GET of P fails other than not-found: that is
+    /// no evidence the sweep removed P, so the bucket's gap is strict. HEAD
+    /// gets the bucket's unknown and the read failure, R's output is not
+    /// counted rewritten, and the run exits could-not-read.
+    #[tokio::test]
+    async fn a_failed_read_at_the_old_end_is_not_truncation() {
+        let mem = store();
+        let r = put_swept_rewrite(mem.as_ref(), H_OLD).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(mem.as_ref(), H_OLD, vec![r.entry()], Vec::new()).await;
+        let p = swept_compaction_key(H_OLD);
+        let rule = Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+            .with_key_contains(p.clone());
+
+        let (report, fired) = run_faulted(mem, rule, Op::Get).await;
+
+        assert!(fired >= 1, "no fault fired");
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::CouldNotRead, "{head:?}");
+        assert_eq!(keys_of(&head.findings.could_not_read), vec![p.clone()]);
+        assert_eq!(head.findings.unknown.len(), 2, "{head:?}");
+        assert_eq!(head.findings.unknown[0].key, None);
+        assert_eq!(keys_of(&head.findings.unknown), vec![rewrite_part_key(&r)]);
+        assert!(
+            head.findings.unknown[0]
+                .reason
+                .contains(&format!("{p} could not be read")),
+            "{head:?}"
+        );
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::CouldNotRead, "{served:?}");
+        assert_eq!(counts(served), (1, 0, 0, 0));
+        assert_eq!(report.verdict, Verdict::CouldNotRead);
+        assert_eq!(report.exit_code, VERIFY_EXIT_COULD_NOT_READ);
+    }
+
+    /// The swept store beside a listed rewrite record that does not decode:
+    /// a listed record that cannot be read is a strict gap however the
+    /// applying chain ends, so HEAD reads the bucket unknown and the run
+    /// exits 3.
+    #[tokio::test]
+    async fn an_undecodable_record_beside_a_swept_chain_reads_the_bucket_unknown() {
+        let mem = store();
+        let r = put_swept_rewrite(mem.as_ref(), H_OLD).await;
+        let mut other = r.record.clone();
+        other.input_set_hash = vec![7u8; 32];
+        let corrupt_key = keys::rewrite_record_key_for(&other).unwrap();
+        mem.put(
+            &corrupt_key,
+            Bytes::from_static(b"\x01\x02"),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(mem.as_ref(), H_OLD, vec![r.entry()], Vec::new()).await;
+
+        let report = run(mem).await;
+
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.findings.unknown.len(), 2, "{head:?}");
+        assert_eq!(head.findings.unknown[0].key, None);
+        assert!(
+            head.findings.unknown[0].reason.contains(&corrupt_key),
+            "{head:?}"
+        );
+        assert_eq!(keys_of(&head.findings.unknown), vec![rewrite_part_key(&r)]);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (1, 0, 0, 0));
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// In a gap bucket, strict (the completion does not name it) or
+    /// truncated (its applying chain ends at a swept record), a HEAD entry
+    /// with events in the window is in scope when its hour opened no later
+    /// than the acknowledgement plus the allowance: at exactly that instant it
+    /// reads unknown, one nanosecond earlier acknowledgement puts it after the
+    /// scope and it clears.
+    #[tokio::test]
+    async fn a_gap_bucket_entry_clears_only_when_its_hour_opened_after_the_scope() {
+        const H_B: u32 = H_OLD + 30;
+        let allowance = CompactorConfig::default().clock_skew_allowance_ns;
+        assert!(allowance > 0);
+        for truncated in [false, true] {
+            for (requested, in_scope) in [
+                (hour_ns(H_B) - allowance, true),
+                (hour_ns(H_B) - allowance - 1, false),
+            ] {
+                let label = format!("truncated={truncated} requested={requested}");
+                let mem = store();
+                let stale = put_l0(mem.as_ref(), H_B, 0xB1, 1, hour_ns(H_OLD) + 30).await;
+                let mut entries = vec![stale.entry()];
+                if truncated {
+                    let r = put_swept_rewrite(mem.as_ref(), H_B).await;
+                    entries.push(r.entry());
+                    put_done_acknowledged(mem.as_ref(), &[(SHARD, H_B)], requested).await;
+                } else {
+                    let fx = seed(mem.as_ref()).await;
+                    entries.push(fx.rewrite.entry());
+                    put_done_acknowledged(mem.as_ref(), &[(SHARD, H_OLD)], requested).await;
+                }
+                put_head(mem.as_ref(), H_B, entries, Vec::new()).await;
+
+                let report = run(mem).await;
+
+                let head = &report.head;
+                assert_eq!(head.entries_checked, 2, "{label}: {head:?}");
+                assert!(head.findings.failed.is_empty(), "{label}: {head:?}");
+                assert!(head.findings.could_not_read.is_empty(), "{label}: {head:?}");
+                if in_scope {
+                    assert_eq!(head.verdict, Verdict::Unknown, "{label}: {head:?}");
+                    assert_eq!(
+                        keys_of(&head.findings.unknown),
+                        vec![stale.data_key.clone()],
+                        "{label}"
+                    );
+                    assert_eq!(head.findings.unknown.len(), 1, "{label}: {head:?}");
+                } else {
+                    assert_eq!(head.verdict, Verdict::Verified, "{label}: {head:?}");
+                    assert_eq!(head.findings, Findings::default(), "{label}");
+                }
+            }
         }
     }
 }
