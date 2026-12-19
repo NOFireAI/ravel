@@ -4728,6 +4728,210 @@ mod pacing_tests {
         }
     }
 
+    /// Issue #5328: [`route_unit_estimate`] against the ramp hour's eight
+    /// units built by the scatter route, on n2d-standard-8 nodes at 150k
+    /// and 160k lines/s with no CPU budget. Measured is the unit's wall from
+    /// its "compaction unit planned under a CPU share" line to its "scatter
+    /// route built the unit" line. Model is the estimate at `grant_for(BUDGET,
+    /// cores, 1)`, where the sizing gives spill and range workers equal to the
+    /// cores; the runs' own worker counts are not in the issue.
+    ///
+    /// | unit | cores | rows | measured s (source) | model s (source) | measured / model | in the band |
+    /// |---|---|---|---|---|---|---|
+    /// | 150k shard 2, share_route | 3 | 58,171,403 | 367.3 (#5328, from #5316 comment 7830812017) | 401.38 (computed here) | 0.915 | yes |
+    /// | 150k shard 3, share_route | 3 | 57,978,136 | 365.0 (#5328, from #5316 comment 7830812017) | 400.05 (computed here) | 0.912 | yes |
+    /// | 150k shard 1, share_route | 3 | 58,868,434 | 375.4 (#5328, from #5316 comment 7830812017) | 406.19 (computed here) | 0.924 | yes |
+    /// | 160k shard 2, deadline_widening | 4 | 50,118,150 | 315.6 (#5328, from #5316 comment 7830812017) | 259.36 (computed here) | 1.217 | no |
+    /// | 160k shard 0, deadline_widening | 4 | 48,724,719 | 303.6 (#5328, from #5316 comment 7830812017) | 252.15 (computed here) | 1.204 | no |
+    /// | 160k shard 3, deadline_widening | 4 | 49,949,467 | 319.0 (#5328, from #5316 comment 7830812017) | 258.49 (computed here) | 1.234 | no |
+    /// | 160k shard 1, deadline_widening | 4 | 50,715,606 | 325.5 (#5328, from #5316 comment 7830812017) | 262.45 (computed here) | 1.240 | no |
+    /// | 150k shard 0, deadline_widening | 8 | 56,558,945 | 308.6 (#5328, from #5316 comment 7830812017) | 146.35 (computed here) | 2.109 | no |
+    ///
+    /// The band is 0.85 to 1.00 of the model, for a unit on a 3-core share
+    /// with no CPU budget. Its measured content is the three share_route
+    /// rows, 0.912 to 0.924. The 0.85 lower edge is margin, predicted and
+    /// not measured. The 1.00 upper edge holds the model from
+    /// under-predicting there. Measured spans the route's plan as well as
+    /// its spill and build, which the model prices, so the spill-and-build
+    /// ratio is lower than the one shown. The five rows on 4 and 8 cores are
+    /// outside the band: the model under-predicts a unit that runs on more
+    /// than 3 cores, 1.20 to 1.24 of it on 4 and 2.11 on 8.
+    ///
+    /// Chosen, not measured: the budget is `BUDGET`, the default merge
+    /// budget of 20 GiB (the issue does not give the nodes'); the largest
+    /// input is 268,435,456 bytes, which binds neither stage at these
+    /// grants (the issue gives no object sizes); the two-level price uses
+    /// [`run_c_shape`], whose derivation gives W1 3 at the 3-core grant.
+    /// The budgeted figures (643.8 s and 1,931.3 s) are figures only: no
+    /// build under the CPU budget has been measured.
+    #[test]
+    fn route_estimate_prices_the_ramp_hour_share_route_unit() {
+        const ROWS: u64 = 58_171_403;
+        const LARGEST_INPUT: u64 = 268_435_456;
+        let gib = 1u64 << 30;
+        let off = CompactorConfig::default();
+        assert!(!off.rlog_unit_cpu_budget, "the runs had no CPU budget");
+        assert_eq!(BUDGET, 20 * gib);
+        assert_eq!(off.rlog_memory_target_bytes(), 268_435_456);
+        let estimate = |config: &CompactorConfig, largest: u64, rows: u64, grant: &UnitGrant| {
+            route_unit_estimate(config, largest, rows, grant)
+        };
+        let within = |actual: f64, expected: f64, what: &str| {
+            assert!(
+                (actual - expected).abs() < 0.005,
+                "{what}: {actual} against {expected}"
+            );
+        };
+
+        // (a) The unit at k = 1 on 3 cores, by the route model at 3 and 3.
+        let k1 = grant_for(BUDGET, 3, 1);
+        let at_k1 = estimate(&off, LARGEST_INPUT, ROWS, &k1).expect("fits");
+        assert_eq!((at_k1.spill_workers, at_k1.range_workers), (3, 3));
+        assert_eq!(
+            at_k1.secs.to_bits(),
+            (ROWS as f64 * 13.1 / 3.0 / 1e6 + ROWS as f64 * 7.6 / 3.0 / 1e6).to_bits(),
+            "the route model at 3 spill and 3 range workers on 3 cores"
+        );
+        close(at_k1.secs, 401.4);
+
+        // (b) The three 3-core units sit in the band at their own ratios.
+        let band = |measured: f64, model: f64, ratio: f64, what: &str| {
+            let got = measured / model;
+            assert!(
+                (0.85..=1.00).contains(&got),
+                "{what}: {measured} / {model} = {got} outside 0.85 to 1.00"
+            );
+            within(got, ratio, what);
+        };
+        for (rows, measured, ratio) in [
+            (58_171_403, 367.3, 0.915),
+            (57_978_136, 365.0, 0.912),
+            (58_868_434, 375.4, 0.924),
+        ] {
+            let unit = estimate(&off, LARGEST_INPUT, rows, &k1).expect("fits");
+            assert_eq!((unit.spill_workers, unit.range_workers), (3, 3));
+            band(
+                measured,
+                unit.secs,
+                ratio,
+                &format!("{rows} rows on 3 cores"),
+            );
+        }
+
+        // (c) The five units on 4 and 8 cores sit above the band.
+        for (cores, rows, measured, ratio) in [
+            (4, 50_118_150, 315.6, 1.217),
+            (4, 48_724_719, 303.6, 1.204),
+            (4, 49_949_467, 319.0, 1.234),
+            (4, 50_715_606, 325.5, 1.240),
+            (8, 56_558_945, 308.6, 2.109),
+        ] {
+            let unit =
+                estimate(&off, LARGEST_INPUT, rows, &grant_for(BUDGET, cores, 1)).expect("fits");
+            assert_eq!((unit.spill_workers, unit.range_workers), (cores, cores));
+            let got = measured / unit.secs;
+            assert!(
+                got > 1.00,
+                "{rows} rows on {cores} cores: {got} is not above the model"
+            );
+            within(got, ratio, &format!("{rows} rows on {cores} cores"));
+        }
+
+        // (d) k = 3 on 3 cores: a ceiling of a third and a share of 1.
+        let k3 = grant_for(BUDGET, 3, 3);
+        assert_eq!((k3.ceiling, k3.core_share), (7_158_278_826, 1));
+        let at_k3 = estimate(&off, LARGEST_INPUT, ROWS, &k3).expect("fits");
+        assert_eq!((at_k3.spill_workers, at_k3.range_workers), (1, 1));
+        assert_eq!(
+            at_k3.secs.to_bits(),
+            (ROWS as f64 * 13.1 / 1.0 / 1e6 + ROWS as f64 * 7.6 / 1.0 / 1e6).to_bits()
+        );
+        close(at_k3.secs, 1_204.1);
+
+        // (e) Under the CPU budget, the budgeted build term over the share.
+        let on = CompactorConfig {
+            rlog_unit_cpu_budget: true,
+            ..CompactorConfig::default()
+        };
+        let budgeted_k1 = estimate(&on, LARGEST_INPUT, ROWS, &k1).expect("fits");
+        assert_eq!(
+            (budgeted_k1.spill_workers, budgeted_k1.range_workers),
+            (3, 3)
+        );
+        assert_eq!(
+            budgeted_k1.secs.to_bits(),
+            (ROWS as f64 * 13.1 / 3.0 / 1e6 + ROWS as f64 * 20.1 / 3.0 / 1e6).to_bits()
+        );
+        close(budgeted_k1.secs, 643.8);
+        let budgeted_k3 = estimate(&on, LARGEST_INPUT, ROWS, &k3).expect("fits");
+        assert_eq!(
+            (budgeted_k3.spill_workers, budgeted_k3.range_workers),
+            (1, 1)
+        );
+        assert_eq!(
+            budgeted_k3.secs.to_bits(),
+            (ROWS as f64 * 13.1 / 1.0 / 1e6 + ROWS as f64 * 20.1 / 1.0 / 1e6).to_bits()
+        );
+        close(budgeted_k3.secs, 1_931.3);
+
+        // (f) Memory below the share: a 2 GiB grant on 3 cores holds the
+        // range workers to 2 (a third of it does not keep two part targets
+        // above the window floor), and a 1 GiB largest input also holds the
+        // spill workers to 2. A 512 MiB grant fits no range worker, and a
+        // largest input above the grant's ceiling no spill worker.
+        let small = UnitGrant {
+            units: 1,
+            ceiling: 2 * gib,
+            core_share: 3,
+        };
+        let range_bound = estimate(&off, 64 << 20, ROWS, &small).expect("fits");
+        assert_eq!(
+            (range_bound.spill_workers, range_bound.range_workers),
+            (3, 2)
+        );
+        assert_eq!(
+            range_bound.secs.to_bits(),
+            (ROWS as f64 * 13.1 / 3.0 / 1e6 + ROWS as f64 * 7.6 / 2.0 / 1e6).to_bits()
+        );
+        close(range_bound.secs, 475.1);
+        let spill_bound = estimate(&off, gib, ROWS, &small).expect("fits");
+        assert_eq!(
+            (spill_bound.spill_workers, spill_bound.range_workers),
+            (2, 2)
+        );
+        assert_eq!(
+            spill_bound.secs.to_bits(),
+            (ROWS as f64 * 13.1 / 2.0 / 1e6 + ROWS as f64 * 7.6 / 2.0 / 1e6).to_bits()
+        );
+        close(spill_bound.secs, 602.1);
+        let no_range_worker = UnitGrant {
+            units: 1,
+            ceiling: 512 << 20,
+            core_share: 3,
+        };
+        assert_eq!(
+            estimate(&off, 64 << 20, ROWS, &no_range_worker),
+            None,
+            "no range worker fits"
+        );
+        assert_eq!(
+            estimate(&off, 2 * gib + 1, ROWS, &small),
+            None,
+            "no spill worker fits"
+        );
+
+        // (g) The two-level price of the same unit is unchanged: the issue's
+        // share estimate, 2,583.7 s, about seven times the route model's.
+        let two_level = estimate_at(&run_c_shape(), None, ROWS)(&k1);
+        assert_eq!((two_level.level1_workers, two_level.level2_workers), (3, 1));
+        close(two_level.secs, 2_583.7);
+        // A seventh of the two-level price also lands in the band (0.995),
+        // so the band alone cannot tell the route model from it: the exact
+        // pins of (a), (d) and (e) carry that.
+        let seventh = 367.3 / (two_level.secs / 7.0);
+        assert!((0.85..=1.00).contains(&seventh), "{seventh}");
+    }
+
     /// The level-1 shape of run C's units: a per-input cost at which the
     /// merge's own derivation gives W1 4 at 8 cores and a 5 GiB ceiling, as
     /// measured, with level 2's read side only known through the stream

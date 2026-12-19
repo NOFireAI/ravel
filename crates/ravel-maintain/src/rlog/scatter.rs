@@ -1531,6 +1531,151 @@ mod tests {
         assert_eq!(counts(&at(1, Some(whole))), (8, 8, 8, 8, 8));
     }
 
+    /// [`predicted_route_workers`] at a config's own ceiling and core share
+    /// gives the spill and range workers [`RoutePlan::new`] sizes, and
+    /// `None` exactly when the plan refuses, on 8 usable cores. Each row also
+    /// states the expected counts. A third of the ceiling and a share of 1
+    /// given in place of the config's own give 1 and 1.
+    #[test]
+    fn predicted_route_workers_match_the_route_plan() {
+        use crate::cpu_share::{CpuShareReason, UnitCpuPlan};
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let two_of_eight = UnitCpuPlan {
+            usable_cores: 8,
+            cores: 2,
+            reason: CpuShareReason::Share,
+        };
+        let at = |ceiling: u64| CompactorConfig {
+            merge_cursor_budget_bytes: ceiling,
+            merge_resident_ceiling_bytes: Some(ceiling),
+            ..config()
+        };
+        type Row = (&'static str, CompactorConfig, u64, Option<(usize, usize)>);
+        let table: [Row; 13] = [
+            (
+                "share plan, k = 1",
+                CompactorConfig {
+                    unit_cpu: Some(two_of_eight),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((2, 2)),
+            ),
+            (
+                "share plan, k = 2",
+                CompactorConfig {
+                    unit_cpu: Some(two_of_eight),
+                    unit_concurrency: 2,
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((1, 1)),
+            ),
+            ("no plan", at(1024 * gib), 0, Some((8, 8))),
+            (
+                "spill workers configured above the share",
+                CompactorConfig {
+                    rlog_scatter_spill_workers: Some(32),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((32, 8)),
+            ),
+            (
+                "group memory configured",
+                CompactorConfig {
+                    rlog_scatter_group_memory_bytes: Some(256 * gib),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((4, 8)),
+            ),
+            (
+                "encode tasks configured",
+                CompactorConfig {
+                    rlog_scatter_encode_tasks: Some(5),
+                    ..at(8 * gib)
+                },
+                0,
+                Some((8, 4)),
+            ),
+            (
+                "encode tasks derived at the same ceiling",
+                at(8 * gib),
+                0,
+                Some((8, 8)),
+            ),
+            (
+                "range workers configured",
+                CompactorConfig {
+                    level2_workers: Some(3),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((8, 3)),
+            ),
+            (
+                "largest input holds the spill",
+                at(16 * gib),
+                4 * gib,
+                Some((4, 8)),
+            ),
+            (
+                "ceiling holds the range workers",
+                at(4 * gib),
+                0,
+                Some((8, 5)),
+            ),
+            (
+                "one spill worker does not fit",
+                at(4 * gib),
+                4 * gib + 1,
+                None,
+            ),
+            (
+                "configured spill workers do not fit",
+                CompactorConfig {
+                    rlog_scatter_spill_workers: Some(32),
+                    ..at(4 * gib)
+                },
+                200 * mib,
+                None,
+            ),
+            ("one range worker does not fit", at(512 * mib), 0, None),
+        ];
+        for (name, config, largest_input, want) in table {
+            super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(Some(8)));
+            let plan = RoutePlan::new(&config, &RouteTuning::default(), largest_input);
+            super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(None));
+            let planned = plan.ok().map(|p| (p.spill.decode_workers, p.range_workers));
+            let predicted = predicted_route_workers(
+                &config,
+                config.merge_resident_ceiling(),
+                config.unit_core_share(8),
+                largest_input,
+            );
+            assert_eq!(planned, want, "{name}: the route plan");
+            assert_eq!(predicted, want, "{name}: the prediction");
+        }
+
+        let whole = at(1024 * gib);
+        assert_eq!(
+            predicted_route_workers(&whole, whole.merge_resident_ceiling(), 8, 0),
+            Some((8, 8))
+        );
+        assert_eq!(
+            predicted_route_workers(&whole, whole.merge_resident_ceiling() / 3, 1, 0),
+            Some((1, 1)),
+            "the given ceiling and share, not the config's own"
+        );
+        assert_eq!(
+            predicted_route_workers(&whole, 4 * gib, 8, 0),
+            Some((8, 5)),
+            "the given ceiling holds the range workers, not the config's own"
+        );
+    }
+
     /// The plan logs each configured knob's bound as `configured`, and a
     /// derived one by what set it.
     #[test]
