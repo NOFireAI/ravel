@@ -105,3 +105,48 @@ build. Both are refused rather than silently produced:
 
 Neither threshold is a bare number: each is a documented constant in
 `src/profiling.rs`, pinned by a test so a change is deliberate.
+
+## Reading the stats line and the unattributed table
+
+Every finished `ProfileSession` prints one line on stderr, before the
+unattributed-share refusal and before the SVG is written:
+
+```
+profiling-stats: {"enforced":false,"expected_samples":768.88,"hz":997,...}
+```
+
+The text after the prefix and one space is a JSON object with these keys:
+
+- `label`: the session label.
+- `hz`: the sampling rate the session asked for.
+- `samples`: samples in the report with sampler frames removed, each weighted
+  by its count.
+- `process_cpu_s`: process CPU (user plus system, all threads) between the
+  sampler start and the report build, in seconds.
+- `expected_samples`: `hz` times `process_cpu_s`. It uses process CPU, not
+  wall time, because `ITIMER_PROF` ticks on CPU time.
+- `samples_ratio`: `samples` over `expected_samples`, or 0.0 when nothing was
+  expected. A real-sampler unit test measured 0.9989 on a busy loop and
+  asserts a band of 0.5 to 1.2.
+- `wall_s`: wall time over the same interval.
+- `unattributed`, `unattributed_share`: samples no application frame explains,
+  and that count over `samples`.
+- `enforced`: whether the session exits on an over-threshold profile
+  (`from_env` sessions).
+- `refused`: `enforced` and `unattributed_share` above 0.02.
+
+`finish_with_stats` returns the same figures as a `SessionStats`.
+
+When `RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV` names a path (profiling feature
+only), each session also writes a tab-separated table of its unattributed
+samples, to that path with the session label inserted before the extension
+(`t.tsv` becomes `t.<label>.tsv`). The columns are `count`, `thread`,
+`depth_raw` and `depth` (physical frames before and after sampler-frame
+removal), `leaf_addr` (hex, or `none`), `class`, `module` and `offset` (hex,
+the leaf address inside the mapped file, or `none`). One row per distinct
+thread, depths and leaf address, largest count first. The last line is
+`total<TAB><sum of counts>` and equals `unattributed` in the stats line. The
+class is one of `exe`, `libc`, `libgcc`, `pthread`, `vdso`, `other_library`,
+`anonymous` or `unmapped` (no mapping holds the address, there is no address,
+or `/proc/self/maps` could not be read, which is reported on stderr). Per-class
+totals, largest first, are printed on stderr.
