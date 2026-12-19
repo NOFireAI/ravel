@@ -8397,6 +8397,17 @@ mod pacing_tests {
                 let (now_grant, _, now_forced, _) = admitted_parts(now);
                 let (before_grant, _, before_forced, _) = admitted_parts(before);
                 assert_eq!(now_grant, before_grant, "{cores} cores, {rows} rows");
+                // With route true the share's grant is the one the plain
+                // search over k on the share's cores gives, forced or not.
+                let (plain_grant, ..) = admitted_parts(decide_admission(
+                    &[],
+                    max_units,
+                    plan.cores,
+                    BUDGET,
+                    limit,
+                    estimate_at(&shape, None, rows),
+                ));
+                assert_eq!(now_grant, plain_grant, "{cores} cores, {rows} rows");
                 assert_eq!(
                     (now_plan.cores, now_plan.usable_cores),
                     (before_plan.cores, before_plan.usable_cores),
